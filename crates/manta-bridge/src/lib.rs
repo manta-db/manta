@@ -1,7 +1,10 @@
 //! Unix-socket bridge between the `manta` CLI and the app: token auth, policy, approvals.
+#![cfg_attr(not(unix), allow(dead_code))]
 
 mod auth;
+#[cfg(unix)]
 mod router;
+#[cfg(unix)]
 mod transport;
 
 use std::path::{Path, PathBuf};

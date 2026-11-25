@@ -28,6 +28,9 @@ struct Mock {
     reads: AtomicUsize,
     writes: AtomicUsize,
     fail_write: bool,
+    block_reads: bool,
+    read_started: tokio::sync::Notify,
+    read_gate: tokio::sync::Notify,
 }
 
 #[async_trait]
@@ -52,6 +55,10 @@ impl DriverAdapter for Mock {
     }
     async fn execute_read(&self, _d: &str, _q: &str, _l: Option<usize>) -> Result<QueryResult> {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.block_reads {
+            self.read_started.notify_one();
+            self.read_gate.notified().await;
+        }
         Ok(QueryResult {
             execution_time_ms: 7,
             ..Default::default()
@@ -99,12 +106,20 @@ struct H {
 }
 
 async fn harness_with(fail_write: bool, max_wait: Duration) -> H {
+    harness_mock(
+        Mock {
+            fail_write,
+            ..Default::default()
+        },
+        max_wait,
+    )
+    .await
+}
+
+async fn harness_mock(mock: Mock, max_wait: Duration) -> H {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("manta.sock");
-    let mock = Arc::new(Mock {
-        fail_write,
-        ..Default::default()
-    });
+    let mock = Arc::new(mock);
     let approvals = ApprovalManager::new(Duration::from_secs(60));
     let (handle, events) = BridgeServer::start(
         BridgeConfig {
@@ -598,4 +613,59 @@ async fn malformed_json_is_bad_request() {
     c.w.write_all(b"not json\n").await.unwrap();
     let r = c.recv().await;
     assert_eq!(code(&r), "bad_request");
+}
+
+#[tokio::test]
+async fn revoke_during_mutate_leaves_no_live_approval() {
+    let h = harness_mock(
+        Mock {
+            block_reads: true,
+            ..Default::default()
+        },
+        Duration::from_secs(30),
+    )
+    .await;
+    let t = h
+        .handle
+        .issue_token(scope("s1", AccessMode::ApprovalRequired));
+    let mut c = Client::connect(&h.path).await;
+    c.send(&t, mutate("DELETE FROM x", Some("SELECT 1"), Some(5)))
+        .await;
+    // Request is now parked inside the preview read, before submit.
+    h.mock.read_started.notified().await;
+    h.handle.revoke_token(&t).await;
+    h.mock.read_gate.notify_one();
+    let r = tokio::time::timeout(Duration::from_secs(5), c.recv())
+        .await
+        .unwrap();
+    assert_eq!(code(&r), "auth");
+    assert!(h.approvals.all_pending().await.is_empty());
+    assert!(h.approvals.records_for_session("s1").await.is_empty());
+    assert_eq!(h.mock.writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn edited_statement_is_policy_checked() {
+    let h = harness().await;
+    let t = h
+        .handle
+        .issue_token(scope("s1", AccessMode::ApprovalRequired));
+    let a = h.approvals.clone();
+    tokio::spawn(async move {
+        let id = wait_pending(&a).await;
+        a.decide(
+            &id,
+            ApprovalDecision::EditAndApprove {
+                statement: "USE other_db".into(),
+            },
+        )
+        .await
+        .unwrap();
+    });
+    let r = call(&h, &t, mutate("DELETE FROM x", None, Some(5))).await;
+    match outcome(&r).state {
+        ApprovalState::Failed { error } => assert!(error.contains("session switch")),
+        s => panic!("unexpected {s:?}"),
+    }
+    assert_eq!(h.mock.writes.load(Ordering::SeqCst), 0);
 }

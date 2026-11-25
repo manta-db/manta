@@ -23,7 +23,7 @@ pub(crate) async fn handle(shared: &Arc<Shared>, req: BridgeRequest) -> BridgeRe
     let Some(scope) = shared.tokens.lookup(&req.token) else {
         return BridgeResponse::failure(req.id, "auth", "invalid or missing session token");
     };
-    match dispatch(shared, &scope, req.method).await {
+    match dispatch(shared, &scope, &req.token, req.method).await {
         Ok(data) => BridgeResponse::success(req.id, data),
         Err(e) => {
             let (code, message) = map_error(&e);
@@ -67,6 +67,7 @@ fn clamp_wait(shared: &Shared, wait_secs: Option<u64>) -> Duration {
 async fn dispatch(
     shared: &Arc<Shared>,
     scope: &SessionScope,
+    token: &str,
     method: BridgeMethod,
 ) -> Result<Value> {
     match method {
@@ -121,7 +122,7 @@ async fn dispatch(
             reason,
             preview,
             wait_secs,
-        } => mutate(shared, scope, statement, reason, preview, wait_secs).await,
+        } => mutate(shared, scope, token, statement, reason, preview, wait_secs).await,
         BridgeMethod::Wait {
             approval_id,
             wait_secs,
@@ -154,6 +155,7 @@ fn audit(shared: &Shared, scope: &SessionScope, statement: &str, outcome: String
 async fn mutate(
     shared: &Arc<Shared>,
     scope: &SessionScope,
+    token: &str,
     statement: String,
     reason: String,
     preview: Option<String>,
@@ -216,6 +218,15 @@ async fn mutate(
                 request = request.with_preview(p);
             }
             let id = shared.approvals.submit(request).await;
+            // The token may have been revoked while we awaited the driver / preview; in that case
+            // `close_session` already ran and this fresh record would outlive its session.
+            if shared.tokens.lookup(token).is_none() {
+                shared
+                    .approvals
+                    .close_session(&scope.agent_session_id)
+                    .await;
+                return Err(MantaError::Auth("session token revoked".into()));
+            }
             tokio::spawn(execute_when_approved(
                 shared.clone(),
                 scope.clone(),
@@ -241,15 +252,30 @@ async fn execute_when_approved(
     driver: Arc<dyn DriverAdapter>,
     id: String,
 ) {
-    let Ok(ApprovalState::Executing { statement, .. }) =
+    let Ok(ApprovalState::Executing { statement, edited }) =
         shared.approvals.wait_for_decision(&id).await
     else {
         return;
     };
-    let outcome = driver
-        .execute_write(&scope.database, &statement)
-        .await
-        .map_err(|e| e.to_string());
+    // A human-edited statement bypassed the submit-time policy check; re-apply it.
+    let policy = if edited {
+        check_execution(
+            scope.engine,
+            scope.access_mode,
+            ExecutionIntent::Mutate,
+            &statement,
+        )
+        .map(|_| ())
+    } else {
+        Ok(())
+    };
+    let outcome = match policy {
+        Ok(()) => driver
+            .execute_write(&scope.database, &statement)
+            .await
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
     let label = match &outcome {
         Ok(_) => "executed".to_string(),
         Err(e) => format!("failed: {e}"),
