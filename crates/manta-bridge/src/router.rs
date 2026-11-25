@@ -1,0 +1,264 @@
+//! Request dispatch: auth, policy, driver calls and approval flow.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use manta_core::approval::{ApprovalPreview, ApprovalRequest, ApprovalState};
+use manta_core::connection::{AccessMode, WorktreeKey};
+use manta_core::driver::DriverAdapter;
+use manta_core::ipc::{
+    BridgeMethod, BridgeRequest, BridgeResponse, MutateOutcome, StatusPayload, UiEvent,
+};
+use manta_core::policy::{ExecutionIntent, PolicyDecision, check_execution};
+use manta_core::{MantaError, Result};
+use serde_json::Value;
+
+use crate::{SessionScope, Shared};
+
+const DEFAULT_QUERY_LIMIT: usize = 1000;
+const PREVIEW_LIMIT: usize = 50;
+const NOT_FOUND_MESSAGE: &str = "approval not found";
+
+pub(crate) async fn handle(shared: &Arc<Shared>, req: BridgeRequest) -> BridgeResponse {
+    let Some(scope) = shared.tokens.lookup(&req.token) else {
+        return BridgeResponse::failure(req.id, "auth", "invalid or missing session token");
+    };
+    match dispatch(shared, &scope, req.method).await {
+        Ok(data) => BridgeResponse::success(req.id, data),
+        Err(e) => {
+            let (code, message) = map_error(&e);
+            BridgeResponse::failure(req.id, code, message)
+        }
+    }
+}
+
+fn map_error(e: &MantaError) -> (&'static str, String) {
+    match e {
+        MantaError::Auth(_) => ("auth", e.to_string()),
+        MantaError::QueryRejected(_) => ("query_rejected", e.to_string()),
+        MantaError::SessionSwitchBlocked(_) => ("session_switch_blocked", e.to_string()),
+        MantaError::ReadOnlyBlocked(_) => ("read_only_blocked", e.to_string()),
+        // Same body for unknown ids and ids owned by other sessions: no existence oracle.
+        MantaError::ApprovalNotFound(_) => ("approval_not_found", NOT_FOUND_MESSAGE.to_string()),
+        MantaError::Unsupported(_) | MantaError::ApprovalNotPending(_) => {
+            ("bad_request", e.to_string())
+        }
+        _ => ("driver", e.to_string()),
+    }
+}
+
+fn json<T: serde::Serialize>(v: &T) -> Result<Value> {
+    serde_json::to_value(v).map_err(|e| MantaError::Driver(format!("serialize response: {e}")))
+}
+
+fn worktree(scope: &SessionScope) -> WorktreeKey {
+    WorktreeKey::new(scope.connection_id.clone(), scope.database.clone())
+}
+
+fn clamp_wait(shared: &Shared, wait_secs: Option<u64>) -> Duration {
+    let cfg = &shared.config;
+    wait_secs
+        .map(Duration::from_secs)
+        .unwrap_or(cfg.default_wait)
+        .max(Duration::from_secs(1))
+        .min(cfg.max_wait)
+}
+
+async fn dispatch(
+    shared: &Arc<Shared>,
+    scope: &SessionScope,
+    method: BridgeMethod,
+) -> Result<Value> {
+    match method {
+        BridgeMethod::Status => json(&StatusPayload {
+            connection_name: scope.connection_name.clone(),
+            engine: scope.engine,
+            database: scope.database.clone(),
+            access_mode: scope.access_mode,
+            env_tag: scope.env_tag,
+        }),
+        BridgeMethod::Schema { object } => {
+            let driver = shared.drivers.driver(&scope.connection_id).await?;
+            json(
+                &driver
+                    .get_schema(&scope.database, object.as_deref())
+                    .await?,
+            )
+        }
+        BridgeMethod::Query {
+            query,
+            limit,
+            open_tab,
+        } => {
+            check_execution(
+                scope.engine,
+                scope.access_mode,
+                ExecutionIntent::Read,
+                &query,
+            )?;
+            let driver = shared.drivers.driver(&scope.connection_id).await?;
+            let result = driver
+                .execute_read(&scope.database, &query, limit.or(Some(DEFAULT_QUERY_LIMIT)))
+                .await?;
+            if open_tab {
+                let _ = shared.events.send(UiEvent::OpenQueryResultTab {
+                    worktree: worktree(scope),
+                    title: query.chars().take(60).collect(),
+                    result: result.clone(),
+                });
+            }
+            json(&result)
+        }
+        BridgeMethod::Open { target } => {
+            let _ = shared.events.send(UiEvent::OpenObjectTab {
+                worktree: worktree(scope),
+                object: target,
+            });
+            Ok(Value::Null)
+        }
+        BridgeMethod::Mutate {
+            statement,
+            reason,
+            preview,
+            wait_secs,
+        } => mutate(shared, scope, statement, reason, preview, wait_secs).await,
+        BridgeMethod::Wait {
+            approval_id,
+            wait_secs,
+        } => {
+            match shared.approvals.get(&approval_id).await {
+                Some(r) if r.request.agent_session_id == scope.agent_session_id => {}
+                _ => return Err(MantaError::ApprovalNotFound(approval_id)),
+            }
+            let record = shared
+                .approvals
+                .wait_until_terminal(&approval_id, clamp_wait(shared, wait_secs))
+                .await?;
+            json(&MutateOutcome {
+                approval_id: Some(approval_id),
+                state: record.state,
+            })
+        }
+    }
+}
+
+fn audit(shared: &Shared, scope: &SessionScope, statement: &str, outcome: String) {
+    let _ = shared.events.send(UiEvent::AuditLogged {
+        worktree: worktree(scope),
+        agent_session_id: scope.agent_session_id.clone(),
+        statement: statement.to_string(),
+        outcome,
+    });
+}
+
+async fn mutate(
+    shared: &Arc<Shared>,
+    scope: &SessionScope,
+    statement: String,
+    reason: String,
+    preview: Option<String>,
+    wait_secs: Option<u64>,
+) -> Result<Value> {
+    let decision = check_execution(
+        scope.engine,
+        scope.access_mode,
+        ExecutionIntent::Mutate,
+        &statement,
+    )?;
+    let driver = shared.drivers.driver(&scope.connection_id).await?;
+
+    let preview = match preview {
+        Some(query) => {
+            check_execution(
+                scope.engine,
+                AccessMode::ReadOnly,
+                ExecutionIntent::Read,
+                &query,
+            )?;
+            let result = driver
+                .execute_read(&scope.database, &query, Some(PREVIEW_LIMIT))
+                .await?;
+            Some(ApprovalPreview::new(query, result))
+        }
+        None => None,
+    };
+
+    match decision {
+        PolicyDecision::AutoApprove(_) | PolicyDecision::Allow(_) => {
+            let state = match driver.execute_write(&scope.database, &statement).await {
+                Ok(result) => {
+                    audit(shared, scope, &statement, "executed".into());
+                    ApprovalState::Executed { result }
+                }
+                Err(e) => {
+                    audit(shared, scope, &statement, format!("failed: {e}"));
+                    ApprovalState::Failed {
+                        error: e.to_string(),
+                    }
+                }
+            };
+            json(&MutateOutcome {
+                approval_id: None,
+                state,
+            })
+        }
+        PolicyDecision::NeedsApproval(classification) => {
+            let mut request = ApprovalRequest::new(
+                worktree(scope),
+                scope.agent_session_id.clone(),
+                scope.engine,
+                scope.agent_name.clone(),
+                statement,
+                classification.kind,
+                reason,
+            );
+            if let Some(p) = preview {
+                request = request.with_preview(p);
+            }
+            let id = shared.approvals.submit(request).await;
+            tokio::spawn(execute_when_approved(
+                shared.clone(),
+                scope.clone(),
+                driver,
+                id.clone(),
+            ));
+            let record = shared
+                .approvals
+                .wait_until_terminal(&id, clamp_wait(shared, wait_secs))
+                .await?;
+            json(&MutateOutcome {
+                approval_id: Some(id),
+                state: record.state,
+            })
+        }
+    }
+}
+
+/// Runs the approved statement exactly once, independent of any client connection.
+async fn execute_when_approved(
+    shared: Arc<Shared>,
+    scope: SessionScope,
+    driver: Arc<dyn DriverAdapter>,
+    id: String,
+) {
+    let Ok(ApprovalState::Executing { statement, .. }) =
+        shared.approvals.wait_for_decision(&id).await
+    else {
+        return;
+    };
+    let outcome = driver
+        .execute_write(&scope.database, &statement)
+        .await
+        .map_err(|e| e.to_string());
+    let label = match &outcome {
+        Ok(_) => "executed".to_string(),
+        Err(e) => format!("failed: {e}"),
+    };
+    match shared.approvals.complete(&id, outcome).await {
+        Ok(_) => audit(&shared, &scope, &statement, label),
+        Err(MantaError::ApprovalNotFound(_)) => {
+            audit(&shared, &scope, &statement, "session closed".into())
+        }
+        Err(_) => {}
+    }
+}
