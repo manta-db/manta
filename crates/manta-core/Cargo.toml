@@ -9,8 +9,8 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sqlparser = { workspace = true, features = ["visitor"] }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["sync", "time"] }
+tokio = { workspace = true, features = ["sync", "time", "rt"] }
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "test-util", "time"] }

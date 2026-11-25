@@ -36,6 +36,14 @@ pub enum MantaError {
     #[error("approval timed out: {0}")]
     ApprovalTimedOut(String),
 
+    /// Approval exists but is not in the state required for the operation.
+    #[error("approval not pending: {0}")]
+    ApprovalNotPending(String),
+
+    /// No approval record exists with the given identifier.
+    #[error("approval not found: {0}")]
+    ApprovalNotFound(String),
+
     /// Requested engine, feature, or operation is not supported.
     #[error("unsupported operation: {0}")]
     Unsupported(String),

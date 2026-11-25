@@ -1,11 +1,11 @@
 //! Human-in-the-loop write approval state machine for guarded mutations.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, broadcast, oneshot};
+use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 use crate::classifier::StatementKind;
@@ -37,6 +37,7 @@ impl ApprovalPreview {
 pub struct ApprovalRequest {
     pub id: String,
     pub worktree: WorktreeKey,
+    pub agent_session_id: String,
     pub engine: EngineKind,
     pub agent_name: String,
     pub statement: String,
@@ -50,19 +51,18 @@ impl ApprovalRequest {
     /// Creates a new pending approval request with a generated UUID identifier and timestamp.
     pub fn new(
         worktree: WorktreeKey,
+        agent_session_id: impl Into<String>,
         engine: EngineKind,
         agent_name: impl Into<String>,
         statement: impl Into<String>,
         statement_kind: StatementKind,
         reason: impl Into<String>,
     ) -> Self {
-        let created_at_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let created_at_ms = now_ms();
         Self {
             id: Uuid::new_v4().to_string(),
             worktree,
+            agent_session_id: agent_session_id.into(),
             engine,
             agent_name: agent_name.into(),
             statement: statement.into(),
@@ -91,242 +91,308 @@ pub enum ApprovalDecision {
     Reject { note: Option<String> },
 }
 
-/// Terminal resolution outcome delivered to the waiting caller.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ApprovalStatus {
-    Approved,
-    EditedAndApproved { statement: String },
+/// Lifecycle state of a stored approval record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ApprovalState {
+    Pending,
+    Executing { statement: String, edited: bool },
+    Executed { result: QueryResult },
+    Failed { error: String },
     Rejected { note: Option<String> },
-    TimedOut,
+    Expired,
     Cancelled,
 }
 
-/// Live notification emitted whenever an approval request is queued or resolved.
+impl ApprovalState {
+    /// True once no further transition is possible.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Executed { .. }
+                | Self::Failed { .. }
+                | Self::Rejected { .. }
+                | Self::Expired
+                | Self::Cancelled
+        )
+    }
+}
+
+/// Stored approval card: request, current state, expiry and number of agents waiting on it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalRecord {
+    pub request: ApprovalRequest,
+    pub state: ApprovalState,
+    pub expires_at_ms: u64,
+    pub active_waiters: u32,
+}
+
+/// Live notification emitted whenever a record changes (state or waiter count).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ApprovalEvent {
-    Requested(ApprovalRequest),
-    Resolved {
-        request_id: String,
-        worktree: WorktreeKey,
-        status: ApprovalStatus,
-    },
+    Changed(ApprovalRecord),
 }
 
-struct PendingEntry {
-    request: ApprovalRequest,
-    sender: oneshot::Sender<ApprovalStatus>,
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
-struct ApprovalManagerInner {
-    pending: Mutex<HashMap<String, PendingEntry>>,
+struct Entry {
+    record: ApprovalRecord,
+    tx: watch::Sender<ApprovalRecord>,
+}
+
+struct Inner {
+    entries: Mutex<HashMap<String, Entry>>,
     events: broadcast::Sender<ApprovalEvent>,
+    ttl: Duration,
 }
 
-/// Thread-safe async state machine coordinating pending mutation approvals between bridge and UI.
+impl Inner {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Entry>> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Publishes the entry's current record to watchers and UI subscribers (call under the lock).
+    fn publish(&self, entry: &Entry) {
+        entry.tx.send_replace(entry.record.clone());
+        let _ = self
+            .events
+            .send(ApprovalEvent::Changed(entry.record.clone()));
+    }
+}
+
+/// Decrements `active_waiters` when a `wait_until_terminal` future finishes or is dropped.
+struct WaiterGuard {
+    inner: Arc<Inner>,
+    id: String,
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        let mut map = self.inner.lock();
+        if let Some(entry) = map.get_mut(&self.id) {
+            entry.record.active_waiters = entry.record.active_waiters.saturating_sub(1);
+            self.inner.publish(entry);
+        }
+    }
+}
+
+/// Thread-safe store of approval records shared between bridge, executor and UI.
 #[derive(Clone)]
 pub struct ApprovalManager {
-    inner: Arc<ApprovalManagerInner>,
+    inner: Arc<Inner>,
 }
 
 impl Default for ApprovalManager {
     fn default() -> Self {
-        Self::new()
+        Self::new(Duration::from_secs(30 * 60))
     }
 }
 
 impl ApprovalManager {
-    /// Creates an `ApprovalManager` with a default broadcast buffer for UI observers.
-    pub fn new() -> Self {
+    /// Creates a manager whose pending approvals expire after `ttl`.
+    pub fn new(ttl: Duration) -> Self {
         let (events, _) = broadcast::channel(DEFAULT_EVENT_CHANNEL_CAPACITY);
         Self {
-            inner: Arc::new(ApprovalManagerInner {
-                pending: Mutex::new(HashMap::new()),
+            inner: Arc::new(Inner {
+                entries: Mutex::new(HashMap::new()),
                 events,
+                ttl,
             }),
         }
     }
 
-    /// Subscribes to live `ApprovalEvent` notifications for UI drawers and worktree badges.
+    /// Subscribes to live `ApprovalEvent` notifications.
     pub fn subscribe(&self) -> broadcast::Receiver<ApprovalEvent> {
         self.inner.events.subscribe()
     }
 
-    /// Enqueues `request` and returns `(request_id, receiver)` for awaiting a user decision.
-    pub async fn submit(
-        &self,
-        mut request: ApprovalRequest,
-    ) -> (String, oneshot::Receiver<ApprovalStatus>) {
-        let (sender, receiver) = oneshot::channel();
-        let mut guard = self.inner.pending.lock().await;
-        if request.id.is_empty() || guard.contains_key(&request.id) {
-            request.id = Uuid::new_v4().to_string();
-        }
-        let id = request.id.clone();
-        guard.insert(
-            id.clone(),
-            PendingEntry {
-                request: request.clone(),
-                sender,
-            },
-        );
-        drop(guard);
+    /// Stores `request` as a Pending record, starts its TTL timer and returns the id.
+    pub async fn submit(&self, mut request: ApprovalRequest) -> String {
+        let ttl = self.inner.ttl;
+        let id = {
+            let mut map = self.inner.lock();
+            if request.id.is_empty() || map.contains_key(&request.id) {
+                request.id = Uuid::new_v4().to_string();
+            }
+            let id = request.id.clone();
+            let record = ApprovalRecord {
+                request,
+                state: ApprovalState::Pending,
+                expires_at_ms: now_ms().saturating_add(ttl.as_millis() as u64),
+                active_waiters: 0,
+            };
+            let (tx, _) = watch::channel(record.clone());
+            let entry = Entry { record, tx };
+            self.inner.publish(&entry);
+            map.insert(id.clone(), entry);
+            id
+        };
 
-        let _ = self.inner.events.send(ApprovalEvent::Requested(request));
-        (id, receiver)
+        let weak: Weak<Inner> = Arc::downgrade(&self.inner);
+        let timer_id = id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(ttl).await;
+            if let Some(inner) = weak.upgrade() {
+                let mut map = inner.lock();
+                if let Some(entry) = map.get_mut(&timer_id)
+                    && entry.record.state == ApprovalState::Pending
+                {
+                    entry.record.state = ApprovalState::Expired;
+                    inner.publish(entry);
+                }
+            }
+        });
+        id
     }
 
-    /// Waits up to `timeout` for a decision on `id`, cleaning up the pending entry if it expires.
-    pub async fn wait_for_decision(
+    /// Returns a snapshot of the record, if it still exists.
+    pub async fn get(&self, id: &str) -> Option<ApprovalRecord> {
+        self.inner.lock().get(id).map(|e| e.record.clone())
+    }
+
+    fn subscribe_record(&self, id: &str) -> Result<watch::Receiver<ApprovalRecord>> {
+        self.inner
+            .lock()
+            .get(id)
+            .map(|e| e.tx.subscribe())
+            .ok_or_else(|| MantaError::ApprovalNotFound(id.to_string()))
+    }
+
+    /// Waits until the state leaves `Pending` (executor use; not counted as a waiter).
+    pub async fn wait_for_decision(&self, id: &str) -> Result<ApprovalState> {
+        let mut rx = self.subscribe_record(id)?;
+        let rec = rx
+            .wait_for(|r| r.state != ApprovalState::Pending)
+            .await
+            .map_err(|_| MantaError::ApprovalNotFound(id.to_string()))?;
+        Ok(rec.state.clone())
+    }
+
+    /// Waits up to `timeout` for a terminal state (CLI use). On timeout returns the current
+    /// non-terminal record. Counts as an active waiter while the future is alive.
+    pub async fn wait_until_terminal(&self, id: &str, timeout: Duration) -> Result<ApprovalRecord> {
+        let (mut rx, _guard) = {
+            let mut map = self.inner.lock();
+            let entry = map
+                .get_mut(id)
+                .ok_or_else(|| MantaError::ApprovalNotFound(id.to_string()))?;
+            entry.record.active_waiters += 1;
+            self.inner.publish(entry);
+            (
+                entry.tx.subscribe(),
+                WaiterGuard {
+                    inner: self.inner.clone(),
+                    id: id.to_string(),
+                },
+            )
+        };
+        let waited = tokio::time::timeout(timeout, rx.wait_for(|r| r.state.is_terminal()))
+            .await
+            .map(|res| res.map(|rec| rec.clone()));
+        match waited {
+            Ok(Ok(rec)) => Ok(rec),
+            Ok(Err(_)) => Err(MantaError::ApprovalNotFound(id.to_string())),
+            Err(_) => Ok(rx.borrow().clone()),
+        }
+    }
+
+    /// Applies a user decision; only valid from `Pending`.
+    pub async fn decide(&self, id: &str, decision: ApprovalDecision) -> Result<ApprovalRecord> {
+        let mut map = self.inner.lock();
+        let entry = map
+            .get_mut(id)
+            .ok_or_else(|| MantaError::ApprovalNotFound(id.to_string()))?;
+        if entry.record.state != ApprovalState::Pending {
+            return Err(MantaError::ApprovalNotPending(id.to_string()));
+        }
+        entry.record.state = match decision {
+            ApprovalDecision::Approve => ApprovalState::Executing {
+                statement: entry.record.request.statement.clone(),
+                edited: false,
+            },
+            ApprovalDecision::EditAndApprove { statement } => ApprovalState::Executing {
+                statement,
+                edited: true,
+            },
+            ApprovalDecision::Reject { note } => ApprovalState::Rejected { note },
+        };
+        self.inner.publish(entry);
+        Ok(entry.record.clone())
+    }
+
+    /// Records the execution outcome; only valid from `Executing`.
+    pub async fn complete(
         &self,
         id: &str,
-        mut receiver: oneshot::Receiver<ApprovalStatus>,
-        timeout: Duration,
-    ) -> ApprovalStatus {
-        match tokio::time::timeout(timeout, &mut receiver).await {
-            Ok(Ok(status)) => status,
-            Ok(Err(_)) => {
-                // Sender was dropped without sending; ensure stale map entry does not linger.
-                if let Some(entry) = self.take_pending(id).await {
-                    self.emit_resolved(id, entry.request.worktree, ApprovalStatus::Cancelled);
-                }
-                ApprovalStatus::Cancelled
-            }
-            Err(_) => match self.take_pending(id).await {
-                Some(entry) => {
-                    self.emit_resolved(id, entry.request.worktree, ApprovalStatus::TimedOut);
-                    ApprovalStatus::TimedOut
-                }
-                None => {
-                    // A concurrent `decide` or `cancel` removed the entry right before we locked.
-                    receiver.try_recv().unwrap_or(ApprovalStatus::Cancelled)
-                }
-            },
+        outcome: std::result::Result<QueryResult, String>,
+    ) -> Result<ApprovalRecord> {
+        let mut map = self.inner.lock();
+        let entry = map
+            .get_mut(id)
+            .ok_or_else(|| MantaError::ApprovalNotFound(id.to_string()))?;
+        if !matches!(entry.record.state, ApprovalState::Executing { .. }) {
+            return Err(MantaError::ApprovalNotPending(id.to_string()));
         }
+        entry.record.state = match outcome {
+            Ok(result) => ApprovalState::Executed { result },
+            Err(error) => ApprovalState::Failed { error },
+        };
+        self.inner.publish(entry);
+        Ok(entry.record.clone())
     }
 
-    /// Resolves a pending request with `decision`, notifying both the waiter and UI observers.
-    pub async fn decide(&self, id: &str, decision: ApprovalDecision) -> Result<ApprovalStatus> {
-        let entry = self.take_pending(id).await.ok_or_else(|| {
-            MantaError::ApprovalTimedOut(format!("approval request '{id}' is no longer pending"))
-        })?;
-
-        let status = match decision {
-            ApprovalDecision::Approve => ApprovalStatus::Approved,
-            ApprovalDecision::EditAndApprove { statement } => {
-                ApprovalStatus::EditedAndApproved { statement }
+    /// Cancels pending approvals of `agent_session_id`, then forgets all its records.
+    /// Returns the number of approvals cancelled.
+    pub async fn close_session(&self, agent_session_id: &str) -> usize {
+        let mut map = self.inner.lock();
+        let mut cancelled = 0;
+        for entry in map
+            .values_mut()
+            .filter(|e| e.record.request.agent_session_id == agent_session_id)
+        {
+            if entry.record.state == ApprovalState::Pending {
+                entry.record.state = ApprovalState::Cancelled;
+                self.inner.publish(entry);
+                cancelled += 1;
             }
-            ApprovalDecision::Reject { note } => ApprovalStatus::Rejected { note },
-        };
-
-        let _ = entry.sender.send(status.clone());
-        self.emit_resolved(id, entry.request.worktree, status.clone());
-
-        Ok(status)
+        }
+        map.retain(|_, e| e.record.request.agent_session_id != agent_session_id);
+        cancelled
     }
 
-    /// Cancels and removes a pending request (for example when a CLI client disconnects).
-    pub async fn cancel(&self, id: &str) -> bool {
-        let Some(entry) = self.take_pending(id).await else {
-            return false;
-        };
-
-        let _ = entry.sender.send(ApprovalStatus::Cancelled);
-        self.emit_resolved(id, entry.request.worktree, ApprovalStatus::Cancelled);
-        true
-    }
-
-    async fn take_pending(&self, id: &str) -> Option<PendingEntry> {
-        let mut guard = self.inner.pending.lock().await;
-        guard.remove(id)
-    }
-
-    fn emit_resolved(&self, request_id: &str, worktree: WorktreeKey, status: ApprovalStatus) {
-        let _ = self.inner.events.send(ApprovalEvent::Resolved {
-            request_id: request_id.to_string(),
-            worktree,
-            status,
-        });
-    }
-
-    /// Returns all currently pending approval requests belonging to `worktree`.
-    pub async fn pending_for_worktree(&self, worktree: &WorktreeKey) -> Vec<ApprovalRequest> {
-        let guard = self.inner.pending.lock().await;
-        let mut items: Vec<ApprovalRequest> = guard
+    fn collect(&self, keep: impl Fn(&ApprovalRecord) -> bool) -> Vec<ApprovalRecord> {
+        let mut items: Vec<ApprovalRecord> = self
+            .inner
+            .lock()
             .values()
-            .filter(|entry| &entry.request.worktree == worktree)
-            .map(|entry| entry.request.clone())
+            .filter(|e| keep(&e.record))
+            .map(|e| e.record.clone())
             .collect();
-        sort_requests(&mut items);
+        items.sort_by(|a, b| {
+            a.request
+                .created_at_ms
+                .cmp(&b.request.created_at_ms)
+                .then_with(|| a.request.id.cmp(&b.request.id))
+        });
         items
     }
 
-    /// Returns all currently pending approval requests across all worktrees.
-    pub async fn all_pending(&self) -> Vec<ApprovalRequest> {
-        let guard = self.inner.pending.lock().await;
-        let mut items: Vec<ApprovalRequest> =
-            guard.values().map(|entry| entry.request.clone()).collect();
-        sort_requests(&mut items);
-        items
+    /// Pending records for `worktree`, oldest first.
+    pub async fn pending_for_worktree(&self, worktree: &WorktreeKey) -> Vec<ApprovalRecord> {
+        self.collect(|r| r.state == ApprovalState::Pending && &r.request.worktree == worktree)
     }
-}
 
-fn sort_requests(items: &mut [ApprovalRequest]) {
-    items.sort_by(|a, b| {
-        a.created_at_ms
-            .cmp(&b.created_at_ms)
-            .then_with(|| a.id.cmp(&b.id))
-    });
-}
+    /// All pending records, oldest first.
+    pub async fn all_pending(&self) -> Vec<ApprovalRecord> {
+        self.collect(|r| r.state == ApprovalState::Pending)
+    }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn cancel_resolves_active_receiver_as_cancelled_and_isolates_worktrees() {
-        let manager = ApprovalManager::new();
-        let wt1 = WorktreeKey::new("c1", "db1");
-        let wt2 = WorktreeKey::new("c1", "db2");
-
-        let req1 = ApprovalRequest::new(
-            wt1.clone(),
-            EngineKind::Sqlite,
-            "claude",
-            "DELETE FROM a",
-            StatementKind::Write,
-            "cleanup",
-        );
-        let req2 = ApprovalRequest::new(
-            wt2.clone(),
-            EngineKind::Sqlite,
-            "codex",
-            "DELETE FROM b",
-            StatementKind::Write,
-            "cleanup",
-        );
-
-        let (id1, rx1) = manager.submit(req1).await;
-        let (id2, rx2) = manager.submit(req2).await;
-
-        assert_eq!(manager.pending_for_worktree(&wt1).await.len(), 1);
-        assert_eq!(manager.pending_for_worktree(&wt2).await.len(), 1);
-        assert_eq!(manager.all_pending().await.len(), 2);
-
-        assert!(manager.cancel(&id1).await);
-        assert_eq!(
-            manager
-                .wait_for_decision(&id1, rx1, Duration::from_secs(1))
-                .await,
-            ApprovalStatus::Cancelled
-        );
-        assert!(manager.pending_for_worktree(&wt1).await.is_empty());
-        assert_eq!(manager.pending_for_worktree(&wt2).await.len(), 1);
-
-        manager
-            .decide(&id2, ApprovalDecision::Approve)
-            .await
-            .unwrap();
-        assert_eq!(rx2.await.unwrap(), ApprovalStatus::Approved);
-        assert!(manager.all_pending().await.is_empty());
+    /// All records (any state) belonging to `agent_session_id`, oldest first.
+    pub async fn records_for_session(&self, agent_session_id: &str) -> Vec<ApprovalRecord> {
+        self.collect(|r| r.request.agent_session_id == agent_session_id)
     }
 }

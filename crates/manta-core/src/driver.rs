@@ -236,6 +236,13 @@ impl DriverRegistry {
     }
 }
 
+/// Resolves a live driver adapter for a saved connection id.
+#[async_trait]
+pub trait DriverProvider: Send + Sync {
+    /// Returns the (possibly cached) driver adapter for `connection_id`.
+    async fn driver(&self, connection_id: &str) -> Result<Arc<dyn DriverAdapter>>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
