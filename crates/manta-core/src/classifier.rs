@@ -3,7 +3,9 @@
 use std::ops::ControlFlow;
 
 use serde::{Deserialize, Serialize};
-use sqlparser::ast::{Select, Statement, Visit, Visitor};
+use sqlparser::ast::{
+    ContextModifier, Expr, ObjectName, Select, Set, Statement, TableFactor, Visit, Visitor,
+};
 use sqlparser::dialect::{
     ClickHouseDialect, Dialect, DuckDbDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect,
     SQLiteDialect,
@@ -95,7 +97,7 @@ impl QueryClassifier {
             };
         }
 
-        let mut visitor = AstClassifierVisitor::default();
+        let mut visitor = AstClassifierVisitor::new(engine);
         let _ = statements.visit(&mut visitor);
 
         Classification {
@@ -119,20 +121,33 @@ fn dialect_for_engine(engine: EngineKind) -> Option<Box<dyn Dialect>> {
 }
 
 struct AstClassifierVisitor {
+    engine: EngineKind,
     kind: StatementKind,
     reason: String,
 }
 
-impl Default for AstClassifierVisitor {
-    fn default() -> Self {
+impl AstClassifierVisitor {
+    fn new(engine: EngineKind) -> Self {
         Self {
+            engine,
             kind: StatementKind::Read,
             reason: "read-only SQL query".to_string(),
         }
     }
-}
 
-impl AstClassifierVisitor {
+    fn check_function(&mut self, name: &ObjectName) {
+        let Some(last) = name.0.last().and_then(|part| part.as_ident()) else {
+            return;
+        };
+        let lowered = last.value.to_ascii_lowercase();
+        if let Some(kind) = function_effect(self.engine, &lowered) {
+            self.promote(
+                kind,
+                format!("function `{lowered}` has side effects or mutates session state"),
+            );
+        }
+    }
+
     fn promote(&mut self, candidate: StatementKind, reason: impl Into<String>) {
         if candidate.rank() > self.kind.rank() {
             self.kind = candidate;
@@ -154,10 +169,108 @@ impl Visitor for AstClassifierVisitor {
         ControlFlow::Continue(())
     }
 
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        if let Expr::Function(func) = expr {
+            self.check_function(&func.name);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, table_factor: &TableFactor) -> ControlFlow<Self::Break> {
+        match table_factor {
+            TableFactor::Table {
+                name,
+                args: Some(_),
+                ..
+            }
+            | TableFactor::Function { name, .. } => self.check_function(name),
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<Self::Break> {
+        if self.engine == EngineKind::Postgres
+            && let Statement::Set(set) = statement
+            && is_transaction_scoped_set(set)
+        {
+            self.promote(StatementKind::Write, "transaction-scoped SET");
+            return ControlFlow::Continue(());
+        }
         let (kind, reason) = classify_single_statement(statement);
         self.promote(kind, reason);
         ControlFlow::Continue(())
+    }
+}
+
+/// Postgres `SET LOCAL ...` and `SET TRANSACTION ...` only last until the transaction ends.
+fn is_transaction_scoped_set(set: &Set) -> bool {
+    match set {
+        Set::SingleAssignment { scope, .. } => matches!(scope, Some(ContextModifier::Local)),
+        Set::SetRole {
+            context_modifier, ..
+        } => matches!(context_modifier, Some(ContextModifier::Local)),
+        Set::SetTimeZone { local, .. } => *local,
+        Set::SetTransaction { session, .. } => !*session,
+        _ => false,
+    }
+}
+
+/// Side-effect classification for known dangerous functions; entries ending in `*` are prefixes.
+fn function_effect(engine: EngineKind, name: &str) -> Option<StatementKind> {
+    const PG_WRITE: &[&str] = &[
+        "pg_terminate_backend",
+        "pg_cancel_backend",
+        "pg_reload_conf",
+        "pg_rotate_logfile",
+        "pg_switch_wal",
+        "pg_create_restore_point",
+        "pg_promote",
+        "pg_notify",
+        "nextval",
+        "setval",
+        "dblink*",
+        "lo_*",
+        "pg_file_*",
+        "pg_logical_emit_message",
+        "pg_replication_*",
+        "pg_drop_replication_slot",
+        "pg_create_*_replication_slot",
+    ];
+    const PG_SESSION: &[&str] = &["set_config", "pg_advisory_*", "pg_try_advisory_*"];
+    const MYSQL_WRITE: &[&str] = &["load_file"];
+    const MYSQL_SESSION: &[&str] = &["get_lock", "release_lock", "release_all_locks"];
+    const SQLITE_WRITE: &[&str] = &["load_extension", "writefile"];
+
+    let (write, session): (&[&str], &[&str]) = match engine {
+        EngineKind::Postgres => (PG_WRITE, PG_SESSION),
+        EngineKind::MySql | EngineKind::MariaDb => (MYSQL_WRITE, MYSQL_SESSION),
+        EngineKind::Sqlite => (SQLITE_WRITE, &[]),
+        _ => return None,
+    };
+    if session.iter().any(|p| pattern_matches(p, name)) {
+        Some(StatementKind::SessionSwitch)
+    } else if write.iter().any(|p| pattern_matches(p, name)) {
+        Some(StatementKind::Write)
+    } else {
+        None
+    }
+}
+
+/// Matches `name` against an exact entry, or a glob where `*` matches any run of characters.
+fn pattern_matches(pattern: &str, name: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == name,
+        Some((prefix, rest)) => {
+            let Some(tail) = name.strip_prefix(prefix) else {
+                return false;
+            };
+            if rest.is_empty() {
+                return true;
+            }
+            // Only one wildcard form with a suffix exists (`pg_create_*_replication_slot`).
+            tail.ends_with(rest)
+        }
     }
 }
 

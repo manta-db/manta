@@ -5,5 +5,6 @@ pub mod classifier;
 pub mod connection;
 pub mod driver;
 pub mod error;
+pub mod policy;
 
 pub use error::{MantaError, Result};

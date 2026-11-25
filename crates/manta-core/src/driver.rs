@@ -179,12 +179,7 @@ pub trait DriverAdapter: Send + Sync {
     async fn execute_write(&self, database: &str, statement: &str) -> Result<QueryResult>;
 
     /// Applies inline cell edits to a table and returns the number of updated rows.
-    async fn apply_edits(
-        &self,
-        database: &str,
-        table: &str,
-        edits: &[CellEdit],
-    ) -> Result<u64>;
+    async fn apply_edits(&self, database: &str, table: &str, edits: &[CellEdit]) -> Result<u64>;
 
     /// Attempts to cancel an in-flight query by identifier.
     async fn cancel_query(&self, query_id: &str) -> Result<()>;

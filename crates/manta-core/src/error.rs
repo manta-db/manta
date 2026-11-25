@@ -24,6 +24,10 @@ pub enum MantaError {
     #[error("operation blocked in read-only mode: {0}")]
     ReadOnlyBlocked(String),
 
+    /// Statement changes pooled-connection session state, which is unsafe to run.
+    #[error("session switch blocked: {0}")]
+    SessionSwitchBlocked(String),
+
     /// User explicitly rejected a guarded write/destructive action.
     #[error("approval rejected: {0}")]
     ApprovalRejected(String),

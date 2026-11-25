@@ -1,6 +1,6 @@
-use std::sync::Arc;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
 use manta_core::driver::{DataModel, DriverCapabilities, DriverRegistry};
+use std::sync::Arc;
 
 #[test]
 fn connection_config_defaults_to_approval_required_and_flags_prod_auto_approve() {

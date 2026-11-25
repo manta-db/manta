@@ -173,7 +173,11 @@ pub struct ResolvedSecrets {
 impl fmt::Debug for ResolvedSecrets {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fn redacted(opt: &Option<String>) -> &'static str {
-            if opt.is_some() { "<redacted>" } else { "<none>" }
+            if opt.is_some() {
+                "<redacted>"
+            } else {
+                "<none>"
+            }
         }
         f.debug_struct("ResolvedSecrets")
             .field("password", &redacted(&self.password))
