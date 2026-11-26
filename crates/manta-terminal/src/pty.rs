@@ -143,7 +143,8 @@ pub struct PtySession {
 impl PtySession {
     /// Spawns `spec` on a new `cols` x `rows` PTY.
     ///
-    /// The child inherits this process's environment, overlaid with `TERM=xterm-256color`,
+    /// The child inherits this process's environment minus every `MANTA_*` variable (stale
+    /// session values must not leak into the agent), overlaid with `TERM=xterm-256color`,
     /// `COLORTERM=truecolor` and then `spec.env` (which wins).
     pub fn spawn(spec: &AgentLaunchSpec, cols: u16, rows: u16) -> Result<Self> {
         let (cols, rows) = (cols.max(1), rows.max(1));
@@ -159,6 +160,11 @@ impl PtySession {
         let mut cmd = CommandBuilder::new(&spec.program);
         cmd.args(&spec.args);
         cmd.cwd(&spec.cwd);
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("MANTA_") {
+                cmd.env_remove(&key);
+            }
+        }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         for (key, value) in &spec.env {
