@@ -175,7 +175,7 @@ mod imp {
             let e = resp
                 .error
                 .ok_or("bridge returned ok:false without an error")?;
-            return Err(e.message);
+            return Err(error_message(&e.code, e.message));
         }
         let data = resp.data.unwrap_or(Value::Null);
         if opts.json {
@@ -193,6 +193,18 @@ mod imp {
             _ => {}
         }
         Ok(0)
+    }
+
+    /// The bridge's error message, plus what to do about it when the agent cannot fix it alone.
+    fn error_message(code: &str, message: String) -> String {
+        let hint = match code {
+            "ssh_host_key_unknown" => "open Manta and trust the host key for this connection",
+            "ssh_host_key_mismatch" => {
+                "the server's host key does not match the recorded one — verify it with your administrator"
+            }
+            _ => return message,
+        };
+        format!("{message}\nhint: {hint}")
     }
 
     fn human<T: serde::de::DeserializeOwned>(
@@ -253,5 +265,24 @@ mod imp {
             writeln!(err, "manta: {m}").map_err(|e| e.to_string())?;
         }
         Ok(code)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::error_message;
+
+        #[test]
+        fn ssh_host_key_errors_carry_a_hint() {
+            assert_eq!(
+                error_message("ssh_host_key_unknown", "unknown SSH host key".into()),
+                "unknown SSH host key\nhint: open Manta and trust the host key for this connection"
+            );
+            assert_eq!(
+                error_message("ssh_host_key_mismatch", "MISMATCH".into()),
+                "MISMATCH\nhint: the server's host key does not match the recorded one — verify it \
+                 with your administrator"
+            );
+            assert_eq!(error_message("driver", "boom".into()), "boom");
+        }
     }
 }

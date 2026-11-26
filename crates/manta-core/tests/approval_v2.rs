@@ -261,3 +261,35 @@ async fn wait_for_decision_returns_executing_state() {
         ApprovalState::Executing { .. }
     ));
 }
+
+#[tokio::test(start_paused = true)]
+async fn waiting_since_is_set_by_first_waiter_and_cleared_by_last() {
+    let m = mgr();
+    let id = m.submit(req("s", "x")).await;
+    assert_eq!(m.get(&id).await.unwrap().waiting_since_ms, None);
+
+    let (m1, id1) = (m.clone(), id.clone());
+    let first =
+        tokio::spawn(async move { m1.wait_until_terminal(&id1, Duration::from_secs(90)).await });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let since = m.get(&id).await.unwrap().waiting_since_ms;
+    assert!(since.is_some());
+
+    // A second concurrent waiter keeps the original start.
+    let (m2, id2) = (m.clone(), id.clone());
+    let second =
+        tokio::spawn(async move { m2.wait_until_terminal(&id2, Duration::from_secs(90)).await });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let rec = m.get(&id).await.unwrap();
+    assert_eq!(rec.active_waiters, 2);
+    assert_eq!(rec.waiting_since_ms, since);
+
+    first.abort();
+    let _ = first.await;
+    assert_eq!(m.get(&id).await.unwrap().waiting_since_ms, since);
+    second.abort();
+    let _ = second.await;
+    let rec = m.get(&id).await.unwrap();
+    assert_eq!(rec.active_waiters, 0);
+    assert_eq!(rec.waiting_since_ms, None);
+}

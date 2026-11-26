@@ -1,7 +1,11 @@
 //! Center pane: the active worktree's tab strip with the `+ Query` button and the `+ AI Agent`
 //! dropdown, and its panes laid out by the split tree. Agent tabs host a terminal, Table and
 //! Schema tabs a [`TableView`](crate::views::tabular_grid::TableView), Query tabs a
-//! [`QueryView`](crate::views::query_editor::QueryView).
+//! [`QueryView`](crate::views::query_editor::QueryView), Result tabs a
+//! [`ResultGrid`](crate::views::result_grid::ResultGrid).
+//!
+//! Approval cards dock under their agent's pane while it is visible; the others open the
+//! approval drawer on the right, which also holds the session history.
 
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -19,6 +23,34 @@ use super::Shell;
 use crate::theme::{
     BORDER, CANVAS, ERROR, ROW_HOVER, ROW_SELECTED, SIDEBAR, TEXT_MUTED, empty_state,
 };
+use crate::views::approval_drawer::{self, ApprovalCard};
+
+/// Agent sessions whose tab is visible in the worktree's layout.
+fn visible_sessions(worktree: &WorktreeState) -> Vec<&str> {
+    let leaves = worktree.split_root.leaves();
+    worktree
+        .tabs
+        .iter()
+        .filter(|t| leaves.contains(&t.id))
+        .filter_map(|t| match &t.kind {
+            TabKind::Agent { agent_session_id } => Some(agent_session_id.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Card views of the worktree's approvals for which `keep(agent_session_id)` holds.
+fn card_views(
+    shell: &Shell,
+    worktree: &WorktreeState,
+    keep: impl Fn(&str) -> bool,
+) -> Vec<Entity<ApprovalCard>> {
+    worktree
+        .cards()
+        .filter(|r| keep(&r.request.agent_session_id))
+        .filter_map(|r| shell.cards.get(&r.request.id).map(|(card, _)| card.clone()))
+        .collect()
+}
 
 pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
     let pane = div().size_full().flex().flex_col().bg(rgb(CANVAS));
@@ -54,6 +86,33 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
     } else {
         layout(shell, key, worktree, &worktree.split_root, cx)
     };
+    let docked = visible_sessions(worktree);
+    let undocked = card_views(shell, worktree, |s| !docked.contains(&s));
+    let drawer = (!undocked.is_empty() || shell.drawer_open).then(|| {
+        let flashing: Vec<&str> = worktree
+            .finished_cards
+            .iter()
+            .map(|c| c.record.request.id.as_str())
+            .collect();
+        let history = worktree
+            .session_history
+            .iter()
+            .filter(|h| {
+                h.approval_id
+                    .as_deref()
+                    .is_none_or(|id| !flashing.contains(&id))
+            })
+            .collect();
+        approval_drawer::drawer(
+            undocked,
+            history,
+            shell.history_open,
+            cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.history_open = !this.history_open;
+                cx.notify();
+            }),
+        )
+    });
     pane.child(tab_strip(shell, key, worktree, cx))
         .when_some(shell.agent_error.clone(), |d, err| {
             d.child(
@@ -67,7 +126,14 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
                     .child(err),
             )
         })
-        .child(div().flex_1().min_h_0().child(body))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .child(div().flex_1().min_w_0().h_full().child(body))
+                .children(drawer),
+        )
 }
 
 fn tab_label(shell: &Shell, tab: &TabState) -> String {
@@ -149,6 +215,20 @@ fn tab_strip(
                 .items_center()
                 .gap_1()
                 .px_2()
+                .child(
+                    Button::new("toggle-approvals")
+                        .label(match worktree.pending_count() {
+                            0 => "Approvals".to_string(),
+                            n => format!("Approvals ({n})"),
+                        })
+                        .small()
+                        .ghost()
+                        .selected(shell.drawer_open)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.drawer_open = !this.drawer_open;
+                            cx.notify();
+                        })),
+                )
                 .child(
                     Button::new("add-query")
                         .label("+ Query")
@@ -280,10 +360,33 @@ fn pane(
         return div().into_any_element();
     };
     let content = match &tab.kind {
-        TabKind::Agent { agent_session_id } => match shell.agents.get(agent_session_id) {
-            Some(agent) => agent.render().into_any_element(),
-            None => empty_state("This agent is no longer running").into_any_element(),
-        },
+        TabKind::Agent { agent_session_id } => {
+            let agent = match shell.agents.get(agent_session_id) {
+                Some(agent) => agent.render().into_any_element(),
+                None => empty_state("This agent is no longer running").into_any_element(),
+            };
+            let cards = card_views(shell, worktree, |s| s == agent_session_id);
+            if cards.is_empty() {
+                agent
+            } else {
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(div().flex_1().min_h_0().child(agent))
+                    .child(
+                        approval_drawer::card_stack(
+                            SharedString::from(format!("docked-cards-{}", id.0)),
+                            cards,
+                        )
+                        .flex_none()
+                        .max_h(relative(0.6))
+                        .border_t_1()
+                        .border_color(rgb(BORDER)),
+                    )
+                    .into_any_element()
+            }
+        }
         TabKind::Table { .. } | TabKind::Schema { .. } => {
             match shell.tables.get(&(key.clone(), id)) {
                 Some(view) => view.clone().into_any_element(),
@@ -294,11 +397,10 @@ fn pane(
             Some((view, _)) => view.clone().into_any_element(),
             None => empty_state("Loading…").into_any_element(),
         },
-        _ => empty_state(format!(
-            "{} — this tab type is not available yet",
-            tab.title
-        ))
-        .into_any_element(),
+        TabKind::Result { .. } => match shell.results.get(&(key.clone(), id)) {
+            Some(view) => view.clone().into_any_element(),
+            None => empty_state("Loading…").into_any_element(),
+        },
     };
     let active = worktree.active_tab == Some(id) && worktree.split_root.leaves().len() > 1;
     let target = key.clone();

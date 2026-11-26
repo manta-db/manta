@@ -52,8 +52,9 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
                     let key = WorktreeKey::new(id.clone(), db.clone());
                     let selected = active == Some(&key);
                     let expanded = selected && !shell.collapsed.contains(&key);
+                    let badge = shell.state.badge_count(&key);
                     div()
-                        .child(database_row(&key, selected, expanded, cx))
+                        .child(database_row(&key, selected, expanded, badge, cx))
                         .child(live_agents(shell, &key, cx))
                         .when(expanded, |d| d.child(object_tree(shell, &key, cx)))
                 }))
@@ -68,6 +69,7 @@ fn database_row(
     key: &WorktreeKey,
     selected: bool,
     expanded: bool,
+    pending_approvals: usize,
     cx: &Context<Shell>,
 ) -> Stateful<Div> {
     let target = key.clone();
@@ -90,7 +92,25 @@ fn database_row(
                 .text_color(rgb(TEXT_MUTED))
                 .child(if expanded { "▾" } else { "▸" }),
         )
-        .child(div().truncate().child(key.database.clone()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(key.database.clone()),
+        )
+        .when(pending_approvals > 0, |d| {
+            d.child(approval_badge(pending_approvals))
+        })
+}
+
+/// `⚠ N`: approvals waiting in a database (or connection) that is not on screen.
+pub fn approval_badge(count: usize) -> Div {
+    div()
+        .flex_none()
+        .text_xs()
+        .text_color(rgb(WARNING))
+        .child(format!("⚠ {count}"))
 }
 
 /// The database's running agents; clicking one selects the database, shows its tab and

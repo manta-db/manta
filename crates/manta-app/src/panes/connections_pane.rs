@@ -27,7 +27,8 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
             .overflow_y_scroll()
             .children(list.iter().map(|conn| {
                 let selected = shell.state.selected_connection() == Some(conn.id.as_str());
-                row(conn, selected, cx)
+                let badge = shell.state.connection_badge_count(&conn.id);
+                row(conn, selected, badge, cx)
             }))
             .into_any_element(),
     };
@@ -54,7 +55,12 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
         )
 }
 
-fn row(conn: &ConnectionConfig, selected: bool, cx: &Context<Shell>) -> Stateful<Div> {
+fn row(
+    conn: &ConnectionConfig,
+    selected: bool,
+    pending_approvals: usize,
+    cx: &Context<Shell>,
+) -> Stateful<Div> {
     let id = conn.id.clone();
     let (label, color) = env_badge(conn.env_tag);
     div()
@@ -71,7 +77,17 @@ fn row(conn: &ConnectionConfig, selected: bool, cx: &Context<Shell>) -> Stateful
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.select_connection(id.clone(), cx);
         }))
-        .child(div().text_sm().truncate().child(conn.name.clone()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .truncate()
+                .child(conn.name.clone()),
+        )
+        .when(pending_approvals > 0, |d| {
+            d.child(super::worktree_pane::approval_badge(pending_approvals))
+        })
         .child(
             div()
                 .flex_none()

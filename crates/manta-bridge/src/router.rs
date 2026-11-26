@@ -38,6 +38,8 @@ fn map_error(e: &MantaError) -> (&'static str, String) {
         MantaError::QueryRejected(_) => ("query_rejected", e.to_string()),
         MantaError::SessionSwitchBlocked(_) => ("session_switch_blocked", e.to_string()),
         MantaError::ReadOnlyBlocked(_) => ("read_only_blocked", e.to_string()),
+        MantaError::SshHostKeyUnknown { .. } => ("ssh_host_key_unknown", e.to_string()),
+        MantaError::SshHostKeyMismatch { .. } => ("ssh_host_key_mismatch", e.to_string()),
         // Same body for unknown ids and ids owned by other sessions: no existence oracle.
         MantaError::ApprovalNotFound(_) => ("approval_not_found", NOT_FOUND_MESSAGE.to_string()),
         MantaError::Unsupported(_) | MantaError::ApprovalNotPending(_) => {

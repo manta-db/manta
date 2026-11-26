@@ -5,6 +5,7 @@ mod workspace_pane;
 mod worktree_pane;
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
@@ -13,19 +14,25 @@ use gpui_kit::*;
 use manta_app::agent::{AgentLaunchRequest, launch_agent, manta_cli_present};
 use manta_app::explorer::{LoadError, Loadable, SchemaGroup, group_objects};
 use manta_app::query::completion_names;
-use manta_app::state::{SplitAxis, TabId, TabKind, WorkspaceState};
+use manta_app::state::{SplitAxis, TabId, TabKind, WorkspaceState, notification_body, now_ms};
 use manta_core::agent::{AgentKind, AgentLaunchSpec};
-use manta_core::connection::{ConnectionConfig, WorktreeKey};
+use manta_core::approval::{ApprovalEvent, ApprovalRecord};
+use manta_core::connection::{AccessMode, ConnectionConfig, WorktreeKey};
 use manta_core::driver::DriverProvider as _;
+use manta_core::ipc::UiEvent;
 use manta_terminal::pty::PtySession;
 use manta_terminal::view::TerminalView;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
 
 use crate::Services;
 use crate::theme::{BORDER, CANVAS, ERROR, TEXT};
 use crate::views::agent_tab::{AgentStatus, AgentTab};
+use crate::views::approval_drawer::{ApprovalCard, DismissCard};
 use crate::views::connection_form::{ConnectionFormView, FormEvent};
 use crate::views::query_editor::{DraftChanged, QueryView};
+use crate::views::result_grid::ResultGrid;
 use crate::views::tabular_grid::TableView;
 
 /// Size of a new agent PTY until the terminal view lays out and resizes it.
@@ -63,15 +70,30 @@ pub struct Shell {
     tables: HashMap<(WorktreeKey, TabId), Entity<TableView>>,
     /// Views of Query tabs, with the subscription that stores their drafts.
     queries: HashMap<(WorktreeKey, TabId), (Entity<QueryView>, Subscription)>,
+    /// Views of Result tabs (`manta query --open-tab`).
+    results: HashMap<(WorktreeKey, TabId), Entity<ResultGrid>>,
+    /// Approval card views by approval id, with the subscription that dismisses them.
+    cards: HashMap<String, (Entity<ApprovalCard>, Subscription)>,
+    /// The approval drawer was opened by hand (it also opens by itself for undocked cards).
+    drawer_open: bool,
+    /// The session history in the drawer is unfolded.
+    history_open: bool,
     agent_menu: AgentMenu,
     /// Why the last agent launch failed, shown above the workspace.
     agent_error: Option<String>,
     services: Services,
+    /// Bridge event forwarding and the once-a-second card refresh.
+    _tasks: Vec<Task<()>>,
 }
 
 impl Shell {
-    pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(mut services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let custom = cx.new(|cx| InputState::new(window, cx).placeholder("aider --model sonnet"));
+        let ui_events = services
+            .bridge
+            .as_mut()
+            .ok()
+            .and_then(|bridge| bridge.ui_events.take());
         let mut shell = Self {
             state: WorkspaceState::default(),
             connections: Loadable::Loading,
@@ -83,6 +105,10 @@ impl Shell {
             agents: HashMap::new(),
             tables: HashMap::new(),
             queries: HashMap::new(),
+            results: HashMap::new(),
+            cards: HashMap::new(),
+            drawer_open: false,
+            history_open: false,
             agent_menu: AgentMenu {
                 open: false,
                 split: false,
@@ -91,9 +117,210 @@ impl Shell {
             },
             agent_error: None,
             services,
+            _tasks: Vec::new(),
         };
         shell.reload_connections(cx);
+        shell.start_bridge_wiring(ui_events, window, cx);
         shell
+    }
+
+    /// Forwards the bridge's UI events and the approval events into the workspace, seeds the
+    /// cards from the approvals already pending, and refreshes the cards every second (wait
+    /// and TTL countdowns, finished cards leaving).
+    fn start_bridge_wiring(
+        &mut self,
+        ui_events: Option<UnboundedReceiver<UiEvent>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(mut rx) = ui_events {
+            self._tasks.push(cx.spawn_in(window, async move |this, cx| {
+                while let Some(event) = rx.recv().await {
+                    if this
+                        .update(cx, |shell, cx| {
+                            shell.state.apply_ui_event(event);
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
+        }
+
+        let approvals = self.services.approvals.clone();
+        let mut rx = approvals.subscribe();
+        self._tasks.push(cx.spawn_in(window, async move |this, cx| {
+            let seed = approvals.all_pending().await;
+            if this
+                .update(cx, |shell, cx| shell.resync_approvals(seed, cx))
+                .is_err()
+            {
+                return;
+            }
+            loop {
+                let applied = match rx.recv().await {
+                    Ok(ApprovalEvent::Changed(record)) => this
+                        .update_in(cx, |shell, window, cx| {
+                            shell.on_approval_changed(record, window, cx)
+                        }),
+                    Err(RecvError::Lagged(_)) => {
+                        let pending = approvals.all_pending().await;
+                        this.update(cx, |shell, cx| shell.resync_approvals(pending, cx))
+                    }
+                    Err(RecvError::Closed) => break,
+                };
+                if applied.is_err() {
+                    break;
+                }
+            }
+        }));
+
+        self._tasks.push(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this.update(cx, |shell, cx| shell.tick(cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn resync_approvals(&mut self, pending: Vec<ApprovalRecord>, cx: &mut Context<Self>) {
+        for record in &pending {
+            if let Some((card, _)) = self.cards.get(&record.request.id) {
+                let record = record.clone();
+                card.update(cx, |card, cx| card.set_record(record, cx));
+            }
+        }
+        self.state.resync_approvals(pending);
+        self.drop_stale_cards();
+        cx.notify();
+    }
+
+    /// Applies one approval change; a new pending approval raises an OS notification while
+    /// the window is in the background.
+    fn on_approval_changed(
+        &mut self,
+        record: ApprovalRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((card, _)) = self.cards.get(&record.request.id) {
+            let record = record.clone();
+            card.update(cx, |card, cx| card.set_record(record, cx));
+        }
+        let new = self
+            .state
+            .apply_approval_event(ApprovalEvent::Changed(record.clone()), now_ms());
+        if new && !window.is_window_active() {
+            self.notify_os(&record);
+        }
+        self.drop_stale_cards();
+        cx.notify();
+    }
+
+    /// Shows an OS notification without the SQL (see [`notification_body`]); failures are
+    /// only logged.
+    fn notify_os(&self, record: &ApprovalRecord) {
+        let conn = &record.request.worktree.connection_id;
+        let name = self
+            .connection(conn)
+            .map_or(conn.as_str(), |c| c.name.as_str());
+        let body = notification_body(record, name);
+        self.services.runtime.spawn_blocking(move || {
+            if let Err(err) = notify_rust::Notification::new()
+                .appname("Manta")
+                .summary("Manta: write approval needed")
+                .body(&body)
+                .show()
+            {
+                log::debug!("approval notification failed: {err}");
+            }
+        });
+    }
+
+    /// Once a second while cards are on screen: lets finished cards go and redraws the
+    /// countdowns.
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let pruned = self.state.prune_finished(now_ms());
+        if pruned {
+            self.drop_stale_cards();
+        }
+        if pruned || !self.cards.is_empty() {
+            for (card, _) in self.cards.values() {
+                card.update(cx, |_, cx| cx.notify());
+            }
+            cx.notify();
+        }
+    }
+
+    /// Drops the views of cards no longer on screen in any worktree.
+    fn drop_stale_cards(&mut self) {
+        let live: HashSet<&str> = self
+            .state
+            .all_cards()
+            .map(|r| r.request.id.as_str())
+            .collect();
+        self.cards.retain(|id, _| live.contains(id.as_str()));
+    }
+
+    /// Creates the views of the active worktree's cards that have none yet.
+    fn ensure_cards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.state.active_worktree_key().cloned() else {
+            return;
+        };
+        let access = self
+            .connection(&key.connection_id)
+            .map_or(AccessMode::ApprovalRequired, |c| c.access_mode);
+        let missing: Vec<ApprovalRecord> = self
+            .state
+            .worktree(&key)
+            .into_iter()
+            .flat_map(|wt| wt.cards())
+            .filter(|r| !self.cards.contains_key(&r.request.id))
+            .cloned()
+            .collect();
+        for record in missing {
+            let id = record.request.id.clone();
+            let (approvals, runtime) = (
+                self.services.approvals.clone(),
+                self.services.runtime.clone(),
+            );
+            let card =
+                cx.new(|cx| ApprovalCard::new(record, access, approvals, runtime, window, cx));
+            let target = key.clone();
+            let dismissed = {
+                let id = id.clone();
+                cx.subscribe(&card, move |shell, _, _: &DismissCard, cx| {
+                    shell.state.worktree_mut(&target).dismiss_card(&id);
+                    shell.drop_stale_cards();
+                    cx.notify();
+                })
+            };
+            self.cards.insert(id, (card, dismissed));
+        }
+    }
+
+    /// Creates the views of the active worktree's Result tabs that have none yet.
+    fn ensure_result_views(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.state.active_worktree_key().cloned() else {
+            return;
+        };
+        let Some(worktree) = self.state.worktree(&key) else {
+            return;
+        };
+        let missing: Vec<(TabId, manta_core::driver::QueryResult)> = worktree
+            .results
+            .iter()
+            .filter(|(id, _)| !self.results.contains_key(&(key.clone(), **id)))
+            .map(|(id, result)| (*id, result.clone()))
+            .collect();
+        for (id, result) in missing {
+            let view = cx.new(|_| ResultGrid::new(result));
+            self.results.insert((key.clone(), id), view);
+        }
     }
 
     fn connection(&self, id: &str) -> Option<&ConnectionConfig> {
@@ -414,19 +641,7 @@ impl Shell {
     /// Shows `object` (a driver object reference) of the active database in its Table tab,
     /// opening one unless it is already open.
     fn open_object(&mut self, key: &WorktreeKey, object: String, cx: &mut Context<Self>) {
-        let worktree = self.state.worktree_mut(key);
-        let open = worktree.tabs.iter().find_map(|t| match &t.kind {
-            TabKind::Table { object: o } if *o == object => Some(t.id),
-            _ => None,
-        });
-        match open {
-            Some(id) => {
-                worktree.activate_tab(id);
-            }
-            None => {
-                worktree.open_tab(TabKind::Table { object });
-            }
-        }
+        self.state.worktree_mut(key).open_object(object);
         cx.notify();
     }
 
@@ -528,6 +743,7 @@ impl Shell {
         // Dropping a table or query view cancels its running fetch or query.
         self.tables.remove(&(key.clone(), tab));
         self.queries.remove(&(key.clone(), tab));
+        self.results.remove(&(key.clone(), tab));
         if let Some(session_id) = self.state.worktree_mut(key).close_tab(tab)
             && let Some(agent) = self.agents.remove(&session_id)
         {
@@ -594,6 +810,8 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_table_views(window, cx);
         self.ensure_query_views(window, cx);
+        self.ensure_result_views(cx);
+        self.ensure_cards(window, cx);
         let bridge_error = self.services.bridge.as_ref().err().cloned();
         let center = match &self.form {
             Some((form, _)) => form.clone().into_any_element(),

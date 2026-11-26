@@ -124,6 +124,8 @@ pub struct ApprovalRecord {
     pub state: ApprovalState,
     pub expires_at_ms: u64,
     pub active_waiters: u32,
+    /// When `active_waiters` last went from 0 to 1; `None` while nobody waits.
+    pub waiting_since_ms: Option<u64>,
 }
 
 /// Live notification emitted whenever a record changes (state or waiter count).
@@ -175,6 +177,9 @@ impl Drop for WaiterGuard {
         let mut map = self.inner.lock();
         if let Some(entry) = map.get_mut(&self.id) {
             entry.record.active_waiters = entry.record.active_waiters.saturating_sub(1);
+            if entry.record.active_waiters == 0 {
+                entry.record.waiting_since_ms = None;
+            }
             self.inner.publish(entry);
         }
     }
@@ -224,6 +229,7 @@ impl ApprovalManager {
                 state: ApprovalState::Pending,
                 expires_at_ms: now_ms().saturating_add(ttl.as_millis() as u64),
                 active_waiters: 0,
+                waiting_since_ms: None,
             };
             let (tx, _) = watch::channel(record.clone());
             let entry = Entry { record, tx };
@@ -281,6 +287,9 @@ impl ApprovalManager {
                 .get_mut(id)
                 .ok_or_else(|| MantaError::ApprovalNotFound(id.to_string()))?;
             entry.record.active_waiters += 1;
+            if entry.record.active_waiters == 1 {
+                entry.record.waiting_since_ms = Some(now_ms());
+            }
             self.inner.publish(entry);
             (
                 entry.tx.subscribe(),

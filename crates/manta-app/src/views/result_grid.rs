@@ -1,0 +1,58 @@
+//! A read-only, virtualized grid of one [`QueryResult`]: the body of a Result tab opened by
+//! `manta query --open-tab`, and the `--preview` table on an approval card.
+
+use std::ops::Range;
+
+use gpui_kit::*;
+use manta_core::driver::QueryResult;
+
+use crate::theme::empty_state;
+use crate::views::data_grid::{self, column_widths};
+
+pub struct ResultGrid {
+    result: QueryResult,
+    widths: Vec<Pixels>,
+    list_scroll: UniformListScrollHandle,
+    h_scroll: ScrollHandle,
+}
+
+impl ResultGrid {
+    pub fn new(result: QueryResult) -> Self {
+        Self {
+            widths: column_widths(&result),
+            result,
+            list_scroll: UniformListScrollHandle::new(),
+            h_scroll: ScrollHandle::new(),
+        }
+    }
+}
+
+impl Render for ResultGrid {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.result.columns.is_empty() {
+            return empty_state("No columns").into_any_element();
+        }
+        let header = data_grid::header_row(
+            self.result
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(c, column)| data_grid::header_cell(c, self.widths[c], &column.name)),
+        );
+        let rows = uniform_list(
+            "result-rows",
+            self.result.rows.len(),
+            cx.processor(|this, range: Range<usize>, _window, _cx| {
+                data_grid::read_only_rows(&this.result, &this.widths, range)
+            }),
+        );
+        data_grid::frame(
+            header,
+            rows,
+            &self.widths,
+            &self.list_scroll,
+            &self.h_scroll,
+        )
+        .into_any_element()
+    }
+}

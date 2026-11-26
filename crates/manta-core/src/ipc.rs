@@ -50,7 +50,8 @@ pub enum BridgeMethod {
 }
 
 /// Error body. Codes: `auth`, `query_rejected`, `session_switch_blocked`, `read_only_blocked`,
-/// `approval_not_found`, `driver`, `bad_request`.
+/// `approval_not_found`, `ssh_host_key_unknown`, `ssh_host_key_mismatch`, `driver`,
+/// `bad_request`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BridgeError {
     pub code: String,

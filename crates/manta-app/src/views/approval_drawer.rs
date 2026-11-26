@@ -1,0 +1,498 @@
+//! Approval Review Drawer: one card per approval an agent requested with `manta mutate`
+//! (agent, reason, highlighted SQL, `--preview` rows, the agent's wait state and the TTL), with
+//! Approve & Run, Edit & Run and Reject. Cards dock under the requesting agent's pane when it
+//! is visible, otherwise they sit in the drawer on the right of the workspace, above the
+//! session history.
+//!
+//! The card only records the decision through [`ApprovalManager::decide`]; the bridge runs the
+//! approved statement (and re-checks an edited one against the policy).
+
+use gpui_kit::component::Disableable as _;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use manta_app::state::{HistoryEntry, card_status, expiry_text, now_ms, statement_kind_label};
+use manta_core::MantaError;
+use manta_core::approval::{ApprovalDecision, ApprovalManager, ApprovalRecord, ApprovalState};
+use manta_core::connection::AccessMode;
+use manta_core::policy::{ExecutionIntent, check_execution};
+use tokio::runtime::Handle;
+
+use crate::theme::{
+    AGENT_RUNNING, BORDER, CANVAS, ERROR, ROW_HOVER, SIDEBAR, TEXT_MUTED, WARNING, pane_header,
+};
+use crate::views::result_grid::ResultGrid;
+
+/// Width of the drawer on the right of the workspace.
+pub const DRAWER_WIDTH: f32 = 380.;
+
+/// The user dismissed a finished (expired) card.
+pub struct DismissCard;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    View,
+    /// Edit & Run: the SQL is editable until it is run or the edit is cancelled.
+    Edit,
+    /// Reject: the optional note is being typed.
+    Reject,
+}
+
+enum Message {
+    Error(String),
+    Info(String),
+}
+
+pub struct ApprovalCard {
+    record: ApprovalRecord,
+    /// The connection's access mode, for pre-checking an edited statement.
+    access: AccessMode,
+    editor: Entity<EditorState>,
+    note: Entity<InputState>,
+    preview: Option<Entity<ResultGrid>>,
+    mode: Mode,
+    /// A decision was sent; buttons stay disabled so a double click cannot decide twice.
+    busy: bool,
+    message: Option<Message>,
+    approvals: ApprovalManager,
+    runtime: Handle,
+}
+
+impl EventEmitter<DismissCard> for ApprovalCard {}
+
+impl ApprovalCard {
+    pub fn new(
+        record: ApprovalRecord,
+        access: AccessMode,
+        approvals: ApprovalManager,
+        runtime: Handle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let statement = record.request.statement.clone();
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("sql")
+                .default_value(statement)
+        });
+        let note =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Note for the agent (optional)"));
+        let preview = record
+            .request
+            .preview
+            .as_ref()
+            .map(|p| cx.new(|_| ResultGrid::new(p.result.clone())));
+        Self {
+            record,
+            access,
+            editor,
+            note,
+            preview,
+            mode: Mode::View,
+            busy: false,
+            message: None,
+            approvals,
+            runtime,
+        }
+    }
+
+    /// Takes the latest state of the approval (decision, waiters, outcome).
+    pub fn set_record(&mut self, record: ApprovalRecord, cx: &mut Context<Self>) {
+        if record.state != ApprovalState::Pending {
+            self.mode = Mode::View;
+        }
+        self.record = record;
+        cx.notify();
+    }
+
+    fn pending(&self) -> bool {
+        self.record.state == ApprovalState::Pending
+    }
+
+    fn set_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || !self.pending() {
+            return;
+        }
+        self.message = None;
+        if self.mode == Mode::Edit && mode != Mode::Edit {
+            let original = self.record.request.statement.clone();
+            self.editor
+                .update(cx, |editor, cx| editor.set_value(original, window, cx));
+        }
+        self.mode = mode;
+        match mode {
+            Mode::Edit => self.editor.update(cx, |e, cx| e.focus(window, cx)),
+            Mode::Reject => self.note.update(cx, |n, cx| n.focus(window, cx)),
+            Mode::View => {}
+        }
+        cx.notify();
+    }
+
+    /// Edit & Run: refuses statements the policy would block before asking the bridge.
+    fn run_edited(&mut self, cx: &mut Context<Self>) {
+        let statement = self.editor.read(cx).value().trim().to_string();
+        if statement.is_empty() {
+            self.message = Some(Message::Error("The statement is empty".into()));
+            cx.notify();
+            return;
+        }
+        let engine = self.record.request.engine;
+        if let Err(err) = check_execution(engine, self.access, ExecutionIntent::Mutate, &statement)
+        {
+            self.message = Some(Message::Error(err.to_string()));
+            cx.notify();
+            return;
+        }
+        self.decide(ApprovalDecision::EditAndApprove { statement }, cx);
+    }
+
+    fn reject(&mut self, cx: &mut Context<Self>) {
+        let note = self.note.read(cx).value().trim().to_string();
+        let note = (!note.is_empty()).then_some(note);
+        self.decide(ApprovalDecision::Reject { note }, cx);
+    }
+
+    /// Sends the decision once. A card decided elsewhere first (or whose session closed) gets a
+    /// soft notice; the approval events bring the new state either way.
+    fn decide(&mut self, decision: ApprovalDecision, cx: &mut Context<Self>) {
+        if self.busy || !self.pending() {
+            return;
+        }
+        self.busy = true;
+        self.message = None;
+        let approvals = self.approvals.clone();
+        let id = self.record.request.id.clone();
+        let job = self
+            .runtime
+            .spawn(async move { approvals.decide(&id, decision).await });
+        cx.spawn(async move |this, cx| {
+            let outcome = job.await;
+            this.update(cx, |card, cx| {
+                match outcome {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(
+                        MantaError::ApprovalNotPending(_) | MantaError::ApprovalNotFound(_),
+                    )) => {
+                        card.message = Some(Message::Info(
+                            "This approval was already decided or its agent session closed".into(),
+                        ));
+                    }
+                    Ok(Err(err)) => {
+                        card.busy = false;
+                        card.message = Some(Message::Error(err.to_string()));
+                    }
+                    Err(err) => {
+                        card.busy = false;
+                        card.message =
+                            Some(Message::Error(format!("background task failed: {err}")));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn header(&self, cx: &mut Context<Self>) -> Div {
+        let r = &self.record;
+        let right = match &r.state {
+            ApprovalState::Pending => div()
+                .flex_none()
+                .text_xs()
+                .text_color(rgb(TEXT_MUTED))
+                .child(expiry_text(r, now_ms()))
+                .into_any_element(),
+            state if state.is_terminal() => div()
+                .id("dismiss-card")
+                .flex_none()
+                .px_1()
+                .rounded_sm()
+                .text_color(rgb(TEXT_MUTED))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(ROW_HOVER)))
+                .child("×")
+                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(DismissCard)))
+                .into_any_element(),
+            _ => div().into_any_element(),
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().text_sm().child(r.request.agent_name.clone()))
+            .child(
+                div()
+                    .flex_none()
+                    .px_1p5()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(WARNING))
+                    .text_xs()
+                    .text_color(rgb(WARNING))
+                    .child(statement_kind_label(r.request.statement_kind)),
+            )
+            .child(div().flex_1())
+            .child(right)
+    }
+
+    fn actions(&self, cx: &mut Context<Self>) -> Div {
+        let row = div().flex().flex_wrap().items_center().gap_2();
+        match self.mode {
+            Mode::View => row
+                .child(
+                    Button::new("approve")
+                        .label("Approve & Run")
+                        .small()
+                        .primary()
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.decide(ApprovalDecision::Approve, cx)
+                        })),
+                )
+                .child(
+                    Button::new("edit")
+                        .label("Edit & Run")
+                        .small()
+                        .outline()
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.set_mode(Mode::Edit, window, cx)
+                        })),
+                )
+                .child(
+                    Button::new("reject")
+                        .label("Reject")
+                        .small()
+                        .ghost()
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.set_mode(Mode::Reject, window, cx)
+                        })),
+                ),
+            Mode::Edit => row
+                .child(
+                    Button::new("run-edited")
+                        .label("Run edited statement")
+                        .small()
+                        .primary()
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_edited(cx))),
+                )
+                .child(cancel_button(self.busy, cx)),
+            Mode::Reject => row
+                .child(
+                    div()
+                        .w_full()
+                        .child(Input::new(&self.note).small().disabled(self.busy)),
+                )
+                .child(
+                    Button::new("confirm-reject")
+                        .label("Reject")
+                        .small()
+                        .danger()
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reject(cx))),
+                )
+                .child(cancel_button(self.busy, cx)),
+        }
+    }
+}
+
+fn cancel_button(busy: bool, cx: &mut Context<ApprovalCard>) -> Button {
+    Button::new("cancel-mode")
+        .label("Cancel")
+        .small()
+        .ghost()
+        .disabled(busy)
+        .on_click(
+            cx.listener(|this, _: &ClickEvent, window, cx| this.set_mode(Mode::View, window, cx)),
+        )
+}
+
+fn status_color(record: &ApprovalRecord) -> u32 {
+    match &record.state {
+        ApprovalState::Pending if record.active_waiters > 0 => WARNING,
+        ApprovalState::Executed { .. } => AGENT_RUNNING,
+        ApprovalState::Failed { .. } | ApprovalState::Rejected { .. } => ERROR,
+        _ => TEXT_MUTED,
+    }
+}
+
+impl Render for ApprovalCard {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let r = &self.record;
+        let pending = self.pending();
+        let expired = r.state == ApprovalState::Expired;
+        let status = card_status(r, now_ms());
+        let color = status_color(r);
+        let preview = r.request.preview.as_ref().map(|p| p.query.clone());
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(if pending { WARNING } else { BORDER }))
+            .bg(rgb(SIDEBAR))
+            .when(expired, |d| d.opacity(0.5))
+            .child(self.header(cx))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child(r.request.reason.clone()),
+            )
+            .child(
+                div()
+                    .border_1()
+                    .border_color(rgb(if self.mode == Mode::Edit {
+                        WARNING
+                    } else {
+                        BORDER
+                    }))
+                    .bg(rgb(CANVAS))
+                    .child(
+                        Editor::new(&self.editor)
+                            .bordered(false)
+                            .readonly(self.mode != Mode::Edit || self.busy)
+                            .h(px(96.)),
+                    ),
+            )
+            .when_some(preview, |d, query| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(TEXT_MUTED))
+                        .truncate()
+                        .child(format!("Preview: {query}")),
+                )
+            })
+            .when_some(self.preview.clone(), |d, grid| {
+                d.child(
+                    div()
+                        .h(px(140.))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .child(grid),
+                )
+            })
+            .child(div().text_sm().text_color(rgb(color)).child(status))
+            .when_some(self.message.as_ref(), |d, message| {
+                let (text, color) = match message {
+                    Message::Error(text) => (text.clone(), ERROR),
+                    Message::Info(text) => (text.clone(), TEXT_MUTED),
+                };
+                d.child(div().text_xs().text_color(rgb(color)).child(text))
+            })
+            .when(pending, |d| d.child(self.actions(cx)))
+    }
+}
+
+/// Cards in a scrollable column (docked under an agent pane or inside the drawer).
+pub fn card_stack(id: impl Into<ElementId>, cards: Vec<Entity<ApprovalCard>>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_2()
+        .overflow_y_scroll()
+        .children(cards)
+}
+
+/// The drawer: cards that are not docked, then the collapsible session history (newest
+/// first; entries still shown on a card are left out).
+pub fn drawer(
+    cards: Vec<Entity<ApprovalCard>>,
+    history: Vec<&HistoryEntry>,
+    history_open: bool,
+    on_toggle_history: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let toggle = div()
+        .id("toggle-history")
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_3()
+        .py_1p5()
+        .border_t_1()
+        .border_color(rgb(BORDER))
+        .text_xs()
+        .text_color(rgb(TEXT_MUTED))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(ROW_HOVER)))
+        .on_click(on_toggle_history)
+        .child(if history_open { "▾" } else { "▸" })
+        .child(format!("Session history ({})", history.len()));
+    let empty = cards.is_empty();
+    div()
+        .w(px(DRAWER_WIDTH))
+        .flex_none()
+        .h_full()
+        .flex()
+        .flex_col()
+        .bg(rgb(CANVAS))
+        .border_l_1()
+        .border_color(rgb(BORDER))
+        .child(pane_header("APPROVALS"))
+        .child(
+            card_stack("drawer-cards", cards)
+                .flex_1()
+                .min_h_0()
+                .when(empty, |d| {
+                    d.child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child("No approvals waiting"),
+                    )
+                }),
+        )
+        .child(toggle)
+        .when(history_open, |d| {
+            d.child(
+                div()
+                    .id("session-history")
+                    .max_h(px(280.))
+                    .overflow_y_scroll()
+                    .children(history.into_iter().rev().map(history_row)),
+            )
+        })
+}
+
+fn history_row(entry: &HistoryEntry) -> Div {
+    let color = if entry.outcome.starts_with('✓') || entry.outcome == "executed" {
+        AGENT_RUNNING
+    } else if entry.outcome.starts_with('✗') || entry.outcome.starts_with("failed") {
+        ERROR
+    } else {
+        TEXT_MUTED
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .px_3()
+        .py_1p5()
+        .border_t_1()
+        .border_color(rgb(BORDER))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(color))
+                .truncate()
+                .child(entry.outcome.clone()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .font_family("monospace")
+                .truncate()
+                .child(entry.statement.clone()),
+        )
+}

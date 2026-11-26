@@ -7,13 +7,34 @@
 //! Layout model: `tabs` is the worktree's tab strip; `split_root` lays out the panes and each
 //! leaf is the tab a pane currently shows. Tabs not referenced by a leaf stay open but hidden.
 //! Whenever a worktree has tabs, `active_tab` is one of the visible leaves.
+//!
+//! Bridge wiring: [`WorkspaceState::apply_ui_event`] and
+//! [`WorkspaceState::apply_approval_event`] fold the bridge's events into the model; the
+//! approval cards, their status line ([`card_status`]) and each worktree's session history
+//! live here too.
 
 use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use manta_core::approval::ApprovalRecord;
+use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalState};
+use manta_core::classifier::StatementKind;
 use manta_core::connection::{EngineKind, WorktreeKey};
-use manta_core::driver::{CellEdit, Value};
+use manta_core::driver::{CellEdit, QueryResult, Value};
+use manta_core::ipc::UiEvent;
 use manta_drivers::sql_util::{build_edit_sql, build_edit_sql_in};
+
+/// How long one `manta mutate` / `manta wait` call blocks before the agent is told to come back.
+pub const AGENT_WAIT_SECS: u64 = 90;
+/// How long a finished card shows its outcome before only the history keeps it.
+pub const RESULT_FLASH_MS: u64 = 3_000;
+
+/// Milliseconds since the Unix epoch (the clock approval timestamps use).
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 /// Identifier of a tab, unique within its worktree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -163,8 +184,35 @@ pub struct WorktreeState {
     pub active_tab: Option<TabId>,
     /// Agent sessions with an open tab in this worktree, in launch order, without duplicates.
     pub live_agents: Vec<String>,
+    /// Approval cards still waiting for a decision or running (`Pending` / `Executing`), oldest
+    /// first.
     pub pending_approvals: Vec<ApprovalRecord>,
+    /// Cards that reached a final state and still show it: briefly, or until dismissed when
+    /// expired.
+    pub finished_cards: Vec<FinishedCard>,
+    /// Writes of this worktree's agent sessions, oldest first (not kept across restarts).
+    pub session_history: Vec<HistoryEntry>,
+    /// Rows shown by each Result tab.
+    pub results: HashMap<TabId, QueryResult>,
     next_tab_id: u64,
+}
+
+/// A card whose approval reached a final state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FinishedCard {
+    pub record: ApprovalRecord,
+    pub finished_at_ms: u64,
+}
+
+/// One write of an agent session: a decided approval or an auto-approved statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryEntry {
+    /// `None` for writes that needed no approval.
+    pub approval_id: Option<String>,
+    pub agent_session_id: String,
+    /// The statement that ran (the edited one after Edit & Run).
+    pub statement: String,
+    pub outcome: String,
 }
 
 impl WorktreeState {
@@ -222,6 +270,7 @@ impl WorktreeState {
     pub fn close_tab(&mut self, id: TabId) -> Option<String> {
         let idx = self.tabs.iter().position(|t| t.id == id)?;
         let tab = self.tabs.remove(idx);
+        self.results.remove(&id);
         self.split_root.remove_leaf(id);
         if self.active_tab == Some(id) {
             self.active_tab = self.split_root.leaves().first().copied();
@@ -250,6 +299,148 @@ impl WorktreeState {
         {
             *draft = text;
         }
+    }
+
+    /// Shows `object`'s Table tab, opening one unless it is already open.
+    pub fn open_object(&mut self, object: String) -> TabId {
+        let open = self.tabs.iter().find_map(|t| match &t.kind {
+            TabKind::Table { object: o } if *o == object => Some(t.id),
+            _ => None,
+        });
+        match open {
+            Some(id) => {
+                self.activate_tab(id);
+                id
+            }
+            None => self.open_tab(TabKind::Table { object }),
+        }
+    }
+
+    /// Every card on screen: undecided and running ones, then finished ones.
+    pub fn cards(&self) -> impl Iterator<Item = &ApprovalRecord> {
+        self.pending_approvals
+            .iter()
+            .chain(self.finished_cards.iter().map(|c| &c.record))
+    }
+
+    /// Approvals still waiting for a decision.
+    pub fn pending_count(&self) -> usize {
+        self.pending_approvals
+            .iter()
+            .filter(|r| r.state == ApprovalState::Pending)
+            .count()
+    }
+
+    /// Removes a finished card early (the history keeps it).
+    pub fn dismiss_card(&mut self, approval_id: &str) {
+        self.finished_cards
+            .retain(|c| c.record.request.id != approval_id);
+    }
+
+    /// Drops finished cards shown for [`RESULT_FLASH_MS`]; expired cards stay until dismissed.
+    /// Returns whether any card went.
+    fn prune_finished(&mut self, now_ms: u64) -> bool {
+        let before = self.finished_cards.len();
+        self.finished_cards.retain(|c| {
+            c.record.state == ApprovalState::Expired
+                || now_ms.saturating_sub(c.finished_at_ms) < RESULT_FLASH_MS
+        });
+        self.finished_cards.len() != before
+    }
+
+    /// True when `agent_session_id` has needed an approval here, so its writes reach the
+    /// history through the approval events and its audit lines are duplicates.
+    fn session_uses_approvals(&self, agent_session_id: &str) -> bool {
+        self.pending_approvals
+            .iter()
+            .any(|r| r.request.agent_session_id == agent_session_id)
+            || self
+                .session_history
+                .iter()
+                .any(|h| h.approval_id.is_some() && h.agent_session_id == agent_session_id)
+    }
+
+    fn apply_audit(&mut self, agent_session_id: String, statement: String, outcome: String) {
+        // The executor reports a session closed mid-run only through the audit line; the
+        // record is gone, so no final approval event will clear its card.
+        let running = self.pending_approvals.iter().position(|r| {
+            r.request.agent_session_id == agent_session_id
+                && matches!(&r.state, ApprovalState::Executing { statement: s, .. } if *s == statement)
+        });
+        if let Some(i) = running
+            && outcome == "session closed"
+        {
+            let record = self.pending_approvals.remove(i);
+            self.session_history.push(HistoryEntry {
+                approval_id: Some(record.request.id),
+                agent_session_id,
+                statement,
+                outcome,
+            });
+            return;
+        }
+        if self.session_uses_approvals(&agent_session_id) {
+            return;
+        }
+        self.session_history.push(HistoryEntry {
+            approval_id: None,
+            agent_session_id,
+            statement,
+            outcome,
+        });
+    }
+
+    /// Returns true when `record` is a new `Pending` card.
+    fn apply_approval(&mut self, record: ApprovalRecord, now_ms: u64) -> bool {
+        let id = record.request.id.clone();
+        let live = self
+            .pending_approvals
+            .iter()
+            .position(|r| r.request.id == id);
+        let recorded = self
+            .session_history
+            .iter()
+            .any(|h| h.approval_id.as_deref() == Some(id.as_str()));
+        if !record.state.is_terminal() {
+            return match live {
+                Some(i) => {
+                    self.pending_approvals[i] = record;
+                    false
+                }
+                None if recorded => false,
+                None => {
+                    let new = record.state == ApprovalState::Pending;
+                    self.pending_approvals.push(record);
+                    new
+                }
+            };
+        }
+        let ran = live.and_then(|i| match self.pending_approvals.remove(i).state {
+            ApprovalState::Executing { statement, .. } => Some(statement),
+            _ => None,
+        });
+        if recorded {
+            // A repeated final event, e.g. the last waiter leaving.
+            if let Some(card) = self
+                .finished_cards
+                .iter_mut()
+                .find(|c| c.record.request.id == id)
+            {
+                card.record = record;
+            }
+            return false;
+        }
+        self.session_history.push(HistoryEntry {
+            approval_id: Some(id),
+            agent_session_id: record.request.agent_session_id.clone(),
+            statement: ran.unwrap_or_else(|| record.request.statement.clone()),
+            outcome: outcome_text(&record.state),
+        });
+        self.finished_cards.push(FinishedCard {
+            record,
+            finished_at_ms: now_ms,
+        });
+        false
     }
 
     fn uses_session(&self, agent_session_id: &str) -> bool {
@@ -319,6 +510,154 @@ impl WorkspaceState {
     pub fn worktree_mut(&mut self, key: &WorktreeKey) -> &mut WorktreeState {
         self.worktrees.entry(key.clone()).or_default()
     }
+
+    /// Applies a bridge event to its worktree: `manta open` shows (or reuses) the object's
+    /// Table tab, `manta query --open-tab` opens a Result tab, and audit lines extend the
+    /// session history. The active worktree does not change.
+    pub fn apply_ui_event(&mut self, event: UiEvent) {
+        match event {
+            UiEvent::OpenObjectTab { worktree, object } => {
+                self.worktree_mut(&worktree).open_object(object);
+            }
+            UiEvent::OpenQueryResultTab {
+                worktree,
+                title,
+                result,
+            } => {
+                let wt = self.worktree_mut(&worktree);
+                let id = wt.open_tab(TabKind::Result { title });
+                wt.results.insert(id, result);
+            }
+            UiEvent::AuditLogged {
+                worktree,
+                agent_session_id,
+                statement,
+                outcome,
+            } => self
+                .worktree_mut(&worktree)
+                .apply_audit(agent_session_id, statement, outcome),
+        }
+    }
+
+    /// Applies an approval change to its worktree's cards: undecided and running records are
+    /// cards; a final state moves the card to the session history and keeps it on screen as a
+    /// finished card. Returns true when a new `Pending` card appeared (to notify the user).
+    pub fn apply_approval_event(&mut self, event: ApprovalEvent, now_ms: u64) -> bool {
+        let ApprovalEvent::Changed(record) = event;
+        let key = record.request.worktree.clone();
+        self.worktree_mut(&key).apply_approval(record, now_ms)
+    }
+
+    /// Replaces every worktree's undecided and running cards with `pending` (all pending
+    /// records, after the event stream lagged or at startup).
+    pub fn resync_approvals(&mut self, pending: Vec<ApprovalRecord>) {
+        for wt in self.worktrees.values_mut() {
+            wt.pending_approvals.clear();
+        }
+        for record in pending {
+            let key = record.request.worktree.clone();
+            self.worktree_mut(&key).pending_approvals.push(record);
+        }
+    }
+
+    /// Drops finished cards that have been shown long enough. Returns whether any went.
+    pub fn prune_finished(&mut self, now_ms: u64) -> bool {
+        self.worktrees
+            .values_mut()
+            .map(|wt| wt.prune_finished(now_ms))
+            .filter(|pruned| *pruned)
+            .count()
+            > 0
+    }
+
+    /// Cards of every worktree.
+    pub fn all_cards(&self) -> impl Iterator<Item = &ApprovalRecord> {
+        self.worktrees.values().flat_map(WorktreeState::cards)
+    }
+
+    /// The ⚠ count of a worktree: its pending approvals, unless it is active (its cards are
+    /// on screen then).
+    pub fn badge_count(&self, key: &WorktreeKey) -> usize {
+        if self.active_worktree.as_ref() == Some(key) {
+            return 0;
+        }
+        self.worktrees
+            .get(key)
+            .map_or(0, WorktreeState::pending_count)
+    }
+
+    /// The ⚠ count of a connection: pending approvals of its inactive worktrees.
+    pub fn connection_badge_count(&self, connection_id: &str) -> usize {
+        self.worktrees
+            .keys()
+            .filter(|k| k.connection_id == connection_id)
+            .map(|k| self.badge_count(k))
+            .sum()
+    }
+}
+
+/// The card's status line: how long the agent still waits on it, or its outcome.
+pub fn card_status(record: &ApprovalRecord, now_ms: u64) -> String {
+    match &record.state {
+        ApprovalState::Pending if record.active_waiters > 0 => {
+            let since = record
+                .waiting_since_ms
+                .unwrap_or(record.request.created_at_ms);
+            let waited = now_ms.saturating_sub(since) / 1000;
+            format!(
+                "Agent đang chờ (còn {}s)",
+                AGENT_WAIT_SECS.saturating_sub(waited)
+            )
+        }
+        ApprovalState::Pending => "Agent đã tạm dừng — sẽ nhận kết quả khi quay lại".into(),
+        state => outcome_text(state),
+    }
+}
+
+/// Time left before a pending card expires, e.g. `Hết hạn sau 29:41`.
+pub fn expiry_text(record: &ApprovalRecord, now_ms: u64) -> String {
+    let secs = record.expires_at_ms.saturating_sub(now_ms).div_ceil(1000);
+    format!("Hết hạn sau {}:{:02}", secs / 60, secs % 60)
+}
+
+/// Short outcome of an approval, for finished cards and the session history.
+pub fn outcome_text(state: &ApprovalState) -> String {
+    match state {
+        ApprovalState::Pending => "Đang chờ duyệt".into(),
+        ApprovalState::Executing { .. } => "Đang chạy…".into(),
+        ApprovalState::Executed { result } => {
+            let n = result.rows_affected;
+            format!("✓ {n} {} affected", if n == 1 { "row" } else { "rows" })
+        }
+        ApprovalState::Failed { error } => format!("✗ {error}"),
+        ApprovalState::Rejected { note: Some(note) } => format!("Đã từ chối: {note}"),
+        ApprovalState::Rejected { note: None } => "Đã từ chối".into(),
+        ApprovalState::Expired => "Đã hết hạn".into(),
+        ApprovalState::Cancelled => "Đã hủy".into(),
+    }
+}
+
+/// Human name of a statement kind.
+pub fn statement_kind_label(kind: StatementKind) -> &'static str {
+    match kind {
+        StatementKind::Read => "read",
+        StatementKind::Write => "write",
+        StatementKind::Ddl => "DDL",
+        StatementKind::SessionSwitch => "session switch",
+        StatementKind::Unknown => "unrecognized statement",
+    }
+}
+
+/// Body of the OS notification for a new approval: agent, connection/database and statement
+/// kind only. Never the SQL, the reason or preview values — it may show on a lock screen.
+pub fn notification_body(record: &ApprovalRecord, connection_name: &str) -> String {
+    let r = &record.request;
+    format!(
+        "{} · {connection_name}/{} · {}",
+        r.agent_name,
+        r.worktree.database,
+        statement_kind_label(r.statement_kind)
+    )
 }
 
 /// Cell edits staged in a data grid, in staging order, until the user commits or discards.

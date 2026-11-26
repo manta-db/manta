@@ -666,3 +666,53 @@ async fn edited_statement_is_policy_checked() {
     }
     assert_eq!(h.mock.writes.load(Ordering::SeqCst), 0);
 }
+
+/// Fails every driver lookup the way an SSH tunnel with an untrusted host key does.
+struct HostKeyProvider {
+    mismatch: bool,
+}
+
+#[async_trait]
+impl DriverProvider for HostKeyProvider {
+    async fn driver(&self, _id: &str) -> Result<Arc<dyn DriverAdapter>> {
+        Err(if self.mismatch {
+            MantaError::SshHostKeyMismatch {
+                host: "bastion".into(),
+                port: 22,
+                fingerprint: "SHA256:abc".into(),
+            }
+        } else {
+            MantaError::SshHostKeyUnknown {
+                host: "bastion".into(),
+                port: 22,
+                fingerprint: "SHA256:abc".into(),
+                public_key_openssh: "ssh-ed25519 AAAA".into(),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn ssh_host_key_errors_have_distinct_codes() {
+    for (mismatch, expected) in [
+        (false, "ssh_host_key_unknown"),
+        (true, "ssh_host_key_mismatch"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manta.sock");
+        let (handle, _events) = BridgeServer::start(
+            BridgeConfig::new(path.clone()),
+            Arc::new(HostKeyProvider { mismatch }),
+            ApprovalManager::new(Duration::from_secs(60)),
+        )
+        .await
+        .unwrap();
+        let token = handle.issue_token(scope("s1", AccessMode::ApprovalRequired));
+        let resp = Client::connect(&path)
+            .await
+            .call(&token, BridgeMethod::Schema { object: None })
+            .await;
+        assert_eq!(code(&resp), expected);
+        handle.shutdown().await;
+    }
+}

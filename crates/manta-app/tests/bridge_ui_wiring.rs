@@ -1,0 +1,307 @@
+//! Bridge → UI wiring without a window: `UiEvent`s and `ApprovalEvent`s applied to the
+//! workspace model, and the approval card's status line.
+
+use manta_app::state::{TabKind, WorkspaceState, card_status, notification_body};
+use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalRequest, ApprovalState};
+use manta_core::classifier::StatementKind;
+use manta_core::connection::{EngineKind, WorktreeKey};
+use manta_core::driver::{QueryResult, Value};
+use manta_core::ipc::UiEvent;
+
+const NOW: u64 = 1_000_000_000;
+
+fn db(name: &str) -> WorktreeKey {
+    WorktreeKey::new("conn-1", name)
+}
+
+fn record(id: &str, key: &WorktreeKey, session: &str, state: ApprovalState) -> ApprovalRecord {
+    let mut request = ApprovalRequest::new(
+        key.clone(),
+        session,
+        EngineKind::Postgres,
+        "Claude Code",
+        "UPDATE users SET name='Z' WHERE id=1",
+        StatementKind::Write,
+        "rename user 1",
+    );
+    request.id = id.into();
+    request.created_at_ms = NOW;
+    ApprovalRecord {
+        request,
+        state,
+        expires_at_ms: NOW + 30 * 60 * 1000,
+        active_waiters: 0,
+        waiting_since_ms: None,
+    }
+}
+
+fn changed(r: &ApprovalRecord) -> ApprovalEvent {
+    ApprovalEvent::Changed(r.clone())
+}
+
+fn executed(rows: u64) -> ApprovalState {
+    ApprovalState::Executed {
+        result: QueryResult {
+            rows_affected: rows,
+            ..Default::default()
+        },
+    }
+}
+
+#[test]
+fn open_query_result_tab_targets_worktree() {
+    let (a, b) = (db("a"), db("b"));
+    let mut ws = WorkspaceState::default();
+    ws.select_worktree(a.clone());
+    let result = QueryResult {
+        rows: vec![vec![Value::Int(1)]],
+        ..Default::default()
+    };
+
+    ws.apply_ui_event(UiEvent::OpenQueryResultTab {
+        worktree: b.clone(),
+        title: "SELECT 1".into(),
+        result: result.clone(),
+    });
+
+    assert!(
+        ws.worktree(&a).unwrap().tabs.is_empty(),
+        "active db untouched"
+    );
+    assert_eq!(ws.active_worktree_key(), Some(&a), "selection unchanged");
+    let wt = ws.worktree(&b).expect("target worktree created");
+    assert_eq!(wt.tabs.len(), 1);
+    let tab = &wt.tabs[0];
+    assert_eq!(
+        tab.kind,
+        TabKind::Result {
+            title: "SELECT 1".into()
+        }
+    );
+    assert_eq!(wt.active_tab, Some(tab.id));
+    assert_eq!(wt.results.get(&tab.id), Some(&result));
+
+    // Closing the tab drops its rows.
+    let id = tab.id;
+    ws.worktree_mut(&b).close_tab(id);
+    assert!(ws.worktree(&b).unwrap().results.is_empty());
+}
+
+#[test]
+fn open_object_tab_reuses_existing() {
+    let a = db("a");
+    let mut ws = WorkspaceState::default();
+    ws.select_worktree(a.clone());
+    let users = ws.worktree_mut(&a).open_tab(TabKind::Table {
+        object: "public.users".into(),
+    });
+    let query = ws.worktree_mut(&a).open_tab(TabKind::Query {
+        draft: String::new(),
+    });
+    assert_eq!(ws.worktree(&a).unwrap().active_tab, Some(query));
+
+    ws.apply_ui_event(UiEvent::OpenObjectTab {
+        worktree: a.clone(),
+        object: "public.users".into(),
+    });
+    let wt = ws.worktree(&a).unwrap();
+    assert_eq!(wt.tabs.len(), 2, "no duplicate Table tab");
+    assert_eq!(wt.active_tab, Some(users));
+
+    ws.apply_ui_event(UiEvent::OpenObjectTab {
+        worktree: a.clone(),
+        object: "public.orders".into(),
+    });
+    let wt = ws.worktree(&a).unwrap();
+    assert_eq!(wt.tabs.len(), 3);
+    assert_eq!(
+        wt.tabs.last().unwrap().kind,
+        TabKind::Table {
+            object: "public.orders".into()
+        }
+    );
+    assert_eq!(wt.active_tab, Some(wt.tabs.last().unwrap().id));
+}
+
+#[test]
+fn approval_events_update_badges_and_cards() {
+    let (a, b) = (db("a"), db("b"));
+    let mut ws = WorkspaceState::default();
+    ws.select_worktree(a.clone());
+
+    let pending = record("ap-1", &b, "s1", ApprovalState::Pending);
+    assert!(ws.apply_approval_event(changed(&pending), NOW), "new card");
+    assert_eq!(
+        ws.worktree(&b).unwrap().pending_approvals,
+        vec![pending.clone()]
+    );
+    assert!(ws.worktree(&a).unwrap().pending_approvals.is_empty());
+    assert_eq!(ws.badge_count(&b), 1, "inactive worktree gets a badge");
+    assert_eq!(ws.badge_count(&a), 0);
+    assert_eq!(ws.connection_badge_count("conn-1"), 1);
+    assert_eq!(ws.connection_badge_count("conn-2"), 0);
+
+    // A waiter-count change updates the card in place and is not a new card.
+    let mut waiting = pending.clone();
+    waiting.active_waiters = 1;
+    waiting.waiting_since_ms = Some(NOW);
+    assert!(!ws.apply_approval_event(changed(&waiting), NOW));
+    assert_eq!(ws.worktree(&b).unwrap().pending_approvals, vec![waiting]);
+
+    // The active worktree shows its cards instead of a badge.
+    ws.select_worktree(b.clone());
+    assert_eq!(ws.badge_count(&b), 0);
+    assert_eq!(ws.connection_badge_count("conn-1"), 0);
+    ws.select_worktree(a.clone());
+
+    // Executing keeps the card (not counted as pending), with the statement that runs.
+    let running = record(
+        "ap-1",
+        &b,
+        "s1",
+        ApprovalState::Executing {
+            statement: "UPDATE users SET name='Y' WHERE id=1".into(),
+            edited: true,
+        },
+    );
+    assert!(!ws.apply_approval_event(changed(&running), NOW));
+    assert_eq!(ws.worktree(&b).unwrap().pending_approvals.len(), 1);
+    assert_eq!(ws.badge_count(&b), 0);
+
+    // The audit line of an approved statement does not add a second history entry.
+    ws.apply_ui_event(UiEvent::AuditLogged {
+        worktree: b.clone(),
+        agent_session_id: "s1".into(),
+        statement: "UPDATE users SET name='Y' WHERE id=1".into(),
+        outcome: "executed".into(),
+    });
+    assert!(ws.worktree(&b).unwrap().session_history.is_empty());
+
+    let done = record("ap-1", &b, "s1", executed(1));
+    assert!(!ws.apply_approval_event(changed(&done), NOW));
+    let wt = ws.worktree(&b).unwrap();
+    assert!(wt.pending_approvals.is_empty());
+    assert_eq!(wt.session_history.len(), 1);
+    let entry = &wt.session_history[0];
+    assert_eq!(entry.approval_id.as_deref(), Some("ap-1"));
+    assert_eq!(entry.statement, "UPDATE users SET name='Y' WHERE id=1");
+    assert_eq!(entry.outcome, "✓ 1 row affected");
+    // The result stays on the card briefly, then only history remains.
+    assert_eq!(wt.finished_cards.len(), 1);
+    assert_eq!(wt.cards().count(), 1);
+
+    // A repeated terminal event (e.g. the last waiter leaving) changes nothing.
+    assert!(!ws.apply_approval_event(changed(&done), NOW + 10));
+    assert_eq!(ws.worktree(&b).unwrap().session_history.len(), 1);
+    assert_eq!(ws.worktree(&b).unwrap().finished_cards.len(), 1);
+
+    ws.prune_finished(NOW + 2_000);
+    assert_eq!(ws.worktree(&b).unwrap().finished_cards.len(), 1);
+    ws.prune_finished(NOW + 3_000);
+    assert!(ws.worktree(&b).unwrap().finished_cards.is_empty());
+    assert_eq!(ws.worktree(&b).unwrap().session_history.len(), 1);
+
+    // An expired card stays (faded) until dismissed.
+    let expired = record("ap-2", &b, "s1", ApprovalState::Pending);
+    ws.apply_approval_event(changed(&expired), NOW);
+    let expired = record("ap-2", &b, "s1", ApprovalState::Expired);
+    ws.apply_approval_event(changed(&expired), NOW);
+    ws.prune_finished(NOW + 60_000);
+    assert_eq!(ws.worktree(&b).unwrap().finished_cards.len(), 1);
+    ws.worktree_mut(&b).dismiss_card("ap-2");
+    assert!(ws.worktree(&b).unwrap().finished_cards.is_empty());
+    assert_eq!(
+        ws.worktree(&b).unwrap().session_history[1].outcome,
+        "Đã hết hạn"
+    );
+
+    // Writes of auto-approved sessions only arrive as audit lines.
+    ws.apply_ui_event(UiEvent::AuditLogged {
+        worktree: b.clone(),
+        agent_session_id: "s2".into(),
+        statement: "DELETE FROM t".into(),
+        outcome: "executed".into(),
+    });
+    let last = ws.worktree(&b).unwrap().session_history.last().unwrap();
+    assert_eq!(last.approval_id, None);
+    assert_eq!(last.statement, "DELETE FROM t");
+    assert_eq!(last.outcome, "executed");
+}
+
+#[test]
+fn closed_session_audit_clears_executing_card() {
+    let a = db("a");
+    let mut ws = WorkspaceState::default();
+    let running = record(
+        "ap-1",
+        &a,
+        "s1",
+        ApprovalState::Executing {
+            statement: "UPDATE t SET x=1".into(),
+            edited: false,
+        },
+    );
+    ws.apply_approval_event(changed(&running), NOW);
+    ws.apply_ui_event(UiEvent::AuditLogged {
+        worktree: a.clone(),
+        agent_session_id: "s1".into(),
+        statement: "UPDATE t SET x=1".into(),
+        outcome: "session closed".into(),
+    });
+    let wt = ws.worktree(&a).unwrap();
+    assert!(wt.pending_approvals.is_empty());
+    assert_eq!(wt.session_history.len(), 1);
+    assert_eq!(wt.session_history[0].outcome, "session closed");
+}
+
+#[test]
+fn resync_replaces_pending_cards() {
+    let (a, b) = (db("a"), db("b"));
+    let mut ws = WorkspaceState::default();
+    ws.apply_approval_event(
+        changed(&record("old", &a, "s1", ApprovalState::Pending)),
+        NOW,
+    );
+    let fresh = record("new", &b, "s1", ApprovalState::Pending);
+    ws.resync_approvals(vec![fresh.clone()]);
+    assert!(ws.worktree(&a).unwrap().pending_approvals.is_empty());
+    assert_eq!(ws.worktree(&b).unwrap().pending_approvals, vec![fresh]);
+}
+
+#[test]
+fn card_status_text() {
+    let key = db("a");
+    let mut r = record("ap-1", &key, "s1", ApprovalState::Pending);
+    assert_eq!(
+        card_status(&r, NOW),
+        "Agent đã tạm dừng — sẽ nhận kết quả khi quay lại"
+    );
+
+    r.active_waiters = 1;
+    r.waiting_since_ms = Some(NOW);
+    assert_eq!(card_status(&r, NOW), "Agent đang chờ (còn 90s)");
+    assert_eq!(card_status(&r, NOW + 45_500), "Agent đang chờ (còn 45s)");
+    assert_eq!(card_status(&r, NOW + 200_000), "Agent đang chờ (còn 0s)");
+    // Without a start time the window counts from the request.
+    r.waiting_since_ms = None;
+    assert_eq!(card_status(&r, NOW + 30_000), "Agent đang chờ (còn 60s)");
+
+    r.state = ApprovalState::Expired;
+    assert_eq!(card_status(&r, NOW), "Đã hết hạn");
+    r.state = executed(3);
+    assert_eq!(card_status(&r, NOW), "✓ 3 rows affected");
+    r.state = executed(1);
+    assert_eq!(card_status(&r, NOW), "✓ 1 row affected");
+}
+
+#[test]
+fn notification_never_shows_sql() {
+    let r = record("ap-1", &db("shop"), "s1", ApprovalState::Pending);
+    let body = notification_body(&r, "demo");
+    assert!(body.contains("Claude Code"));
+    assert!(body.contains("demo/shop"));
+    assert!(body.contains("write"));
+    assert!(!body.contains("UPDATE"));
+    assert!(!body.contains("users"));
+    assert!(!body.contains("rename"));
+}

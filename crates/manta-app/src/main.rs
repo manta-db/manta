@@ -24,10 +24,6 @@ use tokio::sync::mpsc::UnboundedReceiver;
 const APPROVAL_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// Backend services owned by the window for the app's lifetime.
-#[allow(
-    dead_code,
-    reason = "approvals are consumed by the approval drawer (Task 18)"
-)]
 pub struct Services {
     pub runtime: Handle,
     pub store: Arc<ConnectionStore>,
@@ -47,9 +43,8 @@ pub struct Services {
 pub struct Bridge {
     /// Shared with the tokio tasks that revoke agent tokens.
     pub handle: Arc<BridgeHandle>,
-    /// Kept alive so the bridge can always send; drained by later tasks.
-    #[allow(dead_code, reason = "drained by the approval drawer (Task 18)")]
-    pub ui_events: UnboundedReceiver<UiEvent>,
+    /// Taken by the shell, which forwards the events into the workspace.
+    pub ui_events: Option<UnboundedReceiver<UiEvent>>,
 }
 
 /// Creates `dir` (and missing parents) and restricts it to the current user (0700).
@@ -91,7 +86,7 @@ async fn start_bridge(
         .map_err(|e| e.to_string())?;
     Ok(Bridge {
         handle: Arc::new(handle),
-        ui_events,
+        ui_events: Some(ui_events),
     })
 }
 

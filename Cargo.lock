@@ -4605,11 +4605,13 @@ version = "0.1.0"
 dependencies = [
  "dirs 6.0.0",
  "gpui-kit",
+ "log",
  "lsp-types",
  "manta-bridge",
  "manta-core",
  "manta-drivers",
  "manta-terminal",
+ "notify-rust",
  "serde_json",
  "tempfile",
  "tokio",
