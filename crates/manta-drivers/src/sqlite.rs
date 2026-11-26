@@ -88,11 +88,55 @@ fn run_query(conn: &Connection, sql: &str, limit: Option<usize>) -> Result<Query
     })
 }
 
-/// Runs `f` with `PRAGMA query_only = ON`, always switching it off again afterwards.
+/// Runs `f` on the read path: `PRAGMA query_only = ON`, plus an authorizer that denies
+/// ATTACH/DETACH, PRAGMAs outside a read-only allowlist and transaction control, and no attachable databases.
+/// All of it is undone afterwards, even when `f` fails.
 fn read_only<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    use rusqlite::hooks::{AuthAction, Authorization};
+    use rusqlite::limits::Limit;
+
     conn.pragma_update(None, "query_only", true)
         .map_err(db_err)?;
+    conn.authorizer(Some(|ctx: rusqlite::hooks::AuthContext<'_>| {
+        match ctx.action {
+            AuthAction::Attach { .. }
+            | AuthAction::Detach { .. }
+            | AuthAction::Transaction { .. }
+            | AuthAction::Savepoint { .. } => Authorization::Deny,
+            AuthAction::Pragma {
+                pragma_name,
+                pragma_value,
+            } => {
+                let name = pragma_name.to_ascii_lowercase();
+                let introspection = matches!(
+                    name.as_str(),
+                    "table_info"
+                        | "table_xinfo"
+                        | "table_list"
+                        | "index_list"
+                        | "index_info"
+                        | "index_xinfo"
+                        | "foreign_key_list"
+                        | "database_list"
+                );
+                // These are read-only only when queried, not set.
+                let query_only = pragma_value.is_none()
+                    && matches!(name.as_str(), "journal_mode" | "foreign_keys");
+                if introspection || query_only {
+                    Authorization::Allow
+                } else {
+                    Authorization::Deny
+                }
+            }
+            _ => Authorization::Allow,
+        }
+    }));
+    let old_attached = conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0);
     let out = f(conn);
+    if let Ok(old) = old_attached {
+        let _ = conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, old);
+    }
+    conn.authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> Authorization>);
     let reset = conn
         .pragma_update(None, "query_only", false)
         .map_err(db_err);
@@ -350,6 +394,12 @@ impl DriverAdapter for SqliteDriver {
                     let _ = conn.execute_batch("ROLLBACK");
                 }
                 return Err(db_err(e));
+            }
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(MantaError::QueryRejected(
+                    "statement left a transaction open".into(),
+                ));
             }
             Ok(QueryResult {
                 rows_affected: conn.changes(),

@@ -15,7 +15,7 @@ async-trait = { workspace = true }
 dirs = "6"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 manta-core = { path = "../manta-core" }
-rusqlite = { version = "0.37", optional = true, features = ["column_decltype"] }
+rusqlite = { version = "0.37", optional = true, features = ["column_decltype", "hooks", "limits"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt"] }

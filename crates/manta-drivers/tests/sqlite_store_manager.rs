@@ -314,6 +314,36 @@ async fn sqlite_read_layer_blocks_writes_directly() {
             .await
             .is_err()
     );
+    // Persistent connection state must not be reachable from the read path.
+    let att = dir.path().join("att.db");
+    let attach = format!("ATTACH '{}' AS a", att.display());
+    assert!(drv.execute_read("main", &attach, None).await.is_err());
+    assert!(!att.exists());
+    assert!(
+        drv.execute_read("main", "PRAGMA journal_mode=OFF", None)
+            .await
+            .is_err()
+    );
+    assert!(
+        drv.execute_read("main", "PRAGMA foreign_keys=ON", None)
+            .await
+            .is_err()
+    );
+    let mode = drv
+        .execute_read("main", "PRAGMA journal_mode", None)
+        .await
+        .unwrap();
+    assert_eq!(mode.rows[0][0], Value::Text("delete".into()));
+    let info = drv
+        .execute_read("main", "PRAGMA table_info(users)", None)
+        .await
+        .unwrap();
+    assert_eq!(info.rows.len(), 4);
+    let out = dir.path().join("out.db");
+    let vacuum = format!("VACUUM INTO '{}'", out.display());
+    assert!(drv.execute_read("main", &vacuum, None).await.is_err());
+    assert!(!out.exists());
+    assert!(drv.execute_read("main", "BEGIN", None).await.is_err());
     // query_only was reset: writes work again.
     drv.execute_write("main", "DELETE FROM users WHERE id = 4")
         .await
@@ -371,4 +401,120 @@ async fn apply_edits_atomic() {
     };
     assert!(drv.apply_edits("main", "users", &[empty_pk]).await.is_err());
     assert_eq!(names(&drv).await, before);
+}
+
+#[tokio::test]
+async fn sqlite_execute_write_rejects_and_rolls_back_open_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let drv = open(&dir).await;
+    let before = names(&drv).await;
+    let res = drv
+        .execute_write("main", "BEGIN; UPDATE users SET name='x' WHERE id = 2;")
+        .await;
+    assert!(matches!(res, Err(manta_core::MantaError::QueryRejected(_))));
+    assert_eq!(names(&drv).await, before);
+    let edit = CellEdit {
+        primary_key: vec![("id".into(), Value::Int(1))],
+        column: "name".into(),
+        new_value: Value::Text("ok".into()),
+    };
+    assert_eq!(drv.apply_edits("main", "users", &[edit]).await.unwrap(), 1);
+    drv.execute_write("main", "UPDATE users SET name='w' WHERE id = 3")
+        .await
+        .unwrap();
+}
+
+fn registry_with(factory: DriverFactory) -> DriverRegistry {
+    let mut reg = DriverRegistry::new();
+    reg.register(EngineKind::Sqlite, factory);
+    reg
+}
+
+fn one_conn_store(dir: &tempfile::TempDir) -> Arc<ConnectionStore> {
+    let store = Arc::new(ConnectionStore::new(
+        dir.path().join("connections.json"),
+        Arc::new(InMemorySecretStore::default()),
+    ));
+    store
+        .save(
+            sqlite_cfg("c1", dir.path().join("c1.db")),
+            ResolvedSecrets::default(),
+        )
+        .unwrap();
+    store
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manager_failure_with_waiting_caller_keeps_single_tracked_driver() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let factory: DriverFactory = Arc::new(move |(cfg, secrets)| {
+        let n = counter.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if n == 0 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                return Err(manta_core::MantaError::Connection("boom".into()));
+            }
+            let drv = SqliteDriver::connect(&cfg, &secrets).await?;
+            Ok(Arc::new(drv) as Arc<dyn DriverAdapter>)
+        })
+    });
+    let mgr = Arc::new(ConnectionManager::new(
+        registry_with(factory),
+        one_conn_store(&dir),
+    ));
+    let a = tokio::spawn({
+        let m = mgr.clone();
+        async move { m.driver("c1").await.map(|_| ()) }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let b = tokio::spawn({
+        let m = mgr.clone();
+        async move { m.driver("c1").await.map(|_| ()) }
+    });
+    assert!(a.await.unwrap().is_err());
+    b.await.unwrap().unwrap();
+    assert!(mgr.is_connected("c1"));
+    mgr.driver("c1").await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn manager_disconnect_closes_driver() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reg = DriverRegistry::new();
+    register_builtin_drivers(&mut reg);
+    let mgr = ConnectionManager::new(reg, one_conn_store(&dir));
+    let d = mgr.driver("c1").await.unwrap();
+    mgr.disconnect("c1").await.unwrap();
+    assert!(d.execute_read("main", "SELECT 1", None).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manager_disconnect_during_connect_does_not_leak_driver() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let factory: DriverFactory = Arc::new(move |(cfg, secrets)| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let drv = SqliteDriver::connect(&cfg, &secrets).await?;
+            Ok(Arc::new(drv) as Arc<dyn DriverAdapter>)
+        })
+    });
+    let mgr = Arc::new(ConnectionManager::new(
+        registry_with(factory),
+        one_conn_store(&dir),
+    ));
+    let a = tokio::spawn({
+        let m = mgr.clone();
+        async move { m.driver("c1").await.map(|_| ()) }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    mgr.disconnect("c1").await.unwrap();
+    assert!(a.await.unwrap().is_err());
+    assert!(!mgr.is_connected("c1"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

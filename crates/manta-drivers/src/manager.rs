@@ -73,14 +73,28 @@ impl DriverProvider for ConnectionManager {
             })
             .await;
         match init {
-            Ok(driver) => Ok(driver.clone()),
-            Err(e) => {
-                // Don't accumulate empty slots for ids that cannot connect.
-                let mut slots = self.slots();
-                if slots
+            Ok(driver) => {
+                let driver = driver.clone();
+                let current = self
+                    .slots()
                     .get(connection_id)
-                    .is_some_and(|s| Arc::ptr_eq(s, &slot) && !s.initialized())
-                {
+                    .is_some_and(|s| Arc::ptr_eq(s, &slot));
+                if current {
+                    return Ok(driver);
+                }
+                // `disconnect` ran while we were connecting: don't leak the new driver.
+                let _ = driver.close().await;
+                Err(MantaError::Connection(format!(
+                    "connection {connection_id} was disconnected while connecting"
+                )))
+            }
+            Err(e) => {
+                // Drop the empty slot only when nobody else is waiting on it
+                // (map + this call = 2 refs); a waiter may be retrying the init.
+                let mut slots = self.slots();
+                if slots.get(connection_id).is_some_and(|s| {
+                    Arc::ptr_eq(s, &slot) && !s.initialized() && Arc::strong_count(s) == 2
+                }) {
                     slots.remove(connection_id);
                 }
                 Err(e)
