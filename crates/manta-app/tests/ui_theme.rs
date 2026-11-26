@@ -142,7 +142,21 @@ fn brand_icon_falls_back() {
 
 #[test]
 fn fonts_register_or_fallback() {
-    assert_eq!(FONTS.len(), 5);
+    // The grid draws NULL in italic and headers in medium weight; GPUI never synthesises
+    // either, so the real faces must be embedded.
+    let names: Vec<&str> = FONTS.iter().map(|(name, _)| *name).collect();
+    assert_eq!(
+        names,
+        [
+            "Inter-Regular.ttf",
+            "Inter-Medium.ttf",
+            "Inter-SemiBold.ttf",
+            "JetBrainsMono-Regular.ttf",
+            "JetBrainsMono-Italic.ttf",
+            "JetBrainsMono-Medium.ttf",
+            "JetBrainsMono-Bold.ttf",
+        ]
+    );
     for (name, bytes) in FONTS {
         assert!(bytes.len() > 1024, "{name} is empty");
         let magic = &bytes[..4];

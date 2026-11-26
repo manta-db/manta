@@ -11,7 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::state::TabId;
 use manta_app::ui::components::{access_pill, engine_badge, env_dot};
-use manta_app::ui::theme_runtime::palette;
+use manta_app::ui::theme_runtime::{mono_font, palette};
 use manta_app::ui::tokens::Palette;
 use manta_core::agent::AgentKind;
 use manta_core::connection::{AccessMode, EngineKind, EnvTag, WorktreeKey};
@@ -121,7 +121,7 @@ impl AgentTab {
                 div()
                     .min_w_0()
                     .truncate()
-                    .font_family("JetBrains Mono")
+                    .font_family(mono_font(cx))
                     .child(path),
             );
         strip(p)

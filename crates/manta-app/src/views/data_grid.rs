@@ -9,12 +9,12 @@
 use std::ops::Range;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::component::scroll::Scrollbar;
-use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::grid::{CellKind, cell_preview, cell_style_kind, row_is_zebra};
-use manta_app::ui::theme_runtime::{palette, with_alpha};
+use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_app::ui::tokens::Palette;
 use manta_core::driver::{ColumnInfo, QueryResult, Value};
 
@@ -35,12 +35,6 @@ const CELL_PADDING: f32 = 20.;
 const HEADER_ICONS: f32 = 34.;
 /// Rows sampled when sizing columns.
 const WIDTH_SAMPLE: usize = 50;
-
-/// The mono family: JetBrains Mono when the embedded fonts registered, else the theme's
-/// fallback (GPUI panics on a family it cannot find, so never name it directly).
-pub fn mono_font(cx: &App) -> SharedString {
-    cx.theme().mono_font_family.clone()
-}
 
 /// Column widths fitted to the header (name, type and icons) and a sample of the cells.
 pub fn column_widths(result: &QueryResult) -> Vec<Pixels> {

@@ -37,6 +37,14 @@ pub const FONTS: &[(&str, &[u8])] = &[
         include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf"),
     ),
     (
+        "JetBrainsMono-Italic.ttf",
+        include_bytes!("../../assets/fonts/JetBrainsMono-Italic.ttf"),
+    ),
+    (
+        "JetBrainsMono-Medium.ttf",
+        include_bytes!("../../assets/fonts/JetBrainsMono-Medium.ttf"),
+    ),
+    (
         "JetBrainsMono-Bold.ttf",
         include_bytes!("../../assets/fonts/JetBrainsMono-Bold.ttf"),
     ),

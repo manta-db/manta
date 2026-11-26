@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use gpui_kit::component::{Theme, ThemeColor, ThemeMode};
-use gpui_kit::{App, Global, Hsla, Rgba, Window, WindowAppearance, px, rgb};
+use gpui_kit::{App, Global, Hsla, Rgba, SharedString, Window, WindowAppearance, px, rgb};
 
 use super::prefs::{PrefsWriter, ThemePref, UiPrefs};
 use super::tokens::{DARK, LIGHT, Palette, contrast};
@@ -51,6 +51,12 @@ impl Global for ThemeSettings {}
 pub fn palette(cx: &App) -> &'static Palette {
     cx.try_global::<ActiveTheme>()
         .map_or(&DARK, |active| active.palette)
+}
+
+/// The mono family: JetBrains Mono when the embedded fonts registered, else the theme's
+/// fallback. GPUI panics on a family it cannot find, so views never name it directly.
+pub fn mono_font(cx: &App) -> SharedString {
+    Theme::global(cx).mono_font_family.clone()
 }
 
 /// `0xRRGGBB` at `alpha` (0..=1).

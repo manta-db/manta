@@ -20,7 +20,7 @@ use manta_app::grid::{
 use manta_app::state::StagedEdits;
 use manta_app::ui::chrome::empty_state;
 use manta_app::ui::components::{access_pill, ghost_button, icon_button, primary_button};
-use manta_app::ui::theme_runtime::{palette, with_alpha};
+use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_app::ui::tokens::Palette;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{
@@ -31,7 +31,7 @@ use tokio::runtime::Handle;
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::Services;
-use crate::views::data_grid::{self, column_widths, mono_font};
+use crate::views::data_grid::{self, column_widths};
 use crate::views::schema_inspector;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

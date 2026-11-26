@@ -8,12 +8,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::grid::{reconstruct_ddl, row_is_zebra};
 use manta_app::ui::components::section_label;
-use manta_app::ui::theme_runtime::palette;
+use manta_app::ui::theme_runtime::{mono_font, palette};
 use manta_app::ui::tokens::Palette;
 use manta_core::connection::EngineKind;
 use manta_core::driver::ObjectSchema;
 
-use crate::views::data_grid::{MONO_SIZE, mono_font};
+use crate::views::data_grid::MONO_SIZE;
 
 pub fn render(cx: &App, engine: EngineKind, object: &ObjectSchema) -> Stateful<Div> {
     let p = palette(cx);

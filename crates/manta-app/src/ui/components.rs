@@ -10,7 +10,7 @@ use manta_core::connection::{AccessMode, EngineKind, EnvTag};
 
 use super::brand::{BrandIcon, resolve_engine_icon};
 use super::chrome::{access_mode_label, env_label};
-use super::theme_runtime::{palette, with_alpha};
+use super::theme_runtime::{mono_font, palette, with_alpha};
 use super::tokens::{DARK, Palette, env_color};
 
 const WHITE: u32 = 0xffffff;
@@ -216,7 +216,7 @@ pub fn kbd(keys: &str, cx: &App) -> Div {
         .border_color(rgb(p.border))
         .text_color(rgb(p.muted))
         .text_size(px(10.0))
-        .font_family("JetBrains Mono")
+        .font_family(mono_font(cx))
         .child(keys.to_string())
 }
 
