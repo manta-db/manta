@@ -4,6 +4,10 @@
 compile_error!("features `sqlite` and `sqlcipher` are mutually exclusive");
 
 pub mod manager;
+#[cfg(feature = "mysql")]
+pub mod mysql;
+#[cfg(feature = "postgres")]
+pub mod postgres;
 pub mod sql_util;
 #[cfg(any(feature = "sqlite", feature = "sqlcipher"))]
 pub mod sqlite;
@@ -11,23 +15,63 @@ pub mod ssh;
 pub mod store;
 pub mod tls;
 
+use std::sync::Arc;
+
 use manta_core::driver::DriverRegistry;
 
-/// Registers every driver whose cargo feature is enabled.
+use crate::ssh::SshTunnelManager;
+
+/// Registers every driver whose cargo feature is enabled. Drivers that can tunnel
+/// (PostgreSQL, MySQL, MariaDB) share `ssh`; each driver owns its tunnel for its lifetime.
 #[cfg_attr(
-    not(any(feature = "sqlite", feature = "sqlcipher")),
+    not(any(
+        feature = "sqlite",
+        feature = "sqlcipher",
+        feature = "postgres",
+        feature = "mysql"
+    )),
     allow(unused_variables)
 )]
-pub fn register_builtin_drivers(reg: &mut DriverRegistry) {
+pub fn register_builtin_drivers(reg: &mut DriverRegistry, ssh: Arc<SshTunnelManager>) {
     #[cfg(any(feature = "sqlite", feature = "sqlcipher"))]
     reg.register(
         manta_core::connection::EngineKind::Sqlite,
-        std::sync::Arc::new(|(cfg, secrets)| {
+        Arc::new(|(cfg, secrets)| {
             Box::pin(async move {
                 let drv = sqlite::SqliteDriver::connect(&cfg, &secrets).await?;
-                Ok(std::sync::Arc::new(drv)
-                    as std::sync::Arc<dyn manta_core::driver::DriverAdapter>)
+                Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
             })
         }),
     );
+    #[cfg(feature = "postgres")]
+    {
+        let ssh = ssh.clone();
+        reg.register(
+            manta_core::connection::EngineKind::Postgres,
+            Arc::new(move |(cfg, secrets)| {
+                let ssh = ssh.clone();
+                Box::pin(async move {
+                    let drv = postgres::PostgresDriver::connect(&cfg, &secrets, ssh).await?;
+                    Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
+                })
+            }),
+        );
+    }
+    #[cfg(feature = "mysql")]
+    for engine in [
+        manta_core::connection::EngineKind::MySql,
+        manta_core::connection::EngineKind::MariaDb,
+    ] {
+        let ssh = ssh.clone();
+        reg.register(
+            engine,
+            Arc::new(move |(cfg, secrets)| {
+                let ssh = ssh.clone();
+                Box::pin(async move {
+                    let drv = mysql::MySqlDriver::connect(&cfg, &secrets, ssh).await?;
+                    Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
+                })
+            }),
+        );
+    }
 }

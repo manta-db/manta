@@ -190,10 +190,17 @@ async fn manager_failed_connect_does_not_poison_slot() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
+fn test_ssh() -> std::sync::Arc<manta_drivers::ssh::SshTunnelManager> {
+    std::sync::Arc::new(manta_drivers::ssh::SshTunnelManager::new(
+        vec![],
+        std::env::temp_dir().join("manta-test-known-hosts"),
+    ))
+}
+
 #[tokio::test]
 async fn builtin_registry_supports_sqlite() {
     let mut reg = DriverRegistry::new();
-    register_builtin_drivers(&mut reg);
+    register_builtin_drivers(&mut reg, test_ssh());
     assert!(reg.supports(EngineKind::Sqlite));
 }
 
@@ -484,7 +491,7 @@ async fn manager_failure_with_waiting_caller_keeps_single_tracked_driver() {
 async fn manager_disconnect_closes_driver() {
     let dir = tempfile::tempdir().unwrap();
     let mut reg = DriverRegistry::new();
-    register_builtin_drivers(&mut reg);
+    register_builtin_drivers(&mut reg, test_ssh());
     let mgr = ConnectionManager::new(reg, one_conn_store(&dir));
     let d = mgr.driver("c1").await.unwrap();
     mgr.disconnect("c1").await.unwrap();

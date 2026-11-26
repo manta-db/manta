@@ -411,11 +411,6 @@ impl DriverAdapter for SqliteDriver {
     }
 
     async fn apply_edits(&self, database: &str, table: &str, edits: &[CellEdit]) -> Result<u64> {
-        if edits.iter().any(|e| e.primary_key.is_empty()) {
-            return Err(MantaError::QueryRejected(
-                "cell edit without a primary key would update every row".into(),
-            ));
-        }
         let database = database.to_string();
         let table = table.to_string();
         let edits = edits.to_vec();
@@ -424,7 +419,7 @@ impl DriverAdapter for SqliteDriver {
             let tx = conn.transaction().map_err(db_err)?;
             let mut affected = 0u64;
             for edit in &edits {
-                let sql = build_edit_sql_in(ENGINE, schema_of(&database), &table, edit);
+                let sql = build_edit_sql_in(ENGINE, schema_of(&database), &table, edit)?;
                 let params = std::iter::once(&edit.new_value)
                     .chain(edit.primary_key.iter().map(|(_, v)| v))
                     .map(to_sql);

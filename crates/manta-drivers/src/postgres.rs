@@ -1,0 +1,764 @@
+//! PostgreSQL driver: `deadpool_postgres` pools (one per database, created lazily),
+//! optional SSH tunnel and rustls TLS.
+//!
+//! Read layer (layer 2 of the agent read defence): every read runs as
+//! `BEGIN READ ONLY` -> statements -> `ROLLBACK` on one pooled connection. The user text is
+//! first `prepare`d, which makes the server reject multi-statement strings, so it cannot
+//! `COMMIT` its way out of the read-only transaction. A connection is returned to the pool
+//! only after its `ROLLBACK` succeeded; otherwise (error, dropped future) it is discarded.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use bytes::{BufMut, BytesMut};
+use deadpool_postgres::{ManagerConfig, Object, Pool, RecyclingMethod, Runtime};
+use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
+use manta_core::driver::{
+    CellEdit, ColumnInfo, DataModel, DriverAdapter, DriverCapabilities, ForeignKeyInfo, IndexInfo,
+    ObjectSchema, PageRequest, QueryResult, SchemaSummary, Value,
+};
+use manta_core::{MantaError, Result};
+use tokio_postgres::error::SqlState;
+use tokio_postgres::types::{Format, IsNull, ToSql, Type, to_sql_checked};
+use tokio_postgres::{CancelToken, Client, NoTls, SimpleQueryMessage};
+use tokio_postgres_rustls::MakeRustlsConnect;
+
+use crate::sql_util::{build_edit_sql_in, build_page_sql_in};
+use crate::ssh::{SshTunnel, SshTunnelManager};
+use crate::tls::build_rustls_config;
+
+const ENGINE: EngineKind = EngineKind::Postgres;
+const POOL_SIZE: usize = 8;
+const CURSOR: &str = "manta_cur";
+
+fn pg_err(e: tokio_postgres::Error) -> MantaError {
+    if let Some(db) = e.as_db_error() {
+        let msg = format!("{} ({}): {}", db.severity(), db.code().code(), db.message());
+        return if db.code().code().starts_with("28") {
+            MantaError::Auth(msg)
+        } else {
+            MantaError::Driver(msg)
+        };
+    }
+    let mut msg = e.to_string();
+    let mut src = std::error::Error::source(&e);
+    while let Some(s) = src {
+        msg.push_str(": ");
+        msg.push_str(&s.to_string());
+        src = s.source();
+    }
+    MantaError::Driver(msg)
+}
+
+fn connect_err(e: impl std::fmt::Display) -> MantaError {
+    MantaError::Connection(e.to_string())
+}
+
+/// Splits `schema.table` at the first dot; a bare name has no schema.
+fn split_object(object: &str) -> (Option<&str>, &str) {
+    match object.split_once('.') {
+        Some((s, n)) if !s.is_empty() && !n.is_empty() => (Some(s), n),
+        _ => (None, object),
+    }
+}
+
+/// Sends every value in PostgreSQL text format so the server parses it per the target
+/// column type (numeric, uuid, timestamps, ... need no client-side type knowledge).
+#[derive(Debug)]
+struct PgText<'a>(&'a Value);
+
+impl ToSql for PgText<'_> {
+    fn to_sql(
+        &self,
+        _ty: &Type,
+        out: &mut BytesMut,
+    ) -> std::result::Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        let text = match self.0 {
+            Value::Null => return Ok(IsNull::Yes),
+            Value::Bool(b) => b.to_string(),
+            Value::Int(i) => i.to_string(),
+            Value::Float(f) => f.to_string(),
+            Value::Text(s) => s.clone(),
+            Value::Bytes(b) => {
+                let mut s = String::from("\\x");
+                for byte in b {
+                    s.push_str(&format!("{byte:02x}"));
+                }
+                s
+            }
+            Value::Json(j) => j.to_string(),
+        };
+        out.put_slice(text.as_bytes());
+        Ok(IsNull::No)
+    }
+
+    fn accepts(_ty: &Type) -> bool {
+        true
+    }
+
+    fn encode_format(&self, _ty: &Type) -> Format {
+        Format::Text
+    }
+
+    to_sql_checked!();
+}
+
+/// Converts a text-format cell to a typed `Value` using the column's type.
+fn from_text(ty: &Type, text: Option<&str>) -> Value {
+    let Some(t) = text else {
+        return Value::Null;
+    };
+    let parsed = if *ty == Type::BOOL {
+        Some(Value::Bool(t == "t"))
+    } else if *ty == Type::INT2 || *ty == Type::INT4 || *ty == Type::INT8 || *ty == Type::OID {
+        t.parse().ok().map(Value::Int)
+    } else if *ty == Type::FLOAT4 || *ty == Type::FLOAT8 {
+        t.parse().ok().map(Value::Float)
+    } else if *ty == Type::JSON || *ty == Type::JSONB {
+        serde_json::from_str(t).ok().map(Value::Json)
+    } else if *ty == Type::BYTEA {
+        decode_bytea_hex(t).map(Value::Bytes)
+    } else {
+        None
+    };
+    parsed.unwrap_or_else(|| Value::Text(t.to_string()))
+}
+
+fn decode_bytea_hex(t: &str) -> Option<Vec<u8>> {
+    let hex = t.strip_prefix("\\x")?;
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+/// A pooled connection that is discarded (not recycled) unless marked clean again.
+struct Conn {
+    obj: Option<Object>,
+    dirty: bool,
+}
+
+impl Conn {
+    fn client(&self) -> &Client {
+        self.obj.as_ref().expect("connection present until drop")
+    }
+
+    /// Ends any open transaction; on success the connection may go back to the pool.
+    async fn rollback(&mut self) -> Result<()> {
+        self.client()
+            .simple_query("ROLLBACK")
+            .await
+            .map_err(pg_err)?;
+        self.dirty = false;
+        Ok(())
+    }
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        if self.dirty
+            && let Some(obj) = self.obj.take()
+        {
+            // Closes the connection instead of returning it to the pool.
+            drop(Object::take(obj));
+        }
+    }
+}
+
+/// Registered while a query runs so `cancel_query` can target exactly that query.
+struct InFlight {
+    map: Arc<Mutex<HashMap<String, CancelToken>>>,
+    id: String,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
+#[derive(Clone)]
+enum Tls {
+    None,
+    Rustls(MakeRustlsConnect),
+}
+
+pub struct PostgresDriver {
+    base: tokio_postgres::Config,
+    tls: Tls,
+    default_db: String,
+    pools: Mutex<HashMap<String, Pool>>,
+    inflight: Arc<Mutex<HashMap<String, CancelToken>>>,
+    tunnel: Mutex<Option<SshTunnel>>,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl PostgresDriver {
+    /// Opens the SSH tunnel (when configured), builds the pool for the default database and
+    /// verifies it with a `SELECT 1`.
+    pub async fn connect(
+        cfg: &ConnectionConfig,
+        secrets: &ResolvedSecrets,
+        ssh: Arc<SshTunnelManager>,
+    ) -> Result<Self> {
+        let host = cfg.host.clone().unwrap_or_else(|| "localhost".into());
+        let port = cfg.port.unwrap_or(5432);
+        let mut base = tokio_postgres::Config::new();
+        base.user(cfg.username.as_deref().unwrap_or("postgres"));
+        if let Some(pw) = &secrets.password {
+            base.password(pw);
+        }
+        base.connect_timeout(Duration::from_secs(15));
+        base.application_name("manta");
+
+        let tunnel = match &cfg.ssh {
+            Some(ssh_cfg) => {
+                let t = ssh.open(ssh_cfg, secrets, &host, port).await?;
+                // Connect through the tunnel but keep `host` for TLS name verification.
+                base.host(&host)
+                    .hostaddr(std::net::IpAddr::from([127, 0, 0, 1]))
+                    .port(t.local_port());
+                Some(t)
+            }
+            None => {
+                base.host(&host).port(port);
+                None
+            }
+        };
+        let tls = if cfg.tls.enabled {
+            let rustls = build_rustls_config(&cfg.tls, secrets.tls_client_key_pem.as_deref())?;
+            base.ssl_mode(tokio_postgres::config::SslMode::Require);
+            Tls::Rustls(MakeRustlsConnect::new(rustls))
+        } else {
+            Tls::None
+        };
+        let driver = Self {
+            base,
+            tls,
+            default_db: cfg
+                .default_database
+                .clone()
+                .unwrap_or_else(|| "postgres".into()),
+            pools: Mutex::new(HashMap::new()),
+            inflight: Arc::default(),
+            tunnel: Mutex::new(tunnel),
+            closed: false.into(),
+        };
+        let conn = driver.acquire("").await?;
+        conn.client()
+            .simple_query("SELECT 1")
+            .await
+            .map_err(|e| MantaError::Connection(format!("connection check failed: {e}")))?;
+        Ok(driver)
+    }
+
+    /// Backend process ids of queries currently running (the ids `cancel_query` accepts).
+    pub fn in_flight(&self) -> Vec<String> {
+        self.inflight_map().keys().cloned().collect()
+    }
+
+    fn inflight_map(&self) -> MutexGuard<'_, HashMap<String, CancelToken>> {
+        self.inflight.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn pool(&self, database: &str) -> Result<Pool> {
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(MantaError::Connection("connection is closed".into()));
+        }
+        let db = if database.is_empty() {
+            self.default_db.as_str()
+        } else {
+            database
+        };
+        let mut pools = self.pools.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = pools.get(db) {
+            return Ok(p.clone());
+        }
+        let mut cfg = self.base.clone();
+        cfg.dbname(db);
+        let mgr_cfg = ManagerConfig {
+            recycling_method: RecyclingMethod::Clean,
+        };
+        let mgr = match &self.tls {
+            Tls::None => deadpool_postgres::Manager::from_config(cfg, NoTls, mgr_cfg),
+            Tls::Rustls(t) => deadpool_postgres::Manager::from_config(cfg, t.clone(), mgr_cfg),
+        };
+        let pool = Pool::builder(mgr)
+            .max_size(POOL_SIZE)
+            .runtime(Runtime::Tokio1)
+            .wait_timeout(Some(Duration::from_secs(30)))
+            .create_timeout(Some(Duration::from_secs(15)))
+            .build()
+            .map_err(connect_err)?;
+        pools.insert(db.to_string(), pool.clone());
+        Ok(pool)
+    }
+
+    async fn acquire(&self, database: &str) -> Result<Conn> {
+        let obj = self.pool(database)?.get().await.map_err(|e| match e {
+            deadpool_postgres::PoolError::Backend(e) => match pg_err(e) {
+                MantaError::Driver(m) => MantaError::Connection(m),
+                other => other,
+            },
+            other => MantaError::Connection(other.to_string()),
+        })?;
+        Ok(Conn {
+            obj: Some(obj),
+            dirty: false,
+        })
+    }
+
+    /// Fetches the backend pid (optionally after `prefix`, in the same round trip) and
+    /// registers a cancel token under it.
+    async fn track(&self, conn: &Conn, prefix: Option<&str>) -> Result<InFlight> {
+        let sql = match prefix {
+            Some(p) => format!("{p}; SELECT pg_backend_pid()"),
+            None => "SELECT pg_backend_pid()".to_string(),
+        };
+        let msgs = conn.client().simple_query(&sql).await.map_err(pg_err)?;
+        let id = msgs
+            .iter()
+            .find_map(|m| match m {
+                SimpleQueryMessage::Row(r) => r.get(0).map(str::to_string),
+                _ => None,
+            })
+            .ok_or_else(|| MantaError::Driver("no backend pid returned".into()))?;
+        self.inflight_map()
+            .insert(id.clone(), conn.client().cancel_token());
+        Ok(InFlight {
+            map: self.inflight.clone(),
+            id,
+        })
+    }
+
+    /// Runs `queries` (each with an optional row limit) inside one read-only transaction.
+    async fn read_only(
+        &self,
+        database: &str,
+        queries: &[(String, Option<usize>)],
+    ) -> Result<Vec<QueryResult>> {
+        let mut conn = self.acquire(database).await?;
+        conn.dirty = true;
+        let _inflight = self.track(&conn, Some("BEGIN READ ONLY")).await?;
+        let mut out = Vec::new();
+        let mut failure = None;
+        for (sql, limit) in queries {
+            match run_query(conn.client(), sql, *limit).await {
+                Ok(r) => out.push(r),
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            }
+        }
+        let rolled_back = conn.rollback().await;
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        rolled_back?;
+        Ok(out)
+    }
+}
+
+fn is_row_query(sql: &str) -> bool {
+    let first = sql
+        .trim_start()
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or("");
+    ["select", "with", "values", "table"]
+        .iter()
+        .any(|k| first.eq_ignore_ascii_case(k))
+}
+
+/// Runs one statement on a connection already inside a read-only transaction.
+///
+/// `prepare` first: the server refuses multi-statement text there, so the same text can
+/// safely be sent through the simple protocol (which yields text values for every type).
+/// Plain row queries go through a cursor so a limit bounds what is fetched.
+async fn run_query(client: &Client, sql: &str, limit: Option<usize>) -> Result<QueryResult> {
+    let start = Instant::now();
+    let sql = sql.trim().trim_end_matches(';').trim_end();
+    let stmt = client.prepare(sql).await.map_err(pg_err)?;
+    let types: Vec<Type> = stmt.columns().iter().map(|c| c.type_().clone()).collect();
+    let columns: Vec<ColumnInfo> = stmt
+        .columns()
+        .iter()
+        .map(|c| ColumnInfo {
+            name: c.name().to_string(),
+            data_type: c.type_().name().to_string(),
+            nullable: true,
+            is_primary_key: false,
+            default_value: None,
+        })
+        .collect();
+    let msgs = if is_row_query(sql) {
+        client
+            .execute(&format!("DECLARE {CURSOR} NO SCROLL CURSOR FOR {sql}"), &[])
+            .await
+            .map_err(pg_err)?;
+        let fetch = match limit {
+            Some(l) => format!("FETCH FORWARD {} FROM {CURSOR}", l.saturating_add(1)),
+            None => format!("FETCH ALL FROM {CURSOR}"),
+        };
+        let msgs = client.simple_query(&fetch).await.map_err(pg_err)?;
+        client
+            .simple_query(&format!("CLOSE {CURSOR}"))
+            .await
+            .map_err(pg_err)?;
+        msgs
+    } else {
+        client.simple_query(sql).await.map_err(pg_err)?
+    };
+    let mut rows = Vec::new();
+    for m in &msgs {
+        if let SimpleQueryMessage::Row(r) = m {
+            rows.push(
+                types
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ty)| from_text(ty, r.get(i)))
+                    .collect::<Vec<_>>(),
+            );
+        }
+    }
+    let truncated = limit.is_some_and(|l| rows.len() > l);
+    if let Some(l) = limit {
+        rows.truncate(l);
+    }
+    Ok(QueryResult {
+        columns,
+        rows,
+        rows_affected: 0,
+        execution_time_ms: start.elapsed().as_millis() as u64,
+        truncated,
+        total_count: None,
+    })
+}
+
+fn kind_label(relkind: &str) -> &'static str {
+    match relkind {
+        "v" => "view",
+        "m" => "materialized view",
+        "f" => "foreign table",
+        _ => "table",
+    }
+}
+
+async fn object_schema(
+    client: &Client,
+    oid: i64,
+    schema: String,
+    name: String,
+    kind: String,
+) -> Result<ObjectSchema> {
+    let pk: Vec<String> = client
+        .query(
+            "SELECT a.attname::text FROM pg_index i \
+             JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) \
+             WHERE i.indrelid = $1::int8::oid AND i.indisprimary",
+            &[&oid],
+        )
+        .await
+        .map_err(pg_err)?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    let columns = client
+        .query(
+            "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, \
+                    pg_get_expr(d.adbin, d.adrelid) \
+             FROM pg_attribute a \
+             LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+             WHERE a.attrelid = $1::int8::oid AND a.attnum > 0 AND NOT a.attisdropped \
+             ORDER BY a.attnum",
+            &[&oid],
+        )
+        .await
+        .map_err(pg_err)?
+        .iter()
+        .map(|r| {
+            let col: String = r.get(0);
+            ColumnInfo {
+                is_primary_key: pk.contains(&col),
+                name: col,
+                data_type: r.get(1),
+                nullable: r.get(2),
+                default_value: r.get(3),
+            }
+        })
+        .collect();
+    let indexes = client
+        .query(
+            "SELECT ic.relname::text, i.indisunique, i.indisprimary, \
+                    ARRAY(SELECT a.attname::text \
+                          FROM unnest(i.indkey::int2[]) WITH ORDINALITY k(attnum, ord) \
+                          JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum \
+                          ORDER BY k.ord) \
+             FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid \
+             WHERE i.indrelid = $1::int8::oid ORDER BY ic.relname",
+            &[&oid],
+        )
+        .await
+        .map_err(pg_err)?
+        .iter()
+        .map(|r| IndexInfo {
+            name: r.get(0),
+            is_unique: r.get(1),
+            is_primary: r.get(2),
+            columns: r.get(3),
+        })
+        .collect();
+    let foreign_keys = client
+        .query(
+            "SELECT con.conname::text, \
+                    ARRAY(SELECT a.attname::text \
+                          FROM unnest(con.conkey) WITH ORDINALITY k(attnum, ord) \
+                          JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum \
+                          ORDER BY k.ord), \
+                    con.confrelid::regclass::text, \
+                    ARRAY(SELECT a.attname::text \
+                          FROM unnest(con.confkey) WITH ORDINALITY k(attnum, ord) \
+                          JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum \
+                          ORDER BY k.ord) \
+             FROM pg_constraint con \
+             WHERE con.conrelid = $1::int8::oid AND con.contype = 'f' ORDER BY con.conname",
+            &[&oid],
+        )
+        .await
+        .map_err(pg_err)?
+        .iter()
+        .map(|r| ForeignKeyInfo {
+            name: Some(r.get(0)),
+            columns: r.get(1),
+            referenced_table: r.get(2),
+            referenced_columns: r.get(3),
+        })
+        .collect();
+    Ok(ObjectSchema {
+        name,
+        schema: Some(schema),
+        kind,
+        columns,
+        indexes,
+        foreign_keys,
+    })
+}
+
+#[async_trait]
+impl DriverAdapter for PostgresDriver {
+    fn engine(&self) -> EngineKind {
+        ENGINE
+    }
+
+    fn capabilities(&self) -> DriverCapabilities {
+        DriverCapabilities {
+            data_model: DataModel::Tabular,
+            supports_schemas: true,
+            supports_transactions: true,
+            supports_explain: true,
+            supports_cancel: true,
+            supports_inline_edit: true,
+            supports_pagination: true,
+        }
+    }
+
+    async fn list_databases(&self) -> Result<Vec<String>> {
+        let conn = self.acquire("").await?;
+        let rows = conn
+            .client()
+            .query(
+                "SELECT datname::text FROM pg_database \
+                 WHERE NOT datistemplate AND datallowconn ORDER BY 1",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(rows.iter().map(|r| r.get(0)).collect())
+    }
+
+    /// `object` is a table name, or `schema.table` to disambiguate.
+    async fn get_schema(&self, database: &str, object: Option<&str>) -> Result<SchemaSummary> {
+        let conn = self.acquire(database).await?;
+        let client = conn.client();
+        let found = client
+            .query(
+                "SELECT c.oid::int8, n.nspname::text, c.relname::text, c.relkind::text \
+                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE c.relkind IN ('r','p','v','m','f') \
+                   AND n.nspname NOT IN ('pg_catalog','information_schema') \
+                   AND n.nspname NOT LIKE 'pg\\_toast%' \
+                   AND ($1::text IS NULL OR c.relname = $1 OR n.nspname || '.' || c.relname = $1) \
+                 ORDER BY n.nspname, c.relname",
+                &[&object],
+            )
+            .await
+            .map_err(pg_err)?;
+        if let Some(o) = object
+            && found.is_empty()
+        {
+            return Err(MantaError::Driver(format!("object not found: {o}")));
+        }
+        let mut objects = Vec::new();
+        for r in &found {
+            let kind: String = r.get(3);
+            objects.push(
+                object_schema(
+                    client,
+                    r.get(0),
+                    r.get(1),
+                    r.get(2),
+                    kind_label(&kind).to_string(),
+                )
+                .await?,
+            );
+        }
+        let database = if database.is_empty() {
+            self.default_db.clone()
+        } else {
+            database.to_string()
+        };
+        Ok(SchemaSummary { database, objects })
+    }
+
+    async fn fetch_page(&self, database: &str, req: PageRequest) -> Result<QueryResult> {
+        let (schema, table) = split_object(&req.object);
+        let table = table.to_string();
+        let schema = schema.map(str::to_string);
+        let req = PageRequest {
+            object: table,
+            ..req
+        };
+        // The raw `filter` is embedded in the SQL: only ever run it read-only.
+        let (sql, count_sql) = build_page_sql_in(ENGINE, schema.as_deref(), &req);
+        let mut results = self
+            .read_only(database, &[(sql, None), (count_sql, None)])
+            .await?;
+        let count = results.pop().expect("two results");
+        let mut page = results.pop().expect("two results");
+        page.total_count = match count.rows.first().and_then(|r| r.first()) {
+            Some(Value::Int(n)) => Some(*n as u64),
+            _ => None,
+        };
+        Ok(page)
+    }
+
+    async fn execute_read(
+        &self,
+        database: &str,
+        query: &str,
+        limit: Option<usize>,
+    ) -> Result<QueryResult> {
+        let mut r = self
+            .read_only(database, &[(query.to_string(), limit)])
+            .await?;
+        Ok(r.pop().expect("one result"))
+    }
+
+    /// `rows_affected` is the sum of the command counts of every statement in the batch
+    /// (a `SELECT` in the batch contributes the number of rows it returned).
+    async fn execute_write(&self, database: &str, statement: &str) -> Result<QueryResult> {
+        let mut conn = self.acquire(database).await?;
+        conn.dirty = true;
+        let _inflight = self.track(&conn, None).await?;
+        let start = Instant::now();
+        let msgs = match conn.client().simple_query(statement).await {
+            Ok(m) => m,
+            Err(e) => {
+                // Success makes the connection clean again; failure keeps it discarded.
+                let _ = conn.rollback().await;
+                return Err(pg_err(e));
+            }
+        };
+        let rows_affected = msgs
+            .iter()
+            .filter_map(|m| match m {
+                SimpleQueryMessage::CommandComplete(n) => Some(*n),
+                _ => None,
+            })
+            .sum();
+        // `SAVEPOINT` is only legal inside a transaction block: it succeeds iff the batch left
+        // one open (including read-only and failed-state ones) and errors 25P01 otherwise.
+        match conn.client().simple_query("SAVEPOINT manta_probe").await {
+            Err(e) if e.code() == Some(&SqlState::NO_ACTIVE_SQL_TRANSACTION) => {
+                conn.dirty = false;
+                Ok(QueryResult {
+                    rows_affected,
+                    execution_time_ms: start.elapsed().as_millis() as u64,
+                    ..Default::default()
+                })
+            }
+            Err(e) => {
+                let _ = conn.rollback().await;
+                Err(pg_err(e))
+            }
+            Ok(_) => {
+                let _ = conn.rollback().await;
+                Err(MantaError::QueryRejected(
+                    "statement left a transaction open".into(),
+                ))
+            }
+        }
+    }
+
+    async fn apply_edits(&self, database: &str, table: &str, edits: &[CellEdit]) -> Result<u64> {
+        let (schema, table) = split_object(table);
+        let mut conn = self.acquire(database).await?;
+        let client = conn.obj.as_mut().expect("connection present");
+        // Dropping `tx` on error rolls everything back.
+        let tx = client.transaction().await.map_err(pg_err)?;
+        let mut affected = 0u64;
+        for edit in edits {
+            let sql = build_edit_sql_in(ENGINE, schema, table, edit)?;
+            let stmt = tx.prepare(&sql).await.map_err(pg_err)?;
+            let params: Vec<PgText<'_>> = std::iter::once(&edit.new_value)
+                .chain(edit.primary_key.iter().map(|(_, v)| v))
+                .map(PgText)
+                .collect();
+            let refs: Vec<&(dyn ToSql + Sync)> =
+                params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+            affected += tx.execute(&stmt, &refs).await.map_err(pg_err)?;
+        }
+        tx.commit().await.map_err(pg_err)?;
+        Ok(affected)
+    }
+
+    /// `query_id` is the backend process id of a running query (see [`Self::in_flight`]).
+    /// An id that is not currently running is a no-op, so unrelated work is never cancelled.
+    async fn cancel_query(&self, query_id: &str) -> Result<()> {
+        let token = self.inflight_map().get(query_id).cloned();
+        let Some(token) = token else {
+            return Ok(());
+        };
+        match &self.tls {
+            Tls::None => token.cancel_query(NoTls).await,
+            Tls::Rustls(t) => token.cancel_query(t.clone()).await,
+        }
+        .map_err(pg_err)
+    }
+
+    async fn close(&self) -> Result<()> {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let pools: Vec<Pool> = self
+            .pools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, p)| p)
+            .collect();
+        for p in pools {
+            p.close();
+        }
+        self.inflight_map().clear();
+        drop(self.tunnel.lock().unwrap_or_else(|e| e.into_inner()).take());
+        Ok(())
+    }
+}

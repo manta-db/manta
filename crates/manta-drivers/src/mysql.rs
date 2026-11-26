@@ -1,0 +1,682 @@
+//! MySQL / MariaDB driver on a `mysql_async` pool (`reset_connection(true)`), with optional
+//! SSH tunnel and rustls TLS (ring provider; `mysql_async` builds its own rustls config from
+//! [`SslOpts`], so it is configured from `TlsConfig` here instead of via `build_rustls_config`).
+//!
+//! Read layer (layer 2): every read runs as `START TRANSACTION READ ONLY` -> statement ->
+//! `ROLLBACK`. The statement is *prepared*, never sent as text: the server rejects
+//! multi-statement text in `PREPARE`, so user SQL cannot `COMMIT` out of the transaction.
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
+use manta_core::driver::{
+    CellEdit, ColumnInfo, DataModel, DriverAdapter, DriverCapabilities, ForeignKeyInfo, IndexInfo,
+    ObjectSchema, PageRequest, QueryResult, SchemaSummary, Value,
+};
+use manta_core::{MantaError, Result};
+use mysql_async::consts::{ColumnFlags, ColumnType};
+use mysql_async::prelude::Queryable;
+use mysql_async::{
+    ClientIdentity, Column, Conn, Opts, OptsBuilder, Params, Pool, PoolConstraints, PoolOpts, Row,
+    SslOpts, TxOpts, Value as MyValue,
+};
+
+use crate::sql_util::{build_edit_sql_in, build_page_sql_in, quote_ident};
+use crate::ssh::{SshTunnel, SshTunnelManager};
+
+/// MySQL error `ER_CANT_CHANGE_TX_CHARACTERISTICS` (same code on MariaDB).
+const ER_CANT_CHANGE_TX_CHARACTERISTICS: u16 = 1568;
+const ER_ACCESS_DENIED: u16 = 1045;
+const BINARY_CHARSET: u16 = 63;
+const POOL_SIZE: usize = 8;
+
+fn my_err(e: mysql_async::Error) -> MantaError {
+    match e {
+        mysql_async::Error::Server(s) => {
+            let msg = format!("{} ({}): {}", s.code, s.state, s.message);
+            if s.code == ER_ACCESS_DENIED {
+                MantaError::Auth(msg)
+            } else {
+                MantaError::Driver(msg)
+            }
+        }
+        mysql_async::Error::Io(e) => MantaError::Connection(e.to_string()),
+        other => MantaError::Driver(other.to_string()),
+    }
+}
+
+fn server_code(e: &mysql_async::Error) -> Option<u16> {
+    match e {
+        mysql_async::Error::Server(s) => Some(s.code),
+        _ => None,
+    }
+}
+
+fn to_my(v: &Value) -> MyValue {
+    match v {
+        Value::Null => MyValue::NULL,
+        Value::Bool(b) => MyValue::Int(i64::from(*b)),
+        Value::Int(i) => MyValue::Int(*i),
+        Value::Float(f) => MyValue::Double(*f),
+        Value::Text(s) => MyValue::Bytes(s.clone().into_bytes()),
+        Value::Bytes(b) => MyValue::Bytes(b.clone()),
+        Value::Json(j) => MyValue::Bytes(j.to_string().into_bytes()),
+    }
+}
+
+fn fmt_micros(us: u32) -> String {
+    if us == 0 {
+        String::new()
+    } else {
+        format!(".{us:06}")
+    }
+}
+
+fn from_my(v: &MyValue, col: &Column) -> Value {
+    let ty = col.column_type();
+    match v {
+        MyValue::NULL => Value::Null,
+        MyValue::Int(i) => Value::Int(*i),
+        MyValue::UInt(u) => i64::try_from(*u)
+            .map(Value::Int)
+            .unwrap_or_else(|_| Value::Text(u.to_string())),
+        MyValue::Float(f) => Value::Float(f.to_string().parse().unwrap_or(f64::from(*f))),
+        MyValue::Double(f) => Value::Float(*f),
+        MyValue::Date(y, mo, d, h, mi, s, us) => {
+            if ty == ColumnType::MYSQL_TYPE_DATE {
+                Value::Text(format!("{y:04}-{mo:02}-{d:02}"))
+            } else {
+                Value::Text(format!(
+                    "{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}{}",
+                    fmt_micros(*us)
+                ))
+            }
+        }
+        MyValue::Time(neg, days, h, mi, s, us) => {
+            let hours = u32::from(*h) + days * 24;
+            Value::Text(format!(
+                "{}{hours:02}:{mi:02}:{s:02}{}",
+                if *neg { "-" } else { "" },
+                fmt_micros(*us)
+            ))
+        }
+        MyValue::Bytes(b) => {
+            let binary = matches!(
+                ty,
+                ColumnType::MYSQL_TYPE_TINY_BLOB
+                    | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
+                    | ColumnType::MYSQL_TYPE_LONG_BLOB
+                    | ColumnType::MYSQL_TYPE_BLOB
+                    | ColumnType::MYSQL_TYPE_STRING
+                    | ColumnType::MYSQL_TYPE_VAR_STRING
+                    | ColumnType::MYSQL_TYPE_VARCHAR
+            ) && (col.character_set() == BINARY_CHARSET
+                || col.flags().contains(ColumnFlags::BINARY_FLAG)
+                    && col.character_set() == BINARY_CHARSET)
+                || matches!(
+                    ty,
+                    ColumnType::MYSQL_TYPE_GEOMETRY | ColumnType::MYSQL_TYPE_BIT
+                );
+            if binary {
+                Value::Bytes(b.clone())
+            } else if ty == ColumnType::MYSQL_TYPE_JSON {
+                serde_json::from_slice(b)
+                    .map(Value::Json)
+                    .unwrap_or_else(|_| Value::Text(String::from_utf8_lossy(b).into_owned()))
+            } else {
+                Value::Text(String::from_utf8_lossy(b).into_owned())
+            }
+        }
+    }
+}
+
+fn column_info(col: &Column) -> ColumnInfo {
+    ColumnInfo {
+        name: col.name_str().into_owned(),
+        data_type: format!("{:?}", col.column_type())
+            .trim_start_matches("MYSQL_TYPE_")
+            .to_ascii_lowercase(),
+        nullable: !col.flags().contains(ColumnFlags::NOT_NULL_FLAG),
+        is_primary_key: col.flags().contains(ColumnFlags::PRI_KEY_FLAG),
+        default_value: None,
+    }
+}
+
+/// Registered while a query runs so `cancel_query` only targets that connection's query.
+struct InFlight {
+    ids: Arc<Mutex<HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
+pub struct MySqlDriver {
+    engine: EngineKind,
+    pool: Pool,
+    opts: Opts,
+    default_db: Option<String>,
+    inflight: Arc<Mutex<HashSet<String>>>,
+    tunnel: Mutex<Option<SshTunnel>>,
+}
+
+fn ssl_opts(
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+    tunnel_host: Option<&str>,
+) -> Result<SslOpts> {
+    let tls = &cfg.tls;
+    let mut ssl = SslOpts::default();
+    if let Some(ca) = &tls.ca_cert_path {
+        ssl = ssl.with_root_certs(vec![ca.clone().into()]);
+    }
+    match (&tls.client_cert_path, secrets.tls_client_key_pem.as_deref()) {
+        (Some(cert), Some(key)) => {
+            ssl = ssl.with_client_identity(Some(ClientIdentity::new(
+                cert.clone().into(),
+                key.as_bytes().to_vec().into(),
+            )));
+        }
+        (Some(p), None) => {
+            return Err(MantaError::Auth(format!(
+                "TLS client certificate {} configured but no client key is stored",
+                p.display()
+            )));
+        }
+        (None, _) => {}
+    }
+    if tls.danger_accept_invalid_certs {
+        ssl = ssl
+            .with_danger_accept_invalid_certs(true)
+            .with_danger_skip_domain_validation(true);
+    }
+    // Through a tunnel the TCP peer is 127.0.0.1: verify the certificate against the real host.
+    if let Some(h) = tunnel_host {
+        ssl = ssl.with_danger_tls_hostname_override(Some(h.to_string()));
+    }
+    Ok(ssl)
+}
+
+impl MySqlDriver {
+    /// Opens the SSH tunnel (when configured), builds the pool and verifies it with a checkout.
+    /// `cfg.engine` (MySql or MariaDb) is reported by [`DriverAdapter::engine`].
+    pub async fn connect(
+        cfg: &ConnectionConfig,
+        secrets: &ResolvedSecrets,
+        ssh: Arc<SshTunnelManager>,
+    ) -> Result<Self> {
+        let host = cfg.host.clone().unwrap_or_else(|| "localhost".into());
+        let port = cfg.port.unwrap_or(3306);
+        let (tunnel, connect_host, connect_port) = match &cfg.ssh {
+            Some(ssh_cfg) => {
+                let t = ssh.open(ssh_cfg, secrets, &host, port).await?;
+                let p = t.local_port();
+                (Some(t), "127.0.0.1".to_string(), p)
+            }
+            None => (None, host.clone(), port),
+        };
+        let mut builder = OptsBuilder::default()
+            .ip_or_hostname(connect_host)
+            .tcp_port(connect_port)
+            .user(Some(cfg.username.as_deref().unwrap_or("root")))
+            .pass(secrets.password.clone())
+            .db_name(cfg.default_database.clone())
+            .prefer_socket(false)
+            .client_found_rows(true)
+            .stmt_cache_size(0)
+            .pool_opts(
+                PoolOpts::default()
+                    .with_constraints(PoolConstraints::new(0, POOL_SIZE).expect("0 <= max"))
+                    .with_reset_connection(true),
+            );
+        if cfg.tls.enabled {
+            let tunnel_host = tunnel.is_some().then_some(host.as_str());
+            builder = builder.ssl_opts(ssl_opts(cfg, secrets, tunnel_host)?);
+        }
+        let opts = Opts::from(builder);
+        let driver = Self {
+            engine: cfg.engine,
+            pool: Pool::new(opts.clone()),
+            opts,
+            default_db: cfg.default_database.clone(),
+            inflight: Arc::default(),
+            tunnel: Mutex::new(tunnel),
+        };
+        let mut conn = tokio::time::timeout(Duration::from_secs(15), driver.pool.get_conn())
+            .await
+            .map_err(|_| MantaError::Connection(format!("connect to {host}:{port} timed out")))?
+            .map_err(|e| match my_err(e) {
+                MantaError::Driver(m) => MantaError::Connection(m),
+                other => other,
+            })?;
+        conn.query_drop("SELECT 1").await.map_err(my_err)?;
+        drop(conn);
+        Ok(driver)
+    }
+
+    /// Connection ids of queries currently running (the ids `cancel_query` accepts).
+    pub fn in_flight(&self) -> Vec<String> {
+        self.inflight_set().iter().cloned().collect()
+    }
+
+    fn inflight_set(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.inflight.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn effective_db<'a>(&'a self, database: &'a str) -> Option<&'a str> {
+        if database.is_empty() {
+            self.default_db.as_deref()
+        } else {
+            Some(database)
+        }
+    }
+
+    /// Checks out a connection, selects the database and registers it as in flight.
+    async fn acquire(&self, database: &str) -> Result<(Conn, InFlight)> {
+        let mut conn = self.pool.get_conn().await.map_err(|e| match my_err(e) {
+            MantaError::Driver(m) => MantaError::Connection(m),
+            other => other,
+        })?;
+        if let Some(db) = self.effective_db(database) {
+            conn.query_drop(format!("USE {}", quote_ident(self.engine, db)))
+                .await
+                .map_err(my_err)?;
+        }
+        let id = conn.id().to_string();
+        self.inflight_set().insert(id.clone());
+        Ok((
+            conn,
+            InFlight {
+                ids: self.inflight.clone(),
+                id,
+            },
+        ))
+    }
+
+    /// Runs `queries` (each with an optional row limit) inside one read-only transaction.
+    async fn read_only(
+        &self,
+        database: &str,
+        queries: &[(String, Option<usize>)],
+    ) -> Result<Vec<QueryResult>> {
+        let (mut conn, _inflight) = self.acquire(database).await?;
+        // Session-level read-only is what makes MySQL refuse DDL too: DDL implicitly commits
+        // and would otherwise run outside the READ ONLY transaction.
+        conn.query_drop("SET SESSION TRANSACTION READ ONLY")
+            .await
+            .map_err(my_err)?;
+        conn.query_drop("START TRANSACTION READ ONLY")
+            .await
+            .map_err(my_err)?;
+        let mut out = Vec::new();
+        let mut failure = None;
+        for (sql, limit) in queries {
+            match run_prepared(&mut conn, &self.opts, sql, *limit).await {
+                Ok(r) => out.push(r),
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            }
+        }
+        let restored = match conn.query_drop("ROLLBACK").await {
+            Ok(()) => conn.query_drop("SET SESSION TRANSACTION READ WRITE").await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = restored {
+            // Never hand a connection with unknown tx/session state back to the pool.
+            let _ = conn.disconnect().await;
+            if failure.is_none() {
+                return Err(my_err(e));
+            }
+        }
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(out),
+        }
+    }
+}
+
+/// Prepares and runs one statement. When `limit` cuts the result short, the server-side query
+/// is killed (from a second connection) instead of draining the unread rows.
+async fn run_prepared(
+    conn: &mut Conn,
+    opts: &Opts,
+    sql: &str,
+    limit: Option<usize>,
+) -> Result<QueryResult> {
+    let start = Instant::now();
+    let sql = sql.trim().trim_end_matches(';').trim_end();
+    let stmt = conn.prep(sql).await.map_err(my_err)?;
+    let conn_id = conn.id();
+    let run = async {
+        let mut result = conn.exec_iter(&stmt, ()).await.map_err(my_err)?;
+        let cols = result.columns();
+        let columns: Vec<ColumnInfo> = cols
+            .as_deref()
+            .map(|c| c.iter().map(column_info).collect())
+            .unwrap_or_default();
+        let mut rows = Vec::new();
+        let mut truncated = false;
+        while let Some(row) = result.next().await.map_err(my_err)? {
+            if limit.is_some_and(|l| rows.len() >= l) {
+                truncated = true;
+                break;
+            }
+            rows.push(convert_row(&row));
+        }
+        if truncated {
+            if let Ok(mut killer) = Conn::new(opts.clone()).await {
+                let _ = killer.query_drop(format!("KILL QUERY {conn_id}")).await;
+                let _ = killer.disconnect().await;
+            }
+            // Reads whatever was already in flight; ends with an "interrupted" error.
+            let _ = result.drop_result().await;
+        } else {
+            result.drop_result().await.map_err(my_err)?;
+        }
+        Ok::<_, MantaError>((columns, rows, truncated))
+    };
+    let out = run.await;
+    let (columns, rows, truncated) = match out {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = conn.close(stmt).await;
+            return Err(e);
+        }
+    };
+    conn.close(stmt).await.map_err(my_err)?;
+    Ok(QueryResult {
+        columns,
+        rows,
+        rows_affected: 0,
+        execution_time_ms: start.elapsed().as_millis() as u64,
+        truncated,
+        total_count: None,
+    })
+}
+
+fn convert_row(row: &Row) -> Vec<Value> {
+    row.columns_ref()
+        .iter()
+        .enumerate()
+        .map(|(i, col)| row.as_ref(i).map_or(Value::Null, |v| from_my(v, col)))
+        .collect()
+}
+
+fn text(row: &Row, i: usize) -> String {
+    row.get::<Option<String>, _>(i)
+        .flatten()
+        .unwrap_or_default()
+}
+
+#[async_trait]
+impl DriverAdapter for MySqlDriver {
+    fn engine(&self) -> EngineKind {
+        self.engine
+    }
+
+    fn capabilities(&self) -> DriverCapabilities {
+        DriverCapabilities {
+            data_model: DataModel::Tabular,
+            supports_schemas: false,
+            supports_transactions: true,
+            supports_explain: true,
+            supports_cancel: true,
+            supports_inline_edit: true,
+            supports_pagination: true,
+        }
+    }
+
+    async fn list_databases(&self) -> Result<Vec<String>> {
+        let mut conn = self.pool.get_conn().await.map_err(my_err)?;
+        let rows: Vec<Row> = conn
+            .query("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME")
+            .await
+            .map_err(my_err)?;
+        Ok(rows.iter().map(|r| text(r, 0)).collect())
+    }
+
+    async fn get_schema(&self, database: &str, object: Option<&str>) -> Result<SchemaSummary> {
+        let db = self
+            .effective_db(database)
+            .ok_or_else(|| MantaError::Driver("no database selected".into()))?
+            .to_string();
+        let mut conn = self.pool.get_conn().await.map_err(my_err)?;
+        let tables: Vec<Row> = conn
+            .exec(
+                "SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA = ? AND (? IS NULL OR TABLE_NAME = ?) ORDER BY TABLE_NAME",
+                (db.as_str(), object, object),
+            )
+            .await
+            .map_err(my_err)?;
+        if let Some(o) = object
+            && tables.is_empty()
+        {
+            return Err(MantaError::Driver(format!("object not found: {o}")));
+        }
+        let mut objects = Vec::new();
+        for t in &tables {
+            let name = text(t, 0);
+            let kind = if text(t, 1).contains("VIEW") {
+                "view"
+            } else {
+                "table"
+            };
+            let cols: Vec<Row> = conn
+                .exec(
+                    "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT \
+                     FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+                     ORDER BY ORDINAL_POSITION",
+                    (db.as_str(), name.as_str()),
+                )
+                .await
+                .map_err(my_err)?;
+            let columns = cols
+                .iter()
+                .map(|r| ColumnInfo {
+                    name: text(r, 0),
+                    data_type: text(r, 1),
+                    nullable: text(r, 2) == "YES",
+                    is_primary_key: text(r, 3) == "PRI",
+                    default_value: r.get::<Option<String>, _>(4).flatten(),
+                })
+                .collect();
+            let idx: Vec<Row> = conn
+                .exec(
+                    "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME FROM information_schema.STATISTICS \
+                     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY INDEX_NAME, SEQ_IN_INDEX",
+                    (db.as_str(), name.as_str()),
+                )
+                .await
+                .map_err(my_err)?;
+            let mut indexes: Vec<IndexInfo> = Vec::new();
+            for r in &idx {
+                let iname = text(r, 0);
+                if indexes.last().is_none_or(|i| i.name != iname) {
+                    indexes.push(IndexInfo {
+                        is_unique: r.get::<i64, _>(1).unwrap_or(1) == 0,
+                        is_primary: iname == "PRIMARY",
+                        name: iname,
+                        columns: Vec::new(),
+                    });
+                }
+                indexes.last_mut().expect("pushed").columns.push(text(r, 2));
+            }
+            let fks: Vec<Row> = conn
+                .exec(
+                    "SELECT CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME \
+                     FROM information_schema.KEY_COLUMN_USAGE \
+                     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL \
+                     ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION",
+                    (db.as_str(), name.as_str()),
+                )
+                .await
+                .map_err(my_err)?;
+            let mut foreign_keys: Vec<ForeignKeyInfo> = Vec::new();
+            for r in &fks {
+                let fname = text(r, 0);
+                if foreign_keys
+                    .last()
+                    .is_none_or(|f| f.name.as_deref() != Some(&fname))
+                {
+                    foreign_keys.push(ForeignKeyInfo {
+                        name: Some(fname),
+                        columns: Vec::new(),
+                        referenced_table: text(r, 2),
+                        referenced_columns: Vec::new(),
+                    });
+                }
+                let fk = foreign_keys.last_mut().expect("pushed");
+                fk.columns.push(text(r, 1));
+                fk.referenced_columns.push(text(r, 3));
+            }
+            objects.push(ObjectSchema {
+                name,
+                schema: Some(db.clone()),
+                kind: kind.to_string(),
+                columns,
+                indexes,
+                foreign_keys,
+            });
+        }
+        Ok(SchemaSummary {
+            database: db,
+            objects,
+        })
+    }
+
+    async fn fetch_page(&self, database: &str, req: PageRequest) -> Result<QueryResult> {
+        let schema = self.effective_db(database).map(str::to_string);
+        // The raw `filter` is embedded in the SQL: only ever run it read-only.
+        let (sql, count_sql) = build_page_sql_in(self.engine, schema.as_deref(), &req);
+        let mut results = self
+            .read_only(database, &[(sql, None), (count_sql, None)])
+            .await?;
+        let count = results.pop().expect("two results");
+        let mut page = results.pop().expect("two results");
+        page.total_count = match count.rows.first().and_then(|r| r.first()) {
+            Some(Value::Int(n)) => Some(*n as u64),
+            _ => None,
+        };
+        Ok(page)
+    }
+
+    async fn execute_read(
+        &self,
+        database: &str,
+        query: &str,
+        limit: Option<usize>,
+    ) -> Result<QueryResult> {
+        let mut r = self
+            .read_only(database, &[(query.to_string(), limit)])
+            .await?;
+        Ok(r.pop().expect("one result"))
+    }
+
+    /// `rows_affected` is the sum of the affected-row counts of every statement in the batch
+    /// (matched rows, `CLIENT_FOUND_ROWS`); `SELECT`s contribute 0.
+    async fn execute_write(&self, database: &str, statement: &str) -> Result<QueryResult> {
+        let (mut conn, _inflight) = self.acquire(database).await?;
+        let start = Instant::now();
+        let ran: Result<u64> = async {
+            let mut result = conn.query_iter(statement).await.map_err(my_err)?;
+            let mut total = 0u64;
+            // Moving past a result set makes the connection report the *next* set's count,
+            // so read it at the top of each iteration.
+            loop {
+                total += result.affected_rows();
+                if result.is_empty() {
+                    break;
+                }
+                result.collect::<Row>().await.map_err(my_err)?;
+            }
+            Ok(total)
+        }
+        .await;
+        let rows_affected = match ran {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = conn.query_drop("ROLLBACK").await;
+                return Err(e);
+            }
+        };
+        // Changing transaction characteristics is an error exactly while a transaction is open
+        // (MySQL and MariaDB alike); READ WRITE is the default, so the idle case is a no-op.
+        match conn.query_drop("SET TRANSACTION READ WRITE").await {
+            Ok(()) => Ok(QueryResult {
+                rows_affected,
+                execution_time_ms: start.elapsed().as_millis() as u64,
+                ..Default::default()
+            }),
+            Err(e) if server_code(&e) == Some(ER_CANT_CHANGE_TX_CHARACTERISTICS) => {
+                let _ = conn.query_drop("ROLLBACK").await;
+                Err(MantaError::QueryRejected(
+                    "statement left a transaction open".into(),
+                ))
+            }
+            Err(e) => {
+                let _ = conn.query_drop("ROLLBACK").await;
+                Err(my_err(e))
+            }
+        }
+    }
+
+    async fn apply_edits(&self, database: &str, table: &str, edits: &[CellEdit]) -> Result<u64> {
+        let (mut conn, _inflight) = self.acquire(database).await?;
+        let schema = self.effective_db(database).map(str::to_string);
+        // Dropping `tx` on error rolls everything back.
+        let mut tx = conn
+            .start_transaction(TxOpts::default())
+            .await
+            .map_err(my_err)?;
+        let mut affected = 0u64;
+        for edit in edits {
+            let sql = build_edit_sql_in(self.engine, schema.as_deref(), table, edit)?;
+            let params: Vec<MyValue> = std::iter::once(&edit.new_value)
+                .chain(edit.primary_key.iter().map(|(_, v)| v))
+                .map(to_my)
+                .collect();
+            let result = tx
+                .exec_iter(sql, Params::Positional(params))
+                .await
+                .map_err(my_err)?;
+            affected += result.affected_rows();
+            result.drop_result().await.map_err(my_err)?;
+        }
+        tx.commit().await.map_err(my_err)?;
+        Ok(affected)
+    }
+
+    /// `query_id` is the connection id of a running query (see [`Self::in_flight`]); the query
+    /// is killed with `KILL QUERY` from a separate connection. An id that is not currently
+    /// running is a no-op, so unrelated work is never cancelled.
+    async fn cancel_query(&self, query_id: &str) -> Result<()> {
+        let Ok(id) = query_id.parse::<u32>() else {
+            return Ok(());
+        };
+        if !self.inflight_set().contains(query_id) {
+            return Ok(());
+        }
+        let mut killer = Conn::new(self.opts.clone()).await.map_err(my_err)?;
+        let res = killer.query_drop(format!("KILL QUERY {id}")).await;
+        let _ = killer.disconnect().await;
+        res.map_err(my_err)
+    }
+
+    async fn close(&self) -> Result<()> {
+        self.inflight_set().clear();
+        drop(self.tunnel.lock().unwrap_or_else(|e| e.into_inner()).take());
+        self.pool.clone().disconnect().await.map_err(my_err)
+    }
+}

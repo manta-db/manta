@@ -2,6 +2,7 @@
 
 use manta_core::connection::EngineKind;
 use manta_core::driver::{CellEdit, PageRequest, SortDirection};
+use manta_core::{MantaError, Result};
 
 /// Quotes an identifier for `engine`, doubling embedded quote characters.
 pub fn quote_ident(engine: EngineKind, ident: &str) -> String {
@@ -55,7 +56,10 @@ pub fn build_page_sql_in(
 /// Builds a parameterised `UPDATE` for one cell edit.
 ///
 /// Parameters, in order: the new value, then each primary-key value.
-pub fn build_edit_sql(engine: EngineKind, table: &str, edit: &CellEdit) -> String {
+///
+/// Fails with `QueryRejected` when the edit has no primary key: the statement would
+/// otherwise have no predicate and update every row.
+pub fn build_edit_sql(engine: EngineKind, table: &str, edit: &CellEdit) -> Result<String> {
     build_edit_sql_in(engine, None, table, edit)
 }
 
@@ -65,7 +69,12 @@ pub fn build_edit_sql_in(
     schema: Option<&str>,
     table: &str,
     edit: &CellEdit,
-) -> String {
+) -> Result<String> {
+    if edit.primary_key.is_empty() {
+        return Err(MantaError::QueryRejected(
+            "cell edit without a primary key would update every row".into(),
+        ));
+    }
     let placeholder = |n: usize| match engine {
         EngineKind::Postgres => format!("${n}"),
         _ => "?".to_string(),
@@ -76,11 +85,11 @@ pub fn build_edit_sql_in(
         .enumerate()
         .map(|(i, (col, _))| format!("{} = {}", quote_ident(engine, col), placeholder(i + 2)))
         .collect();
-    format!(
+    Ok(format!(
         "UPDATE {} SET {} = {} WHERE {}",
         quote_qualified(engine, schema, table),
         quote_ident(engine, &edit.column),
         placeholder(1),
         wheres.join(" AND ")
-    )
+    ))
 }
