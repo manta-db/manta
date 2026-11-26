@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/manta-core", "crates/manta-bridge", "crates/manta-cli", "crates/manta-drivers"]
+members = ["crates/manta-core", "crates/manta-bridge", "crates/manta-cli", "crates/manta-drivers", "crates/manta-e2e"]
 resolver = "2"
 
 [workspace.dependencies]

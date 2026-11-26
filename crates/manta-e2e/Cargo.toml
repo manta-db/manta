@@ -1,0 +1,16 @@
+[package]
+name = "manta-e2e"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+manta-bridge = { path = "../manta-bridge" }
+manta-cli = { path = "../manta-cli" }
+manta-core = { path = "../manta-core" }
+# SQLite only: keeps the test crate off the postgres/mysql dependency trees.
+manta-drivers = { path = "../manta-drivers", default-features = false, features = ["sqlite"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde_json = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
