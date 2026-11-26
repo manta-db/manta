@@ -13,6 +13,7 @@ manta-core = { path = "../manta-core" }
 manta-drivers = { path = "../manta-drivers" }
 manta-terminal = { path = "../manta-terminal" }
 notify-rust = "4"
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
 uuid = { workspace = true, features = ["v4"] }

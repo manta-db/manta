@@ -4612,6 +4612,7 @@ dependencies = [
  "manta-drivers",
  "manta-terminal",
  "notify-rust",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
