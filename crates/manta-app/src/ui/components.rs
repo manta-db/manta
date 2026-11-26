@@ -1,0 +1,197 @@
+//! Shared view components. Colours come from the active palette; buttons build
+//! on the library `Button`, whose theme is already mapped to our tokens
+//! (hover one shade, press darker, accent focus ring).
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::*;
+use manta_core::connection::{EngineKind, EnvTag};
+
+use super::brand::{BrandIcon, resolve_engine_icon};
+use super::chrome::env_label;
+use super::theme_runtime::{palette, with_alpha};
+use super::tokens::{DARK, env_color};
+
+const WHITE: u32 = 0xffffff;
+
+fn labelled(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: Option<IconName>,
+) -> Button {
+    let b = Button::new(id).label(label).small();
+    match icon {
+        Some(icon) => b.icon(Icon::new(icon)),
+        None => b,
+    }
+}
+
+/// The one primary (accent-filled) button.
+pub fn primary_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: Option<IconName>,
+) -> Button {
+    labelled(id, label, icon).primary()
+}
+
+/// The one ghost button: no fill until hovered.
+pub fn ghost_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: Option<IconName>,
+) -> Button {
+    labelled(id, label, icon).ghost()
+}
+
+/// The one danger button: outlined, never filled.
+pub fn danger_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: Option<IconName>,
+) -> Button {
+    labelled(id, label, icon).danger().outline()
+}
+
+/// Icon-only ghost button; the tooltip is mandatory and doubles as the
+/// accessible label.
+pub fn icon_button(id: impl Into<ElementId>, icon: IconName, tooltip: &'static str) -> Button {
+    Button::new(id)
+        .icon(Icon::new(icon))
+        .ghost()
+        .small()
+        .tooltip(tooltip)
+        .accessibility_label(tooltip)
+}
+
+/// Side of the artwork inside a badge of `size` px (square chip, ~12% padding).
+pub fn badge_inner_px(size: f32) -> f32 {
+    (size * 0.76).round().max(1.0)
+}
+
+/// Font size for the letters fallback in a badge of `size` px.
+pub fn badge_letters_px(size: f32) -> f32 {
+    (size * 0.5).round().max(8.0)
+}
+
+/// Engine logo chip. Official SVGs sit unmodified on a white chip in both
+/// themes (near-black logos stay visible); dark mode adds a 1px border.
+pub fn engine_badge(engine: EngineKind, size: Pixels, cx: &App) -> Div {
+    let p = palette(cx);
+    let px_size = f32::from(size);
+    let chip = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(size)
+        .rounded(px(7.0));
+    match resolve_engine_icon(engine, cx.asset_source().as_ref()) {
+        BrandIcon::Svg(path) => {
+            let inner = px(badge_inner_px(px_size));
+            let chip = chip.bg(rgb(WHITE));
+            let chip = if p.bg == DARK.bg {
+                chip.border_1().border_color(rgb(p.border))
+            } else {
+                chip
+            };
+            chip.child(img(path).size(inner))
+        }
+        BrandIcon::Glyph { icon, fg, bg } => chip.bg(rgb(bg)).child(
+            Icon::new(icon)
+                .size(px(badge_inner_px(px_size)))
+                .text_color(rgb(fg)),
+        ),
+        BrandIcon::Letters { text, fg, bg } => chip
+            .bg(rgb(bg))
+            .text_color(rgb(fg))
+            .text_size(px(badge_letters_px(px_size)))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(text),
+    }
+}
+
+/// 6px environment-coloured dot plus the lowercase label (never colour alone).
+pub fn env_dot(tag: EnvTag, cx: &App) -> Div {
+    let p = palette(cx);
+    div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .child(div().size(px(6.0)).rounded_full().bg(rgb(env_color(tag))))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(if tag == EnvTag::Prod { p.text } else { p.muted }))
+                .child(env_label(tag)),
+        )
+}
+
+/// Small rounded label chip. Callers pick an AA-passing `fg`/`bg` pair.
+pub fn pill(label: impl Into<SharedString>, icon: Option<IconName>, fg: u32, bg: Rgba) -> Div {
+    let d = div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py_0p5()
+        .rounded_full()
+        .bg(bg)
+        .text_color(rgb(fg))
+        .text_xs();
+    let d = match icon {
+        Some(icon) => d.child(Icon::new(icon).size_3()),
+        None => d,
+    };
+    d.child(label.into())
+}
+
+/// 10px uppercase section heading with an optional count.
+pub fn section_label(text: &str, count: Option<usize>, cx: &App) -> Div {
+    let p = palette(cx);
+    let d = div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .text_size(px(10.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(p.muted))
+        .child(text.to_uppercase());
+    match count {
+        Some(n) => d.child(
+            div()
+                .text_color(rgb(p.muted))
+                .bg(with_alpha(p.muted, 0.15))
+                .rounded(px(7.0))
+                .px_1()
+                .child(n.to_string()),
+        ),
+        None => d,
+    }
+}
+
+/// Keyboard-shortcut hint, e.g. `kbd("Ctrl K")`.
+pub fn kbd(keys: &str, cx: &App) -> Div {
+    let p = palette(cx);
+    div()
+        .px_1p5()
+        .py_0p5()
+        .rounded(px(7.0))
+        .border_1()
+        .border_color(rgb(p.border))
+        .text_color(rgb(p.muted))
+        .text_size(px(10.0))
+        .font_family("JetBrains Mono")
+        .child(keys.to_string())
+}
+
+/// Panel container: 10px radius, border, panel background.
+pub fn card(cx: &App) -> Div {
+    let p = palette(cx);
+    div()
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(rgb(p.border))
+        .bg(rgb(p.panel))
+}

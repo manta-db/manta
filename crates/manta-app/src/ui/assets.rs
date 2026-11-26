@@ -13,10 +13,6 @@ const BRAND: &[(&str, &[u8])] = &[
         include_bytes!("../../assets/brand/postgresql.svg"),
     ),
     (
-        "brand/sqlite.svg",
-        include_bytes!("../../assets/brand/sqlite.svg"),
-    ),
-    (
         "brand/mariadb.svg",
         include_bytes!("../../assets/brand/mariadb.svg"),
     ),

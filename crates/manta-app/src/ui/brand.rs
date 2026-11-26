@@ -1,7 +1,8 @@
 //! Engine and agent icons. Each brand sits behind one table entry, so switching
 //! between an official logo and a neutral icon is a one-line change.
 //!
-//! PostgreSQL, SQLite and MariaDB use their official, unmodified logos. MySQL
+//! PostgreSQL and MariaDB use their official, unmodified logos. SQLite uses the
+//! letters fallback (its logo is a wide wordmark, unreadable at badge size). MySQL
 //! uses the Lucide database glyph on MySQL orange (no dolphin: Oracle restricts
 //! the logo). Agents use neutral Lucide icons (no third-party logos).
 
@@ -31,7 +32,6 @@ const MYSQL_ORANGE: u32 = 0xe48e00;
 pub fn engine_icon(e: EngineKind) -> BrandIcon {
     match e {
         EngineKind::Postgres => BrandIcon::Svg("brand/postgresql.svg"),
-        EngineKind::Sqlite => BrandIcon::Svg("brand/sqlite.svg"),
         EngineKind::MariaDb => BrandIcon::Svg("brand/mariadb.svg"),
         EngineKind::MySql => BrandIcon::Glyph {
             icon: IconName::Database,

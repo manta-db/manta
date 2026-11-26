@@ -77,10 +77,6 @@ fn brand_icon_table() {
         BrandIcon::Svg("brand/postgresql.svg")
     );
     assert_eq!(
-        engine_icon(EngineKind::Sqlite),
-        BrandIcon::Svg("brand/sqlite.svg")
-    );
-    assert_eq!(
         engine_icon(EngineKind::MariaDb),
         BrandIcon::Svg("brand/mariadb.svg")
     );
@@ -93,6 +89,7 @@ fn brand_icon_table() {
         }
     );
     for e in [
+        EngineKind::Sqlite,
         EngineKind::MsSql,
         EngineKind::ClickHouse,
         EngineKind::DuckDb,
