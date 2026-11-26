@@ -108,3 +108,32 @@ fn policy_matrix() {
         Err(MantaError::QueryRejected(_))
     ));
 }
+
+#[test]
+fn postgres_admin_and_sql_executing_functions_are_write() {
+    let k = |q| QueryClassifier::classify(Postgres, q).kind;
+    for q in [
+        "SELECT pg_stat_reset()",
+        "SELECT pg_stat_reset_shared('bgwriter')",
+        "SELECT pg_stat_reset_single_table_counters(1)",
+        "SELECT pg_stat_statements_reset()",
+        "SELECT pg_wal_replay_pause()",
+        "SELECT pg_wal_replay_resume()",
+        "SELECT pg_backup_start('l')",
+        "SELECT * FROM pg_backup_stop()",
+        "SELECT pg_start_backup('l')",
+        "SELECT pg_stop_backup()",
+        "SELECT pg_log_backend_memory_contexts(123)",
+        "SELECT query_to_xml('select pg_terminate_backend(1)', true, false, '')",
+        "SELECT query_to_xmlschema('select 1', true, false, '')",
+        "SELECT query_to_xml_and_xmlschema('select 1', true, false, '')",
+        "SELECT pg_catalog.QUERY_TO_XML('select 1', true, false, '')",
+        "SELECT cursor_to_xml('c', 10, true, false, '')",
+        "SELECT cursor_to_xmlschema('c', true, false, '')",
+    ] {
+        assert_eq!(k(q), Write, "{q}");
+    }
+    // Neighbouring read-only functions stay Read.
+    assert_eq!(k("SELECT table_to_xml('t', true, false, '')"), Read);
+    assert_eq!(k("SELECT pg_stat_get_numscans(1)"), Read);
+}

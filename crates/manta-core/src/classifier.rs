@@ -236,6 +236,18 @@ fn function_effect(engine: EngineKind, name: &str) -> Option<StatementKind> {
         "pg_replication_*",
         "pg_drop_replication_slot",
         "pg_create_*_replication_slot",
+        "pg_stat_reset*",
+        "pg_stat_statements_reset",
+        "pg_wal_replay_pause",
+        "pg_wal_replay_resume",
+        "pg_backup_start",
+        "pg_backup_stop",
+        "pg_start_backup",
+        "pg_stop_backup",
+        "pg_log_backend_memory_contexts",
+        // These run their SQL text argument, which the classifier cannot see.
+        "query_to_xml*",
+        "cursor_to_xml*",
     ];
     const PG_SESSION: &[&str] = &["set_config", "pg_advisory_*", "pg_try_advisory_*"];
     const MYSQL_WRITE: &[&str] = &["load_file"];
