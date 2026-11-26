@@ -135,6 +135,19 @@ fn secret(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
 
+/// A trimmed path with a leading `~` / `~/` expanded to the home directory (as the
+/// `~/.ssh/id_ed25519` placeholder suggests); other paths are kept as typed.
+fn user_path(s: &str) -> Option<PathBuf> {
+    let s = trimmed(s)?;
+    let home = || dirs::home_dir().filter(|h| !h.as_os_str().is_empty());
+    let expanded = match s.strip_prefix('~') {
+        Some("") => home(),
+        Some(rest) if rest.starts_with('/') => home().map(|h| h.join(&rest[1..])),
+        _ => None,
+    };
+    Some(expanded.unwrap_or_else(|| PathBuf::from(s)))
+}
+
 fn port(s: &str) -> Option<u16> {
     s.trim().parse::<u16>().ok().filter(|p| *p != 0)
 }
@@ -280,9 +293,7 @@ impl ConnectionForm {
                 host: trimmed(&self.ssh_host).unwrap_or_default(),
                 port: port(&self.ssh_port).unwrap_or(22),
                 username: trimmed(&self.ssh_username).unwrap_or_default(),
-                private_key_path: key_auth
-                    .then(|| trimmed(&self.ssh_key_path).map(PathBuf::from))
-                    .flatten(),
+                private_key_path: key_auth.then(|| user_path(&self.ssh_key_path)).flatten(),
                 secret_ref: None,
             });
             if key_auth {
@@ -295,16 +306,16 @@ impl ConnectionForm {
         if self.tls_enabled {
             cfg.tls = TlsConfig {
                 enabled: true,
-                ca_cert_path: trimmed(&self.tls_ca_cert_path).map(PathBuf::from),
-                client_cert_path: trimmed(&self.tls_client_cert_path).map(PathBuf::from),
+                ca_cert_path: user_path(&self.tls_ca_cert_path),
+                client_cert_path: user_path(&self.tls_client_cert_path),
                 client_key_secret_ref: None,
                 danger_accept_invalid_certs: self.tls_accept_invalid_certs,
             };
-            if let Some(path) = trimmed(&self.tls_client_key_path) {
+            if let Some(path) = user_path(&self.tls_client_key_path) {
                 let pem = std::fs::read_to_string(&path).map_err(|e| {
                     vec![FieldError::new(
                         Field::TlsClientKey,
-                        format!("Cannot read client key {path}: {e}"),
+                        format!("Cannot read client key {}: {e}", path.display()),
                     )]
                 })?;
                 secrets.tls_client_key_pem = Some(pem);

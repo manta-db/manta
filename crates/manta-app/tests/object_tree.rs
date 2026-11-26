@@ -1,4 +1,4 @@
-use manta_app::explorer::{LoadError, group_objects, kind_heading};
+use manta_app::explorer::{LoadError, group_objects, kind_heading, shows_schema_level};
 use manta_core::MantaError;
 use manta_core::driver::ObjectSchema;
 
@@ -89,4 +89,23 @@ fn load_errors_keep_host_key_details_and_display_text() {
         LoadError::from(MantaError::Connection("refused".into())),
         LoadError::Other("connection error: refused".into())
     );
+}
+
+#[test]
+fn schema_level_is_skipped_when_it_only_repeats_the_database() {
+    // SQLite: database `main` with the single schema `main`.
+    let sqlite = group_objects(&[obj(Some("main"), "users", "table")]);
+    assert!(!shows_schema_level("main", &sqlite));
+    // Schemaless objects.
+    let none = group_objects(&[obj(None, "notes", "table")]);
+    assert!(!shows_schema_level("app", &none));
+    // A single schema that differs from the database stays visible.
+    let pg = group_objects(&[obj(Some("public"), "users", "table")]);
+    assert!(shows_schema_level("shop", &pg));
+    // Several schemas always show, even if one is named like the database.
+    let many = group_objects(&[
+        obj(Some("shop"), "users", "table"),
+        obj(Some("audit"), "events", "table"),
+    ]);
+    assert!(shows_schema_level("shop", &many));
 }

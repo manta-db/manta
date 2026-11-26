@@ -144,6 +144,16 @@ pub fn group_objects(objects: &[ObjectSchema]) -> Vec<SchemaGroup> {
         .collect()
 }
 
+/// Whether the tree under `database` shows a schema level. It is skipped when it would only
+/// repeat the database: a single schema named like the database (SQLite's `main`, MySQL) or
+/// none at all.
+pub fn shows_schema_level(database: &str, groups: &[SchemaGroup]) -> bool {
+    match groups {
+        [only] => only.schema.as_deref().is_some_and(|s| s != database),
+        _ => true,
+    }
+}
+
 /// Plural, capitalized heading for an object kind: `table` -> `Tables`.
 pub fn kind_heading(kind: &str) -> String {
     let mut chars = kind.chars();

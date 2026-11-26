@@ -11,7 +11,9 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_app::agent::{AgentLaunchRequest, launch_agent, manta_cli_present};
+use manta_app::agent::{
+    AgentLaunchRequest, launch_agent, manta_cli_present, numbered_agent_labels,
+};
 use manta_app::explorer::{LoadError, Loadable, SchemaGroup, group_objects};
 use manta_app::query::completion_names;
 use manta_app::state::{SplitAxis, TabId, TabKind, WorkspaceState, notification_body, now_ms};
@@ -323,6 +325,28 @@ impl Shell {
         }
     }
 
+    /// The agent's label, numbered among the same-kind agents of its worktree
+    /// (`Claude Code 2`), with its exit status once it exited.
+    fn agent_label(&self, session_id: &str) -> Option<String> {
+        let agent = self.agents.get(session_id)?;
+        let sessions = self
+            .state
+            .worktree(&agent.worktree)
+            .map(|wt| wt.live_agents.as_slice())
+            .unwrap_or_default();
+        let named: Vec<(&str, &str)> = sessions
+            .iter()
+            .filter_map(|s| Some((s.as_str(), self.agents.get(s)?.agent_name)))
+            .collect();
+        let names: Vec<&str> = named.iter().map(|(_, name)| *name).collect();
+        let name = named
+            .iter()
+            .zip(numbered_agent_labels(&names))
+            .find_map(|((s, _), label)| (*s == session_id).then_some(label))
+            .unwrap_or_else(|| agent.agent_name.to_string());
+        Some(agent.label(&name))
+    }
+
     fn connection(&self, id: &str) -> Option<&ConnectionConfig> {
         match &self.connections {
             Loadable::Ready(list) => list.iter().find(|c| c.id == id),
@@ -382,6 +406,36 @@ impl Shell {
         Self::on_done(cx, job, move |shell, result, _| {
             shell.databases.insert(id, result.into());
         });
+    }
+
+    /// Drops the connection's cached driver (closing it and any SSH tunnel), then connects
+    /// afresh: reloads its databases and, once they load, the object trees shown for it.
+    fn reconnect(&mut self, id: String, cx: &mut Context<Self>) {
+        self.databases.insert(id.clone(), Loadable::Loading);
+        let manager = self.services.manager.clone();
+        let conn = id.clone();
+        let job = self.services.runtime.spawn(async move {
+            // Closing a dead driver may fail; that must not stop the new connection.
+            let _ = manager.disconnect(&conn).await;
+            let driver = manager.driver(&conn).await?;
+            Ok::<_, LoadError>(driver.list_databases().await?)
+        });
+        Self::on_done(cx, job, move |shell, result, cx| {
+            let ok = result.is_ok();
+            shell.databases.insert(id.clone(), result.into());
+            if ok {
+                let trees: Vec<WorktreeKey> = shell
+                    .objects
+                    .keys()
+                    .filter(|k| k.connection_id == id)
+                    .cloned()
+                    .collect();
+                for key in trees {
+                    shell.load_objects(key, cx);
+                }
+            }
+        });
+        cx.notify();
     }
 
     /// Selects a database, or folds/unfolds its tree when it is already active.

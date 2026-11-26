@@ -139,9 +139,8 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
 fn tab_label(shell: &Shell, tab: &TabState) -> String {
     match &tab.kind {
         TabKind::Agent { agent_session_id } => shell
-            .agents
-            .get(agent_session_id)
-            .map_or_else(|| tab.title.clone(), |a| a.label()),
+            .agent_label(agent_session_id)
+            .unwrap_or_else(|| tab.title.clone()),
         _ => tab.title.clone(),
     }
 }

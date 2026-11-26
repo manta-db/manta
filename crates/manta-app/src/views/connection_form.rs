@@ -45,6 +45,8 @@ struct Inputs {
     tls_ca_cert: Entity<InputState>,
     tls_client_cert: Entity<InputState>,
     tls_client_key: Entity<InputState>,
+    /// Typed fallback for the repo picker (the GTK picker hides dot-directories).
+    repo_path: Entity<InputState>,
 }
 
 enum SaveError {
@@ -108,6 +110,7 @@ impl ConnectionFormView {
             tls_ca_cert: text_input(window, cx, "CA certificate path (optional)", false, ""),
             tls_client_cert: text_input(window, cx, "Client certificate path (mTLS)", false, ""),
             tls_client_key: text_input(window, cx, "Client key path (mTLS)", false, ""),
+            repo_path: text_input(window, cx, "/path/to/project (optional)", false, ""),
         };
         Self {
             model,
@@ -142,6 +145,8 @@ impl ConnectionFormView {
         form.tls_ca_cert_path = v(&i.tls_ca_cert);
         form.tls_client_cert_path = v(&i.tls_client_cert);
         form.tls_client_key_path = v(&i.tls_client_key);
+        let repo = v(&i.repo_path);
+        form.project_repo_path = (!repo.trim().is_empty()).then(|| PathBuf::from(repo.trim()));
         form
     }
 
@@ -452,7 +457,7 @@ impl ConnectionFormView {
     }
 
     fn render_workspace_section(&self, cx: &mut Context<Self>) -> Div {
-        let repo = self.model.project_repo_path.clone();
+        let has_repo = !self.inputs.repo_path.read(cx).value().trim().is_empty();
         let mode = self.model.access_mode;
         section("WORKSPACE & SAFETY")
             .child(
@@ -470,13 +475,7 @@ impl ConnectionFormView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_sm()
-                            .truncate()
-                            .when(repo.is_none(), |d| d.text_color(rgb(TEXT_MUTED)))
-                            .child(
-                                repo.as_ref()
-                                    .map_or("None".to_string(), |p| p.display().to_string()),
-                            ),
+                            .child(Input::new(&self.inputs.repo_path).small()),
                     )
                     .child(
                         Button::new("pick-repo")
@@ -488,18 +487,25 @@ impl ConnectionFormView {
                                     "Select project repository",
                                     window,
                                     cx,
-                                    |view, path, _, _| view.model.project_repo_path = Some(path),
+                                    |view, path, window, cx| {
+                                        let path = path.display().to_string();
+                                        view.inputs.repo_path.update(cx, |state, cx| {
+                                            state.set_value(path, window, cx)
+                                        });
+                                    },
                                 )
                             })),
                     )
-                    .when(repo.is_some(), |d| {
+                    .when(has_repo, |d| {
                         d.child(
                             Button::new("clear-repo")
                                 .label("Clear")
                                 .small()
                                 .ghost()
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.model.project_repo_path = None;
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.inputs
+                                        .repo_path
+                                        .update(cx, |state, cx| state.set_value("", window, cx));
                                     cx.notify();
                                 })),
                         )

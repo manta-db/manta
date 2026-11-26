@@ -41,12 +41,13 @@ pub struct AgentTab {
 }
 
 impl AgentTab {
-    /// Tab label: the agent name, plus how it exited once it has.
-    pub fn label(&self) -> String {
+    /// Tab label: `name` (the agent name, numbered within its worktree), plus how it exited
+    /// once it has.
+    pub fn label(&self, name: &str) -> String {
         match self.exit {
-            None => self.agent_name.to_string(),
-            Some(Some(code)) => format!("{} — exited (code {code})", self.agent_name),
-            Some(None) => format!("{} — exited", self.agent_name),
+            None => name.to_string(),
+            Some(Some(code)) => format!("{name} — exited (code {code})"),
+            Some(None) => format!("{name} — exited"),
         }
     }
 

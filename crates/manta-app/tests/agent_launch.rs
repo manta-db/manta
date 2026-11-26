@@ -277,3 +277,26 @@ fn manta_cli_presence_is_checked_in_the_given_dir() {
     .unwrap();
     assert!(manta_cli_present(dir.path()));
 }
+
+#[test]
+fn same_kind_agents_are_numbered_per_worktree() {
+    use manta_app::agent::numbered_agent_labels;
+    assert_eq!(
+        numbered_agent_labels(&[
+            "Claude Code",
+            "Codex",
+            "Claude Code",
+            "Claude Code",
+            "Codex"
+        ]),
+        vec![
+            "Claude Code",
+            "Codex",
+            "Claude Code 2",
+            "Claude Code 3",
+            "Codex 2"
+        ]
+    );
+    assert_eq!(numbered_agent_labels(&["Codex"]), vec!["Codex"]);
+    assert!(numbered_agent_labels(&[]).is_empty());
+}

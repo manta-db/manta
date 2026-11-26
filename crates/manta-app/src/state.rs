@@ -215,17 +215,42 @@ pub struct HistoryEntry {
 
 impl WorktreeState {
     /// Opens `kind` as the active tab, shown in the active pane (the previously shown tab stays
-    /// open in the strip). In an empty worktree it becomes the single root pane.
+    /// open in the strip) unless that pane shows an agent (see [`Self::show_in_active_pane`]).
+    /// In an empty worktree it becomes the single root pane.
     pub fn open_tab(&mut self, kind: TabKind) -> TabId {
         let id = self.push_tab(kind);
-        let shown = self
-            .active_tab
-            .is_some_and(|active| self.split_root.replace_leaf(active, id));
+        self.show_in_active_pane(id);
+        self.active_tab = Some(id);
+        id
+    }
+
+    fn is_agent_tab(&self, id: TabId) -> bool {
+        self.tabs
+            .iter()
+            .any(|t| t.id == id && matches!(t.kind, TabKind::Agent { .. }))
+    }
+
+    /// Shows the hidden tab `id` in place of the active pane's tab. An agent's pane is never
+    /// replaced (its terminal would vanish): the first visible non-agent pane is reused instead,
+    /// or, when every pane shows an agent, a new pane opens beside the active one. Without a
+    /// visible active tab, `id` becomes the single root pane.
+    fn show_in_active_pane(&mut self, id: TabId) {
+        let leaves = self.split_root.leaves();
+        let shown = match self.active_tab.filter(|a| leaves.contains(a)) {
+            Some(active) if self.is_agent_tab(active) => {
+                match leaves.iter().copied().find(|l| !self.is_agent_tab(*l)) {
+                    Some(other) => self.split_root.replace_leaf(other, id),
+                    None => self
+                        .split_root
+                        .insert_after(active, SplitAxis::Horizontal, id),
+                }
+            }
+            Some(active) => self.split_root.replace_leaf(active, id),
+            None => false,
+        };
         if !shown {
             self.split_root = SplitNode::Leaf(id);
         }
-        self.active_tab = Some(id);
-        id
     }
 
     /// Opens `kind` in a new pane right after `target`'s pane along `axis` (see
@@ -242,19 +267,14 @@ impl WorktreeState {
     }
 
     /// Makes `id` the active tab. A visible tab just gains focus; a hidden one is shown in the
-    /// active pane in place of the tab shown there. Returns false (and changes nothing) when
-    /// `id` is not open.
+    /// active pane in place of the tab shown there (agent panes excepted). Returns false (and
+    /// changes nothing) when `id` is not open.
     pub fn activate_tab(&mut self, id: TabId) -> bool {
         if !self.tabs.iter().any(|t| t.id == id) {
             return false;
         }
         if !self.split_root.leaves().contains(&id) {
-            let shown = self
-                .active_tab
-                .is_some_and(|active| self.split_root.replace_leaf(active, id));
-            if !shown {
-                self.split_root = SplitNode::Leaf(id);
-            }
+            self.show_in_active_pane(id);
         }
         self.active_tab = Some(id);
         true

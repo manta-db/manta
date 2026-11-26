@@ -93,6 +93,21 @@ pub async fn launch_agent(
     }
 }
 
+/// Labels for a worktree's agents given their names in launch order: the first agent of a
+/// kind keeps its name, later ones are numbered (`Claude Code`, `Claude Code 2`, …).
+pub fn numbered_agent_labels(names: &[&str]) -> Vec<String> {
+    names
+        .iter()
+        .enumerate()
+        .map(
+            |(i, name)| match names[..i].iter().filter(|earlier| *earlier == name).count() {
+                0 => name.to_string(),
+                n => format!("{name} {}", n + 1),
+            },
+        )
+        .collect()
+}
+
 /// Whether the `manta` CLI binary sits in `dir`.
 pub fn manta_cli_present(dir: &Path) -> bool {
     dir.join(format!("manta{}", std::env::consts::EXE_SUFFIX))

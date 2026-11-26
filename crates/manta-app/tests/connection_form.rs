@@ -172,3 +172,41 @@ fn form_reads_the_mtls_client_key_into_secrets_only() {
     let errs = my.to_config_and_secrets().expect_err("unreadable key");
     assert_eq!(errs[0].field, Field::TlsClientKey);
 }
+
+#[test]
+fn form_expands_tilde_in_ssh_key_and_tls_paths() {
+    let home = dirs::home_dir().expect("home dir");
+    let mut pg = ConnectionForm::new(EngineKind::Postgres);
+    pg.name = "pg".into();
+    pg.host = "db".into();
+    pg.ssh_enabled = true;
+    pg.ssh_host = "bastion".into();
+    pg.ssh_username = "ops".into();
+    pg.ssh_auth = SshAuth::PrivateKey;
+    pg.ssh_key_path = " ~/.ssh/id_ed25519 ".into();
+    pg.tls_enabled = true;
+    pg.tls_ca_cert_path = "~/certs/ca.pem".into();
+    let (cfg, _) = pg.to_config_and_secrets().expect("valid form");
+    let ssh = cfg.ssh.expect("ssh config");
+    assert_eq!(ssh.private_key_path, Some(home.join(".ssh/id_ed25519")));
+    assert_eq!(cfg.tls.ca_cert_path, Some(home.join("certs/ca.pem")));
+
+    // Only the current user's `~/` is expanded; `~user` stays as typed.
+    pg.tls_ca_cert_path = "~user/ca.pem".into();
+    let (cfg, _) = pg.to_config_and_secrets().expect("valid form");
+    assert_eq!(
+        cfg.tls.ca_cert_path.as_deref(),
+        Some(std::path::Path::new("~user/ca.pem"))
+    );
+
+    // mTLS: the client key is read from the expanded path.
+    pg.tls_client_cert_path = "~/certs/client.pem".into();
+    pg.tls_client_key_path = "~/manta-test-missing-client.key".into();
+    let errs = pg.to_config_and_secrets().expect_err("missing key");
+    let missing = home.join("manta-test-missing-client.key");
+    assert!(
+        errs[0].message.contains(&missing.display().to_string()),
+        "{}",
+        errs[0].message
+    );
+}

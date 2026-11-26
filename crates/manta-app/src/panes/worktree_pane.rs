@@ -6,7 +6,7 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_app::explorer::{LoadError, Loadable, SchemaGroup, kind_heading};
+use manta_app::explorer::{LoadError, Loadable, SchemaGroup, kind_heading, shows_schema_level};
 use manta_app::grid::object_ref;
 use manta_core::connection::{EngineKind, WorktreeKey};
 
@@ -61,8 +61,46 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
                 .into_any_element()
         }
     };
-    pane.child(pane_header(conn.name.to_uppercase()))
+    pane.child(header(shell, &id, conn.name.to_uppercase(), cx))
         .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+}
+
+/// The connection's name with `Refresh` (re-reads the active database's object tree) and
+/// `Reconnect` (drops the cached connection, including its SSH tunnel, and connects afresh).
+fn header(shell: &Shell, id: &str, title: String, cx: &Context<Shell>) -> Div {
+    let active = shell
+        .state
+        .active_worktree_key()
+        .filter(|k| k.connection_id == id)
+        .cloned();
+    let reconnect = {
+        let id = id.to_string();
+        cx.listener(move |this, _: &ClickEvent, _, cx| this.reconnect(id.clone(), cx))
+    };
+    pane_header(title)
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(div().flex_1())
+        .when_some(active, |d, key| {
+            d.child(
+                Button::new("refresh-objects")
+                    .label("Refresh")
+                    .xsmall()
+                    .ghost()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.load_objects(key.clone(), cx);
+                        cx.notify();
+                    })),
+            )
+        })
+        .child(
+            Button::new(SharedString::from(format!("reconnect-{id}")))
+                .label("Reconnect")
+                .xsmall()
+                .ghost()
+                .on_click(reconnect),
+        )
 }
 
 fn database_row(
@@ -123,6 +161,7 @@ fn live_agents(shell: &Shell, key: &WorktreeKey, cx: &Context<Shell>) -> Div {
         .unwrap_or_default();
     div().children(sessions.iter().filter_map(|session_id| {
         let agent = shell.agents.get(session_id)?;
+        let label = shell.agent_label(session_id)?;
         let target = session_id.clone();
         let running = agent.exit.is_none();
         Some(
@@ -146,7 +185,7 @@ fn live_agents(shell: &Shell, key: &WorktreeKey, cx: &Context<Shell>) -> Div {
                         .text_color(rgb(if running { AGENT_RUNNING } else { TEXT_MUTED }))
                         .child("●"),
                 )
-                .child(div().truncate().child(agent.label())),
+                .child(div().truncate().child(label)),
         )
     }))
 }
@@ -184,8 +223,7 @@ fn object_tree(shell: &Shell, key: &WorktreeKey, cx: &Context<Shell>) -> Div {
                 .child(retry_button(
                     format!("retry-objects-{}", key.as_slug()),
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.load_objects(target.clone(), cx);
-                        cx.notify();
+                        this.reconnect(target.connection_id.clone(), cx);
                     }),
                 ))
         }
@@ -194,21 +232,28 @@ fn object_tree(shell: &Shell, key: &WorktreeKey, cx: &Context<Shell>) -> Div {
         }
         Some(Loadable::Ready(groups)) => {
             let engine = shell.connection(&key.connection_id).map(|c| c.engine);
-            div().children(groups.iter().map(|g| schema_group(key, engine, g, cx)))
+            let with_schema = shows_schema_level(&key.database, groups);
+            div().children(
+                groups
+                    .iter()
+                    .map(|g| schema_group(key, engine, g, with_schema, cx)),
+            )
         }
     }
 }
 
-/// One schema's objects; clicking an object opens (or shows) its Table tab.
+/// One schema's objects (under a schema row when `with_schema`); clicking an object opens
+/// (or shows) its Table tab.
 fn schema_group(
     key: &WorktreeKey,
     engine: Option<EngineKind>,
     group: &SchemaGroup,
+    with_schema: bool,
     cx: &Context<Shell>,
 ) -> Div {
     let (header, depth) = match &group.schema {
-        Some(schema) => (Some(tree_row(1, schema.clone())), 2),
-        None => (None, 1),
+        Some(schema) if with_schema => (Some(tree_row(1, schema.clone())), 2),
+        _ => (None, 1),
     };
     div()
         .children(header)
@@ -261,10 +306,7 @@ fn database_error(id: &str, err: &LoadError, cx: &Context<Shell>) -> Div {
         let id = id.to_string();
         retry_button(
             format!("retry-databases-{id}"),
-            cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.load_databases(id.clone(), cx);
-                cx.notify();
-            }),
+            cx.listener(move |this, _: &ClickEvent, _, cx| this.reconnect(id.clone(), cx)),
         )
     };
     match err {
