@@ -8,7 +8,7 @@
 //! only after its `ROLLBACK` succeeded; otherwise (error, dropped future) it is discarded.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -21,10 +21,12 @@ use manta_core::driver::{
 };
 use manta_core::{MantaError, Result};
 use tokio_postgres::error::SqlState;
+use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::types::{Format, IsNull, ToSql, Type, to_sql_checked};
-use tokio_postgres::{CancelToken, Client, NoTls, SimpleQueryMessage};
+use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
+use crate::cancel::{ExecGuard, Executions};
 use crate::sql_util::{build_edit_sql_in, build_page_sql_in};
 use crate::ssh::{SshTunnel, SshTunnelManager};
 use crate::tls::build_rustls_config;
@@ -148,6 +150,21 @@ impl Conn {
         self.obj.as_ref().expect("connection present until drop")
     }
 
+    /// After a read: ends the transaction and drops session-level advisory locks (they
+    /// survive `ROLLBACK`). The connection goes back to the pool only if that succeeded and
+    /// the statement was a plain row query; anything that ran through the simple-protocol
+    /// fallback (EXPLAIN, `PREPARE`, ...) might have changed session state, so it is discarded.
+    async fn reset_read(&mut self, plain: bool) -> Result<()> {
+        let client = self.client();
+        client.simple_query("ROLLBACK").await.map_err(pg_err)?;
+        client
+            .simple_query("SELECT pg_advisory_unlock_all()")
+            .await
+            .map_err(pg_err)?;
+        self.dirty = !plain;
+        Ok(())
+    }
+
     /// Ends any open transaction; on success the connection may go back to the pool.
     async fn rollback(&mut self) -> Result<()> {
         self.client()
@@ -170,21 +187,6 @@ impl Drop for Conn {
     }
 }
 
-/// Registered while a query runs so `cancel_query` can target exactly that query.
-struct InFlight {
-    map: Arc<Mutex<HashMap<String, CancelToken>>>,
-    id: String,
-}
-
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        self.map
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.id);
-    }
-}
-
 #[derive(Clone)]
 enum Tls {
     None,
@@ -196,7 +198,9 @@ pub struct PostgresDriver {
     tls: Tls,
     default_db: String,
     pools: Mutex<HashMap<String, Pool>>,
-    inflight: Arc<Mutex<HashMap<String, CancelToken>>>,
+    execs: Arc<Executions>,
+    /// Where a cancel request connects: `(tls server name, connect host, connect port)`.
+    cancel_target: (String, String, u16),
     tunnel: Mutex<Option<SshTunnel>>,
     closed: std::sync::atomic::AtomicBool,
 }
@@ -219,6 +223,7 @@ impl PostgresDriver {
         base.connect_timeout(Duration::from_secs(15));
         base.application_name("manta");
 
+        let mut cancel_target = (host.clone(), host.clone(), port);
         let tunnel = match &cfg.ssh {
             Some(ssh_cfg) => {
                 let t = ssh.open(ssh_cfg, secrets, &host, port).await?;
@@ -226,6 +231,8 @@ impl PostgresDriver {
                 base.host(&host)
                     .hostaddr(std::net::IpAddr::from([127, 0, 0, 1]))
                     .port(t.local_port());
+                cancel_target.1 = "127.0.0.1".into();
+                cancel_target.2 = t.local_port();
                 Some(t)
             }
             None => {
@@ -248,7 +255,8 @@ impl PostgresDriver {
                 .clone()
                 .unwrap_or_else(|| "postgres".into()),
             pools: Mutex::new(HashMap::new()),
-            inflight: Arc::default(),
+            execs: Arc::default(),
+            cancel_target,
             tunnel: Mutex::new(tunnel),
             closed: false.into(),
         };
@@ -258,15 +266,6 @@ impl PostgresDriver {
             .await
             .map_err(|e| MantaError::Connection(format!("connection check failed: {e}")))?;
         Ok(driver)
-    }
-
-    /// Backend process ids of queries currently running (the ids `cancel_query` accepts).
-    pub fn in_flight(&self) -> Vec<String> {
-        self.inflight_map().keys().cloned().collect()
-    }
-
-    fn inflight_map(&self) -> MutexGuard<'_, HashMap<String, CancelToken>> {
-        self.inflight.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn pool(&self, database: &str) -> Result<Pool> {
@@ -317,26 +316,45 @@ impl PostgresDriver {
     }
 
     /// Fetches the backend pid (optionally after `prefix`, in the same round trip) and
-    /// registers a cancel token under it.
-    async fn track(&self, conn: &Conn, prefix: Option<&str>) -> Result<InFlight> {
+    /// registers this execution; dropping the guard before `finish` cancels it server-side.
+    async fn track(&self, conn: &Conn, prefix: Option<&str>) -> Result<ExecGuard> {
         let sql = match prefix {
             Some(p) => format!("{p}; SELECT pg_backend_pid()"),
             None => "SELECT pg_backend_pid()".to_string(),
         };
         let msgs = conn.client().simple_query(&sql).await.map_err(pg_err)?;
-        let id = msgs
+        let pid = msgs
             .iter()
             .find_map(|m| match m {
                 SimpleQueryMessage::Row(r) => r.get(0).map(str::to_string),
                 _ => None,
             })
             .ok_or_else(|| MantaError::Driver("no backend pid returned".into()))?;
-        self.inflight_map()
-            .insert(id.clone(), conn.client().cancel_token());
-        Ok(InFlight {
-            map: self.inflight.clone(),
-            id,
-        })
+        let token = conn.client().cancel_token();
+        let tls = self.tls.clone();
+        let (server_name, host, port) = self.cancel_target.clone();
+        Ok(ExecGuard::begin(&self.execs, pid, move |reg, key, seq| {
+            Box::pin(async move {
+                // Open the side channel first, then re-check the execution is still current.
+                if let Ok(stream) = tokio::net::TcpStream::connect((host.as_str(), port)).await
+                    && reg.is_current(&key, seq)
+                {
+                    let _ = match tls {
+                        Tls::None => token.cancel_query_raw(stream, NoTls).await,
+                        Tls::Rustls(mut t) => {
+                            match MakeTlsConnect::<tokio::net::TcpStream>::make_tls_connect(
+                                &mut t,
+                                &server_name,
+                            ) {
+                                Ok(c) => token.cancel_query_raw(stream, c).await,
+                                Err(_) => Ok(()),
+                            }
+                        }
+                    };
+                }
+                reg.end(&key, seq);
+            })
+        }))
     }
 
     /// Runs `queries` (each with an optional row limit) inside one read-only transaction.
@@ -347,11 +365,12 @@ impl PostgresDriver {
     ) -> Result<Vec<QueryResult>> {
         let mut conn = self.acquire(database).await?;
         conn.dirty = true;
-        let _inflight = self.track(&conn, Some("BEGIN READ ONLY")).await?;
+        let mut exec = self.track(&conn, Some("BEGIN READ ONLY")).await?;
         let mut out = Vec::new();
         let mut failure = None;
+        let mut plain = true;
         for (sql, limit) in queries {
-            match run_query(conn.client(), sql, *limit).await {
+            match run_query(conn.client(), sql, *limit, &mut plain).await {
                 Ok(r) => out.push(r),
                 Err(e) => {
                     failure = Some(e);
@@ -359,7 +378,8 @@ impl PostgresDriver {
                 }
             }
         }
-        let rolled_back = conn.rollback().await;
+        exec.finish();
+        let rolled_back = conn.reset_read(plain).await;
         if let Some(e) = failure {
             return Err(e);
         }
@@ -368,23 +388,20 @@ impl PostgresDriver {
     }
 }
 
-fn is_row_query(sql: &str) -> bool {
-    let first = sql
-        .trim_start()
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .next()
-        .unwrap_or("");
-    ["select", "with", "values", "table"]
-        .iter()
-        .any(|k| first.eq_ignore_ascii_case(k))
-}
-
 /// Runs one statement on a connection already inside a read-only transaction.
 ///
 /// `prepare` first: the server refuses multi-statement text there, so the same text can
 /// safely be sent through the simple protocol (which yields text values for every type).
-/// Plain row queries go through a cursor so a limit bounds what is fetched.
-async fn run_query(client: &Client, sql: &str, limit: Option<usize>) -> Result<QueryResult> {
+/// Statements with result columns go through a cursor so a limit bounds what is fetched; if
+/// the cursor cannot be declared (EXPLAIN, SHOW, ...) or there are no columns, the statement
+/// runs via the simple protocol and `*plain` is cleared (the caller then discards the
+/// connection).
+async fn run_query(
+    client: &Client,
+    sql: &str,
+    limit: Option<usize>,
+    plain: &mut bool,
+) -> Result<QueryResult> {
     let start = Instant::now();
     let sql = sql.trim().trim_end_matches(';').trim_end();
     let stmt = client.prepare(sql).await.map_err(pg_err)?;
@@ -400,23 +417,42 @@ async fn run_query(client: &Client, sql: &str, limit: Option<usize>) -> Result<Q
             default_value: None,
         })
         .collect();
-    let msgs = if is_row_query(sql) {
+    let mut msgs = None;
+    if !types.is_empty() {
         client
+            .simple_query("SAVEPOINT manta_decl")
+            .await
+            .map_err(pg_err)?;
+        match client
             .execute(&format!("DECLARE {CURSOR} NO SCROLL CURSOR FOR {sql}"), &[])
             .await
-            .map_err(pg_err)?;
-        let fetch = match limit {
-            Some(l) => format!("FETCH FORWARD {} FROM {CURSOR}", l.saturating_add(1)),
-            None => format!("FETCH ALL FROM {CURSOR}"),
-        };
-        let msgs = client.simple_query(&fetch).await.map_err(pg_err)?;
-        client
-            .simple_query(&format!("CLOSE {CURSOR}"))
-            .await
-            .map_err(pg_err)?;
-        msgs
-    } else {
-        client.simple_query(sql).await.map_err(pg_err)?
+        {
+            Ok(_) => {
+                let fetch = match limit {
+                    Some(l) => format!("FETCH FORWARD {} FROM {CURSOR}", l.saturating_add(1)),
+                    None => format!("FETCH ALL FROM {CURSOR}"),
+                };
+                let fetched = client.simple_query(&fetch).await.map_err(pg_err)?;
+                client
+                    .simple_query(&format!("CLOSE {CURSOR}; RELEASE SAVEPOINT manta_decl"))
+                    .await
+                    .map_err(pg_err)?;
+                msgs = Some(fetched);
+            }
+            Err(_) => {
+                client
+                    .simple_query("ROLLBACK TO SAVEPOINT manta_decl")
+                    .await
+                    .map_err(pg_err)?;
+            }
+        }
+    }
+    let msgs = match msgs {
+        Some(m) => m,
+        None => {
+            *plain = false;
+            client.simple_query(sql).await.map_err(pg_err)?
+        }
     };
     let mut rows = Vec::new();
     for m in &msgs {
@@ -668,9 +704,11 @@ impl DriverAdapter for PostgresDriver {
     async fn execute_write(&self, database: &str, statement: &str) -> Result<QueryResult> {
         let mut conn = self.acquire(database).await?;
         conn.dirty = true;
-        let _inflight = self.track(&conn, None).await?;
+        let mut exec = self.track(&conn, None).await?;
         let start = Instant::now();
-        let msgs = match conn.client().simple_query(statement).await {
+        let batch = conn.client().simple_query(statement).await;
+        exec.finish();
+        let msgs = match batch {
             Ok(m) => m,
             Err(e) => {
                 // Success makes the connection clean again; failure keeps it discarded.
@@ -712,6 +750,10 @@ impl DriverAdapter for PostgresDriver {
     async fn apply_edits(&self, database: &str, table: &str, edits: &[CellEdit]) -> Result<u64> {
         let (schema, table) = split_object(table);
         let mut conn = self.acquire(database).await?;
+        // Discarded (not recycled) unless it completes; dropping the future cancels the
+        // running statement server-side.
+        conn.dirty = true;
+        let mut exec = self.track(&conn, None).await?;
         let client = conn.obj.as_mut().expect("connection present");
         // Dropping `tx` on error rolls everything back.
         let tx = client.transaction().await.map_err(pg_err)?;
@@ -727,22 +769,10 @@ impl DriverAdapter for PostgresDriver {
                 params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
             affected += tx.execute(&stmt, &refs).await.map_err(pg_err)?;
         }
+        exec.finish();
         tx.commit().await.map_err(pg_err)?;
+        conn.dirty = false;
         Ok(affected)
-    }
-
-    /// `query_id` is the backend process id of a running query (see [`Self::in_flight`]).
-    /// An id that is not currently running is a no-op, so unrelated work is never cancelled.
-    async fn cancel_query(&self, query_id: &str) -> Result<()> {
-        let token = self.inflight_map().get(query_id).cloned();
-        let Some(token) = token else {
-            return Ok(());
-        };
-        match &self.tls {
-            Tls::None => token.cancel_query(NoTls).await,
-            Tls::Rustls(t) => token.cancel_query(t.clone()).await,
-        }
-        .map_err(pg_err)
     }
 
     async fn close(&self) -> Result<()> {
@@ -757,7 +787,7 @@ impl DriverAdapter for PostgresDriver {
         for p in pools {
             p.close();
         }
-        self.inflight_map().clear();
+        self.execs.clear();
         drop(self.tunnel.lock().unwrap_or_else(|e| e.into_inner()).take());
         Ok(())
     }

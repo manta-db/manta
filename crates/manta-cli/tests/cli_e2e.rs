@@ -62,9 +62,6 @@ impl DriverAdapter for Mock {
     async fn apply_edits(&self, _d: &str, _t: &str, _e: &[CellEdit]) -> Result<u64> {
         Ok(0)
     }
-    async fn cancel_query(&self, _q: &str) -> Result<()> {
-        Ok(())
-    }
     async fn close(&self) -> Result<()> {
         Ok(())
     }

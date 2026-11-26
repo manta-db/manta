@@ -1,5 +1,6 @@
 //! SQLite driver (rusqlite on `spawn_blocking`, one connection per driver).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -11,7 +12,7 @@ use manta_core::driver::{
 };
 use manta_core::{MantaError, Result};
 use rusqlite::types::{Value as SqlValue, ValueRef};
-use rusqlite::{Connection, InterruptHandle, params_from_iter};
+use rusqlite::{Connection, params_from_iter};
 
 use crate::sql_util::{build_edit_sql_in, build_page_sql_in, quote_ident};
 
@@ -147,8 +148,24 @@ fn read_only<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> 
 
 pub struct SqliteDriver {
     conn: Arc<Mutex<Option<Connection>>>,
-    interrupt: InterruptHandle,
 }
+
+/// Sets the flag when dropped while armed: the execution's future was cancelled.
+struct CancelOnDrop {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// VM instructions between progress-handler checks of the cancel flag.
+const PROGRESS_STEPS: i32 = 1000;
 
 impl SqliteDriver {
     /// Opens the database at `cfg.file_path` (`:memory:` allowed).
@@ -167,30 +184,45 @@ impl SqliteDriver {
             // Fail now (not on first query) if the file is not a usable database.
             conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
                 .map_err(|e| MantaError::Connection(format!("not a usable database: {e}")))?;
-            let interrupt = conn.get_interrupt_handle();
             Ok(Self {
                 conn: Arc::new(Mutex::new(Some(conn))),
-                interrupt,
             })
         })
         .await
         .map_err(|e| MantaError::Connection(format!("open task failed: {e}")))?
     }
 
+    /// Runs `f` on the connection. Dropping the returned future aborts exactly this
+    /// execution: a drop guard sets a per-execution flag that a progress handler (installed
+    /// for the duration of `f` only) turns into an abort of the running statement.
     async fn with_conn<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let slot = self.conn.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-            let conn = guard
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut guard = CancelOnDrop {
+            flag: flag.clone(),
+            armed: true,
+        };
+        let out = tokio::task::spawn_blocking(move || {
+            let mut locked = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = locked
                 .as_mut()
                 .ok_or_else(|| MantaError::Connection("connection is closed".into()))?;
-            f(conn)
+            if flag.load(Ordering::SeqCst) {
+                return Err(MantaError::Driver("execution cancelled".into()));
+            }
+            let seen = flag.clone();
+            conn.progress_handler(PROGRESS_STEPS, Some(move || seen.load(Ordering::SeqCst)));
+            let out = f(conn);
+            conn.progress_handler(0, None::<fn() -> bool>);
+            out
         })
         .await
-        .map_err(|e| MantaError::Driver(format!("blocking task failed: {e}")))?
+        .map_err(|e| MantaError::Driver(format!("blocking task failed: {e}")))?;
+        guard.armed = false;
+        out
     }
 }
 
@@ -431,14 +463,7 @@ impl DriverAdapter for SqliteDriver {
         .await
     }
 
-    async fn cancel_query(&self, _query_id: &str) -> Result<()> {
-        // One connection per driver, so there is at most one query in flight.
-        self.interrupt.interrupt();
-        Ok(())
-    }
-
     async fn close(&self) -> Result<()> {
-        self.interrupt.interrupt();
         let slot = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let conn = slot.lock().unwrap_or_else(|e| e.into_inner()).take();

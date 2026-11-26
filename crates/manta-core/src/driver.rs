@@ -150,6 +150,10 @@ pub struct CellEdit {
 }
 
 /// Async database driver interface implemented per engine.
+///
+/// Cancellation is by dropping the future: dropping an unfinished `execute_read`,
+/// `fetch_page`, `execute_write` or `apply_edits` future cancels exactly that execution
+/// server-side (and never any other query on the same connection).
 #[async_trait]
 pub trait DriverAdapter: Send + Sync {
     /// Returns the engine handled by this adapter.
@@ -180,9 +184,6 @@ pub trait DriverAdapter: Send + Sync {
 
     /// Applies inline cell edits to a table and returns the number of updated rows.
     async fn apply_edits(&self, database: &str, table: &str, edits: &[CellEdit]) -> Result<u64>;
-
-    /// Attempts to cancel an in-flight query by identifier.
-    async fn cancel_query(&self, query_id: &str) -> Result<()>;
 
     /// Closes the underlying connection/pool cleanly.
     async fn close(&self) -> Result<()>;

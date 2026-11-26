@@ -3,6 +3,8 @@
 #[cfg(all(feature = "sqlite", feature = "sqlcipher"))]
 compile_error!("features `sqlite` and `sqlcipher` are mutually exclusive");
 
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+mod cancel;
 pub mod manager;
 #[cfg(feature = "mysql")]
 pub mod mysql;

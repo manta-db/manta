@@ -482,50 +482,6 @@ async fn live_pg_batch_leaving_transaction_open_is_rejected_and_rolled_back() {
         .unwrap();
 }
 
-#[tokio::test]
-#[ignore = "needs MANTA_TEST_PG_URL"]
-async fn live_pg_cancel_targets_only_the_inflight_query() {
-    let d = Arc::new(pg_driver().await);
-    // Unknown id is a no-op.
-    d.cancel_query("999999").await.unwrap();
-    let d2 = d.clone();
-    let task = tokio::spawn(async move {
-        d2.execute_read("postgres", "SELECT pg_sleep(30)", None)
-            .await
-    });
-    let id = loop {
-        if let Some(id) = d.in_flight().into_iter().next() {
-            break id;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    };
-    d.cancel_query(&id).await.unwrap();
-    let res = tokio::time::timeout(std::time::Duration::from_secs(10), task)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(res.is_err());
-    assert!(d.in_flight().is_empty());
-    // The pool still works.
-    d.execute_read("postgres", "SELECT 1", None).await.unwrap();
-}
-
-async fn pg_driver() -> manta_drivers::postgres::PostgresDriver {
-    let url = std::env::var("MANTA_TEST_PG_URL").expect("MANTA_TEST_PG_URL not set");
-    let (cfg, secrets) = config_from_url(&url, EngineKind::Postgres);
-    manta_drivers::postgres::PostgresDriver::connect(&cfg, &secrets, ssh_manager())
-        .await
-        .unwrap()
-}
-
-async fn mysql_driver() -> manta_drivers::mysql::MySqlDriver {
-    let url = std::env::var("MANTA_TEST_MYSQL_URL").expect("MANTA_TEST_MYSQL_URL not set");
-    let (cfg, secrets) = config_from_url(&url, EngineKind::MySql);
-    manta_drivers::mysql::MySqlDriver::connect(&cfg, &secrets, ssh_manager())
-        .await
-        .unwrap()
-}
-
 // ---------------------------------------------------------------- mysql live
 
 #[tokio::test]
@@ -810,29 +766,6 @@ async fn live_mysql_failed_batch_and_open_transaction_leave_clean_connections() 
 }
 
 #[tokio::test]
-#[ignore = "needs MANTA_TEST_MYSQL_URL"]
-async fn live_mysql_cancel_targets_only_the_inflight_query() {
-    let d = Arc::new(mysql_driver().await);
-    d.cancel_query("999999").await.unwrap();
-    let d2 = d.clone();
-    let task = tokio::spawn(async move { d2.execute_read("test", "SELECT SLEEP(30)", None).await });
-    let id = loop {
-        if let Some(id) = d.in_flight().into_iter().next() {
-            break id;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    };
-    d.cancel_query(&id).await.unwrap();
-    let res = tokio::time::timeout(std::time::Duration::from_secs(10), task)
-        .await
-        .unwrap();
-    // MySQL reports a killed SLEEP as a successful row (1), not necessarily an error.
-    let _ = res.unwrap();
-    assert!(d.in_flight().is_empty());
-    d.execute_read("test", "SELECT 1", None).await.unwrap();
-}
-
-#[tokio::test]
 #[ignore = "needs MANTA_TEST_PG_URL"]
 async fn live_pg_limit_fetches_only_what_is_needed_and_pool_stays_usable() {
     let d = pg().await;
@@ -882,4 +815,250 @@ async fn live_mysql_limit_abandons_big_result_and_pool_stays_usable() {
     d.execute_write("test", &format!("DROP TABLE {t}"))
         .await
         .unwrap();
+}
+
+// ---------------------------------------------------------------- cancel by drop
+
+use std::time::{Duration, Instant};
+
+async fn eventually(mut check: impl AsyncFnMut() -> bool) -> bool {
+    for _ in 0..50 {
+        if check().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_PG_URL"]
+async fn live_pg_dropping_a_future_cancels_that_query_server_side() {
+    let d = pg().await;
+    let monitor = pg().await;
+    let t = uniq("cd");
+    d.execute_write(
+        "postgres",
+        &format!("CREATE TABLE {t} (id int PRIMARY KEY)"),
+    )
+    .await
+    .unwrap();
+    let sleeper = |tag: &str| format!("SELECT pg_sleep(30), '{tag}'");
+    let tag = uniq("tag");
+    let r = tokio::time::timeout(
+        Duration::from_millis(300),
+        d.execute_read("postgres", &sleeper(&tag), None),
+    )
+    .await;
+    assert!(r.is_err());
+    let tag2 = uniq("tag");
+    let r = tokio::time::timeout(
+        Duration::from_millis(300),
+        d.execute_write("postgres", &sleeper(&tag2)),
+    )
+    .await;
+    assert!(r.is_err());
+    for tag in [&tag, &tag2] {
+        let sql = format!(
+            "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%pg_sleep(30), ''{tag}''%' AND pid <> pg_backend_pid() AND state = 'active'"
+        );
+        let gone = eventually(async || {
+            let r = monitor.execute_read("postgres", &sql, None).await.unwrap();
+            r.rows[0][0] == Value::Int(0)
+        })
+        .await;
+        assert!(gone, "server-side query {tag} still running");
+    }
+    // The pool still works and a following query is not cancelled.
+    for _ in 0..10 {
+        let r = d
+            .execute_read("postgres", "SELECT pg_sleep(0.3), 1", None)
+            .await
+            .unwrap();
+        assert_eq!(r.rows[0][1], Value::Int(1));
+    }
+    d.execute_write("postgres", &format!("DROP TABLE {t}"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_MYSQL_URL"]
+async fn live_mysql_dropping_a_future_cancels_that_query_server_side() {
+    let d = mysql().await;
+    let monitor = mysql().await;
+    let tag = uniq("tag");
+    let tag2 = uniq("tag");
+    let r = tokio::time::timeout(
+        Duration::from_millis(500),
+        d.execute_read("test", &format!("SELECT SLEEP(30), '{tag}'"), None),
+    )
+    .await;
+    assert!(r.is_err());
+    let r = tokio::time::timeout(
+        Duration::from_millis(500),
+        d.execute_write("test", &format!("SELECT SLEEP(30), '{tag2}'")),
+    )
+    .await;
+    assert!(r.is_err());
+    for tag in [&tag, &tag2] {
+        let sql = format!(
+            "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE INFO LIKE '%SLEEP(30), ''{tag}''%' AND ID <> CONNECTION_ID()"
+        );
+        let gone = eventually(async || {
+            let r = monitor.execute_read("test", &sql, None).await.unwrap();
+            r.rows[0][0] == Value::Int(0)
+        })
+        .await;
+        assert!(gone, "server-side query {tag} still running");
+    }
+    for _ in 0..10 {
+        let r = d
+            .execute_read("test", "SELECT SLEEP(0.3), 1", None)
+            .await
+            .unwrap();
+        assert_eq!(r.rows[0][1], Value::Int(1));
+    }
+}
+
+// ---------------------------------------------------------------- pg session hygiene / limit
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_PG_URL"]
+async fn live_pg_read_does_not_leave_advisory_locks_on_pooled_connections() {
+    let d = pg().await;
+    let observer = pg().await;
+    // Layer 2 may or may not refuse this; either way no lock may outlive the call.
+    for _ in 0..10 {
+        let _ = d
+            .execute_read("postgres", "SELECT pg_advisory_lock(42)", None)
+            .await;
+    }
+    let r = observer
+        .execute_read(
+            "postgres",
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.rows[0][0], Value::Int(0));
+    // PREPARE (session state) must not survive on a pooled connection either.
+    let _ = d
+        .execute_read("postgres", "PREPARE manta_leak AS SELECT 1", None)
+        .await;
+    for _ in 0..10 {
+        let r = d
+            .execute_read(
+                "postgres",
+                "SELECT count(*) FROM pg_prepared_statements WHERE name = 'manta_leak'",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.rows[0][0], Value::Int(0));
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_PG_URL"]
+async fn live_pg_limit_applies_with_leading_comment_or_parenthesis() {
+    let d = pg().await;
+    let body = "SELECT g FROM generate_series(1, 8000000) g";
+    for sql in [
+        body.to_string(),
+        format!("-- note\n{body}"),
+        format!("/* x */ {body}"),
+        format!("({body})"),
+        format!("  \n ({body}) ;"),
+    ] {
+        let start = Instant::now();
+        let r = d.execute_read("postgres", &sql, Some(5)).await.unwrap();
+        assert_eq!(r.rows.len(), 5, "{sql}");
+        assert!(r.truncated, "{sql}");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{sql} took {:?}",
+            start.elapsed()
+        );
+    }
+}
+
+// ---------------------------------------------------------------- mysql TLS options
+
+#[cfg(feature = "mysql")]
+mod mysql_tls {
+    use super::*;
+    use manta_drivers::mysql::build_ssl_opts;
+
+    fn tls_cfg() -> ConnectionConfig {
+        let mut cfg = ConnectionConfig::new("t", EngineKind::MySql, EnvTag::Local);
+        cfg.tls.enabled = true;
+        cfg
+    }
+
+    #[test]
+    fn trusts_system_roots_plus_ca_file_and_no_bundled_roots() {
+        let secrets = ResolvedSecrets::default();
+        let base = build_ssl_opts(&tls_cfg(), &secrets, None).unwrap();
+        assert!(
+            base.disable_built_in_roots(),
+            "bundled webpki roots must be off"
+        );
+        assert!(!base.accept_invalid_certs());
+        assert!(base.tls_hostname_override().is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca = rcgen::generate_simple_self_signed(vec!["db.test".to_string()]).unwrap();
+        let path = dir.path().join("ca.pem");
+        std::fs::write(&path, ca.cert.pem()).unwrap();
+        let mut cfg = tls_cfg();
+        cfg.tls.ca_cert_path = Some(path);
+        let with_ca = build_ssl_opts(&cfg, &secrets, Some("db.example.com")).unwrap();
+        assert_eq!(with_ca.root_certs().len(), base.root_certs().len() + 1);
+        assert!(with_ca.disable_built_in_roots());
+        assert_eq!(with_ca.tls_hostname_override(), Some("db.example.com"));
+    }
+
+    #[test]
+    fn rejects_unusable_ca_and_inconsistent_client_identity() {
+        let secrets = ResolvedSecrets::default();
+        let dir = tempfile::tempdir().unwrap();
+        let junk = dir.path().join("junk.pem");
+        std::fs::write(&junk, "not a certificate").unwrap();
+        let mut cfg = tls_cfg();
+        cfg.tls.ca_cert_path = Some(junk);
+        assert!(matches!(
+            build_ssl_opts(&cfg, &secrets, None),
+            Err(MantaError::Connection(_))
+        ));
+        cfg.tls.ca_cert_path = Some(dir.path().join("missing.pem"));
+        assert!(matches!(
+            build_ssl_opts(&cfg, &secrets, None),
+            Err(MantaError::Connection(_))
+        ));
+
+        let mut cfg = tls_cfg();
+        cfg.tls.client_cert_path = Some(dir.path().join("client.pem"));
+        assert!(matches!(
+            build_ssl_opts(&cfg, &secrets, None),
+            Err(MantaError::Auth(_))
+        ));
+        let key_only = ResolvedSecrets {
+            tls_client_key_pem: Some("key".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            build_ssl_opts(&tls_cfg(), &key_only, None),
+            Err(MantaError::Auth(_))
+        ));
+    }
+
+    #[test]
+    fn danger_accept_invalid_certs_is_mapped() {
+        let mut cfg = tls_cfg();
+        cfg.tls.danger_accept_invalid_certs = true;
+        let o = build_ssl_opts(&cfg, &ResolvedSecrets::default(), None).unwrap();
+        assert!(o.accept_invalid_certs() && o.skip_domain_validation());
+    }
 }

@@ -1,13 +1,11 @@
 //! MySQL / MariaDB driver on a `mysql_async` pool (`reset_connection(true)`), with optional
-//! SSH tunnel and rustls TLS (ring provider; `mysql_async` builds its own rustls config from
-//! [`SslOpts`], so it is configured from `TlsConfig` here instead of via `build_rustls_config`).
+//! SSH tunnel and rustls TLS (ring provider; see [`build_ssl_opts`]).
 //!
 //! Read layer (layer 2): every read runs as `START TRANSACTION READ ONLY` -> statement ->
 //! `ROLLBACK`. The statement is *prepared*, never sent as text: the server rejects
 //! multi-statement text in `PREPARE`, so user SQL cannot `COMMIT` out of the transaction.
 
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -24,6 +22,7 @@ use mysql_async::{
     SslOpts, TxOpts, Value as MyValue,
 };
 
+use crate::cancel::{ExecGuard, Executions};
 use crate::sql_util::{build_edit_sql_in, build_page_sql_in, quote_ident};
 use crate::ssh::{SshTunnel, SshTunnelManager};
 
@@ -145,40 +144,52 @@ fn column_info(col: &Column) -> ColumnInfo {
     }
 }
 
-/// Registered while a query runs so `cancel_query` only targets that connection's query.
-struct InFlight {
-    ids: Arc<Mutex<HashSet<String>>>,
-    id: String,
-}
-
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        self.ids
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.id);
-    }
-}
-
 pub struct MySqlDriver {
     engine: EngineKind,
     pool: Pool,
     opts: Opts,
     default_db: Option<String>,
-    inflight: Arc<Mutex<HashSet<String>>>,
+    execs: Arc<Executions>,
     tunnel: Mutex<Option<SshTunnel>>,
 }
 
-fn ssl_opts(
+/// Builds mysql_async's TLS options with the same trust policy as
+/// [`crate::tls::build_rustls_config`]: system roots plus `ca_cert_path`, nothing bundled
+/// (mysql_async cannot take a `rustls::ClientConfig`, so it is configured through `SslOpts`).
+///
+/// `tunnel_host` is the real server name when connecting through a local SSH tunnel.
+pub fn build_ssl_opts(
     cfg: &ConnectionConfig,
     secrets: &ResolvedSecrets,
     tunnel_host: Option<&str>,
 ) -> Result<SslOpts> {
     let tls = &cfg.tls;
-    let mut ssl = SslOpts::default();
-    if let Some(ca) = &tls.ca_cert_path {
-        ssl = ssl.with_root_certs(vec![ca.clone().into()]);
+    let mut roots = Vec::new();
+    // Individual unusable system certs are ignored; the rest remain valid.
+    let mut probe = rustls::RootCertStore::empty();
+    for c in rustls_native_certs::load_native_certs().certs {
+        if probe.add(c.clone()).is_ok() {
+            roots.push(c.as_ref().to_vec().into());
+        }
     }
+    if let Some(ca) = &tls.ca_cert_path {
+        let pem = std::fs::read(ca).map_err(|e| {
+            MantaError::Connection(format!("cannot read certificate {}: {e}", ca.display()))
+        })?;
+        let usable = rustls_pemfile::certs(&mut pem.as_slice())
+            .filter_map(|c| c.ok())
+            .any(|c| probe.add(c).is_ok());
+        if !usable {
+            return Err(MantaError::Connection(format!(
+                "no usable CA certificate in {}",
+                ca.display()
+            )));
+        }
+        roots.push(pem.into());
+    }
+    let mut ssl = SslOpts::default()
+        .with_disable_built_in_roots(true)
+        .with_root_certs(roots);
     match (&tls.client_cert_path, secrets.tls_client_key_pem.as_deref()) {
         (Some(cert), Some(key)) => {
             ssl = ssl.with_client_identity(Some(ClientIdentity::new(
@@ -192,7 +203,12 @@ fn ssl_opts(
                 p.display()
             )));
         }
-        (None, _) => {}
+        (None, Some(_)) => {
+            return Err(MantaError::Auth(
+                "TLS client key is stored but no client certificate path is configured".into(),
+            ));
+        }
+        (None, None) => {}
     }
     if tls.danger_accept_invalid_certs {
         ssl = ssl
@@ -240,7 +256,7 @@ impl MySqlDriver {
             );
         if cfg.tls.enabled {
             let tunnel_host = tunnel.is_some().then_some(host.as_str());
-            builder = builder.ssl_opts(ssl_opts(cfg, secrets, tunnel_host)?);
+            builder = builder.ssl_opts(build_ssl_opts(cfg, secrets, tunnel_host)?);
         }
         let opts = Opts::from(builder);
         let driver = Self {
@@ -248,7 +264,7 @@ impl MySqlDriver {
             pool: Pool::new(opts.clone()),
             opts,
             default_db: cfg.default_database.clone(),
-            inflight: Arc::default(),
+            execs: Arc::default(),
             tunnel: Mutex::new(tunnel),
         };
         let mut conn = tokio::time::timeout(Duration::from_secs(15), driver.pool.get_conn())
@@ -263,15 +279,6 @@ impl MySqlDriver {
         Ok(driver)
     }
 
-    /// Connection ids of queries currently running (the ids `cancel_query` accepts).
-    pub fn in_flight(&self) -> Vec<String> {
-        self.inflight_set().iter().cloned().collect()
-    }
-
-    fn inflight_set(&self) -> MutexGuard<'_, HashSet<String>> {
-        self.inflight.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     fn effective_db<'a>(&'a self, database: &'a str) -> Option<&'a str> {
         if database.is_empty() {
             self.default_db.as_deref()
@@ -280,8 +287,10 @@ impl MySqlDriver {
         }
     }
 
-    /// Checks out a connection, selects the database and registers it as in flight.
-    async fn acquire(&self, database: &str) -> Result<(Conn, InFlight)> {
+    /// Checks out a connection, selects the database and registers the execution: dropping
+    /// the guard before `finish` kills exactly this execution's query (`KILL QUERY` on a
+    /// separate connection, opened first and sent only if the execution is still current).
+    async fn acquire(&self, database: &str) -> Result<(Conn, ExecGuard)> {
         let mut conn = self.pool.get_conn().await.map_err(|e| match my_err(e) {
             MantaError::Driver(m) => MantaError::Connection(m),
             other => other,
@@ -292,14 +301,19 @@ impl MySqlDriver {
                 .map_err(my_err)?;
         }
         let id = conn.id().to_string();
-        self.inflight_set().insert(id.clone());
-        Ok((
-            conn,
-            InFlight {
-                ids: self.inflight.clone(),
-                id,
-            },
-        ))
+        let opts = self.opts.clone();
+        let guard = ExecGuard::begin(&self.execs, id, move |reg, key, seq| {
+            Box::pin(async move {
+                if let Ok(mut killer) = Conn::new(opts).await {
+                    if reg.is_current(&key, seq) {
+                        let _ = killer.query_drop(format!("KILL QUERY {key}")).await;
+                    }
+                    let _ = killer.disconnect().await;
+                }
+                reg.end(&key, seq);
+            })
+        });
+        Ok((conn, guard))
     }
 
     /// Runs `queries` (each with an optional row limit) inside one read-only transaction.
@@ -308,7 +322,7 @@ impl MySqlDriver {
         database: &str,
         queries: &[(String, Option<usize>)],
     ) -> Result<Vec<QueryResult>> {
-        let (mut conn, _inflight) = self.acquire(database).await?;
+        let (mut conn, mut exec) = self.acquire(database).await?;
         // Session-level read-only is what makes MySQL refuse DDL too: DDL implicitly commits
         // and would otherwise run outside the READ ONLY transaction.
         conn.query_drop("SET SESSION TRANSACTION READ ONLY")
@@ -328,6 +342,7 @@ impl MySqlDriver {
                 }
             }
         }
+        exec.finish();
         let restored = match conn.query_drop("ROLLBACK").await {
             Ok(()) => conn.query_drop("SET SESSION TRANSACTION READ WRITE").await,
             Err(e) => Err(e),
@@ -587,7 +602,7 @@ impl DriverAdapter for MySqlDriver {
     /// `rows_affected` is the sum of the affected-row counts of every statement in the batch
     /// (matched rows, `CLIENT_FOUND_ROWS`); `SELECT`s contribute 0.
     async fn execute_write(&self, database: &str, statement: &str) -> Result<QueryResult> {
-        let (mut conn, _inflight) = self.acquire(database).await?;
+        let (mut conn, mut exec) = self.acquire(database).await?;
         let start = Instant::now();
         let ran: Result<u64> = async {
             let mut result = conn.query_iter(statement).await.map_err(my_err)?;
@@ -604,6 +619,7 @@ impl DriverAdapter for MySqlDriver {
             Ok(total)
         }
         .await;
+        exec.finish();
         let rows_affected = match ran {
             Ok(n) => n,
             Err(e) => {
@@ -633,7 +649,7 @@ impl DriverAdapter for MySqlDriver {
     }
 
     async fn apply_edits(&self, database: &str, table: &str, edits: &[CellEdit]) -> Result<u64> {
-        let (mut conn, _inflight) = self.acquire(database).await?;
+        let (mut conn, mut exec) = self.acquire(database).await?;
         let schema = self.effective_db(database).map(str::to_string);
         // Dropping `tx` on error rolls everything back.
         let mut tx = conn
@@ -654,28 +670,13 @@ impl DriverAdapter for MySqlDriver {
             affected += result.affected_rows();
             result.drop_result().await.map_err(my_err)?;
         }
+        exec.finish();
         tx.commit().await.map_err(my_err)?;
         Ok(affected)
     }
 
-    /// `query_id` is the connection id of a running query (see [`Self::in_flight`]); the query
-    /// is killed with `KILL QUERY` from a separate connection. An id that is not currently
-    /// running is a no-op, so unrelated work is never cancelled.
-    async fn cancel_query(&self, query_id: &str) -> Result<()> {
-        let Ok(id) = query_id.parse::<u32>() else {
-            return Ok(());
-        };
-        if !self.inflight_set().contains(query_id) {
-            return Ok(());
-        }
-        let mut killer = Conn::new(self.opts.clone()).await.map_err(my_err)?;
-        let res = killer.query_drop(format!("KILL QUERY {id}")).await;
-        let _ = killer.disconnect().await;
-        res.map_err(my_err)
-    }
-
     async fn close(&self) -> Result<()> {
-        self.inflight_set().clear();
+        self.execs.clear();
         drop(self.tunnel.lock().unwrap_or_else(|e| e.into_inner()).take());
         self.pool.clone().disconnect().await.map_err(my_err)
     }
