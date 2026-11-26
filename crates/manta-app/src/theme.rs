@@ -14,6 +14,8 @@ pub const ROW_SELECTED: u32 = 0x27272a;
 pub const ERROR: u32 = 0xf87171;
 pub const WARNING: u32 = 0xf59e0b;
 pub const AGENT_RUNNING: u32 = 0x22c55e;
+/// Background of a grid cell holding a staged (uncommitted) edit.
+pub const STAGED: u32 = 0x3d2f0c;
 
 pub const ENV_LOCAL: u32 = 0x22c55e;
 pub const ENV_STAGING: u32 = 0xf59e0b;

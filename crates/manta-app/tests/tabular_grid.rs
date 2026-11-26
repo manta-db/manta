@@ -1,0 +1,231 @@
+use manta_app::grid::{
+    PAGE_SIZE, cell_preview, edit_block_reason, edit_text, has_next_page, next_sort, object_ref,
+    page_label, parse_cell_input, reconstruct_ddl, row_pk,
+};
+use manta_core::connection::{AccessMode, EngineKind};
+use manta_core::driver::{
+    ColumnInfo, ForeignKeyInfo, IndexInfo, ObjectSchema, SortDirection, SortSpec, Value,
+};
+
+fn col(name: &str, data_type: &str, pk: bool) -> ColumnInfo {
+    ColumnInfo {
+        name: name.into(),
+        data_type: data_type.into(),
+        nullable: !pk,
+        is_primary_key: pk,
+        default_value: None,
+    }
+}
+
+fn events() -> ObjectSchema {
+    ObjectSchema {
+        name: "events".into(),
+        schema: Some("main".into()),
+        kind: "table".into(),
+        columns: vec![
+            col("id", "INTEGER", true),
+            col("user_id", "INTEGER", false),
+            ColumnInfo {
+                default_value: Some("'click'".into()),
+                ..col("kind", "TEXT", false)
+            },
+        ],
+        indexes: vec![
+            IndexInfo {
+                name: "events_user".into(),
+                columns: vec!["user_id".into()],
+                is_unique: false,
+                is_primary: false,
+            },
+            IndexInfo {
+                name: "sqlite_autoindex_events_1".into(),
+                columns: vec!["kind".into()],
+                is_unique: true,
+                is_primary: false,
+            },
+        ],
+        foreign_keys: vec![ForeignKeyInfo {
+            name: None,
+            columns: vec!["user_id".into()],
+            referenced_table: "users".into(),
+            referenced_columns: vec!["id".into()],
+        }],
+    }
+}
+
+#[test]
+fn object_refs_are_schema_qualified_only_for_postgres() {
+    assert_eq!(
+        object_ref(EngineKind::Postgres, Some("public"), "users"),
+        "public.users"
+    );
+    assert_eq!(
+        object_ref(EngineKind::Sqlite, Some("main"), "events"),
+        "events"
+    );
+    assert_eq!(
+        object_ref(EngineKind::MySql, Some("shop"), "orders"),
+        "orders"
+    );
+}
+
+#[test]
+fn header_click_cycles_asc_desc_none() {
+    let asc = next_sort(None, "id").expect("asc");
+    assert_eq!(asc.direction, SortDirection::Asc);
+    let desc = next_sort(Some(&asc), "id").expect("desc");
+    assert_eq!(desc.direction, SortDirection::Desc);
+    assert_eq!(next_sort(Some(&desc), "id"), None);
+    // Another column starts over at ascending.
+    assert_eq!(
+        next_sort(Some(&desc), "kind"),
+        Some(SortSpec {
+            column: "kind".into(),
+            direction: SortDirection::Asc
+        })
+    );
+}
+
+#[test]
+fn page_labels_and_next() {
+    assert_eq!(PAGE_SIZE, 500);
+    assert_eq!(page_label(0, 500, Some(100_000)), "rows 1–500 of 100,000");
+    assert_eq!(
+        page_label(99_500, 500, Some(100_000)),
+        "rows 99,501–100,000 of 100,000"
+    );
+    assert_eq!(page_label(500, 20, None), "rows 501–520");
+    assert_eq!(page_label(0, 0, Some(0)), "0 rows");
+    assert!(has_next_page(0, 500, Some(100_000)));
+    assert!(!has_next_page(99_500, 500, Some(100_000)));
+    assert!(has_next_page(0, 500, None));
+    assert!(!has_next_page(0, 20, None));
+}
+
+#[test]
+fn edits_are_blocked_for_views_missing_pk_and_read_only() {
+    let table = events();
+    assert_eq!(
+        edit_block_reason(&table, AccessMode::ApprovalRequired),
+        None
+    );
+    assert_eq!(edit_block_reason(&table, AccessMode::AutoApprove), None);
+    assert!(
+        edit_block_reason(&table, AccessMode::ReadOnly)
+            .expect("read-only")
+            .contains("read-only")
+    );
+    let view = ObjectSchema {
+        kind: "view".into(),
+        ..events()
+    };
+    assert!(
+        edit_block_reason(&view, AccessMode::AutoApprove)
+            .expect("view")
+            .contains("View")
+    );
+    let no_pk = ObjectSchema {
+        columns: vec![col("id", "INTEGER", false)],
+        ..events()
+    };
+    assert!(
+        edit_block_reason(&no_pk, AccessMode::AutoApprove)
+            .expect("no pk")
+            .contains("primary key")
+    );
+}
+
+#[test]
+fn row_pk_maps_schema_pk_onto_page_columns() {
+    let schema = events().columns;
+    // The page may order columns differently from the schema.
+    let page = vec![col("kind", "", false), col("id", "", false)];
+    let row = vec![Value::Text("x".into()), Value::Int(42)];
+    assert_eq!(
+        row_pk(&schema, &page, &row),
+        Some(vec![("id".into(), Value::Int(42))])
+    );
+    assert_eq!(row_pk(&schema, &page[..1], &row[..1]), None);
+}
+
+#[test]
+fn cell_input_parses_back_to_the_original_variant() {
+    assert_eq!(parse_cell_input(&Value::Int(1), " 42 "), Ok(Value::Int(42)));
+    assert!(parse_cell_input(&Value::Int(1), "4x").is_err());
+    assert_eq!(
+        parse_cell_input(&Value::Float(1.0), "2.5"),
+        Ok(Value::Float(2.5))
+    );
+    assert!(parse_cell_input(&Value::Float(1.0), "abc").is_err());
+    assert_eq!(
+        parse_cell_input(&Value::Bool(false), "TRUE"),
+        Ok(Value::Bool(true))
+    );
+    assert_eq!(
+        parse_cell_input(&Value::Bool(true), "0"),
+        Ok(Value::Bool(false))
+    );
+    assert!(parse_cell_input(&Value::Bool(true), "maybe").is_err());
+    assert_eq!(
+        parse_cell_input(&Value::Text("a".into()), " b "),
+        Ok(Value::Text(" b ".into()))
+    );
+    assert_eq!(
+        parse_cell_input(&Value::Null, "7"),
+        Ok(Value::Text("7".into()))
+    );
+    assert!(parse_cell_input(&Value::Bytes(vec![1]), "x").is_err());
+    assert!(parse_cell_input(&Value::Json(serde_json::json!({})), "{").is_err());
+    assert_eq!(
+        parse_cell_input(&Value::Json(serde_json::json!({})), r#"{"a":1}"#),
+        Ok(Value::Json(serde_json::json!({"a": 1})))
+    );
+}
+
+#[test]
+fn cell_text_for_editing_and_display() {
+    assert_eq!(edit_text(&Value::Null), "");
+    assert_eq!(edit_text(&Value::Int(5)), "5");
+    assert_eq!(cell_preview(&Value::Null), "NULL");
+    assert_eq!(cell_preview(&Value::Text("a\nb".into())), "a↵b");
+    assert_eq!(
+        cell_preview(&Value::Text("x".repeat(500))).chars().count(),
+        201
+    );
+}
+
+#[test]
+fn ddl_is_reconstructed_from_metadata() {
+    let ddl = reconstruct_ddl(EngineKind::Sqlite, &events());
+    assert_eq!(
+        ddl,
+        "CREATE TABLE \"main\".\"events\" (\n  \
+         \"id\" INTEGER NOT NULL,\n  \
+         \"user_id\" INTEGER,\n  \
+         \"kind\" TEXT DEFAULT 'click',\n  \
+         PRIMARY KEY (\"id\"),\n  \
+         FOREIGN KEY (\"user_id\") REFERENCES \"users\" (\"id\")\n\
+         );\n\
+         CREATE INDEX \"events_user\" ON \"main\".\"events\" (\"user_id\");"
+    );
+    let mysql = reconstruct_ddl(
+        EngineKind::MySql,
+        &ObjectSchema {
+            schema: Some("shop".into()),
+            ..events()
+        },
+    );
+    assert!(mysql.starts_with("CREATE TABLE `shop`.`events` (\n  `id` INTEGER NOT NULL"));
+    // The SQLite-internal unique index is only skipped for SQLite.
+    assert!(mysql.contains("CREATE UNIQUE INDEX `sqlite_autoindex_events_1`"));
+
+    let view = reconstruct_ddl(
+        EngineKind::Sqlite,
+        &ObjectSchema {
+            kind: "view".into(),
+            ..events()
+        },
+    );
+    assert!(view.starts_with("-- "), "{view}");
+    assert!(!view.contains("CREATE TABLE"), "{view}");
+}

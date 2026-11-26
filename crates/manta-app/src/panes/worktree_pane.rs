@@ -1,12 +1,14 @@
 //! Middle pane: the databases (worktrees) of the selected connection and, under the active
-//! one, its `Schemas -> Tables/Views` tree. Everything is loaded off the UI thread.
+//! one, its `Schemas -> Tables/Views` tree; clicking an object opens its Table tab.
+//! Everything is loaded off the UI thread.
 
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable, SchemaGroup, kind_heading};
-use manta_core::connection::WorktreeKey;
+use manta_app::grid::object_ref;
+use manta_core::connection::{EngineKind, WorktreeKey};
 
 use super::Shell;
 use crate::theme::{
@@ -170,11 +172,20 @@ fn object_tree(shell: &Shell, key: &WorktreeKey, cx: &Context<Shell>) -> Div {
         Some(Loadable::Ready(groups)) if groups.is_empty() => {
             tree_row(1, "No tables or views").text_color(rgb(TEXT_MUTED))
         }
-        Some(Loadable::Ready(groups)) => div().children(groups.iter().map(schema_group)),
+        Some(Loadable::Ready(groups)) => {
+            let engine = shell.connection(&key.connection_id).map(|c| c.engine);
+            div().children(groups.iter().map(|g| schema_group(key, engine, g, cx)))
+        }
     }
 }
 
-fn schema_group(group: &SchemaGroup) -> Div {
+/// One schema's objects; clicking an object opens (or shows) its Table tab.
+fn schema_group(
+    key: &WorktreeKey,
+    engine: Option<EngineKind>,
+    group: &SchemaGroup,
+    cx: &Context<Shell>,
+) -> Div {
     let (header, depth) = match &group.schema {
         Some(schema) => (Some(tree_row(1, schema.clone())), 2),
         None => (None, 1),
@@ -191,11 +202,24 @@ fn schema_group(group: &SchemaGroup) -> Div {
                     .text_xs()
                     .text_color(rgb(TEXT_MUTED)),
                 )
-                .children(
-                    kind.objects
-                        .iter()
-                        .map(|name| tree_row(depth + 1, name.clone())),
-                )
+                .children(kind.objects.iter().map(|name| {
+                    let row = tree_row(depth + 1, name.clone());
+                    let Some(engine) = engine else {
+                        return row.into_any_element();
+                    };
+                    let object = object_ref(engine, group.schema.as_deref(), name);
+                    let target = key.clone();
+                    row.id(SharedString::from(format!(
+                        "object-{}-{object}",
+                        key.as_slug()
+                    )))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(ROW_HOVER)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.open_object(&target, object.clone(), cx);
+                    }))
+                    .into_any_element()
+                }))
         }))
 }
 

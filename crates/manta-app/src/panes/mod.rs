@@ -24,6 +24,7 @@ use crate::Services;
 use crate::theme::{BORDER, CANVAS, ERROR, TEXT};
 use crate::views::agent_tab::{AgentStatus, AgentTab};
 use crate::views::connection_form::{ConnectionFormView, FormEvent};
+use crate::views::tabular_grid::TableView;
 
 /// Size of a new agent PTY until the terminal view lays out and resizes it.
 const INITIAL_GRID: (u16, u16) = (80, 24);
@@ -54,6 +55,8 @@ pub struct Shell {
     /// Every agent tab, keyed by `agent_session_id` and kept outside the per-worktree views so
     /// switching databases never drops a PTY.
     agents: HashMap<String, AgentTab>,
+    /// Views of Table and Schema tabs. Tab ids are only unique per worktree.
+    tables: HashMap<(WorktreeKey, TabId), Entity<TableView>>,
     agent_menu: AgentMenu,
     /// Why the last agent launch failed, shown above the workspace.
     agent_error: Option<String>,
@@ -71,6 +74,7 @@ impl Shell {
             collapsed: HashSet::new(),
             form: None,
             agents: HashMap::new(),
+            tables: HashMap::new(),
             agent_menu: AgentMenu {
                 open: false,
                 split: false,
@@ -381,8 +385,66 @@ impl Shell {
         }
     }
 
+    /// Shows `object` (a driver object reference) of the active database in its Table tab,
+    /// opening one unless it is already open.
+    fn open_object(&mut self, key: &WorktreeKey, object: String, cx: &mut Context<Self>) {
+        let worktree = self.state.worktree_mut(key);
+        let open = worktree.tabs.iter().find_map(|t| match &t.kind {
+            TabKind::Table { object: o } if *o == object => Some(t.id),
+            _ => None,
+        });
+        match open {
+            Some(id) => {
+                worktree.activate_tab(id);
+            }
+            None => {
+                worktree.open_tab(TabKind::Table { object });
+            }
+        }
+        cx.notify();
+    }
+
+    /// Creates the views of the active worktree's Table and Schema tabs that have none yet.
+    fn ensure_table_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.state.active_worktree_key().cloned() else {
+            return;
+        };
+        let (Some(conn), Some(worktree)) = (
+            self.connection(&key.connection_id).cloned(),
+            self.state.worktree(&key),
+        ) else {
+            return;
+        };
+        let missing: Vec<(TabId, String, bool)> = worktree
+            .tabs
+            .iter()
+            .filter_map(|t| match &t.kind {
+                TabKind::Table { object } => Some((t.id, object.clone(), false)),
+                TabKind::Schema { object } => Some((t.id, object.clone(), true)),
+                _ => None,
+            })
+            .filter(|(id, ..)| !self.tables.contains_key(&(key.clone(), *id)))
+            .collect();
+        for (id, object, inspector_only) in missing {
+            let view = cx.new(|cx| {
+                TableView::new(
+                    key.clone(),
+                    &conn,
+                    object,
+                    inspector_only,
+                    &self.services,
+                    window,
+                    cx,
+                )
+            });
+            self.tables.insert((key.clone(), id), view);
+        }
+    }
+
     /// Closes a tab of `key`. For an agent tab, revokes its token, then drops the PTY.
     fn close_tab(&mut self, key: &WorktreeKey, tab: TabId, cx: &mut Context<Self>) {
+        // Dropping a table view cancels its running page fetch.
+        self.tables.remove(&(key.clone(), tab));
         if let Some(session_id) = self.state.worktree_mut(key).close_tab(tab)
             && let Some(agent) = self.agents.remove(&session_id)
         {
@@ -446,7 +508,8 @@ impl Shell {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_table_views(window, cx);
         let bridge_error = self.services.bridge.as_ref().err().cloned();
         let center = match &self.form {
             Some((form, _)) => form.clone().into_any_element(),

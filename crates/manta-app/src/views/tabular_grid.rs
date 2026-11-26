@@ -1,0 +1,1050 @@
+//! A Table tab: the paged, virtualized data grid (sortable headers, WHERE bar, row detail,
+//! inline edits staged until committed) and a Structure view with the schema inspector.
+//! A Schema tab shows the inspector alone. All driver calls run on the tokio runtime.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::{Disableable as _, Selectable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use manta_app::explorer::{LoadError, Loadable};
+use manta_app::grid::{
+    PAGE_SIZE, cell_preview, check_filter, edit_block_reason, edit_text, has_next_page, next_sort,
+    page_label, parse_cell_input, row_pk,
+};
+use manta_app::state::StagedEdits;
+use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
+use manta_core::driver::{
+    DriverProvider as _, ObjectSchema, PageRequest, QueryResult, SortDirection, SortSpec, Value,
+};
+use manta_drivers::manager::ConnectionManager;
+use tokio::runtime::Handle;
+use tokio::task::{AbortHandle, JoinHandle};
+
+use crate::Services;
+use crate::theme::{
+    BORDER, CANVAS, ERROR, ROW_HOVER, ROW_SELECTED, SIDEBAR, STAGED, TEXT_MUTED, WARNING,
+    empty_state,
+};
+use crate::views::schema_inspector;
+
+const ROW_HEIGHT: f32 = 28.;
+const MIN_COL_WIDTH: f32 = 70.;
+const MAX_COL_WIDTH: f32 = 320.;
+/// Approximate width of one character of grid text, for sizing columns.
+const CHAR_WIDTH: f32 = 7.5;
+/// Rows sampled when sizing columns.
+const WIDTH_SAMPLE: usize = 50;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Data,
+    Structure,
+}
+
+/// The page currently shown, with the column widths computed when it arrived.
+struct Page {
+    result: QueryResult,
+    widths: Vec<Pixels>,
+}
+
+pub struct TableView {
+    key: WorktreeKey,
+    engine: EngineKind,
+    access: AccessMode,
+    /// Driver object reference (see [`manta_app::grid::object_ref`]).
+    object: String,
+    /// A Schema tab: the inspector only, no data.
+    inspector_only: bool,
+    mode: Mode,
+    schema: Loadable<ObjectSchema>,
+    page: Option<Page>,
+    page_error: Option<String>,
+    loading: bool,
+    offset: u64,
+    sort: Option<SortSpec>,
+    /// The WHERE filter of the shown page (already accepted by the policy check).
+    filter: Option<String>,
+    filter_input: Entity<InputState>,
+    filter_error: Option<String>,
+    selected_row: Option<usize>,
+    /// Cell (row, column) being edited in `edit_input`.
+    editing: Option<(usize, usize)>,
+    edit_input: Entity<InputState>,
+    edit_error: Option<String>,
+    staged: StagedEdits,
+    show_preview: bool,
+    committing: bool,
+    /// Outcome of the last commit: a summary or the error.
+    commit_status: Option<Result<String, String>>,
+    list_scroll: UniformListScrollHandle,
+    h_scroll: ScrollHandle,
+    /// The running page fetch; aborting it drops the driver future, which cancels the query.
+    in_flight: Option<AbortHandle>,
+    runtime: Handle,
+    manager: Arc<ConnectionManager>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Drop for TableView {
+    fn drop(&mut self) {
+        if let Some(job) = self.in_flight.take() {
+            job.abort();
+        }
+    }
+}
+
+impl TableView {
+    pub fn new(
+        key: WorktreeKey,
+        connection: &ConnectionConfig,
+        object: String,
+        inspector_only: bool,
+        services: &Services,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. amount > 10 AND kind = 'x'"));
+        let edit_input = cx.new(|cx| InputState::new(window, cx));
+        let subscriptions = vec![
+            cx.subscribe(
+                &filter_input,
+                |this: &mut Self, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.apply_filter(cx);
+                    }
+                },
+            ),
+            cx.subscribe(&edit_input, |this: &mut Self, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.finish_edit(cx);
+                }
+            }),
+        ];
+        let mut view = Self {
+            key,
+            engine: connection.engine,
+            access: connection.access_mode,
+            object,
+            inspector_only,
+            mode: if inspector_only {
+                Mode::Structure
+            } else {
+                Mode::Data
+            },
+            schema: Loadable::Loading,
+            page: None,
+            page_error: None,
+            loading: false,
+            offset: 0,
+            sort: None,
+            filter: None,
+            filter_input,
+            filter_error: None,
+            selected_row: None,
+            editing: None,
+            edit_input,
+            edit_error: None,
+            staged: StagedEdits::default(),
+            show_preview: false,
+            committing: false,
+            commit_status: None,
+            list_scroll: UniformListScrollHandle::new(),
+            h_scroll: ScrollHandle::new(),
+            in_flight: None,
+            runtime: services.runtime.clone(),
+            manager: services.manager.clone(),
+            _subscriptions: subscriptions,
+        };
+        view.load_schema(cx);
+        if !inspector_only {
+            view.load_page(cx);
+        }
+        view
+    }
+
+    /// Hands the result of a background job to `done` on the UI thread, then re-renders.
+    /// An aborted job is dropped silently.
+    fn on_done<T: Send + 'static>(
+        cx: &mut Context<Self>,
+        job: JoinHandle<Result<T, LoadError>>,
+        done: impl FnOnce(&mut Self, Result<T, LoadError>, &mut Context<Self>) + 'static,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let result = match job.await {
+                Ok(result) => result,
+                Err(e) if e.is_cancelled() => return,
+                Err(e) => Err(LoadError::Other(format!("background task failed: {e}"))),
+            };
+            this.update(cx, |view, cx| {
+                done(view, result, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn load_schema(&mut self, cx: &mut Context<Self>) {
+        self.schema = Loadable::Loading;
+        let manager = self.manager.clone();
+        let (conn, db, object) = (
+            self.key.connection_id.clone(),
+            self.key.database.clone(),
+            self.object.clone(),
+        );
+        let job = self.runtime.spawn(async move {
+            let driver = manager.driver(&conn).await?;
+            let summary = driver.get_schema(&db, Some(&object)).await?;
+            summary
+                .objects
+                .into_iter()
+                .next()
+                .ok_or_else(|| LoadError::Other(format!("object not found: {object}")))
+        });
+        Self::on_done(cx, job, |view, result, _| view.schema = result.into());
+    }
+
+    /// Fetches the page at `self.offset` with the current sort and filter, cancelling a
+    /// fetch still running.
+    fn load_page(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.in_flight.take() {
+            job.abort();
+        }
+        self.loading = true;
+        self.page_error = None;
+        let request = PageRequest {
+            object: self.object.clone(),
+            limit: PAGE_SIZE,
+            offset: self.offset,
+            sort: self.sort.clone(),
+            filter: self.filter.clone(),
+        };
+        let manager = self.manager.clone();
+        let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
+        let job = self.runtime.spawn(async move {
+            let driver = manager.driver(&conn).await?;
+            Ok::<_, LoadError>(driver.fetch_page(&db, request).await?)
+        });
+        self.in_flight = Some(job.abort_handle());
+        Self::on_done(cx, job, |view, result, _| {
+            view.in_flight = None;
+            view.loading = false;
+            match result {
+                Ok(result) => {
+                    let widths = column_widths(&result);
+                    view.page = Some(Page { result, widths });
+                    view.selected_row = None;
+                    view.editing = None;
+                    view.edit_error = None;
+                    view.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                }
+                Err(err) => view.page_error = Some(err.to_string()),
+            }
+        });
+        cx.notify();
+    }
+
+    fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        self.mode = mode;
+        cx.notify();
+    }
+
+    fn apply_filter(&mut self, cx: &mut Context<Self>) {
+        let text = self.filter_input.read(cx).value().to_string();
+        match check_filter(self.engine, self.access, &self.object, &text) {
+            Ok(filter) => {
+                self.filter_error = None;
+                self.filter = filter;
+                self.offset = 0;
+                self.load_page(cx);
+            }
+            Err(err) => self.filter_error = Some(err),
+        }
+        cx.notify();
+    }
+
+    fn toggle_sort(&mut self, column: &str, cx: &mut Context<Self>) {
+        self.sort = next_sort(self.sort.as_ref(), column);
+        self.offset = 0;
+        self.load_page(cx);
+    }
+
+    fn go_to_offset(&mut self, offset: u64, cx: &mut Context<Self>) {
+        self.offset = offset;
+        self.load_page(cx);
+    }
+
+    /// Why cells cannot be edited right now (`None` when they can).
+    fn edit_blocked(&self) -> Option<&'static str> {
+        match &self.schema {
+            Loadable::Ready(schema) => edit_block_reason(schema, self.access),
+            Loadable::Loading => Some("Loading the table structure…"),
+            Loadable::Failed(_) => Some("The table structure could not be loaded"),
+        }
+    }
+
+    /// Primary key of page row `row`, when the table is editable and the key is in the page.
+    fn editable_row_pk(&self, row: usize) -> Option<Vec<(String, Value)>> {
+        if self.edit_blocked().is_some() || self.committing {
+            return None;
+        }
+        let (Loadable::Ready(schema), Some(page)) = (&self.schema, &self.page) else {
+            return None;
+        };
+        row_pk(
+            &schema.columns,
+            &page.result.columns,
+            page.result.rows.get(row)?,
+        )
+    }
+
+    fn cell_clicked(
+        &mut self,
+        row: usize,
+        col: usize,
+        click_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editing == Some((row, col)) {
+            return;
+        }
+        // Clicking elsewhere abandons an unfinished edit.
+        self.editing = None;
+        self.edit_error = None;
+        self.selected_row = Some(row);
+        if click_count >= 2 {
+            self.start_edit(row, col, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn start_edit(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pk) = self.editable_row_pk(row) else {
+            return;
+        };
+        let Some(page) = &self.page else {
+            return;
+        };
+        let column = &page.result.columns[col].name;
+        let original = &page.result.rows[row][col];
+        let current = self.staged.get(&pk, column).unwrap_or(original);
+        let text = edit_text(current);
+        self.editing = Some((row, col));
+        self.edit_error = None;
+        self.edit_input.update(cx, |input, cx| {
+            input.set_value(text, window, cx);
+            input.focus(window, cx);
+        });
+    }
+
+    /// Enter in the cell editor: parse back to the original value's type and stage it.
+    fn finish_edit(&mut self, cx: &mut Context<Self>) {
+        let Some((row, col)) = self.editing else {
+            return;
+        };
+        let text = self.edit_input.read(cx).value().to_string();
+        let (Some(pk), Some(page)) = (self.editable_row_pk(row), &self.page) else {
+            self.editing = None;
+            cx.notify();
+            return;
+        };
+        let column = page.result.columns[col].name.clone();
+        let original = page.result.rows[row][col].clone();
+        match parse_cell_input(&original, &text) {
+            Ok(value) => {
+                self.staged
+                    .stage_against_original(pk, column, value, &original);
+                self.commit_status = None;
+                self.editing = None;
+                self.edit_error = None;
+            }
+            Err(err) => self.edit_error = Some(err),
+        }
+        cx.notify();
+    }
+
+    fn cancel_edit(&mut self, cx: &mut Context<Self>) {
+        self.editing = None;
+        self.edit_error = None;
+        cx.notify();
+    }
+
+    fn set_null(&mut self, row: usize, col: usize, cx: &mut Context<Self>) {
+        let (Some(pk), Some(page)) = (self.editable_row_pk(row), &self.page) else {
+            return;
+        };
+        let column = page.result.columns[col].name.clone();
+        let original = page.result.rows[row][col].clone();
+        self.staged
+            .stage_against_original(pk, column, Value::Null, &original);
+        if self.editing == Some((row, col)) {
+            self.editing = None;
+        }
+        self.commit_status = None;
+        cx.notify();
+    }
+
+    fn discard(&mut self, cx: &mut Context<Self>) {
+        self.staged.discard();
+        self.show_preview = false;
+        self.commit_status = None;
+        cx.notify();
+    }
+
+    /// Applies every staged edit in one driver transaction. On success the page reloads;
+    /// on failure the edits stay staged and the error is shown.
+    fn commit(&mut self, cx: &mut Context<Self>) {
+        if self.committing || self.staged.is_empty() || self.edit_blocked().is_some() {
+            return;
+        }
+        self.committing = true;
+        self.editing = None;
+        self.commit_status = None;
+        let edits = self.staged.take();
+        let manager = self.manager.clone();
+        let (conn, db, object) = (
+            self.key.connection_id.clone(),
+            self.key.database.clone(),
+            self.object.clone(),
+        );
+        let job = self.runtime.spawn(async move {
+            let result = match manager.driver(&conn).await {
+                Ok(driver) => driver.apply_edits(&db, &object, &edits).await,
+                Err(err) => Err(err),
+            };
+            // The edits come back on failure so they can be staged again.
+            Ok::<_, LoadError>(result.map_err(|err| (err.to_string(), edits)))
+        });
+        Self::on_done(cx, job, |view, result, cx| {
+            view.committing = false;
+            match result {
+                Ok(Ok(updated)) => {
+                    view.show_preview = false;
+                    view.commit_status = Some(Ok(format!(
+                        "Committed: {updated} row{} updated",
+                        if updated == 1 { "" } else { "s" }
+                    )));
+                    view.load_page(cx);
+                }
+                Ok(Err((err, edits))) => {
+                    for edit in edits {
+                        view.staged
+                            .stage(edit.primary_key, edit.column, edit.new_value);
+                    }
+                    view.commit_status = Some(Err(format!("Commit failed: {err}")));
+                }
+                Err(err) => view.commit_status = Some(Err(format!("Commit failed: {err}"))),
+            }
+        });
+        cx.notify();
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
+        let toggle = |id: &'static str, label: &'static str, mode: Mode| {
+            Button::new(id)
+                .label(label)
+                .small()
+                .ghost()
+                .selected(self.mode == mode)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_mode(mode, cx)))
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .bg(rgb(SIDEBAR))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .text_sm()
+            .when(!self.inspector_only, |d| {
+                d.child(toggle("mode-data", "Data", Mode::Data))
+                    .child(toggle("mode-structure", "Structure", Mode::Structure))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(self.object.clone()),
+            )
+            .when(self.mode == Mode::Data, |d| {
+                d.when_some(self.edit_blocked(), |d, reason| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(WARNING))
+                            .child(format!("Editing disabled: {reason}")),
+                    )
+                })
+            })
+    }
+
+    fn render_filter_bar(&self, cx: &mut Context<Self>) -> Div {
+        let shown = self.page.as_ref().map_or(0, |p| p.result.rows.len());
+        let total = self.page.as_ref().and_then(|p| p.result.total_count);
+        let has_prev = self.offset > 0;
+        let has_next = self.page.is_some() && has_next_page(self.offset, shown, total);
+        let offset = self.offset;
+        let label = if self.page.is_some() {
+            page_label(offset, shown, total)
+        } else {
+            String::new()
+        };
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child("WHERE"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.filter_input).small()),
+                    )
+                    .child(
+                        Button::new("filter-apply")
+                            .label("Apply")
+                            .small()
+                            .outline()
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.apply_filter(cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("page-prev")
+                            .label("Prev")
+                            .small()
+                            .ghost()
+                            .disabled(!has_prev || self.loading)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.go_to_offset(offset.saturating_sub(PAGE_SIZE as u64), cx)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(if self.loading {
+                                "Loading…".to_string()
+                            } else {
+                                label
+                            }),
+                    )
+                    .child(
+                        Button::new("page-next")
+                            .label("Next")
+                            .small()
+                            .ghost()
+                            .disabled(!has_next || self.loading)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.go_to_offset(offset + shown as u64, cx)
+                            })),
+                    ),
+            )
+            .when_some(self.filter_error.clone(), |d, err| {
+                d.child(error_line(format!("Filter rejected: {err}")))
+            })
+            .when_some(self.page_error.clone(), |d, err| d.child(error_line(err)))
+    }
+
+    fn render_grid(&self, page: &Page, cx: &mut Context<Self>) -> AnyElement {
+        let total_width: Pixels = page.widths.iter().copied().sum();
+        let header = div()
+            .flex()
+            .flex_none()
+            .h(px(ROW_HEIGHT))
+            .bg(rgb(SIDEBAR))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .children(page.result.columns.iter().enumerate().map(|(c, column)| {
+                let name = column.name.clone();
+                let indicator = match &self.sort {
+                    Some(s) if s.column == column.name => match s.direction {
+                        SortDirection::Asc => "▲",
+                        SortDirection::Desc => "▼",
+                    },
+                    _ => "",
+                };
+                div()
+                    .id(("grid-th", c))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .w(page.widths[c])
+                    .h_full()
+                    .px_2()
+                    .border_r_1()
+                    .border_color(rgb(BORDER))
+                    .text_xs()
+                    .text_color(rgb(TEXT_MUTED))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(ROW_HOVER)))
+                    .on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_sort(&name, cx)),
+                    )
+                    .child(div().min_w_0().truncate().child(column.name.clone()))
+                    .child(div().flex_none().child(indicator))
+            }));
+        let rows = uniform_list(
+            "grid-rows",
+            page.result.rows.len(),
+            cx.processor(|this, range: Range<usize>, _window, cx| this.render_rows(range, cx)),
+        )
+        .flex_1()
+        .track_scroll(&self.list_scroll)
+        .map(|mut list| {
+            // A sideways gesture scrolls the grid horizontally, not the rows.
+            list.style().restrict_scroll_to_axis = Some(true);
+            list
+        });
+        div()
+            .relative()
+            .size_full()
+            .when(self.loading, |d| d.opacity(0.6))
+            .child(
+                div()
+                    .id("grid-scroll-x")
+                    .size_full()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&self.h_scroll)
+                    .child(
+                        div()
+                            .h_full()
+                            .min_w_full()
+                            .w(total_width)
+                            .flex()
+                            .flex_col()
+                            .child(header)
+                            .child(rows),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(ROW_HEIGHT))
+                    .right_0()
+                    .bottom_0()
+                    .w(Scrollbar::width())
+                    .child(Scrollbar::vertical(&self.list_scroll).viewport_from_layout()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(Scrollbar::width())
+                    .child(Scrollbar::horizontal(&self.h_scroll).viewport_from_layout()),
+            )
+            .into_any_element()
+    }
+
+    /// Builds only the rows in `range` (the visible ones).
+    fn render_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(page) = &self.page else {
+            return Vec::new();
+        };
+        let columns = &page.result.columns;
+        let schema_columns = match &self.schema {
+            Loadable::Ready(schema) => schema.columns.as_slice(),
+            _ => &[],
+        };
+        range
+            .filter_map(|r| {
+                let row = page.result.rows.get(r)?;
+                let pk = (!self.staged.is_empty())
+                    .then(|| row_pk(schema_columns, columns, row))
+                    .flatten();
+                let selected = self.selected_row == Some(r);
+                let cells = columns.iter().enumerate().map(|(c, column)| {
+                    let staged = pk.as_ref().and_then(|pk| self.staged.get(pk, &column.name));
+                    let value = staged.unwrap_or(&row[c]);
+                    let cell = div()
+                        .id(("grid-cell", r * columns.len() + c))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .w(page.widths[c])
+                        .h_full()
+                        .px_2()
+                        .border_r_1()
+                        .border_color(rgb(BORDER))
+                        .when(staged.is_some(), |d| d.bg(rgb(STAGED)))
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            this.cell_clicked(r, c, event.click_count(), window, cx)
+                        }));
+                    if self.editing == Some((r, c)) {
+                        cell.child(
+                            div()
+                                .w_full()
+                                .on_action(
+                                    cx.listener(|this, _: &Escape, _, cx| this.cancel_edit(cx)),
+                                )
+                                .child(Input::new(&self.edit_input).xsmall()),
+                        )
+                    } else {
+                        cell.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .when(*value == Value::Null, |d| d.text_color(rgb(TEXT_MUTED)))
+                                .child(cell_preview(value)),
+                        )
+                    }
+                });
+                Some(
+                    div()
+                        .flex()
+                        .h(px(ROW_HEIGHT))
+                        .text_sm()
+                        .border_b_1()
+                        .border_color(rgb(BORDER))
+                        .when(selected, |d| d.bg(rgb(ROW_SELECTED)))
+                        .when(!selected, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
+                        .children(cells)
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+
+    /// Side panel listing the selected row's columns, with "Set NULL" per nullable column.
+    fn render_row_detail(&self, page: &Page, r: usize, cx: &mut Context<Self>) -> Option<Div> {
+        let row = page.result.rows.get(r)?;
+        let pk = self.editable_row_pk(r);
+        let schema_columns = match &self.schema {
+            Loadable::Ready(schema) => schema.columns.as_slice(),
+            _ => &[],
+        };
+        let fields = page.result.columns.iter().enumerate().map(|(c, column)| {
+            let staged = pk.as_ref().and_then(|pk| self.staged.get(pk, &column.name));
+            let value = staged.unwrap_or(&row[c]);
+            // SQLite reports `INTEGER PRIMARY KEY` as nullable; keys are never offered.
+            let nullable = schema_columns
+                .iter()
+                .find(|s| s.name == column.name)
+                .is_some_and(|s| s.nullable && !s.is_primary_key);
+            let can_set_null = pk.is_some() && nullable && *value != Value::Null;
+            div()
+                .px_3()
+                .py_1p5()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .border_b_1()
+                .border_color(rgb(BORDER))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(TEXT_MUTED))
+                                .child(column.name.clone()),
+                        )
+                        .when(can_set_null, |d| {
+                            d.child(
+                                Button::new(("set-null", c))
+                                    .label("Set NULL")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.set_null(r, c, cx)
+                                    })),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .when(staged.is_some(), |d| d.bg(rgb(STAGED)))
+                        .when(*value == Value::Null, |d| d.text_color(rgb(TEXT_MUTED)))
+                        .child(value.to_string()),
+                )
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w(px(300.))
+                .h_full()
+                .border_l_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(SIDEBAR))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .px_3()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(rgb(BORDER))
+                        .text_xs()
+                        .text_color(rgb(TEXT_MUTED))
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(format!("ROW {}", self.offset + r as u64 + 1)),
+                        )
+                        .child(
+                            Button::new("row-detail-close")
+                                .label("×")
+                                .xsmall()
+                                .ghost()
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.selected_row = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("row-detail")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .children(fields),
+                ),
+        )
+    }
+
+    /// Edit hint and parse error while a cell is being edited.
+    fn render_edit_strip(&self) -> Option<Div> {
+        let (_, col) = self.editing?;
+        let column = self.page.as_ref()?.result.columns.get(col)?.name.clone();
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_1()
+                .border_t_1()
+                .border_color(rgb(BORDER))
+                .text_xs()
+                .child(
+                    div()
+                        .text_color(rgb(TEXT_MUTED))
+                        .child(format!("Editing {column} — Enter stages, Esc cancels")),
+                )
+                .when_some(self.edit_error.clone(), |d, err| {
+                    d.child(div().text_color(rgb(ERROR)).child(err))
+                }),
+        )
+    }
+
+    /// `N staged edits — Preview SQL | Commit | Discard`, the SQL preview, and the outcome
+    /// of the last commit.
+    fn render_bottom_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let n = self.staged.len();
+        if n == 0 && self.commit_status.is_none() && !self.committing {
+            return None;
+        }
+        let preview = (self.show_preview && n > 0).then(|| {
+            div()
+                .id("staged-preview")
+                .max_h(px(160.))
+                .overflow_y_scroll()
+                .px_3()
+                .py_2()
+                .border_t_1()
+                .border_color(rgb(BORDER))
+                .font_family("monospace")
+                .text_xs()
+                .children(
+                    self.staged
+                        .preview_sql(self.engine, &self.object)
+                        .into_iter()
+                        .map(|line| div().whitespace_nowrap().child(line)),
+                )
+        });
+        let bar = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1p5()
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(SIDEBAR))
+            .text_sm()
+            .when(n > 0 || self.committing, |d| {
+                d.child(if self.committing {
+                    "Committing…".to_string()
+                } else {
+                    format!("{n} staged edit{} —", if n == 1 { "" } else { "s" })
+                })
+                .child(
+                    Button::new("staged-preview-toggle")
+                        .label("Preview SQL")
+                        .small()
+                        .ghost()
+                        .selected(self.show_preview)
+                        .disabled(self.committing)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.show_preview = !this.show_preview;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("staged-commit")
+                        .label("Commit")
+                        .small()
+                        .primary()
+                        .disabled(self.committing)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.commit(cx))),
+                )
+                .child(
+                    Button::new("staged-discard")
+                        .label("Discard")
+                        .small()
+                        .ghost()
+                        .disabled(self.committing)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.discard(cx))),
+                )
+            })
+            .when_some(self.commit_status.clone(), |d, status| {
+                let (text, color) = match status {
+                    Ok(text) => (text, TEXT_MUTED),
+                    Err(text) => (text, ERROR),
+                };
+                d.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(color))
+                        .child(text),
+                )
+            });
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .children(preview)
+                .child(bar),
+        )
+    }
+
+    fn render_data(&self, cx: &mut Context<Self>) -> Div {
+        let body = match &self.page {
+            Some(page) if page.result.columns.is_empty() => {
+                empty_state("No columns").into_any_element()
+            }
+            Some(page) => div()
+                .size_full()
+                .flex()
+                .child(div().flex_1().min_w_0().child(self.render_grid(page, cx)))
+                .children(
+                    self.selected_row
+                        .and_then(|r| self.render_row_detail(page, r, cx)),
+                )
+                .into_any_element(),
+            None if self.loading => empty_state("Loading rows…").into_any_element(),
+            None => div().into_any_element(),
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(self.render_filter_bar(cx))
+            .child(div().flex_1().min_h_0().child(body))
+            .children(self.render_edit_strip())
+            .children(self.render_bottom_bar(cx))
+    }
+
+    fn render_structure(&self) -> AnyElement {
+        match &self.schema {
+            Loadable::Loading => empty_state("Loading structure…").into_any_element(),
+            Loadable::Failed(err) => error_line(err.to_string()).into_any_element(),
+            Loadable::Ready(object) => {
+                schema_inspector::render(self.engine, object).into_any_element()
+            }
+        }
+    }
+}
+
+impl Render for TableView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = match self.mode {
+            Mode::Data => self.render_data(cx).into_any_element(),
+            Mode::Structure => self.render_structure(),
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(CANVAS))
+            .child(self.render_toolbar(cx))
+            .child(div().flex_1().min_h_0().child(body))
+    }
+}
+
+fn error_line(text: impl Into<SharedString>) -> Div {
+    div()
+        .px_3()
+        .py_1()
+        .text_xs()
+        .text_color(rgb(ERROR))
+        .child(text.into())
+}
+
+/// Column widths fitted to the header and a sample of the page's cells.
+fn column_widths(result: &QueryResult) -> Vec<Pixels> {
+    result
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(c, column)| {
+            let content = result
+                .rows
+                .iter()
+                .take(WIDTH_SAMPLE)
+                .filter_map(|row| row.get(c))
+                .map(|v| cell_preview(v).chars().count())
+                .max()
+                .unwrap_or(0);
+            // The header also holds the sort indicator.
+            let chars = content.max(column.name.chars().count() + 2) as f32;
+            px((chars * CHAR_WIDTH + 16.).clamp(MIN_COL_WIDTH, MAX_COL_WIDTH))
+        })
+        .collect()
+}

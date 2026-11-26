@@ -1,0 +1,264 @@
+//! GPUI-free logic behind the data grid and schema inspector: object references, the WHERE-bar
+//! policy check, paging, sorting, cell parsing and the reconstructed DDL.
+
+use manta_core::connection::{AccessMode, EngineKind};
+use manta_core::driver::{ColumnInfo, ObjectSchema, SortDirection, SortSpec, Value};
+use manta_core::policy::{ExecutionIntent, check_execution};
+use manta_drivers::sql_util::{quote_ident, quote_qualified};
+
+/// Rows fetched per page.
+pub const PAGE_SIZE: usize = 500;
+
+/// Longest cell text rendered in the grid, in characters.
+const PREVIEW_CHARS: usize = 200;
+
+/// How drivers address an object: `schema.name` on PostgreSQL, where a database holds
+/// several schemas; the bare name elsewhere (the database is the schema).
+pub fn object_ref(engine: EngineKind, schema: Option<&str>, name: &str) -> String {
+    match (engine, schema) {
+        (EngineKind::Postgres, Some(schema)) => format!("{schema}.{name}"),
+        _ => name.to_string(),
+    }
+}
+
+/// Splits an [`object_ref`] back into its schema and name.
+fn split_object_ref(engine: EngineKind, object: &str) -> (Option<&str>, &str) {
+    match (engine, object.split_once('.')) {
+        (EngineKind::Postgres, Some((schema, name))) => (Some(schema), name),
+        _ => (None, object),
+    }
+}
+
+/// Validates the WHERE-bar text as `SELECT * FROM <object> WHERE <filter>` with the shared
+/// execution policy (read intent, so `; DELETE …` and session switches are rejected).
+/// Returns the trimmed filter, `None` for an empty bar, or the rejection to show.
+pub fn check_filter(
+    engine: EngineKind,
+    access: AccessMode,
+    object: &str,
+    filter: &str,
+) -> Result<Option<String>, String> {
+    let filter = filter.trim();
+    if filter.is_empty() {
+        return Ok(None);
+    }
+    let (schema, name) = split_object_ref(engine, object);
+    let qualified = quote_qualified(engine, schema, name);
+    check_execution(
+        engine,
+        access,
+        ExecutionIntent::Read,
+        &format!("SELECT * FROM {qualified} WHERE {filter}"),
+    )
+    .map(|_| Some(filter.to_string()))
+    .map_err(|e| e.to_string())
+}
+
+/// Sort after a click on `column`'s header: ascending, then descending, then unsorted.
+pub fn next_sort(current: Option<&SortSpec>, column: &str) -> Option<SortSpec> {
+    let direction = match current {
+        Some(s) if s.column == column => match s.direction {
+            SortDirection::Asc => SortDirection::Desc,
+            SortDirection::Desc => return None,
+        },
+        _ => SortDirection::Asc,
+    };
+    Some(SortSpec {
+        column: column.to_string(),
+        direction,
+    })
+}
+
+/// `rows X–Y of N` for a page of `shown` rows starting at `offset`.
+pub fn page_label(offset: u64, shown: usize, total: Option<u64>) -> String {
+    if shown == 0 {
+        return "0 rows".into();
+    }
+    let range = format!(
+        "rows {}–{}",
+        thousands(offset + 1),
+        thousands(offset + shown as u64)
+    );
+    match total {
+        Some(n) => format!("{range} of {}", thousands(n)),
+        None => range,
+    }
+}
+
+/// Whether a page after this one exists. Without a total, a full page suggests more rows.
+pub fn has_next_page(offset: u64, shown: usize, total: Option<u64>) -> bool {
+    match total {
+        Some(n) => offset + (shown as u64) < n,
+        None => shown >= PAGE_SIZE,
+    }
+}
+
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Why the object's cells cannot be edited, or `None` when they can.
+pub fn edit_block_reason(object: &ObjectSchema, access: AccessMode) -> Option<&'static str> {
+    if object.kind.contains("view") {
+        Some("Views are read-only")
+    } else if !object.columns.iter().any(|c| c.is_primary_key) {
+        Some("Editing needs a primary key")
+    } else if access == AccessMode::ReadOnly {
+        Some("The connection is read-only")
+    } else {
+        None
+    }
+}
+
+/// The row's primary key as `(column, value)` pairs, using the schema's key columns located
+/// in the page's columns. `None` when a key column is missing from the page.
+pub fn row_pk(
+    schema_columns: &[ColumnInfo],
+    page_columns: &[ColumnInfo],
+    row: &[Value],
+) -> Option<Vec<(String, Value)>> {
+    schema_columns
+        .iter()
+        .filter(|c| c.is_primary_key)
+        .map(|key| {
+            let ix = page_columns.iter().position(|c| c.name == key.name)?;
+            Some((key.name.clone(), row.get(ix)?.clone()))
+        })
+        .collect()
+}
+
+/// Parses edited text back into the original cell's variant. Text (and cells that were
+/// NULL, whose type is unknown) is kept as typed; the database converts it.
+pub fn parse_cell_input(original: &Value, text: &str) -> Result<Value, String> {
+    match original {
+        Value::Int(_) => text
+            .trim()
+            .parse()
+            .map(Value::Int)
+            .map_err(|_| format!("“{text}” is not an integer")),
+        Value::Float(_) => text
+            .trim()
+            .parse()
+            .map(Value::Float)
+            .map_err(|_| format!("“{text}” is not a number")),
+        Value::Bool(_) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "t" | "1" | "yes" => Ok(Value::Bool(true)),
+            "false" | "f" | "0" | "no" => Ok(Value::Bool(false)),
+            _ => Err(format!("“{text}” is not true or false")),
+        },
+        Value::Json(_) => serde_json::from_str(text)
+            .map(Value::Json)
+            .map_err(|e| format!("invalid JSON: {e}")),
+        Value::Bytes(_) => Err("binary values cannot be edited as text".into()),
+        Value::Null | Value::Text(_) => Ok(Value::Text(text.to_string())),
+    }
+}
+
+/// Initial text of the cell editor: empty for NULL.
+pub fn edit_text(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// Single-line, length-capped text shown in a grid cell.
+pub fn cell_preview(value: &Value) -> String {
+    let text = value.to_string();
+    let mut out: String = text
+        .chars()
+        .take(PREVIEW_CHARS)
+        .map(|c| if c == '\n' { '↵' } else { c })
+        .collect();
+    if text.chars().nth(PREVIEW_CHARS).is_some() {
+        out.push('…');
+    }
+    out
+}
+
+/// `CREATE TABLE` (plus its secondary indexes) rebuilt from introspected metadata. Defaults
+/// are copied verbatim; CHECK constraints, triggers and engine options are not known. Views
+/// get a comment, as their definition is not part of the metadata.
+pub fn reconstruct_ddl(engine: EngineKind, object: &ObjectSchema) -> String {
+    let q = |ident: &str| quote_ident(engine, ident);
+    let list = |cols: &[String]| cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
+    let table = quote_qualified(engine, object.schema.as_deref(), &object.name);
+    if object.kind.contains("view") {
+        let columns: Vec<&str> = object.columns.iter().map(|c| c.name.as_str()).collect();
+        return format!(
+            "-- {} {table}: its definition is not available from metadata.\n-- Columns: {}",
+            object.kind,
+            columns.join(", ")
+        );
+    }
+
+    let mut lines: Vec<String> = object
+        .columns
+        .iter()
+        .map(|c| {
+            let mut line = format!("{} {}", q(&c.name), c.data_type);
+            if !c.nullable {
+                line.push_str(" NOT NULL");
+            }
+            if let Some(default) = &c.default_value {
+                line.push_str(&format!(" DEFAULT {default}"));
+            }
+            line
+        })
+        .collect();
+    let primary = object.indexes.iter().find(|i| i.is_primary);
+    let pk: Vec<String> = match primary {
+        Some(index) => index.columns.clone(),
+        None => object
+            .columns
+            .iter()
+            .filter(|c| c.is_primary_key)
+            .map(|c| c.name.clone())
+            .collect(),
+    };
+    if !pk.is_empty() {
+        lines.push(format!("PRIMARY KEY ({})", list(&pk)));
+    }
+    for fk in &object.foreign_keys {
+        // PostgreSQL reports the referenced table already quoted and qualified as needed.
+        let referenced = match engine {
+            EngineKind::Postgres => fk.referenced_table.clone(),
+            _ => q(&fk.referenced_table),
+        };
+        let constraint = fk
+            .name
+            .as_deref()
+            .map(|n| format!("CONSTRAINT {} ", q(n)))
+            .unwrap_or_default();
+        lines.push(format!(
+            "{constraint}FOREIGN KEY ({}) REFERENCES {referenced} ({})",
+            list(&fk.columns),
+            list(&fk.referenced_columns)
+        ));
+    }
+
+    let mut ddl = format!("CREATE TABLE {table} (\n  {}\n);", lines.join(",\n  "));
+    for index in &object.indexes {
+        // SQLite's automatic indexes back UNIQUE/PRIMARY KEY constraints and cannot be
+        // created by name.
+        let internal = engine == EngineKind::Sqlite && index.name.starts_with("sqlite_autoindex");
+        if index.is_primary || internal {
+            continue;
+        }
+        ddl.push_str(&format!(
+            "\nCREATE {}INDEX {} ON {table} ({});",
+            if index.is_unique { "UNIQUE " } else { "" },
+            q(&index.name),
+            list(&index.columns)
+        ));
+    }
+    ddl
+}

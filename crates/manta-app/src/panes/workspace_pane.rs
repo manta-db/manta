@@ -1,5 +1,6 @@
 //! Center pane: the active worktree's tab strip with the `+ AI Agent` dropdown, and its panes
-//! laid out by the split tree. Agent tabs host a terminal; other tab kinds arrive later.
+//! laid out by the split tree. Agent tabs host a terminal, Table and Schema tabs a
+//! [`TableView`](crate::views::tabular_grid::TableView); Query tabs arrive later.
 
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -46,7 +47,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
                 div()
                     .text_sm()
                     .text_color(rgb(TEXT_MUTED))
-                    .child("No open tabs — start one with + AI Agent"),
+                    .child("No open tabs — open a table from the tree or start + AI Agent"),
             )
             .into_any_element()
     } else {
@@ -267,6 +268,12 @@ fn pane(
             Some(agent) => agent.render().into_any_element(),
             None => empty_state("This agent is no longer running").into_any_element(),
         },
+        TabKind::Table { .. } | TabKind::Schema { .. } => {
+            match shell.tables.get(&(key.clone(), id)) {
+                Some(view) => view.clone().into_any_element(),
+                None => empty_state("Loading…").into_any_element(),
+            }
+        }
         _ => empty_state(format!(
             "{} — this tab type is not available yet",
             tab.title

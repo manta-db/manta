@@ -11,7 +11,9 @@
 use std::collections::HashMap;
 
 use manta_core::approval::ApprovalRecord;
-use manta_core::connection::WorktreeKey;
+use manta_core::connection::{EngineKind, WorktreeKey};
+use manta_core::driver::{CellEdit, Value};
+use manta_drivers::sql_util::{build_edit_sql, build_edit_sql_in};
 
 /// Identifier of a tab, unique within its worktree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -316,5 +318,113 @@ impl WorkspaceState {
     /// State of `key`, created empty on first use.
     pub fn worktree_mut(&mut self, key: &WorktreeKey) -> &mut WorktreeState {
         self.worktrees.entry(key.clone()).or_default()
+    }
+}
+
+/// Cell edits staged in a data grid, in staging order, until the user commits or discards.
+/// A cell is identified by its row's primary key and its column.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StagedEdits {
+    edits: Vec<CellEdit>,
+}
+
+impl StagedEdits {
+    /// Stages `value` for the cell, replacing a value already staged for it.
+    pub fn stage(&mut self, row_pk: Vec<(String, Value)>, column: impl Into<String>, value: Value) {
+        let column = column.into();
+        match self.position(&row_pk, &column) {
+            Some(i) => self.edits[i].new_value = value,
+            None => self.edits.push(CellEdit {
+                primary_key: row_pk,
+                column,
+                new_value: value,
+            }),
+        }
+    }
+
+    /// Like [`Self::stage`], but staging the cell's `original` value removes its entry.
+    pub fn stage_against_original(
+        &mut self,
+        row_pk: Vec<(String, Value)>,
+        column: impl Into<String>,
+        value: Value,
+        original: &Value,
+    ) {
+        let column = column.into();
+        if value == *original {
+            if let Some(i) = self.position(&row_pk, &column) {
+                self.edits.remove(i);
+            }
+        } else {
+            self.stage(row_pk, column, value);
+        }
+    }
+
+    /// The value staged for the cell, if any.
+    pub fn get(&self, row_pk: &[(String, Value)], column: &str) -> Option<&Value> {
+        self.position(row_pk, column)
+            .map(|i| &self.edits[i].new_value)
+    }
+
+    pub fn len(&self) -> usize {
+        self.edits.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.edits.is_empty()
+    }
+
+    /// One parameterised `UPDATE` per staged edit, each followed by a comment listing its
+    /// parameters (new value, then the primary-key values). `table` is the driver's object
+    /// reference (`schema.table` on PostgreSQL). Display only: never executed.
+    pub fn preview_sql(&self, engine: EngineKind, table: &str) -> Vec<String> {
+        self.edits
+            .iter()
+            .map(|edit| {
+                let sql = match (engine, table.split_once('.')) {
+                    (EngineKind::Postgres, Some((schema, name))) => {
+                        build_edit_sql_in(engine, Some(schema), name, edit)
+                    }
+                    _ => build_edit_sql(engine, table, edit),
+                };
+                let params: Vec<String> = std::iter::once(&edit.new_value)
+                    .chain(edit.primary_key.iter().map(|(_, v)| v))
+                    .map(sql_literal)
+                    .collect();
+                match sql {
+                    Ok(sql) => format!("{sql}; -- {}", params.join(", ")).replace('\n', "\\n"),
+                    Err(err) => format!("-- {err}"),
+                }
+            })
+            .collect()
+    }
+
+    /// Drops every staged edit, so the grid shows the original values again.
+    pub fn discard(&mut self) {
+        self.edits.clear();
+    }
+
+    /// Hands over every staged edit in staging order and leaves the set empty.
+    pub fn take(&mut self) -> Vec<CellEdit> {
+        std::mem::take(&mut self.edits)
+    }
+
+    fn position(&self, row_pk: &[(String, Value)], column: &str) -> Option<usize> {
+        self.edits
+            .iter()
+            .position(|e| e.column == column && e.primary_key == row_pk)
+    }
+}
+
+/// A value written as an SQL literal, for previews.
+fn sql_literal(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".into(),
+        Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
+        Value::Int(i) => i.to_string(),
+        Value::Float(f) => f.to_string(),
+        Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
+        Value::Json(j) => format!("'{}'", j.to_string().replace('\'', "''")),
+        Value::Bytes(b) => format!("<{} bytes>", b.len()),
     }
 }
