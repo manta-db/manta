@@ -268,6 +268,12 @@ impl PostgresDriver {
         Ok(driver)
     }
 
+    /// Number of server-side cancels launched by dropped futures (test hook).
+    #[doc(hidden)]
+    pub fn cancels_fired(&self) -> u64 {
+        self.execs.cancels_fired()
+    }
+
     fn pool(&self, database: &str) -> Result<Pool> {
         if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(MantaError::Connection("connection is closed".into()));
@@ -756,23 +762,30 @@ impl DriverAdapter for PostgresDriver {
         let mut exec = self.track(&conn, None).await?;
         let client = conn.obj.as_mut().expect("connection present");
         // Dropping `tx` on error rolls everything back.
-        let tx = client.transaction().await.map_err(pg_err)?;
-        let mut affected = 0u64;
-        for edit in edits {
-            let sql = build_edit_sql_in(ENGINE, schema, table, edit)?;
-            let stmt = tx.prepare(&sql).await.map_err(pg_err)?;
-            let params: Vec<PgText<'_>> = std::iter::once(&edit.new_value)
-                .chain(edit.primary_key.iter().map(|(_, v)| v))
-                .map(PgText)
-                .collect();
-            let refs: Vec<&(dyn ToSql + Sync)> =
-                params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
-            affected += tx.execute(&stmt, &refs).await.map_err(pg_err)?;
+        // The guard is disarmed however the body ends: only a dropped future may cancel.
+        let out: Result<u64> = async {
+            let tx = client.transaction().await.map_err(pg_err)?;
+            let mut affected = 0u64;
+            for edit in edits {
+                let sql = build_edit_sql_in(ENGINE, schema, table, edit)?;
+                let stmt = tx.prepare(&sql).await.map_err(pg_err)?;
+                let params: Vec<PgText<'_>> = std::iter::once(&edit.new_value)
+                    .chain(edit.primary_key.iter().map(|(_, v)| v))
+                    .map(PgText)
+                    .collect();
+                let refs: Vec<&(dyn ToSql + Sync)> =
+                    params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+                affected += tx.execute(&stmt, &refs).await.map_err(pg_err)?;
+            }
+            tx.commit().await.map_err(pg_err)?;
+            Ok(affected)
         }
+        .await;
         exec.finish();
-        tx.commit().await.map_err(pg_err)?;
-        conn.dirty = false;
-        Ok(affected)
+        if out.is_ok() {
+            conn.dirty = false;
+        }
+        out
     }
 
     async fn close(&self) -> Result<()> {

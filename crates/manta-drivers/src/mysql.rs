@@ -279,6 +279,12 @@ impl MySqlDriver {
         Ok(driver)
     }
 
+    /// Number of server-side cancels launched by dropped futures (test hook).
+    #[doc(hidden)]
+    pub fn cancels_fired(&self) -> u64 {
+        self.execs.cancels_fired()
+    }
+
     fn effective_db<'a>(&'a self, database: &'a str) -> Option<&'a str> {
         if database.is_empty() {
             self.default_db.as_deref()
@@ -325,24 +331,26 @@ impl MySqlDriver {
         let (mut conn, mut exec) = self.acquire(database).await?;
         // Session-level read-only is what makes MySQL refuse DDL too: DDL implicitly commits
         // and would otherwise run outside the READ ONLY transaction.
-        conn.query_drop("SET SESSION TRANSACTION READ ONLY")
-            .await
-            .map_err(my_err)?;
-        conn.query_drop("START TRANSACTION READ ONLY")
-            .await
-            .map_err(my_err)?;
-        let mut out = Vec::new();
-        let mut failure = None;
-        for (sql, limit) in queries {
-            match run_prepared(&mut conn, &self.opts, sql, *limit).await {
-                Ok(r) => out.push(r),
-                Err(e) => {
-                    failure = Some(e);
-                    break;
-                }
+        // The guard is disarmed however the body ends: only a dropped future may cancel.
+        let body: Result<Vec<QueryResult>> = async {
+            conn.query_drop("SET SESSION TRANSACTION READ ONLY")
+                .await
+                .map_err(my_err)?;
+            conn.query_drop("START TRANSACTION READ ONLY")
+                .await
+                .map_err(my_err)?;
+            let mut out = Vec::new();
+            for (sql, limit) in queries {
+                out.push(run_prepared(&mut conn, &self.opts, sql, *limit).await?);
             }
+            Ok(out)
         }
+        .await;
         exec.finish();
+        let (out, failure) = match body {
+            Ok(out) => (out, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
         let restored = match conn.query_drop("ROLLBACK").await {
             Ok(()) => conn.query_drop("SET SESSION TRANSACTION READ WRITE").await,
             Err(e) => Err(e),
@@ -652,27 +660,32 @@ impl DriverAdapter for MySqlDriver {
         let (mut conn, mut exec) = self.acquire(database).await?;
         let schema = self.effective_db(database).map(str::to_string);
         // Dropping `tx` on error rolls everything back.
-        let mut tx = conn
-            .start_transaction(TxOpts::default())
-            .await
-            .map_err(my_err)?;
-        let mut affected = 0u64;
-        for edit in edits {
-            let sql = build_edit_sql_in(self.engine, schema.as_deref(), table, edit)?;
-            let params: Vec<MyValue> = std::iter::once(&edit.new_value)
-                .chain(edit.primary_key.iter().map(|(_, v)| v))
-                .map(to_my)
-                .collect();
-            let result = tx
-                .exec_iter(sql, Params::Positional(params))
+        // The guard is disarmed however the body ends: only a dropped future may cancel.
+        let out: Result<u64> = async {
+            let mut tx = conn
+                .start_transaction(TxOpts::default())
                 .await
                 .map_err(my_err)?;
-            affected += result.affected_rows();
-            result.drop_result().await.map_err(my_err)?;
+            let mut affected = 0u64;
+            for edit in edits {
+                let sql = build_edit_sql_in(self.engine, schema.as_deref(), table, edit)?;
+                let params: Vec<MyValue> = std::iter::once(&edit.new_value)
+                    .chain(edit.primary_key.iter().map(|(_, v)| v))
+                    .map(to_my)
+                    .collect();
+                let result = tx
+                    .exec_iter(sql, Params::Positional(params))
+                    .await
+                    .map_err(my_err)?;
+                affected += result.affected_rows();
+                result.drop_result().await.map_err(my_err)?;
+            }
+            tx.commit().await.map_err(my_err)?;
+            Ok(affected)
         }
+        .await;
         exec.finish();
-        tx.commit().await.map_err(my_err)?;
-        Ok(affected)
+        out
     }
 
     async fn close(&self) -> Result<()> {

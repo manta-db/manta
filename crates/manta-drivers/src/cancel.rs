@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 pub(crate) struct Executions {
     next: AtomicU64,
+    fired: AtomicU64,
     current: Mutex<HashMap<String, u64>>,
 }
 
@@ -39,6 +40,11 @@ impl Executions {
         if m.get(key) == Some(&seq) {
             m.remove(key);
         }
+    }
+
+    /// How many cancels were launched by dropped (unfinished) guards.
+    pub(crate) fn cancels_fired(&self) -> u64 {
+        self.fired.load(Ordering::SeqCst)
     }
 
     pub(crate) fn clear(&self) {
@@ -90,9 +96,45 @@ impl Drop for ExecGuard {
         }
         match (self.on_cancel.take(), tokio::runtime::Handle::try_current()) {
             (Some(f), Ok(rt)) => {
+                self.reg.fired.fetch_add(1, Ordering::SeqCst);
                 rt.spawn(f(self.reg.clone(), self.key.clone(), self.seq));
             }
             _ => self.reg.end(&self.key, self.seq),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn guard(reg: &Arc<Executions>, key: &str) -> ExecGuard {
+        ExecGuard::begin(reg, key.to_string(), |reg, key, seq| {
+            Box::pin(async move { reg.end(&key, seq) })
+        })
+    }
+
+    /// Mirrors a driver method: the body may fail with `?`, `finish()` runs regardless.
+    async fn run(reg: &Arc<Executions>, body: Result<(), ()>) -> Result<(), ()> {
+        let mut g = guard(reg, "7");
+        let out = async { body }.await;
+        g.finish();
+        out
+    }
+
+    #[tokio::test]
+    async fn finish_after_an_error_disarms_the_guard() {
+        let reg = Arc::new(Executions::default());
+        assert!(run(&reg, Err(())).await.is_err());
+        assert!(run(&reg, Ok(())).await.is_ok());
+        assert_eq!(reg.cancels_fired(), 0);
+        assert!(!reg.is_current("7", 1) && !reg.is_current("7", 2));
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unfinished_guard_fires_the_cancel_once() {
+        let reg = Arc::new(Executions::default());
+        drop(guard(&reg, "7"));
+        assert_eq!(reg.cancels_fired(), 1);
     }
 }

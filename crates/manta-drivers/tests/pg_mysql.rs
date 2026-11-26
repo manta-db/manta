@@ -1062,3 +1062,112 @@ mod mysql_tls {
         assert!(o.accept_invalid_certs() && o.skip_domain_validation());
     }
 }
+
+// ---------------------------------------------------------------- ordinary errors never cancel
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_MYSQL_URL"]
+async fn live_mysql_failed_edits_do_not_fire_cancels() {
+    let d = mysql_driver().await;
+    let db = "test";
+    let t = uniq("ne");
+    d.execute_write(db, &format!("CREATE TABLE {t} (id int PRIMARY KEY, v int)"))
+        .await
+        .unwrap();
+    d.execute_write(db, &format!("INSERT INTO {t} VALUES (1, 1), (2, 2)"))
+        .await
+        .unwrap();
+    let edit = |id: i64, col: &str, v: Value| CellEdit {
+        primary_key: vec![("id".into(), Value::Int(id))],
+        column: col.into(),
+        new_value: v,
+    };
+    // Duplicate key, unknown column, empty primary key: routine errors.
+    assert!(
+        d.apply_edits(db, &t, &[edit(1, "id", Value::Int(2))])
+            .await
+            .is_err()
+    );
+    assert!(
+        d.apply_edits(db, &t, &[edit(1, "nope", Value::Int(2))])
+            .await
+            .is_err()
+    );
+    let no_pk = CellEdit {
+        primary_key: vec![],
+        column: "v".into(),
+        new_value: Value::Int(9),
+    };
+    assert!(d.apply_edits(db, &t, &[no_pk]).await.is_err());
+    // Failed reads and writes too.
+    assert!(d.execute_read(db, "SELEKT 1", None).await.is_err());
+    assert!(
+        d.execute_write(db, "INSERT INTO nonexistent_table VALUES (1)")
+            .await
+            .is_err()
+    );
+    assert_eq!(d.cancels_fired(), 0);
+    d.execute_write(db, &format!("DROP TABLE {t}"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_PG_URL"]
+async fn live_pg_failed_edits_do_not_fire_cancels() {
+    let d = pg_driver().await;
+    let t = uniq("ne");
+    d.execute_write(
+        "postgres",
+        &format!("CREATE TABLE {t} (id int PRIMARY KEY, v int)"),
+    )
+    .await
+    .unwrap();
+    d.execute_write(
+        "postgres",
+        &format!("INSERT INTO {t} VALUES (1, 1), (2, 2)"),
+    )
+    .await
+    .unwrap();
+    let edit = |col: &str, v: Value| CellEdit {
+        primary_key: vec![("id".into(), Value::Int(1))],
+        column: col.into(),
+        new_value: v,
+    };
+    assert!(
+        d.apply_edits("postgres", &t, &[edit("id", Value::Int(2))])
+            .await
+            .is_err()
+    );
+    assert!(
+        d.apply_edits("postgres", &t, &[edit("nope", Value::Int(2))])
+            .await
+            .is_err()
+    );
+    assert!(d.execute_read("postgres", "SELEKT 1", None).await.is_err());
+    assert!(
+        d.execute_write("postgres", "INSERT INTO nonexistent_table VALUES (1)")
+            .await
+            .is_err()
+    );
+    assert_eq!(d.cancels_fired(), 0);
+    d.execute_write("postgres", &format!("DROP TABLE {t}"))
+        .await
+        .unwrap();
+}
+
+async fn pg_driver() -> manta_drivers::postgres::PostgresDriver {
+    let url = std::env::var("MANTA_TEST_PG_URL").expect("MANTA_TEST_PG_URL not set");
+    let (cfg, secrets) = config_from_url(&url, EngineKind::Postgres);
+    manta_drivers::postgres::PostgresDriver::connect(&cfg, &secrets, ssh_manager())
+        .await
+        .unwrap()
+}
+
+async fn mysql_driver() -> manta_drivers::mysql::MySqlDriver {
+    let url = std::env::var("MANTA_TEST_MYSQL_URL").expect("MANTA_TEST_MYSQL_URL not set");
+    let (cfg, secrets) = config_from_url(&url, EngineKind::MySql);
+    manta_drivers::mysql::MySqlDriver::connect(&cfg, &secrets, ssh_manager())
+        .await
+        .unwrap()
+}
