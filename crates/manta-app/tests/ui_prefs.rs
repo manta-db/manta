@@ -71,25 +71,72 @@ fn prefs_toggle_round_trip() {
 }
 
 #[test]
-fn prefs_writer_saves_only_the_newest() {
+fn prefs_writer_keeps_every_field_and_writes_the_latest() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("ui.json");
-    let writer = PrefsWriter::default();
-    let older = UiPrefs {
-        connections_collapsed: true,
-        ..UiPrefs::default()
-    };
-    let newer = UiPrefs {
-        worktree_collapsed: true,
-        ..UiPrefs::default()
-    };
-    writer.queue(older);
-    writer.queue(newer);
+    let writer = PrefsWriter::new(UiPrefs::default());
+    // A column toggle and a theme switch update different fields of the same state, so
+    // neither save can overwrite the other with a stale value.
+    writer.update(|prefs| prefs.connections_collapsed = true);
+    writer.update(|prefs| prefs.theme = ThemePref::Light);
+    writer.update(|prefs| prefs.worktree_collapsed = true);
     writer.flush(&p);
-    assert_eq!(UiPrefs::load(&p), newer);
+    let want = UiPrefs {
+        theme: ThemePref::Light,
+        connections_collapsed: true,
+        worktree_collapsed: true,
+    };
+    assert_eq!(UiPrefs::load(&p), want);
 
-    // Nothing queued: a later flush leaves the file alone.
+    // Nothing changed since: a later flush leaves the file alone.
     std::fs::remove_file(&p).unwrap();
     writer.flush(&p);
     assert!(!p.exists());
+}
+
+#[test]
+fn prefs_writer_update_does_not_wait_for_a_running_save() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let writer = PrefsWriter::new(UiPrefs::default());
+    writer.update(|prefs| prefs.connections_collapsed = true);
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let saving = {
+        let writer = writer.clone();
+        std::thread::spawn(move || {
+            let mut seen = None;
+            writer.flush_with(|prefs| {
+                seen = Some(*prefs);
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap(); // A slow disk.
+            });
+            seen
+        })
+    };
+    started_rx.recv().unwrap();
+
+    // The UI thread changes a pref while the save is still running.
+    let (done_tx, done_rx) = mpsc::channel();
+    {
+        let writer = writer.clone();
+        std::thread::spawn(move || {
+            writer.update(|prefs| prefs.worktree_collapsed = true);
+            done_tx.send(()).unwrap();
+        });
+    }
+    assert!(
+        done_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "update blocked on the running save"
+    );
+    release_tx.send(()).unwrap();
+    let first = saving.join().unwrap().expect("first save ran");
+    assert!(first.connections_collapsed && !first.worktree_collapsed);
+
+    // The change made during the save is written by the next flush.
+    let mut second = None;
+    writer.flush_with(|prefs| second = Some(*prefs));
+    let second = second.expect("second save ran");
+    assert!(second.connections_collapsed && second.worktree_collapsed);
 }

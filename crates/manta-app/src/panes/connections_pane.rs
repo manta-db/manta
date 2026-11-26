@@ -15,7 +15,7 @@ use manta_app::ui::tokens::Palette;
 
 use super::Shell;
 
-pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
+pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     let p = palette(cx);
     let body = match &shell.connections {
         Loadable::Loading => empty_state(p, "Loading connections…").into_any_element(),

@@ -51,7 +51,7 @@ fn card_views(
         .collect()
 }
 
-pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
+pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     let p = palette(cx);
     let pane = div().size_full().flex().flex_col().bg(rgb(p.panel));
     let (Some(key), Some(worktree)) = (

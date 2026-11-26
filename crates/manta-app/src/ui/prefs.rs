@@ -76,25 +76,65 @@ impl UiPrefs {
     }
 }
 
-/// Hands prefs from the UI thread to a blocking thread: [`Self::queue`] keeps only the newest
-/// value, [`Self::flush`] writes it. Writes are serialized, so quick successive changes never
-/// share the temp file and the last change always lands last.
+/// The persisted prefs, shared by everything that changes them (theme switch, column
+/// toggles). [`Self::update`] changes fields under a short lock from the UI thread;
+/// [`Self::flush`] writes the latest state from a background thread. Writes are serialized by
+/// a separate lock that `update` never takes, so a slow disk never blocks the UI, two writes
+/// never share the temp file, and the last change always lands last.
 #[derive(Debug, Clone, Default)]
 pub struct PrefsWriter {
-    latest: Arc<Mutex<Option<UiPrefs>>>,
+    state: Arc<Mutex<Pending>>,
+    write: Arc<Mutex<()>>,
+}
+
+#[derive(Debug, Default)]
+struct Pending {
+    prefs: UiPrefs,
+    dirty: bool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl PrefsWriter {
-    pub fn queue(&self, prefs: UiPrefs) {
-        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(prefs);
+    /// Starts from the prefs on disk (nothing to write yet).
+    pub fn new(prefs: UiPrefs) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(Pending {
+                prefs,
+                dirty: false,
+            })),
+            write: Arc::default(),
+        }
     }
 
-    /// Writes the newest queued prefs, if any. A failed write is ignored (the prefs are a
-    /// convenience; the next change tries again).
+    /// Changes some fields; the next flush writes them.
+    pub fn update(&self, change: impl FnOnce(&mut UiPrefs)) {
+        let mut state = lock(&self.state);
+        change(&mut state.prefs);
+        state.dirty = true;
+    }
+
+    /// Writes the latest prefs if anything changed since the last write. A failed write is
+    /// ignored (the prefs are a convenience; the next change tries again).
     pub fn flush(&self, path: &Path) {
-        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prefs) = latest.take() {
+        self.flush_with(|prefs| {
             let _ = prefs.save(path);
+        });
+    }
+
+    /// [`Self::flush`] with the write supplied by the caller.
+    pub fn flush_with(&self, save: impl FnOnce(&UiPrefs)) {
+        let _writing = lock(&self.write);
+        // Taken while holding the write lock, so an older value can never be written after a
+        // newer one; the state lock is released before the (slow) write.
+        let latest = {
+            let mut state = lock(&self.state);
+            std::mem::take(&mut state.dirty).then_some(state.prefs)
+        };
+        if let Some(prefs) = latest {
+            save(&prefs);
         }
     }
 }

@@ -22,7 +22,7 @@ use super::Shell;
 /// Left padding added per tree level.
 const INDENT: f32 = 12.;
 
-pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
+pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     let p = palette(cx);
     let conn = shell
         .state

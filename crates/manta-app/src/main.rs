@@ -92,6 +92,22 @@ async fn start_bridge(
     })
 }
 
+/// One merged title bar: the app draws it (client-side decorations on X11/Wayland, a
+/// transparent title bar with native traffic lights on macOS) and moves the window itself.
+/// A platform that cannot honour client decorations falls back to server ones.
+fn window_options() -> WindowOptions {
+    WindowOptions {
+        titlebar: Some(TitlebarOptions {
+            title: Some("Manta".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(12.), px(12.))),
+        }),
+        window_decorations: Some(WindowDecorations::Client),
+        app_owns_titlebar_drag: true,
+        ..WindowOptions::default()
+    }
+}
+
 fn main() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -143,10 +159,9 @@ fn main() {
                     false
                 }
             };
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                let prefs_path = default_ui_prefs_path();
-                let prefs = init_theme(prefs_path.clone(), embedded_fonts, window, cx);
-                cx.new(|cx| panes::Shell::new(services, prefs, prefs_path, window, cx))
+            gpui_kit::open_window(window_options(), cx, |window, cx| {
+                let prefs = init_theme(default_ui_prefs_path(), embedded_fonts, window, cx);
+                cx.new(|cx| panes::Shell::new(services, prefs, window, cx))
             })
             .expect("failed to open the main window");
             cx.activate(true);

@@ -5,7 +5,6 @@ mod workspace_pane;
 mod worktree_pane;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui_kit::component::input::InputState;
@@ -18,8 +17,8 @@ use manta_app::agent::{
 use manta_app::explorer::{LoadError, Loadable, SchemaGroup, group_objects};
 use manta_app::query::completion_names;
 use manta_app::state::{SplitAxis, TabId, TabKind, WorkspaceState, notification_body, now_ms};
-use manta_app::ui::prefs::{PrefsWriter, UiPrefs};
-use manta_app::ui::theme_runtime::{ActiveTheme, palette};
+use manta_app::ui::prefs::UiPrefs;
+use manta_app::ui::theme_runtime::{palette, save_ui_prefs};
 use manta_core::agent::{AgentKind, AgentLaunchSpec};
 use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalState};
 use manta_core::connection::{AccessMode, ConnectionConfig, WorktreeKey};
@@ -86,12 +85,9 @@ pub struct Shell {
     agent_menu: AgentMenu,
     /// Why the last agent launch failed, shown above the workspace.
     agent_error: Option<String>,
-    /// Column collapse flags (the theme lives in [`ActiveTheme`]). Never part of the workspace
-    /// state: collapsing a column only hides it.
+    /// Column collapse flags as loaded at startup and toggled since (the theme lives in
+    /// `ActiveTheme`). Never part of the workspace state: collapsing a column only hides it.
     ui_prefs: UiPrefs,
-    /// Where `ui_prefs` is saved; `None` when there is no config directory.
-    prefs_path: Option<PathBuf>,
-    prefs_writer: PrefsWriter,
     services: Services,
     /// Bridge event forwarding and the once-a-second card refresh.
     _tasks: Vec<Task<()>>,
@@ -101,7 +97,6 @@ impl Shell {
     pub fn new(
         mut services: Services,
         ui_prefs: UiPrefs,
-        prefs_path: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -134,8 +129,6 @@ impl Shell {
             },
             agent_error: None,
             ui_prefs,
-            prefs_path,
-            prefs_writer: PrefsWriter::default(),
             services,
             _tasks: Vec::new(),
         };
@@ -868,32 +861,17 @@ impl Shell {
     /// Collapses or reopens the Connections column; saved off the UI thread.
     pub(crate) fn toggle_connections(&mut self, cx: &mut Context<Self>) {
         self.ui_prefs.toggle_connections();
-        self.save_ui_prefs(cx);
+        let collapsed = self.ui_prefs.connections_collapsed;
+        save_ui_prefs(cx, |prefs| prefs.connections_collapsed = collapsed);
         cx.notify();
     }
 
     /// Collapses or reopens the worktree (database tree) column; saved off the UI thread.
     pub(crate) fn toggle_worktree(&mut self, cx: &mut Context<Self>) {
         self.ui_prefs.toggle_worktree();
-        self.save_ui_prefs(cx);
+        let collapsed = self.ui_prefs.worktree_collapsed;
+        save_ui_prefs(cx, |prefs| prefs.worktree_collapsed = collapsed);
         cx.notify();
-    }
-
-    /// Writes the prefs on the tokio runtime's blocking pool, with the theme currently in
-    /// use. A failed write is ignored.
-    fn save_ui_prefs(&self, cx: &App) {
-        let Some(path) = self.prefs_path.clone() else {
-            return;
-        };
-        let mut prefs = self.ui_prefs;
-        if let Some(active) = cx.try_global::<ActiveTheme>() {
-            prefs.theme = active.pref;
-        }
-        self.prefs_writer.queue(prefs);
-        let writer = self.prefs_writer.clone();
-        self.services
-            .runtime
-            .spawn_blocking(move || writer.flush(&path));
     }
 
     /// Opens the command palette (Ctrl+K). The palette does not exist yet, so this does
@@ -942,26 +920,53 @@ impl Render for Shell {
         self.ensure_result_views(cx);
         self.ensure_cards(window, cx);
         let bridge_error = self.services.bridge.as_ref().err().cloned();
-        let center = match &self.form {
-            Some((form, _)) => form.clone().into_any_element(),
-            None => workspace_pane::render(self, cx).into_any_element(),
-        };
         let UiPrefs {
             connections_collapsed,
             worktree_collapsed,
             ..
         } = self.ui_prefs;
         let pending = self.pending_approvals();
+        let chrome = title_bar::chrome(window);
+        let corners = chrome.corners;
+        // Surfaces that touch a window corner follow the frame's rounding (GPUI clips to
+        // rectangles, so each one rounds its own corner).
+        let first_column = if !connections_collapsed {
+            0
+        } else if !worktree_collapsed {
+            1
+        } else {
+            2
+        };
+        let bottom_left = |column: usize| {
+            px(if column == first_column {
+                corners.bottom_left
+            } else {
+                0.
+            })
+        };
+        let center = match &self.form {
+            Some((form, _)) => form.clone().into_any_element(),
+            None => workspace_pane::render(self, cx)
+                .rounded_bl(bottom_left(2))
+                .rounded_br(px(corners.bottom_right))
+                .into_any_element(),
+        };
         div()
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(p.bg))
             .text_color(rgb(p.text))
+            .rounded_tl(px(corners.top_left))
+            .rounded_tr(px(corners.top_right))
+            .rounded_bl(px(corners.bottom_left))
+            .rounded_br(px(corners.bottom_right))
             .child(title_bar::render(
                 connections_collapsed,
                 worktree_collapsed,
                 pending,
+                chrome,
+                window,
                 cx,
             ))
             .when_some(bridge_error, |d, err| {
@@ -987,10 +992,9 @@ impl Render for Shell {
                                 .size_range(px(160.)..px(420.))
                                 .fixed()
                                 .visible(!connections_collapsed)
-                                .children(
-                                    (!connections_collapsed)
-                                        .then(|| connections_pane::render(self, cx)),
-                                ),
+                                .children((!connections_collapsed).then(|| {
+                                    connections_pane::render(self, cx).rounded_bl(bottom_left(0))
+                                })),
                         )
                         .child(
                             resizable_panel()
@@ -998,9 +1002,9 @@ impl Render for Shell {
                                 .size_range(px(160.)..px(420.))
                                 .fixed()
                                 .visible(!worktree_collapsed)
-                                .children(
-                                    (!worktree_collapsed).then(|| worktree_pane::render(self, cx)),
-                                ),
+                                .children((!worktree_collapsed).then(|| {
+                                    worktree_pane::render(self, cx).rounded_bl(bottom_left(1))
+                                })),
                         )
                         .child(resizable_panel().child(center)),
                 ),

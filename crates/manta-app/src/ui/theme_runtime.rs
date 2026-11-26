@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use gpui_kit::component::{Theme, ThemeColor, ThemeMode};
 use gpui_kit::{App, Global, Hsla, Rgba, Window, WindowAppearance, px, rgb};
 
-use super::prefs::{ThemePref, UiPrefs};
+use super::prefs::{PrefsWriter, ThemePref, UiPrefs};
 use super::tokens::{DARK, LIGHT, Palette, contrast};
+use super::window_chrome::{ChromeOs, WINDOW_RADIUS};
 
 /// Palette for `pref`; `System` follows the OS appearance.
 pub fn resolve_palette(pref: ThemePref, os_dark: bool) -> &'static Palette {
@@ -40,6 +41,8 @@ struct ThemeSettings {
     /// Inter and JetBrains Mono were registered; otherwise keep the system fonts
     /// (GPUI panics on a family it cannot find).
     embedded_fonts: bool,
+    /// The one writer of `ui.json` (theme switch and column toggles alike).
+    writer: PrefsWriter,
 }
 
 impl Global for ThemeSettings {}
@@ -72,6 +75,7 @@ pub fn init_theme(
     cx.set_global(ThemeSettings {
         prefs_path,
         embedded_fonts,
+        writer: PrefsWriter::new(prefs),
     });
     set_theme_pref(pref, window, cx);
     window
@@ -93,17 +97,23 @@ pub fn set_theme_pref(pref: ThemePref, window: &mut Window, cx: &mut App) {
     if previous.is_none_or(|p| p == pref) {
         return;
     }
-    let Some(path) = cx
-        .try_global::<ThemeSettings>()
-        .and_then(|s| s.prefs_path.clone())
-    else {
+    save_ui_prefs(cx, |prefs| prefs.theme = pref);
+}
+
+/// Applies `change` to the persisted prefs and writes them on a background thread. A failed
+/// write is ignored; nothing is saved when there is no config directory.
+pub fn save_ui_prefs(cx: &App, change: impl FnOnce(&mut UiPrefs)) {
+    let Some(settings) = cx.try_global::<ThemeSettings>() else {
         return;
     };
-    let mut prefs = UiPrefs::load(&path);
-    prefs.theme = pref;
-    if let Err(err) = prefs.save(&path) {
-        eprintln!("manta: cannot save {}: {err}", path.display());
-    }
+    settings.writer.update(change);
+    let Some(path) = settings.prefs_path.clone() else {
+        return;
+    };
+    let writer = settings.writer.clone();
+    cx.background_executor()
+        .spawn(async move { writer.flush(&path) })
+        .detach();
 }
 
 fn apply(pref: ThemePref, window: &mut Window, cx: &mut App) {
@@ -136,6 +146,10 @@ fn apply(pref: ThemePref, window: &mut Window, cx: &mut App) {
         }
         theme.radius = px(7.);
         theme.radius_lg = px(10.);
+        // Rounds the client-side window frame (`window_border`); only Linux draws one.
+        if ChromeOs::current() == ChromeOs::Linux {
+            theme.window_radius = px(WINDOW_RADIUS);
+        }
     });
     cx.refresh_windows();
 }
