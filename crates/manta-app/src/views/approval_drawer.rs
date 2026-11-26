@@ -10,10 +10,12 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, Theme};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_app::state::{HistoryEntry, card_status, expiry_text, now_ms, statement_kind_label};
+use manta_app::state::{
+    HistoryEntry, card_actions_enabled, card_status, expiry_text, now_ms, statement_kind_label,
+};
 use manta_app::ui::components::{
     card, danger_button, empty_view, ghost_button, icon_button, kind_pill_colors, pill,
     primary_button, section_label,
@@ -26,12 +28,18 @@ use manta_core::connection::AccessMode;
 use manta_core::policy::{ExecutionIntent, check_execution};
 use tokio::runtime::Handle;
 
-use crate::views::data_grid::MONO_SIZE;
 use crate::views::result_grid::ResultGrid;
-use crate::views::schema_inspector::highlighted_sql;
 
 /// Width of the drawer on the right of the workspace.
 pub const DRAWER_WIDTH: f32 = 380.;
+
+/// Tallest the card's SQL block grows (with the statement's lines) before it scrolls.
+const SQL_MAX_H: f32 = 160.;
+/// Row height of the library editor, relative to the mono font size (its own constant is
+/// private).
+const EDITOR_LINE_HEIGHT: f32 = 1.5;
+/// Room for the editor's own vertical padding around the rows.
+const SQL_PAD_Y: f32 = 16.;
 
 /// The user dismissed a finished (expired) card.
 pub struct DismissCard;
@@ -87,9 +95,11 @@ impl ApprovalCard {
     ) -> Self {
         let statement = record.request.statement.clone();
         let editor = cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut editor = EditorState::new(window, cx)
                 .language("sql")
-                .default_value(statement)
+                .default_value(statement);
+            editor.set_line_number(false, window, cx);
+            editor
         });
         let note =
             cx.new(|cx| InputState::new(window, cx).placeholder("Note for the agent (optional)"));
@@ -125,8 +135,13 @@ impl ApprovalCard {
         self.record.state == ApprovalState::Pending
     }
 
+    /// Whether a decision can still be made from this card (see [`card_actions_enabled`]).
+    fn enabled(&self) -> bool {
+        card_actions_enabled(self.busy, &self.record.state)
+    }
+
     fn set_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || !self.pending() {
+        if !self.enabled() {
             return;
         }
         self.message = None;
@@ -175,7 +190,7 @@ impl ApprovalCard {
     /// Sends the decision once. A card decided elsewhere first (or whose session closed) gets a
     /// soft notice; the approval events bring the new state either way.
     fn decide(&mut self, decision: ApprovalDecision, cx: &mut Context<Self>) {
-        if self.busy || !self.pending() {
+        if !self.enabled() {
             return;
         }
         self.busy = true;
@@ -288,6 +303,7 @@ impl ApprovalCard {
     /// Run edited statement + Cancel; while rejecting, the note + Reject + Cancel. Every button
     /// is disabled once a decision was sent.
     fn actions(&self, cx: &mut Context<Self>) -> Div {
+        let off = !self.enabled();
         let row = div()
             .flex()
             .flex_wrap()
@@ -298,84 +314,76 @@ impl ApprovalCard {
             Mode::View => row
                 .child(
                     danger_button("reject", "Reject", None)
-                        .disabled(self.busy)
+                        .disabled(off)
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.set_mode(Mode::Reject, window, cx)
                         })),
                 )
                 .child(
                     ghost_button("edit", "Edit & Run", Some(IconName::FileCode))
-                        .disabled(self.busy)
+                        .disabled(off)
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.set_mode(Mode::Edit, window, cx)
                         })),
                 )
                 .child(
                     primary_button("approve", "Approve & Run", Some(IconName::Play))
-                        .disabled(self.busy)
+                        .disabled(off)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.decide(ApprovalDecision::Approve, cx)
                         })),
                 ),
-            Mode::Edit => row.child(cancel_button(self.busy, cx)).child(
+            Mode::Edit => row.child(cancel_button(off, cx)).child(
                 primary_button("run-edited", "Run edited statement", Some(IconName::Play))
-                    .disabled(self.busy)
+                    .disabled(off)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_edited(cx))),
             ),
             Mode::Reject => row
                 .child(
                     div()
                         .w_full()
-                        .child(Input::new(&self.note).small().disabled(self.busy)),
+                        .child(Input::new(&self.note).small().disabled(off)),
                 )
-                .child(cancel_button(self.busy, cx))
+                .child(cancel_button(off, cx))
                 .child(
                     danger_button("confirm-reject", "Reject", None)
-                        .disabled(self.busy)
+                        .disabled(off)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reject(cx))),
                 ),
         }
     }
 
-    /// The statement in a mono block: highlighted text while viewing, the editor while
-    /// editing (Edit & Run).
+    /// The statement in a mono block: the read-only SQL editor (highlighted, selectable and
+    /// copyable) while viewing, editable while editing (Edit & Run).
     fn sql_block(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let editing = self.mode == Mode::Edit;
-        let block = div()
+        let editor = Editor::new(&self.editor)
+            .bordered(false)
+            .readonly(!editing || !self.enabled());
+        div()
             .rounded(px(7.))
             .border_1()
             .border_color(rgb(if editing { p.accent } else { p.border }))
             .bg(rgb(p.bg))
-            .overflow_hidden();
-        if editing {
-            return block.child(
-                Editor::new(&self.editor)
-                    .bordered(false)
-                    .readonly(self.busy)
-                    .h(px(96.)),
-            );
-        }
-        // The editor holds the original statement, or the edited one once it was run.
-        let sql = self.editor.read(cx).value().to_string();
-        block.child(
-            div()
-                .id("card-sql")
-                .max_h(px(160.))
-                .overflow_y_scroll()
-                .px(px(10.))
-                .py_2()
-                .font_family(mono_font(cx))
-                .text_size(px(MONO_SIZE))
-                .text_color(rgb(p.text))
-                .child(highlighted_sql(sql, cx)),
-        )
+            .overflow_hidden()
+            .child(if editing {
+                editor.h(px(96.))
+            } else {
+                // The code editor does not size to its content, so give it the statement's
+                // rows, capped.
+                let lines = self.editor.read(cx).value().lines().count().max(1) as f32;
+                let line_h = f32::from(Theme::global(cx).mono_font_size) * EDITOR_LINE_HEIGHT;
+                editor
+                    .h(px((lines * line_h + SQL_PAD_Y).min(SQL_MAX_H)))
+                    .max_h(px(SQL_MAX_H))
+            })
     }
 }
 
-fn cancel_button(busy: bool, cx: &mut Context<ApprovalCard>) -> Button {
+fn cancel_button(disabled: bool, cx: &mut Context<ApprovalCard>) -> Button {
     ghost_button("cancel-mode", "Cancel", None)
-        .disabled(busy)
+        .disabled(disabled)
         .on_click(
             cx.listener(|this, _: &ClickEvent, window, cx| this.set_mode(Mode::View, window, cx)),
         )

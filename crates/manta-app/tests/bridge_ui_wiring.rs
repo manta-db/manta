@@ -431,3 +431,30 @@ fn approvals_button_targets_the_worktree_with_pending_approvals() {
     ws.select_worktree(a);
     assert_eq!(ws.approvals_target(), Some(c));
 }
+
+#[test]
+fn card_buttons_single_shot_state() {
+    use manta_app::state::card_actions_enabled;
+    // Only an undecided card with no decision in flight takes input.
+    assert!(card_actions_enabled(false, &ApprovalState::Pending));
+    // One decision sent: every control is disabled until the new state arrives.
+    assert!(!card_actions_enabled(true, &ApprovalState::Pending));
+    let others = [
+        ApprovalState::Executing {
+            statement: "UPDATE users SET name='Z' WHERE id=1".into(),
+            edited: false,
+        },
+        executed(1),
+        ApprovalState::Failed {
+            error: "boom".into(),
+        },
+        ApprovalState::Rejected { note: None },
+        ApprovalState::Expired,
+        ApprovalState::Cancelled,
+    ];
+    for state in others {
+        for busy in [false, true] {
+            assert!(!card_actions_enabled(busy, &state), "{state:?} busy={busy}");
+        }
+    }
+}

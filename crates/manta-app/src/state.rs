@@ -658,6 +658,13 @@ pub fn card_status(record: &ApprovalRecord, now_ms: u64) -> String {
     }
 }
 
+/// Whether an approval card's controls (Approve & Run, Edit & Run, Reject, Run edited
+/// statement, Cancel and the reject note) accept input: only while the approval is pending and
+/// no decision was sent from the card yet, so one decision disables them all (single shot).
+pub fn card_actions_enabled(busy: bool, state: &ApprovalState) -> bool {
+    !busy && *state == ApprovalState::Pending
+}
+
 /// Time left before a pending card expires, e.g. `Hết hạn sau 29:41`.
 pub fn expiry_text(record: &ApprovalRecord, now_ms: u64) -> String {
     let secs = record.expires_at_ms.saturating_sub(now_ms).div_ceil(1000);
