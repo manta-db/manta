@@ -159,7 +159,7 @@ pub struct WorktreeState {
     pub tabs: Vec<TabState>,
     pub split_root: SplitNode,
     pub active_tab: Option<TabId>,
-    /// Agent sessions with an open tab in this worktree.
+    /// Agent sessions with an open tab in this worktree, in launch order, without duplicates.
     pub live_agents: Vec<String>,
     pub pending_approvals: Vec<ApprovalRecord>,
     next_tab_id: u64,
@@ -193,10 +193,30 @@ impl WorktreeState {
         id
     }
 
-    /// Closes `id` and returns its agent session id when it was an Agent tab, so the caller
-    /// can revoke the session token. Its pane is removed (single-child splits collapse); if
-    /// it was active, the first visible tab becomes active, or — when no pane is left — the
-    /// last remaining tab is shown as the root pane.
+    /// Makes `id` the active tab. A visible tab just gains focus; a hidden one is shown in the
+    /// active pane in place of the tab shown there. Returns false (and changes nothing) when
+    /// `id` is not open.
+    pub fn activate_tab(&mut self, id: TabId) -> bool {
+        if !self.tabs.iter().any(|t| t.id == id) {
+            return false;
+        }
+        if !self.split_root.leaves().contains(&id) {
+            let shown = self
+                .active_tab
+                .is_some_and(|active| self.split_root.replace_leaf(active, id));
+            if !shown {
+                self.split_root = SplitNode::Leaf(id);
+            }
+        }
+        self.active_tab = Some(id);
+        true
+    }
+
+    /// Closes `id` and returns its agent session id when it was an Agent tab and no other
+    /// open tab uses that session, so the caller can revoke the session token. Its pane is
+    /// removed (single-child splits collapse); if it was active, the first visible tab
+    /// becomes active, or — when no pane is left — the last remaining tab is shown as the
+    /// root pane.
     pub fn close_tab(&mut self, id: TabId) -> Option<String> {
         let idx = self.tabs.iter().position(|t| t.id == id)?;
         let tab = self.tabs.remove(idx);
@@ -211,7 +231,7 @@ impl WorktreeState {
             }
         }
         match tab.kind {
-            TabKind::Agent { agent_session_id } => {
+            TabKind::Agent { agent_session_id } if !self.uses_session(&agent_session_id) => {
                 self.live_agents.retain(|s| *s != agent_session_id);
                 Some(agent_session_id)
             }
@@ -230,10 +250,18 @@ impl WorktreeState {
         }
     }
 
+    fn uses_session(&self, agent_session_id: &str) -> bool {
+        self.tabs.iter().any(
+            |t| matches!(&t.kind, TabKind::Agent { agent_session_id: s } if s == agent_session_id),
+        )
+    }
+
     fn push_tab(&mut self, kind: TabKind) -> TabId {
         self.next_tab_id += 1;
         let id = TabId(self.next_tab_id);
-        if let TabKind::Agent { agent_session_id } = &kind {
+        if let TabKind::Agent { agent_session_id } = &kind
+            && !self.live_agents.contains(agent_session_id)
+        {
             self.live_agents.push(agent_session_id.clone());
         }
         self.tabs.push(TabState {
@@ -278,6 +306,11 @@ impl WorkspaceState {
 
     pub fn active_worktree(&self) -> Option<&WorktreeState> {
         self.worktrees.get(self.active_worktree.as_ref()?)
+    }
+
+    /// State of `key`, if it was ever opened.
+    pub fn worktree(&self, key: &WorktreeKey) -> Option<&WorktreeState> {
+        self.worktrees.get(key)
     }
 
     /// State of `key`, created empty on first use.

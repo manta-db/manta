@@ -4605,9 +4605,11 @@ dependencies = [
  "manta-bridge",
  "manta-core",
  "manta-drivers",
+ "manta-terminal",
  "serde_json",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

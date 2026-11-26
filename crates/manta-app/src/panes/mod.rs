@@ -6,18 +6,38 @@ mod worktree_pane;
 
 use std::collections::{HashMap, HashSet};
 
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use manta_app::agent::{AgentLaunchRequest, launch_agent, manta_cli_present};
 use manta_app::explorer::{LoadError, Loadable, SchemaGroup, group_objects};
-use manta_app::state::WorkspaceState;
+use manta_app::state::{SplitAxis, TabId, TabKind, WorkspaceState};
+use manta_core::agent::{AgentKind, AgentLaunchSpec};
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 use manta_core::driver::DriverProvider as _;
+use manta_terminal::pty::PtySession;
+use manta_terminal::view::TerminalView;
 use tokio::task::JoinHandle;
 
 use crate::Services;
 use crate::theme::{BORDER, CANVAS, ERROR, TEXT};
+use crate::views::agent_tab::{AgentStatus, AgentTab};
 use crate::views::connection_form::{ConnectionFormView, FormEvent};
+
+/// Size of a new agent PTY until the terminal view lays out and resizes it.
+const INITIAL_GRID: (u16, u16) = (80, 24);
+
+/// State of the `+ AI Agent` dropdown.
+struct AgentMenu {
+    open: bool,
+    /// Open the agent in a pane right of the active tab instead of a new tab.
+    split: bool,
+    /// "Custom command…" text, split on whitespace (no quoting).
+    custom: Entity<InputState>,
+    /// Built-in agents and whether their binary is on `PATH`, refreshed on every open.
+    detected: Vec<(AgentKind, &'static str, bool)>,
+}
 
 pub struct Shell {
     state: WorkspaceState,
@@ -31,11 +51,18 @@ pub struct Shell {
     collapsed: HashSet<WorktreeKey>,
     /// The open "new connection" form, shown in place of the workspace.
     form: Option<(Entity<ConnectionFormView>, Subscription)>,
+    /// Every agent tab, keyed by `agent_session_id` and kept outside the per-worktree views so
+    /// switching databases never drops a PTY.
+    agents: HashMap<String, AgentTab>,
+    agent_menu: AgentMenu,
+    /// Why the last agent launch failed, shown above the workspace.
+    agent_error: Option<String>,
     services: Services,
 }
 
 impl Shell {
-    pub fn new(services: Services, cx: &mut Context<Self>) -> Self {
+    pub fn new(services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let custom = cx.new(|cx| InputState::new(window, cx).placeholder("aider --model sonnet"));
         let mut shell = Self {
             state: WorkspaceState::default(),
             connections: Loadable::Loading,
@@ -43,6 +70,14 @@ impl Shell {
             objects: HashMap::new(),
             collapsed: HashSet::new(),
             form: None,
+            agents: HashMap::new(),
+            agent_menu: AgentMenu {
+                open: false,
+                split: false,
+                custom,
+                detected: Vec::new(),
+            },
+            agent_error: None,
             services,
         };
         shell.reload_connections(cx);
@@ -175,6 +210,219 @@ impl Shell {
             )),
         );
         cx.notify();
+    }
+
+    fn set_agent_menu_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.agent_menu.detected = self
+                .services
+                .agents
+                .all()
+                .filter(|p| p.kind() != AgentKind::Custom)
+                .map(|p| (p.kind(), p.display_name(), p.detect_binary().is_some()))
+                .collect();
+        }
+        self.agent_menu.open = open;
+        cx.notify();
+    }
+
+    /// Issues a scoped token and builds the launch spec on the tokio runtime, then spawns the
+    /// PTY and opens the agent tab in the worktree that was active when the user asked.
+    fn launch_agent(&mut self, kind: AgentKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_menu.open = false;
+        self.agent_error = None;
+        cx.notify();
+        let Some(key) = self.state.active_worktree_key().cloned() else {
+            return;
+        };
+        let Some(conn) = self.connection(&key.connection_id).cloned() else {
+            return;
+        };
+        let bridge = match &self.services.bridge {
+            Ok(bridge) => bridge.handle.clone(),
+            Err(err) => {
+                self.agent_error = Some(format!("Agent bridge unavailable: {err}"));
+                return;
+            }
+        };
+        let mut request = AgentLaunchRequest::new(
+            kind,
+            conn,
+            key.database.clone(),
+            self.services.data_dir.clone(),
+            self.services.cli_bin_dir.clone(),
+        );
+        if kind == AgentKind::Custom {
+            let text = self.agent_menu.custom.read(cx).value().to_string();
+            request.custom_command = Some(text.split_whitespace().map(String::from).collect());
+        }
+        let split = self.agent_menu.split;
+        let registry = self.services.agents.clone();
+        let job = self.services.runtime.spawn(async move {
+            let launched = launch_agent(&bridge, &registry, &request).await;
+            (request, launched)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok((request, launched)) = job.await else {
+                return;
+            };
+            this.update_in(cx, |shell, window, cx| {
+                shell.open_agent_tab(key, request, launched, split, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_agent_tab(
+        &mut self,
+        key: WorktreeKey,
+        request: AgentLaunchRequest,
+        launched: manta_core::Result<(AgentLaunchSpec, String)>,
+        split: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let agent_name = self
+            .services
+            .agents
+            .get(request.kind)
+            .map_or("Agent", |p| p.display_name());
+        let (spec, token) = match launched {
+            Ok(launched) => launched,
+            Err(err) => {
+                self.agent_error = Some(format!("Could not launch {agent_name}: {err}"));
+                cx.notify();
+                return;
+            }
+        };
+        let session = match PtySession::spawn(&spec, INITIAL_GRID.0, INITIAL_GRID.1) {
+            Ok(session) => session,
+            Err(err) => {
+                self.revoke(token);
+                self.agent_error = Some(format!("Could not start {agent_name}: {err}"));
+                cx.notify();
+                return;
+            }
+        };
+        let terminal = cx.new(|cx| TerminalView::new(session, cx));
+        let session_id = request.agent_session_id.clone();
+        let exit_watch = {
+            let session_id = session_id.clone();
+            cx.observe(&terminal, move |shell, terminal, cx| {
+                let exit = terminal.read(cx).exit_status();
+                shell.agent_exited(&session_id, exit, cx);
+            })
+        };
+        let kind = TabKind::Agent {
+            agent_session_id: session_id.clone(),
+        };
+        let worktree = self.state.worktree_mut(&key);
+        let tab = match worktree.active_tab {
+            Some(active) if split => worktree.split(active, SplitAxis::Horizontal, kind),
+            _ => worktree.open_tab(kind),
+        };
+        if self.state.active_worktree_key() == Some(&key) {
+            terminal.focus_handle(cx).focus(window, cx);
+        }
+        let conn = &request.connection;
+        let status = AgentStatus {
+            connection_name: conn.name.clone(),
+            database: request.database.clone(),
+            cwd: spec.cwd.clone(),
+            in_repo: request.uses_repo(),
+            access_mode: conn.access_mode,
+            env_tag: conn.env_tag,
+            cli_missing: !manta_cli_present(&request.cli_bin_dir),
+        };
+        self.agents.insert(
+            session_id,
+            AgentTab {
+                worktree: key,
+                tab,
+                agent_name,
+                token,
+                terminal,
+                status,
+                exit: None,
+                _exit_watch: exit_watch,
+            },
+        );
+        cx.notify();
+    }
+
+    /// Called whenever an agent terminal changes: on the first exit, records it for the tab
+    /// label and revokes the token (the tab stays open until the user closes it).
+    fn agent_exited(
+        &mut self,
+        session_id: &str,
+        exit: Option<Option<i32>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(agent) = self.agents.get_mut(session_id) else {
+            return;
+        };
+        if agent.exit.is_some() || exit.is_none() {
+            return;
+        }
+        agent.exit = exit;
+        let token = agent.token.clone();
+        self.revoke(token);
+        cx.notify();
+    }
+
+    /// Revokes an agent token on the tokio runtime (cancelling its pending approvals).
+    fn revoke(&self, token: String) {
+        if let Ok(bridge) = &self.services.bridge {
+            let handle = bridge.handle.clone();
+            self.services
+                .runtime
+                .spawn(async move { handle.revoke_token(&token).await });
+        }
+    }
+
+    /// Closes a tab of `key`. For an agent tab, revokes its token, then drops the PTY.
+    fn close_tab(&mut self, key: &WorktreeKey, tab: TabId, cx: &mut Context<Self>) {
+        if let Some(session_id) = self.state.worktree_mut(key).close_tab(tab)
+            && let Some(agent) = self.agents.remove(&session_id)
+        {
+            self.revoke(agent.token.clone());
+            drop(agent); // Kills the PTY, after the revoke was queued.
+        }
+        cx.notify();
+    }
+
+    /// Makes `tab` of `key` active; an agent tab also gets keyboard focus.
+    fn activate_tab(
+        &mut self,
+        key: &WorktreeKey,
+        tab: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let worktree = self.state.worktree_mut(key);
+        worktree.activate_tab(tab);
+        let session = worktree.tabs.iter().find_map(|t| match &t.kind {
+            TabKind::Agent { agent_session_id } if t.id == tab => Some(agent_session_id.clone()),
+            _ => None,
+        });
+        if let Some(agent) = session.and_then(|s| self.agents.get(&s)) {
+            agent.terminal.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// From the worktree pane's live-agent list: selects the agent's database, shows its tab
+    /// and focuses its terminal.
+    fn focus_agent(&mut self, session_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(agent) = self.agents.get(session_id) else {
+            return;
+        };
+        let (key, tab) = (agent.worktree.clone(), agent.tab);
+        if self.state.active_worktree_key() != Some(&key) {
+            self.select_worktree(key.clone(), cx);
+        }
+        self.activate_tab(&key, tab, window, cx);
     }
 
     fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {

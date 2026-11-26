@@ -1,12 +1,24 @@
-//! Center pane: the active worktree's workspace. Tabs and splits are rendered by later tasks;
-//! for now it shows which worktree is active.
+//! Center pane: the active worktree's tab strip with the `+ AI Agent` dropdown, and its panes
+//! laid out by the split tree. Agent tabs host a terminal; other tab kinds arrive later.
 
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Disableable as _, Selectable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use manta_app::state::{SplitAxis, SplitNode, TabId, TabKind, TabState, WorktreeState};
+use manta_core::agent::AgentKind;
+use manta_core::connection::WorktreeKey;
 
 use super::Shell;
-use crate::theme::{CANVAS, TEXT_MUTED, empty_state};
+use crate::theme::{
+    BORDER, CANVAS, ERROR, ROW_HOVER, ROW_SELECTED, SIDEBAR, TEXT_MUTED, empty_state,
+};
 
-pub fn render(shell: &Shell, _cx: &mut Context<Shell>) -> impl IntoElement {
+pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
     let pane = div().size_full().flex().flex_col().bg(rgb(CANVAS));
     let (Some(key), Some(worktree)) = (
         shell.state.active_worktree_key(),
@@ -14,25 +26,268 @@ pub fn render(shell: &Shell, _cx: &mut Context<Shell>) -> impl IntoElement {
     ) else {
         return pane.child(empty_state("Select a database to open its workspace"));
     };
-    let connection = shell
-        .connection(&key.connection_id)
-        .map_or(key.connection_id.as_str(), |c| c.name.as_str());
-    let tabs = match worktree.tabs.len() {
-        0 => "No open tabs".to_string(),
-        1 => "1 open tab".to_string(),
-        n => format!("{n} open tabs"),
-    };
-    pane.items_center().justify_center().child(
+    let body = if worktree.tabs.is_empty() {
+        let connection = shell
+            .connection(&key.connection_id)
+            .map_or(key.connection_id.as_str(), |c| c.name.as_str());
         div()
+            .size_full()
             .flex()
             .flex_col()
             .items_center()
+            .justify_center()
             .gap_1()
             .child(
                 div()
                     .text_lg()
                     .child(format!("{connection} / {}", key.database)),
             )
-            .child(div().text_sm().text_color(rgb(TEXT_MUTED)).child(tabs)),
-    )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("No open tabs — start one with + AI Agent"),
+            )
+            .into_any_element()
+    } else {
+        layout(shell, key, worktree, &worktree.split_root, cx)
+    };
+    pane.child(tab_strip(shell, key, worktree, cx))
+        .when_some(shell.agent_error.clone(), |d, err| {
+            d.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .text_xs()
+                    .text_color(rgb(ERROR))
+                    .child(err),
+            )
+        })
+        .child(div().flex_1().min_h_0().child(body))
+}
+
+fn tab_label(shell: &Shell, tab: &TabState) -> String {
+    match &tab.kind {
+        TabKind::Agent { agent_session_id } => shell
+            .agents
+            .get(agent_session_id)
+            .map_or_else(|| tab.title.clone(), |a| a.label()),
+        _ => tab.title.clone(),
+    }
+}
+
+fn tab_strip(
+    shell: &Shell,
+    key: &WorktreeKey,
+    worktree: &WorktreeState,
+    cx: &mut Context<Shell>,
+) -> Div {
+    let tabs = worktree.tabs.iter().map(|tab| {
+        let active = worktree.active_tab == Some(tab.id);
+        let (activate_key, close_key, id) = (key.clone(), key.clone(), tab.id);
+        div()
+            .id(SharedString::from(format!("tab-{}", tab.id.0)))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1p5()
+            .border_r_1()
+            .border_color(rgb(BORDER))
+            .text_sm()
+            .cursor_pointer()
+            .when(active, |d| d.bg(rgb(ROW_SELECTED)))
+            .when(!active, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.activate_tab(&activate_key, id, window, cx);
+            }))
+            .child(
+                div()
+                    .max_w(px(260.))
+                    .truncate()
+                    .child(tab_label(shell, tab)),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("close-tab-{}", tab.id.0)))
+                    .px_1()
+                    .rounded_sm()
+                    .text_color(rgb(TEXT_MUTED))
+                    .hover(|s| s.bg(rgb(ROW_HOVER)))
+                    .child("×")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.close_tab(&close_key, id, cx);
+                    })),
+            )
+    });
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .bg(rgb(SIDEBAR))
+        .border_b_1()
+        .border_color(rgb(BORDER))
+        .child(
+            div()
+                .id("tab-strip")
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .overflow_x_scroll()
+                .children(tabs),
+        )
+        .child(div().flex_none().px_2().child(agent_menu(shell, cx)))
+}
+
+/// `+ AI Agent`: detected Claude Code / Codex, a custom command, and tab-or-split.
+fn agent_menu(shell: &Shell, cx: &mut Context<Shell>) -> Popover {
+    let menu = &shell.agent_menu;
+    let weak = cx.entity().downgrade();
+    let agents = menu.detected.iter().map(|&(kind, name, found)| {
+        Button::new(SharedString::from(format!("launch-{name}")))
+            .label(if found {
+                name.to_string()
+            } else {
+                format!("{name} — not found")
+            })
+            .small()
+            .ghost()
+            .w_full()
+            .disabled(!found)
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.launch_agent(kind, window, cx);
+            }))
+    });
+    Popover::new("agent-menu")
+        .anchor(Anchor::TopRight)
+        .open(menu.open)
+        .on_open_change(move |open, _, cx| {
+            weak.update(cx, |shell, cx| shell.set_agent_menu_open(*open, cx))
+                .ok();
+        })
+        .trigger(
+            Button::new("add-agent")
+                .label("+ AI Agent")
+                .small()
+                .ghost()
+                .selected(menu.open),
+        )
+        .child(
+            div()
+                .w(px(280.))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(agents)
+                .child(
+                    div()
+                        .pt_2()
+                        .mt_1()
+                        .border_t_1()
+                        .border_color(rgb(BORDER))
+                        .text_xs()
+                        .text_color(rgb(TEXT_MUTED))
+                        .child("Custom command…"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(div().flex_1().child(Input::new(&menu.custom).small()))
+                        .child(
+                            Button::new("launch-custom")
+                                .label("Launch")
+                                .small()
+                                .outline()
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.launch_agent(AgentKind::Custom, window, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .pt_2()
+                        .mt_1()
+                        .border_t_1()
+                        .border_color(rgb(BORDER))
+                        .child(
+                            Switch::new("agent-split")
+                                .checked(menu.split)
+                                .label("Split right of the active tab")
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.agent_menu.split = *checked;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
+}
+
+/// Renders the split tree; `Horizontal` lays children out side by side.
+fn layout(
+    shell: &Shell,
+    key: &WorktreeKey,
+    worktree: &WorktreeState,
+    node: &SplitNode,
+    cx: &mut Context<Shell>,
+) -> AnyElement {
+    match node {
+        SplitNode::Leaf(id) => pane(shell, key, worktree, *id, cx),
+        SplitNode::Split { axis, children } => div()
+            .size_full()
+            .flex()
+            .when(*axis == SplitAxis::Vertical, |d| d.flex_col())
+            .children(children.iter().map(|child| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(layout(shell, key, worktree, child, cx))
+            }))
+            .into_any_element(),
+    }
+}
+
+fn pane(
+    shell: &Shell,
+    key: &WorktreeKey,
+    worktree: &WorktreeState,
+    id: TabId,
+    cx: &mut Context<Shell>,
+) -> AnyElement {
+    let Some(tab) = worktree.tabs.iter().find(|t| t.id == id) else {
+        return div().into_any_element();
+    };
+    let content = match &tab.kind {
+        TabKind::Agent { agent_session_id } => match shell.agents.get(agent_session_id) {
+            Some(agent) => agent.render().into_any_element(),
+            None => empty_state("This agent is no longer running").into_any_element(),
+        },
+        _ => empty_state(format!(
+            "{} — this tab type is not available yet",
+            tab.title
+        ))
+        .into_any_element(),
+    };
+    let active = worktree.active_tab == Some(id) && worktree.split_root.leaves().len() > 1;
+    let target = key.clone();
+    div()
+        .size_full()
+        .border_1()
+        .border_color(rgb(if active { ROW_SELECTED } else { CANVAS }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                if this.state.worktree_mut(&target).active_tab != Some(id) {
+                    this.state.worktree_mut(&target).activate_tab(id);
+                    cx.notify();
+                }
+            }),
+        )
+        .child(content)
+        .into_any_element()
 }

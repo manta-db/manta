@@ -1,0 +1,279 @@
+#![cfg(unix)]
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use manta_app::agent::{AgentLaunchRequest, launch_agent, manta_cli_present};
+use manta_app::state::{TabKind, WorktreeState};
+use manta_bridge::{BridgeConfig, BridgeHandle, BridgeServer};
+use manta_core::agent::{AgentKind, AgentRegistry};
+use manta_core::approval::{ApprovalEvent, ApprovalManager, ApprovalRequest, ApprovalState};
+use manta_core::classifier::StatementKind;
+use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
+use manta_core::driver::DriverRegistry;
+use manta_core::ipc::{BridgeMethod, BridgeRequest, BridgeResponse};
+use manta_drivers::manager::ConnectionManager;
+use manta_drivers::store::{ConnectionStore, InMemorySecretStore};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::sync::broadcast::Receiver;
+
+struct Harness {
+    dir: tempfile::TempDir,
+    bridge: BridgeHandle,
+    approvals: ApprovalManager,
+}
+
+async fn harness() -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(ConnectionStore::new(
+        dir.path().join("connections.json"),
+        Arc::new(InMemorySecretStore::default()),
+    ));
+    let manager = Arc::new(ConnectionManager::new(DriverRegistry::new(), store));
+    let approvals = ApprovalManager::new(Duration::from_secs(60));
+    let (bridge, _events) = BridgeServer::start(
+        BridgeConfig::new(dir.path().join("bridge.sock")),
+        manager,
+        approvals.clone(),
+    )
+    .await
+    .unwrap();
+    Harness {
+        dir,
+        bridge,
+        approvals,
+    }
+}
+
+/// One `manta` CLI request over the bridge socket.
+async fn call(socket: &Path, token: &str, method: BridgeMethod) -> BridgeResponse {
+    let (r, mut w) = UnixStream::connect(socket).await.unwrap().into_split();
+    let request = BridgeRequest {
+        id: "1".into(),
+        token: token.into(),
+        method,
+    };
+    let mut line = serde_json::to_string(&request).unwrap();
+    line.push('\n');
+    w.write_all(line.as_bytes()).await.unwrap();
+    let mut reply = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        BufReader::new(r).read_line(&mut reply),
+    )
+    .await
+    .expect("bridge reply timed out")
+    .unwrap();
+    serde_json::from_str(&reply).unwrap()
+}
+
+/// The last state published for approval `id` (closed sessions are forgotten right after
+/// their pending approvals are cancelled, so the event stream is where `Cancelled` shows).
+fn last_state(events: &mut Receiver<ApprovalEvent>, id: &str) -> Option<ApprovalState> {
+    let mut last = None;
+    while let Ok(ApprovalEvent::Changed(record)) = events.try_recv() {
+        if record.request.id == id {
+            last = Some(record.state);
+        }
+    }
+    last
+}
+
+fn sqlite_connection() -> ConnectionConfig {
+    let mut conn = ConnectionConfig::new("Local shop", EngineKind::Sqlite, EnvTag::Staging);
+    conn.file_path = Some("/very/secret/shop.db".into());
+    conn.secret_ref = Some("keyring-ref".into());
+    conn.access_mode = AccessMode::ApprovalRequired;
+    conn
+}
+
+fn request(h: &Harness, conn: &ConnectionConfig) -> AgentLaunchRequest {
+    let mut req = AgentLaunchRequest::new(
+        AgentKind::Custom,
+        conn.clone(),
+        "main",
+        h.dir.path().join("data"),
+        h.dir.path().join("bin"),
+    );
+    req.custom_command = Some(vec!["sh".into(), "-l".into()]);
+    req
+}
+
+#[tokio::test]
+async fn launch_issues_scoped_token_and_close_revokes() {
+    let h = harness().await;
+    let registry = AgentRegistry::new();
+    let conn = sqlite_connection();
+    let req = request(&h, &conn);
+
+    let (spec, token) = launch_agent(&h.bridge, &registry, &req).await.unwrap();
+
+    assert_eq!(token.len(), 64);
+    assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(spec.program, "sh");
+    assert_eq!(spec.args, vec!["-l".to_string()]);
+    // No repo bound: the stable per-worktree scratch directory.
+    assert!(!req.uses_repo());
+    assert_eq!(
+        spec.cwd,
+        h.dir
+            .path()
+            .join("data")
+            .join("workspaces")
+            .join(&conn.id)
+            .join("main")
+    );
+    let var = |name: &str| {
+        spec.env
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(
+        var("MANTA_SOCKET").as_deref(),
+        h.bridge.socket_path().to_str()
+    );
+    assert_eq!(var("MANTA_TOKEN"), Some(token.clone()));
+    assert_eq!(var("MANTA_CONNECTION"), Some(conn.id.clone()));
+    assert_eq!(var("MANTA_DATABASE").as_deref(), Some("main"));
+    assert_eq!(var("MANTA_ENGINE").as_deref(), Some("Sqlite"));
+    assert_eq!(var("MANTA_MODE").as_deref(), Some("ApprovalRequired"));
+    for (key, value) in &spec.env {
+        assert!(
+            !value.contains("secret"),
+            "{key} leaks connection secrets or the DB file path"
+        );
+    }
+
+    // The token is scoped to exactly this worktree.
+    let status = call(h.bridge.socket_path(), &token, BridgeMethod::Status).await;
+    assert!(status.ok, "status failed: {status:?}");
+    let data = status.data.unwrap();
+    assert_eq!(data["connection_name"], "Local shop");
+    assert_eq!(data["database"], "main");
+    assert_eq!(data["engine"], "Sqlite");
+    assert_eq!(data["access_mode"], "ApprovalRequired");
+    assert_eq!(data["env_tag"], "Staging");
+
+    // The tab carries the session; a pending approval belongs to it.
+    let mut wt = WorktreeState::default();
+    let tab = wt.open_tab(TabKind::Agent {
+        agent_session_id: req.agent_session_id.clone(),
+    });
+    let approval = h
+        .approvals
+        .submit(ApprovalRequest::new(
+            WorktreeKey::new(conn.id.clone(), "main"),
+            req.agent_session_id.clone(),
+            EngineKind::Sqlite,
+            "Custom",
+            "DELETE FROM orders",
+            StatementKind::Write,
+            "cleanup",
+        ))
+        .await;
+
+    // Closing the tab hands back the session, whose token the app then revokes.
+    let mut events = h.approvals.subscribe();
+    assert_eq!(wt.close_tab(tab), Some(req.agent_session_id.clone()));
+    h.bridge.revoke_token(&token).await;
+
+    assert_eq!(
+        last_state(&mut events, &approval),
+        Some(ApprovalState::Cancelled)
+    );
+    assert!(h.approvals.all_pending().await.is_empty());
+    let after = call(h.bridge.socket_path(), &token, BridgeMethod::Status).await;
+    assert!(!after.ok, "revoked token still accepted");
+    assert_eq!(after.error.unwrap().code, "auth");
+}
+
+#[tokio::test]
+async fn every_launch_gets_its_own_session_and_token() {
+    let h = harness().await;
+    let registry = AgentRegistry::new();
+    let conn = sqlite_connection();
+    let first = request(&h, &conn);
+    let second = request(&h, &conn);
+    assert_ne!(first.agent_session_id, second.agent_session_id);
+
+    let (_, token_a) = launch_agent(&h.bridge, &registry, &first).await.unwrap();
+    let (_, token_b) = launch_agent(&h.bridge, &registry, &second).await.unwrap();
+    assert_ne!(token_a, token_b);
+
+    // Revoking one agent's token leaves the other agent working.
+    h.bridge.revoke_token(&token_a).await;
+    let status = call(h.bridge.socket_path(), &token_b, BridgeMethod::Status).await;
+    assert!(status.ok, "second agent lost access: {status:?}");
+}
+
+#[tokio::test]
+async fn repo_bound_agent_runs_in_repo_without_touching_it() {
+    let h = harness().await;
+    let repo = h.dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::write(repo.join("README.md"), "hi").unwrap();
+    let mut conn = sqlite_connection();
+    conn.project_repo_path = Some(repo.clone());
+    let req = request(&h, &conn);
+    assert!(req.uses_repo());
+
+    let (spec, _) = launch_agent(&h.bridge, &AgentRegistry::new(), &req)
+        .await
+        .unwrap();
+
+    assert_eq!(spec.cwd, repo);
+    let entries: Vec<_> = std::fs::read_dir(&repo)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from("README.md")]);
+}
+
+#[tokio::test]
+async fn failed_build_revokes_the_issued_token() {
+    let h = harness().await;
+    let mut req = request(&h, &sqlite_connection());
+    req.custom_command = Some(vec![]);
+    let approval_session = req.agent_session_id.clone();
+    let pending = h
+        .approvals
+        .submit(ApprovalRequest::new(
+            WorktreeKey::new(req.connection.id.clone(), "main"),
+            approval_session,
+            EngineKind::Sqlite,
+            "Custom",
+            "DELETE FROM orders",
+            StatementKind::Write,
+            "cleanup",
+        ))
+        .await;
+
+    let mut events = h.approvals.subscribe();
+
+    assert!(
+        launch_agent(&h.bridge, &AgentRegistry::new(), &req)
+            .await
+            .is_err()
+    );
+    // The token issued for the failed launch was revoked, which closes its session.
+    assert_eq!(
+        last_state(&mut events, &pending),
+        Some(ApprovalState::Cancelled)
+    );
+}
+
+#[test]
+fn manta_cli_presence_is_checked_in_the_given_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(!manta_cli_present(dir.path()));
+    std::fs::write(
+        dir.path()
+            .join(format!("manta{}", std::env::consts::EXE_SUFFIX)),
+        "",
+    )
+    .unwrap();
+    assert!(manta_cli_present(dir.path()));
+}

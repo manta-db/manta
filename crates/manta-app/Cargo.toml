@@ -9,8 +9,11 @@ gpui-kit = { workspace = true }
 manta-bridge = { path = "../manta-bridge" }
 manta-core = { path = "../manta-core" }
 manta-drivers = { path = "../manta-drivers" }
+manta-terminal = { path = "../manta-terminal" }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
+uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }
 tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use gpui_kit::*;
 use manta_bridge::{BridgeConfig, BridgeHandle, BridgeServer};
+use manta_core::agent::AgentRegistry;
 use manta_core::approval::ApprovalManager;
 use manta_core::driver::DriverRegistry;
 use manta_core::ipc::UiEvent;
@@ -23,7 +24,10 @@ use tokio::sync::mpsc::UnboundedReceiver;
 const APPROVAL_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// Backend services owned by the window for the app's lifetime.
-#[allow(dead_code, reason = "approvals and bridge are consumed by Tasks 15-18")]
+#[allow(
+    dead_code,
+    reason = "approvals are consumed by the approval drawer (Task 18)"
+)]
 pub struct Services {
     pub runtime: Handle,
     pub store: Arc<ConnectionStore>,
@@ -33,15 +37,18 @@ pub struct Services {
     pub approvals: ApprovalManager,
     /// Running bridge, or why it could not start (shown in the window).
     pub bridge: Result<Bridge, String>,
+    pub agents: Arc<AgentRegistry>,
+    /// Manta's data directory (`<data_dir>/manta`); agent scratch directories live under it.
+    pub data_dir: PathBuf,
+    /// Directory of the app executable, where the `manta` CLI is expected.
+    pub cli_bin_dir: PathBuf,
 }
 
-#[allow(
-    dead_code,
-    reason = "consumed by the agent tabs and approval drawer (Tasks 15, 18)"
-)]
 pub struct Bridge {
-    pub handle: BridgeHandle,
+    /// Shared with the tokio tasks that revoke agent tokens.
+    pub handle: Arc<BridgeHandle>,
     /// Kept alive so the bridge can always send; drained by later tasks.
+    #[allow(dead_code, reason = "drained by the approval drawer (Task 18)")]
     pub ui_events: UnboundedReceiver<UiEvent>,
 }
 
@@ -82,7 +89,10 @@ async fn start_bridge(
     let (handle, ui_events) = BridgeServer::start(config, drivers, approvals)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(Bridge { handle, ui_events })
+    Ok(Bridge {
+        handle: Arc::new(handle),
+        ui_events,
+    })
 }
 
 fn main() {
@@ -93,6 +103,10 @@ fn main() {
     let data_dir = dirs::data_dir().expect("cannot determine the data directory (is $HOME set?)");
     let config_path =
         default_config_path().expect("cannot determine the config directory (is $HOME set?)");
+    let cli_bin_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .expect("cannot locate the app executable");
 
     let store = Arc::new(ConnectionStore::new(
         config_path,
@@ -117,12 +131,15 @@ fn main() {
         ssh,
         approvals,
         bridge,
+        agents: Arc::new(AgentRegistry::new()),
+        data_dir: data_dir.join("manta"),
+        cli_bin_dir,
     };
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
         theme::init(cx);
-        gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-            cx.new(|cx| panes::Shell::new(services, cx))
+        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| panes::Shell::new(services, window, cx))
         })
         .expect("failed to open the main window");
         cx.activate(true);

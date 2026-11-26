@@ -10,7 +10,8 @@ use manta_core::connection::WorktreeKey;
 
 use super::Shell;
 use crate::theme::{
-    BORDER, ERROR, ROW_HOVER, ROW_SELECTED, SIDEBAR, TEXT_MUTED, WARNING, empty_state, pane_header,
+    AGENT_RUNNING, BORDER, ERROR, ROW_HOVER, ROW_SELECTED, SIDEBAR, TEXT_MUTED, WARNING,
+    empty_state, pane_header,
 };
 
 const INDENT: f32 = 12.;
@@ -51,6 +52,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
                     let expanded = selected && !shell.collapsed.contains(&key);
                     div()
                         .child(database_row(&key, selected, expanded, cx))
+                        .child(live_agents(shell, &key, cx))
                         .when(expanded, |d| d.child(object_tree(shell, &key, cx)))
                 }))
                 .into_any_element()
@@ -87,6 +89,44 @@ fn database_row(
                 .child(if expanded { "▾" } else { "▸" }),
         )
         .child(div().truncate().child(key.database.clone()))
+}
+
+/// The database's running agents; clicking one selects the database, shows its tab and
+/// focuses its terminal.
+fn live_agents(shell: &Shell, key: &WorktreeKey, cx: &Context<Shell>) -> Div {
+    let sessions = shell
+        .state
+        .worktree(key)
+        .map(|wt| wt.live_agents.as_slice())
+        .unwrap_or_default();
+    div().children(sessions.iter().filter_map(|session_id| {
+        let agent = shell.agents.get(session_id)?;
+        let target = session_id.clone();
+        let running = agent.exit.is_none();
+        Some(
+            div()
+                .id(SharedString::from(format!("live-agent-{session_id}")))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .pl(px(12. + INDENT))
+                .pr_3()
+                .py_0p5()
+                .text_sm()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(ROW_HOVER)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.focus_agent(&target, window, cx);
+                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(if running { AGENT_RUNNING } else { TEXT_MUTED }))
+                        .child("●"),
+                )
+                .child(div().truncate().child(agent.label())),
+        )
+    }))
 }
 
 fn tree_row(depth: usize, text: impl Into<SharedString>) -> Div {

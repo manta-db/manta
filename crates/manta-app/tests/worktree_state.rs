@@ -1,4 +1,4 @@
-use manta_app::state::{SplitAxis, SplitNode, TabKind, WorkspaceState, WorktreeState};
+use manta_app::state::{SplitAxis, SplitNode, TabId, TabKind, WorkspaceState, WorktreeState};
 use manta_core::connection::WorktreeKey;
 
 fn agent(id: &str) -> TabKind {
@@ -160,4 +160,74 @@ fn set_draft_only_touches_query_tabs() {
     let t = wt.open_tab(table("orders"));
     wt.set_draft(t, "SELECT 1".into());
     assert_eq!(wt.tabs[0].kind, table("orders"));
+}
+
+#[test]
+fn activate_tab_reaches_hidden_tabs_and_keeps_visible_layout() {
+    let mut wt = WorktreeState::default();
+    let orders = wt.open_tab(table("orders"));
+    let users = wt.open_tab(table("users"));
+    // `orders` is hidden behind `users` in the single pane.
+    assert_eq!(wt.split_root, SplitNode::Leaf(users));
+
+    assert!(wt.activate_tab(orders));
+    assert_eq!(wt.split_root, SplitNode::Leaf(orders));
+    assert_eq!(wt.active_tab, Some(orders));
+    assert_eq!(wt.tabs.len(), 2, "activating never closes a tab");
+
+    // A visible tab just becomes active; the layout is unchanged.
+    let agent_tab = wt.split(orders, SplitAxis::Horizontal, agent("agent-1"));
+    let layout = wt.split_root.clone();
+    assert!(wt.activate_tab(orders));
+    assert_eq!(wt.active_tab, Some(orders));
+    assert_eq!(wt.split_root, layout);
+
+    // A hidden tab replaces the active pane's tab, leaving other panes alone.
+    assert!(wt.activate_tab(users));
+    assert_eq!(
+        wt.split_root,
+        SplitNode::Split {
+            axis: SplitAxis::Horizontal,
+            children: vec![SplitNode::Leaf(users), SplitNode::Leaf(agent_tab)],
+        }
+    );
+    assert_eq!(wt.active_tab, Some(users));
+
+    assert!(!wt.activate_tab(TabId(999)), "unknown tab is a no-op");
+    assert_eq!(wt.active_tab, Some(users));
+}
+
+#[test]
+fn live_agents_are_duplicate_free_and_shared_sessions_survive_closing_one_tab() {
+    let mut wt = WorktreeState::default();
+    let first = wt.open_tab(agent("agent-1"));
+    let second = wt.open_tab(agent("agent-1"));
+    let other = wt.open_tab(agent("agent-2"));
+    assert_eq!(
+        wt.live_agents,
+        vec!["agent-1".to_string(), "agent-2".to_string()]
+    );
+
+    // Another tab still uses agent-1: nothing to revoke yet.
+    assert_eq!(wt.close_tab(first), None);
+    assert_eq!(
+        wt.live_agents,
+        vec!["agent-1".to_string(), "agent-2".to_string()]
+    );
+    assert_eq!(wt.close_tab(second), Some("agent-1".to_string()));
+    assert_eq!(wt.live_agents, vec!["agent-2".to_string()]);
+    assert_eq!(wt.close_tab(other), Some("agent-2".to_string()));
+    assert!(wt.live_agents.is_empty());
+}
+
+#[test]
+fn worktree_lookup_does_not_create_state() {
+    let mut ws = WorkspaceState::default();
+    let key = WorktreeKey::new("conn-1", "db_a");
+    assert!(ws.worktree(&key).is_none());
+    ws.worktree_mut(&key).open_tab(agent("agent-1"));
+    assert_eq!(
+        ws.worktree(&key).map(|wt| wt.live_agents.clone()),
+        Some(vec!["agent-1".to_string()])
+    );
 }
