@@ -16,6 +16,22 @@ pub enum MantaError {
     #[error("authentication error: {0}")]
     Auth(String),
 
+    /// SSH server host key is not present in any known_hosts file or the trust store.
+    #[error("unknown SSH host key for {host}:{port} ({fingerprint})")]
+    SshHostKeyUnknown {
+        host: String,
+        port: u16,
+        fingerprint: String,
+    },
+
+    /// SSH server host key differs from the recorded key (possible MITM).
+    #[error("SSH host key MISMATCH for {host}:{port} ({fingerprint})")]
+    SshHostKeyMismatch {
+        host: String,
+        port: u16,
+        fingerprint: String,
+    },
+
     /// Query validation or execution policy rejected the statement.
     #[error("query rejected: {0}")]
     QueryRejected(String),

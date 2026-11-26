@@ -7,7 +7,9 @@ pub mod manager;
 pub mod sql_util;
 #[cfg(any(feature = "sqlite", feature = "sqlcipher"))]
 pub mod sqlite;
+pub mod ssh;
 pub mod store;
+pub mod tls;
 
 use manta_core::driver::DriverRegistry;
 
