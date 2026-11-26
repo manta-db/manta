@@ -136,6 +136,16 @@ mod imp {
             return Ok(0);
         }
         let opts = parse_opts(&args[2..])?;
+        let max_positional = match cmd.as_str() {
+            "status" => 0,
+            "schema" | "query" | "mutate" | "wait" | "open" => 1,
+            _ => usize::MAX,
+        };
+        if let Some(extra) = opts.positional.get(max_positional) {
+            return Err(format!(
+                "{cmd}: unexpected argument {extra:?} (quote the whole statement as one argument)\n{USAGE}"
+            ));
+        }
         let arg = |n: usize, what: &str| {
             opts.positional
                 .get(n)
@@ -255,11 +265,13 @@ mod imp {
             ApprovalState::Expired => (4, None, Some("approval expired".to_string())),
             ApprovalState::Cancelled => (4, None, Some("approval cancelled".to_string())),
         };
-        // The wait hint must reach stdout even with --json so agents can always find it.
-        if let Some(m) = stdout_msg
-            && (!json || code == 3)
-        {
-            writeln!(out, "{m}").map_err(|e| e.to_string())?;
+        // With --json stdout carries only the JSON document; the wait hint then goes to stderr.
+        if let Some(m) = stdout_msg {
+            if !json {
+                writeln!(out, "{m}").map_err(|e| e.to_string())?;
+            } else if code == 3 {
+                writeln!(err, "{m}").map_err(|e| e.to_string())?;
+            }
         }
         if let Some(m) = stderr_msg {
             writeln!(err, "manta: {m}").map_err(|e| e.to_string())?;

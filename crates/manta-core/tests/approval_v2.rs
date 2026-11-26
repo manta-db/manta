@@ -293,3 +293,32 @@ async fn waiting_since_is_set_by_first_waiter_and_cleared_by_last() {
     assert_eq!(rec.active_waiters, 0);
     assert_eq!(rec.waiting_since_ms, None);
 }
+
+#[tokio::test(start_paused = true)]
+async fn first_waiter_records_its_wait_secs() {
+    let m = mgr();
+    let id = m.submit(req("s", "x")).await;
+    let (m1, id1) = (m.clone(), id.clone());
+    let first =
+        tokio::spawn(async move { m1.wait_until_terminal(&id1, Duration::from_secs(30)).await });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(m.get(&id).await.unwrap().request.wait_secs, 30);
+
+    // A concurrent waiter does not restart the countdown.
+    let (m2, id2) = (m.clone(), id.clone());
+    let second =
+        tokio::spawn(async move { m2.wait_until_terminal(&id2, Duration::from_secs(5)).await });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(m.get(&id).await.unwrap().request.wait_secs, 30);
+    first.abort();
+    second.abort();
+    let _ = (first.await, second.await);
+
+    // The next `manta wait` brings its own value.
+    let (m3, id3) = (m.clone(), id.clone());
+    let third =
+        tokio::spawn(async move { m3.wait_until_terminal(&id3, Duration::from_secs(120)).await });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(m.get(&id).await.unwrap().request.wait_secs, 120);
+    third.abort();
+}

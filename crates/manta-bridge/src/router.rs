@@ -18,6 +18,8 @@ use crate::{SessionScope, Shared};
 const DEFAULT_QUERY_LIMIT: usize = 1000;
 const PREVIEW_LIMIT: usize = 50;
 const NOT_FOUND_MESSAGE: &str = "approval not found";
+/// Suffix of the audit outcome when the agent session closed while its approved write ran.
+const SESSION_CLOSED: &str = "session closed";
 
 pub(crate) async fn handle(shared: &Arc<Shared>, req: BridgeRequest) -> BridgeResponse {
     let Some(scope) = shared.tokens.lookup(&req.token) else {
@@ -189,18 +191,26 @@ async fn mutate(
 
     match decision {
         PolicyDecision::AutoApprove(_) | PolicyDecision::Allow(_) => {
-            let state = match driver.execute_write(&scope.database, &statement).await {
-                Ok(result) => {
-                    audit(shared, scope, &statement, "executed".into());
-                    ApprovalState::Executed { result }
-                }
-                Err(e) => {
-                    audit(shared, scope, &statement, format!("failed: {e}"));
-                    ApprovalState::Failed {
-                        error: e.to_string(),
+            // Detached so a client disconnect (which drops this future) neither cancels the
+            // write mid-flight nor skips its audit line.
+            let (shared, scope) = (shared.clone(), scope.clone());
+            let write = tokio::spawn(async move {
+                match driver.execute_write(&scope.database, &statement).await {
+                    Ok(result) => {
+                        audit(&shared, &scope, &statement, "executed".into());
+                        ApprovalState::Executed { result }
+                    }
+                    Err(e) => {
+                        audit(&shared, &scope, &statement, format!("failed: {e}"));
+                        ApprovalState::Failed {
+                            error: e.to_string(),
+                        }
                     }
                 }
-            };
+            });
+            let state = write
+                .await
+                .map_err(|e| MantaError::Driver(format!("write task failed: {e}")))?;
             json(&MutateOutcome {
                 approval_id: None,
                 state,
@@ -284,9 +294,12 @@ async fn execute_when_approved(
     };
     match shared.approvals.complete(&id, outcome).await {
         Ok(_) => audit(&shared, &scope, &statement, label),
-        Err(MantaError::ApprovalNotFound(_)) => {
-            audit(&shared, &scope, &statement, "session closed".into())
-        }
+        Err(MantaError::ApprovalNotFound(_)) => audit(
+            &shared,
+            &scope,
+            &statement,
+            format!("{label} ({SESSION_CLOSED})"),
+        ),
         Err(_) => {}
     }
 }

@@ -31,6 +31,9 @@ struct Mock {
     block_reads: bool,
     read_started: tokio::sync::Notify,
     read_gate: tokio::sync::Notify,
+    block_writes: bool,
+    write_started: tokio::sync::Notify,
+    write_gate: tokio::sync::Notify,
 }
 
 #[async_trait]
@@ -65,6 +68,10 @@ impl DriverAdapter for Mock {
         })
     }
     async fn execute_write(&self, _d: &str, _s: &str) -> Result<QueryResult> {
+        if self.block_writes {
+            self.write_started.notify_one();
+            self.write_gate.notified().await;
+        }
         self.writes.fetch_add(1, Ordering::SeqCst);
         if self.fail_write {
             return Err(MantaError::Driver("boom".into()));
@@ -714,5 +721,58 @@ async fn ssh_host_key_errors_have_distinct_codes() {
             .await;
         assert_eq!(code(&resp), expected);
         handle.shutdown().await;
+    }
+}
+
+fn blocking_writes() -> Mock {
+    Mock {
+        block_writes: true,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn client_disconnect_does_not_cancel_auto_approved_write() {
+    let mut h = harness_mock(blocking_writes(), Duration::from_secs(30)).await;
+    let t = h.handle.issue_token(scope("s1", AccessMode::AutoApprove));
+    let mut c = Client::connect(&h.path).await;
+    c.send(&t, mutate("DELETE FROM x", None, None)).await;
+    // The write is now in flight; the CLI goes away before it finishes.
+    h.mock.write_started.notified().await;
+    drop(c);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.mock.write_gate.notify_one();
+    eventually(|| async { h.mock.writes.load(Ordering::SeqCst) == 1 }).await;
+    let (stmt, outcome) = next_audit(&mut h.events).await;
+    assert_eq!(stmt, "DELETE FROM x");
+    assert_eq!(outcome, "executed");
+}
+
+#[tokio::test]
+async fn session_closed_mid_write_audits_real_outcome() {
+    for fail in [false, true] {
+        let mut mock = blocking_writes();
+        mock.fail_write = fail;
+        let mut h = harness_mock(mock, Duration::from_secs(30)).await;
+        let t = h
+            .handle
+            .issue_token(scope("s1", AccessMode::ApprovalRequired));
+        let mut c = Client::connect(&h.path).await;
+        c.send(&t, mutate("DELETE FROM x", None, Some(5))).await;
+        let id = wait_pending(&h.approvals).await;
+        h.approvals
+            .decide(&id, ApprovalDecision::Approve)
+            .await
+            .unwrap();
+        h.mock.write_started.notified().await;
+        h.handle.revoke_token(&t).await;
+        h.mock.write_gate.notify_one();
+        let (stmt, outcome) = next_audit(&mut h.events).await;
+        assert_eq!(stmt, "DELETE FROM x");
+        if fail {
+            assert_eq!(outcome, "failed: driver error: boom (session closed)");
+        } else {
+            assert_eq!(outcome, "executed (session closed)");
+        }
     }
 }

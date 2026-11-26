@@ -14,6 +14,8 @@ use crate::driver::QueryResult;
 use crate::{MantaError, Result};
 
 const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 128;
+/// Wait seconds assumed until an agent wait call reports its own.
+const DEFAULT_WAIT_SECS: u32 = 90;
 
 /// Optional read-only `--preview` query and its captured result attached to an approval card.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -45,6 +47,9 @@ pub struct ApprovalRequest {
     pub reason: String,
     pub preview: Option<ApprovalPreview>,
     pub created_at_ms: u64,
+    /// How long the current agent wait call blocks (the bridge's clamped wait seconds); set
+    /// when an agent starts waiting on the record.
+    pub wait_secs: u32,
 }
 
 impl ApprovalRequest {
@@ -70,6 +75,7 @@ impl ApprovalRequest {
             reason: reason.into(),
             preview: None,
             created_at_ms,
+            wait_secs: DEFAULT_WAIT_SECS,
         }
     }
 
@@ -289,6 +295,8 @@ impl ApprovalManager {
             entry.record.active_waiters += 1;
             if entry.record.active_waiters == 1 {
                 entry.record.waiting_since_ms = Some(now_ms());
+                entry.record.request.wait_secs =
+                    u32::try_from(timeout.as_secs()).unwrap_or(u32::MAX);
             }
             self.inner.publish(entry);
             (

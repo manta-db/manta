@@ -230,28 +230,33 @@ fn approval_events_update_badges_and_cards() {
 
 #[test]
 fn closed_session_audit_clears_executing_card() {
-    let a = db("a");
-    let mut ws = WorkspaceState::default();
-    let running = record(
-        "ap-1",
-        &a,
-        "s1",
-        ApprovalState::Executing {
+    for outcome in [
+        "executed (session closed)",
+        "failed: driver error: boom (session closed)",
+    ] {
+        let a = db("a");
+        let mut ws = WorkspaceState::default();
+        let running = record(
+            "ap-1",
+            &a,
+            "s1",
+            ApprovalState::Executing {
+                statement: "UPDATE t SET x=1".into(),
+                edited: false,
+            },
+        );
+        ws.apply_approval_event(changed(&running), NOW);
+        ws.apply_ui_event(UiEvent::AuditLogged {
+            worktree: a.clone(),
+            agent_session_id: "s1".into(),
             statement: "UPDATE t SET x=1".into(),
-            edited: false,
-        },
-    );
-    ws.apply_approval_event(changed(&running), NOW);
-    ws.apply_ui_event(UiEvent::AuditLogged {
-        worktree: a.clone(),
-        agent_session_id: "s1".into(),
-        statement: "UPDATE t SET x=1".into(),
-        outcome: "session closed".into(),
-    });
-    let wt = ws.worktree(&a).unwrap();
-    assert!(wt.pending_approvals.is_empty());
-    assert_eq!(wt.session_history.len(), 1);
-    assert_eq!(wt.session_history[0].outcome, "session closed");
+            outcome: outcome.into(),
+        });
+        let wt = ws.worktree(&a).unwrap();
+        assert!(wt.pending_approvals.is_empty());
+        assert_eq!(wt.session_history.len(), 1);
+        assert_eq!(wt.session_history[0].outcome, outcome);
+    }
 }
 
 #[test]
@@ -285,6 +290,10 @@ fn card_status_text() {
     // Without a start time the window counts from the request.
     r.waiting_since_ms = None;
     assert_eq!(card_status(&r, NOW + 30_000), "Agent đang chờ (còn 60s)");
+    // The countdown follows the wait the agent actually asked for (clamped by the bridge).
+    r.request.wait_secs = 20;
+    r.waiting_since_ms = Some(NOW);
+    assert_eq!(card_status(&r, NOW + 5_000), "Agent đang chờ (còn 15s)");
 
     r.state = ApprovalState::Expired;
     assert_eq!(card_status(&r, NOW), "Đã hết hạn");

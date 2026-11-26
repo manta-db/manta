@@ -278,3 +278,68 @@ async fn bad_token_and_bad_wait_secs_exit_1() {
     assert!(!o.stderr.is_empty());
     h.handle.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn extra_positionals_exit_1_without_sending() {
+    let mut h = harness(Duration::from_secs(60)).await;
+    for args in [
+        &[
+            "mutate",
+            "DELETE FROM orders",
+            "WHERE",
+            "id=5",
+            "--reason",
+            "x",
+        ][..],
+        &["query", "SELECT", "1"][..],
+        &["wait", "a", "b"][..],
+        &["open", "orders", "extra"][..],
+        &["schema", "a", "b"][..],
+        &["status", "x"][..],
+    ] {
+        let o = cli(&h, args, None).await;
+        assert_eq!(
+            o.code, 1,
+            "{args:?}: stdout {} stderr {}",
+            o.stdout, o.stderr
+        );
+        assert!(
+            o.stderr.contains("unexpected argument"),
+            "{args:?}: {}",
+            o.stderr
+        );
+        assert!(o.stdout.is_empty(), "{args:?}: {}", o.stdout);
+    }
+    assert!(
+        h.approvals.all_pending().await.is_empty(),
+        "no approval may be created"
+    );
+    assert!(h.events.try_recv().is_err(), "no UI event may be emitted");
+    h.handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn json_pending_keeps_stdout_pure_and_hints_on_stderr() {
+    let h = harness(Duration::from_secs(60)).await;
+    let o = cli(
+        &h,
+        &[
+            "mutate",
+            "UPDATE users SET a = 1",
+            "--reason",
+            "r",
+            "--json",
+        ],
+        Some("1"),
+    )
+    .await;
+    assert_eq!(o.code, 3, "stderr: {}", o.stderr);
+    let v = json_of(&o);
+    let id = v["approval_id"].as_str().expect("approval_id in json");
+    assert!(
+        o.stderr.contains(&format!("manta wait {id}")),
+        "{}",
+        o.stderr
+    );
+    h.handle.shutdown().await;
+}

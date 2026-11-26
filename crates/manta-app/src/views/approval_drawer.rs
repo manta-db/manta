@@ -466,7 +466,7 @@ pub fn drawer(
 }
 
 fn history_row(entry: &HistoryEntry) -> Div {
-    let color = if entry.outcome.starts_with('✓') || entry.outcome == "executed" {
+    let color = if entry.outcome.starts_with('✓') || entry.outcome.starts_with("executed") {
         AGENT_RUNNING
     } else if entry.outcome.starts_with('✗') || entry.outcome.starts_with("failed") {
         ERROR

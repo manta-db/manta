@@ -23,8 +23,6 @@ use manta_core::driver::{CellEdit, QueryResult, Value};
 use manta_core::ipc::UiEvent;
 use manta_drivers::sql_util::{build_edit_sql, build_edit_sql_in};
 
-/// How long one `manta mutate` / `manta wait` call blocks before the agent is told to come back.
-pub const AGENT_WAIT_SECS: u64 = 90;
 /// How long a finished card shows its outcome before only the history keeps it.
 pub const RESULT_FLASH_MS: u64 = 3_000;
 
@@ -368,7 +366,7 @@ impl WorktreeState {
                 && matches!(&r.state, ApprovalState::Executing { statement: s, .. } if *s == statement)
         });
         if let Some(i) = running
-            && outcome == "session closed"
+            && outcome.ends_with("(session closed)")
         {
             let record = self.pending_approvals.remove(i);
             self.session_history.push(HistoryEntry {
@@ -606,7 +604,7 @@ pub fn card_status(record: &ApprovalRecord, now_ms: u64) -> String {
             let waited = now_ms.saturating_sub(since) / 1000;
             format!(
                 "Agent đang chờ (còn {}s)",
-                AGENT_WAIT_SECS.saturating_sub(waited)
+                u64::from(record.request.wait_secs).saturating_sub(waited)
             )
         }
         ApprovalState::Pending => "Agent đã tạm dừng — sẽ nhận kết quả khi quay lại".into(),
