@@ -9,7 +9,9 @@ use manta_app::explorer::Loadable;
 use manta_core::connection::ConnectionConfig;
 
 use manta_app::ui::chrome::empty_state;
-use manta_app::ui::components::{engine_badge, env_dot, icon_button, section_label};
+use manta_app::ui::components::{
+    empty_view, engine_badge, env_dot, error_state, icon_button, primary_button, section_label,
+};
 use manta_app::ui::theme_runtime::palette;
 use manta_app::ui::tokens::Palette;
 
@@ -19,11 +21,26 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     let p = palette(cx);
     let body = match &shell.connections {
         Loadable::Loading => empty_state(p, "Loading connections…").into_any_element(),
-        Loadable::Failed(err) => empty_state(p, format!("Could not read connections: {err}"))
-            .text_color(rgb(p.danger))
-            .into_any_element(),
+        Loadable::Failed(err) => error_state(
+            format!("Could not read connections: {err}"),
+            "retry-connections",
+            cx.listener(|this, _: &ClickEvent, _, cx| this.reload_connections(cx)),
+            cx,
+        )
+        .into_any_element(),
         Loadable::Ready(list) if list.is_empty() => {
-            empty_state(p, "No saved connections").into_any_element()
+            empty_view(IconName::Database, "No connections yet", cx)
+                .child(
+                    primary_button(
+                        "empty-new-connection",
+                        "New connection",
+                        Some(IconName::Plus),
+                    )
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.open_form(window, cx)),
+                    ),
+                )
+                .into_any_element()
         }
         Loadable::Ready(list) => div()
             .id("connection-list")

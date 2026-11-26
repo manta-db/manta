@@ -14,7 +14,7 @@ use gpui_kit::*;
 use manta_app::state::{SplitAxis, SplitNode, TabId, TabKind, TabState, WorktreeState};
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::empty_state;
-use manta_app::ui::components::icon_button;
+use manta_app::ui::components::{empty_view, icon_button, primary_button};
 use manta_app::ui::theme_runtime::palette;
 use manta_core::connection::WorktreeKey;
 
@@ -56,31 +56,26 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
         shell.state.active_worktree_key(),
         shell.state.active_worktree(),
     ) else {
-        return pane.child(empty_state(p, "Select a database to open its workspace"));
+        return pane.child(empty_view(
+            IconName::Database,
+            "Select a database to open its workspace",
+            cx,
+        ));
     };
     let body = if worktree.tabs.is_empty() {
         let connection = shell
             .connection(&key.connection_id)
             .map_or(key.connection_id.as_str(), |c| c.name.as_str());
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_1()
-            .child(
-                div()
-                    .text_lg()
-                    .child(format!("{connection} / {}", key.database)),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(p.muted))
-                    .child("No open tabs — open a table from the tree, or a query or agent from +"),
-            )
-            .into_any_element()
+        empty_view(
+            IconName::SquareCode,
+            format!("No open tabs in {connection} / {}", key.database),
+            cx,
+        )
+        .child(
+            primary_button("empty-new-query", "New query", Some(IconName::Plus))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_query(cx))),
+        )
+        .into_any_element()
     } else {
         layout(shell, key, worktree, &worktree.split_root, cx)
     };
@@ -101,16 +96,11 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                     .is_none_or(|id| !flashing.contains(&id))
             })
             .collect();
-        approval_drawer::drawer(
-            p,
-            undocked,
-            history,
-            shell.history_open,
-            cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.history_open = !this.history_open;
-                cx.notify();
-            }),
-        )
+        let toggle_history = cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.history_open = !this.history_open;
+            cx.notify();
+        });
+        approval_drawer::drawer(cx, undocked, history, shell.history_open, toggle_history)
     });
     pane.child(tab_strip(shell, key, worktree, cx))
         .when_some(shell.agent_error.clone(), |d, err| {
@@ -318,7 +308,8 @@ fn pane(
         TabKind::Agent { agent_session_id } => {
             let agent = match shell.agents.get(agent_session_id) {
                 Some(agent) => agent.render(cx).into_any_element(),
-                None => empty_state(p, "This agent is no longer running").into_any_element(),
+                None => empty_view(IconName::Bot, "This agent is no longer running", cx)
+                    .into_any_element(),
             };
             let cards = card_views(shell, worktree, |s| s == agent_session_id);
             if cards.is_empty() {
@@ -336,6 +327,7 @@ fn pane(
                         )
                         .flex_none()
                         .max_h(relative(0.6))
+                        .bg(rgb(p.terminal_bg))
                         .border_t_1()
                         .border_color(rgb(p.border)),
                     )

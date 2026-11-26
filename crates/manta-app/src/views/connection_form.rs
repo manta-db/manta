@@ -5,7 +5,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Selectable as _, Sizable as _};
@@ -14,7 +16,10 @@ use gpui_kit::*;
 use manta_app::form::{
     ConnectionForm, ENGINES, Field, FieldError, SshAuth, default_port, engine_label,
 };
-use manta_app::ui::chrome::{env_label, pane_header};
+use manta_app::ui::chrome::env_label;
+use manta_app::ui::components::{
+    ACCESS_PILL_ALPHA, composite, ghost_button, pill, primary_button, section_label,
+};
 use manta_app::ui::theme_runtime::palette;
 use manta_app::ui::tokens::Palette;
 use manta_core::connection::{AccessMode, EngineKind, EnvTag};
@@ -306,7 +311,7 @@ impl ConnectionFormView {
 
     fn render_file_section(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
-        section(p, "DATABASE FILE")
+        section("Database file", cx)
             .child(
                 div()
                     .flex()
@@ -322,9 +327,7 @@ impl ConnectionFormView {
                         .flex_1(),
                     )
                     .child(
-                        Button::new("browse-file")
-                            .label("Browse…")
-                            .small()
+                        ghost_button("browse-file", "Browse…", Some(IconName::FolderOpen))
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.pick_path(
                                     false,
@@ -344,8 +347,9 @@ impl ConnectionFormView {
             .child(self.field(p, "SQLCipher key", &self.inputs.sqlcipher_key, None))
     }
 
-    fn render_server_section(&self, p: &Palette) -> Div {
-        section(p, "SERVER")
+    fn render_server_section(&self, cx: &App) -> Div {
+        let p = palette(cx);
+        section("Server", cx)
             .child(
                 div()
                     .flex()
@@ -368,7 +372,7 @@ impl ConnectionFormView {
         let p = palette(cx);
         let enabled = self.model.ssh_enabled;
         let key_auth = self.model.ssh_auth == SshAuth::PrivateKey;
-        section(p, "SSH TUNNEL")
+        section("SSH tunnel", cx)
             .child(
                 Switch::new("ssh-enabled")
                     .checked(enabled)
@@ -440,7 +444,7 @@ impl ConnectionFormView {
     fn render_tls_section(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let enabled = self.model.tls_enabled;
-        section(p, "TLS")
+        section("TLS", cx)
             .child(
                 Switch::new("tls-enabled")
                     .checked(enabled)
@@ -480,7 +484,7 @@ impl ConnectionFormView {
         let p = palette(cx);
         let has_repo = !self.inputs.repo_path.read(cx).value().trim().is_empty();
         let mode = self.model.access_mode;
-        section(p, "WORKSPACE & SAFETY")
+        section("Workspace & safety", cx)
             .child(
                 div()
                     .text_xs()
@@ -499,10 +503,8 @@ impl ConnectionFormView {
                             .child(Input::new(&self.inputs.repo_path).small()),
                     )
                     .child(
-                        Button::new("pick-repo")
-                            .label("Choose…")
-                            .small()
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        ghost_button("pick-repo", "Choose…", Some(IconName::FolderOpen)).on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.pick_path(
                                     true,
                                     "Select project repository",
@@ -515,20 +517,19 @@ impl ConnectionFormView {
                                         });
                                     },
                                 )
-                            })),
+                            }),
+                        ),
                     )
                     .when(has_repo, |d| {
                         d.child(
-                            Button::new("clear-repo")
-                                .label("Clear")
-                                .small()
-                                .ghost()
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            ghost_button("clear-repo", "Clear", None).on_click(cx.listener(
+                                |this, _: &ClickEvent, window, cx| {
                                     this.inputs
                                         .repo_path
                                         .update(cx, |state, cx| state.set_value("", window, cx));
                                     cx.notify();
-                                })),
+                                },
+                            )),
                         )
                     }),
             )
@@ -559,32 +560,32 @@ impl ConnectionFormView {
                     })),
             )
             .when(self.model.shows_prod_warning(), |d| {
+                // Too long for one line, so the warning pill keeps a card radius when it wraps.
                 d.child(
-                    div()
-                        .px_2()
-                        .py_1p5()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(rgb(p.warning))
-                        .text_xs()
-                        .text_color(rgb(p.warning))
-                        .child(
-                            "Warning: this is a prod connection. AI agents will be able to \
-                             write to it without asking for approval.",
-                        ),
+                    pill(
+                        "Warning: this is a prod connection. AI agents will be able to \
+                         write to it without asking for approval.",
+                        Some(IconName::TriangleAlert),
+                        p.warning,
+                        rgb(composite(p.warning, ACCESS_PILL_ALPHA, p.panel)),
+                    )
+                    .items_start()
+                    .rounded(px(7.))
+                    .px_2p5()
+                    .py_1p5(),
                 )
             })
     }
 }
 
 /// A titled group of fields.
-fn section(p: &Palette, title: &'static str) -> Div {
+fn section(title: &'static str, cx: &App) -> Div {
     div()
         .flex()
         .flex_col()
         .gap_2()
-        .pt_3()
-        .child(div().text_xs().text_color(rgb(p.muted)).child(title))
+        .pt_4()
+        .child(section_label(title, None, cx))
 }
 
 impl Render for ConnectionFormView {
@@ -608,50 +609,64 @@ impl Render for ConnectionFormView {
             .child(self.render_env_picker(cx))
             .when(file_engine, |d| d.child(self.render_file_section(cx)))
             .when(!file_engine, |d| {
-                d.child(self.render_server_section(p))
+                d.child(self.render_server_section(cx))
                     .child(self.render_ssh_section(cx))
                     .child(self.render_tls_section(cx))
             })
             .child(self.render_workspace_section(cx));
-        let footer = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_4()
-            .py_2()
-            .border_t_1()
-            .border_color(rgb(p.border))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_xs()
-                    .text_color(rgb(p.danger))
-                    .when_some(self.status.clone(), |d, s| d.child(s)),
-            )
-            .child(
-                Button::new("cancel-connection")
-                    .label("Cancel")
-                    .small()
-                    .ghost()
-                    .on_click(
-                        cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(FormEvent::Cancelled)),
-                    ),
-            )
-            .child(
-                Button::new("save-connection")
-                    .label("Save")
-                    .small()
-                    .primary()
-                    .loading(self.saving)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx))),
-            );
+        let footer =
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_4()
+                .py_2()
+                .border_t_1()
+                .border_color(rgb(p.border))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(rgb(p.danger))
+                        .when_some(self.status.clone(), |d, s| d.child(s)),
+                )
+                .child(ghost_button("cancel-connection", "Cancel", None).on_click(
+                    cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(FormEvent::Cancelled)),
+                ))
+                .child(
+                    primary_button("save-connection", "Save", None)
+                        .loading(self.saving)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx))),
+                );
         div()
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(p.panel))
-            .child(pane_header(p, "NEW CONNECTION"))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .h(px(34.))
+                    .px_4()
+                    .border_b_1()
+                    .border_color(rgb(p.border))
+                    .bg(rgb(p.tabbar))
+                    .child(
+                        Icon::new(IconName::PlugZap)
+                            .size(px(14.))
+                            .text_color(rgb(p.accent)),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("New connection"),
+                    ),
+            )
             .child(
                 div()
                     .id("connection-form")

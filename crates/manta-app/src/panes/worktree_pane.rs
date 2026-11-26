@@ -11,8 +11,8 @@ use manta_app::explorer::{LoadError, Loadable, SchemaGroup, kind_heading, shows_
 use manta_app::grid::object_ref;
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::empty_state;
-use manta_app::ui::components::{engine_badge, icon_button, section_label};
-use manta_app::ui::theme_runtime::palette;
+use manta_app::ui::components::{engine_badge, ghost_button, icon_button, section_label};
+use manta_app::ui::theme_runtime::{mono_font, palette};
 use manta_app::ui::tokens::Palette;
 use manta_core::agent::AgentKind;
 use manta_core::connection::{ConnectionConfig, EngineKind, WorktreeKey};
@@ -376,11 +376,7 @@ fn retry_button(
     id: String,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Button {
-    Button::new(SharedString::from(id))
-        .label("Retry")
-        .small()
-        .outline()
-        .on_click(on_click)
+    ghost_button(SharedString::from(id), "Retry", Some(IconName::RefreshCw)).on_click(on_click)
 }
 
 /// Inline error for a failed database list, with the SSH host-key prompt when applicable.
@@ -422,7 +418,7 @@ fn database_error(id: &str, err: &LoadError, cx: &Context<Shell>) -> Div {
                     .text_color(rgb(p.muted))
                     .child("Its host key is not known yet. Check that this fingerprint matches the server before trusting it:"),
             )
-            .child(div().font_family("monospace").child(fingerprint.clone()))
+            .child(div().font_family(mono_font(cx)).child(fingerprint.clone()))
             .child(
                 div()
                     .flex()
@@ -459,7 +455,7 @@ fn database_error(id: &str, err: &LoadError, cx: &Context<Shell>) -> Div {
                  a server reinstall or when a host has several keys — verify the fingerprint \
                  with your administrator.",
             ))
-            .child(div().font_family("monospace").child(fingerprint.clone()))
+            .child(div().font_family(mono_font(cx)).child(fingerprint.clone()))
             .child(retry),
         LoadError::Other(msg) => box_
             .child(div().text_color(rgb(p.danger)).child(msg.clone()))

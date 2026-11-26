@@ -396,3 +396,38 @@ fn user_opens_replace_the_active_pane_unless_it_is_an_agent() {
     let orders = wt.open_object("orders".into());
     assert_eq!(wt.split_root.leaves(), vec![orders, agent]);
 }
+
+#[test]
+fn approvals_button_targets_the_worktree_with_pending_approvals() {
+    let (a, b, c) = (db("a"), db("b"), db("c"));
+    let mut ws = WorkspaceState::default();
+    // Nothing pending anywhere: the button only toggles the drawer.
+    assert_eq!(ws.approvals_target(), None);
+
+    let mut later = record("ap-c", &c, "s3", ApprovalState::Pending);
+    later.request.created_at_ms = NOW + 5_000;
+    ws.apply_approval_event(changed(&later), NOW);
+    ws.apply_approval_event(
+        changed(&record("ap-b", &b, "s2", ApprovalState::Pending)),
+        NOW,
+    );
+    // No active worktree: the one with the oldest pending approval.
+    assert_eq!(ws.approvals_target(), Some(b.clone()));
+
+    // The active worktree has none: still the oldest elsewhere.
+    ws.select_worktree(a.clone());
+    assert_eq!(ws.approvals_target(), Some(b.clone()));
+
+    // The active worktree has its own: keep it (toggle its drawer).
+    ws.select_worktree(c.clone());
+    assert_eq!(ws.approvals_target(), None);
+
+    // Executing or finished cards are not pending.
+    let running = ApprovalState::Executing {
+        statement: "UPDATE users SET name='Z' WHERE id=1".into(),
+        edited: false,
+    };
+    ws.apply_approval_event(changed(&record("ap-b", &b, "s2", running)), NOW);
+    ws.select_worktree(a);
+    assert_eq!(ws.approvals_target(), Some(c));
+}

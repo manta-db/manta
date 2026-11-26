@@ -23,18 +23,6 @@ pub fn access_mode_label(mode: AccessMode) -> &'static str {
     }
 }
 
-/// Small uppercase pane header.
-pub fn pane_header(p: &Palette, title: impl Into<SharedString>) -> Div {
-    div()
-        .px_3()
-        .py_2()
-        .border_b_1()
-        .border_color(rgb(p.border))
-        .text_xs()
-        .text_color(rgb(p.muted))
-        .child(title.into())
-}
-
 /// Muted placeholder text for empty panes.
 pub fn empty_state(p: &Palette, text: impl Into<SharedString>) -> Div {
     div()

@@ -6,6 +6,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::*;
+use manta_core::classifier::StatementKind;
 use manta_core::connection::{AccessMode, EngineKind, EnvTag};
 
 use super::brand::{BrandIcon, resolve_engine_icon};
@@ -166,6 +167,56 @@ pub fn access_pill_colors(mode: AccessMode, p: &Palette) -> (u32, u32) {
 pub fn access_pill(mode: AccessMode, cx: &App) -> Div {
     let (fg, bg) = access_pill_colors(mode, palette(cx));
     pill(access_mode_label(mode), Some(IconName::Shield), fg, rgb(bg)).flex_none()
+}
+
+/// Statement-kind pill text and (opaque, over `panel`) fill on an approval card: writes,
+/// DDL and unrecognized statements read as danger, the rest as warning.
+pub fn kind_pill_colors(kind: StatementKind, p: &Palette) -> (u32, u32) {
+    let fg = match kind {
+        StatementKind::Write | StatementKind::Ddl | StatementKind::Unknown => p.danger,
+        StatementKind::Read | StatementKind::SessionSwitch => p.warning,
+    };
+    (fg, composite(fg, ACCESS_PILL_ALPHA, p.panel))
+}
+
+/// Centered empty state: a muted icon and one line; callers add the primary action.
+pub fn empty_view(icon: IconName, text: impl Into<SharedString>, cx: &App) -> Div {
+    let p = palette(cx);
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .p_4()
+        .child(Icon::new(icon).size(px(28.)).text_color(rgb(p.muted)))
+        .child(
+            div()
+                .text_sm()
+                .text_color(rgb(p.muted))
+                .text_center()
+                .child(text.into()),
+        )
+}
+
+/// Inline load failure: the error in danger text, then a ghost `Retry`.
+pub fn error_state(
+    text: impl Into<SharedString>,
+    retry_id: impl Into<ElementId>,
+    on_retry: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Div {
+    let p = palette(cx);
+    div()
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap_2()
+        .px_3()
+        .py_3()
+        .child(div().text_xs().text_color(rgb(p.danger)).child(text.into()))
+        .child(ghost_button(retry_id, "Retry", Some(IconName::RefreshCw)).on_click(on_retry))
 }
 
 /// Alpha of the count chip's `muted` tint over its surface.

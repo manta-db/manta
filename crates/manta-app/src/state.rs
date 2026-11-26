@@ -593,6 +593,32 @@ impl WorkspaceState {
         self.worktrees.values().flat_map(WorktreeState::cards)
     }
 
+    /// Where the title-bar approvals button should take the user: `None` when the active
+    /// worktree has pending approvals (or no worktree has any), so the button just toggles the
+    /// drawer; otherwise the worktree with the oldest pending approval.
+    pub fn approvals_target(&self) -> Option<WorktreeKey> {
+        if self
+            .active_worktree()
+            .is_some_and(|wt| wt.pending_count() > 0)
+        {
+            return None;
+        }
+        self.worktrees
+            .iter()
+            .flat_map(|(key, wt)| {
+                wt.pending_approvals
+                    .iter()
+                    .filter(|r| r.state == ApprovalState::Pending)
+                    .map(move |r| (r.request.created_at_ms, key))
+            })
+            .min_by(|(at_a, a), (at_b, b)| {
+                at_a.cmp(at_b)
+                    .then_with(|| a.connection_id.cmp(&b.connection_id))
+                    .then_with(|| a.database.cmp(&b.database))
+            })
+            .map(|(_, key)| key.clone())
+    }
+
     /// The ⚠ count of a worktree: its pending approvals, unless it is active (its cards are
     /// on screen then).
     pub fn badge_count(&self, key: &WorktreeKey) -> usize {

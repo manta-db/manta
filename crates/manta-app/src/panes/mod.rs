@@ -7,6 +7,7 @@ mod worktree_pane;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -18,6 +19,7 @@ use manta_app::explorer::{LoadError, Loadable, SchemaGroup, group_objects};
 use manta_app::plus_menu::PlusAction;
 use manta_app::query::completion_names;
 use manta_app::state::{SplitAxis, TabId, TabKind, WorkspaceState, notification_body, now_ms};
+use manta_app::ui::brand::agent_icon;
 use manta_app::ui::prefs::UiPrefs;
 use manta_app::ui::theme_runtime::{palette, save_ui_prefs};
 use manta_core::agent::{AgentKind, AgentLaunchSpec};
@@ -33,7 +35,7 @@ use tokio::task::JoinHandle;
 
 use crate::Services;
 use crate::views::agent_tab::{AgentStatus, AgentTab};
-use crate::views::approval_drawer::{ApprovalCard, DismissCard};
+use crate::views::approval_drawer::{ApprovalCard, CardMeta, DismissCard};
 use crate::views::connection_form::{ConnectionFormView, FormEvent};
 use crate::views::plus_menu::PlusMenuState;
 use crate::views::query_editor::{DraftChanged, QueryView};
@@ -279,9 +281,14 @@ impl Shell {
         let Some(key) = self.state.active_worktree_key().cloned() else {
             return;
         };
-        let access = self
-            .connection(&key.connection_id)
-            .map_or(AccessMode::ApprovalRequired, |c| c.access_mode);
+        let conn = self.connection(&key.connection_id);
+        let access = conn.map_or(AccessMode::ApprovalRequired, |c| c.access_mode);
+        let location: SharedString = format!(
+            "{}/{}",
+            conn.map_or(key.connection_id.as_str(), |c| c.name.as_str()),
+            key.database
+        )
+        .into();
         let missing: Vec<ApprovalRecord> = self
             .state
             .worktree(&key)
@@ -296,8 +303,15 @@ impl Shell {
                 self.services.approvals.clone(),
                 self.services.runtime.clone(),
             );
-            let card =
-                cx.new(|cx| ApprovalCard::new(record, access, approvals, runtime, window, cx));
+            let meta = CardMeta {
+                access,
+                agent_icon: self
+                    .agents
+                    .get(&record.request.agent_session_id)
+                    .map_or(IconName::Bot, |a| agent_icon(a.kind)),
+                location: location.clone(),
+            };
+            let card = cx.new(|cx| ApprovalCard::new(record, meta, approvals, runtime, window, cx));
             let target = key.clone();
             let dismissed = {
                 let id = id.clone();
@@ -908,9 +922,18 @@ impl Shell {
     /// nothing for now.
     pub(crate) fn open_palette(&mut self, _cx: &mut Context<Self>) {}
 
-    /// Shows or hides the approval drawer of the active worktree.
+    /// Shows or hides the approval drawer of the active worktree. When the active worktree
+    /// has no pending approvals (or none is active) but another one has, that worktree is
+    /// selected and its drawer opened instead.
     pub(crate) fn toggle_approvals(&mut self, cx: &mut Context<Self>) {
-        self.drawer_open = !self.drawer_open;
+        match self.state.approvals_target() {
+            Some(key) => {
+                self.select_connection(key.connection_id.clone(), cx);
+                self.select_worktree(key, cx);
+                self.drawer_open = true;
+            }
+            None => self.drawer_open = !self.drawer_open,
+        }
         cx.notify();
     }
 

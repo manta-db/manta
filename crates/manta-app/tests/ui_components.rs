@@ -60,3 +60,24 @@ fn access_pill_meets_aa() {
         }
     }
 }
+
+#[test]
+fn kind_pill_meets_aa() {
+    use manta_app::ui::components::kind_pill_colors;
+    use manta_core::classifier::StatementKind;
+    for (name, p) in [("dark", &DARK), ("light", &LIGHT)] {
+        for kind in [
+            StatementKind::Read,
+            StatementKind::Write,
+            StatementKind::Ddl,
+            StatementKind::SessionSwitch,
+            StatementKind::Unknown,
+        ] {
+            let (fg, bg) = kind_pill_colors(kind, p);
+            let r = contrast(fg, bg);
+            assert!(r >= 4.5, "{name}/{kind:?}: {r}");
+        }
+        let (fg, _) = kind_pill_colors(StatementKind::Write, p);
+        assert_eq!(fg, p.danger, "{name}: writes read as danger");
+    }
+}
