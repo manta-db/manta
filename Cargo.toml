@@ -1,5 +1,6 @@
 [workspace]
-members = ["crates/manta-core", "crates/manta-bridge", "crates/manta-cli", "crates/manta-drivers", "crates/manta-e2e"]
+members = ["crates/manta-core", "crates/manta-bridge", "crates/manta-cli", "crates/manta-drivers", "crates/manta-e2e", "crates/manta-terminal"]
+exclude = ["vendor/xim-ctext"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -10,3 +11,10 @@ thiserror = "2"
 async-trait = "0.1"
 uuid = "1"
 sqlparser = "0.64"
+gpui-kit = "0.11.0"
+alacritty_terminal = "0.26.0"
+portable-pty = "0.9.0"
+
+# Fixes a panic on Vietnamese (Latin-1 COMPOUND_TEXT) IME input under X11; see vendor/xim-ctext/PATCHED.md.
+[patch.crates-io]
+xim-ctext = { path = "vendor/xim-ctext" }

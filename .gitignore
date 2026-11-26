@@ -3,3 +3,5 @@
 docs/superpowers/
 *.swp
 spikes/
+/vendor/*/target/
+/vendor/*/Cargo.lock

@@ -1,0 +1,17 @@
+[package]
+name = "manta-terminal"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+alacritty_terminal = { workspace = true }
+gpui-kit = { workspace = true }
+manta-core = { path = "../manta-core" }
+portable-pty = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "time"] }
