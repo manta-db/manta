@@ -1,28 +1,70 @@
 //! SSH tunnel and TLS/mTLS integration tests. Everything runs in-process on loopback.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use manta_core::connection::{ResolvedSecrets, SshConfig, TlsConfig};
 use manta_core::error::MantaError;
 use manta_drivers::ssh::SshTunnelManager;
 use manta_drivers::tls::build_rustls_config;
-use russh::keys::{PrivateKey, decode_secret_key};
+use russh::keys::ssh_key::LineEnding;
+use russh::keys::{Algorithm, EcdsaCurve, PrivateKey};
 use russh::server::{Auth, Msg, Server as _, Session};
 use russh::{Channel, ChannelOpenFailure};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-const HOST_KEY_1: &str = include_str!("fixtures/ssh_keys/k1");
-const HOST_KEY_1_PUB: &str = include_str!("fixtures/ssh_keys/k1.pub");
-const HOST_KEY_2_PUB_PATH: &str = "tests/fixtures/ssh_keys/k2.pub";
 const USER_KEY_ENCRYPTED_PASSPHRASE: &str = "hunter2";
+/// `direct-tcpip` to this port makes the test server drop the whole SSH session.
+const KILL_SESSION_PORT: u16 = 9;
 
-fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/ssh_keys")
-        .join(name)
+/// Keys generated once per test run; nothing secret-looking is committed to the tree.
+struct TestKeys {
+    /// ed25519 host key of the usual test server.
+    host1: PrivateKey,
+    host1_pub: String,
+    /// Another ed25519 key, recorded as the "wrong" key for mismatch tests.
+    host2_pub: String,
+    /// ECDSA host key (different algorithm than `host1`).
+    host_ecdsa: PrivateKey,
+    /// OpenSSH PEM of an unencrypted and a passphrase-protected user key.
+    user_plain: String,
+    user_encrypted: String,
+}
+
+static KEYS: LazyLock<TestKeys> = LazyLock::new(|| {
+    let mut rng = rand::rng();
+    let ed25519 = |rng: &mut _| PrivateKey::random(rng, Algorithm::Ed25519).unwrap();
+    let host1 = ed25519(&mut rng);
+    let host2 = ed25519(&mut rng);
+    let user = ed25519(&mut rng);
+    let ecdsa = Algorithm::Ecdsa {
+        curve: EcdsaCurve::NistP256,
+    };
+    let pem = |k: &PrivateKey| k.to_openssh(LineEnding::LF).unwrap().to_string();
+    TestKeys {
+        host1_pub: host1.public_key().to_openssh().unwrap(),
+        host2_pub: host2.public_key().to_openssh().unwrap(),
+        host_ecdsa: PrivateKey::random(&mut rng, ecdsa).unwrap(),
+        user_plain: pem(&user),
+        user_encrypted: pem(&user
+            .encrypt(&mut rng, USER_KEY_ENCRYPTED_PASSPHRASE)
+            .unwrap()),
+        host1,
+    }
+});
+
+/// Writes a user private key into `dir` (owner-only) and returns its path.
+fn user_key_file(dir: &Path, name: &str, pem: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, pem).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    path
 }
 
 // ---------------------------------------------------------------- SSH test server
@@ -70,6 +112,9 @@ impl russh::server::Handler for TestSsh {
         reply: russh::server::ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if port == u32::from(KILL_SESSION_PORT) {
+            return Err(russh::Error::Disconnect);
+        }
         match TcpStream::connect((host, port as u16)).await {
             Ok(mut upstream) => {
                 reply.accept().await;
@@ -84,9 +129,9 @@ impl russh::server::Handler for TestSsh {
     }
 }
 
-/// Starts an SSH server presenting `host_key`; returns its port.
-async fn start_ssh_server(host_key: &str) -> u16 {
-    let key: PrivateKey = decode_secret_key(host_key, None).unwrap();
+/// Starts an SSH server presenting `key`; returns its port.
+async fn start_ssh_server(key: &PrivateKey) -> u16 {
+    let key = key.clone();
     let config = Arc::new(russh::server::Config {
         keys: vec![key],
         auth_rejection_time: Duration::from_millis(0),
@@ -146,7 +191,8 @@ fn manager(dir: &Path) -> SshTunnelManager {
 
 async fn trusted_manager(dir: &Path, port: u16) -> SshTunnelManager {
     let m = manager(dir);
-    m.trust_host_key("127.0.0.1", port, HOST_KEY_1_PUB).unwrap();
+    m.trust_host_key("127.0.0.1", port, &KEYS.host1_pub)
+        .unwrap();
     m
 }
 
@@ -167,7 +213,7 @@ async fn echo_roundtrip(local_port: u16) {
 async fn ssh_tunnel_forwards_to_echo_server() {
     let dir = tempfile::tempdir().unwrap();
     let echo = start_echo_server().await;
-    let ssh = start_ssh_server(HOST_KEY_1).await;
+    let ssh = start_ssh_server(&KEYS.host1).await;
     let m = trusted_manager(dir.path(), ssh).await;
     let t = m
         .open(&ssh_cfg(ssh), &pw_secrets("pw"), "127.0.0.1", echo)
@@ -180,7 +226,7 @@ async fn ssh_tunnel_forwards_to_echo_server() {
 async fn ssh_tunnel_drop_closes_listener() {
     let dir = tempfile::tempdir().unwrap();
     let echo = start_echo_server().await;
-    let ssh = start_ssh_server(HOST_KEY_1).await;
+    let ssh = start_ssh_server(&KEYS.host1).await;
     let m = trusted_manager(dir.path(), ssh).await;
     let t = m
         .open(&ssh_cfg(ssh), &pw_secrets("pw"), "127.0.0.1", echo)
@@ -201,9 +247,41 @@ async fn ssh_tunnel_drop_closes_listener() {
 }
 
 #[tokio::test]
+async fn ssh_dead_session_closes_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    let ssh = start_ssh_server(&KEYS.host1).await;
+    let m = trusted_manager(dir.path(), ssh).await;
+    let t = m
+        .open(
+            &ssh_cfg(ssh),
+            &pw_secrets("pw"),
+            "127.0.0.1",
+            KILL_SESSION_PORT,
+        )
+        .await
+        .unwrap();
+    let port = t.local_port();
+    // The first forward makes the server drop the SSH session.
+    let _ = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut refused = false;
+    for _ in 0..100 {
+        if TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+            refused = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        refused,
+        "listener still accepting after the SSH session died"
+    );
+    drop(t);
+}
+
+#[tokio::test]
 async fn ssh_wrong_password_is_auth_error() {
     let dir = tempfile::tempdir().unwrap();
-    let ssh = start_ssh_server(HOST_KEY_1).await;
+    let ssh = start_ssh_server(&KEYS.host1).await;
     let m = trusted_manager(dir.path(), ssh).await;
     let r = m
         .open(&ssh_cfg(ssh), &pw_secrets("nope"), "127.0.0.1", 1)
@@ -215,18 +293,18 @@ async fn ssh_wrong_password_is_auth_error() {
 async fn ssh_private_key_auth_with_and_without_passphrase() {
     let dir = tempfile::tempdir().unwrap();
     let echo = start_echo_server().await;
-    let ssh = start_ssh_server(HOST_KEY_1).await;
+    let ssh = start_ssh_server(&KEYS.host1).await;
     let m = trusted_manager(dir.path(), ssh).await;
 
     let mut cfg = ssh_cfg(ssh);
-    cfg.private_key_path = Some(fixture("k2"));
+    cfg.private_key_path = Some(user_key_file(dir.path(), "plain", &KEYS.user_plain));
     let t = m
         .open(&cfg, &ResolvedSecrets::default(), "127.0.0.1", echo)
         .await
         .unwrap();
     echo_roundtrip(t.local_port()).await;
 
-    cfg.private_key_path = Some(fixture("k3"));
+    cfg.private_key_path = Some(user_key_file(dir.path(), "encrypted", &KEYS.user_encrypted));
     let secrets = ResolvedSecrets {
         ssh_passphrase: Some(USER_KEY_ENCRYPTED_PASSPHRASE.into()),
         ..Default::default()
@@ -245,7 +323,7 @@ async fn ssh_private_key_auth_with_and_without_passphrase() {
 #[tokio::test]
 async fn ssh_unknown_host_key_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
-    let ssh = start_ssh_server(HOST_KEY_1).await;
+    let ssh = start_ssh_server(&KEYS.host1).await;
     let m = manager(dir.path());
     let r = m
         .open(&ssh_cfg(ssh), &pw_secrets("pw"), "127.0.0.1", 1)
@@ -260,8 +338,8 @@ async fn ssh_unknown_host_key_is_rejected() {
             assert_eq!(host, "127.0.0.1");
             assert_eq!(port, ssh);
             assert!(fingerprint.starts_with("SHA256:"), "{fingerprint}");
-            // The presented key is the server's: same algorithm and base64 body as k1.pub.
-            let expected: Vec<&str> = HOST_KEY_1_PUB.split_whitespace().take(2).collect();
+            // The presented key is the server's: same algorithm and base64 body as host1.
+            let expected: Vec<&str> = KEYS.host1_pub.split_whitespace().take(2).collect();
             let got: Vec<&str> = public_key_openssh.split_whitespace().take(2).collect();
             assert_eq!(got, expected);
         }
@@ -275,7 +353,7 @@ async fn ssh_unknown_host_key_is_rejected() {
 async fn ssh_unknown_host_key_can_be_trusted_from_the_error() {
     let dir = tempfile::tempdir().unwrap();
     let echo = start_echo_server().await;
-    let ssh = start_ssh_server(HOST_KEY_1).await;
+    let ssh = start_ssh_server(&KEYS.host1).await;
     let m = manager(dir.path());
     let r = m
         .open(&ssh_cfg(ssh), &pw_secrets("pw"), "127.0.0.1", echo)
@@ -300,12 +378,9 @@ async fn ssh_unknown_host_key_can_be_trusted_from_the_error() {
 #[tokio::test]
 async fn ssh_mismatched_host_key_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
-    let ssh = start_ssh_server(HOST_KEY_1).await;
+    let ssh = start_ssh_server(&KEYS.host1).await;
     let m = manager(dir.path());
-    let other =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(HOST_KEY_2_PUB_PATH))
-            .unwrap();
-    m.trust_host_key("127.0.0.1", ssh, &other).unwrap();
+    m.trust_host_key("127.0.0.1", ssh, &KEYS.host2_pub).unwrap();
     let r = m
         .open(&ssh_cfg(ssh), &pw_secrets("pw"), "127.0.0.1", 1)
         .await;
@@ -324,7 +399,7 @@ async fn ssh_mismatched_host_key_is_rejected() {
 async fn ssh_host_key_of_different_algorithm_is_mismatch_not_unknown() {
     let dir = tempfile::tempdir().unwrap();
     // Server presents an ECDSA key; the recorded key for this host is ed25519.
-    let ssh = start_ssh_server(include_str!("fixtures/ssh_keys/k4")).await;
+    let ssh = start_ssh_server(&KEYS.host_ecdsa).await;
     let m = trusted_manager(dir.path(), ssh).await;
     let r = m
         .open(&ssh_cfg(ssh), &pw_secrets("pw"), "127.0.0.1", 1)
@@ -340,9 +415,9 @@ async fn ssh_host_key_of_different_algorithm_is_mismatch_not_unknown() {
 async fn ssh_known_hosts_file_is_honoured_read_only() {
     let dir = tempfile::tempdir().unwrap();
     let echo = start_echo_server().await;
-    let ssh = start_ssh_server(HOST_KEY_1).await;
+    let ssh = start_ssh_server(&KEYS.host1).await;
     let kh = dir.path().join("known_hosts");
-    let pubkey = HOST_KEY_1_PUB.trim();
+    let pubkey = KEYS.host1_pub.trim();
     let line = format!("[127.0.0.1]:{ssh} {pubkey}\n");
     std::fs::write(&kh, &line).unwrap();
     let m = SshTunnelManager::new(vec![kh.clone()], dir.path().join("trust"));

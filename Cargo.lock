@@ -4669,6 +4669,7 @@ dependencies = [
  "keyring",
  "manta-core",
  "mysql_async",
+ "rand 0.10.4",
  "rcgen",
  "rusqlite",
  "russh",

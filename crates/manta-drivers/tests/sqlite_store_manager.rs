@@ -525,3 +525,23 @@ async fn manager_disconnect_during_connect_does_not_leak_driver() {
     assert!(!mgr.is_connected("c1"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn sqlite_execute_write_counts_every_statement_of_a_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let drv = open(&dir).await;
+    let r = drv
+        .execute_write(
+            "main",
+            "UPDATE users SET age = 1 WHERE id IN (1, 2); DELETE FROM users WHERE id = 4;",
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.rows_affected, 3);
+    // A batch with no row changes reports zero, not the previous batch's count.
+    let r = drv
+        .execute_write("main", "CREATE TABLE empty_t(id INTEGER)")
+        .await
+        .unwrap();
+    assert_eq!(r.rows_affected, 0);
+}

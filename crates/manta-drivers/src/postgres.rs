@@ -20,7 +20,6 @@ use manta_core::driver::{
     ObjectSchema, PageRequest, QueryResult, SchemaSummary, Value,
 };
 use manta_core::{MantaError, Result};
-use tokio_postgres::error::SqlState;
 use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::types::{Format, IsNull, ToSql, Type, to_sql_checked};
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
@@ -34,6 +33,22 @@ use crate::tls::build_rustls_config;
 const ENGINE: EngineKind = EngineKind::Postgres;
 const POOL_SIZE: usize = 8;
 const CURSOR: &str = "manta_cur";
+
+/// `now()` is the transaction's start and `statement_timestamp()` this statement's: they differ
+/// only while an explicit transaction block is still open. Unlike a `SAVEPOINT` probe it never
+/// errors on an idle session, so a successful write leaves nothing in the server log.
+const OPEN_TRANSACTION_PROBE: &str = "SELECT now() <> statement_timestamp()";
+
+/// Reads the probe's single boolean cell (`t` = a transaction is still open).
+fn probe_says_open(cell: Option<&str>) -> Result<bool> {
+    match cell {
+        Some("t") => Ok(true),
+        Some("f") => Ok(false),
+        other => Err(MantaError::Driver(format!(
+            "unexpected transaction probe result: {other:?}"
+        ))),
+    }
+}
 
 fn pg_err(e: tokio_postgres::Error) -> MantaError {
     if let Some(db) = e.as_db_error() {
@@ -729,10 +744,19 @@ impl DriverAdapter for PostgresDriver {
                 _ => None,
             })
             .sum();
-        // `SAVEPOINT` is only legal inside a transaction block: it succeeds iff the batch left
-        // one open (including read-only and failed-state ones) and errors 25P01 otherwise.
-        match conn.client().simple_query("SAVEPOINT manta_probe").await {
-            Err(e) if e.code() == Some(&SqlState::NO_ACTIVE_SQL_TRANSACTION) => {
+        let probe = conn
+            .client()
+            .simple_query(OPEN_TRANSACTION_PROBE)
+            .await
+            .map_err(pg_err)
+            .and_then(|msgs| {
+                probe_says_open(msgs.iter().find_map(|m| match m {
+                    SimpleQueryMessage::Row(row) => row.get(0),
+                    _ => None,
+                }))
+            });
+        match probe {
+            Ok(false) => {
                 conn.dirty = false;
                 Ok(QueryResult {
                     rows_affected,
@@ -740,15 +764,15 @@ impl DriverAdapter for PostgresDriver {
                     ..Default::default()
                 })
             }
-            Err(e) => {
-                let _ = conn.rollback().await;
-                Err(pg_err(e))
-            }
-            Ok(_) => {
+            Ok(true) => {
                 let _ = conn.rollback().await;
                 Err(MantaError::QueryRejected(
                     "statement left a transaction open".into(),
                 ))
+            }
+            Err(e) => {
+                let _ = conn.rollback().await;
+                Err(e)
             }
         }
     }
@@ -803,5 +827,29 @@ impl DriverAdapter for PostgresDriver {
         self.execs.clear();
         drop(self.tunnel.lock().unwrap_or_else(|e| e.into_inner()).take());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_transaction_probe_never_errors_on_idle_sessions() {
+        // A plain SELECT is legal in and out of a transaction block, unlike SAVEPOINT (25P01).
+        assert!(OPEN_TRANSACTION_PROBE.starts_with("SELECT "));
+        assert!(
+            !OPEN_TRANSACTION_PROBE
+                .to_ascii_uppercase()
+                .contains("SAVEPOINT")
+        );
+    }
+
+    #[test]
+    fn probe_result_is_parsed_strictly() {
+        assert!(probe_says_open(Some("t")).unwrap());
+        assert!(!probe_says_open(Some("f")).unwrap());
+        assert!(probe_says_open(None).is_err());
+        assert!(probe_says_open(Some("true")).is_err());
     }
 }

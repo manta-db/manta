@@ -25,13 +25,9 @@ use crate::ssh::SshTunnelManager;
 
 /// Registers every driver whose cargo feature is enabled. Drivers that can tunnel
 /// (PostgreSQL, MySQL, MariaDB) share `ssh`; each driver owns its tunnel for its lifetime.
+// Without a tunnelling driver `ssh` (and, with no driver at all, `reg`) goes unused.
 #[cfg_attr(
-    not(any(
-        feature = "sqlite",
-        feature = "sqlcipher",
-        feature = "postgres",
-        feature = "mysql"
-    )),
+    not(any(feature = "postgres", feature = "mysql")),
     allow(unused_variables)
 )]
 pub fn register_builtin_drivers(reg: &mut DriverRegistry, ssh: Arc<SshTunnelManager>) {

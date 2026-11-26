@@ -421,6 +421,8 @@ impl DriverAdapter for SqliteDriver {
         let statement = statement.to_string();
         self.with_conn(move |conn| {
             let start = Instant::now();
+            // `changes()` only covers the last statement; the delta covers the whole batch.
+            let before = conn.total_changes();
             if let Err(e) = conn.execute_batch(&statement) {
                 if !conn.is_autocommit() {
                     let _ = conn.execute_batch("ROLLBACK");
@@ -434,7 +436,7 @@ impl DriverAdapter for SqliteDriver {
                 ));
             }
             Ok(QueryResult {
-                rows_affected: conn.changes(),
+                rows_affected: conn.total_changes() - before,
                 execution_time_ms: start.elapsed().as_millis() as u64,
                 ..Default::default()
             })

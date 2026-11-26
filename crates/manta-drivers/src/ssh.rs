@@ -79,10 +79,12 @@ impl SshTunnelManager {
     ) -> Result<SshTunnel> {
         let mut files = self.known_hosts_files.clone();
         files.push(self.trust_store.clone());
+        let (alive, session_closed) = oneshot::channel();
         let handler = HostKeyVerifier {
             host: cfg.host.clone(),
             port: cfg.port,
             files,
+            _alive: alive,
         };
         let config = Arc::new(client::Config {
             nodelay: true,
@@ -115,6 +117,7 @@ impl SshTunnelManager {
             remote_host.to_string(),
             remote_port,
             stop,
+            session_closed,
         ));
         Ok(SshTunnel {
             local_port,
@@ -186,12 +189,16 @@ async fn accept_loop(
     remote_host: String,
     remote_port: u16,
     mut stop: oneshot::Receiver<()>,
+    mut session_closed: oneshot::Receiver<()>,
 ) {
     // Dropping the JoinSet (on exit) aborts every in-flight forward.
     let mut forwards = JoinSet::new();
     loop {
         tokio::select! {
             _ = &mut stop => break,
+            // A dead SSH session closes the listener, so new connects fail fast instead of
+            // being accepted into a tunnel that can never forward them.
+            _ = &mut session_closed => break,
             Some(_) = forwards.join_next(), if !forwards.is_empty() => {}
             accepted = listener.accept() => {
                 let Ok((stream, peer)) = accepted else { break };
@@ -243,6 +250,8 @@ struct HostKeyVerifier {
     host: String,
     port: u16,
     files: Vec<PathBuf>,
+    /// Dropped together with the handler when the SSH session task ends, for any reason.
+    _alive: oneshot::Sender<()>,
 }
 
 /// Error type of the russh client handler; carries verification verdicts out
