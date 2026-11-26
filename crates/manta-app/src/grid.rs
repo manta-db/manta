@@ -205,6 +205,49 @@ pub fn cell_preview(value: &Value) -> String {
     out
 }
 
+/// Grid metrics in px (mono 11.5px text), shared by the column sizing and the header layout.
+/// Approximate advance of one cell or column-name character.
+pub const GRID_CHAR_PX: f32 = 7.;
+/// Approximate advance of one character of the (10px) column type.
+pub const GRID_TYPE_CHAR_PX: f32 = 6.;
+/// Horizontal cell padding, both sides together.
+pub const GRID_CELL_PADDING_PX: f32 = 20.;
+/// Gap between the parts of a header cell.
+pub const GRID_GAP_PX: f32 = 6.;
+pub const GRID_KEY_ICON_PX: f32 = 11.;
+pub const GRID_SORT_ICON_PX: f32 = 12.;
+pub const GRID_MIN_COL_PX: f32 = 70.;
+pub const GRID_MAX_COL_PX: f32 = 320.;
+
+/// Width of a column: wide enough for its widest sampled value and for the whole header
+/// (key icon, name, type, sort arrow), within [`GRID_MIN_COL_PX`]..=[`GRID_MAX_COL_PX`].
+pub fn column_width(name: &str, data_type: &str, widest_value_chars: usize) -> f32 {
+    let content = widest_value_chars as f32 * GRID_CHAR_PX;
+    let header = name.chars().count() as f32 * GRID_CHAR_PX
+        + data_type.chars().count() as f32 * GRID_TYPE_CHAR_PX
+        + GRID_KEY_ICON_PX
+        + GRID_SORT_ICON_PX
+        + 3. * GRID_GAP_PX;
+    (content.max(header) + GRID_CELL_PADDING_PX).clamp(GRID_MIN_COL_PX, GRID_MAX_COL_PX)
+}
+
+/// Room for the column name in a header cell of `width` once the padding, the key icon
+/// (`pk`), the sort arrow (`sorted`) and the gap before the type (`has_type`) are taken. The
+/// type label only gets what the name leaves, so it is truncated first.
+pub fn header_name_budget(width: f32, pk: bool, sorted: bool, has_type: bool) -> f32 {
+    let mut taken = GRID_CELL_PADDING_PX;
+    if pk {
+        taken += GRID_KEY_ICON_PX + GRID_GAP_PX;
+    }
+    if sorted {
+        taken += GRID_SORT_ICON_PX + GRID_GAP_PX;
+    }
+    if has_type {
+        taken += GRID_GAP_PX;
+    }
+    (width - taken).max(0.)
+}
+
 /// How the grid draws a cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellKind {

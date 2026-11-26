@@ -1,7 +1,8 @@
 use manta_app::grid::{
-    CellKind, PAGE_SIZE, cell_preview, cell_style_kind, column_editable, edit_block_reason,
-    edit_text, has_next_page, next_sort, object_ref, page_label, parse_cell_input, reconstruct_ddl,
-    row_is_zebra, row_pk, unmatched_edits_warning,
+    CellKind, GRID_CELL_PADDING_PX, GRID_CHAR_PX, GRID_GAP_PX, GRID_KEY_ICON_PX, GRID_MAX_COL_PX,
+    GRID_SORT_ICON_PX, PAGE_SIZE, cell_preview, cell_style_kind, column_editable, column_width,
+    edit_block_reason, edit_text, has_next_page, header_name_budget, next_sort, object_ref,
+    page_label, parse_cell_input, reconstruct_ddl, row_is_zebra, row_pk, unmatched_edits_warning,
 };
 use manta_core::connection::{AccessMode, EngineKind};
 use manta_core::driver::{
@@ -282,4 +283,31 @@ fn zebra_rows() {
     assert!(row_is_zebra(1));
     assert!(!row_is_zebra(2));
     assert!(row_is_zebra(99_999));
+}
+
+#[test]
+fn column_width_fits_key_icon_and_name() {
+    // `id INTEGER` holding short numbers: the header, not the values, sets the width.
+    let width = column_width("id", "INTEGER", 3);
+    let key_and_name = GRID_KEY_ICON_PX + GRID_GAP_PX + 2.0 * GRID_CHAR_PX;
+    assert!(width >= key_and_name + GRID_CELL_PADDING_PX, "{width}");
+    // ... and the name keeps its full width beside the icons, even with a sort arrow.
+    assert!(header_name_budget(width, true, true, true) >= 2.0 * GRID_CHAR_PX);
+    // Long values widen the column, up to the cap.
+    assert!(column_width("id", "INTEGER", 30) > width);
+    assert_eq!(column_width("note", "TEXT", 10_000), GRID_MAX_COL_PX);
+}
+
+#[test]
+fn header_name_budget_leaves_room_for_icons() {
+    let width = 100.0;
+    let plain = header_name_budget(width, false, false, false);
+    assert_eq!(plain, width - GRID_CELL_PADDING_PX);
+    let all = header_name_budget(width, true, true, true);
+    assert_eq!(
+        all,
+        plain - GRID_KEY_ICON_PX - GRID_SORT_ICON_PX - 3.0 * GRID_GAP_PX
+    );
+    // Never negative, however narrow the column.
+    assert_eq!(header_name_budget(10.0, true, true, true), 0.0);
 }

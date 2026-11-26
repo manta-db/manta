@@ -586,20 +586,12 @@ impl TableView {
                     }),
                     _ => None,
                 };
-                data_grid::header_cell(p, c, page.widths[c], column, pk)
+                data_grid::header_cell(p, c, page.widths[c], column, pk, arrow)
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(p.hover)))
                     .on_click(
                         cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_sort(&name, cx)),
                     )
-                    .when_some(arrow, |d, arrow| {
-                        d.child(
-                            Icon::new(arrow)
-                                .size_3()
-                                .flex_none()
-                                .text_color(rgb(p.accent)),
-                        )
-                    })
             }),
         );
         let rows = uniform_list(

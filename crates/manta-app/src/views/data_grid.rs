@@ -13,7 +13,10 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_app::grid::{CellKind, cell_preview, cell_style_kind, row_is_zebra};
+use manta_app::grid::{
+    CellKind, GRID_KEY_ICON_PX, cell_preview, cell_style_kind, column_width, header_name_budget,
+    row_is_zebra,
+};
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_app::ui::tokens::Palette;
 use manta_core::driver::{ColumnInfo, QueryResult, Value};
@@ -23,16 +26,6 @@ pub const ROW_HEIGHT: f32 = 28.;
 pub const MONO_SIZE: f32 = 11.5;
 /// Size of the column type next to its name.
 const TYPE_SIZE: f32 = 10.;
-const MIN_COL_WIDTH: f32 = 70.;
-const MAX_COL_WIDTH: f32 = 320.;
-/// Approximate advance of one mono character at [`MONO_SIZE`], for sizing columns.
-const CHAR_WIDTH: f32 = 7.;
-/// Approximate advance of one character of the column type.
-const TYPE_CHAR_WIDTH: f32 = 6.;
-/// Horizontal cell padding (both sides).
-const CELL_PADDING: f32 = 20.;
-/// Room in a header for the key icon, the sort arrow and the gaps around them.
-const HEADER_ICONS: f32 = 34.;
 /// Rows sampled when sizing columns.
 const WIDTH_SAMPLE: usize = 50;
 
@@ -43,32 +36,32 @@ pub fn column_widths(result: &QueryResult) -> Vec<Pixels> {
         .iter()
         .enumerate()
         .map(|(c, column)| {
-            let content = result
+            let widest = result
                 .rows
                 .iter()
                 .take(WIDTH_SAMPLE)
                 .filter_map(|row| row.get(c))
                 .map(|v| cell_preview(v).chars().count())
                 .max()
-                .unwrap_or(0) as f32
-                * CHAR_WIDTH;
-            let header = column.name.chars().count() as f32 * CHAR_WIDTH
-                + column.data_type.chars().count() as f32 * TYPE_CHAR_WIDTH
-                + HEADER_ICONS;
-            px((content.max(header) + CELL_PADDING).clamp(MIN_COL_WIDTH, MAX_COL_WIDTH))
+                .unwrap_or(0);
+            px(column_width(&column.name, &column.data_type, widest))
         })
         .collect()
 }
 
-/// Header cell of column `c`: key icon when `pk`, the name, then the type in muted text.
-/// Callers may append more children (the sort arrow).
+/// Header cell of column `c`, left-aligned: key icon when `pk`, the name, the type in muted
+/// text, and the `sort` arrow at the end. When space is short the type is truncated first,
+/// then the name (it gets a fixed budget, see [`header_name_budget`]); the icons never shrink.
 pub fn header_cell(
     p: &Palette,
     c: usize,
     width: Pixels,
     column: &ColumnInfo,
     pk: bool,
+    sort: Option<IconName>,
 ) -> Stateful<Div> {
+    let has_type = !column.data_type.is_empty();
+    let name_budget = header_name_budget(f32::from(width), pk, sort.is_some(), has_type);
     div()
         .id(("grid-th", c))
         .flex()
@@ -78,31 +71,42 @@ pub fn header_cell(
         .w(width)
         .h_full()
         .px_2p5()
+        .overflow_hidden()
         .border_r_1()
         .border_color(rgb(p.grid_line))
         .when(pk, |d| {
             d.child(
                 Icon::new(IconName::Key)
-                    .size(px(11.))
+                    .size(px(GRID_KEY_ICON_PX))
                     .flex_none()
                     .text_color(rgb(p.warning)),
             )
         })
         .child(
             div()
-                .min_w_0()
+                .flex_none()
+                .max_w(px(name_budget))
                 .truncate()
                 .font_weight(FontWeight::MEDIUM)
                 .child(column.name.clone()),
         )
-        .when(!column.data_type.is_empty(), |d| {
+        .when(has_type, |d| {
             d.child(
                 div()
+                    .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_size(px(TYPE_SIZE))
                     .text_color(rgb(p.muted))
                     .child(column.data_type.to_lowercase()),
+            )
+        })
+        .when_some(sort, |d, arrow| {
+            d.child(
+                Icon::new(arrow)
+                    .size_3()
+                    .flex_none()
+                    .text_color(rgb(p.accent)),
             )
         })
 }
