@@ -2,7 +2,8 @@
 //! filter check -> sorted page -> stage two cells -> commit -> reload.
 
 use manta_app::grid::{
-    PAGE_SIZE, check_filter, edit_block_reason, next_sort, object_ref, parse_cell_input, row_pk,
+    PAGE_SIZE, check_filter, column_editable, edit_block_reason, next_sort, object_ref,
+    parse_cell_input, row_pk, unmatched_edits_warning,
 };
 use manta_app::state::StagedEdits;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets};
@@ -56,6 +57,7 @@ async fn filter_sort_stage_two_cells_commit_and_reload() {
     assert_eq!(page.total_count, Some(1198));
     assert_eq!(page.rows[0][0], Value::Int(1200)); // descending
 
+    assert!(!column_editable(&schema.columns, "id"));
     let mut staged = StagedEdits::default();
     for (r, c, text) in [(0, 1, "edited"), (1, 2, "99.5")] {
         let pk = row_pk(&schema.columns, &page.columns, &page.rows[r]).unwrap();
@@ -70,6 +72,26 @@ async fn filter_sort_stage_two_cells_commit_and_reload() {
             .unwrap(),
         2
     );
+
+    // An edit whose row is gone commits "successfully" with fewer rows updated.
+    d.execute_write("main", "DELETE FROM events WHERE id = 1")
+        .await
+        .unwrap();
+    let mut gone = StagedEdits::default();
+    gone.stage(
+        vec![("id".into(), Value::Int(1))],
+        "kind",
+        Value::Text("x".into()),
+    );
+    gone.stage(
+        vec![("id".into(), Value::Int(2))],
+        "kind",
+        Value::Text("y".into()),
+    );
+    let count = gone.len();
+    let updated = d.apply_edits("main", &object, &gone.take()).await.unwrap();
+    assert_eq!(updated, 1);
+    assert!(unmatched_edits_warning(updated, count).is_some());
 
     let reloaded = d.fetch_page("main", request).await.unwrap();
     assert_eq!(reloaded.rows[0][1], Value::Text("edited".into()));

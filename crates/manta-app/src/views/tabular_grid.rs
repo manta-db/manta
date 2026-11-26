@@ -14,8 +14,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
 use manta_app::grid::{
-    PAGE_SIZE, cell_preview, check_filter, edit_block_reason, edit_text, has_next_page, next_sort,
-    page_label, parse_cell_input, row_pk,
+    PAGE_SIZE, cell_preview, check_filter, column_editable, edit_block_reason, edit_text,
+    has_next_page, next_sort, page_label, parse_cell_input, row_pk, unmatched_edits_warning,
 };
 use manta_app::state::StagedEdits;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
@@ -45,6 +45,15 @@ const WIDTH_SAMPLE: usize = 50;
 enum Mode {
     Data,
     Structure,
+}
+
+/// Outcome of the last commit, shown in the bottom bar.
+#[derive(Clone)]
+enum CommitStatus {
+    Done(String),
+    /// Committed, but something needs the user's attention.
+    Warning(String),
+    Failed(String),
 }
 
 /// The page currently shown, with the column widths computed when it arrived.
@@ -77,11 +86,12 @@ pub struct TableView {
     editing: Option<(usize, usize)>,
     edit_input: Entity<InputState>,
     edit_error: Option<String>,
+    /// Why the last double-clicked cell could not be edited.
+    edit_hint: Option<&'static str>,
     staged: StagedEdits,
     show_preview: bool,
     committing: bool,
-    /// Outcome of the last commit: a summary or the error.
-    commit_status: Option<Result<String, String>>,
+    commit_status: Option<CommitStatus>,
     list_scroll: UniformListScrollHandle,
     h_scroll: ScrollHandle,
     /// The running page fetch; aborting it drops the driver future, which cancels the query.
@@ -151,6 +161,7 @@ impl TableView {
             editing: None,
             edit_input,
             edit_error: None,
+            edit_hint: None,
             staged: StagedEdits::default(),
             show_preview: false,
             committing: false,
@@ -243,6 +254,7 @@ impl TableView {
                     view.selected_row = None;
                     view.editing = None;
                     view.edit_error = None;
+                    view.edit_hint = None;
                     view.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 }
                 Err(err) => view.page_error = Some(err.to_string()),
@@ -319,6 +331,7 @@ impl TableView {
         // Clicking elsewhere abandons an unfinished edit.
         self.editing = None;
         self.edit_error = None;
+        self.edit_hint = None;
         self.selected_row = Some(row);
         if click_count >= 2 {
             self.start_edit(row, col, window, cx);
@@ -330,10 +343,14 @@ impl TableView {
         let Some(pk) = self.editable_row_pk(row) else {
             return;
         };
-        let Some(page) = &self.page else {
+        let (Some(page), Loadable::Ready(schema)) = (&self.page, &self.schema) else {
             return;
         };
         let column = &page.result.columns[col].name;
+        if !column_editable(&schema.columns, column) {
+            self.edit_hint = Some("Primary key columns are read-only");
+            return;
+        }
         let original = &page.result.rows[row][col];
         let current = self.staged.get(&pk, column).unwrap_or(original);
         let text = edit_text(current);
@@ -409,6 +426,7 @@ impl TableView {
         self.editing = None;
         self.commit_status = None;
         let edits = self.staged.take();
+        let count = edits.len();
         let manager = self.manager.clone();
         let (conn, db, object) = (
             self.key.connection_id.clone(),
@@ -423,15 +441,18 @@ impl TableView {
             // The edits come back on failure so they can be staged again.
             Ok::<_, LoadError>(result.map_err(|err| (err.to_string(), edits)))
         });
-        Self::on_done(cx, job, |view, result, cx| {
+        Self::on_done(cx, job, move |view, result, cx| {
             view.committing = false;
             match result {
                 Ok(Ok(updated)) => {
                     view.show_preview = false;
-                    view.commit_status = Some(Ok(format!(
-                        "Committed: {updated} row{} updated",
-                        if updated == 1 { "" } else { "s" }
-                    )));
+                    view.commit_status = Some(match unmatched_edits_warning(updated, count) {
+                        Some(warning) => CommitStatus::Warning(format!("Committed. {warning}")),
+                        None => CommitStatus::Done(format!(
+                            "Committed: {updated} row{} updated",
+                            if updated == 1 { "" } else { "s" }
+                        )),
+                    });
                     view.load_page(cx);
                 }
                 Ok(Err((err, edits))) => {
@@ -439,9 +460,12 @@ impl TableView {
                         view.staged
                             .stage(edit.primary_key, edit.column, edit.new_value);
                     }
-                    view.commit_status = Some(Err(format!("Commit failed: {err}")));
+                    view.commit_status =
+                        Some(CommitStatus::Failed(format!("Commit failed: {err}")));
                 }
-                Err(err) => view.commit_status = Some(Err(format!("Commit failed: {err}"))),
+                Err(err) => {
+                    view.commit_status = Some(CommitStatus::Failed(format!("Commit failed: {err}")))
+                }
             }
         });
         cx.notify();
@@ -844,8 +868,22 @@ impl TableView {
         )
     }
 
-    /// Edit hint and parse error while a cell is being edited.
+    /// Edit hint and parse error while a cell is being edited, or why a double-clicked
+    /// cell cannot be edited.
     fn render_edit_strip(&self) -> Option<Div> {
+        if let Some(hint) = self.edit_hint {
+            return Some(
+                div()
+                    .flex_none()
+                    .px_3()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .text_xs()
+                    .text_color(rgb(WARNING))
+                    .child(hint),
+            );
+        }
         let (_, col) = self.editing?;
         let column = self.page.as_ref()?.result.columns.get(col)?.name.clone();
         Some(
@@ -942,8 +980,9 @@ impl TableView {
             })
             .when_some(self.commit_status.clone(), |d, status| {
                 let (text, color) = match status {
-                    Ok(text) => (text, TEXT_MUTED),
-                    Err(text) => (text, ERROR),
+                    CommitStatus::Done(text) => (text, TEXT_MUTED),
+                    CommitStatus::Warning(text) => (text, WARNING),
+                    CommitStatus::Failed(text) => (text, ERROR),
                 };
                 d.child(
                     div()

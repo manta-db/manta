@@ -1,6 +1,7 @@
 use manta_app::grid::{
-    PAGE_SIZE, cell_preview, edit_block_reason, edit_text, has_next_page, next_sort, object_ref,
-    page_label, parse_cell_input, reconstruct_ddl, row_pk,
+    PAGE_SIZE, cell_preview, column_editable, edit_block_reason, edit_text, has_next_page,
+    next_sort, object_ref, page_label, parse_cell_input, reconstruct_ddl, row_pk,
+    unmatched_edits_warning,
 };
 use manta_core::connection::{AccessMode, EngineKind};
 use manta_core::driver::{
@@ -228,4 +229,24 @@ fn ddl_is_reconstructed_from_metadata() {
     );
     assert!(view.starts_with("-- "), "{view}");
     assert!(!view.contains("CREATE TABLE"), "{view}");
+}
+
+#[test]
+fn primary_key_columns_are_not_editable() {
+    let columns = events().columns;
+    assert!(!column_editable(&columns, "id"));
+    assert!(column_editable(&columns, "user_id"));
+    assert!(column_editable(&columns, "kind"));
+    // A column the schema does not know (e.g. a computed one) is not editable either.
+    assert!(!column_editable(&columns, "nope"));
+}
+
+#[test]
+fn commit_warns_when_edits_matched_no_row() {
+    assert_eq!(unmatched_edits_warning(2, 2), None);
+    assert_eq!(unmatched_edits_warning(3, 2), None);
+    assert_eq!(
+        unmatched_edits_warning(1, 2),
+        Some("1 of 2 edits matched no row — the row may have changed".into())
+    );
 }

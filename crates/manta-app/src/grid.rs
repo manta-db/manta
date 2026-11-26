@@ -118,6 +118,27 @@ pub fn edit_block_reason(object: &ObjectSchema, access: AccessMode) -> Option<&'
     }
 }
 
+/// Whether cells of `column` may be edited inline. Primary-key columns never are: every
+/// staged edit is addressed by the row's original key, so re-keying a row would make the
+/// row's other edits match nothing.
+pub fn column_editable(schema_columns: &[ColumnInfo], column: &str) -> bool {
+    schema_columns
+        .iter()
+        .any(|c| c.name == column && !c.is_primary_key)
+}
+
+/// Non-blocking warning after a commit that updated fewer rows than edits were applied
+/// (the row was deleted or re-keyed meanwhile; MySQL also does not count no-op updates).
+pub fn unmatched_edits_warning(updated: u64, edits: usize) -> Option<String> {
+    let edits = edits as u64;
+    (updated < edits).then(|| {
+        format!(
+            "{} of {edits} edits matched no row — the row may have changed",
+            edits - updated
+        )
+    })
+}
+
 /// The row's primary key as `(column, value)` pairs, using the schema's key columns located
 /// in the page's columns. `None` when a key column is missing from the page.
 pub fn row_pk(
