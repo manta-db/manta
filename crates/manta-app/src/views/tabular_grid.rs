@@ -19,7 +19,7 @@ use manta_app::grid::{
 };
 use manta_app::state::StagedEdits;
 use manta_app::ui::chrome::empty_state;
-use manta_app::ui::components::{access_pill, ghost_button};
+use manta_app::ui::components::{access_pill, ghost_button, icon_button, primary_button};
 use manta_app::ui::theme_runtime::{palette, with_alpha};
 use manta_app::ui::tokens::Palette;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
@@ -31,7 +31,7 @@ use tokio::runtime::Handle;
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::Services;
-use crate::views::data_grid::{self, column_widths};
+use crate::views::data_grid::{self, column_widths, mono_font};
 use crate::views::schema_inspector;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -509,18 +509,10 @@ impl TableView {
             })
     }
 
+    /// WHERE field, Apply, Refresh and the access pill. The field shrinks first, so the strip
+    /// fits a narrow split; paging lives in the bottom bar.
     fn render_filter_bar(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
-        let shown = self.page.as_ref().map_or(0, |p| p.result.rows.len());
-        let total = self.page.as_ref().and_then(|p| p.result.total_count);
-        let has_prev = self.offset > 0;
-        let has_next = self.page.is_some() && has_next_page(self.offset, shown, total);
-        let offset = self.offset;
-        let label = if self.page.is_some() {
-            page_label(offset, shown, total)
-        } else {
-            String::new()
-        };
         div()
             .flex()
             .flex_none()
@@ -535,63 +527,34 @@ impl TableView {
                     .px_3()
                     .py_1()
                     .child(
-                        div()
-                            .flex_1()
-                            // Keeps the field usable when the tab shares its width with a split.
-                            .min_w(px(160.))
-                            .font_family("JetBrains Mono")
-                            .child(
-                                Input::new(&self.filter_input).small().prefix(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .text_xs()
-                                        .text_color(rgb(p.muted))
-                                        .child(Icon::new(IconName::Funnel).size_3p5())
-                                        .child("WHERE"),
-                                ),
+                        div().flex_1().min_w_0().font_family(mono_font(cx)).child(
+                            Input::new(&self.filter_input).small().prefix(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(rgb(p.muted))
+                                    .child(Icon::new(IconName::Funnel).size_3p5())
+                                    .child("WHERE"),
                             ),
-                    )
-                    .child(
-                        ghost_button("filter-apply", "Apply", None).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.apply_filter(cx)),
                         ),
                     )
                     .child(
+                        ghost_button("filter-apply", "Apply", None)
+                            .flex_none()
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.apply_filter(cx)),
+                            ),
+                    )
+                    .child(
                         ghost_button("table-refresh", "Refresh", Some(IconName::RefreshCw))
+                            .flex_none()
                             .on_click(
                                 cx.listener(|this, _: &ClickEvent, _, cx| this.load_page(cx)),
                             ),
                     )
-                    .child(access_pill(self.access, cx))
-                    .child(
-                        Button::new("page-prev")
-                            .label("Prev")
-                            .small()
-                            .ghost()
-                            .disabled(!has_prev || self.loading)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.go_to_offset(offset.saturating_sub(PAGE_SIZE as u64), cx)
-                            })),
-                    )
-                    .child(div().flex_none().text_xs().text_color(rgb(p.muted)).child(
-                        if self.loading {
-                            "Loading…".to_string()
-                        } else {
-                            label
-                        },
-                    ))
-                    .child(
-                        Button::new("page-next")
-                            .label("Next")
-                            .small()
-                            .ghost()
-                            .disabled(!has_next || self.loading)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.go_to_offset(offset + shown as u64, cx)
-                            })),
-                    ),
+                    .child(access_pill(self.access, cx)),
             )
             .when_some(self.filter_error.clone(), |d, err| {
                 d.child(error_line(p, format!("Filter rejected: {err}")))
@@ -603,24 +566,40 @@ impl TableView {
 
     fn render_grid(&self, page: &Page, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
+        let schema_columns = match &self.schema {
+            Loadable::Ready(schema) => schema.columns.as_slice(),
+            _ => &[],
+        };
         let header = data_grid::header_row(
             p,
             page.result.columns.iter().enumerate().map(|(c, column)| {
                 let name = column.name.clone();
-                let indicator = match &self.sort {
-                    Some(s) if s.column == column.name => match s.direction {
-                        SortDirection::Asc => "▲",
-                        SortDirection::Desc => "▼",
-                    },
-                    _ => "",
+                // Result columns rarely carry the key flag; the table's schema does.
+                let pk = column.is_primary_key
+                    || schema_columns
+                        .iter()
+                        .any(|s| s.is_primary_key && s.name == column.name);
+                let arrow = match &self.sort {
+                    Some(s) if s.column == column.name => Some(match s.direction {
+                        SortDirection::Asc => IconName::ArrowUp,
+                        SortDirection::Desc => IconName::ArrowDown,
+                    }),
+                    _ => None,
                 };
-                data_grid::header_cell(p, c, page.widths[c], &column.name)
+                data_grid::header_cell(p, c, page.widths[c], column, pk)
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(p.hover)))
                     .on_click(
                         cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_sort(&name, cx)),
                     )
-                    .child(div().flex_none().child(indicator))
+                    .when_some(arrow, |d, arrow| {
+                        d.child(
+                            Icon::new(arrow)
+                                .size_3()
+                                .flex_none()
+                                .text_color(rgb(p.accent)),
+                        )
+                    })
             }),
         );
         let rows = uniform_list(
@@ -629,6 +608,7 @@ impl TableView {
             cx.processor(|this, range: Range<usize>, _window, cx| this.render_rows(range, cx)),
         );
         data_grid::frame(
+            cx,
             header,
             rows,
             &page.widths,
@@ -660,13 +640,18 @@ impl TableView {
                 let cells = columns.iter().enumerate().map(|(c, column)| {
                     let staged = pk.as_ref().and_then(|pk| self.staged.get(pk, &column.name));
                     let value = staged.unwrap_or(&row[c]);
-                    let cell = data_grid::body_cell(p, r * columns.len() + c, page.widths[c])
-                        .when(staged.is_some(), |d| {
-                            d.bg(with_alpha(p.staged, p.staged_bg_alpha))
-                        })
-                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    let cell = data_grid::body_cell(
+                        p,
+                        r * columns.len() + c,
+                        page.widths[c],
+                        value,
+                        staged.is_some(),
+                    )
+                    .on_click(cx.listener(
+                        move |this, event: &ClickEvent, window, cx| {
                             this.cell_clicked(r, c, event.click_count(), window, cx)
-                        }));
+                        },
+                    ));
                     if self.editing == Some((r, c)) {
                         cell.child(
                             div()
@@ -677,13 +662,11 @@ impl TableView {
                                 .child(Input::new(&self.edit_input).xsmall()),
                         )
                     } else {
-                        cell.child(data_grid::cell_value(p, value))
+                        cell.child(data_grid::cell_value(p, value, staged.is_some()))
                     }
                 });
                 Some(
-                    data_grid::body_row(p)
-                        .when(selected, |d| d.bg(rgb(p.selected)))
-                        .when(!selected, |d| d.hover(|s| s.bg(rgb(p.hover))))
+                    data_grid::body_row(p, r, selected)
                         .children(cells)
                         .into_any_element(),
                 )
@@ -700,6 +683,7 @@ impl TableView {
             Loadable::Ready(schema) => schema.columns.as_slice(),
             _ => &[],
         };
+        let mono = mono_font(cx);
         let fields = page.result.columns.iter().enumerate().map(|(c, column)| {
             let staged = pk.as_ref().and_then(|pk| self.staged.get(pk, &column.name));
             let value = staged.unwrap_or(&row[c]);
@@ -745,11 +729,19 @@ impl TableView {
                 )
                 .child(
                     div()
-                        .text_sm()
+                        .px_1()
+                        .rounded(px(4.))
+                        .font_family(mono.clone())
+                        .text_size(px(data_grid::MONO_SIZE))
                         .when(staged.is_some(), |d| {
                             d.bg(with_alpha(p.staged, p.staged_bg_alpha))
+                                .border_1()
+                                .border_color(with_alpha(p.staged, p.staged_border_alpha))
                         })
-                        .when(*value == Value::Null, |d| d.text_color(rgb(p.muted)))
+                        .when(*value == Value::Null, |d| d.italic())
+                        .when(*value == Value::Null && staged.is_none(), |d| {
+                            d.text_color(rgb(p.muted))
+                        })
                         .child(value.to_string()),
                 )
         });
@@ -840,14 +832,25 @@ impl TableView {
         )
     }
 
-    /// `N staged edits — Preview SQL | Commit | Discard`, the SQL preview, and the outcome
-    /// of the last commit.
-    fn render_bottom_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+    /// `rows X–Y of N · ms` with the paging arrows, the outcome of the last commit, and
+    /// `N staged edits` with Preview SQL / Discard / Commit; the SQL preview opens above it.
+    fn render_bottom_bar(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let n = self.staged.len();
-        if n == 0 && self.commit_status.is_none() && !self.committing {
-            return None;
-        }
+        let shown = self.page.as_ref().map_or(0, |p| p.result.rows.len());
+        let total = self.page.as_ref().and_then(|p| p.result.total_count);
+        let has_prev = self.offset > 0;
+        let has_next = self.page.is_some() && has_next_page(self.offset, shown, total);
+        let offset = self.offset;
+        let label = match &self.page {
+            _ if self.loading => "Loading…".to_string(),
+            Some(page) => format!(
+                "{} · {} ms",
+                page_label(offset, shown, total),
+                page.result.execution_time_ms
+            ),
+            None => String::new(),
+        };
         let preview = (self.show_preview && n > 0).then(|| {
             div()
                 .id("staged-preview")
@@ -857,8 +860,8 @@ impl TableView {
                 .py_2()
                 .border_t_1()
                 .border_color(rgb(p.border))
-                .font_family("monospace")
-                .text_xs()
+                .font_family(mono_font(cx))
+                .text_size(px(data_grid::MONO_SIZE))
                 .children(
                     self.staged
                         .preview_sql(self.engine, &self.object)
@@ -871,22 +874,57 @@ impl TableView {
             .items_center()
             .gap_2()
             .px_3()
-            .py_1p5()
+            .py_1()
             .border_t_1()
             .border_color(rgb(p.border))
-            .bg(rgb(p.tabbar))
-            .text_sm()
+            .text_size(px(11.))
+            .text_color(rgb(p.muted))
+            .child(div().flex_none().whitespace_nowrap().child(label))
+            .child(
+                icon_button("page-prev", IconName::ChevronLeft, "Previous page")
+                    .flex_none()
+                    .disabled(!has_prev || self.loading)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.go_to_offset(offset.saturating_sub(PAGE_SIZE as u64), cx)
+                    })),
+            )
+            .child(
+                icon_button("page-next", IconName::ChevronRight, "Next page")
+                    .flex_none()
+                    .disabled(!has_next || self.loading)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.go_to_offset(offset + shown as u64, cx)
+                    })),
+            )
+            .child(div().flex().flex_1().min_w_0().justify_end().when_some(
+                self.commit_status.clone(),
+                |d, status| {
+                    let (text, color) = match status {
+                        CommitStatus::Done(text) => (text, p.muted),
+                        CommitStatus::Warning(text) => (text, p.warning),
+                        CommitStatus::Failed(text) => (text, p.danger),
+                    };
+                    d.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(color))
+                            .child(text),
+                    )
+                },
+            ))
             .when(n > 0 || self.committing, |d| {
                 d.child(if self.committing {
-                    "Committing…".to_string()
+                    div().flex_none().child("Committing…")
                 } else {
-                    format!("{n} staged edit{} —", if n == 1 { "" } else { "s" })
+                    div()
+                        .flex_none()
+                        .text_color(rgb(p.staged_text))
+                        .child(format!("{n} staged edit{}", if n == 1 { "" } else { "s" }))
                 })
                 .child(
-                    Button::new("staged-preview-toggle")
-                        .label("Preview SQL")
-                        .small()
-                        .ghost()
+                    ghost_button("staged-preview-toggle", "Preview SQL", None)
+                        .flex_none()
                         .selected(self.show_preview)
                         .disabled(self.committing)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -895,45 +933,24 @@ impl TableView {
                         })),
                 )
                 .child(
-                    Button::new("staged-commit")
-                        .label("Commit")
-                        .small()
-                        .primary()
-                        .disabled(self.committing)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.commit(cx))),
-                )
-                .child(
-                    Button::new("staged-discard")
-                        .label("Discard")
-                        .small()
-                        .ghost()
+                    ghost_button("staged-discard", "Discard", None)
+                        .flex_none()
                         .disabled(self.committing)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.discard(cx))),
                 )
-            })
-            .when_some(self.commit_status.clone(), |d, status| {
-                let (text, color) = match status {
-                    CommitStatus::Done(text) => (text, p.muted),
-                    CommitStatus::Warning(text) => (text, p.warning),
-                    CommitStatus::Failed(text) => (text, p.danger),
-                };
-                d.child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(rgb(color))
-                        .child(text),
+                .child(
+                    primary_button("staged-commit", "Commit", None)
+                        .flex_none()
+                        .disabled(self.committing)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.commit(cx))),
                 )
             });
-        Some(
-            div()
-                .flex()
-                .flex_none()
-                .flex_col()
-                .children(preview)
-                .child(bar),
-        )
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .children(preview)
+            .child(bar)
     }
 
     fn render_data(&self, cx: &mut Context<Self>) -> Div {
@@ -961,15 +978,16 @@ impl TableView {
             .child(self.render_filter_bar(cx))
             .child(div().flex_1().min_h_0().child(body))
             .children(self.render_edit_strip(p))
-            .children(self.render_bottom_bar(cx))
+            .child(self.render_bottom_bar(cx))
     }
 
-    fn render_structure(&self, p: &Palette) -> AnyElement {
+    fn render_structure(&self, cx: &App) -> AnyElement {
+        let p = palette(cx);
         match &self.schema {
             Loadable::Loading => empty_state(p, "Loading structure…").into_any_element(),
             Loadable::Failed(err) => error_line(p, err.to_string()).into_any_element(),
             Loadable::Ready(object) => {
-                schema_inspector::render(p, self.engine, object).into_any_element()
+                schema_inspector::render(cx, self.engine, object).into_any_element()
             }
         }
     }
@@ -980,7 +998,7 @@ impl Render for TableView {
         let p = palette(cx);
         let body = match self.mode {
             Mode::Data => self.render_data(cx).into_any_element(),
-            Mode::Structure => self.render_structure(p),
+            Mode::Structure => self.render_structure(cx),
         };
         div()
             .size_full()

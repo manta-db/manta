@@ -36,11 +36,9 @@ impl Render for ResultGrid {
         }
         let header = data_grid::header_row(
             p,
-            self.result
-                .columns
-                .iter()
-                .enumerate()
-                .map(|(c, column)| data_grid::header_cell(p, c, self.widths[c], &column.name)),
+            self.result.columns.iter().enumerate().map(|(c, column)| {
+                data_grid::header_cell(p, c, self.widths[c], column, column.is_primary_key)
+            }),
         );
         let rows = uniform_list(
             "result-rows",
@@ -50,6 +48,7 @@ impl Render for ResultGrid {
             }),
         );
         data_grid::frame(
+            cx,
             header,
             rows,
             &self.widths,

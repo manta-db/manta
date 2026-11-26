@@ -37,8 +37,9 @@ fn text_pairs_meet_aa() {
                 assert!(r >= 4.5, "{name} {fg_name} on {s:06x}: {r}");
             }
         }
-        // Staged cells: normal text on the accent tint over panel and zebra rows.
-        for s in [p.panel, p.zebra] {
+        // Staged cells: normal text on the accent tint over every row fill (plain, zebra,
+        // hovered, selected) and over the row-detail panel (`sidebar`).
+        for s in [p.panel, p.zebra, p.hover, p.selected, p.sidebar] {
             let tint = blend(p.staged, s, p.staged_bg_alpha);
             let r = contrast(p.text, tint);
             assert!(r >= 4.5, "{name} text on staged tint {tint:06x}: {r}");

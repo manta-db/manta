@@ -1,7 +1,7 @@
 use manta_app::grid::{
-    PAGE_SIZE, cell_preview, column_editable, edit_block_reason, edit_text, has_next_page,
-    next_sort, object_ref, page_label, parse_cell_input, reconstruct_ddl, row_pk,
-    unmatched_edits_warning,
+    CellKind, PAGE_SIZE, cell_preview, cell_style_kind, column_editable, edit_block_reason,
+    edit_text, has_next_page, next_sort, object_ref, page_label, parse_cell_input, reconstruct_ddl,
+    row_is_zebra, row_pk, unmatched_edits_warning,
 };
 use manta_core::connection::{AccessMode, EngineKind};
 use manta_core::driver::{
@@ -249,4 +249,37 @@ fn commit_warns_when_edits_matched_no_row() {
         unmatched_edits_warning(1, 2),
         Some("1 of 2 edits matched no row — the row may have changed".into())
     );
+}
+
+#[test]
+fn cell_kinds() {
+    assert_eq!(cell_style_kind(&Value::Null, false), CellKind::Null);
+    assert_eq!(cell_style_kind(&Value::Int(7), false), CellKind::Number);
+    assert_eq!(cell_style_kind(&Value::Float(1.5), false), CellKind::Number);
+    assert_eq!(
+        cell_style_kind(&Value::Text("x".into()), false),
+        CellKind::Text
+    );
+    assert_eq!(cell_style_kind(&Value::Bool(true), false), CellKind::Text);
+    assert_eq!(
+        cell_style_kind(&Value::Bytes(vec![1]), false),
+        CellKind::Text
+    );
+    // A staged edit wins over every value kind.
+    for value in [
+        Value::Null,
+        Value::Int(7),
+        Value::Float(1.5),
+        Value::Text("x".into()),
+    ] {
+        assert_eq!(cell_style_kind(&value, true), CellKind::Staged, "{value:?}");
+    }
+}
+
+#[test]
+fn zebra_rows() {
+    assert!(!row_is_zebra(0));
+    assert!(row_is_zebra(1));
+    assert!(!row_is_zebra(2));
+    assert!(row_is_zebra(99_999));
 }

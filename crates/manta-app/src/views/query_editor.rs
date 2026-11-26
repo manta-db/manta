@@ -8,14 +8,14 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{CompletionProvider, Editor, EditorState, InputEvent, Rope};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lsp_types::{CompletionContext, CompletionItem, CompletionResponse};
 use manta_app::query::{QueryRun, completions, run_query, run_text};
 use manta_app::ui::chrome::empty_state;
+use manta_app::ui::components::{ghost_button, primary_button};
 use manta_app::ui::theme_runtime::palette;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{DriverProvider as _, QueryResult};
@@ -238,16 +238,10 @@ impl QueryView {
     fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let button = if self.running.is_some() {
-            Button::new("query-cancel")
-                .label("Cancel")
-                .small()
-                .outline()
+            ghost_button("query-cancel", "Cancel", Some(IconName::Square))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx)))
         } else {
-            Button::new("query-run")
-                .label("Run")
-                .small()
-                .primary()
+            primary_button("query-run", "Run", Some(IconName::Play))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run(cx)))
         };
         let status = match (&self.running, &self.status) {
@@ -286,13 +280,12 @@ impl QueryView {
                 empty_state(p, "No columns").into_any_element()
             }
             Some((result, widths)) => {
-                let header =
-                    data_grid::header_row(
-                        p,
-                        result.columns.iter().enumerate().map(|(c, column)| {
-                            data_grid::header_cell(p, c, widths[c], &column.name)
-                        }),
-                    );
+                let header = data_grid::header_row(
+                    p,
+                    result.columns.iter().enumerate().map(|(c, column)| {
+                        data_grid::header_cell(p, c, widths[c], column, column.is_primary_key)
+                    }),
+                );
                 let rows = uniform_list(
                     "query-rows",
                     result.rows.len(),
@@ -303,7 +296,7 @@ impl QueryView {
                         None => Vec::new(),
                     }),
                 );
-                data_grid::frame(header, rows, widths, &self.list_scroll, &self.h_scroll)
+                data_grid::frame(cx, header, rows, widths, &self.list_scroll, &self.h_scroll)
                     .into_any_element()
             }
             None => div().into_any_element(),

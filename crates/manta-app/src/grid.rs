@@ -205,6 +205,32 @@ pub fn cell_preview(value: &Value) -> String {
     out
 }
 
+/// How the grid draws a cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellKind {
+    /// Italic, muted `NULL`.
+    Null,
+    /// Right-aligned.
+    Number,
+    Text,
+    /// Holds a staged edit: accent tint and inset border, whatever the value.
+    Staged,
+}
+
+pub fn cell_style_kind(value: &Value, is_staged: bool) -> CellKind {
+    match value {
+        _ if is_staged => CellKind::Staged,
+        Value::Null => CellKind::Null,
+        Value::Int(_) | Value::Float(_) => CellKind::Number,
+        _ => CellKind::Text,
+    }
+}
+
+/// Whether row `index` gets the zebra fill (every other row, starting with the second).
+pub fn row_is_zebra(index: usize) -> bool {
+    index % 2 == 1
+}
+
 /// `CREATE TABLE` (plus its secondary indexes) rebuilt from introspected metadata. Defaults
 /// are copied verbatim; CHECK constraints, triggers and engine options are not known. Views
 /// get a comment, as their definition is not part of the metadata.
