@@ -1,15 +1,17 @@
-//! Left pane: saved connections with their environment badge.
+//! Left pane: saved connections, each with its engine badge, environment and pending
+//! approvals; the header's `+` opens the new-connection form.
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::Loadable;
 use manta_core::connection::ConnectionConfig;
 
-use manta_app::ui::chrome::{empty_state, env_label, pane_header};
+use manta_app::ui::chrome::empty_state;
+use manta_app::ui::components::{engine_badge, env_dot, icon_button, section_label};
 use manta_app::ui::theme_runtime::palette;
-use manta_app::ui::tokens::{Palette, env_color};
+use manta_app::ui::tokens::Palette;
 
 use super::Shell;
 
@@ -41,20 +43,25 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
         .bg(rgb(p.sidebar))
         .border_r_1()
         .border_color(rgb(p.border))
-        .child(pane_header(p, "CONNECTIONS"))
-        .child(div().flex_1().min_h_0().flex().flex_col().child(body))
         .child(
-            div().p_2().border_t_1().border_color(rgb(p.border)).child(
-                Button::new("new-connection")
-                    .label("+ New Connection")
-                    .small()
-                    .ghost()
-                    .w_full()
-                    .on_click(
-                        cx.listener(|this, _: &ClickEvent, window, cx| this.open_form(window, cx)),
-                    ),
-            ),
+            div()
+                .flex()
+                .items_center()
+                .pl(px(14.))
+                .pr_2()
+                .pt_1p5()
+                .pb_1()
+                .child(section_label("Connections", None, cx))
+                .child(div().flex_1())
+                .child(
+                    icon_button("new-connection", IconName::Plus, "New connection")
+                        .xsmall()
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.open_form(window, cx)
+                        })),
+                ),
         )
+        .child(div().flex_1().min_h_0().flex().flex_col().child(body))
 }
 
 fn row(
@@ -65,43 +72,27 @@ fn row(
     cx: &Context<Shell>,
 ) -> Stateful<Div> {
     let id = conn.id.clone();
-    let (label, color) = (env_label(conn.env_tag), env_color(conn.env_tag));
     div()
         .id(SharedString::from(format!("connection-{}", conn.id)))
         .flex()
         .items_center()
-        .justify_between()
         .gap_2()
-        .px_3()
+        .mx(px(6.))
+        .my(px(1.))
+        .px_2()
         .py_1p5()
+        .rounded(px(7.))
+        .text_size(px(12.))
         .cursor_pointer()
         .when(selected, |d| d.bg(rgb(p.selected)))
         .when(!selected, |d| d.hover(|s| s.bg(rgb(p.hover))))
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.select_connection(id.clone(), cx);
         }))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_sm()
-                .truncate()
-                .child(conn.name.clone()),
-        )
+        .child(engine_badge(conn.engine, px(18.), cx))
+        .child(div().flex_1().min_w_0().truncate().child(conn.name.clone()))
+        .child(env_dot(conn.env_tag, cx).flex_none())
         .when(pending_approvals > 0, |d| {
             d.child(super::worktree_pane::approval_badge(p, pending_approvals))
         })
-        .child(
-            div()
-                .flex_none()
-                .px_1p5()
-                .rounded_sm()
-                .border_1()
-                .border_color(rgb(color))
-                .text_xs()
-                // Environment colours are not AA as text on light surfaces: the
-                // coloured border carries the hue, the label stays legible.
-                .text_color(rgb(p.text))
-                .child(label),
-        )
 }

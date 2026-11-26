@@ -2,19 +2,24 @@
 //! one, its `Schemas -> Tables/Views` tree; clicking an object opens its Table tab.
 //! Everything is loaded off the UI thread.
 
-use gpui_kit::component::Sizable as _;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable, SchemaGroup, kind_heading, shows_schema_level};
 use manta_app::grid::object_ref;
-use manta_app::ui::chrome::{empty_state, pane_header};
+use manta_app::ui::brand::agent_icon;
+use manta_app::ui::chrome::empty_state;
+use manta_app::ui::components::{engine_badge, icon_button, section_label};
 use manta_app::ui::theme_runtime::palette;
 use manta_app::ui::tokens::Palette;
-use manta_core::connection::{EngineKind, WorktreeKey};
+use manta_core::agent::AgentKind;
+use manta_core::connection::{ConnectionConfig, EngineKind, WorktreeKey};
 
 use super::Shell;
 
+/// Left padding added per tree level.
 const INDENT: f32 = 12.;
 
 pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
@@ -32,7 +37,11 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
         .border_color(rgb(p.border));
     let Some(conn) = conn else {
         return pane
-            .child(pane_header(p, "DATABASES"))
+            .child(div().pl(px(14.)).pr_2().pt_2().pb_1().child(section_label(
+                "Databases",
+                None,
+                cx,
+            )))
             .child(empty_state(p, "Select a connection"));
     };
     let id = conn.id.clone();
@@ -48,6 +57,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
                 .id("worktree-list")
                 .flex_1()
                 .overflow_y_scroll()
+                .pb_2()
                 .children(dbs.iter().map(|db| {
                     let key = WorktreeKey::new(id.clone(), db.clone());
                     let selected = active == Some(&key);
@@ -55,20 +65,21 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
                     let badge = shell.state.badge_count(&key);
                     div()
                         .child(database_row(&key, selected, expanded, badge, cx))
-                        .child(live_agents(shell, &key, cx))
                         .when(expanded, |d| d.child(object_tree(shell, &key, cx)))
+                        .child(live_agents(shell, &key, cx))
                 }))
                 .into_any_element()
         }
     };
-    pane.child(header(shell, &id, conn.name.to_uppercase(), cx))
+    pane.child(header(shell, conn, cx))
         .child(div().flex_1().min_h_0().flex().flex_col().child(body))
 }
 
-/// The connection's name with `Refresh` (re-reads the active database's object tree) and
-/// `Reconnect` (drops the cached connection, including its SSH tunnel, and connects afresh).
-fn header(shell: &Shell, id: &str, title: String, cx: &Context<Shell>) -> Div {
-    let p = palette(cx);
+/// The connection's engine badge and name with `Refresh` (re-reads the active database's
+/// object tree) and `Reconnect` (drops the cached connection, including its SSH tunnel, and
+/// connects afresh).
+fn header(shell: &Shell, conn: &ConnectionConfig, cx: &Context<Shell>) -> Div {
+    let id = conn.id.as_str();
     let active = shell
         .state
         .active_worktree_key()
@@ -78,30 +89,71 @@ fn header(shell: &Shell, id: &str, title: String, cx: &Context<Shell>) -> Div {
         let id = id.to_string();
         cx.listener(move |this, _: &ClickEvent, _, cx| this.reconnect(id.clone(), cx))
     };
-    pane_header(p, title)
+    div()
         .flex()
         .items_center()
-        .gap_1()
-        .child(div().flex_1())
+        .gap_2()
+        .pl(px(14.))
+        .pr_2()
+        .pt_1p5()
+        .pb_1()
+        .child(engine_badge(conn.engine, px(18.), cx))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(conn.name.clone()),
+        )
         .when_some(active, |d, key| {
             d.child(
-                Button::new("refresh-objects")
-                    .label("Refresh")
-                    .xsmall()
-                    .ghost()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.load_objects(key.clone(), cx);
-                        cx.notify();
-                    })),
+                icon_button(
+                    "refresh-objects",
+                    IconName::RefreshCw,
+                    "Refresh tables and views",
+                )
+                .xsmall()
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.load_objects(key.clone(), cx);
+                    cx.notify();
+                })),
             )
         })
         .child(
-            Button::new(SharedString::from(format!("reconnect-{id}")))
-                .label("Reconnect")
-                .xsmall()
-                .ghost()
-                .on_click(reconnect),
+            icon_button(
+                SharedString::from(format!("reconnect-{id}")),
+                IconName::PlugZap,
+                "Reconnect",
+            )
+            .xsmall()
+            .on_click(reconnect),
         )
+}
+
+/// A rounded, hoverable tree row at `depth` (0 = database level).
+fn row(depth: usize) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .mx(px(6.))
+        .pl(px(8. + INDENT * depth as f32))
+        .pr_2()
+        .py_1()
+        .rounded(px(7.))
+        .text_size(px(12.))
+}
+
+/// `TABLES n`-style heading at `depth`.
+fn section(depth: usize, text: &str, count: usize, cx: &App) -> Div {
+    div()
+        .pl(px(14. + INDENT * depth as f32))
+        .pr_3()
+        .pt_2()
+        .pb(px(3.))
+        .child(section_label(text, Some(count), cx))
 }
 
 fn database_row(
@@ -113,13 +165,10 @@ fn database_row(
 ) -> Stateful<Div> {
     let p = palette(cx);
     let target = key.clone();
-    div()
+    row(0)
         .id(SharedString::from(format!("worktree-{}", key.as_slug())))
-        .flex()
-        .gap_1()
-        .px_3()
-        .py_1p5()
-        .text_sm()
+        .mt_1()
+        .gap_1p5()
         .cursor_pointer()
         .when(selected, |d| d.bg(rgb(p.selected)))
         .when(!selected, |d| d.hover(|s| s.bg(rgb(p.hover))))
@@ -127,16 +176,25 @@ fn database_row(
             this.select_worktree(target.clone(), cx);
         }))
         .child(
-            div()
-                .flex_none()
-                .text_color(rgb(p.muted))
-                .child(if expanded { "▾" } else { "▸" }),
+            Icon::new(if expanded {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .size(px(12.))
+            .text_color(rgb(p.muted)),
+        )
+        .child(
+            Icon::new(IconName::Database)
+                .size(px(14.))
+                .text_color(rgb(if selected { p.accent } else { p.muted })),
         )
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
+                .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD))
                 .child(key.database.clone()),
         )
         .when(pending_approvals > 0, |d| {
@@ -153,8 +211,8 @@ pub fn approval_badge(p: &Palette, count: usize) -> Div {
         .child(format!("⚠ {count}"))
 }
 
-/// The database's running agents; clicking one selects the database, shows its tab and
-/// focuses its terminal.
+/// The database's agents under an `AGENTS n` heading, each with its status; clicking one
+/// selects the database, shows its tab and focuses its terminal.
 fn live_agents(shell: &Shell, key: &WorktreeKey, cx: &Context<Shell>) -> Div {
     let p = palette(cx);
     let sessions = shell
@@ -162,55 +220,57 @@ fn live_agents(shell: &Shell, key: &WorktreeKey, cx: &Context<Shell>) -> Div {
         .worktree(key)
         .map(|wt| wt.live_agents.as_slice())
         .unwrap_or_default();
-    div().children(sessions.iter().filter_map(|session_id| {
-        let agent = shell.agents.get(session_id)?;
-        let label = shell.agent_label(session_id)?;
-        let target = session_id.clone();
-        let running = agent.exit.is_none();
-        Some(
-            div()
-                .id(SharedString::from(format!("live-agent-{session_id}")))
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .pl(px(12. + INDENT))
-                .pr_3()
-                .py_0p5()
-                .text_sm()
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(p.hover)))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.focus_agent(&target, window, cx);
-                }))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(rgb(if running { p.success } else { p.muted }))
-                        .child("●"),
-                )
-                .child(div().truncate().child(label)),
-        )
-    }))
-}
-
-fn tree_row(depth: usize, text: impl Into<SharedString>) -> Div {
+    let rows: Vec<_> = sessions
+        .iter()
+        .filter_map(|session_id| {
+            let agent = shell.agents.get(session_id)?;
+            let name = shell.agent_name(session_id)?;
+            let target = session_id.clone();
+            let running = agent.exit.is_none();
+            Some(
+                row(1)
+                    .id(SharedString::from(format!("live-agent-{session_id}")))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(p.hover)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.focus_agent(&target, window, cx);
+                    }))
+                    .child(
+                        Icon::new(agent_icon(agent.kind))
+                            .size(px(13.))
+                            .text_color(rgb(if agent.kind == AgentKind::ClaudeCode {
+                                p.accent
+                            } else {
+                                p.muted
+                            })),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(name))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.))
+                            .text_color(rgb(if running { p.success } else { p.muted }))
+                            .child(if running { "● running" } else { "exited" }),
+                    ),
+            )
+        })
+        .collect();
+    if rows.is_empty() {
+        return div();
+    }
     div()
-        .pl(px(12. + INDENT * depth as f32))
-        .pr_3()
-        .py_0p5()
-        .text_sm()
-        .truncate()
-        .child(text.into())
+        .child(section(1, "Agents", rows.len(), cx))
+        .children(rows)
 }
 
 fn object_tree(shell: &Shell, key: &WorktreeKey, cx: &Context<Shell>) -> Div {
     let p = palette(cx);
     match shell.objects.get(key) {
-        None | Some(Loadable::Loading) => tree_row(1, "Loading objects…").text_color(rgb(p.muted)),
+        None | Some(Loadable::Loading) => row(1).text_color(rgb(p.muted)).child("Loading objects…"),
         Some(Loadable::Failed(err)) => {
             let target = key.clone();
             div()
-                .pl(px(12. + INDENT))
+                .pl(px(14. + INDENT))
                 .pr_3()
                 .py_1()
                 .flex()
@@ -230,7 +290,7 @@ fn object_tree(shell: &Shell, key: &WorktreeKey, cx: &Context<Shell>) -> Div {
                 ))
         }
         Some(Loadable::Ready(groups)) if groups.is_empty() => {
-            tree_row(1, "No tables or views").text_color(rgb(p.muted))
+            row(1).text_color(rgb(p.muted)).child("No tables or views")
         }
         Some(Loadable::Ready(groups)) => {
             let engine = shell.connection(&key.connection_id).map(|c| c.engine);
@@ -244,8 +304,17 @@ fn object_tree(shell: &Shell, key: &WorktreeKey, cx: &Context<Shell>) -> Div {
     }
 }
 
-/// One schema's objects (under a schema row when `with_schema`); clicking an object opens
-/// (or shows) its Table tab.
+/// Lucide icon for an object kind: an eye for views, a table for everything else.
+fn kind_icon(kind: &str) -> IconName {
+    if kind.contains("view") {
+        IconName::Eye
+    } else {
+        IconName::Table
+    }
+}
+
+/// One schema's objects (under a schema row when `with_schema`), each kind under a
+/// `TABLES n` / `VIEWS n` heading; clicking an object opens (or shows) its Table tab.
 fn schema_group(
     key: &WorktreeKey,
     engine: Option<EngineKind>,
@@ -255,23 +324,35 @@ fn schema_group(
 ) -> Div {
     let p = palette(cx);
     let (header, depth) = match &group.schema {
-        Some(schema) if with_schema => (Some(tree_row(1, schema.clone())), 2),
+        Some(schema) if with_schema => (
+            Some(
+                row(1)
+                    .child(
+                        Icon::new(IconName::Layers)
+                            .size(px(13.))
+                            .text_color(rgb(p.muted)),
+                    )
+                    .child(div().truncate().child(schema.clone())),
+            ),
+            2,
+        ),
         _ => (None, 1),
     };
     div()
         .children(header)
         .children(group.kinds.iter().map(|kind| {
+            let icon = kind_icon(&kind.kind);
             div()
-                .child(
-                    tree_row(
-                        depth,
-                        format!("{} ({})", kind_heading(&kind.kind), kind.objects.len()),
-                    )
-                    .text_xs()
-                    .text_color(rgb(p.muted)),
-                )
+                .child(section(
+                    depth,
+                    &kind_heading(&kind.kind),
+                    kind.objects.len(),
+                    cx,
+                ))
                 .children(kind.objects.iter().map(|name| {
-                    let row = tree_row(depth + 1, name.clone());
+                    let row = row(depth)
+                        .child(Icon::new(icon).size(px(13.)).text_color(rgb(p.muted)))
+                        .child(div().flex_1().min_w_0().truncate().child(name.clone()));
                     let Some(engine) = engine else {
                         return row.into_any_element();
                     };

@@ -2,6 +2,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +27,16 @@ pub fn default_ui_prefs_path() -> Option<PathBuf> {
 }
 
 impl UiPrefs {
+    /// Collapses or reopens the Connections column.
+    pub fn toggle_connections(&mut self) {
+        self.connections_collapsed = !self.connections_collapsed;
+    }
+
+    /// Collapses or reopens the worktree (database tree) column.
+    pub fn toggle_worktree(&mut self) {
+        self.worktree_collapsed = !self.worktree_collapsed;
+    }
+
     /// Never fails: unreadable/invalid input yields defaults, and each field
     /// falls back individually.
     pub fn load(path: &Path) -> UiPrefs {
@@ -62,5 +73,28 @@ impl UiPrefs {
         f.write_all(json.as_bytes())?;
         f.sync_all()?;
         std::fs::rename(&tmp, path)
+    }
+}
+
+/// Hands prefs from the UI thread to a blocking thread: [`Self::queue`] keeps only the newest
+/// value, [`Self::flush`] writes it. Writes are serialized, so quick successive changes never
+/// share the temp file and the last change always lands last.
+#[derive(Debug, Clone, Default)]
+pub struct PrefsWriter {
+    latest: Arc<Mutex<Option<UiPrefs>>>,
+}
+
+impl PrefsWriter {
+    pub fn queue(&self, prefs: UiPrefs) {
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(prefs);
+    }
+
+    /// Writes the newest queued prefs, if any. A failed write is ignored (the prefs are a
+    /// convenience; the next change tries again).
+    pub fn flush(&self, path: &Path) {
+        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prefs) = latest.take() {
+            let _ = prefs.save(path);
+        }
     }
 }

@@ -1,4 +1,5 @@
 use manta_app::state::{SplitAxis, SplitNode, TabId, TabKind, WorkspaceState, WorktreeState};
+use manta_app::ui::prefs::UiPrefs;
 use manta_core::connection::WorktreeKey;
 
 fn agent(id: &str) -> TabKind {
@@ -230,4 +231,50 @@ fn worktree_lookup_does_not_create_state() {
         ws.worktree(&key).map(|wt| wt.live_agents.clone()),
         Some(vec!["agent-1".to_string()])
     );
+}
+
+/// Review Focus #4: collapsing and reopening the side columns changes only the UI prefs;
+/// selection, tabs, drafts and live agents of every worktree stay as they were.
+#[test]
+fn collapse_keeps_workspace_state() {
+    let db_a = WorktreeKey::new("conn-1", "db_a");
+    let db_b = WorktreeKey::new("conn-1", "db_b");
+    let mut ws = WorkspaceState::default();
+    ws.select_worktree(db_b.clone());
+    ws.worktree_mut(&db_b).open_tab(table("sessions"));
+    ws.select_worktree(db_a.clone());
+    let wt = ws.worktree_mut(&db_a);
+    wt.open_tab(table("orders"));
+    let query = wt.open_tab(TabKind::Query {
+        draft: String::new(),
+    });
+    wt.set_draft(query, "SELECT 1".into());
+    wt.split(query, SplitAxis::Horizontal, agent("agent-1"));
+    let snapshot = |ws: &WorkspaceState| {
+        (
+            ws.selected_connection().map(str::to_string),
+            ws.active_worktree_key().cloned(),
+            ws.worktree(&db_a).cloned(),
+            ws.worktree(&db_b).cloned(),
+        )
+    };
+    let before = snapshot(&ws);
+
+    let mut prefs = UiPrefs::default();
+    prefs.toggle_connections();
+    prefs.toggle_worktree();
+    assert!(prefs.connections_collapsed && prefs.worktree_collapsed);
+    assert_eq!(snapshot(&ws), before);
+    prefs.toggle_connections();
+    prefs.toggle_worktree();
+    assert_eq!(prefs, UiPrefs::default());
+
+    assert_eq!(snapshot(&ws), before);
+    let a = ws.worktree(&db_a).expect("db_a");
+    assert_eq!(a.live_agents, vec!["agent-1".to_string()]);
+    assert!(a.tabs.iter().any(|t| t.kind
+        == TabKind::Query {
+            draft: "SELECT 1".into()
+        }));
+    assert_eq!(ws.active_worktree_key(), Some(&db_a));
 }

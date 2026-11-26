@@ -8,3 +8,4 @@ pub mod query_editor;
 pub mod result_grid;
 pub mod schema_inspector;
 pub mod tabular_grid;
+pub mod title_bar;

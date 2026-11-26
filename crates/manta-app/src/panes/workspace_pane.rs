@@ -226,8 +226,7 @@ fn tab_strip(
                         .ghost()
                         .selected(shell.drawer_open)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.drawer_open = !this.drawer_open;
-                            cx.notify();
+                            this.toggle_approvals(cx);
                         })),
                 )
                 .child(

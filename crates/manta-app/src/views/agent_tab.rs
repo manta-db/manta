@@ -8,6 +8,7 @@ use gpui_kit::*;
 use manta_app::state::TabId;
 use manta_app::ui::chrome::env_label;
 use manta_app::ui::tokens::{Palette, env_color};
+use manta_core::agent::AgentKind;
 use manta_core::connection::{AccessMode, EnvTag, WorktreeKey};
 use manta_terminal::view::TerminalView;
 
@@ -29,6 +30,7 @@ pub struct AgentStatus {
 pub struct AgentTab {
     pub worktree: WorktreeKey,
     pub tab: TabId,
+    pub kind: AgentKind,
     pub agent_name: &'static str,
     /// Bridge session token; revoked when the tab closes or the agent exits. Never logged.
     pub token: String,

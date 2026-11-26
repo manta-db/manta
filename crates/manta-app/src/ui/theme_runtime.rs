@@ -60,17 +60,15 @@ pub fn with_alpha(color: u32, alpha: f32) -> Rgba {
 
 /// Applies the saved preference to the window and follows OS appearance changes
 /// while the preference is `System`. Call once, before the first view renders.
+/// Returns the prefs it loaded, so the shell need not read the file again.
 pub fn init_theme(
     prefs_path: Option<PathBuf>,
     embedded_fonts: bool,
     window: &mut Window,
     cx: &mut App,
-) {
-    let pref = prefs_path
-        .as_deref()
-        .map(UiPrefs::load)
-        .unwrap_or_default()
-        .theme;
+) -> UiPrefs {
+    let prefs = prefs_path.as_deref().map(UiPrefs::load).unwrap_or_default();
+    let pref = prefs.theme;
     cx.set_global(ThemeSettings {
         prefs_path,
         embedded_fonts,
@@ -84,6 +82,7 @@ pub fn init_theme(
             }
         })
         .detach();
+    prefs
 }
 
 /// Switches the theme, repaints every window and remembers the choice. The first

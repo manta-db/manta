@@ -5,6 +5,7 @@ mod workspace_pane;
 mod worktree_pane;
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui_kit::component::input::InputState;
@@ -17,9 +18,10 @@ use manta_app::agent::{
 use manta_app::explorer::{LoadError, Loadable, SchemaGroup, group_objects};
 use manta_app::query::completion_names;
 use manta_app::state::{SplitAxis, TabId, TabKind, WorkspaceState, notification_body, now_ms};
-use manta_app::ui::theme_runtime::palette;
+use manta_app::ui::prefs::{PrefsWriter, UiPrefs};
+use manta_app::ui::theme_runtime::{ActiveTheme, palette};
 use manta_core::agent::{AgentKind, AgentLaunchSpec};
-use manta_core::approval::{ApprovalEvent, ApprovalRecord};
+use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalState};
 use manta_core::connection::{AccessMode, ConnectionConfig, WorktreeKey};
 use manta_core::driver::DriverProvider as _;
 use manta_core::ipc::UiEvent;
@@ -36,6 +38,7 @@ use crate::views::connection_form::{ConnectionFormView, FormEvent};
 use crate::views::query_editor::{DraftChanged, QueryView};
 use crate::views::result_grid::ResultGrid;
 use crate::views::tabular_grid::TableView;
+use crate::views::title_bar;
 
 /// Size of a new agent PTY until the terminal view lays out and resizes it.
 const INITIAL_GRID: (u16, u16) = (80, 24);
@@ -83,13 +86,25 @@ pub struct Shell {
     agent_menu: AgentMenu,
     /// Why the last agent launch failed, shown above the workspace.
     agent_error: Option<String>,
+    /// Column collapse flags (the theme lives in [`ActiveTheme`]). Never part of the workspace
+    /// state: collapsing a column only hides it.
+    ui_prefs: UiPrefs,
+    /// Where `ui_prefs` is saved; `None` when there is no config directory.
+    prefs_path: Option<PathBuf>,
+    prefs_writer: PrefsWriter,
     services: Services,
     /// Bridge event forwarding and the once-a-second card refresh.
     _tasks: Vec<Task<()>>,
 }
 
 impl Shell {
-    pub fn new(mut services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        mut services: Services,
+        ui_prefs: UiPrefs,
+        prefs_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let custom = cx.new(|cx| InputState::new(window, cx).placeholder("aider --model sonnet"));
         let ui_events = services
             .bridge
@@ -118,6 +133,9 @@ impl Shell {
                 detected: Vec::new(),
             },
             agent_error: None,
+            ui_prefs,
+            prefs_path,
+            prefs_writer: PrefsWriter::default(),
             services,
             _tasks: Vec::new(),
         };
@@ -328,6 +346,12 @@ impl Shell {
     /// The agent's label, numbered among the same-kind agents of its worktree
     /// (`Claude Code 2`), with its exit status once it exited.
     fn agent_label(&self, session_id: &str) -> Option<String> {
+        let name = self.agent_name(session_id)?;
+        Some(self.agents.get(session_id)?.label(&name))
+    }
+
+    /// The agent's name, numbered among the same-kind agents of its worktree (`Claude Code 2`).
+    fn agent_name(&self, session_id: &str) -> Option<String> {
         let agent = self.agents.get(session_id)?;
         let sessions = self
             .state
@@ -344,7 +368,7 @@ impl Shell {
             .zip(numbered_agent_labels(&names))
             .find_map(|((s, _), label)| (*s == session_id).then_some(label))
             .unwrap_or_else(|| agent.agent_name.to_string());
-        Some(agent.label(&name))
+        Some(name)
     }
 
     fn connection(&self, id: &str) -> Option<&ConnectionConfig> {
@@ -651,6 +675,7 @@ impl Shell {
             AgentTab {
                 worktree: key,
                 tab,
+                kind: request.kind,
                 agent_name,
                 token,
                 terminal,
@@ -840,6 +865,55 @@ impl Shell {
         self.activate_tab(&key, tab, window, cx);
     }
 
+    /// Collapses or reopens the Connections column; saved off the UI thread.
+    pub(crate) fn toggle_connections(&mut self, cx: &mut Context<Self>) {
+        self.ui_prefs.toggle_connections();
+        self.save_ui_prefs(cx);
+        cx.notify();
+    }
+
+    /// Collapses or reopens the worktree (database tree) column; saved off the UI thread.
+    pub(crate) fn toggle_worktree(&mut self, cx: &mut Context<Self>) {
+        self.ui_prefs.toggle_worktree();
+        self.save_ui_prefs(cx);
+        cx.notify();
+    }
+
+    /// Writes the prefs on the tokio runtime's blocking pool, with the theme currently in
+    /// use. A failed write is ignored.
+    fn save_ui_prefs(&self, cx: &App) {
+        let Some(path) = self.prefs_path.clone() else {
+            return;
+        };
+        let mut prefs = self.ui_prefs;
+        if let Some(active) = cx.try_global::<ActiveTheme>() {
+            prefs.theme = active.pref;
+        }
+        self.prefs_writer.queue(prefs);
+        let writer = self.prefs_writer.clone();
+        self.services
+            .runtime
+            .spawn_blocking(move || writer.flush(&path));
+    }
+
+    /// Opens the command palette (Ctrl+K). The palette does not exist yet, so this does
+    /// nothing for now.
+    pub(crate) fn open_palette(&mut self, _cx: &mut Context<Self>) {}
+
+    /// Shows or hides the approval drawer of the active worktree.
+    pub(crate) fn toggle_approvals(&mut self, cx: &mut Context<Self>) {
+        self.drawer_open = !self.drawer_open;
+        cx.notify();
+    }
+
+    /// Approvals waiting for a decision, across every worktree.
+    fn pending_approvals(&self) -> usize {
+        self.state
+            .all_cards()
+            .filter(|r| r.state == ApprovalState::Pending)
+            .count()
+    }
+
     fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.form.is_some() {
             return;
@@ -872,12 +946,24 @@ impl Render for Shell {
             Some((form, _)) => form.clone().into_any_element(),
             None => workspace_pane::render(self, cx).into_any_element(),
         };
+        let UiPrefs {
+            connections_collapsed,
+            worktree_collapsed,
+            ..
+        } = self.ui_prefs;
+        let pending = self.pending_approvals();
         div()
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(p.bg))
             .text_color(rgb(p.text))
+            .child(title_bar::render(
+                connections_collapsed,
+                worktree_collapsed,
+                pending,
+                cx,
+            ))
             .when_some(bridge_error, |d, err| {
                 d.child(
                     div()
@@ -892,18 +978,29 @@ impl Render for Shell {
             })
             .child(
                 div().flex_1().min_h_0().child(
+                    // A collapsed column renders nothing; the group keeps its width for when
+                    // it reopens. `fixed` hands the freed space to the workspace only.
                     h_resizable("manta-panes")
                         .child(
                             resizable_panel()
                                 .size(px(220.))
                                 .size_range(px(160.)..px(420.))
-                                .child(connections_pane::render(self, cx)),
+                                .fixed()
+                                .visible(!connections_collapsed)
+                                .children(
+                                    (!connections_collapsed)
+                                        .then(|| connections_pane::render(self, cx)),
+                                ),
                         )
                         .child(
                             resizable_panel()
                                 .size(px(240.))
                                 .size_range(px(160.)..px(420.))
-                                .child(worktree_pane::render(self, cx)),
+                                .fixed()
+                                .visible(!worktree_collapsed)
+                                .children(
+                                    (!worktree_collapsed).then(|| worktree_pane::render(self, cx)),
+                                ),
                         )
                         .child(resizable_panel().child(center)),
                 ),

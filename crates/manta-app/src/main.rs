@@ -144,8 +144,9 @@ fn main() {
                 }
             };
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                init_theme(default_ui_prefs_path(), embedded_fonts, window, cx);
-                cx.new(|cx| panes::Shell::new(services, window, cx))
+                let prefs_path = default_ui_prefs_path();
+                let prefs = init_theme(prefs_path.clone(), embedded_fonts, window, cx);
+                cx.new(|cx| panes::Shell::new(services, prefs, prefs_path, window, cx))
             })
             .expect("failed to open the main window");
             cx.activate(true);
