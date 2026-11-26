@@ -5,7 +5,8 @@ edition = "2024"
 
 [dependencies]
 dirs = "6"
-gpui-kit = { workspace = true }
+gpui-kit = { workspace = true, features = ["tree-sitter-sql"] }
+lsp-types = "0.97.0"
 manta-bridge = { path = "../manta-bridge" }
 manta-core = { path = "../manta-core" }
 manta-drivers = { path = "../manta-drivers" }

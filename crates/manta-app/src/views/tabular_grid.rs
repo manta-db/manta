@@ -8,14 +8,13 @@ use std::sync::Arc;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
-use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::{Disableable as _, Selectable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
 use manta_app::grid::{
-    PAGE_SIZE, cell_preview, check_filter, column_editable, edit_block_reason, edit_text,
-    has_next_page, next_sort, page_label, parse_cell_input, row_pk, unmatched_edits_warning,
+    PAGE_SIZE, check_filter, column_editable, edit_block_reason, edit_text, has_next_page,
+    next_sort, page_label, parse_cell_input, row_pk, unmatched_edits_warning,
 };
 use manta_app::state::StagedEdits;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
@@ -31,15 +30,8 @@ use crate::theme::{
     BORDER, CANVAS, ERROR, ROW_HOVER, ROW_SELECTED, SIDEBAR, STAGED, TEXT_MUTED, WARNING,
     empty_state,
 };
+use crate::views::data_grid::{self, column_widths};
 use crate::views::schema_inspector;
-
-const ROW_HEIGHT: f32 = 28.;
-const MIN_COL_WIDTH: f32 = 70.;
-const MAX_COL_WIDTH: f32 = 320.;
-/// Approximate width of one character of grid text, for sizing columns.
-const CHAR_WIDTH: f32 = 7.5;
-/// Rows sampled when sizing columns.
-const WIDTH_SAMPLE: usize = 50;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -600,15 +592,8 @@ impl TableView {
     }
 
     fn render_grid(&self, page: &Page, cx: &mut Context<Self>) -> AnyElement {
-        let total_width: Pixels = page.widths.iter().copied().sum();
-        let header = div()
-            .flex()
-            .flex_none()
-            .h(px(ROW_HEIGHT))
-            .bg(rgb(SIDEBAR))
-            .border_b_1()
-            .border_color(rgb(BORDER))
-            .children(page.result.columns.iter().enumerate().map(|(c, column)| {
+        let header =
+            data_grid::header_row(page.result.columns.iter().enumerate().map(|(c, column)| {
                 let name = column.name.clone();
                 let indicator = match &self.sort {
                     Some(s) if s.column == column.name => match s.direction {
@@ -617,80 +602,28 @@ impl TableView {
                     },
                     _ => "",
                 };
-                div()
-                    .id(("grid-th", c))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_1()
-                    .w(page.widths[c])
-                    .h_full()
-                    .px_2()
-                    .border_r_1()
-                    .border_color(rgb(BORDER))
-                    .text_xs()
-                    .text_color(rgb(TEXT_MUTED))
+                data_grid::header_cell(c, page.widths[c], &column.name)
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(ROW_HOVER)))
                     .on_click(
                         cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_sort(&name, cx)),
                     )
-                    .child(div().min_w_0().truncate().child(column.name.clone()))
                     .child(div().flex_none().child(indicator))
             }));
         let rows = uniform_list(
             "grid-rows",
             page.result.rows.len(),
             cx.processor(|this, range: Range<usize>, _window, cx| this.render_rows(range, cx)),
+        );
+        data_grid::frame(
+            header,
+            rows,
+            &page.widths,
+            &self.list_scroll,
+            &self.h_scroll,
         )
-        .flex_1()
-        .track_scroll(&self.list_scroll)
-        .map(|mut list| {
-            // A sideways gesture scrolls the grid horizontally, not the rows.
-            list.style().restrict_scroll_to_axis = Some(true);
-            list
-        });
-        div()
-            .relative()
-            .size_full()
-            .when(self.loading, |d| d.opacity(0.6))
-            .child(
-                div()
-                    .id("grid-scroll-x")
-                    .size_full()
-                    .overflow_x_scroll()
-                    .restrict_scroll_to_axis()
-                    .track_scroll(&self.h_scroll)
-                    .child(
-                        div()
-                            .h_full()
-                            .min_w_full()
-                            .w(total_width)
-                            .flex()
-                            .flex_col()
-                            .child(header)
-                            .child(rows),
-                    ),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(ROW_HEIGHT))
-                    .right_0()
-                    .bottom_0()
-                    .w(Scrollbar::width())
-                    .child(Scrollbar::vertical(&self.list_scroll).viewport_from_layout()),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .h(Scrollbar::width())
-                    .child(Scrollbar::horizontal(&self.h_scroll).viewport_from_layout()),
-            )
-            .into_any_element()
+        .when(self.loading, |d| d.opacity(0.6))
+        .into_any_element()
     }
 
     /// Builds only the rows in `range` (the visible ones).
@@ -713,16 +646,7 @@ impl TableView {
                 let cells = columns.iter().enumerate().map(|(c, column)| {
                     let staged = pk.as_ref().and_then(|pk| self.staged.get(pk, &column.name));
                     let value = staged.unwrap_or(&row[c]);
-                    let cell = div()
-                        .id(("grid-cell", r * columns.len() + c))
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .w(page.widths[c])
-                        .h_full()
-                        .px_2()
-                        .border_r_1()
-                        .border_color(rgb(BORDER))
+                    let cell = data_grid::body_cell(r * columns.len() + c, page.widths[c])
                         .when(staged.is_some(), |d| d.bg(rgb(STAGED)))
                         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                             this.cell_clicked(r, c, event.click_count(), window, cx)
@@ -737,22 +661,11 @@ impl TableView {
                                 .child(Input::new(&self.edit_input).xsmall()),
                         )
                     } else {
-                        cell.child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .when(*value == Value::Null, |d| d.text_color(rgb(TEXT_MUTED)))
-                                .child(cell_preview(value)),
-                        )
+                        cell.child(data_grid::cell_value(value))
                     }
                 });
                 Some(
-                    div()
-                        .flex()
-                        .h(px(ROW_HEIGHT))
-                        .text_sm()
-                        .border_b_1()
-                        .border_color(rgb(BORDER))
+                    data_grid::body_row()
                         .when(selected, |d| d.bg(rgb(ROW_SELECTED)))
                         .when(!selected, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
                         .children(cells)
@@ -1064,26 +977,4 @@ fn error_line(text: impl Into<SharedString>) -> Div {
         .text_xs()
         .text_color(rgb(ERROR))
         .child(text.into())
-}
-
-/// Column widths fitted to the header and a sample of the page's cells.
-fn column_widths(result: &QueryResult) -> Vec<Pixels> {
-    result
-        .columns
-        .iter()
-        .enumerate()
-        .map(|(c, column)| {
-            let content = result
-                .rows
-                .iter()
-                .take(WIDTH_SAMPLE)
-                .filter_map(|row| row.get(c))
-                .map(|v| cell_preview(v).chars().count())
-                .max()
-                .unwrap_or(0);
-            // The header also holds the sort indicator.
-            let chars = content.max(column.name.chars().count() + 2) as f32;
-            px((chars * CHAR_WIDTH + 16.).clamp(MIN_COL_WIDTH, MAX_COL_WIDTH))
-        })
-        .collect()
 }

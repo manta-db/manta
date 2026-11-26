@@ -12,6 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::agent::{AgentLaunchRequest, launch_agent, manta_cli_present};
 use manta_app::explorer::{LoadError, Loadable, SchemaGroup, group_objects};
+use manta_app::query::completion_names;
 use manta_app::state::{SplitAxis, TabId, TabKind, WorkspaceState};
 use manta_core::agent::{AgentKind, AgentLaunchSpec};
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
@@ -24,6 +25,7 @@ use crate::Services;
 use crate::theme::{BORDER, CANVAS, ERROR, TEXT};
 use crate::views::agent_tab::{AgentStatus, AgentTab};
 use crate::views::connection_form::{ConnectionFormView, FormEvent};
+use crate::views::query_editor::{DraftChanged, QueryView};
 use crate::views::tabular_grid::TableView;
 
 /// Size of a new agent PTY until the terminal view lays out and resizes it.
@@ -48,6 +50,8 @@ pub struct Shell {
     databases: HashMap<String, Loadable<Vec<String>>>,
     /// Object tree per database, loaded when the database is selected.
     objects: HashMap<WorktreeKey, Loadable<Vec<SchemaGroup>>>,
+    /// Table and column names per database, from the same load, for Query-tab completion.
+    completion_names: HashMap<WorktreeKey, Vec<String>>,
     /// Databases whose object tree the user folded.
     collapsed: HashSet<WorktreeKey>,
     /// The open "new connection" form, shown in place of the workspace.
@@ -57,6 +61,8 @@ pub struct Shell {
     agents: HashMap<String, AgentTab>,
     /// Views of Table and Schema tabs. Tab ids are only unique per worktree.
     tables: HashMap<(WorktreeKey, TabId), Entity<TableView>>,
+    /// Views of Query tabs, with the subscription that stores their drafts.
+    queries: HashMap<(WorktreeKey, TabId), (Entity<QueryView>, Subscription)>,
     agent_menu: AgentMenu,
     /// Why the last agent launch failed, shown above the workspace.
     agent_error: Option<String>,
@@ -71,10 +77,12 @@ impl Shell {
             connections: Loadable::Loading,
             databases: HashMap::new(),
             objects: HashMap::new(),
+            completion_names: HashMap::new(),
             collapsed: HashSet::new(),
             form: None,
             agents: HashMap::new(),
             tables: HashMap::new(),
+            queries: HashMap::new(),
             agent_menu: AgentMenu {
                 open: false,
                 split: false,
@@ -175,11 +183,29 @@ impl Shell {
         let job = self.services.runtime.spawn(async move {
             let driver = manager.driver(&conn).await?;
             let summary = driver.get_schema(&db, None).await?;
-            Ok::<_, LoadError>(group_objects(&summary.objects))
+            Ok::<_, LoadError>((
+                group_objects(&summary.objects),
+                completion_names(&summary.objects),
+            ))
         });
-        Self::on_done(cx, job, move |shell, result, _| {
+        Self::on_done(cx, job, move |shell, result, cx| {
+            let result = result.map(|(groups, names)| {
+                shell.set_completion_names(&key, names, cx);
+                groups
+            });
             shell.objects.insert(key, result.into());
         });
+    }
+
+    /// Caches `key`'s table and column names and hands them to its open Query tabs.
+    fn set_completion_names(&mut self, key: &WorktreeKey, names: Vec<String>, cx: &mut App) {
+        for ((k, _), (view, _)) in &self.queries {
+            if k == key {
+                let names = names.clone();
+                view.update(cx, |view, _| view.set_names(names));
+            }
+        }
+        self.completion_names.insert(key.clone(), names);
     }
 
     /// Records the presented SSH host key in Manta's trust store, then reconnects.
@@ -441,10 +467,67 @@ impl Shell {
         }
     }
 
+    /// Opens an empty Query tab in the active database.
+    fn open_query(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.state.active_worktree_key().cloned() else {
+            return;
+        };
+        self.state.worktree_mut(&key).open_tab(TabKind::Query {
+            draft: String::new(),
+        });
+        cx.notify();
+    }
+
+    /// Creates the views of the active worktree's Query tabs that have none yet, seeded with
+    /// the tab's draft. Every edit is written back as the draft.
+    fn ensure_query_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.state.active_worktree_key().cloned() else {
+            return;
+        };
+        let (Some(conn), Some(worktree)) = (
+            self.connection(&key.connection_id).cloned(),
+            self.state.worktree(&key),
+        ) else {
+            return;
+        };
+        let missing: Vec<(TabId, String)> = worktree
+            .tabs
+            .iter()
+            .filter_map(|t| match &t.kind {
+                TabKind::Query { draft } => Some((t.id, draft.clone())),
+                _ => None,
+            })
+            .filter(|(id, _)| !self.queries.contains_key(&(key.clone(), *id)))
+            .collect();
+        for (id, draft) in missing {
+            let names = self.completion_names.get(&key).cloned().unwrap_or_default();
+            let view = cx.new(|cx| {
+                QueryView::new(
+                    key.clone(),
+                    &conn,
+                    &draft,
+                    names,
+                    &self.services,
+                    window,
+                    cx,
+                )
+            });
+            let target = key.clone();
+            let drafts = cx.subscribe(&view, move |shell, _, event: &DraftChanged, _| {
+                shell
+                    .state
+                    .worktree_mut(&target)
+                    .set_draft(id, event.0.clone());
+            });
+            self.queries.insert((key.clone(), id), (view, drafts));
+        }
+    }
+
     /// Closes a tab of `key`. For an agent tab, revokes its token, then drops the PTY.
     fn close_tab(&mut self, key: &WorktreeKey, tab: TabId, cx: &mut Context<Self>) {
-        // Dropping a table view cancels its running page fetch.
+        // Dropping a table or query view cancels its running fetch or query.
         self.tables.remove(&(key.clone(), tab));
+        self.queries.remove(&(key.clone(), tab));
         if let Some(session_id) = self.state.worktree_mut(key).close_tab(tab)
             && let Some(agent) = self.agents.remove(&session_id)
         {
@@ -510,6 +593,7 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_table_views(window, cx);
+        self.ensure_query_views(window, cx);
         let bridge_error = self.services.bridge.as_ref().err().cloned();
         let center = match &self.form {
             Some((form, _)) => form.clone().into_any_element(),

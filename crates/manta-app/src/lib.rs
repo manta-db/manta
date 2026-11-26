@@ -4,4 +4,5 @@ pub mod agent;
 pub mod explorer;
 pub mod form;
 pub mod grid;
+pub mod query;
 pub mod state;

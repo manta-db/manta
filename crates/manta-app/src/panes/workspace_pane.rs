@@ -1,6 +1,7 @@
-//! Center pane: the active worktree's tab strip with the `+ AI Agent` dropdown, and its panes
-//! laid out by the split tree. Agent tabs host a terminal, Table and Schema tabs a
-//! [`TableView`](crate::views::tabular_grid::TableView); Query tabs arrive later.
+//! Center pane: the active worktree's tab strip with the `+ Query` button and the `+ AI Agent`
+//! dropdown, and its panes laid out by the split tree. Agent tabs host a terminal, Table and
+//! Schema tabs a [`TableView`](crate::views::tabular_grid::TableView), Query tabs a
+//! [`QueryView`](crate::views::query_editor::QueryView).
 
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -47,7 +48,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
                 div()
                     .text_sm()
                     .text_color(rgb(TEXT_MUTED))
-                    .child("No open tabs — open a table from the tree or start + AI Agent"),
+                    .child("No open tabs — open a table from the tree, + Query or + AI Agent"),
             )
             .into_any_element()
     } else {
@@ -141,7 +142,22 @@ fn tab_strip(
                 .overflow_x_scroll()
                 .children(tabs),
         )
-        .child(div().flex_none().px_2().child(agent_menu(shell, cx)))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .child(
+                    Button::new("add-query")
+                        .label("+ Query")
+                        .small()
+                        .ghost()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_query(cx))),
+                )
+                .child(agent_menu(shell, cx)),
+        )
 }
 
 /// `+ AI Agent`: detected Claude Code / Codex, a custom command, and tab-or-split.
@@ -274,6 +290,10 @@ fn pane(
                 None => empty_state("Loading…").into_any_element(),
             }
         }
+        TabKind::Query { .. } => match shell.queries.get(&(key.clone(), id)) {
+            Some((view, _)) => view.clone().into_any_element(),
+            None => empty_state("Loading…").into_any_element(),
+        },
         _ => empty_state(format!(
             "{} — this tab type is not available yet",
             tab.title
