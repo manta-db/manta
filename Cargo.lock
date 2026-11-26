@@ -4605,6 +4605,7 @@ dependencies = [
  "manta-bridge",
  "manta-core",
  "manta-drivers",
+ "serde_json",
  "tempfile",
  "tokio",
 ]

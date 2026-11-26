@@ -1,22 +1,19 @@
-//! Middle pane: the worktrees (databases) of the selected connection.
+//! Middle pane: the databases (worktrees) of the selected connection and, under the active
+//! one, its `Schemas -> Tables/Views` tree. Everything is loaded off the UI thread.
 
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_core::connection::{ConnectionConfig, EngineKind, WorktreeKey};
+use manta_app::explorer::{LoadError, Loadable, SchemaGroup, kind_heading};
+use manta_core::connection::WorktreeKey;
 
 use super::Shell;
-use crate::theme::{BORDER, ROW_HOVER, ROW_SELECTED, SIDEBAR, empty_state, pane_header};
+use crate::theme::{
+    BORDER, ERROR, ROW_HOVER, ROW_SELECTED, SIDEBAR, TEXT_MUTED, WARNING, empty_state, pane_header,
+};
 
-/// Placeholder until Task 14 lists databases from the server: the connection's default
-/// database, `main` for SQLite, otherwise `(no database)`.
-fn databases(conn: &ConnectionConfig) -> Vec<String> {
-    let db = match (&conn.default_database, conn.engine) {
-        (Some(db), _) => db.clone(),
-        (None, EngineKind::Sqlite) => "main".into(),
-        (None, _) => "(no database)".into(),
-    };
-    vec![db]
-}
+const INDENT: f32 = 12.;
 
 pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
     let conn = shell
@@ -35,29 +32,226 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
             .child(pane_header("DATABASES"))
             .child(empty_state("Select a connection"));
     };
-    let active = shell.state.active_worktree_key();
-    pane.child(pane_header(conn.name.to_uppercase())).child(
-        div()
-            .id("worktree-list")
-            .flex_1()
-            .overflow_y_scroll()
-            .children(databases(conn).into_iter().map(|db| {
-                let key = WorktreeKey::new(conn.id.clone(), db.clone());
-                let selected = active == Some(&key);
-                div()
-                    .id(SharedString::from(format!("worktree-{}", key.as_slug())))
-                    .px_3()
-                    .py_1p5()
-                    .text_sm()
-                    .truncate()
-                    .cursor_pointer()
-                    .when(selected, |d| d.bg(rgb(ROW_SELECTED)))
-                    .when(!selected, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.state.select_worktree(key.clone());
+    let id = conn.id.clone();
+    let body = match shell.databases.get(&id) {
+        None | Some(Loadable::Loading) => empty_state("Loading databases…").into_any_element(),
+        Some(Loadable::Failed(err)) => database_error(&id, err, cx).into_any_element(),
+        Some(Loadable::Ready(dbs)) if dbs.is_empty() => {
+            empty_state("No databases").into_any_element()
+        }
+        Some(Loadable::Ready(dbs)) => {
+            let active = shell.state.active_worktree_key();
+            div()
+                .id("worktree-list")
+                .flex_1()
+                .overflow_y_scroll()
+                .children(dbs.iter().map(|db| {
+                    let key = WorktreeKey::new(id.clone(), db.clone());
+                    let selected = active == Some(&key);
+                    let expanded = selected && !shell.collapsed.contains(&key);
+                    div()
+                        .child(database_row(&key, selected, expanded, cx))
+                        .when(expanded, |d| d.child(object_tree(shell, &key, cx)))
+                }))
+                .into_any_element()
+        }
+    };
+    pane.child(pane_header(conn.name.to_uppercase()))
+        .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+}
+
+fn database_row(
+    key: &WorktreeKey,
+    selected: bool,
+    expanded: bool,
+    cx: &Context<Shell>,
+) -> Stateful<Div> {
+    let target = key.clone();
+    div()
+        .id(SharedString::from(format!("worktree-{}", key.as_slug())))
+        .flex()
+        .gap_1()
+        .px_3()
+        .py_1p5()
+        .text_sm()
+        .cursor_pointer()
+        .when(selected, |d| d.bg(rgb(ROW_SELECTED)))
+        .when(!selected, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.select_worktree(target.clone(), cx);
+        }))
+        .child(
+            div()
+                .flex_none()
+                .text_color(rgb(TEXT_MUTED))
+                .child(if expanded { "▾" } else { "▸" }),
+        )
+        .child(div().truncate().child(key.database.clone()))
+}
+
+fn tree_row(depth: usize, text: impl Into<SharedString>) -> Div {
+    div()
+        .pl(px(12. + INDENT * depth as f32))
+        .pr_3()
+        .py_0p5()
+        .text_sm()
+        .truncate()
+        .child(text.into())
+}
+
+fn object_tree(shell: &Shell, key: &WorktreeKey, cx: &Context<Shell>) -> Div {
+    match shell.objects.get(key) {
+        None | Some(Loadable::Loading) => {
+            tree_row(1, "Loading objects…").text_color(rgb(TEXT_MUTED))
+        }
+        Some(Loadable::Failed(err)) => {
+            let target = key.clone();
+            div()
+                .pl(px(12. + INDENT))
+                .pr_3()
+                .py_1()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(ERROR))
+                        .child(err.to_string()),
+                )
+                .child(retry_button(
+                    format!("retry-objects-{}", key.as_slug()),
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.load_objects(target.clone(), cx);
                         cx.notify();
-                    }))
-                    .child(db)
-            })),
-    )
+                    }),
+                ))
+        }
+        Some(Loadable::Ready(groups)) if groups.is_empty() => {
+            tree_row(1, "No tables or views").text_color(rgb(TEXT_MUTED))
+        }
+        Some(Loadable::Ready(groups)) => div().children(groups.iter().map(schema_group)),
+    }
+}
+
+fn schema_group(group: &SchemaGroup) -> Div {
+    let (header, depth) = match &group.schema {
+        Some(schema) => (Some(tree_row(1, schema.clone())), 2),
+        None => (None, 1),
+    };
+    div()
+        .children(header)
+        .children(group.kinds.iter().map(|kind| {
+            div()
+                .child(
+                    tree_row(
+                        depth,
+                        format!("{} ({})", kind_heading(&kind.kind), kind.objects.len()),
+                    )
+                    .text_xs()
+                    .text_color(rgb(TEXT_MUTED)),
+                )
+                .children(
+                    kind.objects
+                        .iter()
+                        .map(|name| tree_row(depth + 1, name.clone())),
+                )
+        }))
+}
+
+fn retry_button(
+    id: String,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
+    Button::new(SharedString::from(id))
+        .label("Retry")
+        .small()
+        .outline()
+        .on_click(on_click)
+}
+
+/// Inline error for a failed database list, with the SSH host-key prompt when applicable.
+fn database_error(id: &str, err: &LoadError, cx: &Context<Shell>) -> Div {
+    let box_ = div().px_3().py_3().flex().flex_col().gap_2().text_xs();
+    let retry = {
+        let id = id.to_string();
+        retry_button(
+            format!("retry-databases-{id}"),
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.load_databases(id.clone(), cx);
+                cx.notify();
+            }),
+        )
+    };
+    match err {
+        LoadError::HostKeyUnknown {
+            host,
+            port,
+            fingerprint,
+            public_key_openssh,
+        } => {
+            let trust = {
+                let (id, host, key) = (id.to_string(), host.clone(), public_key_openssh.clone());
+                let port = *port;
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.trust_host_key(id.clone(), host.clone(), port, key.clone(), cx)
+                })
+            };
+            let cancel = {
+                let id = id.to_string();
+                cx.listener(move |this, _: &ClickEvent, _, cx| this.cancel_host_key(id.clone(), cx))
+            };
+            box_.child(
+                div()
+                    .text_sm()
+                    .child(format!("First connection to SSH host {host}:{port}")),
+            )
+            .child(
+                div()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("Its host key is not known yet. Check that this fingerprint matches the server before trusting it:"),
+            )
+            .child(div().font_family("monospace").child(fingerprint.clone()))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("trust-host-key")
+                            .label("Trust and connect")
+                            .small()
+                            .primary()
+                            .on_click(trust),
+                    )
+                    .child(
+                        Button::new("cancel-host-key")
+                            .label("Cancel")
+                            .small()
+                            .ghost()
+                            .on_click(cancel),
+                    ),
+            )
+        }
+        LoadError::HostKeyMismatch {
+            host,
+            port,
+            fingerprint,
+        } => box_
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(WARNING))
+                    .child(format!("SSH host key changed for {host}:{port}")),
+            )
+            .child(div().text_color(rgb(TEXT_MUTED)).child(
+                "The server's host key does not match the one on record. This can happen after \
+                 a server reinstall or when a host has several keys — verify the fingerprint \
+                 with your administrator.",
+            ))
+            .child(div().font_family("monospace").child(fingerprint.clone()))
+            .child(retry),
+        LoadError::Other(msg) => box_
+            .child(div().text_color(rgb(ERROR)).child(msg.clone()))
+            .child(retry),
+    }
 }

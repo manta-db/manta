@@ -12,6 +12,7 @@ pub const TEXT_MUTED: u32 = 0x71717a;
 pub const ROW_HOVER: u32 = 0x1c1c21;
 pub const ROW_SELECTED: u32 = 0x27272a;
 pub const ERROR: u32 = 0xf87171;
+pub const WARNING: u32 = 0xf59e0b;
 
 pub const ENV_LOCAL: u32 = 0x22c55e;
 pub const ENV_STAGING: u32 = 0xf59e0b;

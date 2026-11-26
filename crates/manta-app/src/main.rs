@@ -2,6 +2,7 @@
 
 mod panes;
 mod theme;
+mod views;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,14 +23,13 @@ use tokio::sync::mpsc::UnboundedReceiver;
 const APPROVAL_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// Backend services owned by the window for the app's lifetime.
-#[allow(
-    dead_code,
-    reason = "runtime, manager, approvals and bridge are consumed by Tasks 14-18"
-)]
+#[allow(dead_code, reason = "approvals and bridge are consumed by Tasks 15-18")]
 pub struct Services {
     pub runtime: Handle,
     pub store: Arc<ConnectionStore>,
     pub manager: Arc<ConnectionManager>,
+    /// Shared with the drivers so the UI can trust an unknown SSH host key.
+    pub ssh: Arc<SshTunnelManager>,
     pub approvals: ApprovalManager,
     /// Running bridge, or why it could not start (shown in the window).
     pub bridge: Result<Bridge, String>,
@@ -98,13 +98,11 @@ fn main() {
         config_path,
         Arc::new(KeyringSecretStore),
     ));
+    let ssh = Arc::new(SshTunnelManager::with_default_paths(
+        &data_dir.join("manta"),
+    ));
     let mut registry = DriverRegistry::new();
-    register_builtin_drivers(
-        &mut registry,
-        Arc::new(SshTunnelManager::with_default_paths(
-            &data_dir.join("manta"),
-        )),
-    );
+    register_builtin_drivers(&mut registry, ssh.clone());
     let manager = Arc::new(ConnectionManager::new(registry, store.clone()));
     let approvals = ApprovalManager::new(APPROVAL_TTL);
     let bridge = runtime.block_on(start_bridge(&data_dir, manager.clone(), approvals.clone()));
@@ -116,6 +114,7 @@ fn main() {
         runtime: runtime.handle().clone(),
         store,
         manager,
+        ssh,
         approvals,
         bridge,
     };
@@ -123,7 +122,7 @@ fn main() {
         gpui_kit::init(cx);
         theme::init(cx);
         gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-            cx.new(|_| panes::Shell::new(services))
+            cx.new(|cx| panes::Shell::new(services, cx))
         })
         .expect("failed to open the main window");
         cx.activate(true);

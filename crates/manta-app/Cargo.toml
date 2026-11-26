@@ -12,4 +12,5 @@ manta-drivers = { path = "../manta-drivers" }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 tempfile = "3"

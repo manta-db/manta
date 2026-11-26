@@ -1,7 +1,10 @@
 //! Left pane: saved connections with their environment badge.
 
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use manta_app::explorer::Loadable;
 use manta_core::connection::ConnectionConfig;
 
 use super::Shell;
@@ -11,11 +14,14 @@ use crate::theme::{
 
 pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
     let body = match &shell.connections {
-        Err(err) => empty_state(format!("Could not read connections: {err}"))
+        Loadable::Loading => empty_state("Loading connections…").into_any_element(),
+        Loadable::Failed(err) => empty_state(format!("Could not read connections: {err}"))
             .text_color(rgb(ERROR))
             .into_any_element(),
-        Ok(list) if list.is_empty() => empty_state("No saved connections").into_any_element(),
-        Ok(list) => div()
+        Loadable::Ready(list) if list.is_empty() => {
+            empty_state("No saved connections").into_any_element()
+        }
+        Loadable::Ready(list) => div()
             .id("connection-list")
             .flex_1()
             .overflow_y_scroll()
@@ -33,7 +39,19 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
         .border_r_1()
         .border_color(rgb(BORDER))
         .child(pane_header("CONNECTIONS"))
-        .child(body)
+        .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+        .child(
+            div().p_2().border_t_1().border_color(rgb(BORDER)).child(
+                Button::new("new-connection")
+                    .label("+ New Connection")
+                    .small()
+                    .ghost()
+                    .w_full()
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.open_form(window, cx)),
+                    ),
+            ),
+        )
 }
 
 fn row(conn: &ConnectionConfig, selected: bool, cx: &Context<Shell>) -> Stateful<Div> {
@@ -51,8 +69,7 @@ fn row(conn: &ConnectionConfig, selected: bool, cx: &Context<Shell>) -> Stateful
         .when(selected, |d| d.bg(rgb(ROW_SELECTED)))
         .when(!selected, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.state.select_connection(id.clone());
-            cx.notify();
+            this.select_connection(id.clone(), cx);
         }))
         .child(div().text_sm().truncate().child(conn.name.clone()))
         .child(

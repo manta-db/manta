@@ -255,15 +255,46 @@ async fn ssh_unknown_host_key_is_rejected() {
             host,
             port,
             fingerprint,
+            public_key_openssh,
         }) => {
             assert_eq!(host, "127.0.0.1");
             assert_eq!(port, ssh);
             assert!(fingerprint.starts_with("SHA256:"), "{fingerprint}");
+            // The presented key is the server's: same algorithm and base64 body as k1.pub.
+            let expected: Vec<&str> = HOST_KEY_1_PUB.split_whitespace().take(2).collect();
+            let got: Vec<&str> = public_key_openssh.split_whitespace().take(2).collect();
+            assert_eq!(got, expected);
         }
         other => panic!("expected SshHostKeyUnknown, got {:?}", other.err()),
     }
     // Nothing was written to the trust store.
     assert!(!dir.path().join("trust").join("known_hosts").exists());
+}
+
+#[tokio::test]
+async fn ssh_unknown_host_key_can_be_trusted_from_the_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let echo = start_echo_server().await;
+    let ssh = start_ssh_server(HOST_KEY_1).await;
+    let m = manager(dir.path());
+    let r = m
+        .open(&ssh_cfg(ssh), &pw_secrets("pw"), "127.0.0.1", echo)
+        .await;
+    let Err(MantaError::SshHostKeyUnknown {
+        host,
+        port,
+        public_key_openssh,
+        ..
+    }) = r
+    else {
+        panic!("expected SshHostKeyUnknown, got {:?}", r.err());
+    };
+    m.trust_host_key(&host, port, &public_key_openssh).unwrap();
+    let t = m
+        .open(&ssh_cfg(ssh), &pw_secrets("pw"), "127.0.0.1", echo)
+        .await
+        .unwrap();
+    echo_roundtrip(t.local_port()).await;
 }
 
 #[tokio::test]

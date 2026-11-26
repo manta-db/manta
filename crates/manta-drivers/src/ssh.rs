@@ -250,8 +250,13 @@ struct HostKeyVerifier {
 #[derive(Debug)]
 enum HandlerError {
     Russh(russh::Error),
-    Unknown { fingerprint: String },
-    Mismatch { fingerprint: String },
+    Unknown {
+        fingerprint: String,
+        public_key_openssh: String,
+    },
+    Mismatch {
+        fingerprint: String,
+    },
     Unsupported(&'static str),
 }
 
@@ -265,10 +270,14 @@ impl HandlerError {
     fn into_manta(self, cfg: &SshConfig) -> MantaError {
         let (host, port) = (cfg.host.clone(), cfg.port);
         match self {
-            Self::Unknown { fingerprint } => MantaError::SshHostKeyUnknown {
+            Self::Unknown {
+                fingerprint,
+                public_key_openssh,
+            } => MantaError::SshHostKeyUnknown {
                 host,
                 port,
                 fingerprint,
+                public_key_openssh,
             },
             Self::Mismatch { fingerprint } => MantaError::SshHostKeyMismatch {
                 host,
@@ -315,7 +324,12 @@ impl Handler for HostKeyVerifier {
         if has_records {
             Err(HandlerError::Mismatch { fingerprint })
         } else {
-            Err(HandlerError::Unknown { fingerprint })
+            // An unencodable key yields "" and `trust_host_key` will reject it.
+            let public_key_openssh = key.to_openssh().unwrap_or_default();
+            Err(HandlerError::Unknown {
+                fingerprint,
+                public_key_openssh,
+            })
         }
     }
 }

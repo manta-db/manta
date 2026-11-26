@@ -1,0 +1,174 @@
+use manta_app::form::{ConnectionForm, Field, SshAuth};
+use manta_core::connection::{AccessMode, EngineKind, EnvTag};
+
+fn fields(form: &ConnectionForm) -> Vec<Field> {
+    form.validate().into_iter().map(|e| e.field).collect()
+}
+
+#[test]
+fn form_validation() {
+    // File engines need a path.
+    let mut sqlite = ConnectionForm::new(EngineKind::Sqlite);
+    sqlite.name = "local".into();
+    assert_eq!(fields(&sqlite), vec![Field::FilePath]);
+    sqlite.file_path = "/tmp/app.db".into();
+    assert!(sqlite.validate().is_empty());
+
+    // Network engines need host and a valid port; the engine default port is prefilled.
+    let mut pg = ConnectionForm::new(EngineKind::Postgres);
+    assert_eq!(pg.port, "5432");
+    pg.port.clear();
+    assert_eq!(fields(&pg), vec![Field::Name, Field::Host, Field::Port]);
+    pg.name = "pg".into();
+    pg.host = "db.internal".into();
+    pg.port = "not-a-port".into();
+    assert_eq!(fields(&pg), vec![Field::Port]);
+    pg.port = "5432".into();
+    assert!(pg.validate().is_empty());
+
+    // SSH needs host/port/user, and a key path for key auth.
+    pg.ssh_enabled = true;
+    pg.ssh_auth = SshAuth::PrivateKey;
+    pg.ssh_port.clear();
+    assert_eq!(
+        fields(&pg),
+        vec![
+            Field::SshHost,
+            Field::SshPort,
+            Field::SshUsername,
+            Field::SshKeyPath
+        ]
+    );
+    pg.ssh_enabled = false;
+
+    // mTLS needs both the client certificate and its key.
+    pg.tls_enabled = true;
+    pg.tls_client_cert_path = "/certs/client.pem".into();
+    assert_eq!(fields(&pg), vec![Field::TlsClientKey]);
+    pg.tls_enabled = false;
+
+    // Prod + Auto-approve raises the warning (it is not a blocker).
+    pg.env_tag = EnvTag::Prod;
+    pg.access_mode = AccessMode::AutoApprove;
+    assert!(pg.shows_prod_warning());
+    assert!(pg.validate().is_empty());
+    let (cfg, _) = pg.to_config_and_secrets().expect("valid form");
+    assert!(cfg.requires_prod_auto_approve_warning());
+
+    pg.env_tag = EnvTag::Staging;
+    assert!(!pg.shows_prod_warning());
+    pg.env_tag = EnvTag::Prod;
+    pg.access_mode = AccessMode::ReadOnly;
+    assert!(!pg.shows_prod_warning());
+
+    // Invalid forms do not produce a config.
+    pg.host.clear();
+    assert!(pg.to_config_and_secrets().is_err());
+}
+
+#[test]
+fn form_to_config_keeps_secret_out_of_config() {
+    let mut pg = ConnectionForm::new(EngineKind::Postgres);
+    pg.name = "orders".into();
+    pg.host = "db.internal".into();
+    pg.username = "app".into();
+    pg.password = "pw-hunter2".into();
+    pg.database = "orders".into();
+    pg.ssh_enabled = true;
+    pg.ssh_host = "bastion".into();
+    pg.ssh_username = "ops".into();
+    pg.ssh_auth = SshAuth::PrivateKey;
+    pg.ssh_key_path = "/home/ops/.ssh/id_ed25519".into();
+    pg.ssh_passphrase = "pp-swordfish".into();
+    pg.ssh_password = "ignored-for-key-auth".into();
+    pg.project_repo_path = Some("/src/orders".into());
+
+    let (cfg, secrets) = pg.to_config_and_secrets().expect("valid form");
+    assert_eq!(secrets.password.as_deref(), Some("pw-hunter2"));
+    assert_eq!(secrets.ssh_passphrase.as_deref(), Some("pp-swordfish"));
+    assert_eq!(secrets.ssh_password, None);
+    assert_eq!(secrets.sqlcipher_key, None);
+
+    assert_eq!(cfg.name, "orders");
+    assert_eq!(cfg.host.as_deref(), Some("db.internal"));
+    assert_eq!(cfg.port, Some(5432));
+    assert_eq!(cfg.username.as_deref(), Some("app"));
+    assert_eq!(cfg.default_database.as_deref(), Some("orders"));
+    assert_eq!(cfg.file_path, None);
+    assert_eq!(
+        cfg.secret_ref, None,
+        "the store assigns the secret_ref on save"
+    );
+    assert_eq!(cfg.access_mode, AccessMode::ApprovalRequired);
+    assert_eq!(
+        cfg.project_repo_path.as_deref(),
+        Some(std::path::Path::new("/src/orders"))
+    );
+    let ssh = cfg.ssh.as_ref().expect("ssh config");
+    assert_eq!((ssh.host.as_str(), ssh.port), ("bastion", 22));
+    assert_eq!(ssh.username, "ops");
+    assert_eq!(
+        ssh.private_key_path.as_deref(),
+        Some(std::path::Path::new("/home/ops/.ssh/id_ed25519"))
+    );
+
+    let json = serde_json::to_string(&cfg).expect("serialize");
+    let debug = format!("{cfg:?}");
+    for secret in ["pw-hunter2", "pp-swordfish", "ignored-for-key-auth"] {
+        assert!(
+            !json.contains(secret),
+            "{secret} leaked into the saved config"
+        );
+        assert!(!debug.contains(secret), "{secret} leaked into Debug");
+    }
+
+    // SQLite: only the file path and SQLCipher key apply; network fields are dropped.
+    let mut sqlite = ConnectionForm::new(EngineKind::Sqlite);
+    sqlite.name = "local".into();
+    sqlite.file_path = "/data/app.db".into();
+    sqlite.sqlcipher_key = "cipher-key-1".into();
+    sqlite.host = "stale-host".into();
+    sqlite.password = "stale-password".into();
+    let (cfg, secrets) = sqlite.to_config_and_secrets().expect("valid form");
+    assert_eq!(secrets.sqlcipher_key.as_deref(), Some("cipher-key-1"));
+    assert_eq!(secrets.password, None);
+    assert_eq!(cfg.host, None);
+    assert_eq!(cfg.port, None);
+    assert_eq!(
+        cfg.file_path.as_deref(),
+        Some(std::path::Path::new("/data/app.db"))
+    );
+    assert!(
+        !serde_json::to_string(&cfg)
+            .unwrap()
+            .contains("cipher-key-1")
+    );
+}
+
+#[test]
+fn form_reads_the_mtls_client_key_into_secrets_only() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let key_path = dir.path().join("client.key");
+    std::fs::write(&key_path, "-----BEGIN PRIVATE KEY-----\nsecretbody\n").unwrap();
+
+    let mut my = ConnectionForm::new(EngineKind::MySql);
+    my.name = "my".into();
+    my.host = "db".into();
+    my.tls_enabled = true;
+    my.tls_client_cert_path = "/certs/client.pem".into();
+    my.tls_client_key_path = key_path.display().to_string();
+    let (cfg, secrets) = my.to_config_and_secrets().expect("valid form");
+    assert!(cfg.tls.enabled);
+    assert!(
+        secrets
+            .tls_client_key_pem
+            .as_deref()
+            .unwrap()
+            .contains("secretbody")
+    );
+    assert!(!serde_json::to_string(&cfg).unwrap().contains("secretbody"));
+
+    my.tls_client_key_path = dir.path().join("missing.key").display().to_string();
+    let errs = my.to_config_and_secrets().expect_err("unreadable key");
+    assert_eq!(errs[0].field, Field::TlsClientKey);
+}
