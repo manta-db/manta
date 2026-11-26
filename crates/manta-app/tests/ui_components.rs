@@ -1,5 +1,6 @@
 use manta_app::ui::chrome::env_label;
-use manta_app::ui::components::{badge_inner_px, badge_letters_px};
+use manta_app::ui::components::{COUNT_CHIP_ALPHA, badge_inner_px, badge_letters_px, composite};
+use manta_app::ui::tokens::{DARK, LIGHT, contrast};
 use manta_core::connection::EnvTag;
 
 #[test]
@@ -18,4 +19,19 @@ fn badge_metrics_fit_inside_chip() {
     }
     assert_eq!(badge_inner_px(18.0), 14.0);
     assert_eq!(badge_letters_px(18.0), 9.0);
+}
+
+#[test]
+fn count_chip_meets_aa_on_every_surface() {
+    for (name, p) in [("dark", &DARK), ("light", &LIGHT)] {
+        for (surface, base) in [
+            ("panel", p.panel),
+            ("sidebar", p.sidebar),
+            ("sidebar2", p.sidebar2),
+        ] {
+            let chip = composite(p.muted, COUNT_CHIP_ALPHA, base);
+            let r = contrast(p.text, chip);
+            assert!(r >= 4.5, "{name}/{surface}: {r}");
+        }
+    }
 }

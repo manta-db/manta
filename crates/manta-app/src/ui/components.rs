@@ -147,7 +147,20 @@ pub fn pill(label: impl Into<SharedString>, icon: Option<IconName>, fg: u32, bg:
     d.child(label.into())
 }
 
-/// 10px uppercase section heading with an optional count.
+/// Alpha of the count chip's `muted` tint over its surface.
+pub const COUNT_CHIP_ALPHA: f32 = 0.15;
+
+/// Opaque `0xRRGGBB` of `fg` at `alpha` laid over `bg`.
+pub fn composite(fg: u32, alpha: f32, bg: u32) -> u32 {
+    let ch = |shift: u32| {
+        let (f, b) = (((fg >> shift) & 0xff) as f32, ((bg >> shift) & 0xff) as f32);
+        (f * alpha + b * (1.0 - alpha)).round() as u32
+    };
+    (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+/// 10px uppercase section heading with an optional count. GPUI has no
+/// letter-spacing, so the spec's .06em tracking is not applied.
 pub fn section_label(text: &str, count: Option<usize>, cx: &App) -> Div {
     let p = palette(cx);
     let d = div()
@@ -161,8 +174,8 @@ pub fn section_label(text: &str, count: Option<usize>, cx: &App) -> Div {
     match count {
         Some(n) => d.child(
             div()
-                .text_color(rgb(p.muted))
-                .bg(with_alpha(p.muted, 0.15))
+                .text_color(rgb(p.text))
+                .bg(with_alpha(p.muted, COUNT_CHIP_ALPHA))
                 .rounded(px(7.0))
                 .px_1()
                 .child(n.to_string()),
