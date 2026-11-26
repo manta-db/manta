@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/manta-core", "crates/manta-bridge", "crates/manta-cli", "crates/manta-drivers", "crates/manta-e2e", "crates/manta-terminal"]
+members = ["crates/manta-core", "crates/manta-bridge", "crates/manta-cli", "crates/manta-drivers", "crates/manta-e2e", "crates/manta-terminal", "crates/manta-app"]
 exclude = ["vendor/xim-ctext"]
 resolver = "2"
 

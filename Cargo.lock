@@ -4597,6 +4597,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "manta-app"
+version = "0.1.0"
+dependencies = [
+ "dirs 6.0.0",
+ "gpui-kit",
+ "manta-bridge",
+ "manta-core",
+ "manta-drivers",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "manta-bridge"
 version = "0.1.0"
 dependencies = [

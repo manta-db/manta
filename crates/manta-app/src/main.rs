@@ -1,0 +1,167 @@
+//! Manta desktop app: boots the backend services on a tokio runtime and opens the GPUI window.
+
+mod panes;
+mod theme;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::*;
+use manta_bridge::{BridgeConfig, BridgeHandle, BridgeServer};
+use manta_core::approval::ApprovalManager;
+use manta_core::driver::DriverRegistry;
+use manta_core::ipc::UiEvent;
+use manta_drivers::manager::ConnectionManager;
+use manta_drivers::register_builtin_drivers;
+use manta_drivers::ssh::SshTunnelManager;
+use manta_drivers::store::{ConnectionStore, KeyringSecretStore, default_config_path};
+use tokio::runtime::Handle;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+const APPROVAL_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// Backend services owned by the window for the app's lifetime.
+#[allow(
+    dead_code,
+    reason = "runtime, manager, approvals and bridge are consumed by Tasks 14-18"
+)]
+pub struct Services {
+    pub runtime: Handle,
+    pub store: Arc<ConnectionStore>,
+    pub manager: Arc<ConnectionManager>,
+    pub approvals: ApprovalManager,
+    /// Running bridge, or why it could not start (shown in the window).
+    pub bridge: Result<Bridge, String>,
+}
+
+#[allow(
+    dead_code,
+    reason = "consumed by the agent tabs and approval drawer (Tasks 15, 18)"
+)]
+pub struct Bridge {
+    pub handle: BridgeHandle,
+    /// Kept alive so the bridge can always send; drained by later tasks.
+    pub ui_events: UnboundedReceiver<UiEvent>,
+}
+
+/// Creates `dir` (and missing parents) and restricts it to the current user (0700).
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)
+}
+
+/// `$XDG_RUNTIME_DIR/manta`, or `<data_dir>/manta/run` when that variable is unset or empty.
+fn socket_dir(xdg_runtime_dir: Option<PathBuf>, data_dir: &Path) -> PathBuf {
+    match xdg_runtime_dir.filter(|p| !p.as_os_str().is_empty()) {
+        Some(runtime) => runtime.join("manta"),
+        None => data_dir.join("manta").join("run"),
+    }
+}
+
+async fn start_bridge(
+    data_dir: &Path,
+    drivers: Arc<ConnectionManager>,
+    approvals: ApprovalManager,
+) -> Result<Bridge, String> {
+    let dir = socket_dir(
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        data_dir,
+    );
+    ensure_private_dir(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let config = BridgeConfig::new(dir.join("bridge.sock"));
+    let (handle, ui_events) = BridgeServer::start(config, drivers, approvals)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Bridge { handle, ui_events })
+}
+
+fn main() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to start the tokio runtime");
+    let data_dir = dirs::data_dir().expect("cannot determine the data directory (is $HOME set?)");
+    let config_path =
+        default_config_path().expect("cannot determine the config directory (is $HOME set?)");
+
+    let store = Arc::new(ConnectionStore::new(
+        config_path,
+        Arc::new(KeyringSecretStore),
+    ));
+    let mut registry = DriverRegistry::new();
+    register_builtin_drivers(
+        &mut registry,
+        Arc::new(SshTunnelManager::with_default_paths(
+            &data_dir.join("manta"),
+        )),
+    );
+    let manager = Arc::new(ConnectionManager::new(registry, store.clone()));
+    let approvals = ApprovalManager::new(APPROVAL_TTL);
+    let bridge = runtime.block_on(start_bridge(&data_dir, manager.clone(), approvals.clone()));
+    if let Err(err) = &bridge {
+        eprintln!("manta: agent bridge unavailable: {err}");
+    }
+
+    let services = Services {
+        runtime: runtime.handle().clone(),
+        store,
+        manager,
+        approvals,
+        bridge,
+    };
+    gpui_kit::application().run(move |cx| {
+        gpui_kit::init(cx);
+        theme::init(cx);
+        gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+            cx.new(|_| panes::Shell::new(services))
+        })
+        .expect("failed to open the main window");
+        cx.activate(true);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{ensure_private_dir, socket_dir};
+
+    #[test]
+    fn socket_dir_prefers_xdg_runtime_dir_and_falls_back_to_data_dir() {
+        let data = Path::new("/data");
+        assert_eq!(
+            socket_dir(Some("/run/user/1000".into()), data),
+            PathBuf::from("/run/user/1000/manta")
+        );
+        assert_eq!(socket_dir(None, data), PathBuf::from("/data/manta/run"));
+        assert_eq!(
+            socket_dir(Some(PathBuf::new()), data),
+            PathBuf::from("/data/manta/run")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_dir_creates_and_tightens_to_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("manta").join("run");
+        ensure_private_dir(&dir).expect("create");
+        let mode = |p: &Path| std::fs::metadata(p).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        ensure_private_dir(&dir).expect("existing dir");
+        assert_eq!(mode(&dir), 0o700);
+    }
+}
