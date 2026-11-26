@@ -4,6 +4,7 @@ pub mod agent_tab;
 pub mod approval_drawer;
 pub mod connection_form;
 pub mod data_grid;
+pub mod plus_menu;
 pub mod query_editor;
 pub mod result_grid;
 pub mod schema_inspector;

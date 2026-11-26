@@ -7,7 +7,7 @@ mod worktree_pane;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::InputEvent;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -15,6 +15,7 @@ use manta_app::agent::{
     AgentLaunchRequest, launch_agent, manta_cli_present, numbered_agent_labels,
 };
 use manta_app::explorer::{LoadError, Loadable, SchemaGroup, group_objects};
+use manta_app::plus_menu::PlusAction;
 use manta_app::query::completion_names;
 use manta_app::state::{SplitAxis, TabId, TabKind, WorkspaceState, notification_body, now_ms};
 use manta_app::ui::prefs::UiPrefs;
@@ -34,6 +35,7 @@ use crate::Services;
 use crate::views::agent_tab::{AgentStatus, AgentTab};
 use crate::views::approval_drawer::{ApprovalCard, DismissCard};
 use crate::views::connection_form::{ConnectionFormView, FormEvent};
+use crate::views::plus_menu::PlusMenuState;
 use crate::views::query_editor::{DraftChanged, QueryView};
 use crate::views::result_grid::ResultGrid;
 use crate::views::tabular_grid::TableView;
@@ -41,17 +43,6 @@ use crate::views::title_bar;
 
 /// Size of a new agent PTY until the terminal view lays out and resizes it.
 const INITIAL_GRID: (u16, u16) = (80, 24);
-
-/// State of the `+ AI Agent` dropdown.
-struct AgentMenu {
-    open: bool,
-    /// Open the agent in a pane right of the active tab instead of a new tab.
-    split: bool,
-    /// "Custom command…" text, split on whitespace (no quoting).
-    custom: Entity<InputState>,
-    /// Built-in agents and whether their binary is on `PATH`, refreshed on every open.
-    detected: Vec<(AgentKind, &'static str, bool)>,
-}
 
 pub struct Shell {
     state: WorkspaceState,
@@ -82,7 +73,8 @@ pub struct Shell {
     drawer_open: bool,
     /// The session history in the drawer is unfolded.
     history_open: bool,
-    agent_menu: AgentMenu,
+    /// The tab strip's "+" menu.
+    plus_menu: PlusMenuState,
     /// Why the last agent launch failed, shown above the workspace.
     agent_error: Option<String>,
     /// Column collapse flags as loaded at startup and toggled since (the theme lives in
@@ -91,6 +83,7 @@ pub struct Shell {
     services: Services,
     /// Bridge event forwarding and the once-a-second card refresh.
     _tasks: Vec<Task<()>>,
+    _search_watch: Subscription,
 }
 
 impl Shell {
@@ -100,7 +93,13 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let custom = cx.new(|cx| InputState::new(window, cx).placeholder("aider --model sonnet"));
+        let plus_menu = PlusMenuState::new(window, cx);
+        // Re-filter the "+" menu as its search text changes.
+        let search_watch = cx.subscribe(&plus_menu.search, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         let ui_events = services
             .bridge
             .as_mut()
@@ -121,16 +120,12 @@ impl Shell {
             cards: HashMap::new(),
             drawer_open: false,
             history_open: false,
-            agent_menu: AgentMenu {
-                open: false,
-                split: false,
-                custom,
-                detected: Vec::new(),
-            },
+            plus_menu,
             agent_error: None,
             ui_prefs,
             services,
             _tasks: Vec::new(),
+            _search_watch: search_watch,
         };
         shell.reload_connections(cx);
         shell.start_bridge_wiring(ui_events, window, cx);
@@ -540,24 +535,59 @@ impl Shell {
         cx.notify();
     }
 
-    fn set_agent_menu_open(&mut self, open: bool, cx: &mut Context<Self>) {
+    /// Opens or closes the "+" menu; opening re-detects the agents and clears the search.
+    pub(crate) fn set_plus_menu_open(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if open {
-            self.agent_menu.detected = self
+            self.plus_menu.detected = self
                 .services
                 .agents
                 .all()
                 .filter(|p| p.kind() != AgentKind::Custom)
-                .map(|p| (p.kind(), p.display_name(), p.detect_binary().is_some()))
+                .map(|p| (p.kind(), p.detect_binary().is_some()))
                 .collect();
+            self.plus_menu
+                .search
+                .update(cx, |search, cx| search.set_value("", window, cx));
         }
-        self.agent_menu.open = open;
+        self.plus_menu.open = open;
+        cx.notify();
+    }
+
+    /// Runs a "+" menu entry and closes the menu.
+    pub(crate) fn run_plus_action(
+        &mut self,
+        action: PlusAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.plus_menu.open = false;
+        match action {
+            PlusAction::NewQuery => self.open_query(cx),
+            // Disabled in the menu until the command palette lands.
+            PlusAction::OpenTable => {}
+            PlusAction::Approvals => self.toggle_approvals(cx),
+            PlusAction::LaunchAgent { kind, split } => self.launch_agent(kind, split, window, cx),
+            PlusAction::CustomCommand => self.launch_agent(AgentKind::Custom, false, window, cx),
+        }
         cx.notify();
     }
 
     /// Issues a scoped token and builds the launch spec on the tokio runtime, then spawns the
-    /// PTY and opens the agent tab in the worktree that was active when the user asked.
-    fn launch_agent(&mut self, kind: AgentKind, window: &mut Window, cx: &mut Context<Self>) {
-        self.agent_menu.open = false;
+    /// PTY and opens the agent tab in the worktree that was active when the user asked;
+    /// `split` puts it right of the active tab instead of in a new tab.
+    fn launch_agent(
+        &mut self,
+        kind: AgentKind,
+        split: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.plus_menu.open = false;
         self.agent_error = None;
         cx.notify();
         let Some(key) = self.state.active_worktree_key().cloned() else {
@@ -581,10 +611,9 @@ impl Shell {
             self.services.cli_bin_dir.clone(),
         );
         if kind == AgentKind::Custom {
-            let text = self.agent_menu.custom.read(cx).value().to_string();
+            let text = self.plus_menu.custom.read(cx).value().to_string();
             request.custom_command = Some(text.split_whitespace().map(String::from).collect());
         }
-        let split = self.agent_menu.split;
         let registry = self.services.agents.clone();
         let job = self.services.runtime.spawn(async move {
             let launched = launch_agent(&bridge, &registry, &request).await;
@@ -655,6 +684,7 @@ impl Shell {
         }
         let conn = &request.connection;
         let status = AgentStatus {
+            engine: conn.engine,
             connection_name: conn.name.clone(),
             database: request.database.clone(),
             cwd: spec.cwd.clone(),

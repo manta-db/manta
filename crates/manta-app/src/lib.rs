@@ -4,6 +4,7 @@ pub mod agent;
 pub mod explorer;
 pub mod form;
 pub mod grid;
+pub mod plus_menu;
 pub mod query;
 pub mod state;
 pub mod ui;

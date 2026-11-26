@@ -1,5 +1,5 @@
-//! Center pane: the active worktree's tab strip with the `+ Query` button and the `+ AI Agent`
-//! dropdown, and its panes laid out by the split tree. Agent tabs host a terminal, Table and
+//! Center pane: the active worktree's tab strip with the "+" menu (new query, approvals,
+//! agents), and its panes laid out by the split tree. Agent tabs host a terminal, Table and
 //! Schema tabs a [`TableView`](crate::views::tabular_grid::TableView), Query tabs a
 //! [`QueryView`](crate::views::query_editor::QueryView), Result tabs a
 //! [`ResultGrid`](crate::views::result_grid::ResultGrid).
@@ -7,22 +7,20 @@
 //! Approval cards dock under their agent's pane while it is visible; the others open the
 //! approval drawer on the right, which also holds the session history.
 
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::Input;
-use gpui_kit::component::popover::Popover;
-use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Selectable as _};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::state::{SplitAxis, SplitNode, TabId, TabKind, TabState, WorktreeState};
+use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::empty_state;
+use manta_app::ui::components::icon_button;
 use manta_app::ui::theme_runtime::palette;
-use manta_core::agent::AgentKind;
 use manta_core::connection::WorktreeKey;
 
 use super::Shell;
 use crate::views::approval_drawer::{self, ApprovalCard};
+use crate::views::plus_menu::plus_menu;
 
 /// Agent sessions whose tab is visible in the worktree's layout.
 fn visible_sessions(worktree: &WorktreeState) -> Vec<&str> {
@@ -80,7 +78,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                 div()
                     .text_sm()
                     .text_color(rgb(p.muted))
-                    .child("No open tabs — open a table from the tree, + Query or + AI Agent"),
+                    .child("No open tabs — open a table from the tree, or a query or agent from +"),
             )
             .into_any_element()
     } else {
@@ -146,6 +144,32 @@ fn tab_label(shell: &Shell, tab: &TabState) -> String {
     }
 }
 
+fn tab_icon(shell: &Shell, tab: &TabState) -> IconName {
+    match &tab.kind {
+        TabKind::Agent { agent_session_id } => shell
+            .agents
+            .get(agent_session_id)
+            .map_or(IconName::Terminal, |a| agent_icon(a.kind)),
+        TabKind::Table { .. } => IconName::Table,
+        TabKind::Schema { .. } => IconName::TableProperties,
+        TabKind::Query { .. } => IconName::SquareCode,
+        TabKind::Result { .. } => IconName::Rows3,
+    }
+}
+
+/// Running agents get a green dot after their title; exited ones none.
+fn agent_running(shell: &Shell, tab: &TabState) -> bool {
+    match &tab.kind {
+        TabKind::Agent { agent_session_id } => shell
+            .agents
+            .get(agent_session_id)
+            .is_some_and(|a| a.exit.is_none()),
+        _ => false,
+    }
+}
+
+/// Icon + title tabs (close × on hover or when active; active = `panel` fill with a 2px
+/// accent underline), then the "+" menu.
 fn tab_strip(
     shell: &Shell,
     key: &WorktreeKey,
@@ -156,41 +180,74 @@ fn tab_strip(
     let tabs = worktree.tabs.iter().map(|tab| {
         let active = worktree.active_tab == Some(tab.id);
         let (activate_key, close_key, id) = (key.clone(), key.clone(), tab.id);
+        let group = SharedString::from(format!("tab-{}", tab.id.0));
         div()
-            .id(SharedString::from(format!("tab-{}", tab.id.0)))
+            .id(group.clone())
+            .group(group.clone())
+            .relative()
             .flex()
             .flex_none()
             .items_center()
-            .gap_2()
-            .px_3()
-            .py_1p5()
+            .gap_1p5()
+            .h(px(34.))
+            .pl_3()
+            .pr_1p5()
             .border_r_1()
             .border_color(rgb(p.border))
             .text_sm()
             .cursor_pointer()
-            .when(active, |d| d.bg(rgb(p.selected)))
+            .text_color(rgb(if active { p.text } else { p.muted }))
+            .when(active, |d| {
+                d.bg(rgb(p.panel)).child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(px(2.))
+                        .bg(rgb(p.accent)),
+                )
+            })
             .when(!active, |d| d.hover(|s| s.bg(rgb(p.hover))))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.activate_tab(&activate_key, id, window, cx);
             }))
+            .child(Icon::new(tab_icon(shell, tab)).size_3p5().flex_none())
             .child(
                 div()
                     .max_w(px(260.))
                     .truncate()
                     .child(tab_label(shell, tab)),
             )
+            .when(agent_running(shell, tab), |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(rgb(p.success)),
+                )
+            })
             .child(
                 div()
-                    .id(SharedString::from(format!("close-tab-{}", tab.id.0)))
-                    .px_1()
-                    .rounded_sm()
-                    .text_color(rgb(p.muted))
-                    .hover(|s| s.bg(rgb(p.hover)))
-                    .child("×")
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.close_tab(&close_key, id, cx);
-                    })),
+                    .flex_none()
+                    .when(!active, |d| {
+                        d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.))
+                    })
+                    .child(
+                        icon_button(
+                            SharedString::from(format!("close-tab-{}", tab.id.0)),
+                            IconName::Close,
+                            "Close tab",
+                        )
+                        .xsmall()
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.close_tab(&close_key, id, cx);
+                            },
+                        )),
+                    ),
             )
     });
     div()
@@ -204,7 +261,6 @@ fn tab_strip(
             div()
                 .id("tab-strip")
                 .flex()
-                .flex_1()
                 .min_w_0()
                 .overflow_x_scroll()
                 .children(tabs),
@@ -214,115 +270,12 @@ fn tab_strip(
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap_1()
-                .px_2()
-                .child(
-                    Button::new("toggle-approvals")
-                        .label(match worktree.pending_count() {
-                            0 => "Approvals".to_string(),
-                            n => format!("Approvals ({n})"),
-                        })
-                        .small()
-                        .ghost()
-                        .selected(shell.drawer_open)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.toggle_approvals(cx);
-                        })),
-                )
-                .child(
-                    Button::new("add-query")
-                        .label("+ Query")
-                        .small()
-                        .ghost()
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_query(cx))),
-                )
-                .child(agent_menu(shell, cx)),
+                // Same height as a tab, so the strip does not shrink when no tab is open.
+                .h(px(34.))
+                .px_1p5()
+                .child(plus_menu(&shell.plus_menu, cx)),
         )
-}
-
-/// `+ AI Agent`: detected Claude Code / Codex, a custom command, and tab-or-split.
-fn agent_menu(shell: &Shell, cx: &mut Context<Shell>) -> Popover {
-    let p = palette(cx);
-    let menu = &shell.agent_menu;
-    let weak = cx.entity().downgrade();
-    let agents = menu.detected.iter().map(|&(kind, name, found)| {
-        Button::new(SharedString::from(format!("launch-{name}")))
-            .label(if found {
-                name.to_string()
-            } else {
-                format!("{name} — not found")
-            })
-            .small()
-            .ghost()
-            .w_full()
-            .disabled(!found)
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.launch_agent(kind, window, cx);
-            }))
-    });
-    Popover::new("agent-menu")
-        .anchor(Anchor::TopRight)
-        .open(menu.open)
-        .on_open_change(move |open, _, cx| {
-            weak.update(cx, |shell, cx| shell.set_agent_menu_open(*open, cx))
-                .ok();
-        })
-        .trigger(
-            Button::new("add-agent")
-                .label("+ AI Agent")
-                .small()
-                .ghost()
-                .selected(menu.open),
-        )
-        .child(
-            div()
-                .w(px(280.))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .children(agents)
-                .child(
-                    div()
-                        .pt_2()
-                        .mt_1()
-                        .border_t_1()
-                        .border_color(rgb(p.border))
-                        .text_xs()
-                        .text_color(rgb(p.muted))
-                        .child("Custom command…"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .child(div().flex_1().child(Input::new(&menu.custom).small()))
-                        .child(
-                            Button::new("launch-custom")
-                                .label("Launch")
-                                .small()
-                                .outline()
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.launch_agent(AgentKind::Custom, window, cx);
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .pt_2()
-                        .mt_1()
-                        .border_t_1()
-                        .border_color(rgb(p.border))
-                        .child(
-                            Switch::new("agent-split")
-                                .checked(menu.split)
-                                .label("Split right of the active tab")
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    this.agent_menu.split = *checked;
-                                    cx.notify();
-                                })),
-                        ),
-                ),
-        )
+        .child(div().flex_1())
 }
 
 /// Renders the split tree; `Horizontal` lays children out side by side.
@@ -364,7 +317,7 @@ fn pane(
     let content = match &tab.kind {
         TabKind::Agent { agent_session_id } => {
             let agent = match shell.agents.get(agent_session_id) {
-                Some(agent) => agent.render(p).into_any_element(),
+                Some(agent) => agent.render(cx).into_any_element(),
                 None => empty_state(p, "This agent is no longer running").into_any_element(),
             };
             let cards = card_views(shell, worktree, |s| s == agent_session_id);

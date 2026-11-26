@@ -6,12 +6,12 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::*;
-use manta_core::connection::{EngineKind, EnvTag};
+use manta_core::connection::{AccessMode, EngineKind, EnvTag};
 
 use super::brand::{BrandIcon, resolve_engine_icon};
-use super::chrome::env_label;
+use super::chrome::{access_mode_label, env_label};
 use super::theme_runtime::{palette, with_alpha};
-use super::tokens::{DARK, env_color};
+use super::tokens::{DARK, Palette, env_color};
 
 const WHITE: u32 = 0xffffff;
 
@@ -145,6 +145,27 @@ pub fn pill(label: impl Into<SharedString>, icon: Option<IconName>, fg: u32, bg:
         None => d,
     };
     d.child(label.into())
+}
+
+/// Alpha of the access pill's tint of its own text colour.
+pub const ACCESS_PILL_ALPHA: f32 = 0.12;
+
+/// Access pill text and (opaque) fill: read-only is safe, approval asks, auto-approve
+/// writes. The tint is laid over `panel`, not the strip below, so the pill keeps AA
+/// contrast on the darker light-theme tab bar too.
+pub fn access_pill_colors(mode: AccessMode, p: &Palette) -> (u32, u32) {
+    let fg = match mode {
+        AccessMode::ReadOnly => p.success,
+        AccessMode::ApprovalRequired => p.warning,
+        AccessMode::AutoApprove => p.danger,
+    };
+    (fg, composite(fg, ACCESS_PILL_ALPHA, p.panel))
+}
+
+/// Access-mode pill with the Shield icon.
+pub fn access_pill(mode: AccessMode, cx: &App) -> Div {
+    let (fg, bg) = access_pill_colors(mode, palette(cx));
+    pill(access_mode_label(mode), Some(IconName::Shield), fg, rgb(bg)).flex_none()
 }
 
 /// Alpha of the count chip's `muted` tint over its surface.

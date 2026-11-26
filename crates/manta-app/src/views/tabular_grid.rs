@@ -5,10 +5,11 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use gpui_kit::component::Sizable as _;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, Selectable as _};
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
@@ -18,6 +19,7 @@ use manta_app::grid::{
 };
 use manta_app::state::StagedEdits;
 use manta_app::ui::chrome::empty_state;
+use manta_app::ui::components::{access_pill, ghost_button};
 use manta_app::ui::theme_runtime::{palette, with_alpha};
 use manta_app::ui::tokens::Palette;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
@@ -534,26 +536,35 @@ impl TableView {
                     .py_1()
                     .child(
                         div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(rgb(p.muted))
-                            .child("WHERE"),
-                    )
-                    .child(
-                        div()
                             .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.filter_input).small()),
-                    )
-                    .child(
-                        Button::new("filter-apply")
-                            .label("Apply")
-                            .small()
-                            .outline()
-                            .on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| this.apply_filter(cx)),
+                            // Keeps the field usable when the tab shares its width with a split.
+                            .min_w(px(160.))
+                            .font_family("JetBrains Mono")
+                            .child(
+                                Input::new(&self.filter_input).small().prefix(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_xs()
+                                        .text_color(rgb(p.muted))
+                                        .child(Icon::new(IconName::Funnel).size_3p5())
+                                        .child("WHERE"),
+                                ),
                             ),
                     )
+                    .child(
+                        ghost_button("filter-apply", "Apply", None).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.apply_filter(cx)),
+                        ),
+                    )
+                    .child(
+                        ghost_button("table-refresh", "Refresh", Some(IconName::RefreshCw))
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.load_page(cx)),
+                            ),
+                    )
+                    .child(access_pill(self.access, cx))
                     .child(
                         Button::new("page-prev")
                             .label("Prev")

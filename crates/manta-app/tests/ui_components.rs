@@ -1,7 +1,9 @@
-use manta_app::ui::chrome::env_label;
-use manta_app::ui::components::{COUNT_CHIP_ALPHA, badge_inner_px, badge_letters_px, composite};
+use manta_app::ui::chrome::{access_mode_label, env_label};
+use manta_app::ui::components::{
+    COUNT_CHIP_ALPHA, access_pill_colors, badge_inner_px, badge_letters_px, composite,
+};
 use manta_app::ui::tokens::{DARK, LIGHT, contrast};
-use manta_core::connection::EnvTag;
+use manta_core::connection::{AccessMode, EnvTag};
 
 #[test]
 fn env_label_texts() {
@@ -32,6 +34,29 @@ fn count_chip_meets_aa_on_every_surface() {
             let chip = composite(p.muted, COUNT_CHIP_ALPHA, base);
             let r = contrast(p.text, chip);
             assert!(r >= 4.5, "{name}/{surface}: {r}");
+        }
+    }
+}
+
+const MODES: [AccessMode; 3] = [
+    AccessMode::ReadOnly,
+    AccessMode::ApprovalRequired,
+    AccessMode::AutoApprove,
+];
+
+#[test]
+fn access_mode_labels() {
+    let labels: Vec<_> = MODES.iter().map(|m| access_mode_label(*m)).collect();
+    assert_eq!(labels, ["read-only", "approval required", "auto-approve"]);
+}
+
+#[test]
+fn access_pill_meets_aa() {
+    for (name, p) in [("dark", &DARK), ("light", &LIGHT)] {
+        for mode in MODES {
+            let (fg, bg) = access_pill_colors(mode, p);
+            let r = contrast(fg, bg);
+            assert!(r >= 4.5, "{name}/{mode:?}: {r}");
         }
     }
 }

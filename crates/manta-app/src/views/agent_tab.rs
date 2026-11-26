@@ -1,19 +1,25 @@
 //! An embedded AI agent: its terminal, the bridge token it was launched with, and the status
-//! strip (connection/database, working directory, access mode, environment) shown above it.
+//! strip (engine, connection/database, working directory, access mode, environment) shown
+//! above it.
 
 use std::path::PathBuf;
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::state::TabId;
-use manta_app::ui::chrome::env_label;
-use manta_app::ui::tokens::{Palette, env_color};
+use manta_app::ui::components::{access_pill, engine_badge, env_dot};
+use manta_app::ui::theme_runtime::palette;
+use manta_app::ui::tokens::Palette;
 use manta_core::agent::AgentKind;
-use manta_core::connection::{AccessMode, EnvTag, WorktreeKey};
+use manta_core::connection::{AccessMode, EngineKind, EnvTag, WorktreeKey};
 use manta_terminal::view::TerminalView;
 
 /// What the status strip shows; fixed at launch, like the token's scope.
 pub struct AgentStatus {
+    pub engine: EngineKind,
     pub connection_name: String,
     pub database: String,
     pub cwd: PathBuf,
@@ -53,13 +59,14 @@ impl AgentTab {
         }
     }
 
-    /// Status strip above the terminal, then the terminal itself.
-    pub fn render(&self, p: &Palette) -> Div {
+    /// Status strip above the terminal, then the terminal itself on `terminal_bg`.
+    pub fn render(&self, cx: &App) -> Div {
+        let p = palette(cx);
         div()
             .size_full()
             .flex()
             .flex_col()
-            .child(self.status_strip(p))
+            .child(self.status_strip(cx))
             .when(self.status.cli_missing, |d| {
                 d.child(
                     strip(p)
@@ -67,37 +74,74 @@ impl AgentTab {
                         .child("`manta` CLI not found next to the app — build it with `cargo build -p manta-cli`"),
                 )
             })
-            .child(div().flex_1().min_h_0().child(self.terminal.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .bg(rgb(p.terminal_bg))
+                    .child(self.terminal.clone()),
+            )
     }
 
-    fn status_strip(&self, p: &Palette) -> Div {
+    /// Engine badge with connection / database, the working-directory chip (full path in
+    /// its tooltip), the access pill and the environment dot.
+    fn status_strip(&self, cx: &App) -> Div {
+        let p = palette(cx);
         let s = &self.status;
-        let place = if s.in_repo { "repo" } else { "scratch" };
-        strip(p)
-            .text_color(rgb(p.muted))
+        let path: SharedString = s.cwd.display().to_string().into();
+        let tip = path.clone();
+        let cwd = div()
+            .id(SharedString::from(format!("agent-cwd-{}", self.tab.0)))
+            .flex()
+            .items_center()
+            .gap_1()
+            .min_w_0()
+            .px_1p5()
+            .py_0p5()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(rgb(p.border))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .child(
+                Icon::new(if s.in_repo {
+                    IconName::FolderGit2
+                } else {
+                    IconName::Folder
+                })
+                .size_3()
+                .flex_none(),
+            )
             .child(
                 div()
                     .flex_none()
-                    .child(format!("{} / {}", s.connection_name, s.database)),
+                    .text_color(rgb(p.text))
+                    .child(if s.in_repo { "repo" } else { "scratch" }),
             )
             .child(
                 div()
                     .min_w_0()
                     .truncate()
-                    .child(format!("{place}: {}", s.cwd.display())),
-            )
-            .child(div().flex_none().child(access_mode_label(s.access_mode)))
+                    .font_family("JetBrains Mono")
+                    .child(path),
+            );
+        strip(p)
+            .text_color(rgb(p.muted))
             .child(
                 div()
+                    .flex()
                     .flex_none()
-                    .px_1p5()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(env_color(s.env_tag)))
-                    // Environment colours are not AA as text; the border carries the hue.
-                    .text_color(rgb(p.text))
-                    .child(env_label(s.env_tag)),
+                    .items_center()
+                    .gap_1p5()
+                    .child(engine_badge(s.engine, px(16.), cx))
+                    .child(
+                        div()
+                            .text_color(rgb(p.text))
+                            .child(format!("{} / {}", s.connection_name, s.database)),
+                    ),
             )
+            .child(cwd)
+            .child(access_pill(s.access_mode, cx))
+            .child(env_dot(s.env_tag, cx).flex_none())
     }
 }
 
@@ -113,12 +157,4 @@ fn strip(p: &Palette) -> Div {
         .border_b_1()
         .border_color(rgb(p.border))
         .text_xs()
-}
-
-fn access_mode_label(mode: AccessMode) -> &'static str {
-    match mode {
-        AccessMode::ReadOnly => "read-only",
-        AccessMode::ApprovalRequired => "approval required",
-        AccessMode::AutoApprove => "auto-approve",
-    }
 }

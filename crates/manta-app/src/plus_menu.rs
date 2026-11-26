@@ -1,0 +1,100 @@
+//! GPUI-free model of the tab strip's "+" menu: its entries, their shortcut labels and the
+//! search filter. The view lives in the binary (`views/plus_menu.rs`).
+
+use manta_core::agent::AgentKind;
+
+/// What choosing a "+" menu entry does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlusAction {
+    NewQuery,
+    OpenTable,
+    Approvals,
+    /// `split` opens the agent in a pane right of the active tab instead of a new tab.
+    LaunchAgent {
+        kind: AgentKind,
+        split: bool,
+    },
+    /// Asks for a command line, then launches it like an agent.
+    CustomCommand,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlusEntry {
+    pub label: &'static str,
+    /// Shortcut label shown right-aligned; the bindings themselves live elsewhere.
+    pub shortcut: Option<&'static str>,
+    pub action: PlusAction,
+    pub enabled: bool,
+    /// Why a disabled entry is disabled, shown on the row.
+    pub disabled_hint: Option<&'static str>,
+    /// Draw a separator above this entry.
+    pub separator_before: bool,
+}
+
+fn agent_label(kind: AgentKind) -> &'static str {
+    match kind {
+        AgentKind::ClaudeCode => "Claude Code",
+        AgentKind::Codex => "Codex",
+        AgentKind::Custom => "Custom command",
+    }
+}
+
+/// The menu's entries: actions, a separator, then the built-in agents in `detected` order
+/// (`installed == false` → disabled, "not found") and the custom command.
+pub fn plus_menu_entries(detected: &[(AgentKind, bool)]) -> Vec<PlusEntry> {
+    let action = |label, shortcut, action| PlusEntry {
+        label,
+        shortcut: Some(shortcut),
+        action,
+        enabled: true,
+        disabled_hint: None,
+        separator_before: false,
+    };
+    let mut entries = vec![
+        action("New Query", "Ctrl+N", PlusAction::NewQuery),
+        PlusEntry {
+            enabled: false,
+            disabled_hint: Some("Coming with the command palette"),
+            ..action("Open Table…", "Ctrl+O", PlusAction::OpenTable)
+        },
+        action("Approvals", "Ctrl+Shift+A", PlusAction::Approvals),
+    ];
+    let agents = detected
+        .iter()
+        .filter(|(kind, _)| *kind != AgentKind::Custom)
+        .copied()
+        .chain([(AgentKind::Custom, true)]);
+    for (i, (kind, installed)) in agents.enumerate() {
+        entries.push(PlusEntry {
+            label: agent_label(kind),
+            shortcut: None,
+            action: if kind == AgentKind::Custom {
+                PlusAction::CustomCommand
+            } else {
+                PlusAction::LaunchAgent { kind, split: false }
+            },
+            enabled: installed,
+            disabled_hint: (!installed).then_some("not found"),
+            separator_before: i == 0,
+        });
+    }
+    entries
+}
+
+/// Entries whose label contains `query` (trimmed, case-insensitive). A separator survives
+/// only when a visible entry precedes it.
+pub fn filter_plus_entries(entries: Vec<PlusEntry>, query: &str) -> Vec<PlusEntry> {
+    let query = query.trim().to_lowercase();
+    let mut out: Vec<PlusEntry> = Vec::new();
+    let mut pending_separator = false;
+    for mut entry in entries {
+        pending_separator |= entry.separator_before;
+        if !entry.label.to_lowercase().contains(&query) {
+            continue;
+        }
+        entry.separator_before = pending_separator && !out.is_empty();
+        pending_separator = false;
+        out.push(entry);
+    }
+    out
+}

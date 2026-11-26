@@ -1,7 +1,7 @@
 //! Small shared pieces of pane chrome, coloured from the active palette.
 
 use gpui_kit::*;
-use manta_core::connection::EnvTag;
+use manta_core::connection::{AccessMode, EnvTag};
 
 use super::tokens::Palette;
 
@@ -11,6 +11,15 @@ pub fn env_label(tag: EnvTag) -> &'static str {
         EnvTag::Local => "local",
         EnvTag::Staging => "staging",
         EnvTag::Prod => "prod",
+    }
+}
+
+/// Access-mode label shown in the status strips.
+pub fn access_mode_label(mode: AccessMode) -> &'static str {
+    match mode {
+        AccessMode::ReadOnly => "read-only",
+        AccessMode::ApprovalRequired => "approval required",
+        AccessMode::AutoApprove => "auto-approve",
     }
 }
 
