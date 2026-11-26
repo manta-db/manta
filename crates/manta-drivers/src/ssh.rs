@@ -296,7 +296,7 @@ impl Handler for HostKeyVerifier {
             ));
         };
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-        let mut same_algorithm_differs = false;
+        let mut has_records = false;
         for file in &self.files {
             // Unreadable/unparsable files contribute no keys: never an accept.
             let Ok(recorded) = known_host_keys_path(&self.host, self.port, file) else {
@@ -306,10 +306,13 @@ impl Handler for HostKeyVerifier {
                 if &k == key {
                     return Ok(true);
                 }
-                same_algorithm_differs |= k.algorithm() == key.algorithm();
+                has_records = true;
             }
         }
-        if same_algorithm_differs {
+        // Any recorded key for this host that does not match is a mismatch, even
+        // of a different algorithm: otherwise a MITM could offer another key type
+        // and get the first-contact "trust this host?" prompt.
+        if has_records {
             Err(HandlerError::Mismatch { fingerprint })
         } else {
             Err(HandlerError::Unknown { fingerprint })

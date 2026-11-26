@@ -290,6 +290,22 @@ async fn ssh_mismatched_host_key_is_rejected() {
 }
 
 #[tokio::test]
+async fn ssh_host_key_of_different_algorithm_is_mismatch_not_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    // Server presents an ECDSA key; the recorded key for this host is ed25519.
+    let ssh = start_ssh_server(include_str!("fixtures/ssh_keys/k4")).await;
+    let m = trusted_manager(dir.path(), ssh).await;
+    let r = m
+        .open(&ssh_cfg(ssh), &pw_secrets("pw"), "127.0.0.1", 1)
+        .await;
+    assert!(
+        matches!(r, Err(MantaError::SshHostKeyMismatch { .. })),
+        "got {:?}",
+        r.err()
+    );
+}
+
+#[tokio::test]
 async fn ssh_known_hosts_file_is_honoured_read_only() {
     let dir = tempfile::tempdir().unwrap();
     let echo = start_echo_server().await;
