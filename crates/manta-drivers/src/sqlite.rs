@@ -1,0 +1,408 @@
+//! SQLite driver (rusqlite on `spawn_blocking`, one connection per driver).
+
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use async_trait::async_trait;
+use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
+use manta_core::driver::{
+    CellEdit, ColumnInfo, DataModel, DriverAdapter, DriverCapabilities, ForeignKeyInfo, IndexInfo,
+    ObjectSchema, PageRequest, QueryResult, SchemaSummary, Value,
+};
+use manta_core::{MantaError, Result};
+use rusqlite::types::{Value as SqlValue, ValueRef};
+use rusqlite::{Connection, InterruptHandle, params_from_iter};
+
+use crate::sql_util::{build_edit_sql_in, build_page_sql_in, quote_ident};
+
+const ENGINE: EngineKind = EngineKind::Sqlite;
+
+fn db_err(e: rusqlite::Error) -> MantaError {
+    MantaError::Driver(e.to_string())
+}
+
+/// Schema qualifier for SQL: `None` for the default `main` schema.
+fn schema_of(database: &str) -> Option<&str> {
+    (database != "main").then_some(database)
+}
+
+fn to_sql(v: &Value) -> SqlValue {
+    match v {
+        Value::Null => SqlValue::Null,
+        Value::Bool(b) => SqlValue::Integer(i64::from(*b)),
+        Value::Int(i) => SqlValue::Integer(*i),
+        Value::Float(f) => SqlValue::Real(*f),
+        Value::Text(s) => SqlValue::Text(s.clone()),
+        Value::Bytes(b) => SqlValue::Blob(b.clone()),
+        Value::Json(j) => SqlValue::Text(j.to_string()),
+    }
+}
+
+fn from_sql(v: ValueRef<'_>) -> Value {
+    match v {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(i) => Value::Int(i),
+        ValueRef::Real(f) => Value::Float(f),
+        ValueRef::Text(t) => Value::Text(String::from_utf8_lossy(t).into_owned()),
+        ValueRef::Blob(b) => Value::Bytes(b.to_vec()),
+    }
+}
+
+/// Runs `sql` and collects up to `limit` rows (plus a truncation flag).
+fn run_query(conn: &Connection, sql: &str, limit: Option<usize>) -> Result<QueryResult> {
+    let start = Instant::now();
+    let mut stmt = conn.prepare(sql).map_err(db_err)?;
+    let columns: Vec<ColumnInfo> = stmt
+        .columns()
+        .iter()
+        .map(|c| ColumnInfo {
+            name: c.name().to_string(),
+            data_type: c.decl_type().unwrap_or_default().to_string(),
+            nullable: true,
+            is_primary_key: false,
+            default_value: None,
+        })
+        .collect();
+    let width = columns.len();
+    let mut rows = Vec::new();
+    let mut truncated = false;
+    let mut cursor = stmt.query([]).map_err(db_err)?;
+    while let Some(row) = cursor.next().map_err(db_err)? {
+        if limit.is_some_and(|l| rows.len() >= l) {
+            truncated = true;
+            break;
+        }
+        let mut out = Vec::with_capacity(width);
+        for i in 0..width {
+            out.push(from_sql(row.get_ref(i).map_err(db_err)?));
+        }
+        rows.push(out);
+    }
+    Ok(QueryResult {
+        columns,
+        rows,
+        rows_affected: 0,
+        execution_time_ms: start.elapsed().as_millis() as u64,
+        truncated,
+        total_count: None,
+    })
+}
+
+/// Runs `f` with `PRAGMA query_only = ON`, always switching it off again afterwards.
+fn read_only<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    conn.pragma_update(None, "query_only", true)
+        .map_err(db_err)?;
+    let out = f(conn);
+    let reset = conn
+        .pragma_update(None, "query_only", false)
+        .map_err(db_err);
+    let value = out?;
+    reset?;
+    Ok(value)
+}
+
+pub struct SqliteDriver {
+    conn: Arc<Mutex<Option<Connection>>>,
+    interrupt: InterruptHandle,
+}
+
+impl SqliteDriver {
+    /// Opens the database at `cfg.file_path` (`:memory:` allowed).
+    pub async fn connect(cfg: &ConnectionConfig, secrets: &ResolvedSecrets) -> Result<Self> {
+        let path = cfg
+            .file_path
+            .clone()
+            .ok_or_else(|| MantaError::Connection("sqlite connection has no file path".into()))?;
+        let key = secrets.sqlcipher_key.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&path)
+                .map_err(|e| MantaError::Connection(format!("open {}: {e}", path.display())))?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))
+                .map_err(db_err)?;
+            apply_key(&conn, key.as_deref())?;
+            // Fail now (not on first query) if the file is not a usable database.
+            conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+                .map_err(|e| MantaError::Connection(format!("not a usable database: {e}")))?;
+            let interrupt = conn.get_interrupt_handle();
+            Ok(Self {
+                conn: Arc::new(Mutex::new(Some(conn))),
+                interrupt,
+            })
+        })
+        .await
+        .map_err(|e| MantaError::Connection(format!("open task failed: {e}")))?
+    }
+
+    async fn with_conn<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let slot = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = guard
+                .as_mut()
+                .ok_or_else(|| MantaError::Connection("connection is closed".into()))?;
+            f(conn)
+        })
+        .await
+        .map_err(|e| MantaError::Driver(format!("blocking task failed: {e}")))?
+    }
+}
+
+#[cfg(feature = "sqlcipher")]
+fn apply_key(conn: &Connection, key: Option<&str>) -> Result<()> {
+    if let Some(key) = key {
+        conn.pragma_update(None, "key", key).map_err(db_err)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "sqlcipher"))]
+fn apply_key(_conn: &Connection, key: Option<&str>) -> Result<()> {
+    match key {
+        Some(_) => Err(MantaError::Unsupported(
+            "encrypted databases need the `sqlcipher` feature".into(),
+        )),
+        None => Ok(()),
+    }
+}
+
+fn pragma_rows<T>(
+    conn: &Connection,
+    sql: &str,
+    map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    let mut stmt = conn.prepare(sql).map_err(db_err)?;
+    let rows = stmt.query_map([], map).map_err(db_err)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(db_err)
+}
+
+fn object_schema(
+    conn: &Connection,
+    database: &str,
+    name: &str,
+    kind: String,
+) -> Result<ObjectSchema> {
+    let db = quote_ident(ENGINE, database);
+    let tbl = quote_ident(ENGINE, name);
+
+    let columns = pragma_rows(conn, &format!("PRAGMA {db}.table_info({tbl})"), |r| {
+        Ok(ColumnInfo {
+            name: r.get(1)?,
+            data_type: r.get(2)?,
+            nullable: r.get::<_, i64>(3)? == 0,
+            is_primary_key: r.get::<_, i64>(5)? > 0,
+            default_value: r.get(4)?,
+        })
+    })?;
+
+    let index_list = pragma_rows(conn, &format!("PRAGMA {db}.index_list({tbl})"), |r| {
+        Ok((
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)? != 0,
+            r.get::<_, String>(3)? == "pk",
+        ))
+    })?;
+    let mut indexes = Vec::new();
+    for (idx_name, is_unique, is_primary) in index_list {
+        let cols = pragma_rows(
+            conn,
+            &format!("PRAGMA {db}.index_info({})", quote_ident(ENGINE, &idx_name)),
+            |r| r.get::<_, Option<String>>(2),
+        )?;
+        indexes.push(IndexInfo {
+            name: idx_name,
+            columns: cols.into_iter().map(Option::unwrap_or_default).collect(),
+            is_unique,
+            is_primary,
+        });
+    }
+
+    // One row per (fk id, column); rows for a key are contiguous and ordered by seq.
+    let fk_rows = pragma_rows(conn, &format!("PRAGMA {db}.foreign_key_list({tbl})"), |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(4)?,
+        ))
+    })?;
+    let mut foreign_keys: Vec<ForeignKeyInfo> = Vec::new();
+    let mut last_id = None;
+    for (id, table, from, to) in fk_rows {
+        if last_id != Some(id) {
+            foreign_keys.push(ForeignKeyInfo {
+                name: None,
+                columns: Vec::new(),
+                referenced_table: table,
+                referenced_columns: Vec::new(),
+            });
+            last_id = Some(id);
+        }
+        let fk = foreign_keys.last_mut().expect("pushed above");
+        fk.columns.push(from);
+        fk.referenced_columns.extend(to);
+    }
+
+    Ok(ObjectSchema {
+        name: name.to_string(),
+        schema: Some(database.to_string()),
+        kind,
+        columns,
+        indexes,
+        foreign_keys,
+    })
+}
+
+#[async_trait]
+impl DriverAdapter for SqliteDriver {
+    fn engine(&self) -> EngineKind {
+        ENGINE
+    }
+
+    fn capabilities(&self) -> DriverCapabilities {
+        DriverCapabilities {
+            data_model: DataModel::Tabular,
+            supports_schemas: false,
+            supports_transactions: true,
+            supports_explain: true,
+            supports_cancel: true,
+            supports_inline_edit: true,
+            supports_pagination: true,
+        }
+    }
+
+    async fn list_databases(&self) -> Result<Vec<String>> {
+        self.with_conn(|conn| pragma_rows(conn, "PRAGMA database_list", |r| r.get(1)))
+            .await
+    }
+
+    async fn get_schema(&self, database: &str, object: Option<&str>) -> Result<SchemaSummary> {
+        let database = database.to_string();
+        let object = object.map(str::to_string);
+        self.with_conn(move |conn| {
+            let master = format!("{}.sqlite_master", quote_ident(ENGINE, &database));
+            let mut sql = format!(
+                "SELECT name, type FROM {master} WHERE type IN ('table','view') \
+                 AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'"
+            );
+            if object.is_some() {
+                sql.push_str(" AND name = ?1");
+            }
+            sql.push_str(" ORDER BY name");
+            let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+            let map = |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?));
+            let found: Vec<(String, String)> = match &object {
+                Some(o) => stmt.query_map([o], map),
+                None => stmt.query_map([], map),
+            }
+            .map_err(db_err)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(db_err)?;
+            if let Some(o) = &object
+                && found.is_empty()
+            {
+                return Err(MantaError::Driver(format!("object not found: {o}")));
+            }
+            let objects = found
+                .into_iter()
+                .map(|(name, kind)| object_schema(conn, &database, &name, kind))
+                .collect::<Result<_>>()?;
+            Ok(SchemaSummary { database, objects })
+        })
+        .await
+    }
+
+    async fn fetch_page(&self, database: &str, req: PageRequest) -> Result<QueryResult> {
+        let database = database.to_string();
+        self.with_conn(move |conn| {
+            let (sql, count_sql) = build_page_sql_in(ENGINE, schema_of(&database), &req);
+            read_only(conn, |conn| {
+                let mut page = run_query(conn, &sql, None)?;
+                let total: i64 = conn
+                    .query_row(&count_sql, [], |r| r.get(0))
+                    .map_err(db_err)?;
+                page.total_count = Some(total as u64);
+                Ok(page)
+            })
+        })
+        .await
+    }
+
+    async fn execute_read(
+        &self,
+        _database: &str,
+        query: &str,
+        limit: Option<usize>,
+    ) -> Result<QueryResult> {
+        let query = query.to_string();
+        self.with_conn(move |conn| read_only(conn, |conn| run_query(conn, &query, limit)))
+            .await
+    }
+
+    async fn execute_write(&self, _database: &str, statement: &str) -> Result<QueryResult> {
+        let statement = statement.to_string();
+        self.with_conn(move |conn| {
+            let start = Instant::now();
+            if let Err(e) = conn.execute_batch(&statement) {
+                if !conn.is_autocommit() {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+                return Err(db_err(e));
+            }
+            Ok(QueryResult {
+                rows_affected: conn.changes(),
+                execution_time_ms: start.elapsed().as_millis() as u64,
+                ..Default::default()
+            })
+        })
+        .await
+    }
+
+    async fn apply_edits(&self, database: &str, table: &str, edits: &[CellEdit]) -> Result<u64> {
+        if edits.iter().any(|e| e.primary_key.is_empty()) {
+            return Err(MantaError::QueryRejected(
+                "cell edit without a primary key would update every row".into(),
+            ));
+        }
+        let database = database.to_string();
+        let table = table.to_string();
+        let edits = edits.to_vec();
+        self.with_conn(move |conn| {
+            // Dropping `tx` on error rolls everything back.
+            let tx = conn.transaction().map_err(db_err)?;
+            let mut affected = 0u64;
+            for edit in &edits {
+                let sql = build_edit_sql_in(ENGINE, schema_of(&database), &table, edit);
+                let params = std::iter::once(&edit.new_value)
+                    .chain(edit.primary_key.iter().map(|(_, v)| v))
+                    .map(to_sql);
+                affected += tx.execute(&sql, params_from_iter(params)).map_err(db_err)? as u64;
+            }
+            tx.commit().map_err(db_err)?;
+            Ok(affected)
+        })
+        .await
+    }
+
+    async fn cancel_query(&self, _query_id: &str) -> Result<()> {
+        // One connection per driver, so there is at most one query in flight.
+        self.interrupt.interrupt();
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<()> {
+        self.interrupt.interrupt();
+        let slot = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            match conn {
+                Some(c) => c.close().map_err(|(_, e)| db_err(e)),
+                None => Ok(()),
+            }
+        })
+        .await
+        .map_err(|e| MantaError::Driver(format!("close task failed: {e}")))?
+    }
+}

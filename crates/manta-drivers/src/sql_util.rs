@@ -1,0 +1,86 @@
+//! Engine-aware SQL identifier quoting and statement builders.
+
+use manta_core::connection::EngineKind;
+use manta_core::driver::{CellEdit, PageRequest, SortDirection};
+
+/// Quotes an identifier for `engine`, doubling embedded quote characters.
+pub fn quote_ident(engine: EngineKind, ident: &str) -> String {
+    match engine {
+        EngineKind::MySql | EngineKind::MariaDb => format!("`{}`", ident.replace('`', "``")),
+        _ => format!("\"{}\"", ident.replace('"', "\"\"")),
+    }
+}
+
+/// Quotes `name`, prefixed by `schema` when given.
+pub fn quote_qualified(engine: EngineKind, schema: Option<&str>, name: &str) -> String {
+    match schema {
+        Some(s) => format!("{}.{}", quote_ident(engine, s), quote_ident(engine, name)),
+        None => quote_ident(engine, name),
+    }
+}
+
+/// Builds the page query and its matching count query.
+///
+/// `req.filter` is a raw boolean SQL expression supplied by the caller (it cannot be
+/// bound); run these queries on a read-only connection.
+pub fn build_page_sql(engine: EngineKind, req: &PageRequest) -> (String, String) {
+    build_page_sql_in(engine, None, req)
+}
+
+/// Like [`build_page_sql`] with the object qualified by `schema`.
+pub fn build_page_sql_in(
+    engine: EngineKind,
+    schema: Option<&str>,
+    req: &PageRequest,
+) -> (String, String) {
+    let mut from = format!("FROM {}", quote_qualified(engine, schema, &req.object));
+    if let Some(filter) = req.filter.as_deref().filter(|f| !f.trim().is_empty()) {
+        from.push_str(&format!(" WHERE ({filter})"));
+    }
+    let mut sql = format!("SELECT * {from}");
+    if let Some(sort) = &req.sort {
+        let dir = match sort.direction {
+            SortDirection::Asc => "ASC",
+            SortDirection::Desc => "DESC",
+        };
+        sql.push_str(&format!(
+            " ORDER BY {} {dir}",
+            quote_ident(engine, &sort.column)
+        ));
+    }
+    sql.push_str(&format!(" LIMIT {} OFFSET {}", req.limit, req.offset));
+    (sql, format!("SELECT COUNT(*) {from}"))
+}
+
+/// Builds a parameterised `UPDATE` for one cell edit.
+///
+/// Parameters, in order: the new value, then each primary-key value.
+pub fn build_edit_sql(engine: EngineKind, table: &str, edit: &CellEdit) -> String {
+    build_edit_sql_in(engine, None, table, edit)
+}
+
+/// Like [`build_edit_sql`] with the table qualified by `schema`.
+pub fn build_edit_sql_in(
+    engine: EngineKind,
+    schema: Option<&str>,
+    table: &str,
+    edit: &CellEdit,
+) -> String {
+    let placeholder = |n: usize| match engine {
+        EngineKind::Postgres => format!("${n}"),
+        _ => "?".to_string(),
+    };
+    let wheres: Vec<String> = edit
+        .primary_key
+        .iter()
+        .enumerate()
+        .map(|(i, (col, _))| format!("{} = {}", quote_ident(engine, col), placeholder(i + 2)))
+        .collect();
+    format!(
+        "UPDATE {} SET {} = {} WHERE {}",
+        quote_qualified(engine, schema, table),
+        quote_ident(engine, &edit.column),
+        placeholder(1),
+        wheres.join(" AND ")
+    )
+}

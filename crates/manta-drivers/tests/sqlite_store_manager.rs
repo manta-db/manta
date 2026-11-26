@@ -1,0 +1,374 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use manta_core::connection::{ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets};
+use manta_core::driver::{
+    CellEdit, DriverAdapter, DriverFactory, DriverProvider, DriverRegistry, PageRequest,
+    SortDirection, SortSpec, Value,
+};
+use manta_drivers::manager::ConnectionManager;
+use manta_drivers::register_builtin_drivers;
+use manta_drivers::sql_util::quote_ident;
+use manta_drivers::sqlite::SqliteDriver;
+use manta_drivers::store::{ConnectionStore, InMemorySecretStore, SecretStore};
+
+fn sqlite_cfg(id: &str, path: PathBuf) -> ConnectionConfig {
+    let mut cfg = ConnectionConfig::new(id, EngineKind::Sqlite, EnvTag::Local);
+    cfg.id = id.to_string();
+    cfg.file_path = Some(path);
+    cfg
+}
+
+async fn open(dir: &tempfile::TempDir) -> SqliteDriver {
+    let cfg = sqlite_cfg("t", dir.path().join("t.db"));
+    let drv = SqliteDriver::connect(&cfg, &ResolvedSecrets::default())
+        .await
+        .unwrap();
+    drv.execute_write(
+        "main",
+        "CREATE TABLE teams(id INTEGER PRIMARY KEY, title TEXT);
+         CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER DEFAULT 7,
+                            team_id INTEGER REFERENCES teams(id));
+         CREATE UNIQUE INDEX users_name ON users(name);
+         CREATE VIEW v_users AS SELECT id, name FROM users;
+         INSERT INTO teams VALUES (1, 'core');
+         INSERT INTO users VALUES (1,'ann',30,1),(2,'bob',25,1),(3,'cy',41,NULL),(4,'di',19,NULL);",
+    )
+    .await
+    .unwrap();
+    drv
+}
+
+async fn names(drv: &SqliteDriver) -> Vec<Value> {
+    let r = drv
+        .execute_read("main", "SELECT name FROM users ORDER BY id", None)
+        .await
+        .unwrap();
+    r.rows.into_iter().map(|mut row| row.remove(0)).collect()
+}
+
+#[test]
+fn sql_util_quotes() {
+    assert_eq!(quote_ident(EngineKind::Sqlite, "a\"b"), "\"a\"\"b\"");
+    assert_eq!(quote_ident(EngineKind::Postgres, "a\"b"), "\"a\"\"b\"");
+    assert_eq!(quote_ident(EngineKind::MySql, "a`b"), "`a``b`");
+    assert_eq!(quote_ident(EngineKind::MariaDb, "a`b"), "`a``b`");
+}
+
+#[test]
+fn store_never_writes_plaintext_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sub").join("connections.json");
+    let mem = Arc::new(InMemorySecretStore::default());
+    let store = ConnectionStore::new(path.clone(), mem.clone());
+
+    let mut cfg = ConnectionConfig::new("pg", EngineKind::Postgres, EnvTag::Prod);
+    cfg.host = Some("db.example".into());
+    let secrets = ResolvedSecrets {
+        password: Some("hunter2-plaintext".into()),
+        ssh_passphrase: Some("pass-phrase-xyz".into()),
+        ..Default::default()
+    };
+    let saved = store.save(cfg.clone(), secrets).unwrap();
+    let secret_ref = saved.secret_ref.clone().expect("secret_ref generated");
+
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains("hunter2-plaintext"));
+    assert!(!raw.contains("pass-phrase-xyz"));
+    assert!(raw.contains("db.example"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    // No temp file left behind.
+    assert_eq!(
+        std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+        1
+    );
+
+    // Secrets live in the secret store and round-trip.
+    assert!(mem.get(&secret_ref).unwrap().is_some());
+    let resolved = store.resolve_secrets(&cfg.id).unwrap();
+    assert_eq!(resolved.password.as_deref(), Some("hunter2-plaintext"));
+    assert_eq!(resolved.ssh_passphrase.as_deref(), Some("pass-phrase-xyz"));
+    assert_eq!(
+        store.get(&cfg.id).unwrap().unwrap().host.as_deref(),
+        Some("db.example")
+    );
+    assert_eq!(store.list().unwrap().len(), 1);
+
+    store.delete(&cfg.id).unwrap();
+    assert!(store.list().unwrap().is_empty());
+    assert!(mem.get(&secret_ref).unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manager_opens_each_connection_once_under_concurrency() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(ConnectionStore::new(
+        dir.path().join("connections.json"),
+        Arc::new(InMemorySecretStore::default()),
+    ));
+    store
+        .save(
+            sqlite_cfg("c1", dir.path().join("c1.db")),
+            ResolvedSecrets::default(),
+        )
+        .unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let factory: DriverFactory = Arc::new(move |(cfg, secrets)| {
+        let counter = counter.clone();
+        Box::pin(async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let drv = SqliteDriver::connect(&cfg, &secrets).await?;
+            Ok(Arc::new(drv) as Arc<dyn DriverAdapter>)
+        })
+    });
+    let mut reg = DriverRegistry::new();
+    reg.register(EngineKind::Sqlite, factory);
+    let mgr = Arc::new(ConnectionManager::new(reg, store));
+
+    let mut handles = Vec::new();
+    for _ in 0..10 {
+        let m = mgr.clone();
+        handles.push(tokio::spawn(
+            async move { m.driver("c1").await.map(|_| ()) },
+        ));
+    }
+    for h in handles {
+        h.await.unwrap().unwrap();
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(mgr.is_connected("c1"));
+
+    mgr.disconnect("c1").await.unwrap();
+    assert!(!mgr.is_connected("c1"));
+    mgr.driver("c1").await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    assert!(mgr.driver("missing").await.is_err());
+}
+
+#[tokio::test]
+async fn manager_failed_connect_does_not_poison_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(ConnectionStore::new(
+        dir.path().join("connections.json"),
+        Arc::new(InMemorySecretStore::default()),
+    ));
+    store
+        .save(
+            sqlite_cfg("c1", dir.path().join("c1.db")),
+            ResolvedSecrets::default(),
+        )
+        .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let factory: DriverFactory = Arc::new(move |(cfg, secrets)| {
+        let n = counter.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if n == 0 {
+                return Err(manta_core::MantaError::Connection("boom".into()));
+            }
+            let drv = SqliteDriver::connect(&cfg, &secrets).await?;
+            Ok(Arc::new(drv) as Arc<dyn DriverAdapter>)
+        })
+    });
+    let mut reg = DriverRegistry::new();
+    reg.register(EngineKind::Sqlite, factory);
+    let mgr = ConnectionManager::new(reg, store);
+    assert!(mgr.driver("c1").await.is_err());
+    assert!(!mgr.is_connected("c1"));
+    mgr.driver("c1").await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn builtin_registry_supports_sqlite() {
+    let mut reg = DriverRegistry::new();
+    register_builtin_drivers(&mut reg);
+    assert!(reg.supports(EngineKind::Sqlite));
+}
+
+#[tokio::test]
+async fn sqlite_crud_schema_paging() {
+    let dir = tempfile::tempdir().unwrap();
+    let drv = open(&dir).await;
+
+    assert!(
+        drv.list_databases()
+            .await
+            .unwrap()
+            .contains(&"main".to_string())
+    );
+
+    let summary = drv.get_schema("main", None).await.unwrap();
+    let kinds: Vec<_> = summary
+        .objects
+        .iter()
+        .map(|o| (o.name.as_str(), o.kind.as_str()))
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![("teams", "table"), ("users", "table"), ("v_users", "view")]
+    );
+
+    let users = drv
+        .get_schema("main", Some("users"))
+        .await
+        .unwrap()
+        .objects
+        .remove(0);
+    let id = &users.columns[0];
+    assert!(id.is_primary_key && id.name == "id");
+    let name = &users.columns[1];
+    assert!(!name.nullable && !name.is_primary_key);
+    assert_eq!(users.columns[2].default_value.as_deref(), Some("7"));
+    assert!(
+        users
+            .indexes
+            .iter()
+            .any(|i| i.name == "users_name" && i.is_unique && i.columns == ["name"])
+    );
+    assert_eq!(users.foreign_keys.len(), 1);
+    assert_eq!(users.foreign_keys[0].columns, ["team_id"]);
+    assert_eq!(users.foreign_keys[0].referenced_table, "teams");
+    assert_eq!(users.foreign_keys[0].referenced_columns, ["id"]);
+    assert!(drv.get_schema("main", Some("nope")).await.is_err());
+
+    let page = drv
+        .fetch_page(
+            "main",
+            PageRequest {
+                object: "users".into(),
+                limit: 2,
+                offset: 1,
+                sort: Some(SortSpec {
+                    column: "age".into(),
+                    direction: SortDirection::Desc,
+                }),
+                filter: Some("age > 20".into()),
+            },
+        )
+        .await
+        .unwrap();
+    // age > 20: cy(41), ann(30), bob(25); desc, offset 1 -> ann, bob
+    assert_eq!(page.total_count, Some(3));
+    assert_eq!(page.rows.len(), 2);
+    assert_eq!(page.rows[0][1], Value::Text("ann".into()));
+    assert_eq!(page.rows[1][1], Value::Text("bob".into()));
+    assert_eq!(page.columns[1].name, "name");
+
+    // Writes + limited reads.
+    let w = drv
+        .execute_write("main", "INSERT INTO users(name, age) VALUES ('ed', 5)")
+        .await
+        .unwrap();
+    assert_eq!(w.rows_affected, 1);
+    let r = drv
+        .execute_read("main", "SELECT id FROM users ORDER BY id", Some(3))
+        .await
+        .unwrap();
+    assert_eq!(r.rows.len(), 3);
+    assert!(r.truncated);
+
+    // Edit by primary key, with a value that must be bound, not interpolated.
+    let n = drv
+        .apply_edits(
+            "main",
+            "users",
+            &[CellEdit {
+                primary_key: vec![("id".into(), Value::Int(1))],
+                column: "name".into(),
+                new_value: Value::Text("o'brien\"; DROP TABLE users; --".into()),
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(
+        names(&drv).await[0],
+        Value::Text("o'brien\"; DROP TABLE users; --".into())
+    );
+}
+
+#[tokio::test]
+async fn sqlite_read_layer_blocks_writes_directly() {
+    let dir = tempfile::tempdir().unwrap();
+    let drv = open(&dir).await;
+    assert!(
+        drv.execute_read("main", "DELETE FROM users", None)
+            .await
+            .is_err()
+    );
+    assert_eq!(names(&drv).await.len(), 4);
+    assert!(
+        drv.execute_read("main", "SELECT load_extension('x')", None)
+            .await
+            .is_err()
+    );
+    // query_only was reset: writes work again.
+    drv.execute_write("main", "DELETE FROM users WHERE id = 4")
+        .await
+        .unwrap();
+    assert_eq!(names(&drv).await.len(), 3);
+}
+
+#[tokio::test]
+async fn sqlite_execute_write_rolls_back_failed_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let drv = open(&dir).await;
+    let before = names(&drv).await;
+    let res = drv
+        .execute_write(
+            "main",
+            "BEGIN; UPDATE users SET name='x' WHERE id IN (2,3,4); INSERT INTO missing VALUES(1); COMMIT;",
+        )
+        .await;
+    assert!(res.is_err());
+    assert_eq!(names(&drv).await, before);
+    // No dangling transaction: a new BEGIN would fail if one were still open.
+    drv.execute_write(
+        "main",
+        "BEGIN; UPDATE users SET name='z' WHERE id = 2; COMMIT;",
+    )
+    .await
+    .unwrap();
+    assert_eq!(names(&drv).await[1], Value::Text("z".into()));
+}
+
+#[tokio::test]
+async fn apply_edits_atomic() {
+    let dir = tempfile::tempdir().unwrap();
+    let drv = open(&dir).await;
+    let before = names(&drv).await;
+    let edit = |id: i64, col: &str, v: &str| CellEdit {
+        primary_key: vec![("id".into(), Value::Int(id))],
+        column: col.into(),
+        new_value: Value::Text(v.into()),
+    };
+    let res = drv
+        .apply_edits(
+            "main",
+            "users",
+            &[edit(1, "name", "first"), edit(2, "no_such_col", "x")],
+        )
+        .await;
+    assert!(res.is_err());
+    assert_eq!(names(&drv).await, before);
+
+    let empty_pk = CellEdit {
+        primary_key: vec![],
+        column: "name".into(),
+        new_value: Value::Null,
+    };
+    assert!(drv.apply_edits("main", "users", &[empty_pk]).await.is_err());
+    assert_eq!(names(&drv).await, before);
+}

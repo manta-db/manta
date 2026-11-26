@@ -1,0 +1,254 @@
+//! Connection configuration persistence. Secrets only ever go through a [`SecretStore`].
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use manta_core::connection::{ConnectionConfig, ResolvedSecrets};
+use manta_core::{MantaError, Result};
+use serde::{Deserialize, Serialize};
+
+const KEYRING_SERVICE: &str = "manta";
+
+/// Default location of the connection list: `<config dir>/manta/connections.json`.
+pub fn default_config_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("manta").join("connections.json"))
+}
+
+/// Opaque secret storage keyed by a connection's `secret_ref`.
+pub trait SecretStore: Send + Sync {
+    fn get(&self, key: &str) -> Result<Option<String>>;
+    fn set(&self, key: &str, value: &str) -> Result<()>;
+    fn delete(&self, key: &str) -> Result<()>;
+}
+
+/// OS keyring backed secret store (service name `manta`).
+#[derive(Debug, Default)]
+pub struct KeyringSecretStore;
+
+fn keyring_err(e: keyring::Error) -> MantaError {
+    MantaError::Auth(format!("keyring: {e}"))
+}
+
+impl KeyringSecretStore {
+    fn entry(key: &str) -> Result<keyring::Entry> {
+        keyring::Entry::new(KEYRING_SERVICE, key).map_err(keyring_err)
+    }
+}
+
+impl SecretStore for KeyringSecretStore {
+    fn get(&self, key: &str) -> Result<Option<String>> {
+        match Self::entry(key)?.get_password() {
+            Ok(v) => Ok(Some(v)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(keyring_err(e)),
+        }
+    }
+
+    fn set(&self, key: &str, value: &str) -> Result<()> {
+        Self::entry(key)?.set_password(value).map_err(keyring_err)
+    }
+
+    fn delete(&self, key: &str) -> Result<()> {
+        match Self::entry(key)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(keyring_err(e)),
+        }
+    }
+}
+
+/// In-process secret store for tests and headless use.
+#[derive(Default)]
+pub struct InMemorySecretStore {
+    map: Mutex<HashMap<String, String>>,
+}
+
+impl InMemorySecretStore {
+    fn map(&self) -> MutexGuard<'_, HashMap<String, String>> {
+        self.map.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl SecretStore for InMemorySecretStore {
+    fn get(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.map().get(key).cloned())
+    }
+
+    fn set(&self, key: &str, value: &str) -> Result<()> {
+        self.map().insert(key.to_string(), value.to_string());
+        Ok(())
+    }
+
+    fn delete(&self, key: &str) -> Result<()> {
+        self.map().remove(key);
+        Ok(())
+    }
+}
+
+/// Serialized form of [`ResolvedSecrets`] kept in the secret store (one blob per `secret_ref`).
+#[derive(Default, Serialize, Deserialize)]
+struct SecretBlob {
+    password: Option<String>,
+    ssh_password: Option<String>,
+    ssh_passphrase: Option<String>,
+    tls_client_key_pem: Option<String>,
+    sqlcipher_key: Option<String>,
+}
+
+impl From<ResolvedSecrets> for SecretBlob {
+    fn from(s: ResolvedSecrets) -> Self {
+        Self {
+            password: s.password,
+            ssh_password: s.ssh_password,
+            ssh_passphrase: s.ssh_passphrase,
+            tls_client_key_pem: s.tls_client_key_pem,
+            sqlcipher_key: s.sqlcipher_key,
+        }
+    }
+}
+
+impl From<SecretBlob> for ResolvedSecrets {
+    fn from(b: SecretBlob) -> Self {
+        Self {
+            password: b.password,
+            ssh_password: b.ssh_password,
+            ssh_passphrase: b.ssh_passphrase,
+            tls_client_key_pem: b.tls_client_key_pem,
+            sqlcipher_key: b.sqlcipher_key,
+        }
+    }
+}
+
+fn is_empty(s: &ResolvedSecrets) -> bool {
+    s.password.is_none()
+        && s.ssh_password.is_none()
+        && s.ssh_passphrase.is_none()
+        && s.tls_client_key_pem.is_none()
+        && s.sqlcipher_key.is_none()
+}
+
+/// Persists connection configs as JSON and their secrets in a [`SecretStore`].
+pub struct ConnectionStore {
+    config_path: PathBuf,
+    secrets: Arc<dyn SecretStore>,
+    write_lock: Mutex<()>,
+}
+
+impl ConnectionStore {
+    pub fn new(config_path: PathBuf, secrets: Arc<dyn SecretStore>) -> Self {
+        Self {
+            config_path,
+            secrets,
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn list(&self) -> Result<Vec<ConnectionConfig>> {
+        match std::fs::read(&self.config_path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+                MantaError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn get(&self, id: &str) -> Result<Option<ConnectionConfig>> {
+        Ok(self.list()?.into_iter().find(|c| c.id == id))
+    }
+
+    /// Saves (insert or replace by id) `cfg`; its secrets replace any previously stored ones.
+    ///
+    /// A `secret_ref` is generated when secrets are given and none is set. Returns the
+    /// config as persisted.
+    pub fn save(
+        &self,
+        mut cfg: ConnectionConfig,
+        secrets: ResolvedSecrets,
+    ) -> Result<ConnectionConfig> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if is_empty(&secrets) {
+            if let Some(r) = &cfg.secret_ref {
+                self.secrets.delete(r)?;
+            }
+        } else {
+            let key = cfg
+                .secret_ref
+                .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
+                .clone();
+            let blob = serde_json::to_string(&SecretBlob::from(secrets))
+                .map_err(|e| MantaError::Auth(format!("encode secrets: {e}")))?;
+            self.secrets.set(&key, &blob)?;
+        }
+        let mut all = self.list()?;
+        match all.iter_mut().find(|c| c.id == cfg.id) {
+            Some(slot) => *slot = cfg.clone(),
+            None => all.push(cfg.clone()),
+        }
+        self.write_all(&all)?;
+        Ok(cfg)
+    }
+
+    /// Removes a connection and its stored secrets. Unknown ids are a no-op.
+    pub fn delete(&self, id: &str) -> Result<()> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = self.list()?;
+        let Some(pos) = all.iter().position(|c| c.id == id) else {
+            return Ok(());
+        };
+        let removed = all.remove(pos);
+        self.write_all(&all)?;
+        if let Some(r) = removed.secret_ref {
+            self.secrets.delete(&r)?;
+        }
+        Ok(())
+    }
+
+    /// Loads the secrets saved for connection `id` (empty when it has none).
+    pub fn resolve_secrets(&self, id: &str) -> Result<ResolvedSecrets> {
+        let cfg = self
+            .get(id)?
+            .ok_or_else(|| MantaError::Connection(format!("unknown connection: {id}")))?;
+        let Some(key) = cfg.secret_ref else {
+            return Ok(ResolvedSecrets::default());
+        };
+        match self.secrets.get(&key)? {
+            Some(json) => serde_json::from_str::<SecretBlob>(&json)
+                .map(Into::into)
+                .map_err(|e| MantaError::Auth(format!("decode secrets: {e}"))),
+            None => Ok(ResolvedSecrets::default()),
+        }
+    }
+
+    fn write_all(&self, all: &[ConnectionConfig]) -> Result<()> {
+        let json = serde_json::to_vec_pretty(all)
+            .map_err(|e| MantaError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+        write_atomic(&self.config_path, &json)?;
+        Ok(())
+    }
+}
+
+/// Writes `bytes` to a temp file (0600 on unix) next to `path`, then renames it into place.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".connections.{}.tmp", uuid::Uuid::new_v4()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let result = (|| {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
