@@ -4,9 +4,10 @@
 use std::ops::Range;
 
 use gpui_kit::*;
+use manta_app::ui::chrome::empty_state;
+use manta_app::ui::theme_runtime::palette;
 use manta_core::driver::QueryResult;
 
-use crate::theme::empty_state;
 use crate::views::data_grid::{self, column_widths};
 
 pub struct ResultGrid {
@@ -29,21 +30,23 @@ impl ResultGrid {
 
 impl Render for ResultGrid {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
         if self.result.columns.is_empty() {
-            return empty_state("No columns").into_any_element();
+            return empty_state(p, "No columns").into_any_element();
         }
         let header = data_grid::header_row(
+            p,
             self.result
                 .columns
                 .iter()
                 .enumerate()
-                .map(|(c, column)| data_grid::header_cell(c, self.widths[c], &column.name)),
+                .map(|(c, column)| data_grid::header_cell(p, c, self.widths[c], &column.name)),
         );
         let rows = uniform_list(
             "result-rows",
             self.result.rows.len(),
             cx.processor(|this, range: Range<usize>, _window, _cx| {
-                data_grid::read_only_rows(&this.result, &this.widths, range)
+                data_grid::read_only_rows(p, &this.result, &this.widths, range)
             }),
         );
         data_grid::frame(

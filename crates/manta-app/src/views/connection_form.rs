@@ -14,11 +14,12 @@ use gpui_kit::*;
 use manta_app::form::{
     ConnectionForm, ENGINES, Field, FieldError, SshAuth, default_port, engine_label,
 };
+use manta_app::ui::chrome::{env_label, pane_header};
+use manta_app::ui::theme_runtime::palette;
+use manta_app::ui::tokens::Palette;
 use manta_core::connection::{AccessMode, EngineKind, EnvTag};
 use manta_drivers::store::ConnectionStore;
 use tokio::runtime::Handle;
-
-use crate::theme::{BORDER, CANVAS, ERROR, TEXT_MUTED, WARNING, env_badge, pane_header};
 
 /// Emitted to the shell when the form is done.
 pub enum FormEvent {
@@ -249,16 +250,22 @@ impl ConnectionFormView {
             .map(|e| e.message.clone())
     }
 
-    fn field(&self, label: &'static str, input: &Entity<InputState>, field: Option<Field>) -> Div {
+    fn field(
+        &self,
+        p: &Palette,
+        label: &'static str,
+        input: &Entity<InputState>,
+        field: Option<Field>,
+    ) -> Div {
         let error = field.and_then(|f| self.error(f));
         div()
             .flex()
             .flex_col()
             .gap_1()
-            .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(label))
+            .child(div().text_xs().text_color(rgb(p.muted)).child(label))
             .child(Input::new(input).small())
             .when_some(error, |d, msg| {
-                d.child(div().text_xs().text_color(rgb(ERROR)).child(msg))
+                d.child(div().text_xs().text_color(rgb(p.danger)).child(msg))
             })
     }
 
@@ -284,7 +291,7 @@ impl ConnectionFormView {
             .flex()
             .gap_1()
             .children([EnvTag::Local, EnvTag::Staging, EnvTag::Prod].map(|tag| {
-                let (label, _) = env_badge(tag);
+                let label = env_label(tag);
                 Button::new(SharedString::from(format!("env-{label}")))
                     .label(label)
                     .small()
@@ -298,15 +305,21 @@ impl ConnectionFormView {
     }
 
     fn render_file_section(&self, cx: &mut Context<Self>) -> Div {
-        section("DATABASE FILE")
+        let p = palette(cx);
+        section(p, "DATABASE FILE")
             .child(
                 div()
                     .flex()
                     .items_end()
                     .gap_2()
                     .child(
-                        self.field("File path", &self.inputs.file_path, Some(Field::FilePath))
-                            .flex_1(),
+                        self.field(
+                            p,
+                            "File path",
+                            &self.inputs.file_path,
+                            Some(Field::FilePath),
+                        )
+                        .flex_1(),
                     )
                     .child(
                         Button::new("browse-file")
@@ -328,33 +341,34 @@ impl ConnectionFormView {
                             })),
                     ),
             )
-            .child(self.field("SQLCipher key", &self.inputs.sqlcipher_key, None))
+            .child(self.field(p, "SQLCipher key", &self.inputs.sqlcipher_key, None))
     }
 
-    fn render_server_section(&self) -> Div {
-        section("SERVER")
+    fn render_server_section(&self, p: &Palette) -> Div {
+        section(p, "SERVER")
             .child(
                 div()
                     .flex()
                     .gap_2()
                     .child(
-                        self.field("Host", &self.inputs.host, Some(Field::Host))
+                        self.field(p, "Host", &self.inputs.host, Some(Field::Host))
                             .flex_1(),
                     )
                     .child(
-                        self.field("Port", &self.inputs.port, Some(Field::Port))
+                        self.field(p, "Port", &self.inputs.port, Some(Field::Port))
                             .w(px(96.)),
                     ),
             )
-            .child(self.field("Username", &self.inputs.username, None))
-            .child(self.field("Password", &self.inputs.password, None))
-            .child(self.field("Database", &self.inputs.database, None))
+            .child(self.field(p, "Username", &self.inputs.username, None))
+            .child(self.field(p, "Password", &self.inputs.password, None))
+            .child(self.field(p, "Database", &self.inputs.database, None))
     }
 
     fn render_ssh_section(&self, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
         let enabled = self.model.ssh_enabled;
         let key_auth = self.model.ssh_auth == SshAuth::PrivateKey;
-        section("SSH TUNNEL")
+        section(p, "SSH TUNNEL")
             .child(
                 Switch::new("ssh-enabled")
                     .checked(enabled)
@@ -370,15 +384,16 @@ impl ConnectionFormView {
                         .flex()
                         .gap_2()
                         .child(
-                            self.field("SSH host", &self.inputs.ssh_host, Some(Field::SshHost))
+                            self.field(p, "SSH host", &self.inputs.ssh_host, Some(Field::SshHost))
                                 .flex_1(),
                         )
                         .child(
-                            self.field("Port", &self.inputs.ssh_port, Some(Field::SshPort))
+                            self.field(p, "Port", &self.inputs.ssh_port, Some(Field::SshPort))
                                 .w(px(96.)),
                         ),
                 )
                 .child(self.field(
+                    p,
                     "SSH username",
                     &self.inputs.ssh_username,
                     Some(Field::SshUsername),
@@ -403,15 +418,17 @@ impl ConnectionFormView {
                     ),
                 )
                 .when(!key_auth, |d| {
-                    d.child(self.field("SSH password", &self.inputs.ssh_password, None))
+                    d.child(self.field(p, "SSH password", &self.inputs.ssh_password, None))
                 })
                 .when(key_auth, |d| {
                     d.child(self.field(
+                        p,
                         "Private key path",
                         &self.inputs.ssh_key_path,
                         Some(Field::SshKeyPath),
                     ))
                     .child(self.field(
+                        p,
                         "Key passphrase",
                         &self.inputs.ssh_passphrase,
                         None,
@@ -421,8 +438,9 @@ impl ConnectionFormView {
     }
 
     fn render_tls_section(&self, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
         let enabled = self.model.tls_enabled;
-        section("TLS")
+        section(p, "TLS")
             .child(
                 Switch::new("tls-enabled")
                     .checked(enabled)
@@ -433,13 +451,15 @@ impl ConnectionFormView {
                     })),
             )
             .when(enabled, |d| {
-                d.child(self.field("CA certificate", &self.inputs.tls_ca_cert, None))
+                d.child(self.field(p, "CA certificate", &self.inputs.tls_ca_cert, None))
                     .child(self.field(
+                        p,
                         "Client certificate",
                         &self.inputs.tls_client_cert,
                         Some(Field::TlsClientCert),
                     ))
                     .child(self.field(
+                        p,
                         "Client key",
                         &self.inputs.tls_client_key,
                         Some(Field::TlsClientKey),
@@ -457,13 +477,14 @@ impl ConnectionFormView {
     }
 
     fn render_workspace_section(&self, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
         let has_repo = !self.inputs.repo_path.read(cx).value().trim().is_empty();
         let mode = self.model.access_mode;
-        section("WORKSPACE & SAFETY")
+        section(p, "WORKSPACE & SAFETY")
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(p.muted))
                     .child("Project repo path"),
             )
             .child(
@@ -544,9 +565,9 @@ impl ConnectionFormView {
                         .py_1p5()
                         .rounded_sm()
                         .border_1()
-                        .border_color(rgb(WARNING))
+                        .border_color(rgb(p.warning))
                         .text_xs()
-                        .text_color(rgb(WARNING))
+                        .text_color(rgb(p.warning))
                         .child(
                             "Warning: this is a prod connection. AI agents will be able to \
                              write to it without asking for approval.",
@@ -557,36 +578,37 @@ impl ConnectionFormView {
 }
 
 /// A titled group of fields.
-fn section(title: &'static str) -> Div {
+fn section(p: &Palette, title: &'static str) -> Div {
     div()
         .flex()
         .flex_col()
         .gap_2()
         .pt_3()
-        .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(title))
+        .child(div().text_xs().text_color(rgb(p.muted)).child(title))
 }
 
 impl Render for ConnectionFormView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
         let file_engine = self.model.is_file_engine();
         let body = div()
             .flex()
             .flex_col()
             .gap_2()
             .max_w(px(560.))
-            .child(self.field("Name", &self.inputs.name, Some(Field::Name)))
-            .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child("Engine"))
+            .child(self.field(p, "Name", &self.inputs.name, Some(Field::Name)))
+            .child(div().text_xs().text_color(rgb(p.muted)).child("Engine"))
             .child(self.render_engine_picker(cx))
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(p.muted))
                     .child("Environment"),
             )
             .child(self.render_env_picker(cx))
             .when(file_engine, |d| d.child(self.render_file_section(cx)))
             .when(!file_engine, |d| {
-                d.child(self.render_server_section())
+                d.child(self.render_server_section(p))
                     .child(self.render_ssh_section(cx))
                     .child(self.render_tls_section(cx))
             })
@@ -598,13 +620,13 @@ impl Render for ConnectionFormView {
             .px_4()
             .py_2()
             .border_t_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(p.border))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .text_xs()
-                    .text_color(rgb(ERROR))
+                    .text_color(rgb(p.danger))
                     .when_some(self.status.clone(), |d, s| d.child(s)),
             )
             .child(
@@ -628,8 +650,8 @@ impl Render for ConnectionFormView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(CANVAS))
-            .child(pane_header("NEW CONNECTION"))
+            .bg(rgb(p.panel))
+            .child(pane_header(p, "NEW CONNECTION"))
             .child(
                 div()
                     .id("connection-form")

@@ -1,7 +1,6 @@
 //! Manta desktop app: boots the backend services on a tokio runtime and opens the GPUI window.
 
 mod panes;
-mod theme;
 mod views;
 
 use std::path::{Path, PathBuf};
@@ -9,6 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::*;
+use manta_app::ui::assets::{MantaAssets, register_fonts};
+use manta_app::ui::prefs::default_ui_prefs_path;
+use manta_app::ui::theme_runtime::init_theme;
 use manta_bridge::{BridgeConfig, BridgeHandle, BridgeServer};
 use manta_core::agent::AgentRegistry;
 use manta_core::approval::ApprovalManager;
@@ -130,15 +132,24 @@ fn main() {
         data_dir: data_dir.join("manta"),
         cli_bin_dir,
     };
-    gpui_kit::application().run(move |cx| {
-        gpui_kit::init(cx);
-        theme::init(cx);
-        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-            cx.new(|cx| panes::Shell::new(services, window, cx))
-        })
-        .expect("failed to open the main window");
-        cx.activate(true);
-    });
+    gpui_kit::application()
+        .with_assets(MantaAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            let embedded_fonts = match register_fonts(cx) {
+                Ok(()) => true,
+                Err(err) => {
+                    eprintln!("manta: embedded fonts unavailable, using system fonts: {err}");
+                    false
+                }
+            };
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                init_theme(default_ui_prefs_path(), embedded_fonts, window, cx);
+                cx.new(|cx| panes::Shell::new(services, window, cx))
+            })
+            .expect("failed to open the main window");
+            cx.activate(true);
+        });
 }
 
 #[cfg(test)]

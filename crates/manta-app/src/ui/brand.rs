@@ -1,0 +1,78 @@
+//! Engine and agent icons. Each brand sits behind one table entry, so switching
+//! between an official logo and a neutral icon is a one-line change.
+//!
+//! PostgreSQL, SQLite and MariaDB use their official, unmodified logos. MySQL
+//! uses the Lucide database glyph on MySQL orange (no dolphin: Oracle restricts
+//! the logo). Agents use neutral Lucide icons (no third-party logos).
+
+use gpui_kit::AssetSource;
+use gpui_kit::assets::IconName;
+use manta_core::agent::AgentKind;
+use manta_core::connection::EngineKind;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BrandIcon {
+    /// Multi-colour SVG served by `MantaAssets` at this path.
+    Svg(&'static str),
+    /// A Lucide icon in `fg` on a rounded `bg` square.
+    Glyph { icon: IconName, fg: u32, bg: u32 },
+    /// A two-letter code in `fg` on a rounded `bg` square.
+    Letters {
+        text: &'static str,
+        fg: u32,
+        bg: u32,
+    },
+}
+
+const WHITE: u32 = 0xffffff;
+const INK: u32 = 0x1d1d1f;
+const MYSQL_ORANGE: u32 = 0xe48e00;
+
+pub fn engine_icon(e: EngineKind) -> BrandIcon {
+    match e {
+        EngineKind::Postgres => BrandIcon::Svg("brand/postgresql.svg"),
+        EngineKind::Sqlite => BrandIcon::Svg("brand/sqlite.svg"),
+        EngineKind::MariaDb => BrandIcon::Svg("brand/mariadb.svg"),
+        EngineKind::MySql => BrandIcon::Glyph {
+            icon: IconName::Database,
+            fg: INK,
+            bg: MYSQL_ORANGE,
+        },
+        _ => brand_fallback(e),
+    }
+}
+
+/// Letter badge for any engine; used when a logo asset is absent.
+/// Every `fg`/`bg` pair meets WCAG AA (4.5:1).
+pub fn brand_fallback(e: EngineKind) -> BrandIcon {
+    let (text, fg, bg) = match e {
+        EngineKind::Postgres => ("PG", WHITE, 0x336791),
+        // SQLite's dark navy: white on its light blue #0f80cc is only 4.2:1.
+        EngineKind::Sqlite => ("SQ", WHITE, 0x003b57),
+        EngineKind::MySql => ("My", INK, MYSQL_ORANGE),
+        EngineKind::MariaDb => ("Ma", INK, MYSQL_ORANGE),
+        EngineKind::MsSql => ("MS", WHITE, 0xcc2927),
+        EngineKind::ClickHouse => ("CH", INK, 0xfaff69),
+        EngineKind::DuckDb => ("DD", INK, 0xfff000),
+        EngineKind::MongoDb => ("MG", WHITE, 0x00684a),
+        EngineKind::Redis => ("RD", WHITE, 0xa41e11),
+    };
+    BrandIcon::Letters { text, fg, bg }
+}
+
+/// [`engine_icon`], falling back to [`brand_fallback`] when the logo is not in
+/// `assets`. Views pass `cx.asset_source()`.
+pub fn resolve_engine_icon(e: EngineKind, assets: &dyn AssetSource) -> BrandIcon {
+    match engine_icon(e) {
+        BrandIcon::Svg(path) if !matches!(assets.load(path), Ok(Some(_))) => brand_fallback(e),
+        icon => icon,
+    }
+}
+
+pub fn agent_icon(k: AgentKind) -> IconName {
+    match k {
+        AgentKind::ClaudeCode => IconName::Bot,
+        AgentKind::Codex => IconName::SquareTerminal,
+        AgentKind::Custom => IconName::Terminal,
+    }
+}

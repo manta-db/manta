@@ -43,7 +43,8 @@ pub const DARK: Palette = Palette {
     border: 0x2e2e33,
     grid_line: 0x2a2a2e,
     text: 0xe6e6e8,
-    muted: 0x8b8b92,
+    // Spec #8b8b92; raised for AA (4.5:1) on `selected`.
+    muted: 0x939399,
     accent: 0xd97757,
     accent_fill: 0xb4532f,
     on_accent: 0xffffff,
@@ -72,7 +73,8 @@ pub const LIGHT: Palette = Palette {
     border: 0xe2e2e6,
     grid_line: 0xececef,
     text: 0x1d1d1f,
-    muted: 0x6a6a72,
+    // Spec #6e6e76; darkened for AA (4.5:1) on `selected`.
+    muted: 0x66666e,
     accent: 0xc4623f,
     accent_fill: 0xa94f2c,
     on_accent: 0xffffff,
@@ -86,9 +88,10 @@ pub const LIGHT: Palette = Palette {
     staged_bg_alpha: 0.12,
     staged_border_alpha: 0.50,
     staged_text: 0xb4532f,
-    success: 0x16a34a,
-    warning: 0x9a6512,
-    danger: 0xdc2626,
+    // success/warning/danger: spec #16a34a/#9a6512/#dc2626, darkened for AA as text on every surface.
+    success: 0x107736,
+    warning: 0x8e5d11,
+    danger: 0xc92020,
 };
 
 pub fn env_color(tag: EnvTag) -> u32 {

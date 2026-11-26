@@ -14,15 +14,15 @@ use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::state::{HistoryEntry, card_status, expiry_text, now_ms, statement_kind_label};
+use manta_app::ui::chrome::pane_header;
+use manta_app::ui::theme_runtime::palette;
+use manta_app::ui::tokens::Palette;
 use manta_core::MantaError;
 use manta_core::approval::{ApprovalDecision, ApprovalManager, ApprovalRecord, ApprovalState};
 use manta_core::connection::AccessMode;
 use manta_core::policy::{ExecutionIntent, check_execution};
 use tokio::runtime::Handle;
 
-use crate::theme::{
-    AGENT_RUNNING, BORDER, CANVAS, ERROR, ROW_HOVER, SIDEBAR, TEXT_MUTED, WARNING, pane_header,
-};
 use crate::views::result_grid::ResultGrid;
 
 /// Width of the drawer on the right of the workspace.
@@ -198,12 +198,13 @@ impl ApprovalCard {
     }
 
     fn header(&self, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
         let r = &self.record;
         let right = match &r.state {
             ApprovalState::Pending => div()
                 .flex_none()
                 .text_xs()
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(p.muted))
                 .child(expiry_text(r, now_ms()))
                 .into_any_element(),
             state if state.is_terminal() => div()
@@ -211,9 +212,9 @@ impl ApprovalCard {
                 .flex_none()
                 .px_1()
                 .rounded_sm()
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(p.muted))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(ROW_HOVER)))
+                .hover(|s| s.bg(rgb(p.hover)))
                 .child("×")
                 .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(DismissCard)))
                 .into_any_element(),
@@ -230,9 +231,9 @@ impl ApprovalCard {
                     .px_1p5()
                     .rounded_sm()
                     .border_1()
-                    .border_color(rgb(WARNING))
+                    .border_color(rgb(p.warning))
                     .text_xs()
-                    .text_color(rgb(WARNING))
+                    .text_color(rgb(p.warning))
                     .child(statement_kind_label(r.request.statement_kind)),
             )
             .child(div().flex_1())
@@ -313,22 +314,23 @@ fn cancel_button(busy: bool, cx: &mut Context<ApprovalCard>) -> Button {
         )
 }
 
-fn status_color(record: &ApprovalRecord) -> u32 {
+fn status_color(p: &Palette, record: &ApprovalRecord) -> u32 {
     match &record.state {
-        ApprovalState::Pending if record.active_waiters > 0 => WARNING,
-        ApprovalState::Executed { .. } => AGENT_RUNNING,
-        ApprovalState::Failed { .. } | ApprovalState::Rejected { .. } => ERROR,
-        _ => TEXT_MUTED,
+        ApprovalState::Pending if record.active_waiters > 0 => p.warning,
+        ApprovalState::Executed { .. } => p.success,
+        ApprovalState::Failed { .. } | ApprovalState::Rejected { .. } => p.danger,
+        _ => p.muted,
     }
 }
 
 impl Render for ApprovalCard {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
         let r = &self.record;
         let pending = self.pending();
         let expired = r.state == ApprovalState::Expired;
         let status = card_status(r, now_ms());
-        let color = status_color(r);
+        let color = status_color(p, r);
         let preview = r.request.preview.as_ref().map(|p| p.query.clone());
         div()
             .flex()
@@ -337,25 +339,25 @@ impl Render for ApprovalCard {
             .p_3()
             .rounded_md()
             .border_1()
-            .border_color(rgb(if pending { WARNING } else { BORDER }))
-            .bg(rgb(SIDEBAR))
+            .border_color(rgb(if pending { p.warning } else { p.border }))
+            .bg(rgb(p.sidebar))
             .when(expired, |d| d.opacity(0.5))
             .child(self.header(cx))
             .child(
                 div()
                     .text_sm()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(p.muted))
                     .child(r.request.reason.clone()),
             )
             .child(
                 div()
                     .border_1()
                     .border_color(rgb(if self.mode == Mode::Edit {
-                        WARNING
+                        p.warning
                     } else {
-                        BORDER
+                        p.border
                     }))
-                    .bg(rgb(CANVAS))
+                    .bg(rgb(p.bg))
                     .child(
                         Editor::new(&self.editor)
                             .bordered(false)
@@ -367,7 +369,7 @@ impl Render for ApprovalCard {
                 d.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(p.muted))
                         .truncate()
                         .child(format!("Preview: {query}")),
                 )
@@ -377,15 +379,15 @@ impl Render for ApprovalCard {
                     div()
                         .h(px(140.))
                         .border_1()
-                        .border_color(rgb(BORDER))
+                        .border_color(rgb(p.border))
                         .child(grid),
                 )
             })
             .child(div().text_sm().text_color(rgb(color)).child(status))
             .when_some(self.message.as_ref(), |d, message| {
                 let (text, color) = match message {
-                    Message::Error(text) => (text.clone(), ERROR),
-                    Message::Info(text) => (text.clone(), TEXT_MUTED),
+                    Message::Error(text) => (text.clone(), p.danger),
+                    Message::Info(text) => (text.clone(), p.muted),
                 };
                 d.child(div().text_xs().text_color(rgb(color)).child(text))
             })
@@ -408,6 +410,7 @@ pub fn card_stack(id: impl Into<ElementId>, cards: Vec<Entity<ApprovalCard>>) ->
 /// The drawer: cards that are not docked, then the collapsible session history (newest
 /// first; entries still shown on a card are left out).
 pub fn drawer(
+    p: &Palette,
     cards: Vec<Entity<ApprovalCard>>,
     history: Vec<&HistoryEntry>,
     history_open: bool,
@@ -421,11 +424,11 @@ pub fn drawer(
         .px_3()
         .py_1p5()
         .border_t_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgb(p.border))
         .text_xs()
-        .text_color(rgb(TEXT_MUTED))
+        .text_color(rgb(p.muted))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(ROW_HOVER)))
+        .hover(|s| s.bg(rgb(p.hover)))
         .on_click(on_toggle_history)
         .child(if history_open { "▾" } else { "▸" })
         .child(format!("Session history ({})", history.len()));
@@ -436,10 +439,10 @@ pub fn drawer(
         .h_full()
         .flex()
         .flex_col()
-        .bg(rgb(CANVAS))
+        .bg(rgb(p.panel))
         .border_l_1()
-        .border_color(rgb(BORDER))
-        .child(pane_header("APPROVALS"))
+        .border_color(rgb(p.border))
+        .child(pane_header(p, "APPROVALS"))
         .child(
             card_stack("drawer-cards", cards)
                 .flex_1()
@@ -448,7 +451,7 @@ pub fn drawer(
                     d.child(
                         div()
                             .text_sm()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(p.muted))
                             .child("No approvals waiting"),
                     )
                 }),
@@ -460,18 +463,18 @@ pub fn drawer(
                     .id("session-history")
                     .max_h(px(280.))
                     .overflow_y_scroll()
-                    .children(history.into_iter().rev().map(history_row)),
+                    .children(history.into_iter().rev().map(|e| history_row(p, e))),
             )
         })
 }
 
-fn history_row(entry: &HistoryEntry) -> Div {
+fn history_row(p: &Palette, entry: &HistoryEntry) -> Div {
     let color = if entry.outcome.starts_with('✓') || entry.outcome.starts_with("executed") {
-        AGENT_RUNNING
+        p.success
     } else if entry.outcome.starts_with('✗') || entry.outcome.starts_with("failed") {
-        ERROR
+        p.danger
     } else {
-        TEXT_MUTED
+        p.muted
     };
     div()
         .flex()
@@ -480,7 +483,7 @@ fn history_row(entry: &HistoryEntry) -> Div {
         .px_3()
         .py_1p5()
         .border_t_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgb(p.border))
         .child(
             div()
                 .text_xs()

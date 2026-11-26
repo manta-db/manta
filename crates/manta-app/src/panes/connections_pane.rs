@@ -7,19 +7,21 @@ use gpui_kit::*;
 use manta_app::explorer::Loadable;
 use manta_core::connection::ConnectionConfig;
 
+use manta_app::ui::chrome::{empty_state, env_label, pane_header};
+use manta_app::ui::theme_runtime::palette;
+use manta_app::ui::tokens::{Palette, env_color};
+
 use super::Shell;
-use crate::theme::{
-    BORDER, ERROR, ROW_HOVER, ROW_SELECTED, SIDEBAR, empty_state, env_badge, pane_header,
-};
 
 pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
+    let p = palette(cx);
     let body = match &shell.connections {
-        Loadable::Loading => empty_state("Loading connections…").into_any_element(),
-        Loadable::Failed(err) => empty_state(format!("Could not read connections: {err}"))
-            .text_color(rgb(ERROR))
+        Loadable::Loading => empty_state(p, "Loading connections…").into_any_element(),
+        Loadable::Failed(err) => empty_state(p, format!("Could not read connections: {err}"))
+            .text_color(rgb(p.danger))
             .into_any_element(),
         Loadable::Ready(list) if list.is_empty() => {
-            empty_state("No saved connections").into_any_element()
+            empty_state(p, "No saved connections").into_any_element()
         }
         Loadable::Ready(list) => div()
             .id("connection-list")
@@ -28,7 +30,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
             .children(list.iter().map(|conn| {
                 let selected = shell.state.selected_connection() == Some(conn.id.as_str());
                 let badge = shell.state.connection_badge_count(&conn.id);
-                row(conn, selected, badge, cx)
+                row(p, conn, selected, badge, cx)
             }))
             .into_any_element(),
     };
@@ -36,13 +38,13 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
         .size_full()
         .flex()
         .flex_col()
-        .bg(rgb(SIDEBAR))
+        .bg(rgb(p.sidebar))
         .border_r_1()
-        .border_color(rgb(BORDER))
-        .child(pane_header("CONNECTIONS"))
+        .border_color(rgb(p.border))
+        .child(pane_header(p, "CONNECTIONS"))
         .child(div().flex_1().min_h_0().flex().flex_col().child(body))
         .child(
-            div().p_2().border_t_1().border_color(rgb(BORDER)).child(
+            div().p_2().border_t_1().border_color(rgb(p.border)).child(
                 Button::new("new-connection")
                     .label("+ New Connection")
                     .small()
@@ -56,13 +58,14 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
 }
 
 fn row(
+    p: &Palette,
     conn: &ConnectionConfig,
     selected: bool,
     pending_approvals: usize,
     cx: &Context<Shell>,
 ) -> Stateful<Div> {
     let id = conn.id.clone();
-    let (label, color) = env_badge(conn.env_tag);
+    let (label, color) = (env_label(conn.env_tag), env_color(conn.env_tag));
     div()
         .id(SharedString::from(format!("connection-{}", conn.id)))
         .flex()
@@ -72,8 +75,8 @@ fn row(
         .px_3()
         .py_1p5()
         .cursor_pointer()
-        .when(selected, |d| d.bg(rgb(ROW_SELECTED)))
-        .when(!selected, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
+        .when(selected, |d| d.bg(rgb(p.selected)))
+        .when(!selected, |d| d.hover(|s| s.bg(rgb(p.hover))))
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.select_connection(id.clone(), cx);
         }))
@@ -86,7 +89,7 @@ fn row(
                 .child(conn.name.clone()),
         )
         .when(pending_approvals > 0, |d| {
-            d.child(super::worktree_pane::approval_badge(pending_approvals))
+            d.child(super::worktree_pane::approval_badge(p, pending_approvals))
         })
         .child(
             div()
@@ -96,7 +99,9 @@ fn row(
                 .border_1()
                 .border_color(rgb(color))
                 .text_xs()
-                .text_color(rgb(color))
+                // Environment colours are not AA as text on light surfaces: the
+                // coloured border carries the hue, the label stays legible.
+                .text_color(rgb(p.text))
                 .child(label),
         )
 }

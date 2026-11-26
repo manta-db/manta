@@ -24,9 +24,24 @@ fn text_pairs_meet_aa() {
             let r = contrast(p.text, s);
             assert!(r >= 4.5, "{name} text on {s:06x}: {r}");
         }
-        for s in [p.panel, p.sidebar, p.sidebar2, p.bg] {
-            let r = contrast(p.muted, s);
-            assert!(r >= 4.5, "{name} muted on {s:06x}: {r}");
+        // Secondary and status text sits on every surface (rows, headers, popovers,
+        // selected/hovered rows), so each must pass on all of them.
+        for (fg_name, fg) in [
+            ("muted", p.muted),
+            ("success", p.success),
+            ("warning", p.warning),
+            ("danger", p.danger),
+        ] {
+            for s in surfaces {
+                let r = contrast(fg, s);
+                assert!(r >= 4.5, "{name} {fg_name} on {s:06x}: {r}");
+            }
+        }
+        // Staged cells: normal text on the accent tint over panel and zebra rows.
+        for s in [p.panel, p.zebra] {
+            let tint = blend(p.staged, s, p.staged_bg_alpha);
+            let r = contrast(p.text, tint);
+            assert!(r >= 4.5, "{name} text on staged tint {tint:06x}: {r}");
         }
         let r = contrast(0xffffff, p.accent_fill);
         assert!(r >= 4.5, "{name} on_accent/accent_fill: {r}");
@@ -37,4 +52,14 @@ fn text_pairs_meet_aa() {
         let r = contrast(p.staged_text, p.panel);
         assert!(r >= 4.5, "{name} staged_text: {r}");
     }
+}
+
+/// `fg` composited at `alpha` over the opaque `bg`.
+fn blend(fg: u32, bg: u32, alpha: f32) -> u32 {
+    let ch = |shift: u32| {
+        let f = ((fg >> shift) & 0xff) as f32;
+        let b = ((bg >> shift) & 0xff) as f32;
+        ((f * alpha + b * (1.0 - alpha)).round() as u32) << shift
+    };
+    ch(16) | ch(8) | ch(0)
 }

@@ -1,0 +1,89 @@
+//! Embedded assets: brand logos and fonts (in this crate's `assets/`), and the
+//! full Lucide icon catalog from `gpui-kit-assets`.
+
+use std::borrow::Cow;
+
+use gpui_kit::assets::AllAssets;
+use gpui_kit::{App, AssetSource, Result, SharedString};
+
+/// Official, unmodified logos (see `assets/brand/NOTICE.md`).
+const BRAND: &[(&str, &[u8])] = &[
+    (
+        "brand/postgresql.svg",
+        include_bytes!("../../assets/brand/postgresql.svg"),
+    ),
+    (
+        "brand/sqlite.svg",
+        include_bytes!("../../assets/brand/sqlite.svg"),
+    ),
+    (
+        "brand/mariadb.svg",
+        include_bytes!("../../assets/brand/mariadb.svg"),
+    ),
+];
+
+/// Inter (UI) and JetBrains Mono (code), SIL OFL 1.1 (licences beside the files).
+pub const FONTS: &[(&str, &[u8])] = &[
+    (
+        "Inter-Regular.ttf",
+        include_bytes!("../../assets/fonts/Inter-Regular.ttf"),
+    ),
+    (
+        "Inter-Medium.ttf",
+        include_bytes!("../../assets/fonts/Inter-Medium.ttf"),
+    ),
+    (
+        "Inter-SemiBold.ttf",
+        include_bytes!("../../assets/fonts/Inter-SemiBold.ttf"),
+    ),
+    (
+        "JetBrainsMono-Regular.ttf",
+        include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf"),
+    ),
+    (
+        "JetBrainsMono-Bold.ttf",
+        include_bytes!("../../assets/fonts/JetBrainsMono-Bold.ttf"),
+    ),
+];
+
+/// Asset source for the app: `brand/*` from this crate, everything else
+/// (the `icons/*.svg` used by `IconName`) from the full Lucide catalog.
+pub struct MantaAssets;
+
+impl AssetSource for MantaAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path.starts_with("brand/") {
+            return Ok(BRAND
+                .iter()
+                .find(|(p, _)| *p == path)
+                .map(|(_, bytes)| Cow::Borrowed(*bytes)));
+        }
+        AllAssets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut paths: Vec<SharedString> = BRAND
+            .iter()
+            .filter(|(p, _)| p.starts_with(path))
+            .map(|(p, _)| SharedString::from(*p))
+            .collect();
+        paths.extend(AllAssets.list(path)?);
+        Ok(paths)
+    }
+}
+
+/// Registers the embedded fonts. On error the caller keeps the system fonts.
+pub fn register_fonts(cx: &App) -> std::result::Result<(), String> {
+    let text = cx.text_system();
+    text.add_fonts(FONTS.iter().map(|(_, b)| Cow::Borrowed(*b)).collect())
+        .map_err(|e| e.to_string())?;
+    let names = text.all_font_names();
+    for family in ["Inter", "JetBrains Mono"] {
+        if !names.iter().any(|n| n == family) {
+            return Err(format!(
+                "font family {family:?} not available after loading"
+            ));
+        }
+    }
+    Ok(())
+}

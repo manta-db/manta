@@ -15,6 +15,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lsp_types::{CompletionContext, CompletionItem, CompletionResponse};
 use manta_app::query::{QueryRun, completions, run_query, run_text};
+use manta_app::ui::chrome::empty_state;
+use manta_app::ui::theme_runtime::palette;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{DriverProvider as _, QueryResult};
 use manta_drivers::manager::ConnectionManager;
@@ -22,7 +24,6 @@ use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
 
 use crate::Services;
-use crate::theme::{BORDER, CANVAS, ERROR, SIDEBAR, TEXT_MUTED, empty_state};
 use crate::views::data_grid::{self, column_widths};
 
 const RUN_SHORTCUT: &str = if cfg!(target_os = "macos") {
@@ -235,6 +236,7 @@ impl QueryView {
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
         let button = if self.running.is_some() {
             Button::new("query-cancel")
                 .label("Cancel")
@@ -259,9 +261,9 @@ impl QueryView {
             .gap_2()
             .px_3()
             .py_1()
-            .bg(rgb(SIDEBAR))
+            .bg(rgb(p.tabbar))
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(p.border))
             .text_xs()
             .child(button)
             .child(
@@ -269,32 +271,35 @@ impl QueryView {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(p.muted))
                     .child(format!("{RUN_SHORTCUT} runs the selection, or everything")),
             )
             .when_some(status, |d, status| {
-                d.child(div().flex_none().text_color(rgb(TEXT_MUTED)).child(status))
+                d.child(div().flex_none().text_color(rgb(p.muted)).child(status))
             })
     }
 
     fn render_results(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
         match &self.rows {
             Some((result, _)) if result.columns.is_empty() => {
-                empty_state("No columns").into_any_element()
+                empty_state(p, "No columns").into_any_element()
             }
             Some((result, widths)) => {
-                let header = data_grid::header_row(
-                    result
-                        .columns
-                        .iter()
-                        .enumerate()
-                        .map(|(c, column)| data_grid::header_cell(c, widths[c], &column.name)),
-                );
+                let header =
+                    data_grid::header_row(
+                        p,
+                        result.columns.iter().enumerate().map(|(c, column)| {
+                            data_grid::header_cell(p, c, widths[c], &column.name)
+                        }),
+                    );
                 let rows = uniform_list(
                     "query-rows",
                     result.rows.len(),
                     cx.processor(|this, range: Range<usize>, _window, _cx| match &this.rows {
-                        Some((result, widths)) => data_grid::read_only_rows(result, widths, range),
+                        Some((result, widths)) => {
+                            data_grid::read_only_rows(p, result, widths, range)
+                        }
                         None => Vec::new(),
                     }),
                 );
@@ -308,11 +313,12 @@ impl QueryView {
 
 impl Render for QueryView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
         div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(CANVAS))
+            .bg(rgb(p.panel))
             .child(self.render_toolbar(cx))
             .child(
                 div()
@@ -327,7 +333,7 @@ impl Render for QueryView {
                     .flex()
                     .flex_col()
                     .border_t_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(p.border))
                     .when_some(self.error.clone(), |d, err| {
                         d.child(
                             div()
@@ -335,7 +341,7 @@ impl Render for QueryView {
                                 .px_3()
                                 .py_1()
                                 .text_xs()
-                                .text_color(rgb(ERROR))
+                                .text_color(rgb(p.danger))
                                 .child(err),
                         )
                     })

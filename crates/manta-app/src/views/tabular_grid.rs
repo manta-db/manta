@@ -17,6 +17,9 @@ use manta_app::grid::{
     next_sort, page_label, parse_cell_input, row_pk, unmatched_edits_warning,
 };
 use manta_app::state::StagedEdits;
+use manta_app::ui::chrome::empty_state;
+use manta_app::ui::theme_runtime::{palette, with_alpha};
+use manta_app::ui::tokens::Palette;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{
     DriverProvider as _, ObjectSchema, PageRequest, QueryResult, SortDirection, SortSpec, Value,
@@ -26,10 +29,6 @@ use tokio::runtime::Handle;
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::Services;
-use crate::theme::{
-    BORDER, CANVAS, ERROR, ROW_HOVER, ROW_SELECTED, SIDEBAR, STAGED, TEXT_MUTED, WARNING,
-    empty_state,
-};
 use crate::views::data_grid::{self, column_widths};
 use crate::views::schema_inspector;
 
@@ -464,6 +463,7 @@ impl TableView {
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
         let toggle = |id: &'static str, label: &'static str, mode: Mode| {
             Button::new(id)
                 .label(label)
@@ -479,9 +479,9 @@ impl TableView {
             .gap_2()
             .px_3()
             .py_1()
-            .bg(rgb(SIDEBAR))
+            .bg(rgb(p.tabbar))
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(p.border))
             .text_sm()
             .when(!self.inspector_only, |d| {
                 d.child(toggle("mode-data", "Data", Mode::Data))
@@ -500,7 +500,7 @@ impl TableView {
                         div()
                             .flex_none()
                             .text_xs()
-                            .text_color(rgb(WARNING))
+                            .text_color(rgb(p.warning))
                             .child(format!("Editing disabled: {reason}")),
                     )
                 })
@@ -508,6 +508,7 @@ impl TableView {
     }
 
     fn render_filter_bar(&self, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
         let shown = self.page.as_ref().map_or(0, |p| p.result.rows.len());
         let total = self.page.as_ref().and_then(|p| p.result.total_count);
         let has_prev = self.offset > 0;
@@ -523,7 +524,7 @@ impl TableView {
             .flex_none()
             .flex_col()
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(p.border))
             .child(
                 div()
                     .flex()
@@ -535,7 +536,7 @@ impl TableView {
                         div()
                             .flex_none()
                             .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(p.muted))
                             .child("WHERE"),
                     )
                     .child(
@@ -563,17 +564,13 @@ impl TableView {
                                 this.go_to_offset(offset.saturating_sub(PAGE_SIZE as u64), cx)
                             })),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(if self.loading {
-                                "Loading…".to_string()
-                            } else {
-                                label
-                            }),
-                    )
+                    .child(div().flex_none().text_xs().text_color(rgb(p.muted)).child(
+                        if self.loading {
+                            "Loading…".to_string()
+                        } else {
+                            label
+                        },
+                    ))
                     .child(
                         Button::new("page-next")
                             .label("Next")
@@ -586,14 +583,18 @@ impl TableView {
                     ),
             )
             .when_some(self.filter_error.clone(), |d, err| {
-                d.child(error_line(format!("Filter rejected: {err}")))
+                d.child(error_line(p, format!("Filter rejected: {err}")))
             })
-            .when_some(self.page_error.clone(), |d, err| d.child(error_line(err)))
+            .when_some(self.page_error.clone(), |d, err| {
+                d.child(error_line(p, err))
+            })
     }
 
     fn render_grid(&self, page: &Page, cx: &mut Context<Self>) -> AnyElement {
-        let header =
-            data_grid::header_row(page.result.columns.iter().enumerate().map(|(c, column)| {
+        let p = palette(cx);
+        let header = data_grid::header_row(
+            p,
+            page.result.columns.iter().enumerate().map(|(c, column)| {
                 let name = column.name.clone();
                 let indicator = match &self.sort {
                     Some(s) if s.column == column.name => match s.direction {
@@ -602,14 +603,15 @@ impl TableView {
                     },
                     _ => "",
                 };
-                data_grid::header_cell(c, page.widths[c], &column.name)
+                data_grid::header_cell(p, c, page.widths[c], &column.name)
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(ROW_HOVER)))
+                    .hover(|s| s.bg(rgb(p.hover)))
                     .on_click(
                         cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_sort(&name, cx)),
                     )
                     .child(div().flex_none().child(indicator))
-            }));
+            }),
+        );
         let rows = uniform_list(
             "grid-rows",
             page.result.rows.len(),
@@ -628,6 +630,7 @@ impl TableView {
 
     /// Builds only the rows in `range` (the visible ones).
     fn render_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let p = palette(cx);
         let Some(page) = &self.page else {
             return Vec::new();
         };
@@ -646,8 +649,10 @@ impl TableView {
                 let cells = columns.iter().enumerate().map(|(c, column)| {
                     let staged = pk.as_ref().and_then(|pk| self.staged.get(pk, &column.name));
                     let value = staged.unwrap_or(&row[c]);
-                    let cell = data_grid::body_cell(r * columns.len() + c, page.widths[c])
-                        .when(staged.is_some(), |d| d.bg(rgb(STAGED)))
+                    let cell = data_grid::body_cell(p, r * columns.len() + c, page.widths[c])
+                        .when(staged.is_some(), |d| {
+                            d.bg(with_alpha(p.staged, p.staged_bg_alpha))
+                        })
                         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                             this.cell_clicked(r, c, event.click_count(), window, cx)
                         }));
@@ -661,13 +666,13 @@ impl TableView {
                                 .child(Input::new(&self.edit_input).xsmall()),
                         )
                     } else {
-                        cell.child(data_grid::cell_value(value))
+                        cell.child(data_grid::cell_value(p, value))
                     }
                 });
                 Some(
-                    data_grid::body_row()
-                        .when(selected, |d| d.bg(rgb(ROW_SELECTED)))
-                        .when(!selected, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
+                    data_grid::body_row(p)
+                        .when(selected, |d| d.bg(rgb(p.selected)))
+                        .when(!selected, |d| d.hover(|s| s.bg(rgb(p.hover))))
                         .children(cells)
                         .into_any_element(),
                 )
@@ -677,6 +682,7 @@ impl TableView {
 
     /// Side panel listing the selected row's columns, with "Set NULL" per nullable column.
     fn render_row_detail(&self, page: &Page, r: usize, cx: &mut Context<Self>) -> Option<Div> {
+        let p = palette(cx);
         let row = page.result.rows.get(r)?;
         let pk = self.editable_row_pk(r);
         let schema_columns = match &self.schema {
@@ -699,7 +705,7 @@ impl TableView {
                 .flex_col()
                 .gap_0p5()
                 .border_b_1()
-                .border_color(rgb(BORDER))
+                .border_color(rgb(p.border))
                 .child(
                     div()
                         .flex()
@@ -711,7 +717,7 @@ impl TableView {
                                 .min_w_0()
                                 .truncate()
                                 .text_xs()
-                                .text_color(rgb(TEXT_MUTED))
+                                .text_color(rgb(p.muted))
                                 .child(column.name.clone()),
                         )
                         .when(can_set_null, |d| {
@@ -729,8 +735,10 @@ impl TableView {
                 .child(
                     div()
                         .text_sm()
-                        .when(staged.is_some(), |d| d.bg(rgb(STAGED)))
-                        .when(*value == Value::Null, |d| d.text_color(rgb(TEXT_MUTED)))
+                        .when(staged.is_some(), |d| {
+                            d.bg(with_alpha(p.staged, p.staged_bg_alpha))
+                        })
+                        .when(*value == Value::Null, |d| d.text_color(rgb(p.muted)))
                         .child(value.to_string()),
                 )
         });
@@ -742,8 +750,8 @@ impl TableView {
                 .w(px(300.))
                 .h_full()
                 .border_l_1()
-                .border_color(rgb(BORDER))
-                .bg(rgb(SIDEBAR))
+                .border_color(rgb(p.border))
+                .bg(rgb(p.sidebar))
                 .child(
                     div()
                         .flex()
@@ -751,9 +759,9 @@ impl TableView {
                         .px_3()
                         .py_1()
                         .border_b_1()
-                        .border_color(rgb(BORDER))
+                        .border_color(rgb(p.border))
                         .text_xs()
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(p.muted))
                         .child(
                             div()
                                 .flex_1()
@@ -783,7 +791,7 @@ impl TableView {
 
     /// Edit hint and parse error while a cell is being edited, or why a double-clicked
     /// cell cannot be edited.
-    fn render_edit_strip(&self) -> Option<Div> {
+    fn render_edit_strip(&self, p: &Palette) -> Option<Div> {
         if let Some(hint) = self.edit_hint {
             return Some(
                 div()
@@ -791,9 +799,9 @@ impl TableView {
                     .px_3()
                     .py_1()
                     .border_t_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(p.border))
                     .text_xs()
-                    .text_color(rgb(WARNING))
+                    .text_color(rgb(p.warning))
                     .child(hint),
             );
         }
@@ -808,15 +816,15 @@ impl TableView {
                 .px_3()
                 .py_1()
                 .border_t_1()
-                .border_color(rgb(BORDER))
+                .border_color(rgb(p.border))
                 .text_xs()
                 .child(
                     div()
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(p.muted))
                         .child(format!("Editing {column} — Enter stages, Esc cancels")),
                 )
                 .when_some(self.edit_error.clone(), |d, err| {
-                    d.child(div().text_color(rgb(ERROR)).child(err))
+                    d.child(div().text_color(rgb(p.danger)).child(err))
                 }),
         )
     }
@@ -824,6 +832,7 @@ impl TableView {
     /// `N staged edits — Preview SQL | Commit | Discard`, the SQL preview, and the outcome
     /// of the last commit.
     fn render_bottom_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let p = palette(cx);
         let n = self.staged.len();
         if n == 0 && self.commit_status.is_none() && !self.committing {
             return None;
@@ -836,7 +845,7 @@ impl TableView {
                 .px_3()
                 .py_2()
                 .border_t_1()
-                .border_color(rgb(BORDER))
+                .border_color(rgb(p.border))
                 .font_family("monospace")
                 .text_xs()
                 .children(
@@ -853,8 +862,8 @@ impl TableView {
             .px_3()
             .py_1p5()
             .border_t_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(SIDEBAR))
+            .border_color(rgb(p.border))
+            .bg(rgb(p.tabbar))
             .text_sm()
             .when(n > 0 || self.committing, |d| {
                 d.child(if self.committing {
@@ -893,9 +902,9 @@ impl TableView {
             })
             .when_some(self.commit_status.clone(), |d, status| {
                 let (text, color) = match status {
-                    CommitStatus::Done(text) => (text, TEXT_MUTED),
-                    CommitStatus::Warning(text) => (text, WARNING),
-                    CommitStatus::Failed(text) => (text, ERROR),
+                    CommitStatus::Done(text) => (text, p.muted),
+                    CommitStatus::Warning(text) => (text, p.warning),
+                    CommitStatus::Failed(text) => (text, p.danger),
                 };
                 d.child(
                     div()
@@ -917,9 +926,10 @@ impl TableView {
     }
 
     fn render_data(&self, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
         let body = match &self.page {
             Some(page) if page.result.columns.is_empty() => {
-                empty_state("No columns").into_any_element()
+                empty_state(p, "No columns").into_any_element()
             }
             Some(page) => div()
                 .size_full()
@@ -930,7 +940,7 @@ impl TableView {
                         .and_then(|r| self.render_row_detail(page, r, cx)),
                 )
                 .into_any_element(),
-            None if self.loading => empty_state("Loading rows…").into_any_element(),
+            None if self.loading => empty_state(p, "Loading rows…").into_any_element(),
             None => div().into_any_element(),
         };
         div()
@@ -939,16 +949,16 @@ impl TableView {
             .flex_col()
             .child(self.render_filter_bar(cx))
             .child(div().flex_1().min_h_0().child(body))
-            .children(self.render_edit_strip())
+            .children(self.render_edit_strip(p))
             .children(self.render_bottom_bar(cx))
     }
 
-    fn render_structure(&self) -> AnyElement {
+    fn render_structure(&self, p: &Palette) -> AnyElement {
         match &self.schema {
-            Loadable::Loading => empty_state("Loading structure…").into_any_element(),
-            Loadable::Failed(err) => error_line(err.to_string()).into_any_element(),
+            Loadable::Loading => empty_state(p, "Loading structure…").into_any_element(),
+            Loadable::Failed(err) => error_line(p, err.to_string()).into_any_element(),
             Loadable::Ready(object) => {
-                schema_inspector::render(self.engine, object).into_any_element()
+                schema_inspector::render(p, self.engine, object).into_any_element()
             }
         }
     }
@@ -956,25 +966,26 @@ impl TableView {
 
 impl Render for TableView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
         let body = match self.mode {
             Mode::Data => self.render_data(cx).into_any_element(),
-            Mode::Structure => self.render_structure(),
+            Mode::Structure => self.render_structure(p),
         };
         div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(CANVAS))
+            .bg(rgb(p.panel))
             .child(self.render_toolbar(cx))
             .child(div().flex_1().min_h_0().child(body))
     }
 }
 
-fn error_line(text: impl Into<SharedString>) -> Div {
+fn error_line(p: &Palette, text: impl Into<SharedString>) -> Div {
     div()
         .px_3()
         .py_1()
         .text_xs()
-        .text_color(rgb(ERROR))
+        .text_color(rgb(p.danger))
         .child(text.into())
 }

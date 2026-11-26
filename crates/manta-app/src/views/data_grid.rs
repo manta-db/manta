@@ -8,9 +8,8 @@ use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::grid::cell_preview;
+use manta_app::ui::tokens::Palette;
 use manta_core::driver::{QueryResult, Value};
-
-use crate::theme::{BORDER, ROW_HOVER, SIDEBAR, TEXT_MUTED};
 
 pub const ROW_HEIGHT: f32 = 28.;
 const MIN_COL_WIDTH: f32 = 70.;
@@ -43,7 +42,7 @@ pub fn column_widths(result: &QueryResult) -> Vec<Pixels> {
 }
 
 /// Header cell of column `c` showing `name`; callers may append more children.
-pub fn header_cell(c: usize, width: Pixels, name: &str) -> Stateful<Div> {
+pub fn header_cell(p: &Palette, c: usize, width: Pixels, name: &str) -> Stateful<Div> {
     div()
         .id(("grid-th", c))
         .flex()
@@ -54,34 +53,34 @@ pub fn header_cell(c: usize, width: Pixels, name: &str) -> Stateful<Div> {
         .h_full()
         .px_2()
         .border_r_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgb(p.border))
         .text_xs()
-        .text_color(rgb(TEXT_MUTED))
+        .text_color(rgb(p.muted))
         .child(div().min_w_0().truncate().child(name.to_string()))
 }
 
-pub fn header_row(cells: impl IntoIterator<Item = impl IntoElement>) -> Div {
+pub fn header_row(p: &Palette, cells: impl IntoIterator<Item = impl IntoElement>) -> Div {
     div()
         .flex()
         .flex_none()
         .h(px(ROW_HEIGHT))
-        .bg(rgb(SIDEBAR))
+        .bg(rgb(p.thead))
         .border_b_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgb(p.border))
         .children(cells)
 }
 
-pub fn body_row() -> Div {
+pub fn body_row(p: &Palette) -> Div {
     div()
         .flex()
         .h(px(ROW_HEIGHT))
         .text_sm()
         .border_b_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgb(p.border))
 }
 
 /// An empty body cell; `id` must be unique within the grid.
-pub fn body_cell(id: usize, width: Pixels) -> Stateful<Div> {
+pub fn body_cell(p: &Palette, id: usize, width: Pixels) -> Stateful<Div> {
     div()
         .id(("grid-cell", id))
         .flex()
@@ -91,20 +90,21 @@ pub fn body_cell(id: usize, width: Pixels) -> Stateful<Div> {
         .h_full()
         .px_2()
         .border_r_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgb(p.border))
 }
 
 /// One-line cell text; NULL is muted.
-pub fn cell_value(value: &Value) -> Div {
+pub fn cell_value(p: &Palette, value: &Value) -> Div {
     div()
         .min_w_0()
         .truncate()
-        .when(*value == Value::Null, |d| d.text_color(rgb(TEXT_MUTED)))
+        .when(*value == Value::Null, |d| d.text_color(rgb(p.muted)))
         .child(cell_preview(value))
 }
 
 /// Rows `range` of `result`, without any interaction.
 pub fn read_only_rows(
+    p: &Palette,
     result: &QueryResult,
     widths: &[Pixels],
     range: Range<usize>,
@@ -114,10 +114,10 @@ pub fn read_only_rows(
         .filter_map(|r| {
             let row = result.rows.get(r)?;
             Some(
-                body_row()
-                    .hover(|s| s.bg(rgb(ROW_HOVER)))
+                body_row(p)
+                    .hover(|s| s.bg(rgb(p.hover)))
                     .children(row.iter().enumerate().map(|(c, value)| {
-                        body_cell(r * columns + c, widths[c]).child(cell_value(value))
+                        body_cell(p, r * columns + c, widths[c]).child(cell_value(p, value))
                     }))
                     .into_any_element(),
             )

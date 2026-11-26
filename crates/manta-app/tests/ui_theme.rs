@@ -1,0 +1,196 @@
+use std::path::Path;
+
+use gpui_kit::AssetSource;
+use gpui_kit::assets::IconName;
+use manta_app::ui::assets::{FONTS, MantaAssets};
+use manta_app::ui::brand::{
+    BrandIcon, agent_icon, brand_fallback, engine_icon, resolve_engine_icon,
+};
+use manta_app::ui::prefs::ThemePref;
+use manta_app::ui::theme_runtime::{component_colors, resolve_palette};
+use manta_app::ui::tokens::{DARK, LIGHT, contrast};
+use manta_core::agent::AgentKind;
+use manta_core::connection::EngineKind;
+
+const ENGINES: [EngineKind; 9] = [
+    EngineKind::Postgres,
+    EngineKind::MySql,
+    EngineKind::MariaDb,
+    EngineKind::Sqlite,
+    EngineKind::MsSql,
+    EngineKind::ClickHouse,
+    EngineKind::DuckDb,
+    EngineKind::MongoDb,
+    EngineKind::Redis,
+];
+
+#[test]
+fn resolve_palette_follows_appearance() {
+    assert_eq!(resolve_palette(ThemePref::System, true), &DARK);
+    assert_eq!(resolve_palette(ThemePref::System, false), &LIGHT);
+    for os_dark in [true, false] {
+        assert_eq!(resolve_palette(ThemePref::Dark, os_dark), &DARK);
+        assert_eq!(resolve_palette(ThemePref::Light, os_dark), &LIGHT);
+    }
+}
+
+#[test]
+fn component_colors_from_tokens() {
+    for (name, p) in [("dark", DARK), ("light", LIGHT)] {
+        let c = component_colors(&p);
+        assert_eq!(c.background, p.bg, "{name}");
+        assert_eq!(c.foreground, p.text, "{name}");
+        assert_eq!(c.primary, p.accent_fill, "{name}");
+        assert_eq!(c.primary_foreground, 0xffffff, "{name}");
+        assert_eq!(c.border, p.border, "{name}");
+        assert_eq!(c.muted_foreground, p.muted, "{name}");
+        assert_eq!(c.ring, p.accent, "{name}");
+        // Every filled button state keeps its label at AA.
+        for (state, fg, bg) in [
+            ("primary", c.primary_foreground, c.primary),
+            ("primary_hover", c.primary_foreground, c.primary_hover),
+            ("primary_active", c.primary_foreground, c.primary_active),
+            ("danger", c.danger_foreground, c.danger),
+            ("danger_hover", c.danger_foreground, c.danger_hover),
+            ("danger_active", c.danger_foreground, c.danger_active),
+            ("warning", c.warning_foreground, c.warning),
+            ("warning_active", c.warning_foreground, c.warning_active),
+            ("success", c.success_foreground, c.success),
+            ("success_active", c.success_foreground, c.success_active),
+            ("secondary", c.secondary_foreground, c.secondary),
+            ("secondary_hover", c.secondary_foreground, c.secondary_hover),
+            ("accent", c.accent_foreground, c.accent),
+            ("popover", c.popover_foreground, c.popover),
+            ("tab", c.tab_foreground, c.tab),
+            ("tab_active", c.tab_active_foreground, c.tab_active),
+        ] {
+            let r = contrast(fg, bg);
+            assert!(r >= 4.5, "{name} {state}: {fg:06x} on {bg:06x} = {r}");
+        }
+    }
+}
+
+#[test]
+fn brand_icon_table() {
+    assert_eq!(
+        engine_icon(EngineKind::Postgres),
+        BrandIcon::Svg("brand/postgresql.svg")
+    );
+    assert_eq!(
+        engine_icon(EngineKind::Sqlite),
+        BrandIcon::Svg("brand/sqlite.svg")
+    );
+    assert_eq!(
+        engine_icon(EngineKind::MariaDb),
+        BrandIcon::Svg("brand/mariadb.svg")
+    );
+    assert_eq!(
+        engine_icon(EngineKind::MySql),
+        BrandIcon::Glyph {
+            icon: IconName::Database,
+            fg: 0x1d1d1f,
+            bg: 0xe48e00
+        }
+    );
+    for e in [
+        EngineKind::MsSql,
+        EngineKind::ClickHouse,
+        EngineKind::DuckDb,
+        EngineKind::MongoDb,
+        EngineKind::Redis,
+    ] {
+        assert!(matches!(engine_icon(e), BrandIcon::Letters { .. }), "{e:?}");
+    }
+    // Agents: neutral Lucide icons only, never a logo.
+    for k in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Custom] {
+        let path = agent_icon(k).path();
+        assert!(path.starts_with("icons/"), "{k:?}: {path}");
+    }
+    // Every logo the table names is embedded.
+    for e in ENGINES {
+        if let BrandIcon::Svg(path) = engine_icon(e) {
+            let bytes = MantaAssets.load(path).unwrap().expect(path);
+            assert!(bytes.windows(4).any(|w| w == b"<svg"), "{path}");
+        }
+    }
+}
+
+#[test]
+fn brand_icon_falls_back() {
+    assert!(MantaAssets.load("brand/missing.svg").unwrap().is_none());
+    // Icons still come from the Lucide catalog.
+    assert!(
+        MantaAssets
+            .load(&IconName::Database.path())
+            .unwrap()
+            .is_some()
+    );
+    for e in ENGINES {
+        let fallback = brand_fallback(e);
+        let BrandIcon::Letters { text, fg, bg } = fallback else {
+            panic!("{e:?}: fallback must be letters");
+        };
+        assert_eq!(text.chars().count(), 2, "{e:?}");
+        let r = contrast(fg, bg);
+        assert!(r >= 4.5, "{e:?} letters {fg:06x} on {bg:06x}: {r}");
+        // With no logo assets available, views get the letters.
+        let expected = match engine_icon(e) {
+            BrandIcon::Svg(_) => fallback,
+            other => other,
+        };
+        assert_eq!(resolve_engine_icon(e, &()), expected, "{e:?}");
+        assert_eq!(resolve_engine_icon(e, &MantaAssets), engine_icon(e));
+    }
+}
+
+#[test]
+fn fonts_register_or_fallback() {
+    assert_eq!(FONTS.len(), 5);
+    for (name, bytes) in FONTS {
+        assert!(bytes.len() > 1024, "{name} is empty");
+        let magic = &bytes[..4];
+        assert!(
+            magic == [0x00, 0x01, 0x00, 0x00] || magic == b"OTTO" || magic == b"true",
+            "{name}: not TrueType/OpenType ({magic:02x?})"
+        );
+    }
+}
+
+#[test]
+fn no_hardcoded_colours() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs(&src, &mut files);
+    let mut offenders = Vec::new();
+    for file in files {
+        // `src/ui/` owns the tokens and colour helpers.
+        if file.starts_with(src.join("ui")) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        for (i, line) in text.lines().enumerate() {
+            if ["rgb(0x", "rgba(0x", "hsla("]
+                .iter()
+                .any(|pat| line.contains(pat))
+            {
+                offenders.push(format!("{}:{}: {}", file.display(), i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "hard-coded colours:\n{}",
+        offenders.join("\n")
+    );
+}
+
+fn collect_rs(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            collect_rs(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}

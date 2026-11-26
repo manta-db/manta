@@ -16,13 +16,12 @@ use gpui_kit::component::{Disableable as _, Selectable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::state::{SplitAxis, SplitNode, TabId, TabKind, TabState, WorktreeState};
+use manta_app::ui::chrome::empty_state;
+use manta_app::ui::theme_runtime::palette;
 use manta_core::agent::AgentKind;
 use manta_core::connection::WorktreeKey;
 
 use super::Shell;
-use crate::theme::{
-    BORDER, CANVAS, ERROR, ROW_HOVER, ROW_SELECTED, SIDEBAR, TEXT_MUTED, empty_state,
-};
 use crate::views::approval_drawer::{self, ApprovalCard};
 
 /// Agent sessions whose tab is visible in the worktree's layout.
@@ -53,12 +52,13 @@ fn card_views(
 }
 
 pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
-    let pane = div().size_full().flex().flex_col().bg(rgb(CANVAS));
+    let p = palette(cx);
+    let pane = div().size_full().flex().flex_col().bg(rgb(p.panel));
     let (Some(key), Some(worktree)) = (
         shell.state.active_worktree_key(),
         shell.state.active_worktree(),
     ) else {
-        return pane.child(empty_state("Select a database to open its workspace"));
+        return pane.child(empty_state(p, "Select a database to open its workspace"));
     };
     let body = if worktree.tabs.is_empty() {
         let connection = shell
@@ -79,7 +79,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
             .child(
                 div()
                     .text_sm()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(p.muted))
                     .child("No open tabs — open a table from the tree, + Query or + AI Agent"),
             )
             .into_any_element()
@@ -104,6 +104,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
             })
             .collect();
         approval_drawer::drawer(
+            p,
             undocked,
             history,
             shell.history_open,
@@ -120,9 +121,9 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement {
                     .px_3()
                     .py_1()
                     .border_b_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(p.border))
                     .text_xs()
-                    .text_color(rgb(ERROR))
+                    .text_color(rgb(p.danger))
                     .child(err),
             )
         })
@@ -151,6 +152,7 @@ fn tab_strip(
     worktree: &WorktreeState,
     cx: &mut Context<Shell>,
 ) -> Div {
+    let p = palette(cx);
     let tabs = worktree.tabs.iter().map(|tab| {
         let active = worktree.active_tab == Some(tab.id);
         let (activate_key, close_key, id) = (key.clone(), key.clone(), tab.id);
@@ -163,11 +165,11 @@ fn tab_strip(
             .px_3()
             .py_1p5()
             .border_r_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(p.border))
             .text_sm()
             .cursor_pointer()
-            .when(active, |d| d.bg(rgb(ROW_SELECTED)))
-            .when(!active, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
+            .when(active, |d| d.bg(rgb(p.selected)))
+            .when(!active, |d| d.hover(|s| s.bg(rgb(p.hover))))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.activate_tab(&activate_key, id, window, cx);
             }))
@@ -182,8 +184,8 @@ fn tab_strip(
                     .id(SharedString::from(format!("close-tab-{}", tab.id.0)))
                     .px_1()
                     .rounded_sm()
-                    .text_color(rgb(TEXT_MUTED))
-                    .hover(|s| s.bg(rgb(ROW_HOVER)))
+                    .text_color(rgb(p.muted))
+                    .hover(|s| s.bg(rgb(p.hover)))
                     .child("×")
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
@@ -195,9 +197,9 @@ fn tab_strip(
         .flex()
         .flex_none()
         .items_center()
-        .bg(rgb(SIDEBAR))
+        .bg(rgb(p.tabbar))
         .border_b_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgb(p.border))
         .child(
             div()
                 .id("tab-strip")
@@ -241,6 +243,7 @@ fn tab_strip(
 
 /// `+ AI Agent`: detected Claude Code / Codex, a custom command, and tab-or-split.
 fn agent_menu(shell: &Shell, cx: &mut Context<Shell>) -> Popover {
+    let p = palette(cx);
     let menu = &shell.agent_menu;
     let weak = cx.entity().downgrade();
     let agents = menu.detected.iter().map(|&(kind, name, found)| {
@@ -284,9 +287,9 @@ fn agent_menu(shell: &Shell, cx: &mut Context<Shell>) -> Popover {
                         .pt_2()
                         .mt_1()
                         .border_t_1()
-                        .border_color(rgb(BORDER))
+                        .border_color(rgb(p.border))
                         .text_xs()
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(p.muted))
                         .child("Custom command…"),
                 )
                 .child(
@@ -309,7 +312,7 @@ fn agent_menu(shell: &Shell, cx: &mut Context<Shell>) -> Popover {
                         .pt_2()
                         .mt_1()
                         .border_t_1()
-                        .border_color(rgb(BORDER))
+                        .border_color(rgb(p.border))
                         .child(
                             Switch::new("agent-split")
                                 .checked(menu.split)
@@ -355,14 +358,15 @@ fn pane(
     id: TabId,
     cx: &mut Context<Shell>,
 ) -> AnyElement {
+    let p = palette(cx);
     let Some(tab) = worktree.tabs.iter().find(|t| t.id == id) else {
         return div().into_any_element();
     };
     let content = match &tab.kind {
         TabKind::Agent { agent_session_id } => {
             let agent = match shell.agents.get(agent_session_id) {
-                Some(agent) => agent.render().into_any_element(),
-                None => empty_state("This agent is no longer running").into_any_element(),
+                Some(agent) => agent.render(p).into_any_element(),
+                None => empty_state(p, "This agent is no longer running").into_any_element(),
             };
             let cards = card_views(shell, worktree, |s| s == agent_session_id);
             if cards.is_empty() {
@@ -381,7 +385,7 @@ fn pane(
                         .flex_none()
                         .max_h(relative(0.6))
                         .border_t_1()
-                        .border_color(rgb(BORDER)),
+                        .border_color(rgb(p.border)),
                     )
                     .into_any_element()
             }
@@ -389,16 +393,16 @@ fn pane(
         TabKind::Table { .. } | TabKind::Schema { .. } => {
             match shell.tables.get(&(key.clone(), id)) {
                 Some(view) => view.clone().into_any_element(),
-                None => empty_state("Loading…").into_any_element(),
+                None => empty_state(p, "Loading…").into_any_element(),
             }
         }
         TabKind::Query { .. } => match shell.queries.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
-            None => empty_state("Loading…").into_any_element(),
+            None => empty_state(p, "Loading…").into_any_element(),
         },
         TabKind::Result { .. } => match shell.results.get(&(key.clone(), id)) {
             Some(view) => view.clone().into_any_element(),
-            None => empty_state("Loading…").into_any_element(),
+            None => empty_state(p, "Loading…").into_any_element(),
         },
     };
     let active = worktree.active_tab == Some(id) && worktree.split_root.leaves().len() > 1;
@@ -406,7 +410,7 @@ fn pane(
     div()
         .size_full()
         .border_1()
-        .border_color(rgb(if active { ROW_SELECTED } else { CANVAS }))
+        .border_color(rgb(if active { p.selected } else { p.panel }))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _: &MouseDownEvent, _, cx| {

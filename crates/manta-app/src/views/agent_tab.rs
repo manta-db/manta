@@ -6,10 +6,10 @@ use std::path::PathBuf;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::state::TabId;
+use manta_app::ui::chrome::env_label;
+use manta_app::ui::tokens::{Palette, env_color};
 use manta_core::connection::{AccessMode, EnvTag, WorktreeKey};
 use manta_terminal::view::TerminalView;
-
-use crate::theme::{BORDER, SIDEBAR, TEXT_MUTED, WARNING, env_badge};
 
 /// What the status strip shows; fixed at launch, like the token's scope.
 pub struct AgentStatus {
@@ -52,28 +52,27 @@ impl AgentTab {
     }
 
     /// Status strip above the terminal, then the terminal itself.
-    pub fn render(&self) -> Div {
+    pub fn render(&self, p: &Palette) -> Div {
         div()
             .size_full()
             .flex()
             .flex_col()
-            .child(self.status_strip())
+            .child(self.status_strip(p))
             .when(self.status.cli_missing, |d| {
                 d.child(
-                    strip()
-                        .text_color(rgb(WARNING))
+                    strip(p)
+                        .text_color(rgb(p.warning))
                         .child("`manta` CLI not found next to the app — build it with `cargo build -p manta-cli`"),
                 )
             })
             .child(div().flex_1().min_h_0().child(self.terminal.clone()))
     }
 
-    fn status_strip(&self) -> Div {
+    fn status_strip(&self, p: &Palette) -> Div {
         let s = &self.status;
-        let (env, env_color) = env_badge(s.env_tag);
         let place = if s.in_repo { "repo" } else { "scratch" };
-        strip()
-            .text_color(rgb(TEXT_MUTED))
+        strip(p)
+            .text_color(rgb(p.muted))
             .child(
                 div()
                     .flex_none()
@@ -92,14 +91,15 @@ impl AgentTab {
                     .px_1p5()
                     .rounded_sm()
                     .border_1()
-                    .border_color(rgb(env_color))
-                    .text_color(rgb(env_color))
-                    .child(env),
+                    .border_color(rgb(env_color(s.env_tag)))
+                    // Environment colours are not AA as text; the border carries the hue.
+                    .text_color(rgb(p.text))
+                    .child(env_label(s.env_tag)),
             )
     }
 }
 
-fn strip() -> Div {
+fn strip(p: &Palette) -> Div {
     div()
         .flex()
         .flex_none()
@@ -107,9 +107,9 @@ fn strip() -> Div {
         .gap_3()
         .px_3()
         .py_1()
-        .bg(rgb(SIDEBAR))
+        .bg(rgb(p.tabbar))
         .border_b_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgb(p.border))
         .text_xs()
 }
 

@@ -17,6 +17,7 @@ use manta_app::agent::{
 use manta_app::explorer::{LoadError, Loadable, SchemaGroup, group_objects};
 use manta_app::query::completion_names;
 use manta_app::state::{SplitAxis, TabId, TabKind, WorkspaceState, notification_body, now_ms};
+use manta_app::ui::theme_runtime::palette;
 use manta_core::agent::{AgentKind, AgentLaunchSpec};
 use manta_core::approval::{ApprovalEvent, ApprovalRecord};
 use manta_core::connection::{AccessMode, ConnectionConfig, WorktreeKey};
@@ -29,7 +30,6 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
 
 use crate::Services;
-use crate::theme::{BORDER, CANVAS, ERROR, TEXT};
 use crate::views::agent_tab::{AgentStatus, AgentTab};
 use crate::views::approval_drawer::{ApprovalCard, DismissCard};
 use crate::views::connection_form::{ConnectionFormView, FormEvent};
@@ -862,6 +862,7 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
         self.ensure_table_views(window, cx);
         self.ensure_query_views(window, cx);
         self.ensure_result_views(cx);
@@ -875,17 +876,17 @@ impl Render for Shell {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(CANVAS))
-            .text_color(rgb(TEXT))
+            .bg(rgb(p.bg))
+            .text_color(rgb(p.text))
             .when_some(bridge_error, |d, err| {
                 d.child(
                     div()
                         .px_3()
                         .py_1()
                         .border_b_1()
-                        .border_color(rgb(BORDER))
+                        .border_color(rgb(p.border))
                         .text_xs()
-                        .text_color(rgb(ERROR))
+                        .text_color(rgb(p.danger))
                         .child(format!("Agent bridge unavailable: {err}")),
                 )
             })

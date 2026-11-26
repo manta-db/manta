@@ -4,12 +4,11 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::grid::reconstruct_ddl;
+use manta_app::ui::tokens::Palette;
 use manta_core::connection::EngineKind;
 use manta_core::driver::ObjectSchema;
 
-use crate::theme::{BORDER, SIDEBAR, TEXT_MUTED};
-
-pub fn render(engine: EngineKind, object: &ObjectSchema) -> Stateful<Div> {
+pub fn render(p: &Palette, engine: EngineKind, object: &ObjectSchema) -> Stateful<Div> {
     let yes = |b: bool| if b { "yes" } else { "" }.to_string();
     let columns = object
         .columns
@@ -65,12 +64,13 @@ pub fn render(engine: EngineKind, object: &ObjectSchema) -> Stateful<Div> {
         .child(
             div()
                 .text_sm()
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(p.muted))
                 .child(format!("{} {}", object.kind, object.name)),
         )
         .child(section(
             "Columns",
             table(
+                p,
                 &[
                     ("Name", 200.),
                     ("Type", 180.),
@@ -84,6 +84,7 @@ pub fn render(engine: EngineKind, object: &ObjectSchema) -> Stateful<Div> {
         .child(section(
             "Indexes",
             table(
+                p,
                 &[
                     ("Name", 240.),
                     ("Columns", 260.),
@@ -96,6 +97,7 @@ pub fn render(engine: EngineKind, object: &ObjectSchema) -> Stateful<Div> {
         .child(section(
             "Foreign keys",
             table(
+                p,
                 &[("Name", 240.), ("Columns", 200.), ("References", 300.)],
                 foreign_keys,
             ),
@@ -106,9 +108,9 @@ pub fn render(engine: EngineKind, object: &ObjectSchema) -> Stateful<Div> {
                 div()
                     .p_3()
                     .rounded_md()
-                    .bg(rgb(SIDEBAR))
+                    .bg(rgb(p.bg))
                     .border_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(p.border))
                     .font_family("monospace")
                     .text_sm()
                     .children(
@@ -119,7 +121,7 @@ pub fn render(engine: EngineKind, object: &ObjectSchema) -> Stateful<Div> {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(p.muted))
                     .child("Reconstructed from metadata"),
             ),
         )
@@ -135,12 +137,12 @@ fn section(title: &'static str, body: impl IntoElement) -> Div {
 }
 
 /// Fixed-width text table; an empty one says so.
-fn table(headers: &[(&'static str, f32)], rows: Vec<Vec<String>>) -> Div {
+fn table(p: &Palette, headers: &[(&'static str, f32)], rows: Vec<Vec<String>>) -> Div {
     let row = |cells: Vec<String>| {
         div()
             .flex()
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(p.border))
             .children(cells.into_iter().zip(headers).map(|(text, (_, width))| {
                 div()
                     .flex_none()
@@ -157,16 +159,10 @@ fn table(headers: &[(&'static str, f32)], rows: Vec<Vec<String>>) -> Div {
         .child(
             row(headers.iter().map(|(h, _)| h.to_string()).collect())
                 .text_xs()
-                .text_color(rgb(TEXT_MUTED)),
+                .text_color(rgb(p.muted)),
         )
         .children(rows.into_iter().map(row))
         .when(empty, |d| {
-            d.child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_color(rgb(TEXT_MUTED))
-                    .child("None"),
-            )
+            d.child(div().px_2().py_1().text_color(rgb(p.muted)).child("None"))
         })
 }
