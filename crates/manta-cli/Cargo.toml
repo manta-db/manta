@@ -1,0 +1,22 @@
+[package]
+name = "manta-cli"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "manta_cli"
+
+[[bin]]
+name = "manta"
+path = "src/main.rs"
+
+[dependencies]
+manta-core = { path = "../manta-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+manta-bridge = { path = "../manta-bridge" }
+tempfile = "3"
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "net", "io-util"] }

@@ -1,5 +1,6 @@
 //! Core domain types, errors, connection configuration, and driver contracts for Manta.
 
+pub mod agent;
 pub mod approval;
 pub mod classifier;
 pub mod connection;
@@ -7,5 +8,6 @@ pub mod driver;
 pub mod error;
 pub mod ipc;
 pub mod policy;
+pub mod skill;
 
 pub use error::{MantaError, Result};
