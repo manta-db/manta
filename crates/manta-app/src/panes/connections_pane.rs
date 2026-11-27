@@ -84,6 +84,17 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                         })),
                 ),
         )
+        .when_some(shell.delete_error.clone(), |d, err| {
+            d.child(
+                div()
+                    .pl(px(14.))
+                    .pr_2()
+                    .pb_1()
+                    .text_xs()
+                    .text_color(rgb(p.danger))
+                    .child(err),
+            )
+        })
         .child(div().flex_1().min_h_0().flex().flex_col().child(body))
 }
 

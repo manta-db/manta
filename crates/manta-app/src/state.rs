@@ -534,6 +534,22 @@ impl WorkspaceState {
         self.worktrees.entry(key.clone()).or_default()
     }
 
+    /// Drops every worktree of a deleted connection, and the selection when it pointed there.
+    pub fn forget_connection(&mut self, connection_id: &str) {
+        self.worktrees
+            .retain(|key, _| key.connection_id != connection_id);
+        if self.selected_connection.as_deref() == Some(connection_id) {
+            self.selected_connection = None;
+        }
+        if self
+            .active_worktree
+            .as_ref()
+            .is_some_and(|key| key.connection_id == connection_id)
+        {
+            self.active_worktree = None;
+        }
+    }
+
     /// Applies a bridge event to its worktree: `manta open` shows (or reuses) the object's
     /// Table tab, `manta query --open-tab` opens a Result tab, and audit lines extend the
     /// session history. The active worktree does not change.

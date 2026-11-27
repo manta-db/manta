@@ -278,3 +278,26 @@ fn collapse_keeps_workspace_state() {
         }));
     assert_eq!(ws.active_worktree_key(), Some(&db_a));
 }
+
+/// Deleting a connection forgets its worktrees and, when it was selected, the selection;
+/// other connections keep theirs.
+#[test]
+fn forget_connection_drops_its_worktrees_and_selection() {
+    let gone = WorktreeKey::new("conn-1", "db_a");
+    let kept = WorktreeKey::new("conn-2", "db_b");
+    let mut ws = WorkspaceState::default();
+    ws.worktree_mut(&kept).open_tab(table("orders"));
+    ws.select_worktree(gone.clone());
+    ws.worktree_mut(&gone).open_tab(table("users"));
+
+    ws.forget_connection("conn-1");
+    assert!(ws.worktree(&gone).is_none());
+    assert_eq!(ws.selected_connection(), None);
+    assert_eq!(ws.active_worktree_key(), None);
+    assert_eq!(ws.worktree(&kept).map(|wt| wt.tabs.len()), Some(1));
+
+    ws.select_worktree(kept.clone());
+    ws.forget_connection("conn-1");
+    assert_eq!(ws.selected_connection(), Some("conn-2"));
+    assert_eq!(ws.active_worktree_key(), Some(&kept));
+}

@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
-use manta_app::connection_edit::{ApplyStep, ConnectionChange, apply_steps, classify_change};
+use manta_app::connection_edit::{
+    ApplyStep, ConnectionChange, DELETED_NOTE, DeleteImpact, DeleteOutcome, apply_steps,
+    classify_change, delete_message, delete_outcome,
+};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag};
 
 fn cfg() -> ConnectionConfig {
@@ -185,4 +188,49 @@ fn apply_steps_repo_path_only() {
     };
     assert!(apply_steps(change).is_empty());
     assert!(apply_steps(ConnectionChange::default()).is_empty());
+}
+
+#[test]
+fn delete_message_copy() {
+    assert_eq!(
+        delete_message(DeleteImpact {
+            tabs: 3,
+            agents: 1,
+            pending: 2
+        }),
+        "This closes 3 tabs, stops 1 agent and rejects 2 pending approvals. \
+         The saved credentials are removed from the keyring."
+    );
+    assert_eq!(
+        delete_message(DeleteImpact {
+            tabs: 1,
+            agents: 2,
+            pending: 1
+        }),
+        "This closes 1 tab, stops 2 agents and rejects 1 pending approval. \
+         The saved credentials are removed from the keyring."
+    );
+    assert_eq!(
+        delete_message(DeleteImpact {
+            tabs: 0,
+            agents: 0,
+            pending: 0
+        }),
+        "This closes 0 tabs, stops 0 agents and rejects 0 pending approvals. \
+         The saved credentials are removed from the keyring."
+    );
+}
+
+#[test]
+fn delete_failure_keeps_row() {
+    match delete_outcome(Err("keyring locked".into())) {
+        DeleteOutcome::Failed(msg) => assert!(msg.contains("keyring locked"), "{msg}"),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert_eq!(delete_outcome(Ok(())), DeleteOutcome::Removed);
+}
+
+#[test]
+fn delete_note_copy() {
+    assert_eq!(DELETED_NOTE, "Connection deleted");
 }

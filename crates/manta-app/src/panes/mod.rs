@@ -15,7 +15,10 @@ use gpui_kit::*;
 use manta_app::agent::{
     AgentLaunchRequest, launch_agent, manta_cli_present, numbered_agent_labels,
 };
-use manta_app::connection_edit::{ApplyStep, ConnectionChange, apply_steps, classify_change};
+use manta_app::connection_edit::{
+    ApplyStep, ConnectionChange, DELETED_NOTE, DeleteImpact, DeleteOutcome, apply_steps,
+    classify_change, delete_outcome,
+};
 use manta_app::explorer::{LoadError, Loadable, SchemaGroup, group_objects, shows_schema_level};
 use manta_app::form::StoredSecrets;
 use manta_app::grid::object_ref;
@@ -48,6 +51,7 @@ use crate::Services;
 use crate::views::agent_tab::{AgentStatus, AgentTab, style_terminal};
 use crate::views::approval_drawer::{ApprovalCard, CardMeta, DismissCard};
 use crate::views::command_palette::{self, PaletteState};
+use crate::views::confirm_dialog::{self, DeleteConfirm};
 use crate::views::connection_form::{ConnectionFormView, FormEvent};
 use crate::views::plus_menu::PlusMenuState;
 use crate::views::query_editor::{DraftChanged, QueryView};
@@ -74,6 +78,10 @@ pub struct Shell {
     form: Option<(Entity<ConnectionFormView>, Subscription)>,
     /// Connection id whose row menu (Edit…, Delete…) is open.
     row_menu: Option<String>,
+    /// The open "delete connection" confirm dialog.
+    delete_confirm: Option<DeleteConfirm>,
+    /// Why the last connection delete failed, shown above the connections list.
+    delete_error: Option<String>,
     /// Every agent tab, keyed by `agent_session_id` and kept outside the per-worktree views so
     /// switching databases never drops a PTY.
     agents: HashMap<String, AgentTab>,
@@ -140,8 +148,12 @@ impl Shell {
                     cx.notify();
                 }
             }),
-            // A closed tab or another worktree's hidden terminal leaves nothing focused.
-            cx.on_focus_lost(window, |shell, window, cx| shell.focus.focus(window, cx)),
+            // A closed tab or another worktree's hidden terminal leaves nothing focused. An
+            // open confirm dialog keeps the focus.
+            cx.on_focus_lost(window, |shell, window, cx| match &shell.delete_confirm {
+                Some(confirm) => confirm.cancel_focus.focus(window, cx),
+                None => shell.focus.focus(window, cx),
+            }),
         ];
         focus.focus(window, cx);
         let ui_events = services
@@ -158,6 +170,8 @@ impl Shell {
             collapsed: HashSet::new(),
             form: None,
             row_menu: None,
+            delete_confirm: None,
+            delete_error: None,
             agents: HashMap::new(),
             tables: HashMap::new(),
             queries: HashMap::new(),
@@ -758,7 +772,8 @@ impl Shell {
             Some(active) if split => worktree.split(active, SplitAxis::Horizontal, kind),
             _ => worktree.open_tab(kind),
         };
-        if self.state.active_worktree_key() == Some(&key) {
+        // A terminal never takes keys from under the confirm dialog.
+        if self.state.active_worktree_key() == Some(&key) && self.delete_confirm.is_none() {
             terminal.focus_handle(cx).focus(window, cx);
         }
         let conn = &request.connection;
@@ -1509,14 +1524,189 @@ impl Shell {
         cx.notify();
     }
 
-    /// Asks to delete connection `id` (row menu Delete…, the edit form's Delete).
+    /// Asks to delete connection `id` (row menu Delete…, the edit form's Delete): opens the
+    /// confirm dialog with what the delete tears down, counted now.
     pub(crate) fn request_delete(
         &mut self,
-        _id: String,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
-        // Confirm dialog and teardown come with connection delete.
+        if self.delete_confirm.is_some() {
+            return;
+        }
+        let Some(conn) = self.connection(&id) else {
+            return;
+        };
+        let (name, env_tag) = (conn.name.clone(), conn.env_tag);
+        let impact = DeleteImpact {
+            tabs: self
+                .state
+                .worktrees()
+                .filter(|(key, _)| key.connection_id == id)
+                .map(|(_, wt)| wt.tabs.len())
+                .sum(),
+            agents: self
+                .agents
+                .values()
+                .filter(|a| a.worktree.connection_id == id && a.exit.is_none())
+                .count(),
+            pending: self
+                .state
+                .all_cards()
+                .filter(|r| {
+                    r.state == ApprovalState::Pending && r.request.worktree.connection_id == id
+                })
+                .count(),
+        };
+        self.plus_menu.open = false;
+        self.delete_error = None;
+        let cancel_focus = cx.focus_handle();
+        let restore_focus = window.focused(cx);
+        cancel_focus.focus(window, cx);
+        self.delete_confirm = Some(DeleteConfirm {
+            id,
+            name,
+            env_tag,
+            impact,
+            cancel_focus,
+            restore_focus,
+        });
+        cx.notify();
+    }
+
+    /// Cancel or Esc in the confirm dialog: closes it and gives focus back.
+    pub(crate) fn cancel_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(confirm) = self.delete_confirm.take() else {
+            return;
+        };
+        confirm
+            .restore_focus
+            .unwrap_or_else(|| self.focus.clone())
+            .focus(window, cx);
+        cx.notify();
+    }
+
+    /// Delete in the confirm dialog: closes it (and the connection's edit form) and deletes.
+    /// Focus goes to the shell, never back to a terminal the delete is about to stop.
+    pub(crate) fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(DeleteConfirm { id, .. }) = self.delete_confirm.take() else {
+            return;
+        };
+        self.focus.focus(window, cx);
+        if self
+            .form
+            .as_ref()
+            .is_some_and(|(form, _)| form.read(cx).edits(&id))
+        {
+            self.form = None;
+        }
+        self.delete_connection(id, cx);
+        cx.notify();
+    }
+
+    /// Deletes connection `id`, in order: rejects its pending approvals (note
+    /// [`DELETED_NOTE`]), stops its agents, closes its tabs and worktrees (drafts discarded),
+    /// retires its driver (work already using it finishes first), then removes it and its
+    /// secrets from the store off the UI thread. Each step starts after the previous one is
+    /// done. A store failure keeps the row and shows the error; the teardown already done
+    /// stays done.
+    pub(crate) fn delete_connection(&mut self, id: String, cx: &mut Context<Self>) {
+        let approvals = self.services.approvals.clone();
+        let conn = id.clone();
+        // First: stopping an agent revokes its token, which would cancel its approvals
+        // without the note.
+        let reject = self.services.runtime.spawn(async move {
+            approvals
+                .reject_pending_for_connection(&conn, DELETED_NOTE)
+                .await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Err(err) = reject.await {
+                log::warn!("rejecting the deleted connection's approvals failed: {err}");
+            }
+            let Ok(job) = this.update(cx, |shell, cx| {
+                shell.close_connection_views(&id, cx);
+                let manager = shell.services.manager.clone();
+                let store = shell.services.store.clone();
+                let conn = id.clone();
+                shell.services.runtime.spawn(async move {
+                    // Inside the runtime: retiring spawns the close task.
+                    manager.retire(&conn);
+                    tokio::task::spawn_blocking(move || {
+                        store.delete(&conn).map_err(|e| e.to_string())
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("background task failed: {e}")))
+                })
+            }) else {
+                return;
+            };
+            let result = job
+                .await
+                .unwrap_or_else(|e| Err(format!("background task failed: {e}")));
+            this.update(cx, |shell, cx| {
+                shell.finish_delete(id, delete_outcome(result), cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Delete steps 2 and 3: stops the connection's agents (token revoked, then the PTY
+    /// dropped, as closing their tab does), then closes every tab of its worktrees and
+    /// forgets the worktrees (and the selection when it pointed there).
+    fn close_connection_views(&mut self, id: &str, cx: &mut Context<Self>) {
+        let sessions: Vec<String> = self
+            .agents
+            .iter()
+            .filter(|(_, a)| a.worktree.connection_id == id)
+            .map(|(session, _)| session.clone())
+            .collect();
+        for session in sessions {
+            if let Some(agent) = self.agents.remove(&session) {
+                self.revoke(agent.token.clone());
+                drop(agent); // Kills the PTY, after the revoke was queued.
+            }
+        }
+        let tabs: Vec<(WorktreeKey, TabId)> = self
+            .state
+            .worktrees()
+            .filter(|(key, _)| key.connection_id == id)
+            .flat_map(|(key, wt)| wt.tabs.iter().map(move |t| (key.clone(), t.id)))
+            .collect();
+        for (key, tab) in tabs {
+            self.close_tab(&key, tab, cx);
+        }
+        self.state.forget_connection(id);
+        self.drop_stale_cards();
+        cx.notify();
+    }
+
+    /// Applies how the store delete ended: a removed connection leaves the list and every
+    /// cache; a failure keeps the row and shows why.
+    fn finish_delete(&mut self, id: String, outcome: DeleteOutcome, cx: &mut Context<Self>) {
+        match outcome {
+            DeleteOutcome::Removed => {
+                self.databases.remove(&id);
+                self.objects.retain(|key, _| key.connection_id != id);
+                self.completion_names
+                    .retain(|key, _| key.connection_id != id);
+                self.collapsed.retain(|key| key.connection_id != id);
+                if self.row_menu.as_deref() == Some(id.as_str()) {
+                    self.row_menu = None;
+                }
+                // Again: rejection events that landed after the teardown recreate worktrees.
+                self.state.forget_connection(&id);
+                self.drop_stale_cards();
+                self.reload_connections(cx);
+            }
+            DeleteOutcome::Failed(message) => {
+                log::warn!("{message}");
+                self.delete_error = Some(message);
+            }
+        }
+        cx.notify();
     }
 
     /// Applies a saved edit of a connection to what already uses it. Labels and access checks
@@ -1724,6 +1914,9 @@ impl Render for Shell {
             )
             .when(self.palette.open, |d| {
                 d.child(command_palette::render(&self.palette, cx))
+            })
+            .when_some(self.delete_confirm.as_ref(), |d, confirm| {
+                d.child(confirm_dialog::render(confirm, cx))
             })
     }
 }

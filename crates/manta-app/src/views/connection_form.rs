@@ -287,6 +287,11 @@ impl ConnectionFormView {
         }
     }
 
+    /// Whether this is the edit form of connection `id`.
+    pub fn edits(&self, id: &str) -> bool {
+        self.editing.as_ref().is_some_and(|e| e.original.id == id)
+    }
+
     /// Shows `status` above the buttons.
     pub fn set_status(&mut self, status: String, cx: &mut Context<Self>) {
         self.status = Some(status);

@@ -3,6 +3,7 @@
 pub mod agent_tab;
 pub mod approval_drawer;
 pub mod command_palette;
+pub mod confirm_dialog;
 pub mod connection_form;
 pub mod data_grid;
 pub mod plus_menu;
