@@ -1,0 +1,110 @@
+use manta_app::ui::palette_search::{
+    AppAction, MAX_RESULTS, PaletteItem, PaletteKind, PaletteTarget, search,
+};
+use manta_core::connection::WorktreeKey;
+
+fn key() -> WorktreeKey {
+    WorktreeKey::new("c1", "app")
+}
+
+fn item(title: &str, kind: PaletteKind) -> PaletteItem {
+    let target = match kind {
+        PaletteKind::Connection => PaletteTarget::SelectConnection(title.into()),
+        PaletteKind::Action => PaletteTarget::Action(AppAction::NewQuery),
+        _ => PaletteTarget::OpenObject(key(), title.into()),
+    };
+    PaletteItem {
+        title: title.into(),
+        subtitle: None,
+        kind,
+        target,
+    }
+}
+
+fn titles<'a>(items: &'a [PaletteItem], found: &[usize]) -> Vec<&'a str> {
+    found.iter().map(|&i| items[i].title.as_str()).collect()
+}
+
+#[test]
+fn search_ranks_prefix_first() {
+    let items = vec![
+        item("level_events", PaletteKind::Table),
+        item("eaves", PaletteKind::Table),
+        item("events", PaletteKind::Table),
+    ];
+    let found = search(&items, "ev", None);
+    // Exact prefix, then word start, then subsequence.
+    assert_eq!(titles(&items, &found), ["events", "level_events", "eaves"]);
+    // Case-insensitive, and a shorter title wins within a rank.
+    let items = vec![
+        item("Events_archive", PaletteKind::Table),
+        item("EVENTS", PaletteKind::Table),
+    ];
+    assert_eq!(
+        titles(&items, &search(&items, "Ev", None)),
+        ["EVENTS", "Events_archive"]
+    );
+}
+
+#[test]
+fn search_subsequence() {
+    let items = vec![
+        item("users", PaletteKind::Table),
+        item("orders", PaletteKind::Table),
+        item("Theme: Dark", PaletteKind::Action),
+    ];
+    assert_eq!(titles(&items, &search(&items, "usr", None)), ["users"]);
+    assert_eq!(titles(&items, &search(&items, "USR", None)), ["users"]);
+    assert_eq!(
+        titles(&items, &search(&items, "theme dark", None)),
+        ["Theme: Dark"]
+    );
+    assert!(search(&items, "xyz", None).is_empty());
+}
+
+#[test]
+fn search_filter_tables() {
+    let items = vec![
+        item("users", PaletteKind::Connection),
+        item("users", PaletteKind::Table),
+        item("users_view", PaletteKind::View),
+        item("Users report", PaletteKind::Action),
+    ];
+    let found = search(&items, "us", Some(PaletteKind::Table));
+    assert_eq!(found, [1]);
+    // An empty query with a filter lists just that kind.
+    assert_eq!(search(&items, "", Some(PaletteKind::Table)), [1]);
+    assert_eq!(search(&items, "us", None).len(), 4);
+}
+
+#[test]
+fn search_empty_lists_actions_first() {
+    let items = vec![
+        item("query 1", PaletteKind::Tab),
+        item("New Query", PaletteKind::Action),
+        item("local", PaletteKind::Connection),
+        item("Theme: Dark", PaletteKind::Action),
+        item("users", PaletteKind::Table),
+    ];
+    // Actions first, then everything else in the order given.
+    assert_eq!(search(&items, "", None), [1, 3, 0, 2, 4]);
+    assert_eq!(search(&items, "   ", None), [1, 3, 0, 2, 4]);
+}
+
+#[test]
+fn search_caps_results() {
+    let items: Vec<PaletteItem> = (0..80)
+        .map(|i| item(&format!("table_{i}"), PaletteKind::Table))
+        .collect();
+    assert_eq!(search(&items, "table", None).len(), MAX_RESULTS);
+    assert_eq!(search(&items, "", None).len(), MAX_RESULTS);
+}
+
+#[test]
+fn action_shortcut_labels() {
+    assert_eq!(AppAction::NewQuery.shortcut(), Some("Ctrl+N"));
+    assert_eq!(AppAction::OpenApprovals.shortcut(), Some("Ctrl+Shift+A"));
+    assert_eq!(AppAction::ToggleConnections.shortcut(), Some("Ctrl+B"));
+    assert_eq!(AppAction::ToggleWorktree.shortcut(), Some("Ctrl+Shift+B"));
+    assert_eq!(AppAction::ThemeDark.shortcut(), None);
+}

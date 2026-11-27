@@ -1,0 +1,65 @@
+use gpui_kit::{KeyBinding, Keystroke};
+use manta_app::ui::shortcuts::{allowed_in_terminal, key_bindings};
+
+fn ks(source: &'static str) -> Keystroke {
+    Keystroke::parse(source).expect("valid keystroke")
+}
+
+#[test]
+fn terminal_focus_gating() {
+    for chord in ["ctrl-k", "ctrl-n", "ctrl-o", "ctrl-b", "escape"] {
+        assert!(
+            !allowed_in_terminal(&ks(chord)),
+            "{chord} must reach the terminal"
+        );
+    }
+    for chord in ["ctrl-shift-a", "ctrl-shift-b", "ctrl-shift-p"] {
+        assert!(
+            allowed_in_terminal(&ks(chord)),
+            "{chord} must stay app-wide"
+        );
+    }
+    for chord in ["ctrl-shift-c", "ctrl-shift-v"] {
+        assert!(
+            !allowed_in_terminal(&ks(chord)),
+            "{chord} is terminal copy/paste"
+        );
+    }
+    // Other modifiers on an allowlisted key do not count.
+    for chord in ["ctrl-a", "shift-a", "ctrl-alt-shift-a", "ctrl-shift-cmd-p"] {
+        assert!(!allowed_in_terminal(&ks(chord)), "{chord}");
+    }
+}
+
+/// Whether `binding` is the single chord `chord`.
+fn is_chord(binding: &KeyBinding, chord: &'static str) -> bool {
+    matches!(binding.keystrokes(), [k] if *k.inner() == ks(chord))
+}
+
+#[test]
+fn bindings_gate_terminal_chords_by_context() {
+    let bindings = key_bindings();
+    let context_of = |chord: &'static str| {
+        let binding = bindings
+            .iter()
+            .find(|b| {
+                is_chord(b, chord)
+                    && b.predicate()
+                        .is_some_and(|p| p.to_string().starts_with("Workspace"))
+            })
+            .unwrap_or_else(|| panic!("no app binding for {chord}"));
+        binding.predicate().unwrap().to_string()
+    };
+    for chord in ["ctrl-k", "ctrl-n", "ctrl-o", "ctrl-b", "escape"] {
+        assert_eq!(context_of(chord), "Workspace && !Terminal", "{chord}");
+    }
+    for chord in ["ctrl-shift-a", "ctrl-shift-b", "ctrl-shift-p"] {
+        assert_eq!(context_of(chord), "Workspace", "{chord}");
+    }
+    // Copy/paste chords are never bound by the app.
+    assert!(
+        bindings
+            .iter()
+            .all(|b| !is_chord(b, "ctrl-shift-c") && !is_chord(b, "ctrl-shift-v"))
+    );
+}

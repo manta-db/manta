@@ -1,4 +1,6 @@
-use manta_app::plus_menu::{PlusAction, PlusEntry, filter_plus_entries, plus_menu_entries};
+use manta_app::plus_menu::{
+    PlusAction, PlusEntry, filter_plus_entries, plus_menu_entries, step_highlight,
+};
 use manta_core::agent::AgentKind;
 
 fn labels(entries: &[PlusEntry]) -> Vec<&str> {
@@ -51,12 +53,45 @@ fn plus_menu_entries_order_and_shortcuts() {
 }
 
 #[test]
-fn open_table_waits_for_the_palette() {
+fn open_table_is_enabled() {
     let entries = plus_menu_entries(&[]);
     let open_table = entries.iter().find(|e| e.label == "Open Table…").unwrap();
     assert_eq!(open_table.action, PlusAction::OpenTable);
-    assert!(!open_table.enabled);
-    assert!(open_table.disabled_hint.is_some());
+    assert!(open_table.enabled);
+    assert!(open_table.disabled_hint.is_none());
+}
+
+#[test]
+fn highlight_steps_over_disabled_entries_and_wraps() {
+    // New Query, Open Table…, Approvals, Claude Code, Codex (not found), Custom command.
+    let entries = plus_menu_entries(&[(AgentKind::ClaudeCode, true), (AgentKind::Codex, false)]);
+    assert_eq!(step_highlight(&entries, 0, 1), Some(1));
+    assert_eq!(
+        step_highlight(&entries, 3, 1),
+        Some(5),
+        "skips the disabled Codex"
+    );
+    assert_eq!(step_highlight(&entries, 5, -1), Some(3));
+    assert_eq!(step_highlight(&entries, 5, 1), Some(0), "wraps to the top");
+    assert_eq!(
+        step_highlight(&entries, 0, -1),
+        Some(5),
+        "wraps to the bottom"
+    );
+    assert_eq!(
+        step_highlight(&entries, 99, 1),
+        Some(0),
+        "out of range resets"
+    );
+    assert_eq!(step_highlight(&[], 0, 1), None);
+    let disabled: Vec<PlusEntry> = entries
+        .into_iter()
+        .map(|e| PlusEntry {
+            enabled: false,
+            ..e
+        })
+        .collect();
+    assert_eq!(step_highlight(&disabled, 0, 1), None);
 }
 
 #[test]

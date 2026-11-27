@@ -524,6 +524,11 @@ impl WorkspaceState {
         self.worktrees.get(key)
     }
 
+    /// Every worktree opened so far, in no particular order.
+    pub fn worktrees(&self) -> impl Iterator<Item = (&WorktreeKey, &WorktreeState)> {
+        self.worktrees.iter()
+    }
+
     /// State of `key`, created empty on first use.
     pub fn worktree_mut(&mut self, key: &WorktreeKey) -> &mut WorktreeState {
         self.worktrees.entry(key.clone()).or_default()

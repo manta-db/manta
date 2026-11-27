@@ -263,7 +263,7 @@ fn tab_strip(
                 // Same height as a tab, so the strip does not shrink when no tab is open.
                 .h(px(34.))
                 .px_1p5()
-                .child(plus_menu(&shell.plus_menu, cx)),
+                .child(plus_menu(shell, &shell.plus_menu, cx)),
         )
         .child(div().flex_1())
 }

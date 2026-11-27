@@ -10,6 +10,7 @@ use std::time::Duration;
 use gpui_kit::*;
 use manta_app::ui::assets::{MantaAssets, register_fonts};
 use manta_app::ui::prefs::default_ui_prefs_path;
+use manta_app::ui::shortcuts::bind_keys;
 use manta_app::ui::theme_runtime::init_theme;
 use manta_bridge::{BridgeConfig, BridgeHandle, BridgeServer};
 use manta_core::agent::AgentRegistry;
@@ -152,6 +153,7 @@ fn main() {
         .with_assets(MantaAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            bind_keys(cx);
             let embedded_fonts = match register_fonts(cx) {
                 Ok(()) => true,
                 Err(err) => {

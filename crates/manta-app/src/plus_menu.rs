@@ -52,11 +52,7 @@ pub fn plus_menu_entries(detected: &[(AgentKind, bool)]) -> Vec<PlusEntry> {
     };
     let mut entries = vec![
         action("New Query", "Ctrl+N", PlusAction::NewQuery),
-        PlusEntry {
-            enabled: false,
-            disabled_hint: Some("Coming with the command palette"),
-            ..action("Open Table…", "Ctrl+O", PlusAction::OpenTable)
-        },
+        action("Open Table…", "Ctrl+O", PlusAction::OpenTable),
         action("Approvals", "Ctrl+Shift+A", PlusAction::Approvals),
     ];
     let agents = detected
@@ -97,4 +93,17 @@ pub fn filter_plus_entries(entries: Vec<PlusEntry>, query: &str) -> Vec<PlusEntr
         out.push(entry);
     }
     out
+}
+
+/// The enabled entry `delta` steps (±1) away from `current` in `entries`, wrapping around
+/// and skipping disabled ones; the first enabled entry when `current` is out of range.
+/// `None` when no entry is enabled.
+pub fn step_highlight(entries: &[PlusEntry], current: usize, delta: isize) -> Option<usize> {
+    let len = entries.len();
+    if current >= len {
+        return entries.iter().position(|e| e.enabled);
+    }
+    (1..=len)
+        .map(|step| (current as isize + delta * step as isize).rem_euclid(len as isize) as usize)
+        .find(|&i| entries[i].enabled)
 }

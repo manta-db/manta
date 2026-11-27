@@ -1,6 +1,7 @@
 //! The tab strip's "+" menu (Orca style): a search field, then New Query / Open Table… /
 //! Approvals with their shortcut labels, a separator, and the agents. Each agent opens a
 //! submenu ("Open as tab" / "Split right"); "Custom command" adds the command line.
+//! ↑/↓ move a highlight over the enabled entries and Enter runs it (an agent opens as a tab).
 //! Entries and filtering come from [`manta_app::plus_menu`].
 
 use gpui_kit::assets::IconName;
@@ -10,9 +11,10 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Selectable, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_app::plus_menu::{PlusAction, PlusEntry, filter_plus_entries, plus_menu_entries};
+use manta_app::plus_menu::{PlusAction, PlusEntry};
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::components::{icon_button, kbd};
+use manta_app::ui::shortcuts::{ConfirmSelection, PLUS_MENU, SelectNext, SelectPrev};
 use manta_app::ui::theme_runtime::palette;
 use manta_core::agent::AgentKind;
 
@@ -27,6 +29,8 @@ pub struct PlusMenuState {
     pub custom: Entity<InputState>,
     /// Built-in agents and whether their binary is on `PATH`, refreshed on every open.
     pub detected: Vec<(AgentKind, bool)>,
+    /// Keyboard highlight: a position in the filtered entries.
+    pub highlight: usize,
 }
 
 impl PlusMenuState {
@@ -36,6 +40,7 @@ impl PlusMenuState {
             search: cx.new(|cx| InputState::new(window, cx).placeholder("Search…")),
             custom: cx.new(|cx| InputState::new(window, cx).placeholder("aider --model sonnet")),
             detected: Vec::new(),
+            highlight: 0,
         }
     }
 }
@@ -68,12 +73,14 @@ impl RenderOnce for MenuRow {
     }
 }
 
-/// Icon + label row; enabled rows get the hover fill and a pointer.
+/// Icon + label row; enabled rows get the hover fill and a pointer, and the keyboard
+/// highlight (`highlighted`) the `selected` fill.
 fn menu_row(
     id: impl Into<ElementId>,
     icon: IconName,
     label: &str,
     enabled: bool,
+    highlighted: bool,
     cx: &App,
 ) -> MenuRow {
     let p = palette(cx);
@@ -90,6 +97,7 @@ fn menu_row(
         .when(enabled, |d| {
             d.cursor_pointer().hover(|s| s.bg(rgb(p.hover)))
         })
+        .when(highlighted, |d| d.bg(rgb(p.selected)))
         .child(
             Icon::new(icon)
                 .size_4()
@@ -118,10 +126,14 @@ fn separator(cx: &App) -> Div {
 }
 
 /// The "+" button and its menu.
-pub fn plus_menu(menu: &PlusMenuState, cx: &mut Context<Shell>) -> Popover {
+pub fn plus_menu(shell: &Shell, menu: &PlusMenuState, cx: &mut Context<Shell>) -> Popover {
     let weak = cx.entity().downgrade();
-    let query = menu.search.read(cx).value().to_string();
-    let entries = filter_plus_entries(plus_menu_entries(&menu.detected), &query);
+    let entries = shell.plus_entries(cx);
+    let highlight = entries
+        .get(menu.highlight)
+        .filter(|e| e.enabled)
+        .map(|_| menu.highlight)
+        .or_else(|| entries.iter().position(|e| e.enabled));
     let rows: Vec<AnyElement> = if entries.is_empty() {
         vec![
             div()
@@ -135,11 +147,13 @@ pub fn plus_menu(menu: &PlusMenuState, cx: &mut Context<Shell>) -> Popover {
     } else {
         entries
             .into_iter()
-            .flat_map(|entry| {
+            .enumerate()
+            .flat_map(|(i, entry)| {
                 let sep = entry
                     .separator_before
                     .then(|| separator(cx).into_any_element());
-                sep.into_iter().chain([entry_row(menu, entry, cx)])
+                sep.into_iter()
+                    .chain([entry_row(menu, entry, highlight == Some(i), cx)])
             })
             .collect()
     };
@@ -155,6 +169,16 @@ pub fn plus_menu(menu: &PlusMenuState, cx: &mut Context<Shell>) -> Popover {
         .p_1p5()
         .child(
             div()
+                .key_context(PLUS_MENU)
+                .on_action(
+                    cx.listener(|this, _: &SelectPrev, _, cx| this.step_plus_highlight(-1, cx)),
+                )
+                .on_action(
+                    cx.listener(|this, _: &SelectNext, _, cx| this.step_plus_highlight(1, cx)),
+                )
+                .on_action(cx.listener(|this, _: &ConfirmSelection, window, cx| {
+                    this.confirm_plus_highlight(window, cx)
+                }))
                 .w(px(MENU_WIDTH))
                 .flex()
                 .flex_col()
@@ -170,9 +194,21 @@ pub fn plus_menu(menu: &PlusMenuState, cx: &mut Context<Shell>) -> Popover {
         )
 }
 
-fn entry_row(menu: &PlusMenuState, entry: PlusEntry, cx: &mut Context<Shell>) -> AnyElement {
+fn entry_row(
+    menu: &PlusMenuState,
+    entry: PlusEntry,
+    highlighted: bool,
+    cx: &mut Context<Shell>,
+) -> AnyElement {
     let id = SharedString::from(format!("plus-{}", entry.label));
-    let row = menu_row(id, entry_icon(entry.action), entry.label, entry.enabled, cx);
+    let row = menu_row(
+        id,
+        entry_icon(entry.action),
+        entry.label,
+        entry.enabled,
+        highlighted,
+        cx,
+    );
     match entry.action {
         PlusAction::LaunchAgent { kind, .. } if entry.enabled => {
             agent_submenu(entry.label, kind, row, None, cx).into_any_element()
@@ -227,7 +263,7 @@ fn agent_submenu(
             ("tab", IconName::SquarePlus, "Open as tab")
         };
         let id = SharedString::from(format!("plus-sub-{label}-{id}"));
-        menu_row(id, icon, text, true, cx)
+        menu_row(id, icon, text, true, false, cx)
             .base
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.run_plus_action(PlusAction::LaunchAgent { kind, split }, window, cx);

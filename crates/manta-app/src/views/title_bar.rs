@@ -107,7 +107,9 @@ pub fn render(
         .hover(|s| s.bg(rgb(p.hover)))
         // A press here is a click on the field, never the start of a window move.
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_palette(cx)))
+        .on_click(
+            cx.listener(|this, _: &ClickEvent, window, cx| this.open_palette(None, window, cx)),
+        )
         .child(Icon::new(IconName::Search).size(px(12.)))
         .child(
             div()

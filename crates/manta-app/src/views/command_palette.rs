@@ -1,0 +1,323 @@
+//! The command palette (Ctrl+K / Ctrl+Shift+P, the title-bar search, Ctrl+O for tables only):
+//! a search field over connections, databases, the tables and views of loaded trees, open
+//! tabs, live agents and app actions. ↑/↓ move the highlight, Enter or a click runs it, Esc or
+//! a click outside closes. Items and ranking come from [`manta_app::ui::palette_search`]; the
+//! shell gathers the items when the palette opens.
+
+use std::cell::Cell;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use manta_app::ui::brand::agent_icon;
+use manta_app::ui::components::{kbd, section_label};
+use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, PaletteTarget, search};
+use manta_app::ui::shortcuts::{
+    COMMAND_PALETTE, CloseOverlay, ConfirmSelection, SelectNext, SelectPrev,
+};
+use manta_app::ui::theme_runtime::palette;
+
+use crate::panes::Shell;
+
+const WIDTH: f32 = 560.;
+const LIST_MAX_HEIGHT: f32 = 380.;
+
+/// Open state, search field and gathered items of the palette; owned by the shell.
+pub struct PaletteState {
+    pub open: bool,
+    pub search: Entity<InputState>,
+    /// Only items of this kind take part (Ctrl+O: tables).
+    pub filter: Option<PaletteKind>,
+    /// Gathered when the palette opened.
+    pub items: Vec<PaletteItem>,
+    /// Highlighted row, as a position in [`Self::results`].
+    pub highlight: usize,
+    /// Where keyboard focus goes back to when the palette closes.
+    pub restore_focus: Option<FocusHandle>,
+    pub scroll: ScrollHandle,
+    /// Scroll the highlighted row into view on the next render (set when it moves by key).
+    pub reveal_highlight: Cell<bool>,
+}
+
+impl PaletteState {
+    pub fn new(window: &mut Window, cx: &mut App) -> Self {
+        Self {
+            open: false,
+            search: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("Search tables, queries, agents, actions…")
+            }),
+            filter: None,
+            items: Vec::new(),
+            highlight: 0,
+            restore_focus: None,
+            scroll: ScrollHandle::new(),
+            reveal_highlight: Cell::new(false),
+        }
+    }
+
+    /// Indices into [`Self::items`] matching the current search, best first.
+    pub fn results(&self, cx: &App) -> Vec<usize> {
+        search(&self.items, &self.search.read(cx).value(), self.filter)
+    }
+
+    /// The highlighted item's target, if any row matches.
+    pub fn highlighted(&self, cx: &App) -> Option<PaletteTarget> {
+        let results = self.results(cx);
+        let i = *results.get(self.highlight).or(results.first())?;
+        Some(self.items[i].target.clone())
+    }
+
+    /// Moves the highlight by `delta` rows, wrapping around.
+    pub fn step(&mut self, delta: isize, cx: &App) {
+        let len = self.results(cx).len();
+        if len > 0 {
+            self.highlight = (self.highlight as isize + delta).rem_euclid(len as isize) as usize;
+            self.reveal_highlight.set(true);
+        }
+    }
+}
+
+fn kind_heading(kind: PaletteKind) -> &'static str {
+    match kind {
+        PaletteKind::Connection => "Connections",
+        PaletteKind::Database => "Databases",
+        PaletteKind::Table => "Tables",
+        PaletteKind::View => "Views",
+        PaletteKind::Tab => "Tabs",
+        PaletteKind::Agent => "Agents",
+        PaletteKind::Action => "Actions",
+    }
+}
+
+fn item_icon(item: &PaletteItem) -> IconName {
+    match (&item.kind, &item.target) {
+        (_, PaletteTarget::Action(action)) => match action {
+            AppAction::NewQuery => IconName::SquareCode,
+            AppAction::NewConnection => IconName::Plus,
+            AppAction::LaunchAgent(kind) => agent_icon(*kind),
+            AppAction::OpenApprovals => IconName::Shield,
+            AppAction::Reconnect => IconName::PlugZap,
+            AppAction::Refresh => IconName::RefreshCw,
+            AppAction::ThemeLight => IconName::Sun,
+            AppAction::ThemeDark => IconName::Moon,
+            AppAction::ThemeSystem => IconName::Monitor,
+            AppAction::ToggleConnections => IconName::PanelLeftClose,
+            AppAction::ToggleWorktree => IconName::PanelRightClose,
+        },
+        (PaletteKind::Connection, _) => IconName::Server,
+        (PaletteKind::Database, _) => IconName::Database,
+        (PaletteKind::Table, _) => IconName::Table,
+        (PaletteKind::View, _) => IconName::Eye,
+        (PaletteKind::Tab, _) => IconName::AppWindow,
+        (PaletteKind::Agent, _) => IconName::Bot,
+        (PaletteKind::Action, _) => IconName::Command,
+    }
+}
+
+/// The palette over the whole window: a click outside the panel closes it.
+pub fn render(state: &PaletteState, cx: &mut Context<Shell>) -> Stateful<Div> {
+    let p = palette(cx);
+    let query_empty = state.search.read(cx).value().trim().is_empty();
+    let results = state.results(cx);
+    let highlight = state.highlight.min(results.len().saturating_sub(1));
+
+    let mut rows: Vec<AnyElement> = Vec::new();
+    let mut previous_kind = None;
+    for (pos, &i) in results.iter().enumerate() {
+        let item = &state.items[i];
+        // Headings only while browsing; ranked matches mix kinds, so each row's icon names it.
+        if query_empty && previous_kind != Some(item.kind) {
+            rows.push(
+                div()
+                    .px_2()
+                    .pt_2()
+                    .pb_1()
+                    .child(section_label(kind_heading(item.kind), None, cx))
+                    .into_any_element(),
+            );
+            previous_kind = Some(item.kind);
+        }
+        if pos == highlight && state.reveal_highlight.take() {
+            state.scroll.scroll_to_item(rows.len());
+        }
+        rows.push(row(pos, item, pos == highlight, cx).into_any_element());
+    }
+    if results.is_empty() {
+        rows.push(
+            div()
+                .px_2()
+                .py_3()
+                .text_sm()
+                .text_color(rgb(p.muted))
+                .child("No matches")
+                .into_any_element(),
+        );
+    }
+
+    let search_focus = state.search.focus_handle(cx);
+    let panel = div()
+        .id("command-palette")
+        .key_context(COMMAND_PALETTE)
+        .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.step_palette(-1, cx)))
+        .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.step_palette(1, cx)))
+        .on_action(
+            cx.listener(|this, _: &ConfirmSelection, window, cx| this.confirm_palette(window, cx)),
+        )
+        .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| this.close_palette(window, cx)))
+        // A press inside the panel keeps typing in the search field and never reaches the
+        // backdrop (which closes the palette).
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            search_focus.focus(window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+        .w(px(WIDTH))
+        .max_w(relative(0.9))
+        .flex()
+        .flex_col()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(rgb(p.popover_border))
+        .bg(rgb(p.popover))
+        .shadow_lg()
+        .text_color(rgb(p.text))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .p_2()
+                .border_b_1()
+                .border_color(rgb(p.border))
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(&state.search)
+                            .cleanable(true)
+                            .prefix(Icon::new(IconName::Search).size_4()),
+                    ),
+                )
+                .when(state.filter == Some(PaletteKind::Table), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(7.))
+                            .bg(rgb(p.selected))
+                            .text_xs()
+                            .child(Icon::new(IconName::Table).size_3())
+                            .child("Tables"),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .id("command-palette-list")
+                .track_scroll(&state.scroll)
+                .overflow_y_scroll()
+                .max_h(px(LIST_MAX_HEIGHT))
+                .p_1p5()
+                .flex()
+                .flex_col()
+                .children(rows),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_1p5()
+                .border_t_1()
+                .border_color(rgb(p.border))
+                .text_xs()
+                .text_color(rgb(p.muted))
+                .child(hint("↑↓", "move", cx))
+                .child(hint("Enter", "open", cx))
+                .child(hint("Esc", "close", cx)),
+        );
+
+    div()
+        .id("command-palette-backdrop")
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .occlude()
+        .flex()
+        .flex_col()
+        .items_center()
+        .pt(px(48.))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseDownEvent, window, cx| this.close_palette(window, cx)),
+        )
+        .child(panel)
+}
+
+fn hint(keys: &str, what: &'static str, cx: &App) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(kbd(keys, cx))
+        .child(what)
+}
+
+/// Kind icon, title, muted subtitle on the right, and the shortcut of an action.
+fn row(
+    pos: usize,
+    item: &PaletteItem,
+    highlighted: bool,
+    cx: &mut Context<Shell>,
+) -> Stateful<Div> {
+    let p = palette(cx);
+    let shortcut = match item.target {
+        PaletteTarget::Action(action) => action.shortcut(),
+        _ => None,
+    };
+    let target = item.target.clone();
+    div()
+        .id(("palette-row", pos))
+        .flex()
+        .items_center()
+        .gap_2()
+        .h(px(30.))
+        .px_2()
+        .rounded(px(7.))
+        .text_sm()
+        .cursor_pointer()
+        .when(highlighted, |d| d.bg(rgb(p.selected)))
+        .when(!highlighted, |d| d.hover(|s| s.bg(rgb(p.hover))))
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            this.run_palette_target(target.clone(), window, cx);
+        }))
+        .child(
+            Icon::new(item_icon(item))
+                .size_4()
+                .flex_none()
+                .text_color(rgb(p.muted)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(item.title.clone()),
+        )
+        .children(item.subtitle.clone().map(|s| {
+            div()
+                .flex_none()
+                .max_w(px(220.))
+                .truncate()
+                .text_xs()
+                .text_color(rgb(p.muted))
+                .child(s)
+        }))
+        .children(shortcut.map(|s| kbd(s, cx).flex_none()))
+}

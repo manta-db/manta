@@ -1,0 +1,101 @@
+//! App keyboard shortcuts: the actions, their key bindings, and which chords stay app-wide
+//! while an agent terminal has focus.
+//!
+//! The shell's root element carries the [`WORKSPACE`] key context and the terminal the
+//! [`TERMINAL`] one. GPUI resolves key bindings before any element's `on_key_down`, so a chord
+//! bound in [`WORKSPACE`] would never reach the terminal. Chords that terminals, readline or
+//! tmux use (Ctrl+K/N/O/B, Esc) are therefore bound in `Workspace && !Terminal` and fall
+//! through to the terminal when it has focus; only the Ctrl+Shift chords of
+//! [`allowed_in_terminal`] are bound in plain [`WORKSPACE`]. Ctrl+Shift+C/V are not bound at
+//! all, so they stay the terminal's copy and paste.
+
+use gpui_kit::{App, KeyBinding, Keystroke};
+
+gpui_kit::actions!(
+    manta,
+    [
+        /// Opens the command palette (Ctrl+K, Ctrl+Shift+P).
+        OpenPalette,
+        /// Opens the palette filtered to tables (Ctrl+O).
+        OpenTable,
+        /// Opens an empty Query tab in the active database (Ctrl+N).
+        NewQuery,
+        /// Shows the approvals (Ctrl+Shift+A).
+        OpenApprovals,
+        /// Collapses or reopens the Connections column (Ctrl+B).
+        ToggleConnections,
+        /// Collapses or reopens the worktree column (Ctrl+Shift+B).
+        ToggleWorktree,
+        /// Closes the palette or the "+" menu (Esc).
+        CloseOverlay,
+        /// Moves a list highlight up (palette, "+" menu).
+        SelectPrev,
+        /// Moves a list highlight down (palette, "+" menu).
+        SelectNext,
+        /// Runs the highlighted entry (palette, "+" menu).
+        ConfirmSelection,
+    ]
+);
+
+/// Key context of the shell's root element.
+pub const WORKSPACE: &str = "Workspace";
+/// Key context of an agent terminal (set by `manta_terminal::view::TerminalView`).
+pub const TERMINAL: &str = "Terminal";
+/// Key context of the command palette.
+pub const COMMAND_PALETTE: &str = "CommandPalette";
+/// Key context of the "+" menu's content.
+pub const PLUS_MENU: &str = "PlusMenu";
+
+/// Context of app chords that a focused terminal keeps for itself.
+const WORKSPACE_NOT_TERMINAL: &str = "Workspace && !Terminal";
+
+/// Whether an app chord stays active while a terminal has focus: only Ctrl+Shift+A
+/// (approvals), Ctrl+Shift+B (worktree column) and Ctrl+Shift+P (palette).
+pub fn allowed_in_terminal(ks: &Keystroke) -> bool {
+    let m = &ks.modifiers;
+    m.control
+        && m.shift
+        && !m.alt
+        && !m.platform
+        && !m.function
+        && ["a", "b", "p"]
+            .iter()
+            .any(|k| ks.key.eq_ignore_ascii_case(k))
+}
+
+/// An app chord, in the context its terminal gating calls for.
+fn app_binding<A: gpui_kit::Action>(keys: &'static str, action: A) -> KeyBinding {
+    let keystroke = Keystroke::parse(keys).expect("valid shortcut");
+    let context = if allowed_in_terminal(&keystroke) {
+        WORKSPACE
+    } else {
+        WORKSPACE_NOT_TERMINAL
+    };
+    KeyBinding::new(keys, action, Some(context))
+}
+
+/// Every app binding: the shortcuts, then list navigation inside the palette and "+" menu.
+pub fn key_bindings() -> Vec<KeyBinding> {
+    vec![
+        app_binding("ctrl-k", OpenPalette),
+        app_binding("ctrl-shift-p", OpenPalette),
+        app_binding("ctrl-o", OpenTable),
+        app_binding("ctrl-n", NewQuery),
+        app_binding("ctrl-shift-a", OpenApprovals),
+        app_binding("ctrl-b", ToggleConnections),
+        app_binding("ctrl-shift-b", ToggleWorktree),
+        app_binding("escape", CloseOverlay),
+        KeyBinding::new("up", SelectPrev, Some(COMMAND_PALETTE)),
+        KeyBinding::new("down", SelectNext, Some(COMMAND_PALETTE)),
+        KeyBinding::new("enter", ConfirmSelection, Some(COMMAND_PALETTE)),
+        KeyBinding::new("escape", CloseOverlay, Some(COMMAND_PALETTE)),
+        KeyBinding::new("up", SelectPrev, Some(PLUS_MENU)),
+        KeyBinding::new("down", SelectNext, Some(PLUS_MENU)),
+        KeyBinding::new("enter", ConfirmSelection, Some(PLUS_MENU)),
+    ]
+}
+
+/// Registers [`key_bindings`]; call once at startup.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys(key_bindings());
+}

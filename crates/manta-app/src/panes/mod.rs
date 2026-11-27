@@ -15,13 +15,22 @@ use gpui_kit::*;
 use manta_app::agent::{
     AgentLaunchRequest, launch_agent, manta_cli_present, numbered_agent_labels,
 };
-use manta_app::explorer::{LoadError, Loadable, SchemaGroup, group_objects};
-use manta_app::plus_menu::PlusAction;
+use manta_app::explorer::{LoadError, Loadable, SchemaGroup, group_objects, shows_schema_level};
+use manta_app::grid::object_ref;
+use manta_app::plus_menu::{
+    PlusAction, PlusEntry, filter_plus_entries, plus_menu_entries, step_highlight,
+};
 use manta_app::query::completion_names;
 use manta_app::state::{SplitAxis, TabId, TabKind, WorkspaceState, notification_body, now_ms};
 use manta_app::ui::brand::agent_icon;
-use manta_app::ui::prefs::UiPrefs;
-use manta_app::ui::theme_runtime::{palette, save_ui_prefs};
+use manta_app::ui::chrome::env_label;
+use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, PaletteTarget};
+use manta_app::ui::prefs::{ThemePref, UiPrefs};
+use manta_app::ui::shortcuts::{
+    self, CloseOverlay, NewQuery, OpenApprovals, OpenPalette, OpenTable, ToggleConnections,
+    ToggleWorktree,
+};
+use manta_app::ui::theme_runtime::{ActiveTheme, palette, save_ui_prefs, set_theme_pref};
 use manta_core::agent::{AgentKind, AgentLaunchSpec};
 use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalState};
 use manta_core::connection::{AccessMode, ConnectionConfig, WorktreeKey};
@@ -36,6 +45,7 @@ use tokio::task::JoinHandle;
 use crate::Services;
 use crate::views::agent_tab::{AgentStatus, AgentTab};
 use crate::views::approval_drawer::{ApprovalCard, CardMeta, DismissCard};
+use crate::views::command_palette::{self, PaletteState};
 use crate::views::connection_form::{ConnectionFormView, FormEvent};
 use crate::views::plus_menu::PlusMenuState;
 use crate::views::query_editor::{DraftChanged, QueryView};
@@ -77,6 +87,11 @@ pub struct Shell {
     history_open: bool,
     /// The tab strip's "+" menu.
     plus_menu: PlusMenuState,
+    /// The command palette (Ctrl+K).
+    palette: PaletteState,
+    /// Keyboard focus of the shell itself, so the app shortcuts work while no control has
+    /// focus; it takes focus back whenever the focused element leaves the screen.
+    focus: FocusHandle,
     /// Why the last agent launch failed, shown above the workspace.
     agent_error: Option<String>,
     /// Column collapse flags as loaded at startup and toggled since (the theme lives in
@@ -85,7 +100,8 @@ pub struct Shell {
     services: Services,
     /// Bridge event forwarding and the once-a-second card refresh.
     _tasks: Vec<Task<()>>,
-    _search_watch: Subscription,
+    /// Search-field watches of the "+" menu and the palette, and the focus fallback.
+    _watches: Vec<Subscription>,
 }
 
 impl Shell {
@@ -96,12 +112,28 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Self {
         let plus_menu = PlusMenuState::new(window, cx);
-        // Re-filter the "+" menu as its search text changes.
-        let search_watch = cx.subscribe(&plus_menu.search, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        });
+        let palette = PaletteState::new(window, cx);
+        let focus = cx.focus_handle();
+        let watches = vec![
+            // Re-filter the "+" menu as its search text changes; the highlight restarts at
+            // the first entry.
+            cx.subscribe(&plus_menu.search, |shell, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    shell.plus_menu.highlight = 0;
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&palette.search, |shell, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    shell.palette.highlight = 0;
+                    shell.palette.reveal_highlight.set(true);
+                    cx.notify();
+                }
+            }),
+            // A closed tab or another worktree's hidden terminal leaves nothing focused.
+            cx.on_focus_lost(window, |shell, window, cx| shell.focus.focus(window, cx)),
+        ];
+        focus.focus(window, cx);
         let ui_events = services
             .bridge
             .as_mut()
@@ -123,11 +155,13 @@ impl Shell {
             drawer_open: false,
             history_open: false,
             plus_menu,
+            palette,
+            focus,
             agent_error: None,
             ui_prefs,
             services,
             _tasks: Vec::new(),
-            _search_watch: search_watch,
+            _watches: watches,
         };
         shell.reload_connections(cx);
         shell.start_bridge_wiring(ui_events, window, cx);
@@ -567,6 +601,7 @@ impl Shell {
             self.plus_menu
                 .search
                 .update(cx, |search, cx| search.set_value("", window, cx));
+            self.plus_menu.highlight = 0;
         }
         self.plus_menu.open = open;
         cx.notify();
@@ -582,8 +617,7 @@ impl Shell {
         self.plus_menu.open = false;
         match action {
             PlusAction::NewQuery => self.open_query(cx),
-            // Disabled in the menu until the command palette lands.
-            PlusAction::OpenTable => {}
+            PlusAction::OpenTable => self.open_palette(Some(PaletteKind::Table), window, cx),
             PlusAction::Approvals => self.toggle_approvals(cx),
             PlusAction::LaunchAgent { kind, split } => self.launch_agent(kind, split, window, cx),
             PlusAction::CustomCommand => self.launch_agent(AgentKind::Custom, false, window, cx),
@@ -918,9 +952,389 @@ impl Shell {
         cx.notify();
     }
 
-    /// Opens the command palette (Ctrl+K). The palette does not exist yet, so this does
-    /// nothing for now.
-    pub(crate) fn open_palette(&mut self, _cx: &mut Context<Self>) {}
+    /// The "+" menu's entries for its current search.
+    pub(crate) fn plus_entries(&self, cx: &App) -> Vec<PlusEntry> {
+        let query = self.plus_menu.search.read(cx).value().to_string();
+        filter_plus_entries(plus_menu_entries(&self.plus_menu.detected), &query)
+    }
+
+    /// Moves the "+" menu's keyboard highlight to the next (`delta` 1) or previous (-1)
+    /// enabled entry.
+    pub(crate) fn step_plus_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let entries = self.plus_entries(cx);
+        let current = if entries
+            .get(self.plus_menu.highlight)
+            .is_some_and(|e| e.enabled)
+        {
+            self.plus_menu.highlight
+        } else {
+            usize::MAX
+        };
+        if let Some(next) = step_highlight(&entries, current, delta) {
+            self.plus_menu.highlight = next;
+            cx.notify();
+        }
+    }
+
+    /// Enter in the "+" menu: runs the highlighted entry. An agent opens as a tab; the
+    /// custom command runs only once its command line is filled in (in its submenu).
+    pub(crate) fn confirm_plus_highlight(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entries = self.plus_entries(cx);
+        let index = match entries.get(self.plus_menu.highlight) {
+            Some(entry) if entry.enabled => self.plus_menu.highlight,
+            _ => match step_highlight(&entries, usize::MAX, 1) {
+                Some(index) => index,
+                None => return,
+            },
+        };
+        let action = entries[index].action;
+        if action == PlusAction::CustomCommand
+            && self.plus_menu.custom.read(cx).value().trim().is_empty()
+        {
+            return;
+        }
+        self.run_plus_action(action, window, cx);
+    }
+
+    /// Opens the command palette, filtered to `filter` (Ctrl+O: tables); the same shortcut
+    /// again closes it. Focus returns where it was when the palette closes.
+    pub(crate) fn open_palette(
+        &mut self,
+        filter: Option<PaletteKind>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.palette.open && self.palette.filter == filter {
+            self.close_palette(window, cx);
+            return;
+        }
+        if !self.palette.open {
+            // Focus that is gone by then (e.g. the closed "+" menu's search field) falls back
+            // to the shell through the focus-lost watch.
+            self.palette.restore_focus = window.focused(cx);
+        }
+        self.plus_menu.open = false;
+        self.palette.items = self.palette_items(cx);
+        self.palette.filter = filter;
+        self.palette.highlight = 0;
+        self.palette.open = true;
+        self.palette
+            .search
+            .update(cx, |search, cx| search.set_value("", window, cx));
+        self.palette.search.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// Closes the palette and gives focus back.
+    pub(crate) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.palette.open {
+            return;
+        }
+        self.palette.open = false;
+        self.palette.items.clear();
+        let focus = self
+            .palette
+            .restore_focus
+            .take()
+            .unwrap_or_else(|| self.focus.clone());
+        focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn step_palette(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.palette.step(delta, cx);
+        cx.notify();
+    }
+
+    /// Enter in the palette: runs the highlighted item.
+    pub(crate) fn confirm_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(target) = self.palette.highlighted(cx) {
+            self.run_palette_target(target, window, cx);
+        }
+    }
+
+    /// Closes the palette, then jumps to or runs `target`.
+    pub(crate) fn run_palette_target(
+        &mut self,
+        target: PaletteTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_palette(window, cx);
+        match target {
+            PaletteTarget::SelectConnection(id) => self.select_connection(id, cx),
+            PaletteTarget::SelectWorktree(key) => self.show_worktree(key, cx),
+            PaletteTarget::OpenObject(key, object) => {
+                self.show_worktree(key.clone(), cx);
+                self.open_object(&key, object, cx);
+            }
+            PaletteTarget::ActivateTab(key, tab) => {
+                self.show_worktree(key.clone(), cx);
+                self.activate_tab(&key, tab, window, cx);
+            }
+            PaletteTarget::FocusAgent(session_id) => self.focus_agent(&session_id, window, cx),
+            PaletteTarget::Action(action) => self.run_app_action(action, window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Makes `key` the active worktree (with its connection selected) unless it already is;
+    /// unlike a click on the database row, never folds its tree.
+    fn show_worktree(&mut self, key: WorktreeKey, cx: &mut Context<Self>) {
+        if self.state.active_worktree_key() != Some(&key) {
+            self.select_connection(key.connection_id.clone(), cx);
+            self.select_worktree(key, cx);
+        }
+    }
+
+    fn run_app_action(&mut self, action: AppAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            AppAction::NewQuery => self.open_query(cx),
+            AppAction::NewConnection => self.open_form(window, cx),
+            AppAction::LaunchAgent(kind) => self.launch_agent(kind, false, window, cx),
+            AppAction::OpenApprovals => self.toggle_approvals(cx),
+            AppAction::Reconnect => {
+                if let Some(id) = self.state.selected_connection().map(str::to_string) {
+                    self.reconnect(id, cx);
+                }
+            }
+            AppAction::Refresh => {
+                if let Some(key) = self.state.active_worktree_key().cloned() {
+                    self.load_objects(key, cx);
+                }
+            }
+            AppAction::ThemeLight => set_theme_pref(ThemePref::Light, window, cx),
+            AppAction::ThemeDark => set_theme_pref(ThemePref::Dark, window, cx),
+            AppAction::ThemeSystem => set_theme_pref(ThemePref::System, window, cx),
+            AppAction::ToggleConnections => self.toggle_connections(cx),
+            AppAction::ToggleWorktree => self.toggle_worktree(cx),
+        }
+        cx.notify();
+    }
+
+    /// `connection · database` for subtitles.
+    fn location(&self, key: &WorktreeKey) -> String {
+        let name = self
+            .connection(&key.connection_id)
+            .map_or(key.connection_id.as_str(), |c| c.name.as_str());
+        format!("{name} · {}", key.database)
+    }
+
+    /// Everything the palette can jump to or run, in its browsing order: actions, open tabs
+    /// and agents (active worktree first), connections, databases, then the tables and views
+    /// of trees already loaded (nothing is loaded for the palette).
+    fn palette_items(&self, cx: &App) -> Vec<PaletteItem> {
+        let mut items = Vec::new();
+        let active = self.state.active_worktree_key().cloned();
+        let action = |title: &str, subtitle: Option<String>, action: AppAction| PaletteItem {
+            title: title.to_string(),
+            subtitle,
+            kind: PaletteKind::Action,
+            target: PaletteTarget::Action(action),
+        };
+
+        // Actions.
+        let active_location = active.as_ref().map(|key| self.location(key));
+        if active.is_some() {
+            items.push(action(
+                "New Query",
+                active_location.clone(),
+                AppAction::NewQuery,
+            ));
+        }
+        items.push(action("New Connection…", None, AppAction::NewConnection));
+        if active.is_some() {
+            for provider in self
+                .services
+                .agents
+                .all()
+                .filter(|p| p.kind() != AgentKind::Custom && p.detect_binary().is_some())
+            {
+                items.push(action(
+                    &format!("Launch {}", provider.display_name()),
+                    active_location.clone(),
+                    AppAction::LaunchAgent(provider.kind()),
+                ));
+            }
+        }
+        items.push(action("Open Approvals", None, AppAction::OpenApprovals));
+        if let Some(conn) = self
+            .state
+            .selected_connection()
+            .and_then(|id| self.connection(id))
+        {
+            items.push(action(
+                "Reconnect",
+                Some(conn.name.clone()),
+                AppAction::Reconnect,
+            ));
+        }
+        if active.is_some() {
+            items.push(action(
+                "Refresh Tables and Views",
+                active_location.clone(),
+                AppAction::Refresh,
+            ));
+        }
+        let theme = cx.try_global::<ActiveTheme>().map(|t| t.pref);
+        for (title, pref, act) in [
+            ("Theme: Light", ThemePref::Light, AppAction::ThemeLight),
+            ("Theme: Dark", ThemePref::Dark, AppAction::ThemeDark),
+            ("Theme: System", ThemePref::System, AppAction::ThemeSystem),
+        ] {
+            let current = (theme == Some(pref)).then(|| "current".to_string());
+            items.push(action(title, current, act));
+        }
+        items.push(action(
+            if self.ui_prefs.connections_collapsed {
+                "Show Connections"
+            } else {
+                "Hide Connections"
+            },
+            None,
+            AppAction::ToggleConnections,
+        ));
+        items.push(action(
+            if self.ui_prefs.worktree_collapsed {
+                "Show Database Tree"
+            } else {
+                "Hide Database Tree"
+            },
+            None,
+            AppAction::ToggleWorktree,
+        ));
+
+        // Open tabs and agents, active worktree first, then the others by key.
+        let mut worktrees: Vec<_> = self.state.worktrees().collect();
+        worktrees.sort_by_key(|(key, _)| {
+            (
+                Some(*key) != active.as_ref(),
+                key.connection_id.clone(),
+                key.database.clone(),
+            )
+        });
+        for (key, worktree) in worktrees {
+            let location = self.location(key);
+            for tab in &worktree.tabs {
+                items.push(match &tab.kind {
+                    TabKind::Agent { agent_session_id } => {
+                        let running = self
+                            .agents
+                            .get(agent_session_id)
+                            .is_some_and(|a| a.exit.is_none());
+                        PaletteItem {
+                            title: self
+                                .agent_name(agent_session_id)
+                                .unwrap_or_else(|| tab.title.clone()),
+                            subtitle: Some(format!(
+                                "{location} · {}",
+                                if running { "running" } else { "exited" }
+                            )),
+                            kind: PaletteKind::Agent,
+                            target: PaletteTarget::FocusAgent(agent_session_id.clone()),
+                        }
+                    }
+                    _ => PaletteItem {
+                        title: tab.title.clone(),
+                        subtitle: Some(location.clone()),
+                        kind: PaletteKind::Tab,
+                        target: PaletteTarget::ActivateTab(key.clone(), tab.id),
+                    },
+                });
+            }
+        }
+
+        // Connections, then their loaded databases.
+        let connections = match &self.connections {
+            Loadable::Ready(list) => list.as_slice(),
+            _ => &[],
+        };
+        for conn in connections {
+            items.push(PaletteItem {
+                title: conn.name.clone(),
+                subtitle: Some(format!("{:?} · {}", conn.engine, env_label(conn.env_tag))),
+                kind: PaletteKind::Connection,
+                target: PaletteTarget::SelectConnection(conn.id.clone()),
+            });
+        }
+        for conn in connections {
+            if let Some(Loadable::Ready(dbs)) = self.databases.get(&conn.id) {
+                for db in dbs {
+                    items.push(PaletteItem {
+                        title: db.clone(),
+                        subtitle: Some(conn.name.clone()),
+                        kind: PaletteKind::Database,
+                        target: PaletteTarget::SelectWorktree(WorktreeKey::new(
+                            conn.id.clone(),
+                            db.clone(),
+                        )),
+                    });
+                }
+            }
+        }
+
+        // Tables and views of the loaded trees, active worktree first.
+        let mut trees: Vec<_> = self
+            .objects
+            .iter()
+            .filter_map(|(key, tree)| match tree {
+                Loadable::Ready(groups) => Some((key, groups)),
+                _ => None,
+            })
+            .collect();
+        trees.sort_by_key(|(key, _)| {
+            (
+                Some(*key) != active.as_ref(),
+                key.connection_id.clone(),
+                key.database.clone(),
+            )
+        });
+        for (key, groups) in trees {
+            let Some(engine) = self.connection(&key.connection_id).map(|c| c.engine) else {
+                continue;
+            };
+            let location = self.location(key);
+            let with_schema = shows_schema_level(&key.database, groups);
+            for group in groups {
+                let subtitle = match &group.schema {
+                    Some(schema) if with_schema => format!("{location} · {schema}"),
+                    _ => location.clone(),
+                };
+                for kind_group in &group.kinds {
+                    let kind = if kind_group.kind == "table" {
+                        PaletteKind::Table
+                    } else if kind_group.kind.contains("view") {
+                        PaletteKind::View
+                    } else {
+                        continue;
+                    };
+                    for name in &kind_group.objects {
+                        items.push(PaletteItem {
+                            title: name.clone(),
+                            subtitle: Some(subtitle.clone()),
+                            kind,
+                            target: PaletteTarget::OpenObject(
+                                key.clone(),
+                                object_ref(engine, group.schema.as_deref(), name),
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        items
+    }
+
+    /// Esc outside the palette: closes the "+" menu; otherwise lets the key go on.
+    fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.open {
+            self.close_palette(window, cx);
+        } else if self.plus_menu.open {
+            self.set_plus_menu_open(false, window, cx);
+        } else {
+            cx.propagate();
+        }
+    }
 
     /// Shows or hides the approval drawer of the active worktree. When the active worktree
     /// has no pending approvals (or none is active) but another one has, that worktree is
@@ -1005,6 +1419,27 @@ impl Render for Shell {
                 .into_any_element(),
         };
         div()
+            .id("shell")
+            .key_context(shortcuts::WORKSPACE)
+            .track_focus(&self.focus)
+            .on_action(
+                cx.listener(|this, _: &OpenPalette, window, cx| {
+                    this.open_palette(None, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &OpenTable, window, cx| {
+                this.open_palette(Some(PaletteKind::Table), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &NewQuery, _, cx| this.open_query(cx)))
+            .on_action(cx.listener(|this, _: &OpenApprovals, _, cx| this.toggle_approvals(cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleConnections, _, cx| this.toggle_connections(cx)),
+            )
+            .on_action(cx.listener(|this, _: &ToggleWorktree, _, cx| this.toggle_worktree(cx)))
+            .on_action(
+                cx.listener(|this, _: &CloseOverlay, window, cx| this.close_overlay(window, cx)),
+            )
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -1062,5 +1497,8 @@ impl Render for Shell {
                         .child(resizable_panel().child(center)),
                 ),
             )
+            .when(self.palette.open, |d| {
+                d.child(command_palette::render(&self.palette, cx))
+            })
     }
 }

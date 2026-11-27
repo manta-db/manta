@@ -1,0 +1,127 @@
+//! GPUI-free model of the command palette (Ctrl+K): its items, what choosing one does, and
+//! the search that filters and ranks them. The view lives in the binary
+//! (`views/command_palette.rs`).
+
+use manta_core::agent::AgentKind;
+use manta_core::connection::WorktreeKey;
+
+use crate::state::TabId;
+
+/// Most rows the palette shows for one query.
+pub const MAX_RESULTS: usize = 50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteKind {
+    Connection,
+    Database,
+    Table,
+    View,
+    Tab,
+    Agent,
+    Action,
+}
+
+/// An app command reachable from the palette (some also from a shortcut).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppAction {
+    NewQuery,
+    NewConnection,
+    LaunchAgent(AgentKind),
+    OpenApprovals,
+    Reconnect,
+    Refresh,
+    ThemeLight,
+    ThemeDark,
+    ThemeSystem,
+    ToggleConnections,
+    ToggleWorktree,
+}
+
+impl AppAction {
+    /// Shortcut label shown on the action's row.
+    pub fn shortcut(self) -> Option<&'static str> {
+        match self {
+            Self::NewQuery => Some("Ctrl+N"),
+            Self::OpenApprovals => Some("Ctrl+Shift+A"),
+            Self::ToggleConnections => Some("Ctrl+B"),
+            Self::ToggleWorktree => Some("Ctrl+Shift+B"),
+            _ => None,
+        }
+    }
+}
+
+/// What choosing a palette item does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteTarget {
+    SelectConnection(String),
+    SelectWorktree(WorktreeKey),
+    /// Opens (or shows) the object's Table tab; the string is a driver object reference.
+    OpenObject(WorktreeKey, String),
+    ActivateTab(WorktreeKey, TabId),
+    /// Shows the agent's tab and focuses its terminal (by `agent_session_id`).
+    FocusAgent(String),
+    Action(AppAction),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteItem {
+    pub title: String,
+    /// Muted context shown right of the title (e.g. `connection · database`).
+    pub subtitle: Option<String>,
+    pub kind: PaletteKind,
+    pub target: PaletteTarget,
+}
+
+/// Indices into `items` of the matches for `query`, best first, at most [`MAX_RESULTS`].
+///
+/// Only items of kind `filter` take part when it is set. A non-empty query keeps the items
+/// whose title contains it as a case-insensitive subsequence, ranked exact prefix, then
+/// word-start, then any subsequence, then shorter title, then the order of `items`. An empty
+/// query lists the actions first, then the other items in their given order.
+pub fn search(items: &[PaletteItem], query: &str, filter: Option<PaletteKind>) -> Vec<usize> {
+    let query = query.trim().to_lowercase();
+    let candidates = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| filter.is_none_or(|kind| item.kind == kind));
+    if query.is_empty() {
+        let (actions, rest): (Vec<_>, Vec<_>) =
+            candidates.partition(|(_, item)| item.kind == PaletteKind::Action);
+        return actions
+            .into_iter()
+            .chain(rest)
+            .map(|(i, _)| i)
+            .take(MAX_RESULTS)
+            .collect();
+    }
+    let mut ranked: Vec<(u8, usize, usize)> = candidates
+        .filter_map(|(i, item)| {
+            let title = item.title.to_lowercase();
+            match_rank(&title, &query).map(|rank| (rank, title.chars().count(), i))
+        })
+        .collect();
+    ranked.sort_unstable();
+    ranked
+        .into_iter()
+        .map(|(.., i)| i)
+        .take(MAX_RESULTS)
+        .collect()
+}
+
+/// 0 = `title` starts with `query`, 1 = a word of `title` does, 2 = `query` is a subsequence
+/// of `title`; `None` = no match. Both are already lowercase.
+fn match_rank(title: &str, query: &str) -> Option<u8> {
+    if title.starts_with(query) {
+        return Some(0);
+    }
+    let mut prev_alnum = false;
+    for (i, c) in title.char_indices() {
+        let alnum = c.is_alphanumeric();
+        if alnum && !prev_alnum && title[i..].starts_with(query) {
+            return Some(1);
+        }
+        prev_alnum = alnum;
+    }
+    let mut rest = title.chars();
+    query.chars().all(|q| rest.any(|c| c == q)).then_some(2)
+}
