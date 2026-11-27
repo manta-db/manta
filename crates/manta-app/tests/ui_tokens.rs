@@ -55,6 +55,15 @@ fn text_pairs_meet_aa() {
     }
 }
 
+#[test]
+fn hover_differs_from_the_surfaces_it_lights() {
+    // Connection rows sit on `sidebar` and inactive tabs on `tabbar`: hover must show there.
+    for (name, p) in [("dark", DARK), ("light", LIGHT)] {
+        assert_ne!(p.hover, p.sidebar, "{name}");
+        assert_ne!(p.hover, p.tabbar, "{name}");
+    }
+}
+
 /// `fg` composited at `alpha` over the opaque `bg`.
 fn blend(fg: u32, bg: u32, alpha: f32) -> u32 {
     let ch = |shift: u32| {

@@ -40,14 +40,11 @@ gpui_kit::actions!(
 /// Key context of the shell's root element.
 pub const WORKSPACE: &str = "Workspace";
 /// Key context of an agent terminal (set by `manta_terminal::view::TerminalView`).
-pub const TERMINAL: &str = "Terminal";
+pub const TERMINAL: &str = manta_terminal::view::KEY_CONTEXT;
 /// Key context of the command palette.
 pub const COMMAND_PALETTE: &str = "CommandPalette";
 /// Key context of the "+" menu's content.
 pub const PLUS_MENU: &str = "PlusMenu";
-
-/// Context of app chords that a focused terminal keeps for itself.
-const WORKSPACE_NOT_TERMINAL: &str = "Workspace && !Terminal";
 
 /// Whether an app chord stays active while a terminal has focus: only Ctrl+Shift+A
 /// (approvals), Ctrl+Shift+B (worktree column) and Ctrl+Shift+P (palette).
@@ -66,12 +63,13 @@ pub fn allowed_in_terminal(ks: &Keystroke) -> bool {
 /// An app chord, in the context its terminal gating calls for.
 fn app_binding<A: gpui_kit::Action>(keys: &'static str, action: A) -> KeyBinding {
     let keystroke = Keystroke::parse(keys).expect("valid shortcut");
+    // A chord the focused terminal keeps for itself is bound outside the terminal only.
     let context = if allowed_in_terminal(&keystroke) {
-        WORKSPACE
+        WORKSPACE.to_string()
     } else {
-        WORKSPACE_NOT_TERMINAL
+        format!("{WORKSPACE} && !{TERMINAL}")
     };
-    KeyBinding::new(keys, action, Some(context))
+    KeyBinding::new(keys, action, Some(&context))
 }
 
 /// Every app binding: the shortcuts, then list navigation inside the palette and "+" menu.

@@ -11,7 +11,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_app::state::{SplitAxis, SplitNode, TabId, TabKind, TabState, WorktreeState};
+use manta_app::state::{
+    SplitAxis, SplitNode, TabId, TabKind, TabState, WorktreeState, drawer_empty_text, waiting_count,
+};
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::empty_state;
 use manta_app::ui::components::{empty_view, focus_on_press, icon_button, primary_button};
@@ -100,7 +102,25 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
             this.history_open = !this.history_open;
             cx.notify();
         });
-        approval_drawer::drawer(cx, undocked, history, shell.history_open, toggle_history)
+        let docked_waiting = waiting_count(
+            worktree
+                .cards()
+                .filter(|r| docked.contains(&r.request.agent_session_id.as_str())),
+        );
+        let waiting = waiting_count(
+            worktree
+                .cards()
+                .filter(|r| !docked.contains(&r.request.agent_session_id.as_str())),
+        );
+        approval_drawer::drawer(
+            cx,
+            undocked,
+            waiting,
+            drawer_empty_text(docked_waiting),
+            history,
+            shell.history_open,
+            toggle_history,
+        )
     });
     pane.child(tab_strip(shell, key, worktree, cx))
         .when_some(shell.agent_error.clone(), |d, err| {

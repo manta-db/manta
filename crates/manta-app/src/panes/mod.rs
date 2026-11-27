@@ -1429,6 +1429,12 @@ impl Render for Shell {
             .id("shell")
             .key_context(shortcuts::WORKSPACE)
             .track_focus(&self.focus)
+            // A press on empty space (the title bar, a drawer, a tab-strip gap) leaves keyboard
+            // focus where it is: this element's own listener runs before its `track_focus` one
+            // in the bubble phase, so the root never takes focus from a press (`on_focus_lost`
+            // still restores it when nothing has focus). Inputs, editors, buttons and the
+            // agent/query panes are painted later, so they take focus first.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_action(
                 cx.listener(|this, _: &OpenPalette, window, cx| {
                     this.open_palette(None, window, cx)

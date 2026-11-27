@@ -1,7 +1,10 @@
 //! Bridge → UI wiring without a window: `UiEvent`s and `ApprovalEvent`s applied to the
 //! workspace model, and the approval card's status line.
 
-use manta_app::state::{TabKind, WorkspaceState, card_status, notification_body};
+use manta_app::state::{
+    SQL_MAX_H, SQL_MIN_H, TabKind, WorkspaceState, card_status, drawer_empty_text,
+    notification_body, sql_block_height, waiting_count,
+};
 use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalRequest, ApprovalState};
 use manta_core::classifier::StatementKind;
 use manta_core::connection::{EngineKind, WorktreeKey};
@@ -456,5 +459,45 @@ fn card_buttons_single_shot_state() {
         for busy in [false, true] {
             assert!(!card_actions_enabled(busy, &state), "{state:?} busy={busy}");
         }
+    }
+}
+
+#[test]
+fn drawer_counts_and_empty_text() {
+    let key = db("a");
+    let cards = [
+        record("p1", &key, "s1", ApprovalState::Pending),
+        record("p2", &key, "s2", ApprovalState::Pending),
+        record("done", &key, "s1", executed(1)),
+        record("gone", &key, "s1", ApprovalState::Expired),
+    ];
+    // Finished cards still on show are not waiting, as on the title-bar badge.
+    assert_eq!(waiting_count(&cards), 2);
+    assert_eq!(waiting_count(&cards[2..]), 0);
+    assert_eq!(drawer_empty_text(0), "No approvals waiting");
+    assert_eq!(drawer_empty_text(1), "No other approvals waiting");
+}
+
+#[test]
+fn sql_block_height_shows_wrapped_rows() {
+    for font in [13.0_f32, 14.0] {
+        let row = font * 1.5;
+        // A short statement keeps Phase 1's height.
+        assert_eq!(
+            sql_block_height("DELETE FROM t WHERE id = 1", font),
+            SQL_MIN_H
+        );
+        assert_eq!(sql_block_height("", font), SQL_MIN_H);
+        // A long one-line UPDATE soft-wraps: its rows are shown, not one row in a scroll box.
+        let long = format!(
+            "UPDATE orders SET status = 'paid', note = '{}' WHERE id = 1",
+            "x".repeat(150)
+        );
+        let h = sql_block_height(&long, font);
+        assert!(h > SQL_MIN_H && h >= 5. * row, "{font}: {h}");
+        assert!(h <= SQL_MAX_H, "{font}: {h}");
+        // A long statement stops at the cap and scrolls.
+        let many = "SELECT 1;\n".repeat(40);
+        assert_eq!(sql_block_height(&many, font), SQL_MAX_H);
     }
 }

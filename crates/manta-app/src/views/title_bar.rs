@@ -174,7 +174,11 @@ pub fn render(
             move |event, window, cx| {
                 // Buttons and the search field prevent the default: their press is a click.
                 let on_bar = !window.default_prevented();
-                let double = on_bar && event.click_count >= 2;
+                // A press on the bar (a drag, a double-click) leaves keyboard focus where it is:
+                // otherwise the shell root behind takes it and the next keys miss the terminal.
+                window.prevent_default();
+                // Only the second click zooms; a third would undo it.
+                let double = on_bar && event.click_count == 2;
                 drag.update(cx, |d, _| d.0 = on_bar && !double);
                 if double {
                     if IS_MACOS {

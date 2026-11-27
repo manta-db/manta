@@ -14,7 +14,8 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _, Theme};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::state::{
-    HistoryEntry, card_actions_enabled, card_status, expiry_text, now_ms, statement_kind_label,
+    HistoryEntry, card_actions_enabled, card_status, expiry_text, now_ms, sql_block_height,
+    statement_kind_label,
 };
 use manta_app::ui::components::{
     card, danger_button, empty_view, ghost_button, icon_button, kind_pill_colors, pill,
@@ -32,14 +33,6 @@ use crate::views::result_grid::ResultGrid;
 
 /// Width of the drawer on the right of the workspace.
 pub const DRAWER_WIDTH: f32 = 380.;
-
-/// Tallest the card's SQL block grows (with the statement's lines) before it scrolls.
-const SQL_MAX_H: f32 = 160.;
-/// Row height of the library editor, relative to the mono font size (its own constant is
-/// private).
-const EDITOR_LINE_HEIGHT: f32 = 1.5;
-/// Room for the editor's own vertical padding around the rows.
-const SQL_PAD_Y: f32 = 16.;
 
 /// The user dismissed a finished (expired) card.
 pub struct DismissCard;
@@ -371,12 +364,9 @@ impl ApprovalCard {
                 editor.h(px(96.))
             } else {
                 // The code editor does not size to its content, so give it the statement's
-                // rows, capped.
-                let lines = self.editor.read(cx).value().lines().count().max(1) as f32;
-                let line_h = f32::from(Theme::global(cx).mono_font_size) * EDITOR_LINE_HEIGHT;
-                editor
-                    .h(px((lines * line_h + SQL_PAD_Y).min(SQL_MAX_H)))
-                    .max_h(px(SQL_MAX_H))
+                // wrapped rows, kept between Phase 1's fixed height and a cap.
+                let font = f32::from(Theme::global(cx).mono_font_size);
+                editor.h(px(sql_block_height(&self.editor.read(cx).value(), font)))
             })
     }
 }
@@ -501,6 +491,8 @@ pub fn card_stack(id: impl Into<ElementId>, cards: Vec<Entity<ApprovalCard>>) ->
 pub fn drawer(
     cx: &App,
     cards: Vec<Entity<ApprovalCard>>,
+    waiting: usize,
+    empty_text: &'static str,
     history: Vec<&HistoryEntry>,
     history_open: bool,
     on_toggle_history: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -529,16 +521,11 @@ pub fn drawer(
             .size_3(),
         )
         .child(format!("Session history ({})", history.len()));
-    let count = cards.len();
     let body = if cards.is_empty() {
         div()
             .flex_1()
             .min_h_0()
-            .child(empty_view(
-                IconName::ShieldCheck,
-                "No approvals waiting",
-                cx,
-            ))
+            .child(empty_view(IconName::ShieldCheck, empty_text, cx))
             .into_any_element()
     } else {
         card_stack("drawer-cards", cards)
@@ -563,7 +550,11 @@ pub fn drawer(
                 .px_3()
                 .border_b_1()
                 .border_color(rgb(p.border))
-                .child(section_label("Approvals", (count > 0).then_some(count), cx)),
+                .child(section_label(
+                    "Approvals",
+                    (waiting > 0).then_some(waiting),
+                    cx,
+                )),
         )
         .child(body)
         .child(toggle)

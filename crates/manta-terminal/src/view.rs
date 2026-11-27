@@ -17,6 +17,9 @@ use gpui_kit::*;
 use crate::colors::{TERMINAL_DARK, TerminalPalette};
 use crate::pty::{PtyEvent, PtySession, TerminalCell, TerminalSnapshot};
 
+/// Key context of the terminal's root element, for bindings a focused terminal keeps or skips.
+pub const KEY_CONTEXT: &str = "Terminal";
+
 /// A concrete family: the generic "monospace" does not resolve under GPUI on Linux.
 const FONT_FAMILY: &str = "DejaVu Sans Mono";
 const FONT_FALLBACKS: &[&str] = &[
@@ -461,7 +464,7 @@ impl Render for TerminalView {
 
         div()
             .id("manta-terminal")
-            .key_context("Terminal")
+            .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
             .size_full()
             .p(px(PADDING))

@@ -79,7 +79,9 @@ pub const LIGHT: Palette = Palette {
     accent_fill: 0xa94f2c,
     on_accent: 0xffffff,
     selected: 0xe6e6ea,
-    hover: 0xefeff1,
+    // Spec #efeff1 equals `sidebar` and `tabbar`, so rows and tabs there showed no hover;
+    // darkened to a visible cue that keeps `muted` at AA (4.5:1).
+    hover: 0xe9e9ec,
     zebra: 0xf8f8fa,
     thead: 0xf3f3f5,
     popover: 0xffffff,

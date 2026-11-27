@@ -670,6 +670,52 @@ pub fn card_actions_enabled(busy: bool, state: &ApprovalState) -> bool {
     !busy && *state == ApprovalState::Pending
 }
 
+/// Approvals among `records` still waiting for a decision, counted as the title-bar badge
+/// counts them: finished cards still on show are not waiting.
+pub fn waiting_count<'a>(records: impl IntoIterator<Item = &'a ApprovalRecord>) -> usize {
+    records
+        .into_iter()
+        .filter(|r| r.state == ApprovalState::Pending)
+        .count()
+}
+
+/// What the approval drawer says when it holds no card: with approvals waiting on cards
+/// docked under a visible agent, it only has no *other* approvals.
+pub fn drawer_empty_text(docked_waiting: usize) -> &'static str {
+    if docked_waiting > 0 {
+        "No other approvals waiting"
+    } else {
+        "No approvals waiting"
+    }
+}
+
+/// Shortest an approval card's read-only SQL block gets (Phase 1's fixed height).
+pub const SQL_MIN_H: f32 = 96.;
+/// Tallest the block grows with the statement before it scrolls.
+pub const SQL_MAX_H: f32 = 160.;
+/// Row height of the library editor, relative to the mono font size (its own constant is
+/// private).
+const EDITOR_LINE_HEIGHT: f32 = 1.5;
+/// Room for the editor's own vertical padding around the rows.
+const SQL_PAD_Y: f32 = 16.;
+/// Text width of the SQL block on the narrowest card (in the drawer), and a mono glyph's
+/// advance relative to the font size: together they estimate where the editor soft-wraps.
+const SQL_TEXT_W: f32 = 300.;
+const MONO_ADVANCE: f32 = 0.6;
+
+/// Height of an approval card's read-only SQL block at `mono_font_size`: the statement's rows
+/// as the editor soft-wraps them (a long line takes several), between [`SQL_MIN_H`] and
+/// [`SQL_MAX_H`].
+pub fn sql_block_height(sql: &str, mono_font_size: f32) -> f32 {
+    let cols = ((SQL_TEXT_W / (mono_font_size * MONO_ADVANCE)) as usize).max(1);
+    let rows: usize = sql
+        .lines()
+        .map(|line| line.chars().count().div_ceil(cols).max(1))
+        .sum();
+    let line_h = mono_font_size * EDITOR_LINE_HEIGHT;
+    (rows.max(1) as f32 * line_h + SQL_PAD_Y).clamp(SQL_MIN_H, SQL_MAX_H)
+}
+
 /// Time left before a pending card expires, e.g. `Hết hạn sau 29:41`.
 pub fn expiry_text(record: &ApprovalRecord, now_ms: u64) -> String {
     let secs = record.expires_at_ms.saturating_sub(now_ms).div_ceil(1000);

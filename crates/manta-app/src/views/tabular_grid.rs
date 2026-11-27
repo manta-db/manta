@@ -861,8 +861,12 @@ impl TableView {
                         .map(|line| div().whitespace_nowrap().child(line)),
                 )
         });
+        // In a narrow split the staged-edit controls wrap to a second row, kept on the right,
+        // instead of pushing Commit out of the pane.
         let bar = div()
             .flex()
+            .flex_wrap()
+            .justify_end()
             .items_center()
             .gap_2()
             .px_3()
