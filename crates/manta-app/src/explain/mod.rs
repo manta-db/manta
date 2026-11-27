@@ -6,6 +6,7 @@
 //! - MariaDB: classic tabular `EXPLAIN` (one flat node per table);
 //! - SQLite: `EXPLAIN QUERY PLAN` (`id`/`parent`/`detail` rows).
 
+pub mod format;
 mod layout;
 mod parse;
 
