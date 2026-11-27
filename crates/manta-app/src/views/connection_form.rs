@@ -18,7 +18,7 @@ use manta_app::form::{
 };
 use manta_app::ui::chrome::env_label;
 use manta_app::ui::components::{
-    ACCESS_PILL_ALPHA, composite, ghost_button, pill, primary_button, section_label,
+    ACCESS_PILL_ALPHA, composite, ghost_button, primary_button, section_label,
 };
 use manta_app::ui::theme_runtime::palette;
 use manta_app::ui::tokens::Palette;
@@ -560,19 +560,24 @@ impl ConnectionFormView {
                     })),
             )
             .when(self.model.shows_prod_warning(), |d| {
-                // Too long for one line, so the warning pill keeps a card radius when it wraps.
+                // Too long for one line: the text gets its own shrinkable box so it wraps
+                // inside the tinted card instead of running past its edge.
                 d.child(
-                    pill(
-                        "Warning: this is a prod connection. AI agents will be able to \
-                         write to it without asking for approval.",
-                        Some(IconName::TriangleAlert),
-                        p.warning,
-                        rgb(composite(p.warning, ACCESS_PILL_ALPHA, p.panel)),
-                    )
-                    .items_start()
-                    .rounded(px(7.))
-                    .px_2p5()
-                    .py_1p5(),
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_1p5()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(px(7.))
+                        .bg(rgb(composite(p.warning, ACCESS_PILL_ALPHA, p.panel)))
+                        .text_color(rgb(p.warning))
+                        .text_xs()
+                        .child(Icon::new(IconName::TriangleAlert).size_3().mt(px(2.)))
+                        .child(div().flex_1().min_w_0().child(
+                            "Warning: this is a prod connection. AI agents will be able to \
+                             write to it without asking for approval.",
+                        )),
                 )
             })
     }
