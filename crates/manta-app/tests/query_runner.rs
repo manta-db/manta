@@ -145,3 +145,66 @@ fn completions_match_keywords_tables_and_columns_by_prefix() {
     // A word typed in full is not offered again.
     assert!(!completions("users", &catalog).contains(&"users".to_string()));
 }
+
+/// Explain runs through the read path of a real SQLite file and comes back as a plan tree;
+/// writes are refused before anything runs.
+#[tokio::test]
+async fn explain_reads_a_real_plan() {
+    use manta_app::explain::run_explain;
+    let dir = tempfile::tempdir().unwrap();
+    let d = driver(&dir).await;
+    let plan = run_explain(
+        &d,
+        EngineKind::Sqlite,
+        AccessMode::ReadOnly,
+        "main",
+        "SELECT * FROM users a JOIN users b ON b.id = a.id WHERE a.name = 'x';",
+        false,
+    )
+    .await
+    .unwrap();
+    let titles: Vec<String> = plan.rows().iter().map(|r| r.node.title.clone()).collect();
+    assert!(titles.iter().any(|t| t.starts_with("SCAN")), "{titles:?}");
+    assert!(titles.iter().any(|t| t.starts_with("SEARCH")), "{titles:?}");
+
+    let refused = run_explain(
+        &d,
+        EngineKind::Sqlite,
+        AccessMode::AutoApprove,
+        "main",
+        "DELETE FROM users",
+        false,
+    )
+    .await;
+    assert!(refused.is_err());
+    assert_eq!(name_of(&d, 1).await, Value::Text("u1".into()));
+}
+
+/// An `EXPLAIN QUERY PLAN …` typed by the user runs as a read and its rows read as a plan;
+/// the same text given to Explain is explained once, not wrapped twice.
+#[tokio::test]
+async fn typed_explain_reads_as_a_plan() {
+    use manta_app::explain::{parse_plan, run_explain, strip_explain};
+    let dir = tempfile::tempdir().unwrap();
+    let d = driver(&dir).await;
+    let typed = "EXPLAIN QUERY PLAN SELECT * FROM users ORDER BY name;";
+    let run = run_query(&d, EngineKind::Sqlite, AccessMode::ReadOnly, "main", typed)
+        .await
+        .unwrap();
+    let plan = parse_plan(EngineKind::Sqlite, &run.result).unwrap();
+    assert!(plan.rows().iter().any(|r| r.node.title.starts_with("SCAN")));
+
+    let (statement, analyze) = strip_explain(typed).unwrap();
+    assert!(!analyze);
+    let plan = run_explain(
+        &d,
+        EngineKind::Sqlite,
+        AccessMode::ReadOnly,
+        "main",
+        statement,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(plan.rows().iter().any(|r| r.node.title.starts_with("SCAN")));
+}

@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod connection_edit;
+pub mod explain;
 pub mod explorer;
 pub mod form;
 pub mod grid;
