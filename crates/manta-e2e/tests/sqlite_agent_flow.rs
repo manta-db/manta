@@ -162,13 +162,17 @@ async fn agent_flow_with_resumable_approval() {
         .await
         .unwrap();
 
-    let w1 = cli(&vars, &["wait", &id]).await;
+    // The mutate above needs the 1 s wait to time out; after approval give `wait` room for
+    // a loaded machine, so it sees the outcome instead of timing out (exit 3).
+    let mut resume_vars = vars.clone();
+    resume_vars.insert("MANTA_WAIT_SECS".into(), "10".into());
+    let w1 = cli(&resume_vars, &["wait", &id]).await;
     assert_eq!(w1.code, 0, "stdout {} stderr {}", w1.stdout, w1.stderr);
     assert_eq!(check("SELECT status FROM orders WHERE id=1"), "paid");
     assert_eq!(check("SELECT CAST(n AS TEXT) FROM update_counter"), "1");
 
     // Resuming again returns the same stored result without re-executing.
-    let w2 = cli(&vars, &["wait", &id]).await;
+    let w2 = cli(&resume_vars, &["wait", &id]).await;
     assert_eq!(w2.code, 0, "stdout {} stderr {}", w2.stdout, w2.stderr);
     assert_eq!(w1.stdout, w2.stdout);
     assert_eq!(check("SELECT CAST(n AS TEXT) FROM update_counter"), "1");
