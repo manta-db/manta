@@ -110,6 +110,7 @@ const MODELLED: &[&str] = &[
 ];
 
 /// Every field of a PostgreSQL node not in [`MODELLED`], as `Key: value`, sorted by key.
+/// Fields that say nothing (0, `false`, empty) are left out; Raw keeps them.
 fn leftover_fields(n: &Json) -> Vec<String> {
     fn value(v: &Json) -> String {
         match v {
@@ -124,10 +125,21 @@ fn leftover_fields(n: &Json) -> Vec<String> {
         .into_iter()
         .flatten()
         .filter(|(k, _)| !MODELLED.contains(&k.as_str()))
+        .filter(|(_, v)| !says_nothing(v))
         .map(|(k, v)| (k, value(v)))
         .collect();
     out.sort_by(|a, b| a.0.cmp(b.0));
     out.into_iter().map(|(k, v)| format!("{k}: {v}")).collect()
+}
+
+fn says_nothing(v: &Json) -> bool {
+    match v {
+        Json::Null | Json::Bool(false) => true,
+        Json::Number(n) => n.as_f64() == Some(0.),
+        Json::String(s) => s.is_empty(),
+        Json::Array(items) => items.is_empty(),
+        _ => false,
+    }
 }
 
 fn parse_postgres(text: &str) -> Result<Plan, String> {

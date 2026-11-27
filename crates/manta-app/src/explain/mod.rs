@@ -468,6 +468,14 @@ mod tests {
         assert_eq!(scan.subject.as_deref(), Some("orders o"));
         assert!(scan.metrics.contains(&"Shared Hit Blocks: 12".to_string()));
         assert!(!scan.metrics.iter().any(|m| m.starts_with("Node Type")));
+        // Zero counters and false flags say nothing; Raw still has them.
+        assert!(
+            !scan
+                .metrics
+                .iter()
+                .any(|m| m.starts_with("Local Hit Blocks"))
+        );
+        assert!(!scan.metrics.iter().any(|m| m.starts_with("Parallel Aware")));
         let index = &join.children[1];
         assert_eq!(
             index.subject.as_deref(),
@@ -599,7 +607,7 @@ mod tests {
            "Startup Cost": 0.0, "Total Cost": 5.0, "Plan Rows": 100,
            "Actual Startup Time": 0.01, "Actual Total Time": 3.0, "Actual Rows": 100,
            "Actual Loops": 1, "Filter": "(total > 10)", "Rows Removed by Filter": 5,
-           "Shared Hit Blocks": 12},
+           "Shared Hit Blocks": 12, "Local Hit Blocks": 0, "Parallel Aware": false},
           {"Node Type": "Index Scan", "Index Name": "users_pkey", "Relation Name": "users",
            "Subplan Name": "InitPlan 1",
            "Alias": "users", "Startup Cost": 0.0, "Total Cost": 2.0, "Plan Rows": 1,

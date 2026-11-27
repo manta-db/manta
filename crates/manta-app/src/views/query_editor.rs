@@ -29,18 +29,13 @@ use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lsp_types::{CompletionContext, CompletionItem, CompletionResponse};
-use manta_app::explain::layout::{CARD_H, DEFAULT_TEXT_METRICS, V_GAP};
-use manta_app::explain::{
-    Plan, Severity, card_width, diagram, parse_plan, run_explain, strip_explain, supports_analyze,
-};
+use manta_app::explain::{Plan, parse_plan, run_explain, strip_explain, supports_analyze};
 use manta_app::query::{QueryRun, completions, run_query, run_text};
 use manta_app::query_library::{HistoryItem, RunOutcome, filter_history, first_line, history_meta};
 use manta_app::query_params::{bind_params, param_names};
 use manta_app::state::now_ms;
 use manta_app::ui::chrome::empty_state;
-use manta_app::ui::components::{
-    composite, focus_on_press, ghost_button, icon_button, primary_button, section_label,
-};
+use manta_app::ui::components::{focus_on_press, ghost_button, primary_button, section_label};
 use manta_app::ui::shortcuts::{CloseOverlay, QUERY_VIEW, SaveQuery};
 use manta_app::ui::theme_runtime::{mono_font, palette};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
@@ -52,6 +47,7 @@ use tokio::task::AbortHandle;
 use crate::Services;
 use crate::library::Library;
 use crate::views::data_grid::{self, column_widths};
+use crate::views::plan_panel::{PlanCopied, PlanPanel};
 
 const RUN_SHORTCUT: &str = if cfg!(target_os = "macos") {
     "⌘↩"
@@ -75,21 +71,6 @@ pub struct QuerySeed {
     pub saved: Option<String>,
     pub names: Vec<String>,
 }
-
-/// How the last plan is shown.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PlanView {
-    /// Boxes laid out as a tree, coloured by how much attention each operation deserves.
-    Diagram,
-    /// Indented list with every condition.
-    Tree,
-    /// The engine's own output.
-    Raw,
-}
-
-/// Diagram geometry at 100 % zoom.
-const ZOOM_STEP: f32 = 0.1;
-const ZOOM_RANGE: (f32, f32) = (0.4, 2.0);
 
 /// Width of the History column.
 const HISTORY_WIDTH: f32 = 280.;
@@ -151,13 +132,10 @@ pub struct QueryView {
     error: Option<String>,
     /// Rows of the last read, with their column widths.
     rows: Option<(QueryResult, Vec<Pixels>)>,
-    /// The last Explain's plan (shown instead of rows).
-    plan: Option<Plan>,
+    /// The last Explain's plan (shown instead of rows), with its copy notice subscription.
+    plan: Option<(Entity<PlanPanel>, Subscription)>,
     /// Explain runs the query to measure it (only where [`supports_analyze`]).
     analyze: bool,
-    plan_view: PlanView,
-    /// Diagram zoom (1.0 = 100 %).
-    plan_zoom: f32,
     list_scroll: UniformListScrollHandle,
     h_scroll: ScrollHandle,
     runtime: Handle,
@@ -258,8 +236,6 @@ impl QueryView {
             rows: None,
             plan: None,
             analyze: false,
-            plan_view: PlanView::Diagram,
-            plan_zoom: 1.0,
             list_scroll: UniformListScrollHandle::new(),
             h_scroll: ScrollHandle::new(),
             runtime: services.runtime.clone(),
@@ -429,7 +405,7 @@ impl QueryView {
                 }
                 view.running = None;
                 match result {
-                    Ok(plan) => view.plan = Some(plan),
+                    Ok(plan) => view.show_plan(plan, cx),
                     Err(err) => view.error = Some(err),
                 }
                 cx.notify();
@@ -440,28 +416,14 @@ impl QueryView {
         cx.notify();
     }
 
-    fn set_plan_view(&mut self, view: PlanView, cx: &mut Context<Self>) {
-        self.plan_view = view;
-        cx.notify();
-    }
-
-    /// Changes the diagram zoom by `delta` (0 resets it to 100 %).
-    fn zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
-        self.plan_zoom = if delta == 0. {
-            1.
-        } else {
-            ((self.plan_zoom + delta) * 10.).round() / 10.
-        }
-        .clamp(ZOOM_RANGE.0, ZOOM_RANGE.1);
-        cx.notify();
-    }
-
-    fn copy_plan(&mut self, cx: &mut Context<Self>) {
-        if let Some(plan) = &self.plan {
-            cx.write_to_clipboard(ClipboardItem::new_string(plan.raw.clone()));
-            self.status = Some("Plan copied".into());
+    /// Shows `plan` in a fresh panel (no selection, default zoom); Copy there reports here.
+    fn show_plan(&mut self, plan: Plan, cx: &mut Context<Self>) {
+        let panel = cx.new(|cx| PlanPanel::new(plan, cx));
+        let copied = cx.subscribe(&panel, |this, _, _: &PlanCopied, cx| {
+            this.status = Some("Plan copied".into());
             cx.notify();
-        }
+        });
+        self.plan = Some((panel, copied));
     }
 
     fn toggle_analyze(&mut self, cx: &mut Context<Self>) {
@@ -502,8 +464,8 @@ impl QueryView {
                 self.status = Some(run.summary());
                 if !run.write {
                     // An `EXPLAIN …` the user wrote shows as a plan when its output reads as one.
-                    if explained {
-                        self.plan = parse_plan(self.engine, &run.result).ok();
+                    if explained && let Ok(plan) = parse_plan(self.engine, &run.result) {
+                        self.show_plan(plan, cx);
                     }
                     let widths = column_widths(&run.result);
                     self.rows = Some((run.result, widths));
@@ -845,348 +807,10 @@ impl QueryView {
             .child(history)
     }
 
-    /// The plan: a bar (Diagram / Tree / Raw, the timing summary, zoom, Copy) above the view.
-    fn render_plan(&self, plan: &Plan, cx: &mut Context<Self>) -> AnyElement {
-        let p = palette(cx);
-        let tab = |id: &'static str, label: &'static str, view: PlanView| {
-            Button::new(id)
-                .label(label)
-                .xsmall()
-                .ghost()
-                .selected(self.plan_view == view)
-                .on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| this.set_plan_view(view, cx)),
-                )
-        };
-        let zoom = (self.plan_view == PlanView::Diagram).then(|| {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_0p5()
-                .child(
-                    icon_button("plan-zoom-out", IconName::ZoomOut, "Zoom out")
-                        .xsmall()
-                        .on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.zoom(-ZOOM_STEP, cx)),
-                        ),
-                )
-                .child(
-                    Button::new("plan-zoom-reset")
-                        .label(format!("{:.0}%", self.plan_zoom * 100.))
-                        .xsmall()
-                        .ghost()
-                        .tooltip("Reset to 100%")
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.zoom(0., cx))),
-                )
-                .child(
-                    icon_button("plan-zoom-in", IconName::ZoomIn, "Zoom in")
-                        .xsmall()
-                        .on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.zoom(ZOOM_STEP, cx)),
-                        ),
-                )
-        });
-        let bar = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .border_b_1()
-            .border_color(rgb(p.border))
-            .text_xs()
-            .child(tab("plan-view-diagram", "Diagram", PlanView::Diagram))
-            .child(tab("plan-view-tree", "Tree", PlanView::Tree))
-            .child(tab("plan-view-raw", "Raw", PlanView::Raw))
-            .when_some(plan.summary.clone(), |d, summary| {
-                d.child(
-                    div()
-                        .ml_2()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(rgb(p.muted))
-                        .child(summary),
-                )
-            })
-            .child(div().flex_1())
-            .children(zoom)
-            .child(
-                icon_button("plan-copy", IconName::Copy, "Copy the plan")
-                    .xsmall()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_plan(cx))),
-            );
-        let body = match self.plan_view {
-            PlanView::Diagram => self.render_plan_diagram(plan, cx),
-            PlanView::Tree => self.render_plan_tree(plan, cx),
-            PlanView::Raw => self.render_plan_raw(plan, cx),
-        };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(bar)
-            .child(div().flex_1().min_h_0().child(body))
-            .into_any_element()
-    }
-
-    fn severity_color(&self, severity: Severity, cx: &App) -> u32 {
-        let p = palette(cx);
-        match severity {
-            Severity::High => p.danger,
-            Severity::Medium => p.warning,
-            Severity::Low => p.success,
-            Severity::Neutral => p.muted,
-        }
-    }
-
-    /// Boxes in a top-down tree joined by elbow lines; each box is tinted by its severity and
-    /// shows the operation, its metrics and its first condition. Scrolls both ways.
-    fn render_plan_diagram(&self, plan: &Plan, cx: &mut Context<Self>) -> AnyElement {
-        let p = palette(cx);
-        let mono = mono_font(cx);
-        let z = self.plan_zoom;
-        let card_w = card_width(plan, &DEFAULT_TEXT_METRICS);
-        let layout = diagram(plan, card_w);
-        let at = |v: f32| px(v * z);
-        let line = |left: f32, top: f32, width: f32, height: f32| {
-            div()
-                .absolute()
-                .left(at(left))
-                .top(at(top))
-                .w(px((width * z).max(1.)))
-                .h(px((height * z).max(1.)))
-                .bg(rgb(p.border))
-        };
-        let mut lines = Vec::new();
-        for b in &layout.boxes {
-            let Some(parent) = b.parent.map(|i| &layout.boxes[i]) else {
-                continue;
-            };
-            let (from, to) = (parent.x + card_w / 2., b.x + card_w / 2.);
-            let mid = parent.y + CARD_H + V_GAP / 2.;
-            lines.push(line(from, parent.y + CARD_H, 0., V_GAP / 2.));
-            lines.push(line(from.min(to), mid, (from - to).abs(), 0.));
-            lines.push(line(to, mid, 0., b.y - mid));
-        }
-        let boxes = layout.boxes.iter().enumerate().map(|(i, b)| {
-            let node = b.node;
-            let color = self.severity_color(node.severity, cx);
-            let share = node.weight.map(|w| format!("{:.0}%", w * 100.));
-            let detail = match node.details.len() {
-                0 => None,
-                1 => Some(node.details[0].clone()),
-                n => Some(format!("{} (+{})", node.details[0], n - 1)),
-            };
-            div()
-                .id(("plan-box", i))
-                .absolute()
-                .left(at(b.x))
-                .top(at(b.y))
-                .w(px(card_w * z))
-                .h(px(CARD_H * z))
-                .flex()
-                .flex_col()
-                .gap(px(2. * z))
-                .px(px(10. * z))
-                .py(px(8. * z))
-                .rounded(px(8. * z))
-                .border_1()
-                .border_color(rgb(color))
-                .bg(rgb(composite(color, 0.12, p.panel)))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6. * z))
-                        .child(
-                            div()
-                                .flex_none()
-                                .size(px(7. * z))
-                                .rounded_full()
-                                .bg(rgb(color)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12. * z))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(node.title()),
-                        )
-                        .when_some(share, |d, share| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(10. * z))
-                                    .text_color(rgb(color))
-                                    .child(share),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .font_family(mono.clone())
-                        .text_size(px(10.5 * z))
-                        .text_color(rgb(p.muted))
-                        .child(node.metrics.join(" · ")),
-                )
-                .when_some(detail, |d, detail| {
-                    d.child(
-                        div()
-                            .truncate()
-                            .font_family(mono.clone())
-                            .text_size(px(10. * z))
-                            .text_color(rgb(p.muted))
-                            .child(detail),
-                    )
-                })
-        });
-        div()
-            .id("plan-diagram")
-            .size_full()
-            .overflow_scroll()
-            .child(
-                div()
-                    .relative()
-                    .w(px(layout.width * z))
-                    .h(px(layout.height * z))
-                    .children(lines)
-                    .children(boxes),
-            )
-            .into_any_element()
-    }
-
-    /// The engine's own output: a grid when it is a table (SQLite, MariaDB, classic MySQL),
-    /// otherwise its text line by line in the monospace font.
-    fn render_plan_raw(&self, plan: &Plan, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(table) = &plan.table {
-            let p = palette(cx);
-            let widths = column_widths(table);
-            let header = data_grid::header_row(
-                p,
-                table.columns.iter().enumerate().map(|(c, column)| {
-                    data_grid::header_cell(p, c, widths[c], column, false, None)
-                }),
-            );
-            let rows = uniform_list(
-                "plan-raw-rows",
-                table.rows.len(),
-                cx.processor(|this, range: Range<usize>, _window, _cx| {
-                    match this.plan.as_ref().and_then(|plan| plan.table.as_ref()) {
-                        Some(table) => {
-                            data_grid::read_only_rows(p, table, &column_widths(table), range)
-                        }
-                        None => Vec::new(),
-                    }
-                }),
-            );
-            return data_grid::frame(cx, header, rows, &widths, &self.list_scroll, &self.h_scroll)
-                .into_any_element();
-        }
-        let mono = mono_font(cx);
-        div()
-            .id("plan-raw")
-            .size_full()
-            .overflow_scroll()
-            .px_3()
-            .py_2()
-            .font_family(mono)
-            .text_size(px(12.))
-            .children(
-                plan.raw
-                    .lines()
-                    .map(|line| div().whitespace_nowrap().child(line.to_string())),
-            )
-            .into_any_element()
-    }
-
-    /// The plan as an indented list: each operation with its metrics, then its conditions.
-    /// The operation taking the largest share of the time (or cost) is marked with its share.
-    fn render_plan_tree(&self, plan: &Plan, cx: &mut Context<Self>) -> AnyElement {
-        let p = palette(cx);
-        let mono = mono_font(cx);
-        let rows = plan.rows();
-        div()
-            .id("query-plan")
-            .size_full()
-            .overflow_y_scroll()
-            .py_1()
-            .text_size(px(12.))
-            .children(rows.into_iter().enumerate().map(|(i, row)| {
-                let node = row.node;
-                let share = node
-                    .weight
-                    .filter(|_| row.hottest)
-                    .map(|w| format!("{:.0}%", w * 100.));
-                div()
-                    .id(("plan-row", i))
-                    .pl(px(12. + 18. * row.depth as f32))
-                    .pr_3()
-                    .py(px(3.))
-                    .hover(|s| s.bg(rgb(p.hover)))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_color(rgb(p.muted))
-                                    .child(if row.depth == 0 { "●" } else { "↳" }),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .when(row.hottest, |d| d.text_color(rgb(p.warning)))
-                                    .child(node.title()),
-                            )
-                            .when_some(share, |d, share| {
-                                d.child(
-                                    div()
-                                        .flex_none()
-                                        .px_1()
-                                        .rounded(px(4.))
-                                        .text_xs()
-                                        .text_color(rgb(p.warning))
-                                        .border_1()
-                                        .border_color(rgb(p.warning))
-                                        .child(share),
-                                )
-                            })
-                            .child(div().flex_1())
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_xs()
-                                    .text_color(rgb(p.muted))
-                                    .child(node.metrics.join(" · ")),
-                            ),
-                    )
-                    .children(node.details.iter().map(|detail| {
-                        div()
-                            .pl(px(20.))
-                            .truncate()
-                            .font_family(mono.clone())
-                            .text_size(px(11.))
-                            .text_color(rgb(p.muted))
-                            .child(detail.clone())
-                    }))
-            }))
-            .into_any_element()
-    }
-
     fn render_results(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
-        if let Some(plan) = &self.plan {
-            return self.render_plan(plan, cx);
+        if let Some((panel, _)) = &self.plan {
+            return panel.clone().into_any_element();
         }
         match &self.rows {
             Some((result, _)) if result.columns.is_empty() => {

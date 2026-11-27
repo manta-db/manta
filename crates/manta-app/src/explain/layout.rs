@@ -19,9 +19,9 @@ pub const ZOOM_STEP: f32 = 0.1;
 /// A new plan wider than its viewport opens fitted, but never smaller than this.
 pub const AUTO_FIT_MIN: f32 = 0.6;
 
-/// Card horizontal padding (both sides) and the status dot's indent.
-const CARD_PAD_X: f32 = 20.;
-const DOT_INDENT: f32 = 13.;
+/// Everything around a card's text: horizontal padding (both sides), border (both sides), the
+/// status dot's indent, and a little slack so text that measures just right is not cut.
+pub const CARD_CHROME: f32 = 20. + 2. + 13. + 4.;
 /// Padding around the badge text.
 const BADGE_PAD: f32 = 16.;
 
@@ -43,24 +43,37 @@ fn chars(s: &str) -> f32 {
     s.chars().count() as f32
 }
 
-/// The width every card of `plan` gets: wide enough for the widest numbers line and
-/// operation line (subjects truncate instead), clamped to [`CARD_MIN_W`]..=[`CARD_MAX_W`].
+/// The width every card of `plan` gets, estimating text from average glyph widths; see
+/// [`card_width_with`].
 pub fn card_width(plan: &Plan, m: &TextMetrics) -> f32 {
+    card_width_with(plan, m.mono, &|s| chars(s) * m.op, &|s| chars(s) * m.badge)
+}
+
+/// The width every card of `plan` gets: wide enough for the widest numbers line (`mono`
+/// advance per char) and operation line (`op_width` of the bold operation plus the badge's
+/// `badge_width` and padding); subjects truncate instead. Clamped to
+/// [`CARD_MIN_W`]..=[`CARD_MAX_W`].
+pub fn card_width_with(
+    plan: &Plan,
+    mono: f32,
+    op_width: &dyn Fn(&str) -> f32,
+    badge_width: &dyn Fn(&str) -> f32,
+) -> f32 {
     let widest = plan
         .rows()
         .iter()
         .map(|row| {
             let lines = card_lines(row.node);
             let share = lines.share.as_deref().map_or(0., chars);
-            let mono = chars(&lines.numbers).max(chars(&lines.time) + share + 3.) * m.mono;
+            let numbers = chars(&lines.numbers).max(chars(&lines.time) + share + 3.) * mono;
             let badge = lines
                 .badge
                 .as_deref()
-                .map_or(0., |b| chars(b) * m.badge + BADGE_PAD);
-            mono.max(chars(&lines.op) * m.op + badge)
+                .map_or(0., |b| badge_width(b) + BADGE_PAD);
+            numbers.max(op_width(&lines.op) + badge)
         })
         .fold(0., f32::max);
-    (CARD_PAD_X + DOT_INDENT + widest).clamp(CARD_MIN_W, CARD_MAX_W)
+    (CARD_CHROME + widest).clamp(CARD_MIN_W, CARD_MAX_W)
 }
 
 /// A plan node placed in the diagram: its card's top-left corner and its parent's index.
@@ -246,7 +259,7 @@ mod tests {
             ..leaf("Hash Join")
         }]);
         // "254311.6..1873492.4 · 4,999,872 rows × 12 loops" is 47 chars.
-        assert!((card_width(&big, &m) - (20. + 13. + 47. * 6.3)).abs() < 1e-3);
+        assert!((card_width(&big, &m) - (CARD_CHROME + 47. * 6.3)).abs() < 1e-3);
         let long_subject = plan_of(vec![PlanNode {
             subject: Some("x".repeat(200)),
             ..leaf("X")
@@ -259,6 +272,15 @@ mod tests {
             ..leaf("Hash Join")
         }]);
         assert_eq!(card_width(&huge, &m), CARD_MAX_W);
+    }
+
+    #[test]
+    fn card_width_uses_measured_operation_text() {
+        // The view measures the bold operation with the real font: uppercase SQLite steps are
+        // wider than an average-width estimate.
+        let plan = plan_of(vec![leaf("USE TEMP B-TREE FOR GROUP BY")]);
+        let measured = card_width_with(&plan, 6.3, &|s| s.chars().count() as f32 * 9., &|_| 0.);
+        assert_eq!(measured, CARD_CHROME + 28. * 9.);
     }
 
     #[test]
