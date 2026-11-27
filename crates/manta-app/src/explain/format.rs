@@ -32,9 +32,9 @@ pub fn fmt_ms(v: f64) -> String {
     }
 }
 
-/// A 0..=1 share as a whole percent: `41%`.
+/// A 0..=1 share as a whole percent: `41%` (never above `100%`).
 pub fn fmt_share(w: f64) -> String {
-    format!("{:.0}%", (w * 100.).round())
+    format!("{:.0}%", (w.min(1.) * 100.).round())
 }
 
 /// The text of a diagram card, line by line.
@@ -59,6 +59,7 @@ pub fn card_lines(node: &PlanNode) -> CardLines {
         numbers.push(format!("{}..{}", fmt_cost(a), fmt_cost(b)));
     }
     match (node.actual_rows, node.est_rows) {
+        _ if node.never_executed() => numbers.push("never executed".into()),
         (Some(rows), _) => numbers.push(match node.loops.filter(|l| *l > 1.) {
             Some(loops) => format!("{} rows × {} loops", fmt_rows(rows), fmt_rows(loops)),
             None => format!("{} rows", fmt_rows(rows)),
@@ -73,12 +74,16 @@ pub fn card_lines(node: &PlanNode) -> CardLines {
         time: node
             .self_ms
             .or(node.total_ms)
+            .filter(|_| !node.never_executed())
             .map(fmt_ms)
             .unwrap_or_default(),
-        share: node.weight.map(|w| match node.self_ms {
-            Some(_) => fmt_share(w),
-            None => format!("cost {}", fmt_share(w)),
-        }),
+        share: node
+            .weight
+            .filter(|_| !node.never_executed())
+            .map(|w| match node.self_ms {
+                Some(_) => fmt_share(w),
+                None => format!("cost {}", fmt_share(w)),
+            }),
         badge: node.misestimate.map(|m| {
             format!(
                 "rows ×{:.0} {}",
@@ -172,6 +177,30 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(card_lines(&under).badge.as_deref(), Some("rows ×12 under"));
+    }
+
+    #[test]
+    fn card_lines_never_executed() {
+        let node = PlanNode {
+            op: "Index Scan".into(),
+            cost: Some((0.29, 8.45)),
+            est_rows: Some(1.),
+            actual_rows: Some(0.),
+            loops: Some(0.),
+            total_ms: Some(0.),
+            self_ms: Some(0.),
+            weight: Some(0.),
+            ..Default::default()
+        };
+        let lines = card_lines(&node);
+        assert_eq!(lines.numbers, "0.3..8.4 · never executed");
+        assert_eq!(lines.time, "");
+        assert_eq!(lines.share, None);
+    }
+
+    #[test]
+    fn shares_never_show_above_100() {
+        assert_eq!(fmt_share(10211.76), "100%");
     }
 
     #[test]

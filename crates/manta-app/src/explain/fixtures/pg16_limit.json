@@ -1,0 +1,27 @@
+[
+ {
+  "Plan": {
+   "Node Type": "Limit",
+   "Parallel Aware": false,
+   "Async Capable": false,
+   "Startup Cost": 0.0,
+   "Total Cost": 0.1,
+   "Plan Rows": 5,
+   "Plan Width": 49,
+   "Plans": [
+    {
+     "Node Type": "Seq Scan",
+     "Parent Relationship": "Outer",
+     "Parallel Aware": false,
+     "Async Capable": false,
+     "Relation Name": "big",
+     "Alias": "big",
+     "Startup Cost": 0.0,
+     "Total Cost": 30464.0,
+     "Plan Rows": 1500000,
+     "Plan Width": 49
+    }
+   ]
+  }
+ }
+]

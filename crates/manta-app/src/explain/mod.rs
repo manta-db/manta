@@ -49,6 +49,12 @@ pub struct PlanNode {
 }
 
 impl PlanNode {
+    /// Measured with zero loops: the database never ran it (the other side of a join was
+    /// empty, a subplan was not needed, a partition was pruned).
+    pub fn never_executed(&self) -> bool {
+        self.loops == Some(0.)
+    }
+
     /// `op subject`, or `op` alone.
     pub fn title(&self) -> String {
         match &self.subject {
@@ -70,7 +76,9 @@ pub struct Misestimate {
 pub const MISESTIMATE_FACTOR: f64 = 10.;
 
 fn flag_misestimates(node: &mut PlanNode) {
-    if let (Some(est), Some(actual)) = (node.est_rows, node.actual_rows) {
+    if let (Some(est), Some(actual), false) =
+        (node.est_rows, node.actual_rows, node.never_executed())
+    {
         let factor = est.max(actual) / est.min(actual).max(1.);
         node.misestimate = (factor >= MISESTIMATE_FACTOR).then_some(Misestimate {
             factor,
@@ -594,6 +602,92 @@ mod tests {
                 under: false
             })
         );
+    }
+
+    /// Real PostgreSQL 16 output, captured from `EXPLAIN (FORMAT JSON)` / `(ANALYZE, FORMAT
+    /// JSON)`: a LIMIT over a 1.5M-row table, a parallel GROUP BY, and a join whose inner side
+    /// never ran.
+    const PG16_LIMIT: &str = include_str!("fixtures/pg16_limit.json");
+    const PG16_GATHER: &str = include_str!("fixtures/pg16_gather.json");
+    const PG16_NEVER: &str = include_str!("fixtures/pg16_never.json");
+
+    fn all_nodes(plan: &Plan) -> Vec<&PlanNode> {
+        plan.rows().into_iter().map(|r| r.node).collect()
+    }
+
+    #[test]
+    fn limit_plan_shares_stay_within_the_whole() {
+        // The Limit's total cost (0.1) is a fraction of its child's (30464): shares must still
+        // add up to 100 %, the scan taking all of it.
+        let plan = parse_plan(EngineKind::Postgres, &pg_result(PG16_LIMIT)).unwrap();
+        let nodes = all_nodes(&plan);
+        let sum: f64 = nodes.iter().filter_map(|n| n.weight).sum();
+        assert!((sum - 1.0).abs() < 1e-9, "{sum}");
+        assert!(nodes.iter().all(|n| n.weight.unwrap() <= 1.0));
+        assert_eq!(nodes[1].op, "Seq Scan");
+        assert!((nodes[1].weight.unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn early_stopping_parent_caps_its_children() {
+        // A Merge Join stops once its small side runs out: its total cost (59.6) is far below
+        // its index scan's full-scan cost (54427.4). The scan cannot cost more than the join
+        // that drives it, so it does not take the whole plan.
+        const PG16_MERGE: &str = include_str!("fixtures/pg16_merge_join.json");
+        let plan = parse_plan(EngineKind::Postgres, &pg_result(PG16_MERGE)).unwrap();
+        let nodes = all_nodes(&plan);
+        let sum: f64 = nodes.iter().filter_map(|n| n.weight).sum();
+        assert!((sum - 1.0).abs() < 1e-9, "{sum}");
+        let index = nodes.iter().find(|n| n.op == "Index Scan").unwrap();
+        let w = index.weight.unwrap();
+        assert!(w < 0.9, "index scan share {w}");
+    }
+
+    #[test]
+    fn parallel_plan_counts_elapsed_time_not_process_time() {
+        // Under Gather Merge (2 workers + leader = 3 loops) each node's time is per process:
+        // elapsed time is Actual Total Time, not × loops.
+        let plan = parse_plan(EngineKind::Postgres, &pg_result(PG16_GATHER)).unwrap();
+        let nodes = all_nodes(&plan);
+        let ops: Vec<_> = nodes.iter().map(|n| n.op.as_str()).collect();
+        assert_eq!(
+            ops,
+            ["Aggregate", "Gather Merge", "Sort", "Aggregate", "Seq Scan"]
+        );
+        let scan = nodes[4];
+        assert_eq!(scan.loops, Some(3.0)); // shown as measured
+        assert!((scan.total_ms.unwrap() - 20.031).abs() < 1e-6);
+        let sum: f64 = nodes.iter().filter_map(|n| n.weight).sum();
+        assert!((sum - 1.0).abs() < 1e-9, "{sum}");
+        // The partial aggregate does most of the work: 53.245 - 20.031 of 56.729 ms.
+        let partial = nodes[3];
+        assert!((partial.self_ms.unwrap() - 33.214).abs() < 1e-6);
+        assert!((partial.weight.unwrap() - 33.214 / 56.729).abs() < 1e-6);
+    }
+
+    #[test]
+    fn nodes_that_never_ran_are_not_misestimates() {
+        let plan = parse_plan(EngineKind::Postgres, &pg_result(PG16_NEVER)).unwrap();
+        let index = all_nodes(&plan)
+            .into_iter()
+            .find(|n| n.op == "Index Scan")
+            .unwrap();
+        assert_eq!(index.loops, Some(0.0));
+        assert_eq!(index.misestimate, None);
+        assert!(index.never_executed());
+    }
+
+    #[test]
+    fn never_run_node_with_a_large_estimate_gets_no_badge() {
+        // Estimated 500 rows, never ran (0 loops, 0 rows): not a statistics problem.
+        let mut node = PlanNode {
+            est_rows: Some(500.),
+            actual_rows: Some(0.),
+            loops: Some(0.),
+            ..Default::default()
+        };
+        flag_misestimates(&mut node);
+        assert_eq!(node.misestimate, None);
     }
 
     #[test]

@@ -150,22 +150,49 @@ fn parse_postgres(text: &str) -> Result<Plan, String> {
         .get("Plan")
         .ok_or_else(|| "Unreadable PostgreSQL plan: no \"Plan\"".to_string())?;
     let analyzed = root.get("Actual Total Time").is_some();
-    // Measured time when analyzed, estimated cost otherwise.
-    let inclusive = |n: &Json| -> f64 {
+    /// Elapsed time of one node over all its loops, run by `processes` processes at once
+    /// (PostgreSQL reports a per-process average under Gather, with one loop per process).
+    fn elapsed_ms(n: &Json, processes: f64) -> Option<f64> {
+        let per_loop = num(n, "Actual Total Time")?;
+        Some(per_loop * num(n, "Actual Loops").unwrap_or(1.0) / processes)
+    }
+    /// Measured elapsed time when analyzed, estimated cost otherwise.
+    fn inclusive(n: &Json, analyzed: bool, processes: f64) -> f64 {
         if analyzed {
-            num(n, "Actual Total Time").unwrap_or(0.0) * num(n, "Actual Loops").unwrap_or(1.0)
+            elapsed_ms(n, processes).unwrap_or(0.0)
         } else {
             num(n, "Total Cost").unwrap_or(0.0)
         }
-    };
-    let total = inclusive(root);
-    fn build(n: &Json, total: f64, inclusive: &dyn Fn(&Json) -> f64) -> PlanNode {
+    }
+    /// `processes`: how many processes run `n` (1 outside a Gather). `cap`: the parent's
+    /// effective time or cost — a parent that stops early (Limit, Merge Join, Nested Loop
+    /// with an empty side) never lets a child cost more than itself. A node's own part is
+    /// stored in `weight` here and normalised once the whole tree is built.
+    fn build(n: &Json, analyzed: bool, processes: f64, cap: f64) -> PlanNode {
         let children: Vec<&Json> = n
             .get("Plans")
             .and_then(Json::as_array)
             .map(|a| a.iter().collect())
             .unwrap_or_default();
-        let own = (inclusive(n) - children.iter().map(|c| inclusive(c)).sum::<f64>()).max(0.0);
+        let gather = matches!(
+            n.get("Node Type").and_then(Json::as_str),
+            Some("Gather" | "Gather Merge")
+        );
+        let child_processes = if gather {
+            num(n, "Workers Launched")
+                .or(num(n, "Workers Planned"))
+                .unwrap_or(0.0)
+                + 1.0
+        } else {
+            processes
+        };
+        let effective = inclusive(n, analyzed, processes).min(cap);
+        let own = (effective
+            - children
+                .iter()
+                .map(|c| inclusive(c, analyzed, child_processes).min(effective))
+                .sum::<f64>())
+        .max(0.0);
         let s = |key: &str| n.get(key).and_then(Json::as_str);
         let mut subject = match (s("Join Type"), s("Relation Name"), s("Index Name")) {
             (Some(join), ..) => Some(join.to_lowercase()),
@@ -189,7 +216,7 @@ fn parse_postgres(text: &str) -> Result<Plan, String> {
             });
         }
         let loops = num(n, "Actual Loops");
-        let total_ms = num(n, "Actual Total Time").map(|t| t * loops.unwrap_or(1.0));
+        let total_ms = elapsed_ms(n, processes);
         let mut details = Vec::new();
         for key in [
             "Index Cond",
@@ -220,13 +247,13 @@ fn parse_postgres(text: &str) -> Result<Plan, String> {
             actual_rows: num(n, "Actual Rows"),
             loops,
             total_ms,
-            self_ms: total_ms.map(|_| own),
+            self_ms: analyzed.then_some(own),
             metrics: leftover_fields(n),
             details,
-            weight: (total > 0.0).then(|| own / total),
+            weight: Some(own),
             children: children
                 .into_iter()
-                .map(|c| build(c, total, inclusive))
+                .map(|c| build(c, analyzed, child_processes, effective))
                 .collect(),
             ..Default::default()
         }
@@ -235,8 +262,22 @@ fn parse_postgres(text: &str) -> Result<Plan, String> {
         (Some(p), Some(e)) => Some(format!("Planning {p:.3} ms · Execution {e:.3} ms")),
         _ => None,
     };
+    let mut root = build(root, analyzed, 1.0, f64::INFINITY);
+    // Shares of the sum of every node's own part, so they add up to 100 % even when a parent
+    // stops early (a Limit's cost is a fraction of its child's).
+    fn own_sum(n: &PlanNode) -> f64 {
+        n.weight.unwrap_or(0.0) + n.children.iter().map(own_sum).sum::<f64>()
+    }
+    fn normalise(n: &mut PlanNode, sum: f64) {
+        n.weight = n.weight.filter(|_| sum > 0.0).map(|own| own / sum);
+        for child in &mut n.children {
+            normalise(child, sum);
+        }
+    }
+    let sum = own_sum(&root);
+    normalise(&mut root, sum);
     Ok(Plan {
-        roots: vec![build(root, total, &inclusive)],
+        roots: vec![root],
         summary,
         ..Default::default()
     })

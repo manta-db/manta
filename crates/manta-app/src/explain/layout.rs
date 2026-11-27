@@ -153,6 +153,40 @@ pub fn fit_zoom(content: (f32, f32), viewport: (f32, f32)) -> f32 {
     fit.clamp(ZOOM_MIN, 1.)
 }
 
+/// Pointer movement (px) below which a press and release count as a click, not a drag.
+pub const CLICK_SLOP: f32 = 4.;
+
+/// Whether a press at `down` released at `up` is a click (the pointer barely moved).
+pub fn is_click(down: (f32, f32), up: (f32, f32)) -> bool {
+    (up.0 - down.0).hypot(up.1 - down.1) < CLICK_SLOP
+}
+
+/// A wheel event's vertical movement: whole notches from a mouse wheel, pixels from a touchpad.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WheelDelta {
+    Lines(f32),
+    Pixels(f32),
+}
+
+/// Touchpad pixels per zoom step.
+pub const PIXELS_PER_ZOOM_STEP: f32 = 50.;
+
+/// Zoom steps for one Ctrl+wheel event, given the pixels left over from earlier events: a
+/// notch is one step; touchpad pixels add up, one step per [`PIXELS_PER_ZOOM_STEP`]. Returns
+/// the steps (positive zooms in) and the pixels to carry to the next event.
+pub fn wheel_zoom_steps(carried: f32, delta: WheelDelta) -> (i32, f32) {
+    match delta {
+        WheelDelta::Lines(lines) if lines > 0. => (1, 0.),
+        WheelDelta::Lines(lines) if lines < 0. => (-1, 0.),
+        WheelDelta::Lines(_) => (0, carried),
+        WheelDelta::Pixels(px) => {
+            let total = carried + px;
+            let steps = (total / PIXELS_PER_ZOOM_STEP).trunc();
+            (steps as i32, total - steps * PIXELS_PER_ZOOM_STEP)
+        }
+    }
+}
+
 /// `zoom + delta`, rounded to a tenth and kept within [`ZOOM_MIN`]..=[`ZOOM_MAX`].
 pub fn step_zoom(zoom: f32, delta: f32) -> f32 {
     (((zoom + delta) * 10.).round() / 10.).clamp(ZOOM_MIN, ZOOM_MAX)
@@ -281,6 +315,24 @@ mod tests {
         let plan = plan_of(vec![leaf("USE TEMP B-TREE FOR GROUP BY")]);
         let measured = card_width_with(&plan, 6.3, &|s| s.chars().count() as f32 * 9., &|_| 0.);
         assert_eq!(measured, CARD_CHROME + 28. * 9.);
+    }
+
+    #[test]
+    fn wheel_zoom_steps_per_notch_or_per_50_pixels() {
+        // A mouse wheel notch (line delta) is one step.
+        assert_eq!(wheel_zoom_steps(0., WheelDelta::Lines(1.)), (1, 0.));
+        assert_eq!(wheel_zoom_steps(0., WheelDelta::Lines(-1.)), (-1, 0.));
+        // A touchpad sends many small pixel deltas: they add up, one step per 50 px.
+        assert_eq!(wheel_zoom_steps(0., WheelDelta::Pixels(12.)), (0, 12.));
+        assert_eq!(wheel_zoom_steps(40., WheelDelta::Pixels(12.)), (1, 2.));
+        assert_eq!(wheel_zoom_steps(-45., WheelDelta::Pixels(-110.)), (-3, -5.));
+    }
+
+    #[test]
+    fn a_press_is_a_click_only_if_the_pointer_barely_moved() {
+        assert!(is_click((100., 100.), (102., 101.)));
+        assert!(!is_click((100., 100.), (100., 105.)));
+        assert!(!is_click((100., 100.), (140., 100.)));
     }
 
     #[test]
