@@ -11,10 +11,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::state::TabId;
 use manta_app::ui::components::{access_pill, engine_badge, env_dot};
-use manta_app::ui::theme_runtime::{mono_font, palette};
-use manta_app::ui::tokens::Palette;
+use manta_app::ui::theme_runtime::{mono_font, palette, terminal_font};
+use manta_app::ui::tokens::{LIGHT, Palette};
 use manta_core::agent::AgentKind;
 use manta_core::connection::{AccessMode, EngineKind, EnvTag, WorktreeKey};
+use manta_terminal::colors::{TERMINAL_DARK, TERMINAL_LIGHT};
 use manta_terminal::view::TerminalView;
 
 /// What the status strip shows; fixed at launch, like the token's scope.
@@ -46,6 +47,17 @@ pub struct AgentTab {
     pub exit: Option<Option<i32>>,
     /// Watches the terminal for the agent's exit.
     pub _exit_watch: Subscription,
+}
+
+/// Gives `terminal` the palette of the active theme and the terminal font. Call when the
+/// terminal is created and whenever the theme changes.
+pub fn style_terminal(terminal: &Entity<TerminalView>, cx: &mut App) {
+    let light = palette(cx).terminal_bg == LIGHT.terminal_bg;
+    let font = terminal_font(cx);
+    terminal.update(cx, |view, cx| {
+        view.set_palette(if light { TERMINAL_LIGHT } else { TERMINAL_DARK }, cx);
+        view.set_font_family(font, cx);
+    });
 }
 
 impl AgentTab {

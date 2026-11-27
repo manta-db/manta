@@ -43,7 +43,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
 
 use crate::Services;
-use crate::views::agent_tab::{AgentStatus, AgentTab};
+use crate::views::agent_tab::{AgentStatus, AgentTab, style_terminal};
 use crate::views::approval_drawer::{ApprovalCard, CardMeta, DismissCard};
 use crate::views::command_palette::{self, PaletteState};
 use crate::views::connection_form::{ConnectionFormView, FormEvent};
@@ -115,6 +115,12 @@ impl Shell {
         let palette = PaletteState::new(window, cx);
         let focus = cx.focus_handle();
         let watches = vec![
+            // Agent terminals follow the theme, including OS-driven changes under System.
+            cx.observe_global::<ActiveTheme>(|shell, cx| {
+                for agent in shell.agents.values() {
+                    style_terminal(&agent.terminal, cx);
+                }
+            }),
             // Re-filter the "+" menu as its search text changes; the highlight restarts at
             // the first entry.
             cx.subscribe(&plus_menu.search, |shell, _, event: &InputEvent, cx| {
@@ -711,6 +717,7 @@ impl Shell {
             }
         };
         let terminal = cx.new(|cx| TerminalView::new(session, cx));
+        style_terminal(&terminal, cx);
         let session_id = request.agent_session_id.clone();
         let exit_watch = {
             let session_id = session_id.clone();

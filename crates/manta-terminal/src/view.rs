@@ -14,12 +14,13 @@ use std::ops::Range;
 use alacritty_terminal::term::TermMode;
 use gpui_kit::*;
 
-use crate::colors::{CURSOR, DEFAULT_BG, DEFAULT_FG};
+use crate::colors::{TERMINAL_DARK, TerminalPalette};
 use crate::pty::{PtyEvent, PtySession, TerminalCell, TerminalSnapshot};
 
 /// A concrete family: the generic "monospace" does not resolve under GPUI on Linux.
 const FONT_FAMILY: &str = "DejaVu Sans Mono";
 const FONT_FALLBACKS: &[&str] = &[
+    FONT_FAMILY,
     "Ubuntu Mono",
     "Liberation Mono",
     "Noto Sans Mono",
@@ -34,9 +35,9 @@ fn color(c: [u8; 3]) -> Hsla {
     rgb(u32::from_be_bytes([0, c[0], c[1], c[2]])).into()
 }
 
-fn terminal_font(bold: bool, italic: bool) -> Font {
+fn terminal_font(family: &SharedString, bold: bool, italic: bool) -> Font {
     Font {
-        family: FONT_FAMILY.into(),
+        family: family.clone(),
         features: FontFeatures::default(),
         fallbacks: Some(FontFallbacks::from_fonts(
             FONT_FALLBACKS.iter().map(|f| f.to_string()).collect(),
@@ -54,10 +55,17 @@ fn terminal_font(bold: bool, italic: bool) -> Font {
     }
 }
 
-fn text_run(len: usize, fg: [u8; 3], bold: bool, italic: bool, underline: bool) -> TextRun {
+fn text_run(
+    family: &SharedString,
+    len: usize,
+    fg: [u8; 3],
+    bold: bool,
+    italic: bool,
+    underline: bool,
+) -> TextRun {
     TextRun {
         len,
-        font: terminal_font(bold, italic),
+        font: terminal_font(family, bold, italic),
         color: color(fg),
         background_color: None,
         underline: underline.then(|| UnderlineStyle {
@@ -72,6 +80,8 @@ fn text_run(len: usize, fg: [u8; 3], bold: bool, italic: bool, underline: bool) 
 /// Embedded terminal bound to one [`PtySession`]. Dropping the view drops (kills) the session.
 pub struct TerminalView {
     session: PtySession,
+    palette: TerminalPalette,
+    font_family: SharedString,
     focus: FocusHandle,
     /// IME preedit (composition in progress): drawn at the cursor, not sent to the PTY.
     marked: Option<String>,
@@ -110,6 +120,8 @@ impl TerminalView {
         Self {
             grid: (snapshot.cols, snapshot.rows),
             session,
+            palette: TERMINAL_DARK,
+            font_family: FONT_FAMILY.into(),
             focus: cx.focus_handle(),
             marked: None,
             cell: None,
@@ -119,6 +131,23 @@ impl TerminalView {
             scroll_remainder: px(0.),
             exit: None,
             _events: task,
+        }
+    }
+
+    /// Colors for the default fg/bg, the ANSI palette and the cursor (follows the app theme).
+    pub fn set_palette(&mut self, palette: TerminalPalette, cx: &mut Context<Self>) {
+        self.palette = palette;
+        self.session.set_palette(palette);
+        cx.notify();
+    }
+
+    /// Font family of the grid (a family GPUI can resolve; `DejaVu Sans Mono` until set). The
+    /// cell width is measured again from it on the next paint.
+    pub fn set_font_family(&mut self, family: SharedString, cx: &mut Context<Self>) {
+        if self.font_family != family {
+            self.font_family = family;
+            self.cell = None;
+            cx.notify();
         }
     }
 
@@ -144,7 +173,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> Size<Pixels> {
         let cell = *self.cell.get_or_insert_with(|| {
-            let run = text_run(1, DEFAULT_FG, false, false, false);
+            let run = text_run(&self.font_family, 1, self.palette.fg, false, false, false);
             let width = window
                 .text_system()
                 .shape_line("M".into(), px(FONT_SIZE), &[run], None)
@@ -422,6 +451,11 @@ impl Render for TerminalView {
         let marked = self.marked.clone();
         let focused = self.focus.is_focused(window);
         let input_focus = self.focus.clone();
+        let style = GridStyle {
+            palette: self.palette,
+            family: self.font_family.clone(),
+            focused,
+        };
         let layout_entity = cx.entity();
         let input_entity = cx.entity();
 
@@ -431,7 +465,7 @@ impl Render for TerminalView {
             .track_focus(&self.focus)
             .size_full()
             .p(px(PADDING))
-            .bg(color(DEFAULT_BG))
+            .bg(color(self.palette.bg))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if this.key_down(event, cx) {
                     cx.stop_propagation();
@@ -476,9 +510,9 @@ impl Render for TerminalView {
                         paint_grid(
                             bounds.origin,
                             cell,
+                            &style,
                             &snapshot,
                             marked.as_deref(),
-                            focused,
                             window,
                             cx,
                         );
@@ -553,15 +587,28 @@ fn row_segments(line: &[TerminalCell], fg_at: impl Fn(usize) -> [u8; 3]) -> Vec<
     segments
 }
 
+/// Colors, font and focus state the grid is painted with.
+struct GridStyle {
+    palette: TerminalPalette,
+    family: SharedString,
+    focused: bool,
+}
+
 fn paint_grid(
     origin: Point<Pixels>,
     cell: Size<Pixels>,
+    style: &GridStyle,
     snapshot: &TerminalSnapshot,
     marked: Option<&str>,
-    focused: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
+    let GridStyle {
+        palette,
+        family,
+        focused,
+    } = style;
+    let focused = *focused;
     let font_size = px(FONT_SIZE);
     let at = |row: usize, col: usize| {
         point(
@@ -579,7 +626,7 @@ fn paint_grid(
             while col < line.len() && line[col].bg == bg {
                 col += 1;
             }
-            if bg != DEFAULT_BG {
+            if bg != palette.bg {
                 let width = cell.width * (col - start) as f32;
                 window.paint_quad(fill(
                     Bounds::new(at(row, start), size(width, cell.height)),
@@ -600,9 +647,13 @@ fn paint_grid(
             size(cell.width * if wide { 2. } else { 1. }, cell.height),
         );
         if focused {
-            window.paint_quad(fill(bounds, color(CURSOR)));
+            window.paint_quad(fill(bounds, color(palette.cursor)));
         } else {
-            window.paint_quad(outline(bounds, color(CURSOR), BorderStyle::default()));
+            window.paint_quad(outline(
+                bounds,
+                color(palette.cursor),
+                BorderStyle::default(),
+            ));
         }
     }
 
@@ -610,7 +661,7 @@ fn paint_grid(
     for (row, line) in snapshot.lines.iter().enumerate() {
         let fg_at = |col: usize| {
             if block_cursor && row == cursor_row && col == cursor_col {
-                DEFAULT_BG
+                palette.bg
             } else {
                 line[col].fg
             }
@@ -618,6 +669,7 @@ fn paint_grid(
         for segment in row_segments(line, fg_at) {
             let len = segment.text.len();
             let run = text_run(
+                family,
                 len,
                 segment.fg,
                 segment.bold,
@@ -645,7 +697,7 @@ fn paint_grid(
 
     // IME preedit: underlined at the cursor, over a background patch hiding the cells below.
     if let Some(text) = marked {
-        let run = text_run(text.len(), DEFAULT_FG, false, false, true);
+        let run = text_run(family, text.len(), palette.fg, false, false, true);
         let shaped =
             window
                 .text_system()
@@ -653,7 +705,7 @@ fn paint_grid(
         let origin = at(cursor_row, cursor_col);
         window.paint_quad(fill(
             Bounds::new(origin, size(shaped.width(), cell.height)),
-            color(DEFAULT_BG),
+            color(palette.bg),
         ));
         let _ = shaped.paint(origin, cell.height, TextAlign::Left, None, window, cx);
     }

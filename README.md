@@ -37,3 +37,12 @@ a warning and agents cannot reach the database.
   `cargo build -p manta-drivers --no-default-features --features sqlcipher,postgres,mysql`.
   The app uses `manta-drivers` with its default features, so an SQLCipher build of the app means
   changing that dependency in `crates/manta-app/Cargo.toml`.
+
+## Trademarks and licences
+
+- PostgreSQL, SQLite, MariaDB, MySQL, Claude and Codex are trademarks of their respective
+  owners. Manta is not affiliated with or endorsed by them.
+- The bundled PostgreSQL and MariaDB logos (`crates/manta-app/assets/brand`) are used unmodified,
+  only to identify the database engines; see the `NOTICE.md` there.
+- The embedded fonts Inter and JetBrains Mono are licensed under the SIL Open Font License 1.1;
+  the licence texts are next to them in `crates/manta-app/assets/fonts`.

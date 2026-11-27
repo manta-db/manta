@@ -59,6 +59,19 @@ pub fn mono_font(cx: &App) -> SharedString {
     Theme::global(cx).mono_font_family.clone()
 }
 
+/// The family of the embedded agent terminal: JetBrains Mono when the embedded fonts
+/// registered, else DejaVu Sans Mono (the terminal's own default).
+pub fn terminal_font(cx: &App) -> SharedString {
+    if cx
+        .try_global::<ThemeSettings>()
+        .is_some_and(|s| s.embedded_fonts)
+    {
+        "JetBrains Mono".into()
+    } else {
+        "DejaVu Sans Mono".into()
+    }
+}
+
 /// `0xRRGGBB` at `alpha` (0..=1).
 pub fn with_alpha(color: u32, alpha: f32) -> Rgba {
     Rgba {

@@ -26,7 +26,7 @@ use manta_core::{MantaError, Result};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::colors;
+use crate::colors::{self, TERMINAL_DARK, TerminalPalette};
 
 /// Window over which output notifications are merged into one `Dirty` event.
 const COALESCE: Duration = Duration::from_millis(4);
@@ -95,13 +95,15 @@ impl Dimensions for GridSize {
 
 /// Collects replies the terminal must send back to the program (cursor position reports,
 /// device attributes, color queries); the reader thread writes them once the lock is released.
-struct Replies(mpsc::Sender<String>);
+struct Replies(mpsc::Sender<String>, Arc<Mutex<TerminalPalette>>);
 
 impl EventListener for Replies {
     fn send_event(&self, event: Event) {
         let reply = match event {
             Event::PtyWrite(text) => text,
-            Event::ColorRequest(index, format) => format(colors::query_default(index)),
+            Event::ColorRequest(index, format) => {
+                format(colors::query_default(index, &lock(&self.1)))
+            }
             _ => return,
         };
         let _ = self.0.send(reply);
@@ -129,6 +131,7 @@ fn pty_err(e: impl std::fmt::Display) -> MantaError {
 /// Dropping the session sends SIGHUP (escalating to SIGKILL after 250 ms on unix) and reaps the
 /// child, so no zombie is left behind.
 pub struct PtySession {
+    palette: Arc<Mutex<TerminalPalette>>,
     term: Arc<Mutex<Term<Replies>>>,
     writer: SharedWriter,
     master: Mutex<Box<dyn MasterPty + Send>>,
@@ -185,10 +188,11 @@ impl PtySession {
             cols: cols as usize,
             rows: rows as usize,
         };
+        let palette = Arc::new(Mutex::new(TERMINAL_DARK));
         let term = Arc::new(Mutex::new(Term::new(
             Config::default(),
             &size,
-            Replies(reply_tx),
+            Replies(reply_tx, palette.clone()),
         )));
 
         let (signal_tx, signal_rx) = mpsc::channel();
@@ -225,6 +229,7 @@ impl PtySession {
         };
 
         Ok(Self {
+            palette,
             term,
             writer,
             master: Mutex::new(pair.master),
@@ -264,6 +269,12 @@ impl PtySession {
         Ok(())
     }
 
+    /// Colors used for the default fg/bg and the ANSI palette from now on (snapshots and
+    /// color queries). Dark until set.
+    pub fn set_palette(&self, palette: TerminalPalette) {
+        *lock(&self.palette) = palette;
+    }
+
     /// Copies the visible screen. Holds the `Term` lock only for the copy; cheap enough per frame.
     pub fn snapshot(&self) -> TerminalSnapshot {
         let term = lock(&self.term);
@@ -271,6 +282,7 @@ impl PtySession {
         let (rows, cols) = (grid.screen_lines(), grid.columns());
         let offset = grid.display_offset() as i32;
         let term_colors = term.colors();
+        let palette = *lock(&self.palette);
         let selection = term.selection.as_ref().and_then(|s| s.to_range(&term));
 
         let lines = (0..rows)
@@ -280,8 +292,8 @@ impl PtySession {
                     .map(|col| {
                         let cell = &grid[line][Column(col)];
                         let flags = cell.flags;
-                        let mut fg = colors::resolve(cell.fg, term_colors);
-                        let mut bg = colors::resolve(cell.bg, term_colors);
+                        let mut fg = colors::resolve(cell.fg, term_colors, &palette);
+                        let mut bg = colors::resolve(cell.bg, term_colors, &palette);
                         if flags.contains(Flags::DIM) {
                             fg = colors::dim(fg);
                         }
