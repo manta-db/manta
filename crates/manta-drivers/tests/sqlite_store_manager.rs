@@ -765,6 +765,7 @@ mod secret_edit {
         let mut cfg = pg_key_auth();
         cfg.ssh.as_mut().unwrap().private_key_path = None;
         cfg.tls.enabled = true;
+        cfg.tls.client_cert_path = Some(PathBuf::from("/cert.pem"));
         let saved = store
             .save(
                 cfg,
@@ -800,6 +801,33 @@ mod secret_edit {
         let mut tls_off = ssh_off;
         tls_off.tls.enabled = false;
         store.update(tls_off, SecretEdits::default()).unwrap();
+        let got = store.resolve_secrets(&saved.id).unwrap();
+        assert_eq!(got.tls_client_key_pem, None);
+        assert_eq!(got.password.as_deref(), Some("pw"));
+    }
+
+    #[test]
+    fn tls_client_key_dropped_without_client_cert() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        let mut cfg = pg_key_auth();
+        cfg.tls.enabled = true;
+        cfg.tls.client_cert_path = Some(PathBuf::from("/cert.pem"));
+        let saved = store
+            .save(
+                cfg,
+                ResolvedSecrets {
+                    password: Some("pw".into()),
+                    tls_client_key_pem: Some("pem".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // mTLS -> CA-only TLS: the client key no longer applies.
+        let mut ca_only = saved.clone();
+        ca_only.tls.client_cert_path = None;
+        store.update(ca_only, SecretEdits::default()).unwrap();
         let got = store.resolve_secrets(&saved.id).unwrap();
         assert_eq!(got.tls_client_key_pem, None);
         assert_eq!(got.password.as_deref(), Some("pw"));

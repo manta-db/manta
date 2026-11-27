@@ -185,7 +185,8 @@ impl SecretEdits {
     }
 }
 
-/// Drops the secrets that do not apply to `cfg` (inactive SSH/TLS sections, engine-irrelevant ones).
+/// Drops the secrets that do not apply to `cfg` (inactive SSH/TLS sections, a TLS client key
+/// without a client cert, engine-irrelevant ones).
 pub fn applicable_secrets(cfg: &ConnectionConfig, s: ResolvedSecrets) -> ResolvedSecrets {
     let mut out = ResolvedSecrets::default();
     if matches!(cfg.engine, EngineKind::Sqlite | EngineKind::DuckDb) {
@@ -200,7 +201,7 @@ pub fn applicable_secrets(cfg: &ConnectionConfig, s: ResolvedSecrets) -> Resolve
             out.ssh_password = s.ssh_password;
         }
     }
-    if cfg.tls.enabled {
+    if cfg.tls.enabled && cfg.tls.client_cert_path.is_some() {
         out.tls_client_key_pem = s.tls_client_key_pem;
     }
     out
