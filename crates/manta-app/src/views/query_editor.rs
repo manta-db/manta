@@ -1018,7 +1018,7 @@ impl QueryView {
                                 .truncate()
                                 .text_size(px(12. * z))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(node.title.clone()),
+                                .child(node.title()),
                         )
                         .when_some(share, |d, share| {
                             d.child(
@@ -1149,7 +1149,7 @@ impl QueryView {
                                     .truncate()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .when(row.hottest, |d| d.text_color(rgb(p.warning)))
-                                    .child(node.title.clone()),
+                                    .child(node.title()),
                             )
                             .when_some(share, |d, share| {
                                 d.child(

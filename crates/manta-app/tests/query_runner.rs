@@ -163,7 +163,7 @@ async fn explain_reads_a_real_plan() {
     )
     .await
     .unwrap();
-    let titles: Vec<String> = plan.rows().iter().map(|r| r.node.title.clone()).collect();
+    let titles: Vec<String> = plan.rows().iter().map(|r| r.node.title()).collect();
     assert!(titles.iter().any(|t| t.starts_with("SCAN")), "{titles:?}");
     assert!(titles.iter().any(|t| t.starts_with("SEARCH")), "{titles:?}");
 
@@ -192,7 +192,7 @@ async fn typed_explain_reads_as_a_plan() {
         .await
         .unwrap();
     let plan = parse_plan(EngineKind::Sqlite, &run.result).unwrap();
-    assert!(plan.rows().iter().any(|r| r.node.title.starts_with("SCAN")));
+    assert!(plan.rows().iter().any(|r| r.node.op == "SCAN"));
 
     let (statement, analyze) = strip_explain(typed).unwrap();
     assert!(!analyze);
@@ -206,5 +206,5 @@ async fn typed_explain_reads_as_a_plan() {
     )
     .await
     .unwrap();
-    assert!(plan.rows().iter().any(|r| r.node.title.starts_with("SCAN")));
+    assert!(plan.rows().iter().any(|r| r.node.op == "SCAN"));
 }

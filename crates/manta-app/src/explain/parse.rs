@@ -76,8 +76,58 @@ fn fmt_num(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e15 {
         format!("{v:.0}")
     } else {
-        format!("{v:.2}")
+        format!("{v}")
     }
+}
+
+/// PostgreSQL node fields shown elsewhere on the card or in the conditions.
+const MODELLED: &[&str] = &[
+    "Node Type",
+    "Join Type",
+    "Relation Name",
+    "Alias",
+    "Index Name",
+    "Subplan Name",
+    "CTE Name",
+    "Function Name",
+    "Startup Cost",
+    "Total Cost",
+    "Plan Rows",
+    "Actual Startup Time",
+    "Actual Total Time",
+    "Actual Rows",
+    "Actual Loops",
+    "Index Cond",
+    "Recheck Cond",
+    "Filter",
+    "Join Filter",
+    "Hash Cond",
+    "Merge Cond",
+    "Sort Key",
+    "Group Key",
+    "Rows Removed by Filter",
+    "Plans",
+];
+
+/// Every field of a PostgreSQL node not in [`MODELLED`], as `Key: value`, sorted by key.
+fn leftover_fields(n: &Json) -> Vec<String> {
+    fn value(v: &Json) -> String {
+        match v {
+            Json::String(s) => s.clone(),
+            Json::Number(_) => fmt_num(v.as_f64().unwrap_or_default()),
+            Json::Array(items) => items.iter().map(value).collect::<Vec<_>>().join(", "),
+            other => other.to_string(),
+        }
+    }
+    let mut out: Vec<(&String, String)> = n
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| !MODELLED.contains(&k.as_str()))
+        .map(|(k, v)| (k, value(v)))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(b.0));
+    out.into_iter().map(|(k, v)| format!("{k}: {v}")).collect()
 }
 
 fn parse_postgres(text: &str) -> Result<Plan, String> {
@@ -105,37 +155,29 @@ fn parse_postgres(text: &str) -> Result<Plan, String> {
             .unwrap_or_default();
         let own = (inclusive(n) - children.iter().map(|c| inclusive(c)).sum::<f64>()).max(0.0);
         let s = |key: &str| n.get(key).and_then(Json::as_str);
-        let mut title = s("Node Type").unwrap_or("?").to_string();
-        if let Some(join) = s("Join Type").filter(|j| *j != "Inner") {
-            title.push_str(&format!(" ({join})"));
-        }
-        if let Some(index) = s("Index Name") {
-            title.push_str(&format!(" using {index}"));
-        }
-        if let Some(rel) = s("Relation Name") {
-            title.push_str(&format!(" on {rel}"));
-            if let Some(alias) = s("Alias").filter(|a| *a != rel) {
-                title.push_str(&format!(" {alias}"));
+        let mut subject = match (s("Join Type"), s("Relation Name"), s("Index Name")) {
+            (Some(join), ..) => Some(join.to_lowercase()),
+            (None, Some(rel), index) => {
+                let mut subject = rel.to_string();
+                if let Some(alias) = s("Alias").filter(|a| *a != rel) {
+                    subject.push_str(&format!(" {alias}"));
+                }
+                if let Some(index) = index {
+                    subject.push_str(&format!(" · {index}"));
+                }
+                Some(subject)
             }
-        }
-        let mut metrics = Vec::new();
-        if let (Some(a), Some(b)) = (num(n, "Startup Cost"), num(n, "Total Cost")) {
-            metrics.push(format!("cost {a:.2}..{b:.2}"));
-        }
-        if let Some(rows) = num(n, "Plan Rows") {
-            metrics.push(format!("est. rows {}", fmt_num(rows)));
-        }
-        if let (Some(a), Some(b)) = (num(n, "Actual Startup Time"), num(n, "Actual Total Time")) {
-            metrics.push(format!("actual {a:.3}..{b:.3} ms"));
-        }
-        if let Some(rows) = num(n, "Actual Rows") {
-            let loops = num(n, "Actual Loops").unwrap_or(1.0);
-            metrics.push(if loops > 1.0 {
-                format!("rows {} × {} loops", fmt_num(rows), fmt_num(loops))
-            } else {
-                format!("rows {}", fmt_num(rows))
+            (None, None, Some(index)) => Some(index.to_string()),
+            (None, None, None) => s("CTE Name").or(s("Function Name")).map(str::to_string),
+        };
+        if let Some(subplan) = s("Subplan Name") {
+            subject = Some(match subject {
+                Some(rest) => format!("{subplan} · {rest}"),
+                None => subplan.to_string(),
             });
         }
+        let loops = num(n, "Actual Loops");
+        let total_ms = num(n, "Actual Total Time").map(|t| t * loops.unwrap_or(1.0));
         let mut details = Vec::new();
         for key in [
             "Index Cond",
@@ -159,8 +201,15 @@ fn parse_postgres(text: &str) -> Result<Plan, String> {
             details.push(format!("Rows removed by filter: {}", fmt_num(removed)));
         }
         PlanNode {
-            title,
-            metrics,
+            op: s("Node Type").unwrap_or("?").to_string(),
+            subject,
+            cost: num(n, "Startup Cost").zip(num(n, "Total Cost")),
+            est_rows: num(n, "Plan Rows"),
+            actual_rows: num(n, "Actual Rows"),
+            loops,
+            total_ms,
+            self_ms: total_ms.map(|_| own),
+            metrics: leftover_fields(n),
             details,
             weight: (total > 0.0).then(|| own / total),
             children: children
@@ -208,18 +257,23 @@ fn parse_mysql_tree(text: &str) -> Result<Plan, String> {
         let depth = indent / 4;
         close(&mut stack, &mut roots, depth);
         let rest = rest.trim();
-        let (title, metrics) = match rest.find("  (") {
-            Some(i) => (&rest[..i], parenthesized(&rest[i..])),
+        let (title, groups) = match rest.find("  (") {
+            Some(i) => (rest[..i].trim(), parenthesized(&rest[i..])),
             None => (rest, Vec::new()),
         };
-        stack.push((
-            depth,
-            PlanNode {
-                title: title.trim().to_string(),
-                metrics,
-                ..Default::default()
-            },
-        ));
+        let (op, subject) = match title.split_once(" on ") {
+            Some((op, subject)) => (op.to_string(), Some(subject.to_string())),
+            None => (title.to_string(), None),
+        };
+        let mut node = PlanNode {
+            op,
+            subject,
+            ..Default::default()
+        };
+        for group in groups {
+            mysql_group(&mut node, &group);
+        }
+        stack.push((depth, node));
     }
     close(&mut stack, &mut roots, 0);
     if roots.is_empty() {
@@ -229,6 +283,38 @@ fn parse_mysql_tree(text: &str) -> Result<Plan, String> {
         roots,
         ..Default::default()
     })
+}
+
+/// Folds one parenthesised MySQL group into `node`: `cost=… rows=N` gives the estimate (the
+/// cost text stays a metric), `actual time=a..b rows=r loops=l` the measurements; anything
+/// else is kept as a metric.
+fn mysql_group(node: &mut PlanNode, group: &str) {
+    let field = |name: &str| {
+        group
+            .split_whitespace()
+            .find_map(|t| t.strip_prefix(name))
+            .map(str::to_string)
+    };
+    if let Some(timing) = group.strip_prefix("actual time=") {
+        let loops = field("loops=").and_then(|l| l.parse::<f64>().ok());
+        let end = timing
+            .split_whitespace()
+            .next()
+            .and_then(|t| t.split("..").nth(1))
+            .and_then(|t| t.parse::<f64>().ok());
+        node.actual_rows = field("rows=").and_then(|r| r.parse().ok());
+        node.loops = loops;
+        node.total_ms = end.map(|e| e * loops.unwrap_or(1.0));
+    } else if group.starts_with("cost=") {
+        node.est_rows = field("rows=").and_then(|r| r.parse().ok());
+        let rest: Vec<&str> = group
+            .split_whitespace()
+            .filter(|t| !t.starts_with("rows="))
+            .collect();
+        node.metrics.push(rest.join(" "));
+    } else {
+        node.metrics.push(group.to_string());
+    }
 }
 
 /// `(cost=0.35 rows=1) (actual time=…)` → `["cost=0.35 rows=1", "actual time=…"]`.
@@ -290,10 +376,19 @@ fn parse_sqlite(result: &QueryResult) -> Result<Plan, String> {
         }
         rows.iter()
             .filter(|(_, p, _)| *p == parent)
-            .map(|(id, _, detail)| PlanNode {
-                title: detail.clone(),
-                children: children_of(rows, *id, depth + 1),
-                ..Default::default()
+            .map(|(id, _, detail)| {
+                let (op, subject) = match detail.split_once(' ') {
+                    Some((op @ ("SCAN" | "SEARCH"), subject)) => {
+                        (op.to_string(), Some(subject.to_string()))
+                    }
+                    _ => (detail.clone(), None),
+                };
+                PlanNode {
+                    op,
+                    subject,
+                    children: children_of(rows, *id, depth + 1),
+                    ..Default::default()
+                }
             })
             .collect()
     }
@@ -318,22 +413,21 @@ fn parse_tabular(result: &QueryResult) -> Plan {
         .rows
         .iter()
         .map(|row| {
-            let mut title = get(row, "select_type").unwrap_or_default();
-            if let Some(table) = get(row, "table") {
-                title = format!("{title} {table}").trim().to_string();
-            }
-            if let Some(access) = get(row, "type") {
-                title.push_str(&format!(" · {access}"));
-            }
-            let metrics = [("key", "key"), ("rows", "rows"), ("filtered", "filtered")]
+            let op = [get(row, "select_type"), get(row, "type")]
                 .into_iter()
-                .filter_map(|(col, label)| get(row, col).map(|v| format!("{label} {v}")))
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let metrics = ["key", "filtered"]
+                .into_iter()
+                .filter_map(|col| get(row, col).map(|v| format!("{col}: {v}")))
                 .collect();
-            let details = get(row, "Extra").into_iter().collect();
             PlanNode {
-                title,
+                op: if op.is_empty() { "step".into() } else { op },
+                subject: get(row, "table"),
+                est_rows: get(row, "rows").and_then(|r| r.parse().ok()),
                 metrics,
-                details,
+                details: get(row, "Extra").into_iter().collect(),
                 ..Default::default()
             }
         })

@@ -19,9 +19,22 @@ use manta_core::policy::{ExecutionIntent, check_execution};
 /// One operation of a plan.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PlanNode {
-    /// `Seq Scan on users`, `Table scan on t`, `SCAN users`…
-    pub title: String,
-    /// Estimates and measurements, e.g. `cost 0.00..35.50`, `rows 2550`.
+    /// The operation: `Seq Scan`, `Hash Join`, `Table scan`, `SCAN`…
+    pub op: String,
+    /// What it works on: `users u · users_pkey`, a join type, `InitPlan 1 · …`.
+    pub subject: Option<String>,
+    /// PostgreSQL startup..total cost.
+    pub cost: Option<(f64, f64)>,
+    /// Estimated rows per loop.
+    pub est_rows: Option<f64>,
+    /// Measured rows per loop.
+    pub actual_rows: Option<f64>,
+    pub loops: Option<f64>,
+    /// Measured time including children, over all loops.
+    pub total_ms: Option<f64>,
+    /// Measured time of the node itself (total minus children).
+    pub self_ms: Option<f64>,
+    /// Facts not modelled above, as `Key: value` (buffers, sort memory, `cost=…`…).
     pub metrics: Vec<String>,
     /// Conditions and notes, e.g. `Filter: (id = 1)`.
     pub details: Vec<String>,
@@ -29,7 +42,43 @@ pub struct PlanNode {
     pub weight: Option<f64>,
     /// How much attention the node deserves (set by [`parse_plan`]).
     pub severity: Severity,
+    /// Estimated and actual rows differ at least [`MISESTIMATE_FACTOR`] times.
+    pub misestimate: Option<Misestimate>,
     pub children: Vec<PlanNode>,
+}
+
+impl PlanNode {
+    /// `op subject`, or `op` alone.
+    pub fn title(&self) -> String {
+        match &self.subject {
+            Some(subject) => format!("{} {subject}", self.op),
+            None => self.op.clone(),
+        }
+    }
+}
+
+/// How far the row estimate was off: `factor` = larger / smaller (smaller at least 1).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Misestimate {
+    pub factor: f64,
+    /// More rows came out than were estimated.
+    pub under: bool,
+}
+
+/// Estimates off by this factor or more are flagged.
+pub const MISESTIMATE_FACTOR: f64 = 10.;
+
+fn flag_misestimates(node: &mut PlanNode) {
+    if let (Some(est), Some(actual)) = (node.est_rows, node.actual_rows) {
+        let factor = est.max(actual) / est.min(actual).max(1.);
+        node.misestimate = (factor >= MISESTIMATE_FACTOR).then_some(Misestimate {
+            factor,
+            under: actual > est,
+        });
+    }
+    for child in &mut node.children {
+        flag_misestimates(child);
+    }
 }
 
 /// How much attention a plan node deserves: from its share of the plan where the engine
@@ -56,8 +105,7 @@ fn rate(engine: EngineKind, node: &mut PlanNode) {
         Some(_) => Severity::Low,
         None if engine == EngineKind::Postgres => Severity::Neutral,
         None => {
-            let title = node.title.as_str();
-            let upper = title.to_uppercase();
+            let upper = node.title().to_uppercase();
             let suspicious = match engine {
                 EngineKind::Sqlite => {
                     (upper.starts_with("SCAN ") && !upper.contains(" USING "))
@@ -66,7 +114,7 @@ fn rate(engine: EngineKind, node: &mut PlanNode) {
                 _ => {
                     upper.starts_with("TABLE SCAN")
                         || upper.contains("TEMPORARY")
-                        || upper.ends_with("· ALL")
+                        || node.op.to_uppercase().ends_with("· ALL")
                         || node.details.iter().any(|d| {
                             let d = d.to_uppercase();
                             d.contains("USING TEMPORARY") || d.contains("USING FILESORT")
@@ -243,6 +291,7 @@ pub fn parse_plan(engine: EngineKind, result: &QueryResult) -> Result<Plan, Stri
     let mut plan = parse::parse_nodes(engine, result)?;
     for root in &mut plan.roots {
         rate(engine, root);
+        flag_misestimates(root);
     }
     plan.raw = parse::raw_text(result);
     plan.table = (result.columns.len() > 1).then(|| result.clone());
@@ -337,7 +386,7 @@ mod tests {
             ]],
         );
         let plan = parse_plan(EngineKind::MySql, &r).unwrap();
-        assert_eq!(plan.roots[0].title, "SIMPLE t · ALL");
+        assert_eq!(plan.roots[0].title(), "SIMPLE · ALL t");
     }
 
     #[test]
@@ -392,6 +441,147 @@ mod tests {
         assert_eq!(plan.table.as_ref().map(|t| t.rows.len()), Some(4));
     }
 
+    fn pg_result(json: &str) -> QueryResult {
+        result(
+            &["QUERY PLAN"],
+            vec![vec![Value::Json(serde_json::from_str(json).unwrap())]],
+        )
+    }
+
+    #[test]
+    fn postgres_nodes_are_structured() {
+        let plan = parse_plan(EngineKind::Postgres, &pg_result(PG_ANALYZE)).unwrap();
+        let join = &plan.roots[0];
+        assert_eq!(
+            (join.op.as_str(), join.subject.as_deref()),
+            ("Hash Join", Some("left"))
+        );
+        assert_eq!(join.cost, Some((1.0, 10.0)));
+        assert_eq!(
+            (join.est_rows, join.actual_rows, join.loops),
+            (Some(100.0), Some(90.0), Some(1.0))
+        );
+        assert_eq!(join.total_ms, Some(4.0));
+        assert!((join.self_ms.unwrap() - 0.5).abs() < 1e-9);
+        let scan = &join.children[0];
+        assert_eq!(scan.subject.as_deref(), Some("orders o"));
+        assert!(scan.metrics.contains(&"Shared Hit Blocks: 12".to_string()));
+        assert!(!scan.metrics.iter().any(|m| m.starts_with("Node Type")));
+        let index = &join.children[1];
+        assert_eq!(
+            index.subject.as_deref(),
+            Some("InitPlan 1 · users · users_pkey")
+        );
+        assert_eq!(index.total_ms, Some(0.5)); // 0.1 ms × 5 loops
+        assert_eq!(join.title(), "Hash Join left");
+    }
+
+    #[test]
+    fn mysql_tree_nodes_are_structured() {
+        let text = "-> Index lookup on u using PRIMARY (id=t.u)  (cost=0.3 rows=1) (actual time=0.01..0.02 rows=1 loops=40)\n";
+        let r = result(&["EXPLAIN"], vec![vec![Value::Text(text.into())]]);
+        let node = &parse_plan(EngineKind::MySql, &r).unwrap().roots[0];
+        assert_eq!(
+            (node.op.as_str(), node.subject.as_deref()),
+            ("Index lookup", Some("u using PRIMARY (id=t.u)"))
+        );
+        assert_eq!(
+            (node.est_rows, node.actual_rows, node.loops),
+            (Some(1.0), Some(1.0), Some(40.0))
+        );
+        assert!((node.total_ms.unwrap() - 0.8).abs() < 1e-9);
+        assert_eq!(node.metrics, ["cost=0.3"]);
+    }
+
+    #[test]
+    fn sqlite_nodes_split_scan_and_search() {
+        let r = result(
+            &["id", "parent", "notused", "detail"],
+            [
+                "SCAN e",
+                "SEARCH u USING INTEGER PRIMARY KEY (rowid=?)",
+                "USE TEMP B-TREE FOR ORDER BY",
+            ]
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                vec![
+                    Value::Int(i as i64 + 1),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Text(d.to_string()),
+                ]
+            })
+            .collect(),
+        );
+        let plan = parse_plan(EngineKind::Sqlite, &r).unwrap();
+        let split: Vec<_> = plan
+            .roots
+            .iter()
+            .map(|n| (n.op.as_str(), n.subject.as_deref()))
+            .collect();
+        assert_eq!(
+            split,
+            [
+                ("SCAN", Some("e")),
+                ("SEARCH", Some("u USING INTEGER PRIMARY KEY (rowid=?)")),
+                ("USE TEMP B-TREE FOR ORDER BY", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn tabular_nodes_are_structured() {
+        let r = result(
+            &["id", "select_type", "table", "type", "key", "rows", "Extra"],
+            vec![vec![
+                Value::Int(1),
+                Value::Text("SIMPLE".into()),
+                Value::Text("t".into()),
+                Value::Text("ALL".into()),
+                Value::Null,
+                Value::Int(42),
+                Value::Text("Using where".into()),
+            ]],
+        );
+        let node = &parse_plan(EngineKind::MariaDb, &r).unwrap().roots[0];
+        assert_eq!(
+            (node.op.as_str(), node.subject.as_deref()),
+            ("SIMPLE · ALL", Some("t"))
+        );
+        assert_eq!(node.est_rows, Some(42.0));
+        assert_eq!(node.details, ["Using where"]);
+        assert_eq!(node.severity, Severity::Medium);
+    }
+
+    #[test]
+    fn misestimate_needs_ten_times() {
+        let node = |est: f64, actual: f64| {
+            let mut n = PlanNode {
+                est_rows: Some(est),
+                actual_rows: Some(actual),
+                ..Default::default()
+            };
+            flag_misestimates(&mut n);
+            n.misestimate
+        };
+        assert_eq!(
+            node(1., 12.),
+            Some(Misestimate {
+                factor: 12.,
+                under: true
+            })
+        );
+        assert_eq!(node(100., 90.), None);
+        assert_eq!(
+            node(1000., 0.),
+            Some(Misestimate {
+                factor: 1000.,
+                under: false
+            })
+        );
+    }
+
     #[test]
     fn rejects_writes_and_batches() {
         assert!(explain_sql(EngineKind::Postgres, "delete from t", false).is_err());
@@ -407,8 +597,10 @@ mod tests {
           {"Node Type": "Seq Scan", "Relation Name": "orders", "Alias": "o",
            "Startup Cost": 0.0, "Total Cost": 5.0, "Plan Rows": 100,
            "Actual Startup Time": 0.01, "Actual Total Time": 3.0, "Actual Rows": 100,
-           "Actual Loops": 1, "Filter": "(total > 10)", "Rows Removed by Filter": 5},
+           "Actual Loops": 1, "Filter": "(total > 10)", "Rows Removed by Filter": 5,
+           "Shared Hit Blocks": 12},
           {"Node Type": "Index Scan", "Index Name": "users_pkey", "Relation Name": "users",
+           "Subplan Name": "InitPlan 1",
            "Alias": "users", "Startup Cost": 0.0, "Total Cost": 2.0, "Plan Rows": 1,
            "Actual Startup Time": 0.01, "Actual Total Time": 0.1, "Actual Rows": 1,
            "Actual Loops": 5}
@@ -426,28 +618,21 @@ mod tests {
             Some("Planning 0.200 ms · Execution 4.100 ms")
         );
         let rows = plan.rows();
-        let titles: Vec<_> = rows
-            .iter()
-            .map(|r| (r.depth, r.node.title.as_str()))
-            .collect();
+        let titles: Vec<_> = rows.iter().map(|r| (r.depth, r.node.op.as_str())).collect();
         assert_eq!(
             titles,
-            [
-                (0, "Hash Join (Left)"),
-                (1, "Seq Scan on orders o"),
-                (1, "Index Scan using users_pkey on users"),
-            ]
+            [(0, "Hash Join"), (1, "Seq Scan"), (1, "Index Scan")]
         );
         let join = &plan.roots[0];
         assert_eq!(join.details, ["Hash Cond: (o.user_id = u.id)"]);
-        assert!(join.metrics.contains(&"rows 90".to_string()));
+        assert_eq!(join.actual_rows, Some(90.0));
         let scan = &join.children[0];
         assert_eq!(
             scan.details,
             ["Filter: (total > 10)", "Rows removed by filter: 5"]
         );
         let index = &join.children[1];
-        assert!(index.metrics.contains(&"rows 1 × 5 loops".to_string()));
+        assert_eq!((index.actual_rows, index.loops), (Some(1.0), Some(5.0)));
         // Self time: join 4 - 3 - 0.5 = 0.5; scan 3; index 0.1 × 5 = 0.5.
         assert!((scan.weight.unwrap() - 0.75).abs() < 1e-9);
         assert!((join.weight.unwrap() - 0.125).abs() < 1e-9);
@@ -462,7 +647,12 @@ mod tests {
         let r = result(&["QUERY PLAN"], vec![vec![Value::Text(json.into())]]);
         let plan = parse_plan(EngineKind::Postgres, &r).unwrap();
         assert_eq!(plan.summary, None);
-        assert_eq!(plan.roots[0].metrics, ["cost 0.00..4.00", "est. rows 1"]);
+        let limit = &plan.roots[0];
+        assert_eq!((limit.cost, limit.est_rows), (Some((0.0, 4.0)), Some(1.0)));
+        assert_eq!(
+            (limit.actual_rows, limit.total_ms, limit.self_ms),
+            (None, None, None)
+        );
         assert_eq!(plan.roots[0].children[0].weight, Some(0.75));
         assert!(parse_plan(EngineKind::Postgres, &result(&["x"], vec![])).is_err());
     }
@@ -475,20 +665,22 @@ mod tests {
         let rows: Vec<_> = plan
             .rows()
             .iter()
-            .map(|r| (r.depth, r.node.title.clone()))
+            .map(|r| (r.depth, r.node.title()))
             .collect();
         assert_eq!(
             rows,
             [
                 (0, "Nested loop inner join".to_string()),
                 (1, "Filter: (t.a = 1)".to_string()),
-                (2, "Table scan on t".to_string()),
-                (1, "Index lookup on u using PRIMARY (id=t.u)".to_string()),
+                (2, "Table scan t".to_string()),
+                (1, "Index lookup u using PRIMARY (id=t.u)".to_string()),
             ]
         );
+        let join = &plan.roots[0];
+        assert_eq!(join.metrics, ["cost=1.2"]);
         assert_eq!(
-            plan.roots[0].metrics,
-            ["cost=1.2 rows=2", "actual time=0.1..0.2 rows=2 loops=1"]
+            (join.est_rows, join.actual_rows, join.loops),
+            (Some(2.0), Some(2.0), Some(1.0))
         );
     }
 
@@ -521,7 +713,7 @@ mod tests {
         let rows: Vec<_> = plan
             .rows()
             .iter()
-            .map(|r| (r.depth, r.node.title.clone()))
+            .map(|r| (r.depth, r.node.title()))
             .collect();
         assert_eq!(
             rows,
@@ -552,8 +744,8 @@ mod tests {
         );
         let plan = parse_plan(EngineKind::MariaDb, &r).unwrap();
         let node = &plan.roots[0];
-        assert_eq!(node.title, "SIMPLE t · ALL");
-        assert_eq!(node.metrics, ["rows 42"]);
+        assert_eq!(node.title(), "SIMPLE · ALL t");
+        assert!(node.metrics.is_empty());
         assert_eq!(node.details, ["Using where"]);
     }
 }

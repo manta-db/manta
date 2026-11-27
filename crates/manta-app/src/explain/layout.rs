@@ -78,7 +78,7 @@ mod tests {
 
     fn leaf(title: &str) -> PlanNode {
         PlanNode {
-            title: title.into(),
+            op: title.into(),
             ..Default::default()
         }
     }
@@ -102,7 +102,7 @@ mod tests {
         let at: Vec<_> = d
             .boxes
             .iter()
-            .map(|b| (b.node.title.as_str(), b.x, b.y, b.parent))
+            .map(|b| (b.node.op.as_str(), b.x, b.y, b.parent))
             .collect();
         assert_eq!(
             at,
