@@ -262,14 +262,14 @@ impl ConnectionForm {
         }
         if self.tls_enabled {
             let cert = trimmed(&self.tls_client_cert_path).is_some();
-            let key = stored_tls_key || trimmed(&self.tls_client_key_path).is_some();
+            let key = trimmed(&self.tls_client_key_path).is_some();
             if key && !cert {
                 errors.push(FieldError::new(
                     Field::TlsClientCert,
                     "Client certificate is required with a client key",
                 ));
             }
-            if cert && !key {
+            if cert && !key && !stored_tls_key {
                 errors.push(FieldError::new(
                     Field::TlsClientKey,
                     "Client key is required with a client certificate",
@@ -314,7 +314,7 @@ impl ConnectionForm {
     /// Edit-mode counterpart of [`Self::to_config_and_secrets`]: the config keeps `original`'s
     /// id, `secret_ref` and engine, and each secret becomes an edit. A typed value is `Set`,
     /// a flag in `cleared` is `Clear`, anything else is `Keep`. An empty mTLS key path counts
-    /// as a present key unless it is being cleared.
+    /// as a present key only when the original had TLS on with a client cert and it is not being cleared.
     pub fn to_config_and_edits(
         &self,
         original: &ConnectionConfig,
@@ -322,7 +322,12 @@ impl ConnectionForm {
     ) -> Result<(ConnectionConfig, SecretEdits), Vec<FieldError>> {
         let mut form = self.clone();
         form.engine = original.engine;
-        let errors = form.validate_with(!cleared.tls_client_key);
+        // Saved configs already satisfy cert <=> key, so a TLS-on config with a client cert
+        // has a stored key (unless it is being cleared).
+        let stored_tls_key = original.tls.enabled
+            && original.tls.client_cert_path.is_some()
+            && !cleared.tls_client_key;
+        let errors = form.validate_with(stored_tls_key);
         if !errors.is_empty() {
             return Err(errors);
         }

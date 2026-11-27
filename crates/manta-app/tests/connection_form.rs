@@ -302,4 +302,28 @@ mod edit_mode {
         assert_eq!(edits.password, SecretEdit::Set("pw".into()));
         assert_eq!(edits.tls_client_key_pem, SecretEdit::Set("PEM".into()));
     }
+
+    #[test]
+    fn tls_ca_only_round_trips() {
+        let mut cfg = full_cfg();
+        cfg.tls.client_cert_path = None;
+        let form = ConnectionForm::from_config(&cfg);
+        let (back, _) = form
+            .to_config_and_edits(&cfg, &StoredSecrets::default())
+            .unwrap();
+        assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn newly_enabled_tls_cert_without_key_fails() {
+        let mut cfg = full_cfg();
+        cfg.tls = TlsConfig::default();
+        let mut form = ConnectionForm::from_config(&cfg);
+        form.tls_enabled = true;
+        form.tls_client_cert_path = "/certs/client.pem".into();
+        let errs = form
+            .to_config_and_edits(&cfg, &StoredSecrets::default())
+            .unwrap_err();
+        assert_eq!(errs[0].field, manta_app::form::Field::TlsClientKey);
+    }
 }
