@@ -1649,11 +1649,18 @@ impl Shell {
                 shell.services.runtime.spawn(async move {
                     // Inside the runtime: retiring spawns the close task.
                     manager.retire(&conn);
-                    tokio::task::spawn_blocking(move || {
-                        store.delete(&conn).map_err(|e| e.to_string())
+                    let id = conn.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        store.delete(&id).map_err(|e| e.to_string())
                     })
                     .await
-                    .unwrap_or_else(|e| Err(format!("background task failed: {e}")))
+                    .unwrap_or_else(|e| Err(format!("background task failed: {e}")));
+                    if result.is_ok() {
+                        // Again: a driver cached from the still-listed config in between
+                        // would stay open.
+                        manager.retire(&conn);
+                    }
+                    result
                 })
             }) else {
                 return;

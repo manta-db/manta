@@ -93,7 +93,8 @@ impl FieldError {
     }
 }
 
-/// Which stored secrets the user marked to be removed on save (edit mode).
+/// One flag per secret of a connection (edit mode): which secrets are stored, or which the
+/// user marked to be removed on save, depending on the field it is used for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StoredSecrets {
     pub password: bool,

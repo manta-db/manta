@@ -145,15 +145,6 @@ impl BridgeHandle {
             .update_connection(connection_id, name, env_tag, access_mode)
     }
 
-    /// Rejects every pending approval on `connection_id` with `note`; executing ones finish.
-    /// Returns the number rejected.
-    pub async fn reject_pending_for_connection(&self, connection_id: &str, note: &str) -> usize {
-        self.shared
-            .approvals
-            .reject_pending_for_connection(connection_id, note)
-            .await
-    }
-
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
