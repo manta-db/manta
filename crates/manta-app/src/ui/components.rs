@@ -280,3 +280,20 @@ pub fn card(cx: &App) -> Div {
         .border_color(rgb(p.border))
         .bg(rgb(p.panel))
 }
+
+/// Mouse-down listener for a container (an agent tab, a Query tab) whose presses give
+/// keyboard focus to `target` (its terminal, its editor). A focusable child under the
+/// pointer (a button, an input, the terminal itself) is painted later, so its own
+/// focus-on-press runs first in GPUI's bubble phase and marks the event default-prevented;
+/// then this leaves focus where the child put it. Otherwise it focuses `target` and prevents
+/// the default, so the shell root behind does not take focus instead.
+pub fn focus_on_press(
+    target: FocusHandle,
+) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+    move |_, window, cx| {
+        if !window.default_prevented() {
+            target.focus(window, cx);
+            window.prevent_default();
+        }
+    }
+}

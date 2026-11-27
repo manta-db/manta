@@ -15,7 +15,7 @@ use gpui_kit::*;
 use lsp_types::{CompletionContext, CompletionItem, CompletionResponse};
 use manta_app::query::{QueryRun, completions, run_query, run_text};
 use manta_app::ui::chrome::empty_state;
-use manta_app::ui::components::{ghost_button, primary_button};
+use manta_app::ui::components::{focus_on_press, ghost_button, primary_button};
 use manta_app::ui::theme_runtime::palette;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{DriverProvider as _, QueryResult};
@@ -308,6 +308,12 @@ impl Render for QueryView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         div()
+            // A press on the results, the gaps or the toolbar keeps typing in the editor;
+            // the toolbar's buttons take focus themselves.
+            .on_mouse_down(
+                MouseButton::Left,
+                focus_on_press(self.editor.focus_handle(cx)),
+            )
             .size_full()
             .flex()
             .flex_col()

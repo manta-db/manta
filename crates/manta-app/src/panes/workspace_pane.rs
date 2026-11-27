@@ -14,7 +14,7 @@ use gpui_kit::*;
 use manta_app::state::{SplitAxis, SplitNode, TabId, TabKind, TabState, WorktreeState};
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::empty_state;
-use manta_app::ui::components::{empty_view, icon_button, primary_button};
+use manta_app::ui::components::{empty_view, focus_on_press, icon_button, primary_button};
 use manta_app::ui::theme_runtime::palette;
 use manta_core::connection::WorktreeKey;
 
@@ -351,6 +351,15 @@ fn pane(
     };
     let active = worktree.active_tab == Some(id) && worktree.split_root.leaves().len() > 1;
     let target = key.clone();
+    // A press anywhere in an agent's pane (status strip, docked card body, border) that no
+    // focusable child takes keeps the keys going to its terminal.
+    let terminal_focus = match &tab.kind {
+        TabKind::Agent { agent_session_id } => shell
+            .agents
+            .get(agent_session_id)
+            .map(|agent| agent.terminal.focus_handle(cx)),
+        _ => None,
+    };
     div()
         .size_full()
         .border_1()
@@ -364,6 +373,9 @@ fn pane(
                 }
             }),
         )
+        .when_some(terminal_focus, |d, focus| {
+            d.on_mouse_down(MouseButton::Left, focus_on_press(focus))
+        })
         .child(content)
         .into_any_element()
 }
