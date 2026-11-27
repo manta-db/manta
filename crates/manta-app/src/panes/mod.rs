@@ -1532,7 +1532,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.delete_confirm.is_some() {
+        if self.delete_confirm.is_some() || self.edit_saving(&id, cx) {
             return;
         }
         let Some(conn) = self.connection(&id) else {
@@ -1575,6 +1575,15 @@ impl Shell {
         cx.notify();
     }
 
+    /// Whether the open edit form of connection `id` is saving. A delete then waits: it
+    /// would drop the form before its saved edit is applied live, and the save could put the
+    /// deleted connection back.
+    fn edit_saving(&self, id: &str, cx: &App) -> bool {
+        self.form
+            .as_ref()
+            .is_some_and(|(form, _)| form.read(cx).edits(id) && form.read(cx).is_saving())
+    }
+
     /// Cancel or Esc in the confirm dialog: closes it and gives focus back.
     pub(crate) fn cancel_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(confirm) = self.delete_confirm.take() else {
@@ -1590,6 +1599,13 @@ impl Shell {
     /// Delete in the confirm dialog: closes it (and the connection's edit form) and deletes.
     /// Focus goes to the shell, never back to a terminal the delete is about to stop.
     pub(crate) fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .delete_confirm
+            .as_ref()
+            .is_some_and(|c| self.edit_saving(&c.id, cx))
+        {
+            return;
+        }
         let Some(DeleteConfirm { id, .. }) = self.delete_confirm.take() else {
             return;
         };

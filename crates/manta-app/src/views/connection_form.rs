@@ -292,6 +292,11 @@ impl ConnectionFormView {
         self.editing.as_ref().is_some_and(|e| e.original.id == id)
     }
 
+    /// Whether a save is in flight.
+    pub fn is_saving(&self) -> bool {
+        self.saving
+    }
+
     /// Shows `status` above the buttons.
     pub fn set_status(&mut self, status: String, cx: &mut Context<Self>) {
         self.status = Some(status);
@@ -866,6 +871,8 @@ impl Render for ConnectionFormView {
         let p = palette(cx);
         let file_engine = self.model.is_file_engine();
         let delete_id = self.editing.as_ref().map(|e| e.original.id.clone());
+        // An edit closing mid-save would be stored but never applied live.
+        let edit_saving = self.saving && self.editing.is_some();
         let (title, save_label) = if self.editing.is_some() {
             ("Edit connection", "Save changes")
         } else {
@@ -893,38 +900,43 @@ impl Render for ConnectionFormView {
                     .child(self.render_tls_section(cx))
             })
             .child(self.render_workspace_section(cx));
-        let footer =
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_4()
-                .py_2()
-                .border_t_1()
-                .border_color(rgb(p.border))
-                .when_some(delete_id, |d, id| {
-                    d.child(danger_button("delete-connection", "Delete", None).on_click(
-                        cx.listener(move |_, _: &ClickEvent, _, cx| {
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_4()
+            .py_2()
+            .border_t_1()
+            .border_color(rgb(p.border))
+            .when_some(delete_id, |d, id| {
+                d.child(
+                    danger_button("delete-connection", "Delete", None)
+                        .disabled(edit_saving)
+                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                             cx.emit(FormEvent::DeleteRequested(id.clone()))
-                        }),
-                    ))
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(rgb(p.danger))
-                        .when_some(self.status.clone(), |d, s| d.child(s)),
+                        })),
                 )
-                .child(ghost_button("cancel-connection", "Cancel", None).on_click(
-                    cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(FormEvent::Cancelled)),
-                ))
-                .child(
-                    primary_button("save-connection", save_label, None)
-                        .loading(self.saving)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx))),
-                );
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(rgb(p.danger))
+                    .when_some(self.status.clone(), |d, s| d.child(s)),
+            )
+            .child(
+                ghost_button("cancel-connection", "Cancel", None)
+                    .disabled(edit_saving)
+                    .on_click(
+                        cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(FormEvent::Cancelled)),
+                    ),
+            )
+            .child(
+                primary_button("save-connection", save_label, None)
+                    .loading(self.saving)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx))),
+            );
         div()
             .size_full()
             .flex()
