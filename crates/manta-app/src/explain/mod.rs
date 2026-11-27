@@ -290,9 +290,14 @@ pub async fn run_explain(
 /// Turns an EXPLAIN result of `engine` into a plan, with each node rated and the raw output.
 pub fn parse_plan(engine: EngineKind, result: &QueryResult) -> Result<Plan, String> {
     let mut plan = parse::parse_nodes(engine, result)?;
+    // A lone node always takes the whole plan: its share says nothing, so it stays neutral.
+    let lone = plan.roots.len() == 1 && plan.roots[0].children.is_empty();
     for root in &mut plan.roots {
         rate(engine, root);
         flag_misestimates(root);
+        if lone && root.weight.is_some() {
+            root.severity = Severity::Neutral;
+        }
     }
     plan.raw = parse::raw_text(result);
     plan.table = (result.columns.len() > 1).then(|| result.clone());
@@ -589,6 +594,17 @@ mod tests {
                 under: false
             })
         );
+    }
+
+    #[test]
+    fn single_node_plan_is_not_alarming() {
+        // A lone node always takes 100 %: that says nothing, so it is not rated by share.
+        let json = r#"[{"Plan": {"Node Type": "Result", "Startup Cost": 0, "Total Cost": 0.01,
+            "Plan Rows": 1}}]"#;
+        let plan = parse_plan(EngineKind::Postgres, &pg_result(json)).unwrap();
+        let node = &plan.roots[0];
+        assert_eq!(node.weight, Some(1.0));
+        assert_eq!(node.severity, Severity::Neutral);
     }
 
     #[test]
