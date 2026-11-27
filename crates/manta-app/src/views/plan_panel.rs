@@ -13,7 +13,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explain::format::{card_lines, fmt_cost, fmt_ms, fmt_rows, fmt_share};
 use manta_app::explain::layout::{
-    AUTO_FIT_MIN, CARD_H, ZOOM_STEP, card_width_with, diagram, fit_zoom, step_zoom,
+    AUTO_FIT_MIN, CARD_H, WheelDelta, ZOOM_STEP, card_width_with, diagram, fit_zoom, is_click,
+    step_zoom, wheel_zoom_steps,
 };
 use manta_app::explain::{Plan, Severity};
 use manta_app::ui::components::{composite, icon_button};
@@ -51,8 +52,11 @@ pub struct PlanPanel {
     focus: FocusHandle,
     /// The diagram viewport's size, captured while painting (zero before the first frame).
     viewport: Rc<Cell<(f32, f32)>>,
-    /// A drag on empty space: where it started and the scroll offset then.
+    /// A press on empty space: where it started and the scroll offset then. Moving pans;
+    /// releasing where it started (a click) clears the selection.
     drag: Option<(Point<Pixels>, Point<Pixels>)>,
+    /// Touchpad pixels of Ctrl+wheel not yet turned into a zoom step.
+    wheel_carry: f32,
     /// Fit a new plan that is wider than its viewport, once the viewport is known.
     auto_fit: bool,
 }
@@ -111,6 +115,7 @@ impl PlanPanel {
             focus: cx.focus_handle(),
             viewport: Rc::default(),
             drag: None,
+            wheel_carry: 0.,
             auto_fit: true,
         }
     }
@@ -119,9 +124,21 @@ impl PlanPanel {
     /// panel. Prevents the default, so the Query tab does not move focus back to its editor.
     fn select(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = index;
+        self.take_focus(window, cx);
+        cx.notify();
+    }
+
+    /// Takes keyboard focus (so Esc reaches the panel) and prevents the default, so the Query
+    /// tab does not move focus back to its editor.
+    fn take_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
         window.prevent_default();
-        cx.notify();
+    }
+
+    /// Whether keyboard focus is inside the panel (the Query tab takes it back before
+    /// replacing the panel, so focus never ends up nowhere).
+    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx)
     }
 
     fn set_tab(&mut self, tab: PlanTab, cx: &mut Context<Self>) {
@@ -169,12 +186,15 @@ impl PlanPanel {
     }
 
     /// `−  100%  +  Fit`, floating at the diagram's bottom-right corner.
-    fn render_zoom(&self, cx: &mut Context<Self>) -> Div {
+    fn render_zoom(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = palette(cx);
         div()
+            .id("plan-zoom")
             .absolute()
             .right_3()
             .bottom_3()
+            // Presses on the controls never reach the diagram underneath (no pan, no deselect).
+            .occlude()
             .flex()
             .items_center()
             .gap_0p5()
@@ -454,12 +474,12 @@ impl PlanPanel {
             .min_h_full()
             .w(px(layout.width * z))
             .h(px(layout.height * z))
-            // A press on empty space clears the selection and starts a pan (cards stop the
-            // press first).
+            // A press on empty space starts a pan; releasing it where it started clears the
+            // selection (cards and the zoom controls stop the press first).
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    this.select(None, window, cx);
+                    this.take_focus(window, cx);
                     this.drag = Some((event.position, this.scroll.offset()));
                 }),
             )
@@ -476,7 +496,15 @@ impl PlanPanel {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, _| this.drag = None),
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    let Some((start, _)) = this.drag.take() else {
+                        return;
+                    };
+                    let at = |p: Point<Pixels>| (p.x.as_f32(), p.y.as_f32());
+                    if is_click(at(start), at(event.position)) {
+                        this.select(None, window, cx);
+                    }
+                }),
             )
             // Ctrl+wheel (Cmd+wheel on macOS) zooms instead of scrolling.
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
@@ -489,9 +517,14 @@ impl PlanPanel {
                 if !zoom_key {
                     return;
                 }
-                let dy = event.delta.pixel_delta(px(20.)).y;
-                if dy != px(0.) {
-                    this.zoom_by(if dy > px(0.) { ZOOM_STEP } else { -ZOOM_STEP }, cx);
+                let delta = match event.delta {
+                    ScrollDelta::Lines(lines) => WheelDelta::Lines(lines.y),
+                    ScrollDelta::Pixels(pixels) => WheelDelta::Pixels(pixels.y.as_f32()),
+                };
+                let (steps, carry) = wheel_zoom_steps(this.wheel_carry, delta);
+                this.wheel_carry = carry;
+                if steps != 0 {
+                    this.zoom_by(steps as f32 * ZOOM_STEP, cx);
                 }
                 cx.stop_propagation();
             }))
@@ -570,6 +603,9 @@ impl PlanPanel {
         }
         if let Some(actual) = node.actual_rows {
             counts.push(row("Actual", fmt_rows(actual)));
+        }
+        if node.never_executed() {
+            counts.push(row("Never executed", "0 loops".into()));
         }
         let misestimate = node.misestimate.map(|m| {
             format!(

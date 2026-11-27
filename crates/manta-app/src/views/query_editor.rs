@@ -416,6 +416,19 @@ impl QueryView {
         cx.notify();
     }
 
+    /// Before a run or Explain replaces the plan panel: if keyboard focus is in it, move it to
+    /// the editor, so focus never ends up outside the tab (where its shortcuts stop working).
+    fn reclaim_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let in_panel = self
+            .plan
+            .as_ref()
+            .is_some_and(|(panel, _)| panel.read(cx).has_focus(window, cx));
+        if in_panel {
+            self.editor
+                .update(cx, |editor, cx| editor.focus(window, cx));
+        }
+    }
+
     /// Shows `plan` in a fresh panel (no selection, default zoom); Copy there reports here.
     fn show_plan(&mut self, plan: Plan, cx: &mut Context<Self>) {
         let panel = cx.new(|cx| PlanPanel::new(plan, cx));
@@ -719,8 +732,12 @@ impl QueryView {
             ghost_button("query-cancel", "Cancel", Some(IconName::Square))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx)))
         } else {
-            primary_button("query-run", "Run", Some(IconName::Play))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run(cx)))
+            primary_button("query-run", "Run", Some(IconName::Play)).on_click(cx.listener(
+                |this, _: &ClickEvent, window, cx| {
+                    this.reclaim_focus(window, cx);
+                    this.run(cx)
+                },
+            ))
         };
         let status = match (&self.running, &self.status) {
             (Some(_), _) => Some("Running…".to_string()),
@@ -733,7 +750,10 @@ impl QueryView {
             .button(
                 ghost_button("query-explain-main", "Explain", Some(IconName::ListTree))
                     .tooltip("Show the plan (Explain ▾ for Explain Analyze)")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.explain(false, cx))),
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.reclaim_focus(window, cx);
+                        this.explain(false, cx)
+                    })),
             )
             .menu_accessibility_label("Explain options")
             .disabled(self.running.is_some())
@@ -885,8 +905,14 @@ impl Render for QueryView {
         div()
             .key_context(QUERY_VIEW)
             .on_action(cx.listener(|this, _: &SaveQuery, window, cx| this.save(window, cx)))
-            .on_action(cx.listener(|this, _: &ExplainQuery, _, cx| this.explain(false, cx)))
-            .on_action(cx.listener(|this, _: &ExplainAnalyzeQuery, _, cx| this.explain(true, cx)))
+            .on_action(cx.listener(|this, _: &ExplainQuery, window, cx| {
+                this.reclaim_focus(window, cx);
+                this.explain(false, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ExplainAnalyzeQuery, window, cx| {
+                this.reclaim_focus(window, cx);
+                this.explain(true, cx)
+            }))
             // A press on the results, the gaps or the toolbar keeps typing in the editor;
             // the toolbar's buttons and fields take focus themselves.
             .on_mouse_down(
