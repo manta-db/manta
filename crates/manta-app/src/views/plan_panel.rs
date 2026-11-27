@@ -2,15 +2,19 @@
 //! three views. The diagram draws tinted cards in a top-down tree joined by curved
 //! connectors; Tree is an indented list with every condition; Raw is the engine's own output.
 
+use std::cell::Cell;
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Sizable as _, Theme};
+use gpui_kit::component::{Icon, Sizable as _, Theme};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explain::format::{card_lines, fmt_cost, fmt_ms, fmt_rows, fmt_share};
-use manta_app::explain::layout::{CARD_H, ZOOM_STEP, card_width_with, diagram, step_zoom};
+use manta_app::explain::layout::{
+    AUTO_FIT_MIN, CARD_H, ZOOM_STEP, card_width_with, diagram, fit_zoom, step_zoom,
+};
 use manta_app::explain::{Plan, Severity};
 use manta_app::ui::components::{composite, icon_button};
 use manta_app::ui::shortcuts::CloseOverlay;
@@ -45,6 +49,12 @@ pub struct PlanPanel {
     selected: Option<usize>,
     /// Focused by a press on the diagram, so Esc reaches the panel.
     focus: FocusHandle,
+    /// The diagram viewport's size, captured while painting (zero before the first frame).
+    viewport: Rc<Cell<(f32, f32)>>,
+    /// A drag on empty space: where it started and the scroll offset then.
+    drag: Option<(Point<Pixels>, Point<Pixels>)>,
+    /// Fit a new plan that is wider than its viewport, once the viewport is known.
+    auto_fit: bool,
 }
 
 /// Width of the detail panel.
@@ -99,6 +109,9 @@ impl PlanPanel {
             raw_h: ScrollHandle::new(),
             selected: None,
             focus: cx.focus_handle(),
+            viewport: Rc::default(),
+            drag: None,
+            auto_fit: true,
         }
     }
 
@@ -124,6 +137,86 @@ impl PlanPanel {
             step_zoom(self.zoom, delta)
         };
         cx.notify();
+    }
+
+    /// The largest zoom (at most 100 %) that shows the whole diagram, scrolled to its origin.
+    fn fit(&mut self, cx: &mut Context<Self>) {
+        let viewport = self.viewport.get();
+        if viewport.0 > 0. {
+            let d = diagram(&self.plan, self.card_w);
+            self.zoom = fit_zoom((d.width, d.height), viewport);
+            self.scroll.set_offset(point(px(0.), px(0.)));
+        }
+        cx.notify();
+    }
+
+    /// On the first frame that knows the viewport: fit a plan wider than it, never below
+    /// [`AUTO_FIT_MIN`]; until then, ask for another frame.
+    fn apply_auto_fit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.auto_fit || self.tab != PlanTab::Diagram {
+            return;
+        }
+        let viewport = self.viewport.get();
+        if viewport.0 <= 0. {
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+            return;
+        }
+        self.auto_fit = false;
+        let d = diagram(&self.plan, self.card_w);
+        if d.width > viewport.0 {
+            self.zoom = fit_zoom((d.width, d.height), viewport).max(AUTO_FIT_MIN);
+        }
+    }
+
+    /// `−  100%  +  Fit`, floating at the diagram's bottom-right corner.
+    fn render_zoom(&self, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
+        div()
+            .absolute()
+            .right_3()
+            .bottom_3()
+            .flex()
+            .items_center()
+            .gap_0p5()
+            .px_1()
+            .py_0p5()
+            .rounded(px(8.))
+            .bg(rgb(p.tabbar))
+            .border_1()
+            .border_color(rgb(p.border))
+            .text_xs()
+            .child(
+                icon_button("plan-zoom-out", IconName::ZoomOut, "Zoom out")
+                    .xsmall()
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.zoom_by(-ZOOM_STEP, cx)),
+                    ),
+            )
+            .child(
+                Button::new("plan-zoom-reset")
+                    .label(format!("{:.0}%", self.zoom * 100.))
+                    .xsmall()
+                    .ghost()
+                    .tooltip("Reset to 100%")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.zoom_by(0., cx))),
+            )
+            .child(
+                icon_button("plan-zoom-in", IconName::ZoomIn, "Zoom in")
+                    .xsmall()
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.zoom_by(ZOOM_STEP, cx)),
+                    ),
+            )
+            .child(div().w(px(1.)).h(px(14.)).mx_0p5().bg(rgb(p.border)))
+            .child(
+                Button::new("plan-zoom-fit")
+                    .icon(Icon::new(IconName::Maximize2))
+                    .label("Fit")
+                    .xsmall()
+                    .ghost()
+                    .tooltip("Show the whole plan")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.fit(cx))),
+            )
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
@@ -166,35 +259,6 @@ impl PlanPanel {
 
     fn render_bar(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
-        let zoom = (self.tab == PlanTab::Diagram).then(|| {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_0p5()
-                .child(
-                    icon_button("plan-zoom-out", IconName::ZoomOut, "Zoom out")
-                        .xsmall()
-                        .on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.zoom_by(-ZOOM_STEP, cx)),
-                        ),
-                )
-                .child(
-                    Button::new("plan-zoom-reset")
-                        .label(format!("{:.0}%", self.zoom * 100.))
-                        .xsmall()
-                        .ghost()
-                        .tooltip("Reset to 100%")
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.zoom_by(0., cx))),
-                )
-                .child(
-                    icon_button("plan-zoom-in", IconName::ZoomIn, "Zoom in")
-                        .xsmall()
-                        .on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.zoom_by(ZOOM_STEP, cx)),
-                        ),
-                )
-        });
         div()
             .flex()
             .flex_none()
@@ -216,7 +280,6 @@ impl PlanPanel {
                 )
             })
             .child(div().flex_1())
-            .children(zoom)
             .child(
                 icon_button("plan-copy", IconName::Copy, "Copy the plan")
                     .xsmall()
@@ -373,24 +436,80 @@ impl PlanPanel {
                         }),
                 )
         });
-        div()
-            .id("plan-diagram")
-            .size_full()
-            .overflow_scroll()
-            .track_scroll(&self.scroll)
-            // A press on empty space clears the selection (cards stop the press first).
+        let viewport = self.viewport.clone();
+        let probe = canvas(
+            move |bounds, _, _| {
+                viewport.set((bounds.size.width.as_f32(), bounds.size.height.as_f32()))
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        // The content box fills at least the viewport, so presses and wheel events on empty
+        // space reach it before the scroll container.
+        let content = div()
+            .id("plan-canvas")
+            .relative()
+            .min_w_full()
+            .min_h_full()
+            .w(px(layout.width * z))
+            .h(px(layout.height * z))
+            // A press on empty space clears the selection and starts a pan (cards stop the
+            // press first).
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, window, cx| this.select(None, window, cx)),
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.select(None, window, cx);
+                    this.drag = Some((event.position, this.scroll.offset()));
+                }),
             )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                let Some((start, offset)) = this.drag else {
+                    return;
+                };
+                if event.pressed_button == Some(MouseButton::Left) {
+                    this.scroll.set_offset(offset + (event.position - start));
+                    cx.notify();
+                } else {
+                    this.drag = None;
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, _| this.drag = None),
+            )
+            // Ctrl+wheel (Cmd+wheel on macOS) zooms instead of scrolling.
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                let m = &event.modifiers;
+                let zoom_key = if cfg!(target_os = "macos") {
+                    m.platform
+                } else {
+                    m.control
+                };
+                if !zoom_key {
+                    return;
+                }
+                let dy = event.delta.pixel_delta(px(20.)).y;
+                if dy != px(0.) {
+                    this.zoom_by(if dy > px(0.) { ZOOM_STEP } else { -ZOOM_STEP }, cx);
+                }
+                cx.stop_propagation();
+            }))
+            .child(connectors)
+            .children(cards);
+        div()
+            .relative()
+            .size_full()
+            .child(probe)
             .child(
                 div()
-                    .relative()
-                    .w(px(layout.width * z))
-                    .h(px(layout.height * z))
-                    .child(connectors)
-                    .children(cards),
+                    .id("plan-diagram")
+                    .size_full()
+                    .overflow_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(content),
             )
+            .child(self.render_zoom(cx))
             .into_any_element()
     }
 
@@ -659,7 +778,8 @@ impl PlanPanel {
 }
 
 impl Render for PlanPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.apply_auto_fit(window, cx);
         let body = match self.tab {
             PlanTab::Diagram => div()
                 .size_full()
