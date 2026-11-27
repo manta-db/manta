@@ -526,6 +526,105 @@ async fn manager_disconnect_during_connect_does_not_leak_driver() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
+/// SQLite driver that counts `close()` calls.
+struct CountClose {
+    inner: SqliteDriver,
+    closes: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl DriverAdapter for CountClose {
+    fn engine(&self) -> EngineKind {
+        self.inner.engine()
+    }
+    fn capabilities(&self) -> manta_core::driver::DriverCapabilities {
+        self.inner.capabilities()
+    }
+    async fn list_databases(&self) -> manta_core::Result<Vec<String>> {
+        self.inner.list_databases().await
+    }
+    async fn get_schema(
+        &self,
+        database: &str,
+        object: Option<&str>,
+    ) -> manta_core::Result<manta_core::driver::SchemaSummary> {
+        self.inner.get_schema(database, object).await
+    }
+    async fn fetch_page(
+        &self,
+        database: &str,
+        req: PageRequest,
+    ) -> manta_core::Result<manta_core::driver::QueryResult> {
+        self.inner.fetch_page(database, req).await
+    }
+    async fn execute_read(
+        &self,
+        database: &str,
+        query: &str,
+        limit: Option<usize>,
+    ) -> manta_core::Result<manta_core::driver::QueryResult> {
+        self.inner.execute_read(database, query, limit).await
+    }
+    async fn execute_write(
+        &self,
+        database: &str,
+        statement: &str,
+    ) -> manta_core::Result<manta_core::driver::QueryResult> {
+        self.inner.execute_write(database, statement).await
+    }
+    async fn apply_edits(
+        &self,
+        database: &str,
+        table: &str,
+        edits: &[CellEdit],
+    ) -> manta_core::Result<u64> {
+        self.inner.apply_edits(database, table, edits).await
+    }
+    async fn close(&self) -> manta_core::Result<()> {
+        self.closes.fetch_add(1, Ordering::SeqCst);
+        self.inner.close().await
+    }
+}
+
+#[tokio::test]
+async fn retire_waits_for_holders() {
+    let dir = tempfile::tempdir().unwrap();
+    let closes = Arc::new(AtomicUsize::new(0));
+    let counter = closes.clone();
+    let factory: DriverFactory = Arc::new(move |(cfg, secrets)| {
+        let closes = counter.clone();
+        Box::pin(async move {
+            let inner = SqliteDriver::connect(&cfg, &secrets).await?;
+            Ok(Arc::new(CountClose { inner, closes }) as Arc<dyn DriverAdapter>)
+        })
+    });
+    let mgr = ConnectionManager::new(registry_with(factory), one_conn_store(&dir));
+    let held = mgr.driver("c1").await.unwrap();
+    mgr.retire("c1");
+    assert!(!mgr.is_connected("c1"));
+
+    // Longer than one poll interval: the held driver must not be closed under us.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    held.execute_read("main", "SELECT 1", None).await.unwrap();
+    assert_eq!(closes.load(Ordering::SeqCst), 0);
+
+    let fresh = mgr.driver("c1").await.unwrap();
+    assert!(!Arc::ptr_eq(&fresh, &held));
+
+    // Once the last holder lets go, the retire task closes the old driver.
+    drop(held);
+    let start = std::time::Instant::now();
+    while closes.load(Ordering::SeqCst) == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "old driver not closed within 1s"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(closes.load(Ordering::SeqCst), 1);
+    fresh.execute_read("main", "SELECT 1", None).await.unwrap();
+}
+
 #[tokio::test]
 async fn sqlite_execute_write_counts_every_statement_of_a_batch() {
     let dir = tempfile::tempdir().unwrap();

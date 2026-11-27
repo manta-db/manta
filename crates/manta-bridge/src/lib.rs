@@ -130,6 +130,30 @@ impl BridgeHandle {
         }
     }
 
+    /// Applies an edited connection's name, env tag and access mode to every live session on
+    /// it; the next bridge request (and any write not yet executed) is checked against them.
+    /// Returns the number of sessions updated.
+    pub fn update_connection(
+        &self,
+        connection_id: &str,
+        name: &str,
+        env_tag: EnvTag,
+        access_mode: AccessMode,
+    ) -> usize {
+        self.shared
+            .tokens
+            .update_connection(connection_id, name, env_tag, access_mode)
+    }
+
+    /// Rejects every pending approval on `connection_id` with `note`; executing ones finish.
+    /// Returns the number rejected.
+    pub async fn reject_pending_for_connection(&self, connection_id: &str, note: &str) -> usize {
+        self.shared
+            .approvals
+            .reject_pending_for_connection(connection_id, note)
+            .await
+    }
+
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }

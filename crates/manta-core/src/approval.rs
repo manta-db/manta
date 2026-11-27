@@ -381,6 +381,24 @@ impl ApprovalManager {
         cancelled
     }
 
+    /// Rejects every pending approval on `connection_id` with `note`; executing and finished
+    /// records are left alone. Returns the number rejected.
+    pub async fn reject_pending_for_connection(&self, connection_id: &str, note: &str) -> usize {
+        let mut map = self.inner.lock();
+        let mut rejected = 0;
+        for entry in map.values_mut().filter(|e| {
+            e.record.state == ApprovalState::Pending
+                && e.record.request.worktree.connection_id == connection_id
+        }) {
+            entry.record.state = ApprovalState::Rejected {
+                note: Some(note.to_string()),
+            };
+            self.inner.publish(entry);
+            rejected += 1;
+        }
+        rejected
+    }
+
     fn collect(&self, keep: impl Fn(&ApprovalRecord) -> bool) -> Vec<ApprovalRecord> {
         let mut items: Vec<ApprovalRecord> = self
             .inner

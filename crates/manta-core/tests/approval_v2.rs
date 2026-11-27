@@ -322,3 +322,47 @@ async fn first_waiter_records_its_wait_secs() {
     assert_eq!(m.get(&id).await.unwrap().request.wait_secs, 120);
     third.abort();
 }
+
+#[tokio::test(start_paused = true)]
+async fn reject_pending_for_connection() {
+    let m = mgr();
+    let on = |conn: &str, stmt: &str| {
+        let mut r = req("s", stmt);
+        r.worktree = WorktreeKey::new(conn, "db");
+        r
+    };
+    let a1 = m.submit(on("A", "DELETE FROM a1")).await;
+    let a2 = m.submit(on("A", "DELETE FROM a2")).await;
+    let b = m.submit(on("B", "DELETE FROM b")).await;
+    let running = m.submit(on("A", "DELETE FROM run")).await;
+    m.decide(&running, ApprovalDecision::Approve).await.unwrap();
+    let mut events = m.subscribe();
+
+    let note = "Connection changed to read-only";
+    assert_eq!(m.reject_pending_for_connection("A", note).await, 2);
+
+    for id in [&a1, &a2] {
+        assert_eq!(
+            m.get(id).await.unwrap().state,
+            ApprovalState::Rejected {
+                note: Some(note.into())
+            }
+        );
+    }
+    assert_eq!(m.get(&b).await.unwrap().state, ApprovalState::Pending);
+    assert_eq!(
+        m.get(&running).await.unwrap().state,
+        ApprovalState::Executing {
+            statement: "DELETE FROM run".into(),
+            edited: false
+        }
+    );
+    let mut published = Vec::new();
+    while let Ok(ApprovalEvent::Changed(rec)) = events.try_recv() {
+        published.push(rec.request.id);
+    }
+    published.sort();
+    let mut expected = vec![a1, a2];
+    expected.sort();
+    assert_eq!(published, expected);
+}

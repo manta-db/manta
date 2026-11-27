@@ -121,9 +121,17 @@ async fn harness_with(fail_write: bool, max_wait: Duration) -> H {
 }
 
 async fn harness_mock(mock: Mock, max_wait: Duration) -> H {
+    let mock = Arc::new(mock);
+    harness_provider(mock.clone(), Arc::new(Provider(mock)), max_wait).await
+}
+
+async fn harness_provider(
+    mock: Arc<Mock>,
+    provider: Arc<dyn DriverProvider>,
+    max_wait: Duration,
+) -> H {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("manta.sock");
-    let mock = Arc::new(mock);
     let approvals = ApprovalManager::new(Duration::from_secs(60));
     let (handle, events) = BridgeServer::start(
         BridgeConfig {
@@ -131,7 +139,7 @@ async fn harness_mock(mock: Mock, max_wait: Duration) -> H {
             default_wait: Duration::from_secs(5),
             max_wait,
         },
-        Arc::new(Provider(mock.clone())),
+        provider,
         approvals.clone(),
     )
     .await
@@ -775,4 +783,102 @@ async fn session_closed_mid_write_audits_real_outcome() {
             assert_eq!(outcome, "executed (session closed)");
         }
     }
+}
+
+#[tokio::test]
+async fn update_connection_changes_live_scope() {
+    let h = harness().await;
+    let t = h.handle.issue_token(scope("s1", AccessMode::AutoApprove));
+    let mut other = scope("s2", AccessMode::AutoApprove);
+    other.connection_id = "c2".into();
+    let other = h.handle.issue_token(other);
+
+    let n = h
+        .handle
+        .update_connection("c1", "renamed", EnvTag::Prod, AccessMode::ReadOnly);
+    assert_eq!(n, 1);
+
+    let status = call(&h, &t, BridgeMethod::Status).await.data.unwrap();
+    assert_eq!(status["connection_name"], "renamed");
+    assert_eq!(
+        status["access_mode"],
+        serde_json::json!(AccessMode::ReadOnly)
+    );
+    assert_eq!(status["env_tag"], serde_json::json!(EnvTag::Prod));
+    let r = call(&h, &t, mutate("DELETE FROM x", None, None)).await;
+    assert_eq!(code(&r), "read_only_blocked");
+    no_driver_calls(&h);
+
+    // Sessions on other connections keep their scope.
+    let r = call(&h, &other, mutate("DELETE FROM x", None, None)).await;
+    assert!(matches!(outcome(&r).state, ApprovalState::Executed { .. }));
+}
+
+/// Parks every `driver()` call until the test releases it.
+struct GatedProvider {
+    mock: Arc<Mock>,
+    entered: tokio::sync::Notify,
+    gate: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl DriverProvider for GatedProvider {
+    async fn driver(&self, _id: &str) -> Result<Arc<dyn DriverAdapter>> {
+        self.entered.notify_one();
+        self.gate.notified().await;
+        Ok(self.mock.clone())
+    }
+}
+
+#[tokio::test]
+async fn downgrade_blocks_write_in_flight_request() {
+    let mock = Arc::new(Mock::default());
+    let provider = Arc::new(GatedProvider {
+        mock: mock.clone(),
+        entered: tokio::sync::Notify::new(),
+        gate: tokio::sync::Notify::new(),
+    });
+    let h = harness_provider(mock, provider.clone(), Duration::from_secs(30)).await;
+    let t = h.handle.issue_token(scope("s1", AccessMode::AutoApprove));
+    let mut c = Client::connect(&h.path).await;
+    c.send(&t, mutate("DELETE FROM x", None, None)).await;
+    // Passed the submit-time check; now waiting for the driver.
+    provider.entered.notified().await;
+    h.handle
+        .update_connection("c1", "local", EnvTag::Local, AccessMode::ReadOnly);
+    provider.gate.notify_one();
+    let r = tokio::time::timeout(Duration::from_secs(5), c.recv())
+        .await
+        .unwrap();
+    assert_eq!(code(&r), "read_only_blocked");
+    assert_eq!(h.mock.writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn approved_execution_uses_live_mode() {
+    let h = harness().await;
+    let t = h
+        .handle
+        .issue_token(scope("s1", AccessMode::ApprovalRequired));
+    let mut c = Client::connect(&h.path).await;
+    c.send(&t, mutate("DELETE FROM x", None, Some(5))).await;
+    let id = wait_pending(&h.approvals).await;
+    h.handle
+        .update_connection("c1", "local", EnvTag::Local, AccessMode::ReadOnly);
+    h.approvals
+        .decide(&id, ApprovalDecision::Approve)
+        .await
+        .unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(5), c.recv())
+        .await
+        .unwrap();
+    match outcome(&r).state {
+        ApprovalState::Failed { error } => assert!(error.contains("read-only"), "{error}"),
+        s => panic!("unexpected {s:?}"),
+    }
+    match h.approvals.get(&id).await.unwrap().state {
+        ApprovalState::Failed { .. } => {}
+        s => panic!("unexpected {s:?}"),
+    }
+    assert_eq!(h.mock.writes.load(Ordering::SeqCst), 0);
 }

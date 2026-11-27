@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use manta_core::approval::{ApprovalPreview, ApprovalRequest, ApprovalState};
 use manta_core::connection::{AccessMode, WorktreeKey};
-use manta_core::driver::DriverAdapter;
 use manta_core::ipc::{
     BridgeMethod, BridgeRequest, BridgeResponse, MutateOutcome, StatusPayload, UiEvent,
 };
@@ -165,7 +164,8 @@ async fn mutate(
     preview: Option<String>,
     wait_secs: Option<u64>,
 ) -> Result<Value> {
-    let decision = check_execution(
+    // Fail fast, before touching the driver; the decision is taken on the live scope below.
+    check_execution(
         scope.engine,
         scope.access_mode,
         ExecutionIntent::Mutate,
@@ -188,6 +188,19 @@ async fn mutate(
         }
         None => None,
     };
+
+    // The connection may have been edited while we awaited the driver / preview.
+    let live = shared
+        .tokens
+        .lookup(token)
+        .ok_or_else(|| MantaError::Auth("session token revoked".into()))?;
+    let scope = &live;
+    let decision = check_execution(
+        scope.engine,
+        scope.access_mode,
+        ExecutionIntent::Mutate,
+        &statement,
+    )?;
 
     match decision {
         PolicyDecision::AutoApprove(_) | PolicyDecision::Allow(_) => {
@@ -242,7 +255,7 @@ async fn mutate(
             tokio::spawn(execute_when_approved(
                 shared.clone(),
                 scope.clone(),
-                driver,
+                token.to_string(),
                 id.clone(),
             ));
             let record = shared
@@ -258,36 +271,36 @@ async fn mutate(
 }
 
 /// Runs the approved statement exactly once, independent of any client connection.
+/// Driver and access mode are resolved at execution time, not at submit, so connection edits
+/// made while the approval was pending apply.
 async fn execute_when_approved(
     shared: Arc<Shared>,
     scope: SessionScope,
-    driver: Arc<dyn DriverAdapter>,
+    token: String,
     id: String,
 ) {
-    let Ok(ApprovalState::Executing { statement, edited }) =
+    let Ok(ApprovalState::Executing { statement, .. }) =
         shared.approvals.wait_for_decision(&id).await
     else {
         return;
     };
-    // A human-edited statement bypassed the submit-time policy check; re-apply it.
-    let policy = if edited {
+    let outcome = async {
+        let driver = shared.drivers.driver(&scope.connection_id).await?;
+        // Re-check right before the write: a human-edited statement bypassed the submit-time
+        // check, and the access mode may have been downgraded since. A stopped agent's session
+        // is gone; its approved write still runs under the scope it was submitted with.
+        let live = shared.tokens.lookup(&token);
+        let access_mode = live.as_ref().unwrap_or(&scope).access_mode;
         check_execution(
             scope.engine,
-            scope.access_mode,
+            access_mode,
             ExecutionIntent::Mutate,
             &statement,
-        )
-        .map(|_| ())
-    } else {
-        Ok(())
-    };
-    let outcome = match policy {
-        Ok(()) => driver
-            .execute_write(&scope.database, &statement)
-            .await
-            .map_err(|e| e.to_string()),
-        Err(e) => Err(e.to_string()),
-    };
+        )?;
+        driver.execute_write(&scope.database, &statement).await
+    }
+    .await
+    .map_err(|e| e.to_string());
     let label = match &outcome {
         Ok(_) => "executed".to_string(),
         Err(e) => format!("failed: {e}"),

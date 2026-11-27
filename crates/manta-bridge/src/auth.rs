@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
 
+use manta_core::connection::{AccessMode, EnvTag};
 use rand::TryRngCore;
 use rand::rngs::OsRng;
 
@@ -42,5 +43,28 @@ impl SessionTokenStore {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(token)
+    }
+
+    /// Rewrites name, env tag and access mode of every scope bound to `connection_id`.
+    /// Returns the number of scopes changed.
+    pub fn update_connection(
+        &self,
+        connection_id: &str,
+        name: &str,
+        env_tag: EnvTag,
+        access_mode: AccessMode,
+    ) -> usize {
+        let mut tokens = self.tokens.write().unwrap_or_else(|e| e.into_inner());
+        let mut changed = 0;
+        for scope in tokens
+            .values_mut()
+            .filter(|s| s.connection_id == connection_id)
+        {
+            scope.connection_name = name.to_string();
+            scope.env_tag = env_tag;
+            scope.access_mode = access_mode;
+            changed += 1;
+        }
+        changed
     }
 }
