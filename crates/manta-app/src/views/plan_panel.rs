@@ -9,10 +9,11 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, Theme};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_app::explain::format::card_lines;
+use manta_app::explain::format::{card_lines, fmt_cost, fmt_ms, fmt_rows, fmt_share};
 use manta_app::explain::layout::{CARD_H, ZOOM_STEP, card_width_with, diagram, step_zoom};
 use manta_app::explain::{Plan, Severity};
 use manta_app::ui::components::{composite, icon_button};
+use manta_app::ui::shortcuts::CloseOverlay;
 use manta_app::ui::theme_runtime::{mono_font, palette};
 use manta_app::ui::tokens::Palette;
 
@@ -39,7 +40,15 @@ pub struct PlanPanel {
     scroll: ScrollHandle,
     raw_list: UniformListScrollHandle,
     raw_h: ScrollHandle,
+    /// The card whose details show on the right, as an index into `Plan::rows()` order (the
+    /// diagram places cards in that order too).
+    selected: Option<usize>,
+    /// Focused by a press on the diagram, so Esc reaches the panel.
+    focus: FocusHandle,
 }
+
+/// Width of the detail panel.
+const DETAIL_W: f32 = 260.;
 
 impl EventEmitter<PlanCopied> for PlanPanel {}
 
@@ -88,7 +97,18 @@ impl PlanPanel {
             scroll: ScrollHandle::new(),
             raw_list: UniformListScrollHandle::new(),
             raw_h: ScrollHandle::new(),
+            selected: None,
+            focus: cx.focus_handle(),
         }
+    }
+
+    /// Selects a card (or clears the selection) and takes keyboard focus, so Esc closes the
+    /// panel. Prevents the default, so the Query tab does not move focus back to its editor.
+    fn select(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected = index;
+        self.focus.focus(window, cx);
+        window.prevent_default();
+        cx.notify();
     }
 
     fn set_tab(&mut self, tab: PlanTab, cx: &mut Context<Self>) {
@@ -276,6 +296,16 @@ impl PlanPanel {
                 .hover(|s| s.bg(rgb(composite(color, 0.20, p.panel))))
                 .cursor_pointer()
                 .overflow_hidden()
+                .when(self.selected == Some(i), |d| {
+                    d.border_2().border_color(rgb(p.accent))
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.select(Some(i), window, cx);
+                    }),
+                )
                 .child(
                     div()
                         .flex()
@@ -348,6 +378,11 @@ impl PlanPanel {
             .size_full()
             .overflow_scroll()
             .track_scroll(&self.scroll)
+            // A press on empty space clears the selection (cards stop the press first).
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| this.select(None, window, cx)),
+            )
             .child(
                 div()
                     .relative()
@@ -357,6 +392,143 @@ impl PlanPanel {
                     .children(cards),
             )
             .into_any_element()
+    }
+
+    /// Everything known about the selected node, in sections that only show with data: time,
+    /// rows, cost, conditions and the remaining facts.
+    fn render_detail(&self, index: usize, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let rows = self.plan.rows();
+        let node = rows.get(index)?.node;
+        let p = palette(cx);
+        let mono = mono_font(cx);
+        let color = severity_color(p, node.severity);
+        let heading = |text: &'static str| {
+            div()
+                .pt_3()
+                .pb_1()
+                .text_size(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(p.muted))
+                .child(text)
+        };
+        let row = |label: &str, value: String| {
+            div()
+                .flex()
+                .justify_between()
+                .gap_2()
+                .py(px(2.))
+                .child(div().text_color(rgb(p.muted)).child(label.to_string()))
+                .child(div().font_family(mono.clone()).child(value))
+        };
+        let block = |text: &String| {
+            div()
+                .mt_1()
+                .px_1p5()
+                .py_1()
+                .rounded(px(5.))
+                .bg(rgb(p.bg))
+                .font_family(mono.clone())
+                .text_size(px(11.))
+                .child(text.clone())
+        };
+        let mut time = Vec::new();
+        if let Some(own) = node.self_ms {
+            let share = node.weight.map(|w| format!(" · {}", fmt_share(w)));
+            time.push(row(
+                "Self",
+                format!("{}{}", fmt_ms(own), share.unwrap_or_default()),
+            ));
+        }
+        if let Some(total) = node.total_ms {
+            time.push(row("Total (incl. children)", fmt_ms(total)));
+        }
+        if let Some(loops) = node.loops {
+            time.push(row("Loops", fmt_rows(loops)));
+        }
+        let mut counts = Vec::new();
+        if let Some(est) = node.est_rows {
+            counts.push(row("Estimated", fmt_rows(est)));
+        }
+        if let Some(actual) = node.actual_rows {
+            counts.push(row("Actual", fmt_rows(actual)));
+        }
+        let misestimate = node.misestimate.map(|m| {
+            format!(
+                "{:.0}× {} than estimated",
+                m.factor.round(),
+                if m.under { "more" } else { "fewer" }
+            )
+        });
+        let other: Vec<_> = node
+            .metrics
+            .iter()
+            .map(|m| match m.split_once(": ") {
+                Some((label, value)) => row(label, value.to_string()),
+                None => div().py(px(2.)).font_family(mono.clone()).child(m.clone()),
+            })
+            .collect();
+        Some(
+            div()
+                .id("plan-detail")
+                .flex_none()
+                .w(px(DETAIL_W))
+                .h_full()
+                .overflow_y_scroll()
+                .px_3()
+                .py_2()
+                .bg(rgb(p.sidebar2))
+                .border_l_1()
+                .border_color(rgb(p.border))
+                .text_xs()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().flex_none().size(px(8.)).rounded_full().bg(rgb(color)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(node.op.clone()),
+                        )
+                        .child(
+                            icon_button("plan-detail-close", IconName::Close, "Close details")
+                                .xsmall()
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.select(None, window, cx)
+                                })),
+                        ),
+                )
+                .when_some(node.subject.clone(), |d, subject| {
+                    d.child(div().text_color(rgb(p.muted)).child(subject))
+                })
+                .when(!time.is_empty(), |d| {
+                    d.child(heading("TIME")).children(time)
+                })
+                .when(!counts.is_empty() || misestimate.is_some(), |d| {
+                    d.child(heading("ROWS"))
+                        .children(counts)
+                        .when_some(misestimate, |d, text| {
+                            d.child(div().py(px(2.)).text_color(rgb(p.danger)).child(text))
+                        })
+                })
+                .when_some(node.cost, |d, (a, b)| {
+                    d.child(heading("COST")).child(row(
+                        "Startup..total",
+                        format!("{}..{}", fmt_cost(a), fmt_cost(b)),
+                    ))
+                })
+                .when(!node.details.is_empty(), |d| {
+                    d.child(heading("CONDITIONS"))
+                        .children(node.details.iter().map(block))
+                })
+                .when(!other.is_empty(), |d| {
+                    d.child(heading("OTHER")).children(other)
+                }),
+        )
     }
 
     /// The plan as an indented list: each operation with its numbers, then its conditions (the
@@ -489,7 +661,18 @@ impl PlanPanel {
 impl Render for PlanPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.tab {
-            PlanTab::Diagram => self.render_diagram(cx),
+            PlanTab::Diagram => div()
+                .size_full()
+                .flex()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(self.render_diagram(cx)),
+                )
+                .children(self.selected.and_then(|i| self.render_detail(i, cx)))
+                .into_any_element(),
             PlanTab::Tree => self.render_tree(cx),
             PlanTab::Raw => self.render_raw(cx),
         };
@@ -497,6 +680,15 @@ impl Render for PlanPanel {
             .size_full()
             .flex()
             .flex_col()
+            .track_focus(&self.focus)
+            // Esc closes the details.
+            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+                if this.selected.is_some() {
+                    this.select(None, window, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .child(self.render_bar(cx))
             .child(div().flex_1().min_h_0().child(body))
     }
