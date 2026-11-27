@@ -295,7 +295,7 @@ impl PtySession {
                         let mut fg = colors::resolve(cell.fg, term_colors, &palette);
                         let mut bg = colors::resolve(cell.bg, term_colors, &palette);
                         if flags.contains(Flags::DIM) {
-                            fg = colors::dim(fg);
+                            fg = colors::dim(fg, palette.bg);
                         }
                         if flags.contains(Flags::INVERSE) {
                             std::mem::swap(&mut fg, &mut bg);

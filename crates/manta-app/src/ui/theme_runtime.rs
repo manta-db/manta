@@ -59,14 +59,15 @@ pub fn mono_font(cx: &App) -> SharedString {
     Theme::global(cx).mono_font_family.clone()
 }
 
-/// The family of the embedded agent terminal: JetBrains Mono when the embedded fonts
-/// registered, else DejaVu Sans Mono (the terminal's own default).
+/// The family of the embedded agent terminal: the mono family when the embedded fonts
+/// registered (JetBrains Mono, set in `apply`), else DejaVu Sans Mono.
+/// To revert the terminal to DejaVu Sans Mono, make this return `"DejaVu Sans Mono".into()`.
 pub fn terminal_font(cx: &App) -> SharedString {
     if cx
         .try_global::<ThemeSettings>()
         .is_some_and(|s| s.embedded_fonts)
     {
-        "JetBrains Mono".into()
+        mono_font(cx)
     } else {
         "DejaVu Sans Mono".into()
     }

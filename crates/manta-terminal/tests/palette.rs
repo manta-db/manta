@@ -1,6 +1,6 @@
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
-use manta_terminal::colors::{TERMINAL_DARK, TERMINAL_LIGHT, TerminalPalette, resolve};
+use manta_terminal::colors::{TERMINAL_DARK, TERMINAL_LIGHT, TerminalPalette, dim, resolve};
 
 fn luminance(c: [u8; 3]) -> f64 {
     let lin = |v: u8| {
@@ -19,9 +19,7 @@ fn contrast(a: [u8; 3], b: [u8; 3]) -> f64 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-#[test]
-fn light_palette_readable() {
-    let p = TERMINAL_LIGHT;
+fn assert_readable(p: &TerminalPalette) {
     assert!(contrast(p.fg, p.bg) >= 7., "fg {}", contrast(p.fg, p.bg));
     for i in (1..=6).chain(9..=14) {
         let ratio = contrast(p.ansi[i], p.bg);
@@ -29,11 +27,21 @@ fn light_palette_readable() {
     }
 }
 
-/// The dark look is kept as it was (its ANSI blue is below 3:1); only the default text is held to AA.
 #[test]
-fn dark_default_text_readable() {
-    let p = TERMINAL_DARK;
-    assert!(contrast(p.fg, p.bg) >= 7.);
+fn light_palette_readable() {
+    assert_readable(&TERMINAL_LIGHT);
+}
+
+#[test]
+fn dark_palette_readable() {
+    assert_readable(&TERMINAL_DARK);
+}
+
+#[test]
+fn dim_is_less_prominent_than_normal() {
+    for p in [TERMINAL_DARK, TERMINAL_LIGHT] {
+        assert!(contrast(dim(p.fg, p.bg), p.bg) < contrast(p.fg, p.bg));
+    }
 }
 
 #[test]

@@ -27,8 +27,8 @@ pub const TERMINAL_DARK: TerminalPalette = TerminalPalette {
         [0xcc, 0x00, 0x00], // Red
         [0x4e, 0x9a, 0x06], // Green
         [0xc4, 0xa0, 0x00], // Yellow
-        [0x34, 0x65, 0xa4], // Blue
-        [0x75, 0x50, 0x7b], // Magenta
+        [0x3b, 0x6f, 0xb6], // Blue
+        [0x86, 0x60, 0x8c], // Magenta
         [0x06, 0x98, 0x9a], // Cyan
         [0xd3, 0xd7, 0xcf], // White
         [0x55, 0x57, 0x53], // Bright Black
@@ -87,9 +87,10 @@ fn indexed(i: u8, palette: &TerminalPalette) -> [u8; 3] {
     }
 }
 
-/// Darkens a color (used for SGR 2 "dim" and the `Dim*` named colors).
-pub fn dim(c: [u8; 3]) -> [u8; 3] {
-    c.map(|v| (v as u16 * 2 / 3) as u8)
+/// Fades a color toward the background (SGR 2 "dim" and the `Dim*` named colors), so dim text
+/// is less prominent than normal text on light and dark backgrounds alike.
+pub fn dim(c: [u8; 3], bg: [u8; 3]) -> [u8; 3] {
+    [0, 1, 2].map(|i| ((c[i] as u16 * 2 + bg[i] as u16) / 3) as u8)
 }
 
 fn brighten(c: [u8; 3]) -> [u8; 3] {
@@ -118,16 +119,16 @@ fn named_default(named: NamedColor, palette: &TerminalPalette) -> [u8; 3] {
         NamedColor::Foreground => palette.fg,
         NamedColor::Background => palette.bg,
         NamedColor::Cursor => palette.cursor,
-        NamedColor::DimForeground => dim(palette.fg),
+        NamedColor::DimForeground => dim(palette.fg, palette.bg),
         NamedColor::BrightForeground => brighten(palette.fg),
-        NamedColor::DimBlack => dim(palette.ansi[0]),
-        NamedColor::DimRed => dim(palette.ansi[1]),
-        NamedColor::DimGreen => dim(palette.ansi[2]),
-        NamedColor::DimYellow => dim(palette.ansi[3]),
-        NamedColor::DimBlue => dim(palette.ansi[4]),
-        NamedColor::DimMagenta => dim(palette.ansi[5]),
-        NamedColor::DimCyan => dim(palette.ansi[6]),
-        NamedColor::DimWhite => dim(palette.ansi[7]),
+        NamedColor::DimBlack => dim(palette.ansi[0], palette.bg),
+        NamedColor::DimRed => dim(palette.ansi[1], palette.bg),
+        NamedColor::DimGreen => dim(palette.ansi[2], palette.bg),
+        NamedColor::DimYellow => dim(palette.ansi[3], palette.bg),
+        NamedColor::DimBlue => dim(palette.ansi[4], palette.bg),
+        NamedColor::DimMagenta => dim(palette.ansi[5], palette.bg),
+        NamedColor::DimCyan => dim(palette.ansi[6], palette.bg),
+        NamedColor::DimWhite => dim(palette.ansi[7], palette.bg),
         _ => palette.fg,
     }
 }
