@@ -29,8 +29,9 @@ use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lsp_types::{CompletionContext, CompletionItem, CompletionResponse};
+use manta_app::explain::layout::{CARD_H, DEFAULT_TEXT_METRICS, V_GAP};
 use manta_app::explain::{
-    Plan, Severity, diagram, parse_plan, run_explain, strip_explain, supports_analyze,
+    Plan, Severity, card_width, diagram, parse_plan, run_explain, strip_explain, supports_analyze,
 };
 use manta_app::query::{QueryRun, completions, run_query, run_text};
 use manta_app::query_library::{HistoryItem, RunOutcome, filter_history, first_line, history_meta};
@@ -87,11 +88,6 @@ enum PlanView {
 }
 
 /// Diagram geometry at 100 % zoom.
-const BOX_W: f32 = 232.;
-const BOX_H: f32 = 76.;
-const H_GAP: f32 = 28.;
-const V_GAP: f32 = 40.;
-const DIAGRAM_PAD: f32 = 24.;
 const ZOOM_STEP: f32 = 0.1;
 const ZOOM_RANGE: (f32, f32) = (0.4, 2.0);
 
@@ -951,8 +947,9 @@ impl QueryView {
         let p = palette(cx);
         let mono = mono_font(cx);
         let z = self.plan_zoom;
-        let layout = diagram(plan, BOX_W, BOX_H, H_GAP, V_GAP);
-        let at = |v: f32| px((DIAGRAM_PAD + v) * z);
+        let card_w = card_width(plan, &DEFAULT_TEXT_METRICS);
+        let layout = diagram(plan, card_w);
+        let at = |v: f32| px(v * z);
         let line = |left: f32, top: f32, width: f32, height: f32| {
             div()
                 .absolute()
@@ -967,9 +964,9 @@ impl QueryView {
             let Some(parent) = b.parent.map(|i| &layout.boxes[i]) else {
                 continue;
             };
-            let (from, to) = (parent.x + BOX_W / 2., b.x + BOX_W / 2.);
-            let mid = parent.y + BOX_H + V_GAP / 2.;
-            lines.push(line(from, parent.y + BOX_H, 0., V_GAP / 2.));
+            let (from, to) = (parent.x + card_w / 2., b.x + card_w / 2.);
+            let mid = parent.y + CARD_H + V_GAP / 2.;
+            lines.push(line(from, parent.y + CARD_H, 0., V_GAP / 2.));
             lines.push(line(from.min(to), mid, (from - to).abs(), 0.));
             lines.push(line(to, mid, 0., b.y - mid));
         }
@@ -987,8 +984,8 @@ impl QueryView {
                 .absolute()
                 .left(at(b.x))
                 .top(at(b.y))
-                .w(px(BOX_W * z))
-                .h(px(BOX_H * z))
+                .w(px(card_w * z))
+                .h(px(CARD_H * z))
                 .flex()
                 .flex_col()
                 .gap(px(2. * z))
@@ -1056,8 +1053,8 @@ impl QueryView {
             .child(
                 div()
                     .relative()
-                    .w(px((layout.width + 2. * DIAGRAM_PAD) * z))
-                    .h(px((layout.height + 2. * DIAGRAM_PAD) * z))
+                    .w(px(layout.width * z))
+                    .h(px(layout.height * z))
                     .children(lines)
                     .children(boxes),
             )

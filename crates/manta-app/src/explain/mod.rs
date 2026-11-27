@@ -7,10 +7,10 @@
 //! - SQLite: `EXPLAIN QUERY PLAN` (`id`/`parent`/`detail` rows).
 
 pub mod format;
-mod layout;
+pub mod layout;
 mod parse;
 
-pub use layout::{Diagram, Placed, diagram};
+pub use layout::{Diagram, Placed, card_width, diagram};
 
 use manta_core::classifier::{QueryClassifier, StatementKind};
 use manta_core::connection::{AccessMode, EngineKind};
