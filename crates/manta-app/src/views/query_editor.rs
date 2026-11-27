@@ -6,8 +6,12 @@
 //! Every run is recorded in the database's history (the History column lists it; a click loads
 //! a run back into the editor, undoable). Save (Ctrl+S) names the text as a saved query, or
 //! overwrites the saved query this tab edits.
+//!
+//! `:name` placeholders get a value field each in the Parameters strip; a run inlines the
+//! values as literals before the policy check (the history keeps the text with placeholders).
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -23,6 +27,7 @@ use gpui_kit::*;
 use lsp_types::{CompletionContext, CompletionItem, CompletionResponse};
 use manta_app::query::{QueryRun, completions, run_query, run_text};
 use manta_app::query_library::{HistoryItem, RunOutcome, filter_history, first_line, history_meta};
+use manta_app::query_params::{bind_params, param_names};
 use manta_app::state::now_ms;
 use manta_app::ui::chrome::empty_state;
 use manta_app::ui::components::{focus_on_press, ghost_button, primary_button, section_label};
@@ -136,6 +141,11 @@ pub struct QueryView {
     history_open: bool,
     history_filter: Entity<InputState>,
     history_scroll: UniformListScrollHandle,
+    /// Placeholder names of the editor text, in order of first use.
+    params: Vec<String>,
+    /// A value field per placeholder name seen so far (kept when a name disappears, so its
+    /// value comes back with it).
+    param_inputs: HashMap<String, (Entity<InputState>, Subscription)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -177,11 +187,13 @@ impl QueryView {
         });
         let history_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
         let subscriptions = vec![
-            cx.subscribe(
+            cx.subscribe_in(
                 &editor,
-                |this: &mut Self, editor, event: &InputEvent, cx| match event {
+                window,
+                |this: &mut Self, editor, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => {
                         cx.emit(DraftChanged(editor.read(cx).value().to_string()));
+                        this.sync_params(window, cx);
                     }
                     InputEvent::PressEnter {
                         secondary: true, ..
@@ -201,7 +213,7 @@ impl QueryView {
             // New runs and saves (from any tab) show up in the History column.
             cx.observe(&library, |_, _, cx| cx.notify()),
         ];
-        Self {
+        let mut view = Self {
             key,
             engine: connection.engine,
             access: connection.access_mode,
@@ -224,7 +236,34 @@ impl QueryView {
             history_open: false,
             history_filter,
             history_scroll: UniformListScrollHandle::new(),
+            params: Vec::new(),
+            param_inputs: HashMap::new(),
             _subscriptions: subscriptions,
+        };
+        view.sync_params(window, cx);
+        view
+    }
+
+    /// Re-reads the placeholders of the editor text, adding a value field for each new name.
+    fn sync_params(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let names = param_names(self.engine, &self.editor.read(cx).value());
+        for name in &names {
+            if self.param_inputs.contains_key(name) {
+                continue;
+            }
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("value"));
+            let subscription =
+                cx.subscribe(&input, |this: &mut Self, _, event: &InputEvent, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.run(cx);
+                    }
+                });
+            self.param_inputs
+                .insert(name.clone(), (input, subscription));
+        }
+        if names != self.params {
+            self.params = names;
+            cx.notify();
         }
     }
 
@@ -253,15 +292,32 @@ impl QueryView {
             return;
         }
         let editor = self.editor.read(cx);
-        let Some(sql) = run_text(&editor.value(), &editor.selected_value()) else {
+        let Some(text) = run_text(&editor.value(), &editor.selected_value()) else {
             return;
+        };
+        let values: HashMap<&str, String> = self
+            .param_inputs
+            .iter()
+            .map(|(name, (input, _))| (name.as_str(), input.read(cx).value().to_string()))
+            .collect();
+        let sql = match bind_params(self.engine, &text, |name| {
+            values.get(name).map(String::as_str)
+        }) {
+            Ok(sql) => sql,
+            Err(err) => {
+                self.status = None;
+                self.error = Some(err);
+                cx.notify();
+                return;
+            }
         };
         self.generation += 1;
         let generation = self.generation;
         self.status = None;
         self.error = None;
         self.rows = None;
-        self.running_sql = Some((sql.clone(), Instant::now()));
+        // The history keeps the text as written, placeholders included.
+        self.running_sql = Some((text, Instant::now()));
         let manager = self.manager.clone();
         let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
         let (engine, access) = (self.engine, self.access);
@@ -430,8 +486,45 @@ impl QueryView {
             editor.replace_all(sql.clone(), window, cx);
             editor.focus(window, cx);
         });
+        self.sync_params(window, cx);
         cx.emit(DraftChanged(sql));
         cx.notify();
+    }
+
+    /// One value field per placeholder of the editor text; nothing without placeholders.
+    fn render_params(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.params.is_empty() {
+            return None;
+        }
+        let p = palette(cx);
+        let mono = mono_font(cx);
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .flex_wrap()
+                .items_center()
+                .gap_x_3()
+                .gap_y_1()
+                .px_3()
+                .py_1()
+                .bg(rgb(p.tabbar))
+                .border_b_1()
+                .border_color(rgb(p.border))
+                .text_xs()
+                .child(div().text_color(rgb(p.muted)).child("Parameters"))
+                .children(self.params.iter().filter_map(|name| {
+                    let (input, _) = self.param_inputs.get(name)?;
+                    Some(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().font_family(mono.clone()).child(format!(":{name}")))
+                            .child(div().w(px(140.)).child(Input::new(input).xsmall())),
+                    )
+                })),
+        )
     }
 
     /// The History column: the database's runs, newest first, filtered by the field.
@@ -688,6 +781,7 @@ impl Render for QueryView {
             .flex_col()
             .bg(rgb(p.panel))
             .child(self.render_toolbar(cx))
+            .children(self.render_params(cx))
             .child(
                 div()
                     .flex_1()
