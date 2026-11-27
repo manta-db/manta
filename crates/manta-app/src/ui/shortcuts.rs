@@ -36,6 +36,10 @@ gpui_kit::actions!(
         ConfirmSelection,
         /// Saves the Query tab's text as a saved query (Ctrl+S, Cmd+S on macOS).
         SaveQuery,
+        /// Explains the Query tab's statement (Ctrl+E, Cmd+E on macOS).
+        ExplainQuery,
+        /// Explains it with ANALYZE, running it read-only (Ctrl+Shift+E, Cmd+Shift+E on macOS).
+        ExplainAnalyzeQuery,
     ]
 );
 
@@ -49,6 +53,17 @@ pub const COMMAND_PALETTE: &str = "CommandPalette";
 pub const PLUS_MENU: &str = "PlusMenu";
 /// Key context of a Query tab.
 pub const QUERY_VIEW: &str = "QueryView";
+/// Explain chords of a Query tab. Not Ctrl on macOS, where Ctrl+E is the editor's "end of line".
+const EXPLAIN_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-e"
+} else {
+    "ctrl-e"
+};
+const EXPLAIN_ANALYZE_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-e"
+} else {
+    "ctrl-shift-e"
+};
 /// Save chord of a Query tab.
 const SAVE_QUERY_KEYS: &str = if cfg!(target_os = "macos") {
     "cmd-s"
@@ -101,6 +116,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("down", SelectNext, Some(PLUS_MENU)),
         KeyBinding::new("enter", ConfirmSelection, Some(PLUS_MENU)),
         KeyBinding::new(SAVE_QUERY_KEYS, SaveQuery, Some(QUERY_VIEW)),
+        KeyBinding::new(EXPLAIN_KEYS, ExplainQuery, Some(QUERY_VIEW)),
+        KeyBinding::new(EXPLAIN_ANALYZE_KEYS, ExplainAnalyzeQuery, Some(QUERY_VIEW)),
     ]
 }
 

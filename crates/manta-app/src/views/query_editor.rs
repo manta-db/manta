@@ -10,8 +10,8 @@
 //! `:name` placeholders get a value field each in the Parameters strip; a run inlines the
 //! values as literals before the policy check (the history keeps the text with placeholders).
 //!
-//! Explain shows the plan of the selection (or the text) as a tree instead of rows; with
-//! Analyze on (PostgreSQL, MySQL) the query really runs, read-only, to measure it.
+//! Explain (Ctrl+E) shows the plan of the selection (or the text) instead of rows; Explain
+//! Analyze (Ctrl+Shift+E, PostgreSQL and MySQL) really runs it, read-only, to measure it.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::DropdownButton;
 use gpui_kit::component::input::{
     CompletionProvider, Editor, EditorState, Escape, Input, InputEvent, InputState, Rope,
 };
@@ -36,7 +36,9 @@ use manta_app::query_params::{bind_params, param_names};
 use manta_app::state::now_ms;
 use manta_app::ui::chrome::empty_state;
 use manta_app::ui::components::{focus_on_press, ghost_button, primary_button, section_label};
-use manta_app::ui::shortcuts::{CloseOverlay, QUERY_VIEW, SaveQuery};
+use manta_app::ui::shortcuts::{
+    CloseOverlay, ExplainAnalyzeQuery, ExplainQuery, QUERY_VIEW, SaveQuery,
+};
 use manta_app::ui::theme_runtime::{mono_font, palette};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{DriverProvider as _, QueryResult};
@@ -134,8 +136,6 @@ pub struct QueryView {
     rows: Option<(QueryResult, Vec<Pixels>)>,
     /// The last Explain's plan (shown instead of rows), with its copy notice subscription.
     plan: Option<(Entity<PlanPanel>, Subscription)>,
-    /// Explain runs the query to measure it (only where [`supports_analyze`]).
-    analyze: bool,
     list_scroll: UniformListScrollHandle,
     h_scroll: ScrollHandle,
     runtime: Handle,
@@ -235,7 +235,6 @@ impl QueryView {
             error: None,
             rows: None,
             plan: None,
-            analyze: false,
             list_scroll: UniformListScrollHandle::new(),
             h_scroll: ScrollHandle::new(),
             runtime: services.runtime.clone(),
@@ -370,8 +369,9 @@ impl QueryView {
         cx.notify();
     }
 
-    /// Shows the plan of the text to run (never recorded in the history).
-    fn explain(&mut self, cx: &mut Context<Self>) {
+    /// Shows the plan of the text to run (never recorded in the history); `analyze` measures
+    /// it where the engine can (see [`supports_analyze`]).
+    fn explain(&mut self, analyze: bool, cx: &mut Context<Self>) {
         if self.running.is_some() {
             return;
         }
@@ -381,8 +381,8 @@ impl QueryView {
         // Text already written as `EXPLAIN …`: explain the statement after the prefix, with
         // ANALYZE when the prefix asked for it.
         let (sql, analyze) = match strip_explain(&bound) {
-            Some((statement, asked)) => (statement.to_string(), self.analyze || asked),
-            None => (bound, self.analyze),
+            Some((statement, asked)) => (statement.to_string(), analyze || asked),
+            None => (bound, analyze),
         };
         let generation = self.start();
         let manager = self.manager.clone();
@@ -424,11 +424,6 @@ impl QueryView {
             cx.notify();
         });
         self.plan = Some((panel, copied));
-    }
-
-    fn toggle_analyze(&mut self, cx: &mut Context<Self>) {
-        self.analyze = !self.analyze;
-        cx.notify();
     }
 
     fn finish(&mut self, result: Result<QueryRun, String>, cx: &mut Context<Self>) {
@@ -731,18 +726,29 @@ impl QueryView {
             (Some(_), _) => Some("Running…".to_string()),
             (None, status) => status.clone(),
         };
-        let explain = ghost_button("query-explain", "Explain", Some(IconName::ListTree))
+        // The menu's actions go to the editor, inside this tab's key context.
+        let menu_target = self.editor.focus_handle(cx);
+        let can_analyze = supports_analyze(self.engine);
+        let explain = DropdownButton::new("query-explain")
+            .button(
+                ghost_button("query-explain-main", "Explain", Some(IconName::ListTree))
+                    .tooltip("Show the plan (Explain ▾ for Explain Analyze)")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.explain(false, cx))),
+            )
+            .menu_accessibility_label("Explain options")
             .disabled(self.running.is_some())
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.explain(cx)));
-        let analyze = supports_analyze(self.engine).then(|| {
-            Button::new("query-analyze")
-                .label("Analyze")
-                .xsmall()
-                .ghost()
-                .selected(self.analyze)
-                .tooltip("Explain runs the query (read-only) to measure real times and rows")
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_analyze(cx)))
-        });
+            // Open to the right, under the button, not over the database column.
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                menu.action_context(menu_target.clone())
+                    .menu("Explain", Box::new(ExplainQuery))
+                    .menu_with_disabled(
+                        "Explain Analyze",
+                        Box::new(ExplainAnalyzeQuery),
+                        !can_analyze,
+                    )
+                    .separator()
+                    .label("Analyze runs the query (read-only) to measure it")
+            });
         let save = ghost_button("query-save", "Save", Some(IconName::Save))
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.save(window, cx)));
         let history = ghost_button("query-history-toggle", "History", Some(IconName::Clock))
@@ -798,7 +804,6 @@ impl QueryView {
             .text_xs()
             .child(button)
             .child(explain)
-            .children(analyze)
             .child(save)
             .child(middle)
             .when_some(status, |d, status| {
@@ -880,6 +885,8 @@ impl Render for QueryView {
         div()
             .key_context(QUERY_VIEW)
             .on_action(cx.listener(|this, _: &SaveQuery, window, cx| this.save(window, cx)))
+            .on_action(cx.listener(|this, _: &ExplainQuery, _, cx| this.explain(false, cx)))
+            .on_action(cx.listener(|this, _: &ExplainAnalyzeQuery, _, cx| this.explain(true, cx)))
             // A press on the results, the gaps or the toolbar keeps typing in the editor;
             // the toolbar's buttons and fields take focus themselves.
             .on_mouse_down(

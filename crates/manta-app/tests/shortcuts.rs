@@ -79,3 +79,22 @@ fn save_query_is_bound_in_query_tabs() {
         .expect("save binding");
     assert_eq!(binding.predicate().unwrap().to_string(), "QueryView");
 }
+
+/// Explain (Ctrl+E) and Explain Analyze (Ctrl+Shift+E), Cmd on macOS, only inside Query tabs.
+/// On macOS Ctrl+E stays the editor's "move to end of line".
+#[test]
+fn explain_chords_are_bound_in_query_tabs() {
+    let (plain, analyze) = if cfg!(target_os = "macos") {
+        ("cmd-e", "cmd-shift-e")
+    } else {
+        ("ctrl-e", "ctrl-shift-e")
+    };
+    let bindings = key_bindings();
+    for chord in [plain, analyze] {
+        let binding = bindings
+            .iter()
+            .find(|b| is_chord(b, chord))
+            .unwrap_or_else(|| panic!("no binding for {chord}"));
+        assert_eq!(binding.predicate().unwrap().to_string(), "QueryView");
+    }
+}
