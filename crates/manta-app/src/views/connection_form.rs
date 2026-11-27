@@ -1,6 +1,6 @@
-//! "New connection" form. Field values and validation live in the GPUI-free
-//! [`ConnectionForm`]; this view owns the text inputs and saves through [`ConnectionStore`]
-//! off the UI thread.
+//! "New connection" / "Edit connection" form. Field values and validation live in the
+//! GPUI-free [`ConnectionForm`]; this view owns the text inputs and saves through
+//! [`ConnectionStore`] off the UI thread.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,27 +10,111 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Selectable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::form::{
-    ConnectionForm, ENGINES, Field, FieldError, SshAuth, default_port, engine_label,
+    ConnectionForm, ENGINES, Field, FieldError, SshAuth, StoredSecrets, default_port, engine_label,
 };
 use manta_app::ui::chrome::env_label;
 use manta_app::ui::components::{
-    ACCESS_PILL_ALPHA, composite, ghost_button, primary_button, section_label,
+    ACCESS_PILL_ALPHA, composite, danger_button, ghost_button, primary_button, section_label,
 };
 use manta_app::ui::theme_runtime::palette;
 use manta_app::ui::tokens::Palette;
-use manta_core::connection::{AccessMode, EngineKind, EnvTag};
+use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag};
 use manta_drivers::store::ConnectionStore;
 use tokio::runtime::Handle;
 
-/// Emitted to the shell when the form is done.
+/// Emitted to the shell when the form is done (or, for `DeleteRequested`, asks it to act).
 pub enum FormEvent {
-    /// The connection was saved under this id.
+    /// A new connection was saved under this id.
     Saved(String),
+    /// An edited connection was saved; `secrets_edited` is true when a secret was set or
+    /// cleared.
+    Updated {
+        old: Box<ConnectionConfig>,
+        new: Box<ConnectionConfig>,
+        secrets_edited: bool,
+    },
+    /// The edit form's Delete button: the shell confirms and deletes this connection id.
+    DeleteRequested(String),
     Cancelled,
+}
+
+/// Placeholder of a secret field whose value is stored (edit mode).
+const UNCHANGED: &str = "(unchanged)";
+
+/// A secret field of the form.
+#[derive(Clone, Copy)]
+enum Secret {
+    Password,
+    SqlcipherKey,
+    SshPassword,
+    SshPassphrase,
+    TlsClientKey,
+}
+
+impl Secret {
+    fn is_set(self, s: &StoredSecrets) -> bool {
+        match self {
+            Self::Password => s.password,
+            Self::SqlcipherKey => s.sqlcipher_key,
+            Self::SshPassword => s.ssh_password,
+            Self::SshPassphrase => s.ssh_passphrase,
+            Self::TlsClientKey => s.tls_client_key,
+        }
+    }
+
+    fn set(self, s: &mut StoredSecrets) {
+        let flag = match self {
+            Self::Password => &mut s.password,
+            Self::SqlcipherKey => &mut s.sqlcipher_key,
+            Self::SshPassword => &mut s.ssh_password,
+            Self::SshPassphrase => &mut s.ssh_passphrase,
+            Self::TlsClientKey => &mut s.tls_client_key,
+        };
+        *flag = true;
+    }
+
+    /// Placeholder while nothing is stored for it.
+    fn placeholder(self) -> &'static str {
+        match self {
+            Self::Password => "Password",
+            Self::SqlcipherKey => "SQLCipher key (optional)",
+            Self::SshPassword => "SSH password",
+            Self::SshPassphrase => "Key passphrase (optional)",
+            Self::TlsClientKey => "Client key path (mTLS)",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::SqlcipherKey => "sqlcipher-key",
+            Self::SshPassword => "ssh-password",
+            Self::SshPassphrase => "ssh-passphrase",
+            Self::TlsClientKey => "tls-client-key",
+        }
+    }
+
+    fn input(self, inputs: &Inputs) -> &Entity<InputState> {
+        match self {
+            Self::Password => &inputs.password,
+            Self::SqlcipherKey => &inputs.sqlcipher_key,
+            Self::SshPassword => &inputs.ssh_password,
+            Self::SshPassphrase => &inputs.ssh_passphrase,
+            Self::TlsClientKey => &inputs.tls_client_key,
+        }
+    }
+}
+
+/// Edit mode: the saved config, which secrets it has stored, and which of those the user
+/// marked to be removed. Only these flags reach the form, never the secret values.
+struct Editing {
+    original: ConnectionConfig,
+    stored: StoredSecrets,
+    cleared: StoredSecrets,
 }
 
 struct Inputs {
@@ -68,6 +152,8 @@ pub struct ConnectionFormView {
     /// Save or picker failure shown above the buttons.
     status: Option<String>,
     saving: bool,
+    /// `Some` when editing a saved connection.
+    editing: Option<Editing>,
     store: Arc<ConnectionStore>,
     runtime: Handle,
 }
@@ -98,25 +184,96 @@ impl ConnectionFormView {
         cx: &mut Context<Self>,
     ) -> Self {
         let model = ConnectionForm::new(EngineKind::Sqlite);
+        Self::with_model(model, None, store, runtime, window, cx)
+    }
+
+    /// The form for editing `cfg`, prefilled except for its secrets; `stored` says which
+    /// secrets are saved for it (their fields show "(unchanged)").
+    pub fn edit(
+        store: Arc<ConnectionStore>,
+        runtime: Handle,
+        cfg: ConnectionConfig,
+        stored: StoredSecrets,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let model = ConnectionForm::from_config(&cfg);
+        let editing = Editing {
+            original: cfg,
+            stored,
+            cleared: StoredSecrets::default(),
+        };
+        Self::with_model(model, Some(editing), store, runtime, window, cx)
+    }
+
+    fn with_model(
+        model: ConnectionForm,
+        editing: Option<Editing>,
+        store: Arc<ConnectionStore>,
+        runtime: Handle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let stored = editing.as_ref().map(|e| e.stored).unwrap_or_default();
+        let mut secret = |which: Secret| {
+            let placeholder = if which.is_set(&stored) {
+                UNCHANGED
+            } else {
+                which.placeholder()
+            };
+            // The mTLS key field is a path, not the secret itself.
+            let masked = !matches!(which, Secret::TlsClientKey);
+            text_input(window, cx, placeholder, masked, "")
+        };
+        let (password, sqlcipher_key, ssh_password, ssh_passphrase, tls_client_key) = (
+            secret(Secret::Password),
+            secret(Secret::SqlcipherKey),
+            secret(Secret::SshPassword),
+            secret(Secret::SshPassphrase),
+            secret(Secret::TlsClientKey),
+        );
+        let repo = model
+            .project_repo_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
         let inputs = Inputs {
-            name: text_input(window, cx, "My database", false, ""),
-            host: text_input(window, cx, "localhost", false, ""),
+            name: text_input(window, cx, "My database", false, &model.name),
+            host: text_input(window, cx, "localhost", false, &model.host),
             port: text_input(window, cx, "Port", false, &model.port),
-            username: text_input(window, cx, "Username", false, ""),
-            password: text_input(window, cx, "Password", true, ""),
-            database: text_input(window, cx, "Default database (optional)", false, ""),
-            file_path: text_input(window, cx, "/path/to/database.db", false, ""),
-            sqlcipher_key: text_input(window, cx, "SQLCipher key (optional)", true, ""),
-            ssh_host: text_input(window, cx, "bastion.example.com", false, ""),
+            username: text_input(window, cx, "Username", false, &model.username),
+            password,
+            database: text_input(
+                window,
+                cx,
+                "Default database (optional)",
+                false,
+                &model.database,
+            ),
+            file_path: text_input(window, cx, "/path/to/database.db", false, &model.file_path),
+            sqlcipher_key,
+            ssh_host: text_input(window, cx, "bastion.example.com", false, &model.ssh_host),
             ssh_port: text_input(window, cx, "22", false, &model.ssh_port),
-            ssh_username: text_input(window, cx, "SSH username", false, ""),
-            ssh_password: text_input(window, cx, "SSH password", true, ""),
-            ssh_key_path: text_input(window, cx, "~/.ssh/id_ed25519", false, ""),
-            ssh_passphrase: text_input(window, cx, "Key passphrase (optional)", true, ""),
-            tls_ca_cert: text_input(window, cx, "CA certificate path (optional)", false, ""),
-            tls_client_cert: text_input(window, cx, "Client certificate path (mTLS)", false, ""),
-            tls_client_key: text_input(window, cx, "Client key path (mTLS)", false, ""),
-            repo_path: text_input(window, cx, "/path/to/project (optional)", false, ""),
+            ssh_username: text_input(window, cx, "SSH username", false, &model.ssh_username),
+            ssh_password,
+            ssh_key_path: text_input(window, cx, "~/.ssh/id_ed25519", false, &model.ssh_key_path),
+            ssh_passphrase,
+            tls_ca_cert: text_input(
+                window,
+                cx,
+                "CA certificate path (optional)",
+                false,
+                &model.tls_ca_cert_path,
+            ),
+            tls_client_cert: text_input(
+                window,
+                cx,
+                "Client certificate path (mTLS)",
+                false,
+                &model.tls_client_cert_path,
+            ),
+            tls_client_key,
+            repo_path: text_input(window, cx, "/path/to/project (optional)", false, &repo),
         };
         Self {
             model,
@@ -124,9 +281,30 @@ impl ConnectionFormView {
             errors: Vec::new(),
             status: None,
             saving: false,
+            editing,
             store,
             runtime,
         }
+    }
+
+    /// Shows `status` above the buttons.
+    pub fn set_status(&mut self, status: String, cx: &mut Context<Self>) {
+        self.status = Some(status);
+        cx.notify();
+    }
+
+    /// The Clear action of a stored secret: it is removed on save, and its field shows the
+    /// normal placeholder again.
+    fn clear_secret(&mut self, which: Secret, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        which.set(&mut editing.cleared);
+        which.input(&self.inputs).update(cx, |state, cx| {
+            state.set_value("", window, cx);
+            state.set_placeholder(which.placeholder(), window, cx);
+        });
+        cx.notify();
     }
 
     /// The model with the text fields filled from the inputs.
@@ -179,27 +357,52 @@ impl ConnectionFormView {
         }
         let form = self.collect(cx);
         self.status = None;
-        self.errors = form.validate();
-        if !self.errors.is_empty() {
-            cx.notify();
-            return;
-        }
+        let store = self.store.clone();
+        // Reading the client key and the OS keyring both block.
+        let job = match &self.editing {
+            None => {
+                self.errors = form.validate();
+                if !self.errors.is_empty() {
+                    cx.notify();
+                    return;
+                }
+                self.runtime.spawn_blocking(move || {
+                    let (cfg, secrets) =
+                        form.to_config_and_secrets().map_err(SaveError::Invalid)?;
+                    let cfg = store
+                        .save(cfg, secrets)
+                        .map_err(|e| SaveError::Store(e.to_string()))?;
+                    Ok(FormEvent::Saved(cfg.id))
+                })
+            }
+            // Validated with the stored secrets in mind, off the UI thread with the rest.
+            Some(editing) => {
+                self.errors.clear();
+                let (old, cleared) = (editing.original.clone(), editing.cleared);
+                self.runtime.spawn_blocking(move || {
+                    let (cfg, edits) = form
+                        .to_config_and_edits(&old, &cleared)
+                        .map_err(SaveError::Invalid)?;
+                    let secrets_edited = edits.any_change();
+                    let new = store
+                        .update(cfg, edits)
+                        .map_err(|e| SaveError::Store(e.to_string()))?;
+                    Ok(FormEvent::Updated {
+                        old: Box::new(old),
+                        new: Box::new(new),
+                        secrets_edited,
+                    })
+                })
+            }
+        };
         self.saving = true;
         cx.notify();
-        let store = self.store.clone();
-        // Reading the client key and writing the OS keyring both block.
-        let job = self.runtime.spawn_blocking(move || {
-            let (cfg, secrets) = form.to_config_and_secrets().map_err(SaveError::Invalid)?;
-            store
-                .save(cfg, secrets)
-                .map_err(|e| SaveError::Store(e.to_string()))
-        });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             this.update(cx, |view, cx| {
                 view.saving = false;
                 match result {
-                    Ok(Ok(cfg)) => cx.emit(FormEvent::Saved(cfg.id)),
+                    Ok(Ok(event)) => cx.emit(event),
                     Ok(Err(SaveError::Invalid(errors))) => view.errors = errors,
                     Ok(Err(SaveError::Store(msg))) => {
                         view.status = Some(format!("Could not save: {msg}"))
@@ -274,21 +477,79 @@ impl ConnectionFormView {
             })
     }
 
+    /// Engine buttons. When editing, the engine is locked: the other engines are disabled
+    /// and the selected one does nothing.
     fn render_engine_picker(&self, cx: &mut Context<Self>) -> Div {
+        let locked = self.editing.is_some();
         div()
             .flex()
             .flex_wrap()
             .gap_1()
             .children(ENGINES.into_iter().map(|engine| {
+                let selected = engine == self.model.engine;
                 Button::new(SharedString::from(format!("engine-{engine:?}")))
                     .label(engine_label(engine))
                     .small()
                     .outline()
-                    .selected(engine == self.model.engine)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.set_engine(engine, window, cx)
-                    }))
+                    .selected(selected)
+                    .disabled(locked && !selected)
+                    .when(!locked, |b| {
+                        b.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.set_engine(engine, window, cx)
+                        }))
+                    })
             }))
+    }
+
+    /// A secret field. When editing and a value is stored, a ghost Clear button marks it to
+    /// be removed on save (and then hides itself).
+    fn secret_field(
+        &self,
+        p: &Palette,
+        label: &'static str,
+        which: Secret,
+        field: Option<Field>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let clearable = self
+            .editing
+            .as_ref()
+            .is_some_and(|e| which.is_set(&e.stored) && !which.is_set(&e.cleared));
+        let error = field.and_then(|f| self.error(f));
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_xs().text_color(rgb(p.muted)).child(label))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(which.input(&self.inputs)).small()),
+                    )
+                    .when(clearable, |d| {
+                        d.child(
+                            ghost_button(
+                                SharedString::from(format!("clear-{}", which.id())),
+                                "Clear",
+                                None,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, window, cx| {
+                                    this.clear_secret(which, window, cx)
+                                },
+                            )),
+                        )
+                    }),
+            )
+            .when_some(error, |d, msg| {
+                d.child(div().text_xs().text_color(rgb(p.danger)).child(msg))
+            })
     }
 
     fn render_env_picker(&self, cx: &mut Context<Self>) -> Div {
@@ -344,10 +605,10 @@ impl ConnectionFormView {
                             })),
                     ),
             )
-            .child(self.field(p, "SQLCipher key", &self.inputs.sqlcipher_key, None))
+            .child(self.secret_field(p, "SQLCipher key", Secret::SqlcipherKey, None, cx))
     }
 
-    fn render_server_section(&self, cx: &App) -> Div {
+    fn render_server_section(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         section("Server", cx)
             .child(
@@ -364,7 +625,7 @@ impl ConnectionFormView {
                     ),
             )
             .child(self.field(p, "Username", &self.inputs.username, None))
-            .child(self.field(p, "Password", &self.inputs.password, None))
+            .child(self.secret_field(p, "Password", Secret::Password, None, cx))
             .child(self.field(p, "Database", &self.inputs.database, None))
     }
 
@@ -422,7 +683,7 @@ impl ConnectionFormView {
                     ),
                 )
                 .when(!key_auth, |d| {
-                    d.child(self.field(p, "SSH password", &self.inputs.ssh_password, None))
+                    d.child(self.secret_field(p, "SSH password", Secret::SshPassword, None, cx))
                 })
                 .when(key_auth, |d| {
                     d.child(self.field(
@@ -431,11 +692,12 @@ impl ConnectionFormView {
                         &self.inputs.ssh_key_path,
                         Some(Field::SshKeyPath),
                     ))
-                    .child(self.field(
+                    .child(self.secret_field(
                         p,
                         "Key passphrase",
-                        &self.inputs.ssh_passphrase,
+                        Secret::SshPassphrase,
                         None,
+                        cx,
                     ))
                 })
             })
@@ -462,11 +724,12 @@ impl ConnectionFormView {
                         &self.inputs.tls_client_cert,
                         Some(Field::TlsClientCert),
                     ))
-                    .child(self.field(
+                    .child(self.secret_field(
                         p,
                         "Client key",
-                        &self.inputs.tls_client_key,
+                        Secret::TlsClientKey,
                         Some(Field::TlsClientKey),
+                        cx,
                     ))
                     .child(
                         Switch::new("tls-accept-invalid")
@@ -597,6 +860,12 @@ impl Render for ConnectionFormView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         let file_engine = self.model.is_file_engine();
+        let delete_id = self.editing.as_ref().map(|e| e.original.id.clone());
+        let (title, save_label) = if self.editing.is_some() {
+            ("Edit connection", "Save changes")
+        } else {
+            ("New connection", "Save")
+        };
         let body = div()
             .flex()
             .flex_col()
@@ -628,6 +897,13 @@ impl Render for ConnectionFormView {
                 .py_2()
                 .border_t_1()
                 .border_color(rgb(p.border))
+                .when_some(delete_id, |d, id| {
+                    d.child(danger_button("delete-connection", "Delete", None).on_click(
+                        cx.listener(move |_, _: &ClickEvent, _, cx| {
+                            cx.emit(FormEvent::DeleteRequested(id.clone()))
+                        }),
+                    ))
+                })
                 .child(
                     div()
                         .flex_1()
@@ -640,7 +916,7 @@ impl Render for ConnectionFormView {
                     cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(FormEvent::Cancelled)),
                 ))
                 .child(
-                    primary_button("save-connection", "Save", None)
+                    primary_button("save-connection", save_label, None)
                         .loading(self.saving)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx))),
                 );
@@ -669,7 +945,7 @@ impl Render for ConnectionFormView {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("New connection"),
+                            .child(title),
                     ),
             )
             .child(

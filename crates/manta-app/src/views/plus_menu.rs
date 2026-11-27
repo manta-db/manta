@@ -111,6 +111,16 @@ fn menu_row(
     }
 }
 
+/// An enabled icon + label row, for the other popover menus (the connection row menu).
+pub(crate) fn menu_item(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    label: &str,
+    cx: &App,
+) -> Stateful<Div> {
+    menu_row(id, icon, label, true, false, cx).base
+}
+
 fn entry_icon(action: PlusAction) -> IconName {
     match action {
         PlusAction::NewQuery => IconName::SquareCode,

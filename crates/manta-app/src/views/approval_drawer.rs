@@ -25,7 +25,7 @@ use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_app::ui::tokens::Palette;
 use manta_core::MantaError;
 use manta_core::approval::{ApprovalDecision, ApprovalManager, ApprovalRecord, ApprovalState};
-use manta_core::connection::AccessMode;
+use manta_core::connection::{AccessMode, ConnectionConfig};
 use manta_core::policy::{ExecutionIntent, check_execution};
 use tokio::runtime::Handle;
 
@@ -113,6 +113,18 @@ impl ApprovalCard {
             approvals,
             runtime,
         }
+    }
+
+    /// Takes the edited connection's access mode (for pre-checking an edited statement) and
+    /// name (for the location line).
+    pub fn set_connection(&mut self, connection: &ConnectionConfig, cx: &mut Context<Self>) {
+        self.meta.access = connection.access_mode;
+        self.meta.location = format!(
+            "{}/{}",
+            connection.name, self.record.request.worktree.database
+        )
+        .into();
+        cx.notify();
     }
 
     /// Takes the latest state of the approval (decision, waiters, outcome).

@@ -165,6 +165,13 @@ impl QueryView {
         }
     }
 
+    /// Takes the edited connection's access mode, which the next run is checked against (the
+    /// engine never changes on edit).
+    pub fn set_connection(&mut self, connection: &ConnectionConfig, cx: &mut Context<Self>) {
+        self.access = connection.access_mode;
+        cx.notify();
+    }
+
     /// Replaces the table and column names offered by completion.
     pub fn set_names(&mut self, names: Vec<String>) {
         *self.names.borrow_mut() = names;

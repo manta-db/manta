@@ -173,6 +173,13 @@ impl TableView {
         view
     }
 
+    /// Takes the edited connection's access mode, which the filter, edit and commit checks
+    /// read from here on (the engine never changes on edit).
+    pub fn set_connection(&mut self, connection: &ConnectionConfig, cx: &mut Context<Self>) {
+        self.access = connection.access_mode;
+        cx.notify();
+    }
+
     /// Hands the result of a background job to `done` on the UI thread, then re-renders.
     /// An aborted job is dropped silently.
     fn on_done<T: Send + 'static>(

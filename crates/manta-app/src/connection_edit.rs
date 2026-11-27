@@ -38,3 +38,41 @@ pub fn classify_change(
         repo_path: old.project_repo_path != new.project_repo_path,
     }
 }
+
+/// Note on pending approvals rejected when a connection becomes read-only.
+pub const READ_ONLY_NOTE: &str = "Connection changed to read-only";
+/// Note on pending approvals rejected when a connection's details change.
+pub const SETTINGS_CHANGED_NOTE: &str = "Connection settings changed — please resubmit";
+
+/// One thing the shell does, in order, after an edit was saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyStep {
+    /// Rewrite the live agent scopes of the connection (name, env tag, access mode).
+    UpdateScopes,
+    /// Reject the connection's pending approvals with this note.
+    RejectPending(&'static str),
+    /// Drop the cached driver; work already using it finishes first.
+    RetireDriver,
+    /// Reload the connection's database list and open object trees.
+    ReloadTrees,
+}
+
+/// The steps for `change`, in order. A downgrade to read-only and a details change both
+/// reject pending approvals once, with the read-only note winning. A repo path change needs
+/// no step (it applies to agents launched afterwards).
+pub fn apply_steps(change: ConnectionChange) -> Vec<ApplyStep> {
+    let mut steps = Vec::new();
+    if change.scope {
+        steps.push(ApplyStep::UpdateScopes);
+    }
+    if change.became_read_only {
+        steps.push(ApplyStep::RejectPending(READ_ONLY_NOTE));
+    } else if change.details {
+        steps.push(ApplyStep::RejectPending(SETTINGS_CHANGED_NOTE));
+    }
+    if change.details {
+        steps.push(ApplyStep::RetireDriver);
+        steps.push(ApplyStep::ReloadTrees);
+    }
+    steps
+}

@@ -14,11 +14,12 @@ use manta_app::ui::components::{access_pill, engine_badge, env_dot};
 use manta_app::ui::theme_runtime::{mono_font, palette, terminal_font};
 use manta_app::ui::tokens::{LIGHT, Palette};
 use manta_core::agent::AgentKind;
-use manta_core::connection::{AccessMode, EngineKind, EnvTag, WorktreeKey};
+use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
 use manta_terminal::colors::{TERMINAL_DARK, TERMINAL_LIGHT};
 use manta_terminal::view::TerminalView;
 
-/// What the status strip shows; fixed at launch, like the token's scope.
+/// What the status strip shows; set at launch and, like the token's scope, updated when the
+/// connection is edited.
 pub struct AgentStatus {
     pub engine: EngineKind,
     pub connection_name: String,
@@ -61,6 +62,13 @@ pub fn style_terminal(terminal: &Entity<TerminalView>, cx: &mut App) {
 }
 
 impl AgentTab {
+    /// Shows the edited connection's name, access mode and environment on the status strip.
+    pub fn set_connection(&mut self, connection: &ConnectionConfig) {
+        self.status.connection_name = connection.name.clone();
+        self.status.access_mode = connection.access_mode;
+        self.status.env_tag = connection.env_tag;
+    }
+
     /// Tab label: `name` (the agent name, numbered within its worktree), plus how it exited
     /// once it has.
     pub fn label(&self, name: &str) -> String {

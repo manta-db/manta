@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use manta_app::connection_edit::{ConnectionChange, classify_change};
+use manta_app::connection_edit::{ApplyStep, ConnectionChange, apply_steps, classify_change};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag};
 
 fn cfg() -> ConnectionConfig {
@@ -94,4 +94,95 @@ fn repo_path_only() {
             ..Default::default()
         }
     );
+}
+
+const READ_ONLY_NOTE: &str = "Connection changed to read-only";
+const SETTINGS_NOTE: &str = "Connection settings changed \u{2014} please resubmit";
+
+#[test]
+fn apply_steps_scope_only() {
+    let change = ConnectionChange {
+        scope: true,
+        ..Default::default()
+    };
+    assert_eq!(apply_steps(change), vec![ApplyStep::UpdateScopes]);
+}
+
+#[test]
+fn apply_steps_read_only() {
+    let change = ConnectionChange {
+        scope: true,
+        became_read_only: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        apply_steps(change),
+        vec![
+            ApplyStep::UpdateScopes,
+            ApplyStep::RejectPending(READ_ONLY_NOTE)
+        ]
+    );
+}
+
+#[test]
+fn apply_steps_details() {
+    let change = ConnectionChange {
+        details: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        apply_steps(change),
+        vec![
+            ApplyStep::RejectPending(SETTINGS_NOTE),
+            ApplyStep::RetireDriver,
+            ApplyStep::ReloadTrees
+        ]
+    );
+}
+
+#[test]
+fn apply_steps_read_only_and_details() {
+    let change = ConnectionChange {
+        scope: true,
+        details: true,
+        became_read_only: true,
+        repo_path: true,
+    };
+    assert_eq!(
+        apply_steps(change),
+        vec![
+            ApplyStep::UpdateScopes,
+            ApplyStep::RejectPending(READ_ONLY_NOTE),
+            ApplyStep::RetireDriver,
+            ApplyStep::ReloadTrees
+        ]
+    );
+}
+
+#[test]
+fn apply_steps_scope_and_details() {
+    let change = ConnectionChange {
+        scope: true,
+        details: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        apply_steps(change),
+        vec![
+            ApplyStep::UpdateScopes,
+            ApplyStep::RejectPending(SETTINGS_NOTE),
+            ApplyStep::RetireDriver,
+            ApplyStep::ReloadTrees
+        ]
+    );
+}
+
+#[test]
+fn apply_steps_repo_path_only() {
+    let change = ConnectionChange {
+        repo_path: true,
+        ..Default::default()
+    };
+    assert!(apply_steps(change).is_empty());
+    assert!(apply_steps(ConnectionChange::default()).is_empty());
 }

@@ -15,7 +15,9 @@ use gpui_kit::*;
 use manta_app::agent::{
     AgentLaunchRequest, launch_agent, manta_cli_present, numbered_agent_labels,
 };
+use manta_app::connection_edit::{ApplyStep, ConnectionChange, apply_steps, classify_change};
 use manta_app::explorer::{LoadError, Loadable, SchemaGroup, group_objects, shows_schema_level};
+use manta_app::form::StoredSecrets;
 use manta_app::grid::object_ref;
 use manta_app::plus_menu::{
     PlusAction, PlusEntry, filter_plus_entries, plus_menu_entries, step_highlight,
@@ -68,8 +70,10 @@ pub struct Shell {
     completion_names: HashMap<WorktreeKey, Vec<String>>,
     /// Databases whose object tree the user folded.
     collapsed: HashSet<WorktreeKey>,
-    /// The open "new connection" form, shown in place of the workspace.
+    /// The open "new connection" or "edit connection" form, shown in place of the workspace.
     form: Option<(Entity<ConnectionFormView>, Subscription)>,
+    /// Connection id whose row menu (Edit…, Delete…) is open.
+    row_menu: Option<String>,
     /// Every agent tab, keyed by `agent_session_id` and kept outside the per-worktree views so
     /// switching databases never drops a PTY.
     agents: HashMap<String, AgentTab>,
@@ -153,6 +157,7 @@ impl Shell {
             completion_names: HashMap::new(),
             collapsed: HashSet::new(),
             form: None,
+            row_menu: None,
             agents: HashMap::new(),
             tables: HashMap::new(),
             queries: HashMap::new(),
@@ -477,12 +482,31 @@ impl Shell {
     /// Drops the connection's cached driver (closing it and any SSH tunnel), then connects
     /// afresh: reloads its databases and, once they load, the object trees shown for it.
     fn reconnect(&mut self, id: String, cx: &mut Context<Self>) {
+        let manager = self.services.manager.clone();
+        let conn = id.clone();
+        self.reconnect_after(
+            id,
+            async move {
+                // Closing a dead driver may fail; that must not stop the new connection.
+                let _ = manager.disconnect(&conn).await;
+            },
+            cx,
+        );
+    }
+
+    /// Runs `drop_driver` on the tokio runtime (it drops the connection's cached driver),
+    /// then connects afresh as [`Self::reconnect`] does.
+    fn reconnect_after(
+        &mut self,
+        id: String,
+        drop_driver: impl Future<Output = ()> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
         self.databases.insert(id.clone(), Loadable::Loading);
         let manager = self.services.manager.clone();
         let conn = id.clone();
         let job = self.services.runtime.spawn(async move {
-            // Closing a dead driver may fail; that must not stop the new connection.
-            let _ = manager.disconnect(&conn).await;
+            drop_driver.await;
             let driver = manager.driver(&conn).await?;
             Ok::<_, LoadError>(driver.list_databases().await?)
         });
@@ -1373,16 +1397,204 @@ impl Shell {
         let store = self.services.store.clone();
         let runtime = self.services.runtime.clone();
         let form = cx.new(|cx| ConnectionFormView::new(store, runtime, window, cx));
-        let subscription = cx.subscribe(&form, |shell, _, event: &FormEvent, cx| {
-            shell.form = None;
-            if let FormEvent::Saved(id) = event {
-                shell.reload_connections(cx);
-                shell.select_connection(id.clone(), cx);
-            }
-            cx.notify();
+        self.show_form(form, window, cx);
+    }
+
+    /// Opens the edit form of connection `id`. Its config and which secrets are stored are
+    /// read off the UI thread (the keyring blocks); only those flags leave that thread,
+    /// never the secret values.
+    pub(crate) fn open_edit_form(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.form.is_some() {
+            return;
+        }
+        let store = self.services.store.clone();
+        let job = self.services.runtime.spawn_blocking(move || {
+            let cfg = store.get(&id)?;
+            let stored = cfg.as_ref().map(|_| {
+                store.resolve_secrets(&id).map(|s| StoredSecrets {
+                    password: s.password.is_some(),
+                    sqlcipher_key: s.sqlcipher_key.is_some(),
+                    ssh_password: s.ssh_password.is_some(),
+                    ssh_passphrase: s.ssh_passphrase.is_some(),
+                    tls_client_key: s.tls_client_key_pem.is_some(),
+                })
+            });
+            Ok::<_, manta_core::MantaError>(cfg.zip(stored))
         });
+        cx.spawn_in(window, async move |this, cx| {
+            let found = match job.await {
+                Ok(Ok(found)) => found,
+                Ok(Err(err)) => {
+                    log::warn!("cannot open the connection for editing: {err}");
+                    None
+                }
+                Err(err) => {
+                    log::warn!("cannot open the connection for editing: {err}");
+                    None
+                }
+            };
+            let Some((cfg, stored)) = found else {
+                return;
+            };
+            this.update_in(cx, |shell, window, cx| {
+                if shell.form.is_some() {
+                    return;
+                }
+                let store = shell.services.store.clone();
+                let runtime = shell.services.runtime.clone();
+                // Without the flags, empty secret fields still keep the stored values.
+                let flags = stored.as_ref().copied().unwrap_or_default();
+                let form = cx.new(|cx| {
+                    let mut form = ConnectionFormView::edit(store, runtime, cfg, flags, window, cx);
+                    if stored.is_err() {
+                        // The error text is not shown: it could quote a stored value.
+                        form.set_status("Could not read the stored secrets.".into(), cx);
+                    }
+                    form
+                });
+                shell.show_form(form, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Shows `form` in place of the workspace and handles what it emits.
+    fn show_form(
+        &mut self,
+        form: Entity<ConnectionFormView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let subscription =
+            cx.subscribe_in(&form, window, |shell, _, event: &FormEvent, window, cx| {
+                match event {
+                    FormEvent::Saved(id) => {
+                        shell.form = None;
+                        shell.reload_connections(cx);
+                        shell.select_connection(id.clone(), cx);
+                    }
+                    FormEvent::Updated {
+                        old,
+                        new,
+                        secrets_edited,
+                    } => {
+                        shell.form = None;
+                        let change = classify_change(old, new, *secrets_edited);
+                        shell.apply_connection_change(old, new, change, cx);
+                        shell.reload_connections(cx);
+                    }
+                    FormEvent::DeleteRequested(id) => shell.request_delete(id.clone(), window, cx),
+                    FormEvent::Cancelled => shell.form = None,
+                }
+                cx.notify();
+            });
         self.form = Some((form, subscription));
         cx.notify();
+    }
+
+    /// Opens (`open`) or closes the menu of connection row `id`. Closing only affects that
+    /// row's menu, so another row's menu opened meanwhile stays open.
+    pub(crate) fn set_row_menu(&mut self, id: String, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.row_menu = Some(id);
+        } else if self.row_menu.as_deref() == Some(id.as_str()) {
+            self.row_menu = None;
+        }
+        cx.notify();
+    }
+
+    /// Asks to delete connection `id` (row menu Delete…, the edit form's Delete).
+    pub(crate) fn request_delete(
+        &mut self,
+        _id: String,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        // Confirm dialog and teardown come with connection delete.
+    }
+
+    /// Applies a saved edit of a connection to what already uses it. Labels and access checks
+    /// of its open views, approval cards and agent status strips change right away; then,
+    /// in order on the tokio runtime, the [`apply_steps`]: live agent scopes in the bridge
+    /// (skipped without a bridge), pending approvals rejected, the cached driver retired, and
+    /// its database list and object trees reloaded (only when they were loaded). Called after
+    /// the store saved the edit, so a driver connected from here on uses the new config.
+    pub(crate) fn apply_connection_change(
+        &mut self,
+        old: &ConnectionConfig,
+        new: &ConnectionConfig,
+        change: ConnectionChange,
+        cx: &mut Context<Self>,
+    ) {
+        let id = old.id.clone();
+        if let Loadable::Ready(list) = &mut self.connections
+            && let Some(conn) = list.iter_mut().find(|c| c.id == id)
+        {
+            *conn = new.clone();
+        }
+        for ((key, _), view) in &self.tables {
+            if key.connection_id == id {
+                view.update(cx, |view, cx| view.set_connection(new, cx));
+            }
+        }
+        for ((key, _), (view, _)) in &self.queries {
+            if key.connection_id == id {
+                view.update(cx, |view, cx| view.set_connection(new, cx));
+            }
+        }
+        for agent in self.agents.values_mut() {
+            if agent.worktree.connection_id == id {
+                agent.set_connection(new);
+            }
+        }
+        for record in self.state.all_cards() {
+            if record.request.worktree.connection_id == id
+                && let Some((card, _)) = self.cards.get(&record.request.id)
+            {
+                card.update(cx, |card, cx| card.set_connection(new, cx));
+            }
+        }
+        cx.notify();
+
+        let steps = apply_steps(change);
+        if steps.is_empty() {
+            return;
+        }
+        let reload = steps.contains(&ApplyStep::ReloadTrees) && self.databases.contains_key(&id);
+        let bridge = self.services.bridge.as_ref().ok().map(|b| b.handle.clone());
+        let approvals = self.services.approvals.clone();
+        let manager = self.services.manager.clone();
+        let (conn, name, env_tag, access) =
+            (id.clone(), new.name.clone(), new.env_tag, new.access_mode);
+        let apply = async move {
+            for step in steps {
+                match step {
+                    ApplyStep::UpdateScopes => {
+                        if let Some(bridge) = &bridge {
+                            bridge.update_connection(&conn, &name, env_tag, access);
+                        }
+                    }
+                    ApplyStep::RejectPending(note) => {
+                        approvals.reject_pending_for_connection(&conn, note).await;
+                    }
+                    // Inside the runtime: retiring spawns the close task.
+                    ApplyStep::RetireDriver => manager.retire(&conn),
+                    // Done by `reconnect_after` once these steps ran.
+                    ApplyStep::ReloadTrees => {}
+                }
+            }
+        };
+        if reload {
+            self.reconnect_after(id, apply, cx);
+        } else {
+            self.services.runtime.spawn(apply);
+        }
     }
 }
 
