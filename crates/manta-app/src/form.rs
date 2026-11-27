@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use manta_core::connection::{
     AccessMode, ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets, SshConfig, TlsConfig,
 };
+use manta_drivers::store::{SecretEdit, SecretEdits};
 
 /// Engines the app can connect to (those with a built-in driver).
 pub const ENGINES: [EngineKind; 4] = [
@@ -92,6 +93,16 @@ impl FieldError {
     }
 }
 
+/// Which stored secrets the user marked to be removed on save (edit mode).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoredSecrets {
+    pub password: bool,
+    pub sqlcipher_key: bool,
+    pub ssh_password: bool,
+    pub ssh_passphrase: bool,
+    pub tls_client_key: bool,
+}
+
 /// Raw values of the connection form. Text fields hold exactly what the user typed.
 ///
 /// Deliberately not `Debug`: it holds secrets in plain text.
@@ -148,6 +159,10 @@ fn user_path(s: &str) -> Option<PathBuf> {
     Some(expanded.unwrap_or_else(|| PathBuf::from(s)))
 }
 
+fn path_text(p: Option<&std::path::Path>) -> String {
+    p.map(|p| p.display().to_string()).unwrap_or_default()
+}
+
 fn port(s: &str) -> Option<u16> {
     s.trim().parse::<u16>().ok().filter(|p| *p != 0)
 }
@@ -200,6 +215,12 @@ impl ConnectionForm {
 
     /// All validation problems, in field order. Empty when the form can be saved.
     pub fn validate(&self) -> Vec<FieldError> {
+        self.validate_with(false)
+    }
+
+    /// `stored_tls_key`: a client key is already stored (edit mode) and stays, so an empty key
+    /// path next to a client certificate is fine.
+    fn validate_with(&self, stored_tls_key: bool) -> Vec<FieldError> {
         let mut errors = Vec::new();
         if trimmed(&self.name).is_none() {
             errors.push(FieldError::new(Field::Name, "Name is required"));
@@ -241,7 +262,7 @@ impl ConnectionForm {
         }
         if self.tls_enabled {
             let cert = trimmed(&self.tls_client_cert_path).is_some();
-            let key = trimmed(&self.tls_client_key_path).is_some();
+            let key = stored_tls_key || trimmed(&self.tls_client_key_path).is_some();
             if key && !cert {
                 errors.push(FieldError::new(
                     Field::TlsClientCert,
@@ -258,6 +279,71 @@ impl ConnectionForm {
         errors
     }
 
+    /// The form for editing `cfg`: every field prefilled except secrets and the mTLS key path,
+    /// which stay empty (the store keeps the key contents, not the path).
+    pub fn from_config(cfg: &ConnectionConfig) -> Self {
+        let mut f = Self::new(cfg.engine);
+        f.name = cfg.name.clone();
+        f.env_tag = cfg.env_tag;
+        f.access_mode = cfg.access_mode;
+        f.host = cfg.host.clone().unwrap_or_default();
+        f.port = cfg.port.map(|p| p.to_string()).unwrap_or_default();
+        f.username = cfg.username.clone().unwrap_or_default();
+        f.database = cfg.default_database.clone().unwrap_or_default();
+        f.file_path = path_text(cfg.file_path.as_deref());
+        if let Some(ssh) = &cfg.ssh {
+            f.ssh_enabled = true;
+            f.ssh_host = ssh.host.clone();
+            f.ssh_port = ssh.port.to_string();
+            f.ssh_username = ssh.username.clone();
+            f.ssh_auth = if ssh.private_key_path.is_some() {
+                SshAuth::PrivateKey
+            } else {
+                SshAuth::Password
+            };
+            f.ssh_key_path = path_text(ssh.private_key_path.as_deref());
+        }
+        f.tls_enabled = cfg.tls.enabled;
+        f.tls_ca_cert_path = path_text(cfg.tls.ca_cert_path.as_deref());
+        f.tls_client_cert_path = path_text(cfg.tls.client_cert_path.as_deref());
+        f.tls_accept_invalid_certs = cfg.tls.danger_accept_invalid_certs;
+        f.project_repo_path = cfg.project_repo_path.clone();
+        f
+    }
+
+    /// Edit-mode counterpart of [`Self::to_config_and_secrets`]: the config keeps `original`'s
+    /// id, `secret_ref` and engine, and each secret becomes an edit. A typed value is `Set`,
+    /// a flag in `cleared` is `Clear`, anything else is `Keep`. An empty mTLS key path counts
+    /// as a present key unless it is being cleared.
+    pub fn to_config_and_edits(
+        &self,
+        original: &ConnectionConfig,
+        cleared: &StoredSecrets,
+    ) -> Result<(ConnectionConfig, SecretEdits), Vec<FieldError>> {
+        let mut form = self.clone();
+        form.engine = original.engine;
+        let errors = form.validate_with(!cleared.tls_client_key);
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        let (mut cfg, typed) = form.build()?;
+        cfg.id = original.id.clone();
+        cfg.secret_ref = original.secret_ref.clone();
+        let edit = |typed: Option<String>, clear: bool| match typed {
+            Some(v) => SecretEdit::Set(v),
+            None if clear => SecretEdit::Clear,
+            None => SecretEdit::Keep,
+        };
+        let edits = SecretEdits {
+            password: edit(typed.password, cleared.password),
+            sqlcipher_key: edit(typed.sqlcipher_key, cleared.sqlcipher_key),
+            ssh_password: edit(typed.ssh_password, cleared.ssh_password),
+            ssh_passphrase: edit(typed.ssh_passphrase, cleared.ssh_passphrase),
+            tls_client_key_pem: edit(typed.tls_client_key_pem, cleared.tls_client_key),
+        };
+        Ok((cfg, edits))
+    }
+
     /// Builds the config to persist and the secrets for the secret store.
     ///
     /// Only fields that apply to the engine are kept. Reads the mTLS client key file when one
@@ -269,6 +355,11 @@ impl ConnectionForm {
         if !errors.is_empty() {
             return Err(errors);
         }
+        self.build()
+    }
+
+    /// Conversion without validation (callers validate first).
+    fn build(&self) -> Result<(ConnectionConfig, ResolvedSecrets), Vec<FieldError>> {
         let name = trimmed(&self.name).unwrap_or_default();
         let mut cfg = ConnectionConfig::new(name, self.engine, self.env_tag);
         cfg.access_mode = self.access_mode;

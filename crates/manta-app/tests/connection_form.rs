@@ -210,3 +210,96 @@ fn form_expands_tilde_in_ssh_key_and_tls_paths() {
         errs[0].message
     );
 }
+
+mod edit_mode {
+    use manta_app::form::{ConnectionForm, SshAuth, StoredSecrets};
+    use manta_core::connection::{
+        AccessMode, ConnectionConfig, EngineKind, EnvTag, SshConfig, TlsConfig,
+    };
+    use manta_drivers::store::{SecretEdit, SecretEdits};
+    use std::path::PathBuf;
+
+    fn full_cfg() -> ConnectionConfig {
+        let mut cfg = ConnectionConfig::new("prod pg", EngineKind::Postgres, EnvTag::Prod);
+        cfg.secret_ref = Some("ref-1".into());
+        cfg.access_mode = AccessMode::ReadOnly;
+        cfg.host = Some("db.internal".into());
+        cfg.port = Some(5433);
+        cfg.username = Some("app".into());
+        cfg.default_database = Some("main".into());
+        cfg.project_repo_path = Some(PathBuf::from("/repo"));
+        cfg.ssh = Some(SshConfig {
+            host: "bastion".into(),
+            port: 2222,
+            username: "jump".into(),
+            private_key_path: Some(PathBuf::from("/home/u/.ssh/id")),
+            secret_ref: None,
+        });
+        cfg.tls = TlsConfig {
+            enabled: true,
+            ca_cert_path: Some(PathBuf::from("/certs/ca.pem")),
+            client_cert_path: Some(PathBuf::from("/certs/client.pem")),
+            client_key_secret_ref: None,
+            danger_accept_invalid_certs: true,
+        };
+        cfg
+    }
+
+    #[test]
+    fn from_config_round_trips() {
+        let cfg = full_cfg();
+        let form = ConnectionForm::from_config(&cfg);
+        assert_eq!(form.ssh_auth, SshAuth::PrivateKey);
+        assert!(form.password.is_empty() && form.tls_client_key_path.is_empty());
+        let (back, edits) = form
+            .to_config_and_edits(&cfg, &StoredSecrets::default())
+            .unwrap();
+        assert_eq!(back, cfg);
+        assert_eq!(edits, SecretEdits::default());
+    }
+
+    #[test]
+    fn typed_password_is_set() {
+        let cfg = full_cfg();
+        let mut form = ConnectionForm::from_config(&cfg);
+        form.password = "pw".into();
+        let (_, edits) = form
+            .to_config_and_edits(&cfg, &StoredSecrets::default())
+            .unwrap();
+        assert_eq!(edits.password, SecretEdit::Set("pw".into()));
+        assert_eq!(edits.ssh_passphrase, SecretEdit::Keep);
+    }
+
+    #[test]
+    fn cleared_flag_is_clear() {
+        let cfg = full_cfg();
+        let form = ConnectionForm::from_config(&cfg);
+        let cleared = StoredSecrets {
+            password: true,
+            ssh_passphrase: true,
+            ..Default::default()
+        };
+        let (_, edits) = form.to_config_and_edits(&cfg, &cleared).unwrap();
+        assert_eq!(edits.password, SecretEdit::Clear);
+        assert_eq!(edits.ssh_passphrase, SecretEdit::Clear);
+        assert_eq!(edits.sqlcipher_key, SecretEdit::Keep);
+    }
+
+    #[test]
+    fn typed_value_wins_over_clear_and_key_file_is_set() {
+        let cfg = full_cfg();
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("k.pem");
+        std::fs::write(&key, "PEM").unwrap();
+        let mut form = ConnectionForm::from_config(&cfg);
+        form.password = "pw".into();
+        form.tls_client_key_path = key.display().to_string();
+        let cleared = StoredSecrets {
+            password: true,
+            ..Default::default()
+        };
+        let (_, edits) = form.to_config_and_edits(&cfg, &cleared).unwrap();
+        assert_eq!(edits.password, SecretEdit::Set("pw".into()));
+        assert_eq!(edits.tls_client_key_pem, SecretEdit::Set("PEM".into()));
+    }
+}

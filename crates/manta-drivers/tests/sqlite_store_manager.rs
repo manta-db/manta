@@ -545,3 +545,154 @@ async fn sqlite_execute_write_counts_every_statement_of_a_batch() {
         .unwrap();
     assert_eq!(r.rows_affected, 0);
 }
+
+mod secret_edit {
+    use manta_core::connection::{
+        ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets, SshConfig,
+    };
+    use manta_drivers::store::{
+        ConnectionStore, InMemorySecretStore, SecretEdit, SecretEdits, applicable_secrets,
+    };
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn store(dir: &tempfile::TempDir) -> ConnectionStore {
+        ConnectionStore::new(
+            dir.path().join("connections.json"),
+            Arc::new(InMemorySecretStore::default()),
+        )
+    }
+
+    fn pg_key_auth() -> ConnectionConfig {
+        let mut cfg = ConnectionConfig::new("pg", EngineKind::Postgres, EnvTag::Local);
+        cfg.host = Some("db".into());
+        cfg.port = Some(5432);
+        cfg.ssh = Some(SshConfig {
+            host: "bastion".into(),
+            port: 22,
+            username: "u".into(),
+            private_key_path: Some(PathBuf::from("/k")),
+            secret_ref: None,
+        });
+        cfg
+    }
+
+    fn secrets() -> ResolvedSecrets {
+        ResolvedSecrets {
+            password: Some("pw".into()),
+            ssh_passphrase: Some("pp".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn edit_keeps_untouched_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        let saved = store.save(pg_key_auth(), secrets()).unwrap();
+        let mut renamed = saved.clone();
+        renamed.name = "renamed".into();
+        store.update(renamed, SecretEdits::default()).unwrap();
+        let got = store.resolve_secrets(&saved.id).unwrap();
+        assert_eq!(got.password.as_deref(), Some("pw"));
+        assert_eq!(got.ssh_passphrase.as_deref(), Some("pp"));
+    }
+
+    #[test]
+    fn edit_set_and_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        let saved = store.save(pg_key_auth(), secrets()).unwrap();
+        let edits = SecretEdits {
+            password: SecretEdit::Set("new".into()),
+            ssh_passphrase: SecretEdit::Clear,
+            ..Default::default()
+        };
+        let updated = store.update(saved.clone(), edits).unwrap();
+        assert_eq!(updated.secret_ref, saved.secret_ref);
+        let got = store.resolve_secrets(&saved.id).unwrap();
+        assert_eq!(got.password.as_deref(), Some("new"));
+        assert_eq!(got.ssh_passphrase, None);
+    }
+
+    #[test]
+    fn inactive_section_secrets_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        let mut cfg = pg_key_auth();
+        cfg.ssh.as_mut().unwrap().private_key_path = None;
+        cfg.tls.enabled = true;
+        let saved = store
+            .save(
+                cfg,
+                ResolvedSecrets {
+                    password: Some("pw".into()),
+                    ssh_password: Some("x".into()),
+                    tls_client_key_pem: Some("pem".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Password auth -> key auth drops the SSH password.
+        let mut key_auth = saved.clone();
+        key_auth.ssh.as_mut().unwrap().private_key_path = Some(PathBuf::from("/k"));
+        let key_auth = store.update(key_auth, SecretEdits::default()).unwrap();
+        let got = store.resolve_secrets(&saved.id).unwrap();
+        assert_eq!(got.ssh_password, None);
+        assert_eq!(got.tls_client_key_pem.as_deref(), Some("pem"));
+
+        // Disabling SSH drops the passphrase; disabling TLS drops the client key.
+        let mut ssh_off = key_auth.clone();
+        ssh_off.ssh = None;
+        let edits = SecretEdits {
+            ssh_passphrase: SecretEdit::Set("pp".into()),
+            ..Default::default()
+        };
+        let ssh_off = store.update(ssh_off, edits).unwrap();
+        assert_eq!(
+            store.resolve_secrets(&saved.id).unwrap().ssh_passphrase,
+            None
+        );
+        let mut tls_off = ssh_off;
+        tls_off.tls.enabled = false;
+        store.update(tls_off, SecretEdits::default()).unwrap();
+        let got = store.resolve_secrets(&saved.id).unwrap();
+        assert_eq!(got.tls_client_key_pem, None);
+        assert_eq!(got.password.as_deref(), Some("pw"));
+    }
+
+    #[test]
+    fn file_engine_keeps_only_sqlcipher() {
+        let cfg = ConnectionConfig::new("f", EngineKind::Sqlite, EnvTag::Local);
+        let all = ResolvedSecrets {
+            password: Some("a".into()),
+            sqlcipher_key: Some("k".into()),
+            ssh_password: Some("b".into()),
+            ssh_passphrase: Some("c".into()),
+            tls_client_key_pem: Some("d".into()),
+        };
+        let got = applicable_secrets(&cfg, all);
+        assert_eq!(
+            got,
+            ResolvedSecrets {
+                sqlcipher_key: Some("k".into()),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn secret_edit_debug_redacts() {
+        let s = format!("{:?}", SecretEdit::Set("hunter2".into()));
+        assert!(!s.contains("hunter2"));
+        let s = format!(
+            "{:?}",
+            SecretEdits {
+                password: SecretEdit::Set("hunter2".into()),
+                ..Default::default()
+            }
+        );
+        assert!(!s.contains("hunter2"));
+    }
+}

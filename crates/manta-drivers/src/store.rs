@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use manta_core::connection::{ConnectionConfig, ResolvedSecrets};
+use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::{MantaError, Result};
 use serde::{Deserialize, Serialize};
 
@@ -128,6 +128,84 @@ fn is_empty(s: &ResolvedSecrets) -> bool {
         && s.sqlcipher_key.is_none()
 }
 
+/// What an edit does to one stored secret.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum SecretEdit {
+    /// Leave the stored value as is.
+    #[default]
+    Keep,
+    /// Remove the stored value.
+    Clear,
+    /// Replace the stored value.
+    Set(String),
+}
+
+impl std::fmt::Debug for SecretEdit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Keep => f.write_str("Keep"),
+            Self::Clear => f.write_str("Clear"),
+            Self::Set(_) => f.write_str("Set(<redacted>)"),
+        }
+    }
+}
+
+impl SecretEdit {
+    fn apply(&self, stored: Option<String>) -> Option<String> {
+        match self {
+            Self::Keep => stored,
+            Self::Clear => None,
+            Self::Set(v) => Some(v.clone()),
+        }
+    }
+}
+
+/// Per-secret edits applied over the stored secrets of a connection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SecretEdits {
+    pub password: SecretEdit,
+    pub sqlcipher_key: SecretEdit,
+    pub ssh_password: SecretEdit,
+    pub ssh_passphrase: SecretEdit,
+    pub tls_client_key_pem: SecretEdit,
+}
+
+impl SecretEdits {
+    /// True when any secret is set or cleared.
+    pub fn any_change(&self) -> bool {
+        [
+            &self.password,
+            &self.sqlcipher_key,
+            &self.ssh_password,
+            &self.ssh_passphrase,
+            &self.tls_client_key_pem,
+        ]
+        .into_iter()
+        .any(|e| *e != SecretEdit::Keep)
+    }
+}
+
+/// Drops the secrets that do not apply to `cfg` (inactive SSH/TLS sections, engine-irrelevant ones).
+pub fn applicable_secrets(cfg: &ConnectionConfig, s: ResolvedSecrets) -> ResolvedSecrets {
+    let mut out = ResolvedSecrets::default();
+    if matches!(cfg.engine, EngineKind::Sqlite | EngineKind::DuckDb) {
+        out.sqlcipher_key = s.sqlcipher_key;
+        return out;
+    }
+    out.password = s.password;
+    if let Some(ssh) = &cfg.ssh {
+        if ssh.private_key_path.is_some() {
+            out.ssh_passphrase = s.ssh_passphrase;
+        } else {
+            out.ssh_password = s.ssh_password;
+        }
+    }
+    if cfg.tls.enabled {
+        out.tls_client_key_pem = s.tls_client_key_pem;
+    }
+    out
+}
+
 /// Persists connection configs as JSON and their secrets in a [`SecretStore`].
 pub struct ConnectionStore {
     config_path: PathBuf,
@@ -188,6 +266,34 @@ impl ConnectionStore {
         }
         self.write_all(&all)?;
         Ok(cfg)
+    }
+
+    /// The stored secrets of `cfg.id` (none when unknown) with `edits` applied, restricted to
+    /// the secrets that apply to `cfg`.
+    pub fn merged_secrets(
+        &self,
+        cfg: &ConnectionConfig,
+        edits: &SecretEdits,
+    ) -> Result<ResolvedSecrets> {
+        let stored = if self.get(&cfg.id)?.is_some() {
+            self.resolve_secrets(&cfg.id)?
+        } else {
+            ResolvedSecrets::default()
+        };
+        let merged = ResolvedSecrets {
+            password: edits.password.apply(stored.password),
+            sqlcipher_key: edits.sqlcipher_key.apply(stored.sqlcipher_key),
+            ssh_password: edits.ssh_password.apply(stored.ssh_password),
+            ssh_passphrase: edits.ssh_passphrase.apply(stored.ssh_passphrase),
+            tls_client_key_pem: edits.tls_client_key_pem.apply(stored.tls_client_key_pem),
+        };
+        Ok(applicable_secrets(cfg, merged))
+    }
+
+    /// Edit-mode save: merges `edits` over the stored secrets, then saves.
+    pub fn update(&self, cfg: ConnectionConfig, edits: SecretEdits) -> Result<ConnectionConfig> {
+        let secrets = self.merged_secrets(&cfg, &edits)?;
+        self.save(cfg, secrets)
     }
 
     /// Removes a connection and its stored secrets. Unknown ids are a no-op.
