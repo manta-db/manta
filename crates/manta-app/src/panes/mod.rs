@@ -48,13 +48,14 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
 
 use crate::Services;
+use crate::library::Library;
 use crate::views::agent_tab::{AgentStatus, AgentTab, style_terminal};
 use crate::views::approval_drawer::{ApprovalCard, CardMeta, DismissCard};
 use crate::views::command_palette::{self, PaletteState};
 use crate::views::confirm_dialog::{self, DeleteConfirm};
 use crate::views::connection_form::{ConnectionFormView, FormEvent};
 use crate::views::plus_menu::PlusMenuState;
-use crate::views::query_editor::{DraftChanged, QueryView};
+use crate::views::query_editor::{DraftChanged, LinkedSaved, QuerySeed, QueryView};
 use crate::views::result_grid::ResultGrid;
 use crate::views::tabular_grid::TableView;
 use crate::views::title_bar;
@@ -88,7 +89,11 @@ pub struct Shell {
     /// Views of Table and Schema tabs. Tab ids are only unique per worktree.
     tables: HashMap<(WorktreeKey, TabId), Entity<TableView>>,
     /// Views of Query tabs, with the subscription that stores their drafts.
-    queries: HashMap<(WorktreeKey, TabId), (Entity<QueryView>, Subscription)>,
+    queries: HashMap<(WorktreeKey, TabId), (Entity<QueryView>, [Subscription; 2])>,
+    /// Query history and saved queries of every database.
+    library: Entity<Library>,
+    /// The saved query whose row asks "Delete?" in the worktree column.
+    saved_delete: Option<(WorktreeKey, String)>,
     /// Views of Result tabs (`manta query --open-tab`).
     results: HashMap<(WorktreeKey, TabId), Entity<ResultGrid>>,
     /// Approval card views by approval id, with the subscription that dismisses them.
@@ -126,7 +131,10 @@ impl Shell {
         let plus_menu = PlusMenuState::new(window, cx);
         let palette = PaletteState::new(window, cx);
         let focus = cx.focus_handle();
+        let library = cx.new(|_| Library::load(services.data_dir.join("queries.json")));
         let watches = vec![
+            // Saved queries are listed in the worktree column.
+            cx.observe(&library, |_, _, cx| cx.notify()),
             // Agent terminals follow the theme, including OS-driven changes under System.
             cx.observe_global::<ActiveTheme>(|shell, cx| {
                 for agent in shell.agents.values() {
@@ -175,6 +183,8 @@ impl Shell {
             agents: HashMap::new(),
             tables: HashMap::new(),
             queries: HashMap::new(),
+            library,
+            saved_delete: None,
             results: HashMap::new(),
             cards: HashMap::new(),
             drawer_open: false,
@@ -885,6 +895,7 @@ impl Shell {
         };
         self.state.worktree_mut(&key).open_tab(TabKind::Query {
             draft: String::new(),
+            saved: None,
         });
         cx.notify();
     }
@@ -901,23 +912,27 @@ impl Shell {
         ) else {
             return;
         };
-        let missing: Vec<(TabId, String)> = worktree
+        let missing: Vec<(TabId, String, Option<String>)> = worktree
             .tabs
             .iter()
             .filter_map(|t| match &t.kind {
-                TabKind::Query { draft } => Some((t.id, draft.clone())),
+                TabKind::Query { draft, saved } => Some((t.id, draft.clone(), saved.clone())),
                 _ => None,
             })
-            .filter(|(id, _)| !self.queries.contains_key(&(key.clone(), *id)))
+            .filter(|(id, ..)| !self.queries.contains_key(&(key.clone(), *id)))
             .collect();
-        for (id, draft) in missing {
+        for (id, draft, saved) in missing {
             let names = self.completion_names.get(&key).cloned().unwrap_or_default();
             let view = cx.new(|cx| {
                 QueryView::new(
                     key.clone(),
                     &conn,
-                    &draft,
-                    names,
+                    QuerySeed {
+                        draft,
+                        saved,
+                        names,
+                    },
+                    self.library.clone(),
                     &self.services,
                     window,
                     cx,
@@ -930,8 +945,58 @@ impl Shell {
                     .worktree_mut(&target)
                     .set_draft(id, event.0.clone());
             });
-            self.queries.insert((key.clone(), id), (view, drafts));
+            let target = key.clone();
+            let links = cx.subscribe(&view, move |shell, _, event: &LinkedSaved, cx| {
+                shell
+                    .state
+                    .worktree_mut(&target)
+                    .link_query(id, &event.id, &event.name);
+                cx.notify();
+            });
+            self.queries
+                .insert((key.clone(), id), (view, [drafts, links]));
         }
+    }
+
+    /// Opens saved query `id` of `key` in its Query tab (or shows the open one).
+    pub(crate) fn open_saved_query(&mut self, key: &WorktreeKey, id: &str, cx: &mut Context<Self>) {
+        let Some(query) = self.library.read(cx).data().saved_query(key, id).cloned() else {
+            return;
+        };
+        self.state
+            .worktree_mut(key)
+            .open_saved_query(&query.id, &query.name, &query.sql);
+        cx.notify();
+    }
+
+    /// Shows (or hides, with `None`) the "Delete?" prompt on a saved query's row.
+    pub(crate) fn ask_delete_saved(
+        &mut self,
+        target: Option<(WorktreeKey, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.saved_delete = target;
+        cx.notify();
+    }
+
+    /// Deletes saved query `id` of `key`; its open tabs keep their text, unlinked.
+    pub(crate) fn delete_saved_query(
+        &mut self,
+        key: &WorktreeKey,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.library.update(cx, |library, cx| {
+            library.change(cx, |l| l.delete_saved(key, id))
+        });
+        self.state.worktree_mut(key).unlink_saved(id);
+        for ((k, _), (view, _)) in &self.queries {
+            if k == key {
+                view.update(cx, |view, _| view.unlink(id));
+            }
+        }
+        self.saved_delete = None;
+        cx.notify();
     }
 
     /// Closes a tab of `key`. For an agent tab, revokes its token, then drops the PTY.
@@ -1715,6 +1780,16 @@ impl Shell {
                 self.objects.retain(|key, _| key.connection_id != id);
                 self.completion_names
                     .retain(|key, _| key.connection_id != id);
+                self.library.update(cx, |library, cx| {
+                    library.change(cx, |l| l.forget_connection(&id))
+                });
+                if self
+                    .saved_delete
+                    .as_ref()
+                    .is_some_and(|(key, _)| key.connection_id == id)
+                {
+                    self.saved_delete = None;
+                }
                 self.collapsed.retain(|key| key.connection_id != id);
                 if self.row_menu.as_deref() == Some(id.as_str()) {
                     self.row_menu = None;

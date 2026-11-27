@@ -41,11 +41,23 @@ pub struct TabId(pub u64);
 /// What a tab shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TabKind {
-    Table { object: String },
-    Query { draft: String },
-    Schema { object: String },
-    Agent { agent_session_id: String },
-    Result { title: String },
+    Table {
+        object: String,
+    },
+    /// `saved`: id of the saved query this tab edits (Save overwrites it).
+    Query {
+        draft: String,
+        saved: Option<String>,
+    },
+    Schema {
+        object: String,
+    },
+    Agent {
+        agent_session_id: String,
+    },
+    Result {
+        title: String,
+    },
 }
 
 impl TabKind {
@@ -311,11 +323,64 @@ impl WorktreeState {
     /// Stores the editor text of a Query tab; other tab kinds are left untouched.
     pub fn set_draft(&mut self, id: TabId, text: String) {
         if let Some(TabState {
-            kind: TabKind::Query { draft },
+            kind: TabKind::Query { draft, .. },
             ..
         }) = self.tabs.iter_mut().find(|t| t.id == id)
         {
             *draft = text;
+        }
+    }
+
+    /// Shows the Query tab of saved query `id`, opening one titled `name` with `sql` unless
+    /// it is already open.
+    pub fn open_saved_query(&mut self, id: &str, name: &str, sql: &str) -> TabId {
+        let open = self
+            .tabs
+            .iter()
+            .find(|t| matches!(&t.kind, TabKind::Query { saved: Some(s), .. } if s == id))
+            .map(|t| t.id);
+        if let Some(tab) = open {
+            self.activate_tab(tab);
+            return tab;
+        }
+        let tab = self.open_tab(TabKind::Query {
+            draft: sql.to_string(),
+            saved: Some(id.to_string()),
+        });
+        self.link_query(tab, id, name);
+        tab
+    }
+
+    /// The saved query a Query tab edits.
+    pub fn query_link(&self, tab: TabId) -> Option<&str> {
+        self.tabs
+            .iter()
+            .find(|t| t.id == tab)
+            .and_then(|t| match &t.kind {
+                TabKind::Query { saved, .. } => saved.as_deref(),
+                _ => None,
+            })
+    }
+
+    /// Makes the Query tab `tab` edit saved query `id`, titled `name`.
+    pub fn link_query(&mut self, tab: TabId, id: &str, name: &str) {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab)
+            && let TabKind::Query { saved, .. } = &mut t.kind
+        {
+            *saved = Some(id.to_string());
+            t.title = name.to_string();
+        }
+    }
+
+    /// After saved query `id` was deleted: its tabs keep their text as plain Query tabs.
+    pub fn unlink_saved(&mut self, id: &str) {
+        for t in &mut self.tabs {
+            if let TabKind::Query { saved, .. } = &mut t.kind
+                && saved.as_deref() == Some(id)
+            {
+                *saved = None;
+                t.title = t.kind.default_title();
+            }
         }
     }
 

@@ -1,5 +1,6 @@
 //! Manta desktop app: boots the backend services on a tokio runtime and opens the GPUI window.
 
+mod library;
 mod panes;
 mod views;
 

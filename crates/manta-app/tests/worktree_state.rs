@@ -27,6 +27,7 @@ fn switching_databases_preserves_everything() {
     let orders = wt.open_tab(table("orders"));
     let query = wt.open_tab(TabKind::Query {
         draft: String::new(),
+        saved: None,
     });
     wt.set_draft(query, "SELECT * FROM orders".into());
     let agent_tab = wt.split(query, SplitAxis::Vertical, agent("agent-1"));
@@ -52,7 +53,8 @@ fn switching_databases_preserves_everything() {
             (
                 query,
                 TabKind::Query {
-                    draft: "SELECT * FROM orders".into()
+                    draft: "SELECT * FROM orders".into(),
+                    saved: None,
                 }
             ),
             (agent_tab, agent("agent-1")),
@@ -74,6 +76,7 @@ fn closing_agent_tab_reports_session_for_revocation() {
     let mut wt = WorktreeState::default();
     let query = wt.open_tab(TabKind::Query {
         draft: String::new(),
+        saved: None,
     });
     let agent_tab = wt.split(query, SplitAxis::Horizontal, agent("agent-1"));
     assert_eq!(wt.live_agents, vec!["agent-1".to_string()]);
@@ -247,6 +250,7 @@ fn collapse_keeps_workspace_state() {
     wt.open_tab(table("orders"));
     let query = wt.open_tab(TabKind::Query {
         draft: String::new(),
+        saved: None,
     });
     wt.set_draft(query, "SELECT 1".into());
     wt.split(query, SplitAxis::Horizontal, agent("agent-1"));
@@ -274,7 +278,8 @@ fn collapse_keeps_workspace_state() {
     assert_eq!(a.live_agents, vec!["agent-1".to_string()]);
     assert!(a.tabs.iter().any(|t| t.kind
         == TabKind::Query {
-            draft: "SELECT 1".into()
+            draft: "SELECT 1".into(),
+            saved: None,
         }));
     assert_eq!(ws.active_worktree_key(), Some(&db_a));
 }
@@ -300,4 +305,40 @@ fn forget_connection_drops_its_worktrees_and_selection() {
     ws.forget_connection("conn-1");
     assert_eq!(ws.selected_connection(), Some("conn-2"));
     assert_eq!(ws.active_worktree_key(), Some(&kept));
+}
+
+/// A saved query opens once in a Query tab titled with its name; linking an open tab renames
+/// it, and deleting the saved query unlinks its tabs (keeping their text).
+#[test]
+fn saved_query_tabs_link_and_unlink() {
+    let mut wt = WorktreeState::default();
+    let tab = wt.open_saved_query("q1", "Active users", "SELECT 1");
+    assert_eq!(wt.tabs[0].title, "Active users");
+    assert_eq!(wt.query_link(tab), Some("q1"));
+    wt.open_tab(table("orders"));
+    // Already open: shown again, not duplicated.
+    assert_eq!(wt.open_saved_query("q1", "Active users", "ignored"), tab);
+    assert_eq!(wt.active_tab, Some(tab));
+    assert_eq!(wt.tabs.len(), 2);
+
+    let scratch = wt.open_tab(TabKind::Query {
+        draft: "SELECT 2".into(),
+        saved: None,
+    });
+    assert_eq!(wt.query_link(scratch), None);
+    wt.link_query(scratch, "q2", "Totals");
+    assert_eq!(wt.query_link(scratch), Some("q2"));
+    assert_eq!(wt.tabs[2].title, "Totals");
+
+    wt.unlink_saved("q1");
+    assert_eq!(wt.query_link(tab), None);
+    assert_eq!(wt.tabs[0].title, "Query");
+    assert_eq!(
+        wt.tabs[0].kind,
+        TabKind::Query {
+            draft: "SELECT 1".into(),
+            saved: None,
+        }
+    );
+    assert_eq!(wt.query_link(scratch), Some("q2"));
 }

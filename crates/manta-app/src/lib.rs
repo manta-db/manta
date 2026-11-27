@@ -7,5 +7,6 @@ pub mod form;
 pub mod grid;
 pub mod plus_menu;
 pub mod query;
+pub mod query_library;
 pub mod state;
 pub mod ui;

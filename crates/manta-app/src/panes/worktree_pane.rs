@@ -1,5 +1,6 @@
 //! Middle pane: the databases (worktrees) of the selected connection and, under the active
-//! one, its `Schemas -> Tables/Views` tree; clicking an object opens its Table tab.
+//! one, its saved queries and its `Schemas -> Tables/Views` tree; clicking an object opens its
+//! Table tab, clicking a saved query its Query tab.
 //! Everything is loaded off the UI thread.
 
 use gpui_kit::assets::IconName;
@@ -65,7 +66,10 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                     let badge = shell.state.badge_count(&key);
                     div()
                         .child(database_row(&key, selected, expanded, badge, cx))
-                        .when(expanded, |d| d.child(object_tree(shell, &key, cx)))
+                        .when(expanded, |d| {
+                            d.child(saved_queries(shell, &key, cx))
+                                .child(object_tree(shell, &key, cx))
+                        })
                         .child(live_agents(shell, &key, cx))
                 }))
                 .into_any_element()
@@ -262,6 +266,103 @@ fn live_agents(shell: &Shell, key: &WorktreeKey, cx: &Context<Shell>) -> Div {
     }
     div()
         .child(section(1, "Agents", rows.len(), cx))
+        .children(rows)
+}
+
+/// The database's saved queries under a `SAVED QUERIES n` heading (nothing when there are
+/// none). Clicking one opens its Query tab; the hover trash icon asks "Delete?" on the row.
+fn saved_queries(shell: &Shell, key: &WorktreeKey, cx: &Context<Shell>) -> Div {
+    let p = palette(cx);
+    let saved = shell.library.read(cx).data().saved(key);
+    if saved.is_empty() {
+        return div();
+    }
+    let rows: Vec<_> = saved
+        .iter()
+        .map(|query| {
+            let slug = format!("{}-{}", key.as_slug(), query.id);
+            let asking = shell
+                .saved_delete
+                .as_ref()
+                .is_some_and(|(k, id)| k == key && *id == query.id);
+            let row = row(1)
+                .id(SharedString::from(format!("saved-{slug}")))
+                .group("saved-row")
+                .child(
+                    Icon::new(IconName::FileCode)
+                        .size(px(13.))
+                        .text_color(rgb(p.muted)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(query.name.clone()),
+                );
+            if asking {
+                let (yes, no) = (key.clone(), query.id.clone());
+                return row
+                    .bg(rgb(p.hover))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(p.danger))
+                            .child("Delete?"),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("saved-delete-yes-{slug}")))
+                            .label("Yes")
+                            .xsmall()
+                            .danger()
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.delete_saved_query(&yes, &no, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("saved-delete-no-{slug}")))
+                            .label("No")
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.ask_delete_saved(None, cx)
+                            })),
+                    );
+            }
+            let (open_key, open_id) = (key.clone(), query.id.clone());
+            let ask = Some((key.clone(), query.id.clone()));
+            row.cursor_pointer()
+                .hover(|s| s.bg(rgb(p.hover)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    // Focus first: the Query tab focuses its editor after this.
+                    this.focus.focus(window, cx);
+                    this.open_saved_query(&open_key, &open_id, cx);
+                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .invisible()
+                        .group_hover("saved-row", |s| s.visible())
+                        .child(
+                            icon_button(
+                                SharedString::from(format!("saved-delete-{slug}")),
+                                IconName::Trash,
+                                "Delete saved query",
+                            )
+                            .xsmall()
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.ask_delete_saved(ask.clone(), cx);
+                                },
+                            )),
+                        ),
+                )
+        })
+        .collect();
+    div()
+        .child(section(1, "Saved queries", rows.len(), cx))
         .children(rows)
 }
 

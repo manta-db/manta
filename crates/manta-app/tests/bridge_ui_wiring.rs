@@ -100,6 +100,7 @@ fn open_object_tab_reuses_existing() {
     });
     let query = ws.worktree_mut(&a).open_tab(TabKind::Query {
         draft: String::new(),
+        saved: None,
     });
     assert_eq!(ws.worktree(&a).unwrap().active_tab, Some(query));
 
@@ -392,6 +393,7 @@ fn user_opens_replace_the_active_pane_unless_it_is_an_agent() {
     wt.activate_tab(users);
     let query = wt.open_tab(TabKind::Query {
         draft: String::new(),
+        saved: None,
     });
     assert_eq!(wt.split_root.leaves(), vec![query, agent]);
     // Active pane shows the agent: the other pane is reused instead.

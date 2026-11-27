@@ -34,6 +34,8 @@ gpui_kit::actions!(
         SelectNext,
         /// Runs the highlighted entry (palette, "+" menu).
         ConfirmSelection,
+        /// Saves the Query tab's text as a saved query (Ctrl+S, Cmd+S on macOS).
+        SaveQuery,
     ]
 );
 
@@ -45,6 +47,14 @@ pub const TERMINAL: &str = manta_terminal::view::KEY_CONTEXT;
 pub const COMMAND_PALETTE: &str = "CommandPalette";
 /// Key context of the "+" menu's content.
 pub const PLUS_MENU: &str = "PlusMenu";
+/// Key context of a Query tab.
+pub const QUERY_VIEW: &str = "QueryView";
+/// Save chord of a Query tab.
+const SAVE_QUERY_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-s"
+} else {
+    "ctrl-s"
+};
 
 /// Whether an app chord stays active while a terminal has focus: only Ctrl+Shift+A
 /// (approvals), Ctrl+Shift+B (worktree column) and Ctrl+Shift+P (palette).
@@ -90,6 +100,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("up", SelectPrev, Some(PLUS_MENU)),
         KeyBinding::new("down", SelectNext, Some(PLUS_MENU)),
         KeyBinding::new("enter", ConfirmSelection, Some(PLUS_MENU)),
+        KeyBinding::new(SAVE_QUERY_KEYS, SaveQuery, Some(QUERY_VIEW)),
     ]
 }
 

@@ -63,3 +63,19 @@ fn bindings_gate_terminal_chords_by_context() {
             .all(|b| !is_chord(b, "ctrl-shift-c") && !is_chord(b, "ctrl-shift-v"))
     );
 }
+
+/// Save in a Query tab is bound only inside the tab, so it never shadows other views.
+#[test]
+fn save_query_is_bound_in_query_tabs() {
+    let chord = if cfg!(target_os = "macos") {
+        "cmd-s"
+    } else {
+        "ctrl-s"
+    };
+    let bindings = key_bindings();
+    let binding = bindings
+        .iter()
+        .find(|b| is_chord(b, chord))
+        .expect("save binding");
+    assert_eq!(binding.predicate().unwrap().to_string(), "QueryView");
+}

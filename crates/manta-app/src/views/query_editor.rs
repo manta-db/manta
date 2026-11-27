@@ -2,21 +2,32 @@
 //! database's tables and columns) above the result of the last run. Ctrl+Enter (Cmd+Enter on
 //! macOS) or Run executes the selection, or the whole text, through the shared execution policy
 //! on the tokio runtime; Cancel drops the running query.
+//!
+//! Every run is recorded in the database's history (the History column lists it; a click loads
+//! a run back into the editor, undoable). Save (Ctrl+S) names the text as a saved query, or
+//! overwrites the saved query this tab edits.
 
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{CompletionProvider, Editor, EditorState, InputEvent, Rope};
+use gpui_kit::component::input::{
+    CompletionProvider, Editor, EditorState, Escape, Input, InputEvent, InputState, Rope,
+};
+use gpui_kit::component::{Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lsp_types::{CompletionContext, CompletionItem, CompletionResponse};
 use manta_app::query::{QueryRun, completions, run_query, run_text};
+use manta_app::query_library::{HistoryItem, RunOutcome, filter_history, first_line, history_meta};
+use manta_app::state::now_ms;
 use manta_app::ui::chrome::empty_state;
-use manta_app::ui::components::{focus_on_press, ghost_button, primary_button};
-use manta_app::ui::theme_runtime::palette;
+use manta_app::ui::components::{focus_on_press, ghost_button, primary_button, section_label};
+use manta_app::ui::shortcuts::{CloseOverlay, QUERY_VIEW, SaveQuery};
+use manta_app::ui::theme_runtime::{mono_font, palette};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{DriverProvider as _, QueryResult};
 use manta_drivers::manager::ConnectionManager;
@@ -24,6 +35,7 @@ use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
 
 use crate::Services;
+use crate::library::Library;
 use crate::views::data_grid::{self, column_widths};
 
 const RUN_SHORTCUT: &str = if cfg!(target_os = "macos") {
@@ -34,6 +46,23 @@ const RUN_SHORTCUT: &str = if cfg!(target_os = "macos") {
 
 /// The editor text changed; the shell stores it as the tab's draft.
 pub struct DraftChanged(pub String);
+
+/// The tab's text was saved as a new saved query; the shell links the tab to it.
+pub struct LinkedSaved {
+    pub id: String,
+    pub name: String,
+}
+
+/// What a Query tab view starts from: the tab's draft, the saved query it edits and the
+/// database's table and column names for completion.
+pub struct QuerySeed {
+    pub draft: String,
+    pub saved: Option<String>,
+    pub names: Vec<String>,
+}
+
+/// Width of the History column.
+const HISTORY_WIDTH: f32 = 280.;
 
 /// Table and column names of the worktree, shared with the completion provider.
 type Names = Rc<RefCell<Vec<String>>>;
@@ -96,10 +125,22 @@ pub struct QueryView {
     h_scroll: ScrollHandle,
     runtime: Handle,
     manager: Arc<ConnectionManager>,
+    library: Entity<Library>,
+    /// The SQL being run and when it started, recorded in the history when it ends.
+    running_sql: Option<(String, Instant)>,
+    /// Id of the saved query this tab edits.
+    saved: Option<String>,
+    /// The name field shown by Save in an unlinked tab, with its subscription.
+    naming: Option<(Entity<InputState>, Subscription)>,
+    name_error: Option<String>,
+    history_open: bool,
+    history_filter: Entity<InputState>,
+    history_scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<DraftChanged> for QueryView {}
+impl EventEmitter<LinkedSaved> for QueryView {}
 
 impl Drop for QueryView {
     fn drop(&mut self) {
@@ -113,17 +154,17 @@ impl QueryView {
     pub fn new(
         key: WorktreeKey,
         connection: &ConnectionConfig,
-        draft: &str,
-        names: Vec<String>,
+        seed: QuerySeed,
+        library: Entity<Library>,
         services: &Services,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let names: Names = Rc::new(RefCell::new(names));
+        let names: Names = Rc::new(RefCell::new(seed.names));
         let editor = cx.new(|cx| {
             let mut editor = EditorState::new(window, cx)
                 .language("sql")
-                .default_value(draft.to_string());
+                .default_value(seed.draft);
             editor.lsp_mut().completion_provider = Some(Rc::new(SqlCompletion {
                 names: names.clone(),
             }));
@@ -134,18 +175,32 @@ impl QueryView {
         window.defer(cx, move |window, cx| {
             focus.update(cx, |editor, cx| editor.focus(window, cx)).ok();
         });
-        let subscriptions = vec![cx.subscribe(
-            &editor,
-            |this: &mut Self, editor, event: &InputEvent, cx| match event {
-                InputEvent::Change => {
-                    cx.emit(DraftChanged(editor.read(cx).value().to_string()));
-                }
-                InputEvent::PressEnter {
-                    secondary: true, ..
-                } => this.run(cx),
-                _ => {}
-            },
-        )];
+        let history_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
+        let subscriptions = vec![
+            cx.subscribe(
+                &editor,
+                |this: &mut Self, editor, event: &InputEvent, cx| match event {
+                    InputEvent::Change => {
+                        cx.emit(DraftChanged(editor.read(cx).value().to_string()));
+                    }
+                    InputEvent::PressEnter {
+                        secondary: true, ..
+                    } => this.run(cx),
+                    _ => {}
+                },
+            ),
+            cx.subscribe(
+                &history_filter,
+                |this: &mut Self, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.history_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                        cx.notify();
+                    }
+                },
+            ),
+            // New runs and saves (from any tab) show up in the History column.
+            cx.observe(&library, |_, _, cx| cx.notify()),
+        ];
         Self {
             key,
             engine: connection.engine,
@@ -161,7 +216,22 @@ impl QueryView {
             h_scroll: ScrollHandle::new(),
             runtime: services.runtime.clone(),
             manager: services.manager.clone(),
+            library,
+            running_sql: None,
+            saved: seed.saved,
+            naming: None,
+            name_error: None,
+            history_open: false,
+            history_filter,
+            history_scroll: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
+        }
+    }
+
+    /// After saved query `id` was deleted: this tab keeps its text but no longer saves to it.
+    pub fn unlink(&mut self, id: &str) {
+        if self.saved.as_deref() == Some(id) {
+            self.saved = None;
         }
     }
 
@@ -191,6 +261,7 @@ impl QueryView {
         self.status = None;
         self.error = None;
         self.rows = None;
+        self.running_sql = Some((sql.clone(), Instant::now()));
         let manager = self.manager.clone();
         let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
         let (engine, access) = (self.engine, self.access);
@@ -210,7 +281,7 @@ impl QueryView {
                     return;
                 }
                 view.running = None;
-                view.finish(result);
+                view.finish(result, cx);
                 cx.notify();
             })
             .ok();
@@ -219,7 +290,30 @@ impl QueryView {
         cx.notify();
     }
 
-    fn finish(&mut self, result: Result<QueryRun, String>) {
+    fn finish(&mut self, result: Result<QueryRun, String>, cx: &mut Context<Self>) {
+        if let Some((sql, started)) = self.running_sql.take() {
+            let (outcome, duration_ms) = match &result {
+                Ok(run) if run.write => (
+                    RunOutcome::Affected(run.result.rows_affected),
+                    run.result.execution_time_ms,
+                ),
+                Ok(run) => (
+                    RunOutcome::Rows(run.result.rows.len() as u64),
+                    run.result.execution_time_ms,
+                ),
+                Err(err) => (RunOutcome::error(err), started.elapsed().as_millis() as u64),
+            };
+            let item = HistoryItem {
+                sql,
+                at_ms: now_ms(),
+                duration_ms,
+                outcome,
+            };
+            let key = self.key.clone();
+            self.library.update(cx, |library, cx| {
+                library.change(cx, |l| l.record_run(&key, item))
+            });
+        }
         match result {
             Ok(run) => {
                 self.status = Some(run.summary());
@@ -237,9 +331,205 @@ impl QueryView {
         if let Some(job) = self.running.take() {
             job.abort();
             self.generation += 1;
+            self.running_sql = None;
             self.status = Some("Cancelled".into());
             cx.notify();
         }
+    }
+
+    /// Save: overwrites the saved query this tab edits, or asks for a name.
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.naming.is_some() {
+            return self.confirm_name(window, cx);
+        }
+        let sql = self.editor.read(cx).value().to_string();
+        if let Some(id) = self.saved.clone() {
+            let key = self.key.clone();
+            let name = self.library.update(cx, |library, cx| {
+                library.change(cx, |l| {
+                    l.update_sql(&key, &id, &sql, now_ms())
+                        .then(|| l.saved_query(&key, &id).map(|q| q.name.clone()))
+                        .flatten()
+                })
+            });
+            if let Some(name) = name {
+                self.status = Some(format!("Saved “{name}”"));
+                cx.notify();
+                return;
+            }
+            // Deleted meanwhile: save it anew.
+            self.saved = None;
+        }
+        self.start_naming(window, cx);
+    }
+
+    fn start_naming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.naming.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Name this query"));
+            let subscription = cx.subscribe_in(
+                &input,
+                window,
+                |this: &mut Self, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => this.confirm_name(window, cx),
+                    InputEvent::Change => {
+                        this.name_error = None;
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            );
+            self.naming = Some((input, subscription));
+            self.name_error = None;
+        }
+        if let Some((input, _)) = &self.naming {
+            input.update(cx, |input, cx| input.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn confirm_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((input, _)) = &self.naming else {
+            return;
+        };
+        let name = input.read(cx).value().trim().to_string();
+        let sql = self.editor.read(cx).value().to_string();
+        let key = self.key.clone();
+        let saved = self.library.update(cx, |library, cx| {
+            library.change(cx, |l| l.save_new(&key, &name, &sql, now_ms()))
+        });
+        match saved {
+            Ok(id) => {
+                self.saved = Some(id.clone());
+                self.status = Some(format!("Saved “{name}”"));
+                self.close_naming(window, cx);
+                cx.emit(LinkedSaved { id, name });
+            }
+            Err(err) => {
+                self.name_error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    fn close_naming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.naming = None;
+        self.name_error = None;
+        self.editor
+            .update(cx, |editor, cx| editor.focus(window, cx));
+        cx.notify();
+    }
+
+    fn toggle_history(&mut self, cx: &mut Context<Self>) {
+        self.history_open = !self.history_open;
+        cx.notify();
+    }
+
+    /// Loads a past run into the editor, replacing its text (Ctrl+Z brings the text back).
+    fn load_history(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            editor.replace_all(sql.clone(), window, cx);
+            editor.focus(window, cx);
+        });
+        cx.emit(DraftChanged(sql));
+        cx.notify();
+    }
+
+    /// The History column: the database's runs, newest first, filtered by the field.
+    fn render_history(&self, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
+        let filter = self.history_filter.read(cx).value().to_string();
+        let library = self.library.read(cx).data();
+        let total = library.history(&self.key).len();
+        let shown = filter_history(library.history(&self.key), &filter).len();
+        let list = if shown == 0 {
+            empty_state(
+                p,
+                if total == 0 {
+                    "Runs from this database show up here"
+                } else {
+                    "No run matches"
+                },
+            )
+            .into_any_element()
+        } else {
+            uniform_list(
+                "query-history",
+                shown,
+                cx.processor(|this, range: Range<usize>, _window, cx| this.history_rows(range, cx)),
+            )
+            .track_scroll(&self.history_scroll)
+            .size_full()
+            .into_any_element()
+        };
+        div()
+            .flex_none()
+            .w(px(HISTORY_WIDTH))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(p.sidebar2))
+            .border_l_1()
+            .border_color(rgb(p.border))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .px_2()
+                    .pt_2()
+                    .pb_1p5()
+                    .child(section_label("History", Some(total), cx))
+                    .child(Input::new(&self.history_filter).xsmall()),
+            )
+            .child(div().flex_1().min_h_0().child(list))
+    }
+
+    fn history_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let p = palette(cx);
+        let mono = mono_font(cx);
+        let now = now_ms();
+        let filter = self.history_filter.read(cx).value().to_string();
+        let items = self.library.read(cx).data().history(&self.key).to_vec();
+        let shown = filter_history(&items, &filter);
+        shown[range.start.min(shown.len())..range.end.min(shown.len())]
+            .iter()
+            .map(|&i| {
+                let item = &items[i];
+                let failed = matches!(item.outcome, RunOutcome::Error(_));
+                let meta = match &item.outcome {
+                    RunOutcome::Error(msg) => format!("{} — {msg}", history_meta(item, now)),
+                    _ => history_meta(item, now),
+                };
+                let sql = item.sql.clone();
+                div()
+                    .id(("history-row", i))
+                    .mx_1()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(p.hover)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.load_history(sql.clone(), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_size(px(12.))
+                            .child(first_line(&item.sql).to_string()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(rgb(if failed { p.danger } else { p.muted }))
+                            .child(meta),
+                    )
+                    .into_any_element()
+            })
+            .collect()
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
@@ -255,6 +545,48 @@ impl QueryView {
             (Some(_), _) => Some("Running…".to_string()),
             (None, status) => status.clone(),
         };
+        let save = ghost_button("query-save", "Save", Some(IconName::Save))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.save(window, cx)));
+        let history = ghost_button("query-history-toggle", "History", Some(IconName::Clock))
+            .selected(self.history_open)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_history(cx)));
+        let middle = match &self.naming {
+            Some((input, _)) => div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                // The field's own Escape propagates here: cancel the naming.
+                .on_action(
+                    cx.listener(|this, _: &Escape, window, cx| this.close_naming(window, cx)),
+                )
+                .on_action(
+                    cx.listener(|this, _: &CloseOverlay, window, cx| this.close_naming(window, cx)),
+                )
+                .child(div().w(px(200.)).child(Input::new(input).xsmall()))
+                .child(primary_button("query-save-confirm", "Save", None).on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.confirm_name(window, cx)),
+                ))
+                .child(ghost_button("query-save-cancel", "Cancel", None).on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.close_naming(window, cx)),
+                ))
+                .when_some(self.name_error.clone(), |d, err| {
+                    d.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(p.danger))
+                            .child(err),
+                    )
+                }),
+            None => div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(rgb(p.muted))
+                .child(format!("{RUN_SHORTCUT} runs the selection, or everything")),
+        };
         div()
             .flex()
             .flex_none()
@@ -267,17 +599,12 @@ impl QueryView {
             .border_color(rgb(p.border))
             .text_xs()
             .child(button)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(rgb(p.muted))
-                    .child(format!("{RUN_SHORTCUT} runs the selection, or everything")),
-            )
+            .child(save)
+            .child(middle)
             .when_some(status, |d, status| {
                 d.child(div().flex_none().text_color(rgb(p.muted)).child(status))
             })
+            .child(history)
     }
 
     fn render_results(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -314,18 +641,12 @@ impl QueryView {
 impl Render for QueryView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
-        div()
-            // A press on the results, the gaps or the toolbar keeps typing in the editor;
-            // the toolbar's buttons take focus themselves.
-            .on_mouse_down(
-                MouseButton::Left,
-                focus_on_press(self.editor.focus_handle(cx)),
-            )
-            .size_full()
+        let main = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(p.panel))
-            .child(self.render_toolbar(cx))
             .child(
                 div()
                     .flex_1()
@@ -352,6 +673,28 @@ impl Render for QueryView {
                         )
                     })
                     .child(div().flex_1().min_h_0().child(self.render_results(cx))),
+            );
+        div()
+            .key_context(QUERY_VIEW)
+            .on_action(cx.listener(|this, _: &SaveQuery, window, cx| this.save(window, cx)))
+            // A press on the results, the gaps or the toolbar keeps typing in the editor;
+            // the toolbar's buttons and fields take focus themselves.
+            .on_mouse_down(
+                MouseButton::Left,
+                focus_on_press(self.editor.focus_handle(cx)),
+            )
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(p.panel))
+            .child(self.render_toolbar(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(main)
+                    .when(self.history_open, |d| d.child(self.render_history(cx))),
             )
     }
 }
