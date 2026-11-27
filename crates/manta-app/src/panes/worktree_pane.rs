@@ -172,7 +172,9 @@ fn database_row(
         .cursor_pointer()
         .when(selected, |d| d.bg(rgb(p.selected)))
         .when(!selected, |d| d.hover(|s| s.bg(rgb(p.hover))))
-        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            // Like a file tree, a row takes keyboard focus so the app shortcuts apply.
+            this.focus.focus(window, cx);
             this.select_worktree(target.clone(), cx);
         }))
         .child(
@@ -364,7 +366,9 @@ fn schema_group(
                     )))
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(p.hover)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        // Focus first: a view the tab opens may focus itself after this.
+                        this.focus.focus(window, cx);
                         this.open_object(&target, object.clone(), cx);
                     }))
                     .into_any_element()
