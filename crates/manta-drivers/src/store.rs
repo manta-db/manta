@@ -296,7 +296,10 @@ impl ConnectionStore {
         self.save(cfg, secrets)
     }
 
-    /// Removes a connection and its stored secrets. Unknown ids are a no-op.
+    /// Removes a connection and its stored secrets. Unknown ids are a no-op. The secrets go
+    /// first: if the secret store fails, the connection stays listed and a retry works; if
+    /// the config write then fails, the connection stays without secrets and a retry still
+    /// works (a missing secret deletes as `Ok`).
     pub fn delete(&self, id: &str) -> Result<()> {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut all = self.list()?;
@@ -304,11 +307,10 @@ impl ConnectionStore {
             return Ok(());
         };
         let removed = all.remove(pos);
-        self.write_all(&all)?;
         if let Some(r) = removed.secret_ref {
             self.secrets.delete(&r)?;
         }
-        Ok(())
+        self.write_all(&all)
     }
 
     /// Loads the secrets saved for connection `id` (empty when it has none).

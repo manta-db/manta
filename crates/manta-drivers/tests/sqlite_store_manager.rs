@@ -106,6 +106,50 @@ fn store_never_writes_plaintext_secret() {
     assert!(mem.get(&secret_ref).unwrap().is_none());
 }
 
+/// Secret store whose `delete` fails, like a locked keyring.
+#[derive(Default)]
+struct LockedOnDelete(InMemorySecretStore);
+
+impl SecretStore for LockedOnDelete {
+    fn get(&self, key: &str) -> manta_core::Result<Option<String>> {
+        self.0.get(key)
+    }
+
+    fn set(&self, key: &str, value: &str) -> manta_core::Result<()> {
+        self.0.set(key, value)
+    }
+
+    fn delete(&self, _key: &str) -> manta_core::Result<()> {
+        Err(manta_core::MantaError::Auth("keyring locked".into()))
+    }
+}
+
+/// A keyring failure changes nothing: the connection stays listed with its secret, so the
+/// row the UI keeps is true and a retry can still remove both.
+#[test]
+fn store_delete_keeps_connection_when_secret_delete_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(LockedOnDelete::default());
+    let store = ConnectionStore::new(dir.path().join("connections.json"), secrets.clone());
+    let cfg = ConnectionConfig::new("pg", EngineKind::Postgres, EnvTag::Local);
+    let saved = store
+        .save(
+            cfg.clone(),
+            ResolvedSecrets {
+                password: Some("pw".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let secret_ref = saved.secret_ref.expect("secret_ref generated");
+
+    let err = store.delete(&cfg.id).unwrap_err();
+    assert!(err.to_string().contains("keyring locked"), "{err}");
+    assert_eq!(store.list().unwrap().len(), 1);
+    assert!(store.get(&cfg.id).unwrap().is_some());
+    assert!(secrets.get(&secret_ref).unwrap().is_some());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn manager_opens_each_connection_once_under_concurrency() {
     let dir = tempfile::tempdir().unwrap();
