@@ -1597,3 +1597,168 @@ async fn live_mysql_stream_read_dropped_receiver_leaves_pool_clean() {
             .unwrap();
     }
 }
+
+struct PgCleanup {
+    stmts: Vec<String>,
+}
+
+impl Drop for PgCleanup {
+    fn drop(&mut self) {
+        let stmts = std::mem::take(&mut self.stmts);
+        let _ = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let d = pg().await;
+                    for sql in stmts {
+                        let _ = d.execute_write("postgres", &sql).await;
+                    }
+                });
+        })
+        .join();
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_PG_URL"]
+async fn live_pg_fk_referenced_table_is_schema_qualified() {
+    let d = pg().await;
+    let schema = uniq("s");
+    let child = uniq("ord");
+    let _cleanup = PgCleanup {
+        stmts: vec![
+            format!("DROP TABLE IF EXISTS public.{child}"),
+            format!("DROP SCHEMA IF EXISTS {schema} CASCADE"),
+        ],
+    };
+    d.execute_write(
+        "postgres",
+        &format!(
+            "CREATE SCHEMA {schema}; \
+             CREATE TABLE {schema}.\"Customers\" (id int PRIMARY KEY); \
+             CREATE TABLE public.{child} (id int PRIMARY KEY, customer_id int REFERENCES {schema}.\"Customers\"(id))"
+        ),
+    )
+    .await
+    .unwrap();
+    let s = d
+        .get_schema("postgres", Some(&format!("public.{child}")))
+        .await
+        .unwrap();
+    let fk = &s.objects[0].foreign_keys[0];
+    assert_eq!(fk.referenced_table, format!("{schema}.Customers"));
+    assert_eq!(fk.referenced_columns, vec!["id"]);
+}
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_PG_URL"]
+async fn live_pg_result_columns_have_origin() {
+    use manta_core::driver::ColumnOrigin;
+    let d = pg().await;
+    let parent = uniq("cust");
+    let child = uniq("ord");
+    let _cleanup = PgCleanup {
+        stmts: vec![
+            format!("DROP TABLE IF EXISTS public.{child}"),
+            format!("DROP TABLE IF EXISTS public.{parent}"),
+        ],
+    };
+    d.execute_write(
+        "postgres",
+        &format!(
+            "CREATE TABLE public.{parent} (id int PRIMARY KEY, name text); \
+             CREATE TABLE public.{child} (id int PRIMARY KEY, customer_id int REFERENCES public.{parent}(id)); \
+             INSERT INTO public.{parent} VALUES (1, 'Ada'); \
+             INSERT INTO public.{child} VALUES (10, 1)"
+        ),
+    )
+    .await
+    .unwrap();
+    let res = d
+        .execute_read(
+            "postgres",
+            &format!(
+                "SELECT o.id, o.customer_id AS cid, c.name, count(*) OVER () AS n \
+                 FROM public.{child} o JOIN public.{parent} c ON c.id = o.customer_id"
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        res.columns[0].origin,
+        Some(ColumnOrigin {
+            database: None,
+            table: format!("public.{child}"),
+            column: "id".into(),
+        })
+    );
+    assert_eq!(
+        res.columns[1].origin,
+        Some(ColumnOrigin {
+            database: None,
+            table: format!("public.{child}"),
+            column: "customer_id".into(),
+        })
+    );
+    assert_eq!(
+        res.columns[2].origin,
+        Some(ColumnOrigin {
+            database: None,
+            table: format!("public.{parent}"),
+            column: "name".into(),
+        })
+    );
+    assert_eq!(res.columns[3].origin, None);
+}
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_PG_URL"]
+async fn live_pg_referencing_keys() {
+    let d = pg().await;
+    let parent = uniq("p");
+    let c1 = uniq("c1");
+    let c2 = uniq("c2");
+    let other_schema = uniq("s");
+    let _cleanup = PgCleanup {
+        stmts: vec![
+            format!("DROP SCHEMA IF EXISTS {other_schema} CASCADE"),
+            format!("DROP TABLE IF EXISTS public.{c1}"),
+            format!("DROP TABLE IF EXISTS public.{parent}"),
+        ],
+    };
+    d.execute_write(
+        "postgres",
+        &format!(
+            "CREATE TABLE public.{parent} (a int, b int, PRIMARY KEY (a, b)); \
+             CREATE TABLE public.{c1} (id int PRIMARY KEY, pa int, pb int, \
+                CONSTRAINT fk_c1 FOREIGN KEY (pa, pb) REFERENCES public.{parent}(a, b)); \
+             CREATE SCHEMA {other_schema}; \
+             CREATE TABLE {other_schema}.{c2} (id int PRIMARY KEY, pa int, pb int, \
+                CONSTRAINT fk_c2 FOREIGN KEY (pa, pb) REFERENCES public.{parent}(a, b))"
+        ),
+    )
+    .await
+    .unwrap();
+    let keys = d
+        .referencing_keys("postgres", &format!("public.{parent}"))
+        .await
+        .unwrap();
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    let k1 = keys
+        .iter()
+        .find(|k| k.table == format!("public.{c1}"))
+        .expect("c1 referencing key");
+    assert_eq!(k1.columns, vec!["pa", "pb"]);
+    assert_eq!(k1.referenced_columns, vec!["a", "b"]);
+    assert_eq!(k1.database, None);
+    let k2 = keys
+        .iter()
+        .find(|k| k.table == format!("{other_schema}.{c2}"))
+        .expect("c2 referencing key");
+    assert_eq!(k2.columns, vec!["pa", "pb"]);
+    assert_eq!(k2.referenced_columns, vec!["a", "b"]);
+    assert_eq!(k2.database, None);
+}

@@ -318,9 +318,11 @@ pub fn reconstruct_ddl(engine: EngineKind, object: &ObjectSchema) -> String {
         lines.push(format!("PRIMARY KEY ({})", list(&pk)));
     }
     for fk in &object.foreign_keys {
-        // PostgreSQL reports the referenced table already quoted and qualified as needed.
         let referenced = match engine {
-            EngineKind::Postgres => fk.referenced_table.clone(),
+            EngineKind::Postgres => {
+                let (s, t) = split_object_ref(engine, &fk.referenced_table);
+                quote_qualified(engine, s, t)
+            }
             _ => q(&fk.referenced_table),
         };
         let constraint = fk
@@ -351,4 +353,40 @@ pub fn reconstruct_ddl(engine: EngineKind, object: &ObjectSchema) -> String {
         ));
     }
     ddl
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use manta_core::driver::ForeignKeyInfo;
+
+    #[test]
+    fn pg_ddl_quotes_qualified_referenced_table() {
+        let obj = ObjectSchema {
+            name: "orders".into(),
+            schema: Some("public".into()),
+            kind: "table".into(),
+            columns: vec![ColumnInfo {
+                name: "customer_id".into(),
+                data_type: "integer".into(),
+                nullable: false,
+                is_primary_key: false,
+                default_value: None,
+                origin: None,
+            }],
+            indexes: vec![],
+            foreign_keys: vec![ForeignKeyInfo {
+                name: Some("orders_customer_fk".into()),
+                columns: vec!["customer_id".into()],
+                referenced_table: "sales.Customers".into(),
+                referenced_columns: vec!["id".into()],
+                referenced_database: None,
+            }],
+        };
+        let ddl = reconstruct_ddl(EngineKind::Postgres, &obj);
+        assert!(
+            ddl.contains("REFERENCES \"sales\".\"Customers\" (\"id\")"),
+            "{ddl}"
+        );
+    }
 }

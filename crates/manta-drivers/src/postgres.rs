@@ -16,8 +16,9 @@ use bytes::{BufMut, BytesMut};
 use deadpool_postgres::{ManagerConfig, Object, Pool, RecyclingMethod, Runtime};
 use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{
-    CellEdit, ColumnInfo, DataModel, DriverAdapter, DriverCapabilities, ForeignKeyInfo, IndexInfo,
-    ObjectSchema, PageRequest, QueryResult, ReadBatch, ReadSource, SchemaSummary, Value,
+    CellEdit, ColumnInfo, ColumnOrigin, DataModel, DriverAdapter, DriverCapabilities,
+    ForeignKeyInfo, IndexInfo, ObjectSchema, PageRequest, QueryResult, ReadBatch, ReadSource,
+    ReferencingKey, SchemaSummary, Value,
 };
 use manta_core::{MantaError, Result};
 use tokio_postgres::tls::MakeTlsConnect;
@@ -26,7 +27,7 @@ use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::cancel::{ExecGuard, Executions};
-use crate::sql_util::{build_edit_sql_in, build_page_sql_in, build_select_sql_in};
+use crate::sql_util::{build_edit_sql_in, build_page_sql_in, build_select_sql_in, quote_qualified};
 use crate::ssh::{SshTunnel, SshTunnelManager};
 use crate::tls::build_rustls_config;
 
@@ -383,6 +384,7 @@ impl PostgresDriver {
         &self,
         database: &str,
         queries: &[(String, Option<usize>)],
+        with_origin: bool,
     ) -> Result<Vec<QueryResult>> {
         let mut conn = self.acquire(database).await?;
         conn.dirty = true;
@@ -391,7 +393,7 @@ impl PostgresDriver {
         let mut failure = None;
         let mut plain = true;
         for (sql, limit) in queries {
-            match run_query(conn.client(), sql, *limit, &mut plain).await {
+            match run_query(conn.client(), sql, *limit, with_origin, &mut plain).await {
                 Ok(r) => out.push(r),
                 Err(e) => {
                     failure = Some(e);
@@ -421,12 +423,16 @@ async fn run_query(
     client: &Client,
     sql: &str,
     limit: Option<usize>,
+    with_origin: bool,
     plain: &mut bool,
 ) -> Result<QueryResult> {
     let start = Instant::now();
     let sql = sql.trim().trim_end_matches(';').trim_end();
     let stmt = client.prepare(sql).await.map_err(pg_err)?;
-    let (types, columns) = describe(&stmt);
+    let (types, mut columns) = describe(&stmt);
+    if with_origin {
+        attach_origins(client, &stmt, &mut columns).await?;
+    }
     let mut msgs = None;
     if !types.is_empty() && declare_cursor(client, sql).await? {
         let fetch = match limit {
@@ -493,6 +499,58 @@ async fn close_cursor(client: &Client) -> Result<()> {
         .simple_query(&format!("CLOSE {CURSOR}; RELEASE SAVEPOINT manta_decl"))
         .await
         .map_err(pg_err)?;
+    Ok(())
+}
+
+/// Resolves base-table origins for `stmt`'s columns via one catalog lookup.
+async fn attach_origins(
+    client: &Client,
+    stmt: &tokio_postgres::Statement,
+    columns: &mut [ColumnInfo],
+) -> Result<()> {
+    let mut oids: Vec<i64> = stmt
+        .columns()
+        .iter()
+        .filter_map(|c| c.table_oid().filter(|&o| o != 0).map(i64::from))
+        .collect();
+    oids.sort_unstable();
+    oids.dedup();
+    if oids.is_empty() {
+        return Ok(());
+    }
+    let rows = client
+        .query(
+            "SELECT c.oid::int8, n.nspname::text, c.relname::text, a.attnum, a.attname::text \
+             FROM pg_class c \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 \
+             WHERE c.oid::int8 = ANY($1)",
+            &[&oids],
+        )
+        .await
+        .map_err(pg_err)?;
+    let mut map: HashMap<(i64, i16), (String, String)> = HashMap::with_capacity(rows.len());
+    for r in &rows {
+        let oid: i64 = r.get(0);
+        let schema: String = r.get(1);
+        let table: String = r.get(2);
+        let attnum: i16 = r.get(3);
+        let col: String = r.get(4);
+        map.insert((oid, attnum), (format!("{schema}.{table}"), col));
+    }
+    for (sc, info) in stmt.columns().iter().zip(columns.iter_mut()) {
+        if let (Some(oid), Some(attnum)) = (sc.table_oid(), sc.column_id())
+            && oid != 0
+            && attnum > 0
+            && let Some((table, column)) = map.get(&(i64::from(oid), attnum))
+        {
+            info.origin = Some(ColumnOrigin {
+                database: None,
+                table: table.clone(),
+                column: column.clone(),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -677,12 +735,14 @@ async fn object_schema(
                           FROM unnest(con.conkey) WITH ORDINALITY k(attnum, ord) \
                           JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum \
                           ORDER BY k.ord), \
-                    con.confrelid::regclass::text, \
+                    format('%s.%s', fn.nspname, fc.relname), \
                     ARRAY(SELECT a.attname::text \
                           FROM unnest(con.confkey) WITH ORDINALITY k(attnum, ord) \
                           JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum \
                           ORDER BY k.ord) \
              FROM pg_constraint con \
+             JOIN pg_class fc ON fc.oid = con.confrelid \
+             JOIN pg_namespace fn ON fn.oid = fc.relnamespace \
              WHERE con.conrelid = $1::int8::oid AND con.contype = 'f' ORDER BY con.conname",
             &[&oid],
         )
@@ -783,6 +843,44 @@ impl DriverAdapter for PostgresDriver {
         Ok(SchemaSummary { database, objects })
     }
 
+    async fn referencing_keys(&self, database: &str, object: &str) -> Result<Vec<ReferencingKey>> {
+        let (schema, table) = split_object(object);
+        let qualified = quote_qualified(ENGINE, schema, table);
+        let conn = self.acquire(database).await?;
+        let rows = conn
+            .client()
+            .query(
+                "SELECT con.conname::text, \
+                        format('%s.%s', cn.nspname, cc.relname), \
+                        ARRAY(SELECT a.attname::text \
+                              FROM unnest(con.conkey) WITH ORDINALITY k(attnum, ord) \
+                              JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum \
+                              ORDER BY k.ord), \
+                        ARRAY(SELECT a.attname::text \
+                              FROM unnest(con.confkey) WITH ORDINALITY k(attnum, ord) \
+                              JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum \
+                              ORDER BY k.ord) \
+                 FROM pg_constraint con \
+                 JOIN pg_class cc ON cc.oid = con.conrelid \
+                 JOIN pg_namespace cn ON cn.oid = cc.relnamespace \
+                 WHERE con.contype = 'f' AND con.confrelid = $1::text::regclass \
+                 ORDER BY cn.nspname, cc.relname, con.conname",
+                &[&qualified],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(rows
+            .iter()
+            .map(|r| ReferencingKey {
+                name: Some(r.get(0)),
+                table: r.get(1),
+                database: None,
+                columns: r.get(2),
+                referenced_columns: r.get(3),
+            })
+            .collect())
+    }
+
     async fn fetch_page(&self, database: &str, req: PageRequest) -> Result<QueryResult> {
         let (schema, table) = split_object(&req.object);
         let table = table.to_string();
@@ -794,7 +892,7 @@ impl DriverAdapter for PostgresDriver {
         // The raw `filter` is embedded in the SQL: only ever run it read-only.
         let (sql, count_sql) = build_page_sql_in(ENGINE, schema.as_deref(), &req);
         let mut results = self
-            .read_only(database, &[(sql, None), (count_sql, None)])
+            .read_only(database, &[(sql, None), (count_sql, None)], false)
             .await?;
         let count = results.pop().expect("two results");
         let mut page = results.pop().expect("two results");
@@ -843,7 +941,7 @@ impl DriverAdapter for PostgresDriver {
         limit: Option<usize>,
     ) -> Result<QueryResult> {
         let mut r = self
-            .read_only(database, &[(query.to_string(), limit)])
+            .read_only(database, &[(query.to_string(), limit)], true)
             .await?;
         Ok(r.pop().expect("one result"))
     }
