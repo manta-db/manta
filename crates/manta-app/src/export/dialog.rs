@@ -443,6 +443,7 @@ mod tests {
             nullable: true,
             is_primary_key: false,
             default_value: None,
+            origin: None,
         }];
         preview(m.writer(None), &cols, &[vec![Value::Int(1)]])
     }
@@ -463,6 +464,7 @@ mod tests {
             nullable: true,
             is_primary_key: false,
             default_value: None,
+            origin: None,
         }];
         let rows = [vec![Value::Int(1)]];
         let ddl = || Some("CREATE TABLE t (id int4);".to_string());
@@ -505,6 +507,7 @@ mod tests {
                 nullable: false,
                 is_primary_key: true,
                 default_value: None,
+                origin: None,
             }],
             indexes: vec![],
             foreign_keys: vec![],

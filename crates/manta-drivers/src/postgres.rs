@@ -508,6 +508,7 @@ fn describe(stmt: &tokio_postgres::Statement) -> (Vec<Type>, Vec<ColumnInfo>) {
             nullable: true,
             is_primary_key: false,
             default_value: None,
+            origin: None,
         })
         .collect();
     (types, columns)
@@ -644,6 +645,7 @@ async fn object_schema(
                 data_type: r.get(1),
                 nullable: r.get(2),
                 default_value: r.get(3),
+                origin: None,
             }
         })
         .collect();
@@ -692,6 +694,7 @@ async fn object_schema(
             columns: r.get(1),
             referenced_table: r.get(2),
             referenced_columns: r.get(3),
+            referenced_database: None,
         })
         .collect();
     Ok(ObjectSchema {

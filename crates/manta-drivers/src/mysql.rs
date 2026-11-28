@@ -141,6 +141,7 @@ fn column_info(col: &Column) -> ColumnInfo {
         nullable: !col.flags().contains(ColumnFlags::NOT_NULL_FLAG),
         is_primary_key: col.flags().contains(ColumnFlags::PRI_KEY_FLAG),
         default_value: None,
+        origin: None,
     }
 }
 
@@ -594,6 +595,7 @@ impl DriverAdapter for MySqlDriver {
                     nullable: text(r, 2) == "YES",
                     is_primary_key: text(r, 3) == "PRI",
                     default_value: r.get::<Option<String>, _>(4).flatten(),
+                    origin: None,
                 })
                 .collect();
             let idx: Vec<Row> = conn
@@ -639,6 +641,7 @@ impl DriverAdapter for MySqlDriver {
                         columns: Vec::new(),
                         referenced_table: text(r, 2),
                         referenced_columns: Vec::new(),
+                        referenced_database: None,
                     });
                 }
                 let fk = foreign_keys.last_mut().expect("pushed");

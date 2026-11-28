@@ -84,6 +84,16 @@ impl fmt::Display for Value {
     }
 }
 
+/// Source table and column for a query-result column.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnOrigin {
+    /// MySQL schema / SQLite attached database name; None for PostgreSQL (same database).
+    pub database: Option<String>,
+    /// Driver object reference (`schema.name` on PostgreSQL, `name` elsewhere).
+    pub table: String,
+    pub column: String,
+}
+
 /// Metadata describing a column in a table, view, or query result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColumnInfo {
@@ -92,6 +102,8 @@ pub struct ColumnInfo {
     pub nullable: bool,
     pub is_primary_key: bool,
     pub default_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ColumnOrigin>,
 }
 
 /// Metadata describing an index on a database object.
@@ -109,6 +121,22 @@ pub struct ForeignKeyInfo {
     pub name: Option<String>,
     pub columns: Vec<String>,
     pub referenced_table: String,
+    pub referenced_columns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referenced_database: Option<String>,
+}
+
+/// A foreign key on another table that points at the inspected table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReferencingKey {
+    pub name: Option<String>,
+    /// Driver object reference of the referencing (child) table.
+    pub table: String,
+    /// MySQL only: schema of the child table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    /// Child columns, paired by position with `referenced_columns` (columns of the inspected table).
+    pub columns: Vec<String>,
     pub referenced_columns: Vec<String>,
 }
 
@@ -187,6 +215,12 @@ pub trait DriverAdapter: Send + Sync {
 
     /// Introspects schema metadata for a database or specific object.
     async fn get_schema(&self, database: &str, object: Option<&str>) -> Result<SchemaSummary>;
+
+    /// Lists foreign keys on other tables that reference `object`.
+    async fn referencing_keys(&self, database: &str, object: &str) -> Result<Vec<ReferencingKey>> {
+        let _ = (database, object);
+        Ok(Vec::new())
+    }
 
     /// Fetches a paginated slice of rows/items from an object.
     async fn fetch_page(&self, database: &str, req: PageRequest) -> Result<QueryResult>;
@@ -329,6 +363,7 @@ mod tests {
                 nullable: true,
                 is_primary_key: false,
                 default_value: None,
+                origin: None,
             };
             Ok(QueryResult {
                 columns: vec![col("a"), col("b")],
@@ -392,5 +427,48 @@ mod tests {
             Err(err) => err,
         };
         assert!(matches!(err, MantaError::Unsupported(_)));
+    }
+
+    #[test]
+    fn column_info_without_origin_serializes_unchanged() {
+        let col = ColumnInfo {
+            name: "a".into(),
+            data_type: "int".into(),
+            nullable: true,
+            is_primary_key: false,
+            default_value: None,
+            origin: None,
+        };
+        let v = serde_json::to_value(&col).unwrap();
+        assert!(v.as_object().unwrap().get("origin").is_none());
+        let decoded: ColumnInfo = serde_json::from_str(
+            r#"{"name":"a","data_type":"int","nullable":true,"is_primary_key":false,"default_value":null}"#,
+        )
+        .unwrap();
+        assert_eq!(decoded.origin, None);
+    }
+
+    #[test]
+    fn foreign_key_without_database_serializes_unchanged() {
+        let fk = ForeignKeyInfo {
+            name: Some("fk_a".into()),
+            columns: vec!["a".into()],
+            referenced_table: "b".into(),
+            referenced_columns: vec!["id".into()],
+            referenced_database: None,
+        };
+        let v = serde_json::to_value(&fk).unwrap();
+        assert!(v.as_object().unwrap().get("referenced_database").is_none());
+        let decoded: ForeignKeyInfo = serde_json::from_str(
+            r#"{"name":"fk_a","columns":["a"],"referenced_table":"b","referenced_columns":["id"]}"#,
+        )
+        .unwrap();
+        assert_eq!(decoded.referenced_database, None);
+    }
+
+    #[tokio::test]
+    async fn default_referencing_keys_is_empty() {
+        let keys = Mock(0).referencing_keys("db", "t").await.unwrap();
+        assert!(keys.is_empty());
     }
 }

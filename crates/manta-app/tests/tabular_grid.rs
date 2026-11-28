@@ -16,6 +16,7 @@ fn col(name: &str, data_type: &str, pk: bool) -> ColumnInfo {
         nullable: !pk,
         is_primary_key: pk,
         default_value: None,
+        origin: None,
     }
 }
 
@@ -51,6 +52,7 @@ fn events() -> ObjectSchema {
             columns: vec!["user_id".into()],
             referenced_table: "users".into(),
             referenced_columns: vec!["id".into()],
+            referenced_database: None,
         }],
     }
 }

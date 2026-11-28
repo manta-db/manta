@@ -59,6 +59,7 @@ fn column_infos(stmt: &rusqlite::Statement<'_>) -> Vec<ColumnInfo> {
             nullable: true,
             is_primary_key: false,
             default_value: None,
+            origin: None,
         })
         .collect()
 }
@@ -274,6 +275,7 @@ fn object_schema(
             nullable: r.get::<_, i64>(3)? == 0,
             is_primary_key: r.get::<_, i64>(5)? > 0,
             default_value: r.get(4)?,
+            origin: None,
         })
     })?;
 
@@ -317,6 +319,7 @@ fn object_schema(
                 columns: Vec::new(),
                 referenced_table: table,
                 referenced_columns: Vec::new(),
+                referenced_database: None,
             });
             last_id = Some(id);
         }

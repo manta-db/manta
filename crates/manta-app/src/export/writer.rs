@@ -82,6 +82,7 @@ mod tests {
             nullable: true,
             is_primary_key: false,
             default_value: None,
+            origin: None,
         }];
         let rows: Vec<Vec<Value>> = (1..=10).map(|i| vec![Value::Int(i)]).collect();
         let opts = CsvOptions {
@@ -100,6 +101,7 @@ mod tests {
                 nullable: true,
                 is_primary_key: false,
                 default_value: None,
+                origin: None,
             },
             ColumnInfo {
                 name: "blob".into(),
@@ -107,6 +109,7 @@ mod tests {
                 nullable: true,
                 is_primary_key: false,
                 default_value: None,
+                origin: None,
             },
         ];
         let rows = vec![

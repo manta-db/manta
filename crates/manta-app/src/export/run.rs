@@ -608,6 +608,7 @@ mod tests {
             nullable: true,
             is_primary_key: false,
             default_value: None,
+            origin: None,
         };
         let cols = vec![col("a"), col("b")];
         let rows: Vec<Vec<Value>> = (1..=3)
@@ -728,6 +729,7 @@ mod tests {
             nullable: true,
             is_primary_key: false,
             default_value: None,
+            origin: None,
         }];
         let cancel = AtomicBool::new(true);
         let res = write_loaded(&cols, &[vec![Value::Int(1)]], csv(), &path, &cancel);
