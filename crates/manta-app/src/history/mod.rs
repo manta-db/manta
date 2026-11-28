@@ -10,6 +10,7 @@ use manta_core::connection::WorktreeKey;
 
 use crate::query_library::QueryLibrary;
 
+pub mod format;
 mod store;
 
 pub use store::HistoryStore;
@@ -115,6 +116,79 @@ pub enum OutcomeFilter {
     Any,
     Succeeded,
     Failed,
+}
+
+impl OutcomeFilter {
+    pub const ALL: [Self; 3] = [Self::Any, Self::Succeeded, Self::Failed];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Any => "All results",
+            Self::Succeeded => "Succeeded",
+            Self::Failed => "Failed",
+        }
+    }
+}
+
+/// The scope choices of the History drawer, relative to its tab's database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScopeKind {
+    #[default]
+    Database,
+    Connection,
+    All,
+}
+
+impl ScopeKind {
+    pub const ALL: [Self; 3] = [Self::Database, Self::Connection, Self::All];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Database => "This database",
+            Self::Connection => "This connection",
+            Self::All => "All",
+        }
+    }
+
+    /// The scope this choice means for a tab of `key`.
+    pub fn scope(self, key: &WorktreeKey) -> Scope {
+        match self {
+            Self::Database => Scope::Database(key.clone()),
+            Self::Connection => Scope::Connection(key.connection_id.clone()),
+            Self::All => Scope::All,
+        }
+    }
+}
+
+/// The time choices of the History drawer (see [`format::since_ms`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimeRange {
+    #[default]
+    All,
+    LastHour,
+    Today,
+    Last7Days,
+    Last4Weeks,
+}
+
+impl TimeRange {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::LastHour,
+        Self::Today,
+        Self::Last7Days,
+        Self::Last4Weeks,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All time",
+            Self::LastHour => "Last hour",
+            Self::Today => "Today",
+            Self::Last7Days => "Last 7 days",
+            Self::Last4Weeks => "Last 4 weeks",
+        }
+    }
 }
 
 /// The runs to list: in `scope`, with the outcome, at or after `since_ms`, and containing every
