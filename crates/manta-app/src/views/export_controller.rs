@@ -164,8 +164,10 @@ impl<V: 'static> ExportController<V> {
         if self.prompt.is_some() {
             return;
         }
+        // The last export's folder, unless it is gone since.
         let dir = current_ui_prefs(cx)
             .export_dir
+            .filter(|dir| dir.is_dir())
             .or_else(dirs::download_dir)
             .or_else(dirs::home_dir)
             .unwrap_or_default();
