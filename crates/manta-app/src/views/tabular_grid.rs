@@ -1851,10 +1851,11 @@ impl TableView {
         let mono = mono_font(cx);
         let fields = page.result.columns.iter().enumerate().map(|(c, column)| {
             let val_opt = self.staged.draft_value(draft_id, &column.name);
+            // SQLite reports `INTEGER PRIMARY KEY` as nullable; keys are never offered Set NULL.
             let nullable = schema_columns
                 .iter()
                 .find(|s| s.name == column.name)
-                .is_none_or(|s| s.nullable);
+                .is_some_and(|s| s.nullable && !s.is_primary_key);
             let can_use_default = val_opt.is_some();
             let can_set_null = nullable && val_opt != Some(&Value::Null);
             div()
