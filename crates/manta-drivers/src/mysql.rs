@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{
-    CellEdit, ColumnInfo, DataModel, DriverAdapter, DriverCapabilities, ForeignKeyInfo, IndexInfo,
-    ObjectSchema, PageRequest, QueryResult, ReadBatch, ReadSource, SchemaSummary, Value,
+    CellEdit, ColumnInfo, ColumnOrigin, DataModel, DriverAdapter, DriverCapabilities,
+    ForeignKeyInfo, IndexInfo, ObjectSchema, PageRequest, QueryResult, ReadBatch, ReadSource,
+    ReferencingKey, SchemaSummary, Value,
 };
 use manta_core::{MantaError, Result};
 use mysql_async::consts::{ColumnFlags, ColumnType};
@@ -133,6 +134,12 @@ fn from_my(v: &MyValue, col: &Column) -> Value {
 }
 
 fn column_info(col: &Column) -> ColumnInfo {
+    let org_table = col.org_table_str();
+    let origin = (!org_table.is_empty()).then(|| ColumnOrigin {
+        database: Some(col.schema_str().into_owned()),
+        table: org_table.into_owned(),
+        column: col.org_name_str().into_owned(),
+    });
     ColumnInfo {
         name: col.name_str().into_owned(),
         data_type: format!("{:?}", col.column_type())
@@ -141,7 +148,7 @@ fn column_info(col: &Column) -> ColumnInfo {
         nullable: !col.flags().contains(ColumnFlags::NOT_NULL_FLAG),
         is_primary_key: col.flags().contains(ColumnFlags::PRI_KEY_FLAG),
         default_value: None,
-        origin: None,
+        origin,
     }
 }
 
@@ -621,7 +628,8 @@ impl DriverAdapter for MySqlDriver {
             }
             let fks: Vec<Row> = conn
                 .exec(
-                    "SELECT CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME \
+                    "SELECT CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, \
+                            REFERENCED_COLUMN_NAME, REFERENCED_TABLE_SCHEMA \
                      FROM information_schema.KEY_COLUMN_USAGE \
                      WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL \
                      ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION",
@@ -641,7 +649,7 @@ impl DriverAdapter for MySqlDriver {
                         columns: Vec::new(),
                         referenced_table: text(r, 2),
                         referenced_columns: Vec::new(),
-                        referenced_database: None,
+                        referenced_database: Some(text(r, 4)),
                     });
                 }
                 let fk = foreign_keys.last_mut().expect("pushed");
@@ -661,6 +669,48 @@ impl DriverAdapter for MySqlDriver {
             database: db,
             objects,
         })
+    }
+
+    async fn referencing_keys(&self, database: &str, object: &str) -> Result<Vec<ReferencingKey>> {
+        let db = self
+            .effective_db(database)
+            .ok_or_else(|| MantaError::Driver("no database selected".into()))?
+            .to_string();
+        let mut conn = self.pool.get_conn().await.map_err(my_err)?;
+        let rows: Vec<Row> = conn
+            .exec(
+                "SELECT TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_COLUMN_NAME \
+                 FROM information_schema.KEY_COLUMN_USAGE \
+                 WHERE REFERENCED_TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME = ? \
+                 ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION",
+                (db.as_str(), object),
+            )
+            .await
+            .map_err(my_err)?;
+        let mut out: Vec<ReferencingKey> = Vec::new();
+        for r in &rows {
+            let schema = text(r, 0);
+            let table = text(r, 1);
+            let cname = text(r, 2);
+            let same = out.last().is_some_and(|k| {
+                k.database.as_deref() == Some(schema.as_str())
+                    && k.table == table
+                    && k.name.as_deref() == Some(cname.as_str())
+            });
+            if !same {
+                out.push(ReferencingKey {
+                    name: Some(cname),
+                    table,
+                    database: Some(schema),
+                    columns: Vec::new(),
+                    referenced_columns: Vec::new(),
+                });
+            }
+            let key = out.last_mut().expect("pushed");
+            key.columns.push(text(r, 3));
+            key.referenced_columns.push(text(r, 4));
+        }
+        Ok(out)
     }
 
     async fn fetch_page(&self, database: &str, req: PageRequest) -> Result<QueryResult> {

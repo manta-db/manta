@@ -1762,3 +1762,239 @@ async fn live_pg_referencing_keys() {
     assert_eq!(k2.referenced_columns, vec!["a", "b"]);
     assert_eq!(k2.database, None);
 }
+
+struct MySqlCleanup {
+    stmts: Vec<String>,
+}
+
+impl Drop for MySqlCleanup {
+    fn drop(&mut self) {
+        let stmts = std::mem::take(&mut self.stmts);
+        let _ = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let d = mysql().await;
+                    for sql in stmts {
+                        let _ = d.execute_write("", &sql).await;
+                    }
+                });
+        })
+        .join();
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_MYSQL_URL"]
+async fn live_mysql_fk_has_referenced_database() {
+    let d = mysql().await;
+    let db = match d
+        .execute_read("", "SELECT DATABASE()", None)
+        .await
+        .unwrap()
+        .rows[0][0]
+    {
+        Value::Text(ref s) => s.clone(),
+        ref v => panic!("unexpected DATABASE(): {v:?}"),
+    };
+    let parent = uniq("cust");
+    let child_same = uniq("ord");
+    let other_db = uniq("d");
+    let child_other = uniq("ext");
+    let _cleanup = MySqlCleanup {
+        stmts: vec![
+            format!("DROP DATABASE IF EXISTS `{other_db}`"),
+            format!("DROP TABLE IF EXISTS `{db}`.`{child_same}`"),
+            format!("DROP TABLE IF EXISTS `{db}`.`{parent}`"),
+        ],
+    };
+    d.execute_write(
+        &db,
+        &format!("CREATE TABLE `{parent}` (id INT PRIMARY KEY)"),
+    )
+    .await
+    .unwrap();
+    d.execute_write(
+        &db,
+        &format!(
+            "CREATE TABLE `{child_same}` (id INT PRIMARY KEY, customer_id INT, \
+             FOREIGN KEY (customer_id) REFERENCES `{parent}`(id))"
+        ),
+    )
+    .await
+    .unwrap();
+    d.execute_write(&db, &format!("CREATE DATABASE `{other_db}`"))
+        .await
+        .unwrap();
+    d.execute_write(
+        &other_db,
+        &format!(
+            "CREATE TABLE `{child_other}` (id INT PRIMARY KEY, customer_id INT, \
+             FOREIGN KEY (customer_id) REFERENCES `{db}`.`{parent}`(id))"
+        ),
+    )
+    .await
+    .unwrap();
+
+    let s_same = d.get_schema(&db, Some(&child_same)).await.unwrap();
+    let fk_same = &s_same.objects[0].foreign_keys[0];
+    assert_eq!(fk_same.referenced_table, parent);
+    assert_eq!(fk_same.referenced_database.as_deref(), Some(db.as_str()));
+
+    let s_other = d.get_schema(&other_db, Some(&child_other)).await.unwrap();
+    let fk_other = &s_other.objects[0].foreign_keys[0];
+    assert_eq!(fk_other.referenced_table, parent);
+    assert_eq!(fk_other.referenced_database.as_deref(), Some(db.as_str()));
+}
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_MYSQL_URL"]
+async fn live_mysql_result_columns_have_origin() {
+    use manta_core::driver::ColumnOrigin;
+    let d = mysql().await;
+    let db = match d
+        .execute_read("", "SELECT DATABASE()", None)
+        .await
+        .unwrap()
+        .rows[0][0]
+    {
+        Value::Text(ref s) => s.clone(),
+        ref v => panic!("unexpected DATABASE(): {v:?}"),
+    };
+    let parent = uniq("cust");
+    let child = uniq("ord");
+    let _cleanup = MySqlCleanup {
+        stmts: vec![
+            format!("DROP TABLE IF EXISTS `{db}`.`{child}`"),
+            format!("DROP TABLE IF EXISTS `{db}`.`{parent}`"),
+        ],
+    };
+    d.execute_write(
+        &db,
+        &format!("CREATE TABLE `{parent}` (id INT PRIMARY KEY, name VARCHAR(64))"),
+    )
+    .await
+    .unwrap();
+    d.execute_write(
+        &db,
+        &format!(
+            "CREATE TABLE `{child}` (id INT PRIMARY KEY, customer_id INT, \
+             FOREIGN KEY (customer_id) REFERENCES `{parent}`(id))"
+        ),
+    )
+    .await
+    .unwrap();
+    d.execute_write(&db, &format!("INSERT INTO `{parent}` VALUES (1, 'Ada')"))
+        .await
+        .unwrap();
+    d.execute_write(&db, &format!("INSERT INTO `{child}` VALUES (10, 1)"))
+        .await
+        .unwrap();
+
+    let res = d
+        .execute_read(
+            &db,
+            &format!(
+                "SELECT o.id, o.customer_id AS cid, c.name, COUNT(*) OVER () AS n \
+                 FROM `{child}` o JOIN `{parent}` c ON c.id = o.customer_id"
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        res.columns[0].origin,
+        Some(ColumnOrigin {
+            database: Some(db.clone()),
+            table: child.clone(),
+            column: "id".into(),
+        })
+    );
+    assert_eq!(
+        res.columns[1].origin,
+        Some(ColumnOrigin {
+            database: Some(db.clone()),
+            table: child.clone(),
+            column: "customer_id".into(),
+        })
+    );
+    assert_eq!(
+        res.columns[2].origin,
+        Some(ColumnOrigin {
+            database: Some(db.clone()),
+            table: parent.clone(),
+            column: "name".into(),
+        })
+    );
+    assert_eq!(res.columns[3].origin, None);
+}
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_MYSQL_URL"]
+async fn live_mysql_referencing_keys() {
+    let d = mysql().await;
+    let db = match d
+        .execute_read("", "SELECT DATABASE()", None)
+        .await
+        .unwrap()
+        .rows[0][0]
+    {
+        Value::Text(ref s) => s.clone(),
+        ref v => panic!("unexpected DATABASE(): {v:?}"),
+    };
+    let parent = uniq("p");
+    let c1 = uniq("c1");
+    let other_db = uniq("d");
+    let c2 = uniq("c2");
+    let _cleanup = MySqlCleanup {
+        stmts: vec![
+            format!("DROP DATABASE IF EXISTS `{other_db}`"),
+            format!("DROP TABLE IF EXISTS `{db}`.`{c1}`"),
+            format!("DROP TABLE IF EXISTS `{db}`.`{parent}`"),
+        ],
+    };
+    d.execute_write(
+        &db,
+        &format!("CREATE TABLE `{parent}` (a INT, b INT, PRIMARY KEY (a, b))"),
+    )
+    .await
+    .unwrap();
+    d.execute_write(
+        &db,
+        &format!(
+            "CREATE TABLE `{c1}` (id INT PRIMARY KEY, pa INT, pb INT, \
+             CONSTRAINT fk_c1 FOREIGN KEY (pa, pb) REFERENCES `{parent}`(a, b))"
+        ),
+    )
+    .await
+    .unwrap();
+    d.execute_write(&db, &format!("CREATE DATABASE `{other_db}`"))
+        .await
+        .unwrap();
+    d.execute_write(
+        &other_db,
+        &format!(
+            "CREATE TABLE `{c2}` (id INT PRIMARY KEY, pa INT, pb INT, \
+             CONSTRAINT fk_c2 FOREIGN KEY (pa, pb) REFERENCES `{db}`.`{parent}`(a, b))"
+        ),
+    )
+    .await
+    .unwrap();
+
+    let keys = d.referencing_keys(&db, &parent).await.unwrap();
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    let k1 = keys
+        .iter()
+        .find(|k| k.table == c1 && k.database.as_deref() == Some(db.as_str()))
+        .expect("same-db referencing key");
+    assert_eq!(k1.columns, vec!["pa", "pb"]);
+    assert_eq!(k1.referenced_columns, vec!["a", "b"]);
+    let k2 = keys
+        .iter()
+        .find(|k| k.table == c2 && k.database.as_deref() == Some(other_db.as_str()))
+        .expect("cross-db referencing key");
+    assert_eq!(k2.columns, vec!["pa", "pb"]);
+    assert_eq!(k2.referenced_columns, vec!["a", "b"]);
+}
