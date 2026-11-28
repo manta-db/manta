@@ -61,6 +61,15 @@ pub fn fmt_duration(ms: u64) -> String {
     }
 }
 
+/// The Clear shown question: `Delete 1 run shown?`, `Delete 37 runs shown?`.
+pub fn clear_prompt(count: u64) -> String {
+    if count == 1 {
+        "Delete 1 run shown?".into()
+    } else {
+        format!("Delete {count} runs shown?")
+    }
+}
+
 /// `12 rows`, `1 row`, `4 affected`, `plan`, or the error's first line.
 pub fn outcome_text(outcome: &Outcome) -> String {
     match outcome {
@@ -96,21 +105,26 @@ pub fn place(run: &Run, connection_name: &str, scope: &Scope) -> Option<String> 
     }
 }
 
-/// The SQL on one line (whitespace collapsed), cut to [`PREVIEW_CHARS`].
+/// The SQL on one line (whitespace collapsed), cut to [`PREVIEW_CHARS`]. It stops reading at
+/// the cut, so a huge statement costs no more than a short one.
 pub fn preview(sql: &str) -> String {
     let mut out = String::new();
-    for (n, word) in sql.split_whitespace().enumerate() {
-        if n > 0 {
-            out.push(' ');
+    let mut count = 0;
+    let mut gap = false;
+    for c in sql.trim().chars() {
+        if c.is_whitespace() {
+            gap = true;
+            continue;
         }
-        out.push_str(word);
-        if out.len() > PREVIEW_CHARS * 4 {
-            break;
+        for c in gap.then_some(' ').into_iter().chain([c]) {
+            if count == PREVIEW_CHARS {
+                out.push('…');
+                return out;
+            }
+            out.push(c);
+            count += 1;
         }
-    }
-    if out.chars().count() > PREVIEW_CHARS {
-        out = out.chars().take(PREVIEW_CHARS).collect();
-        out.push('…');
+        gap = false;
     }
     out
 }
@@ -121,13 +135,15 @@ pub fn since_ms<Tz: TimeZone>(range: TimeRange, now_ms: u64, tz: &Tz) -> Option<
         TimeRange::All => None,
         TimeRange::LastHour => Some(now_ms.saturating_sub(HOUR_MS)),
         TimeRange::Today => {
-            let midnight = local(now_ms, tz)
-                .date_naive()
-                .and_hms_opt(0, 0, 0)
-                .and_then(|naive| tz.from_local_datetime(&naive).earliest());
-            Some(match midnight {
-                Some(m) => m.timestamp_millis().max(0) as u64,
-                None => now_ms.saturating_sub(now_ms % DAY_MS),
+            // The day starts at local midnight, or at the first local hour that exists when a
+            // clock change skips midnight.
+            let day = local(now_ms, tz).date_naive();
+            let start = (0..24)
+                .filter_map(|hour| day.and_hms_opt(hour, 0, 0))
+                .find_map(|naive| tz.from_local_datetime(&naive).earliest());
+            Some(match start {
+                Some(start) => (start.timestamp_millis().max(0) as u64).min(now_ms),
+                None => now_ms,
             })
         }
         TimeRange::Last7Days => Some(now_ms.saturating_sub(7 * DAY_MS)),
@@ -268,6 +284,83 @@ mod tests {
     #[test]
     fn since_never_underflows() {
         assert_eq!(since_ms(TimeRange::Last4Weeks, 1_000, &tz()), Some(0));
+    }
+
+    #[test]
+    fn clear_prompt_counts_runs() {
+        assert_eq!(clear_prompt(1), "Delete 1 run shown?");
+        assert_eq!(clear_prompt(37), "Delete 37 runs shown?");
+    }
+
+    /// UTC+6 until 28 Nov 2026 begins, then UTC+7: that day's local 00:00-00:59 never happens.
+    #[derive(Clone, Debug)]
+    struct SkippedMidnight;
+
+    fn switch_secs() -> i64 {
+        chrono::NaiveDate::from_ymd_opt(2026, 11, 27)
+            .unwrap()
+            .and_hms_opt(18, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp()
+    }
+
+    impl TimeZone for SkippedMidnight {
+        type Offset = FixedOffset;
+
+        fn from_offset(_: &FixedOffset) -> Self {
+            SkippedMidnight
+        }
+
+        fn offset_from_local_date(
+            &self,
+            local: &chrono::NaiveDate,
+        ) -> chrono::LocalResult<FixedOffset> {
+            self.offset_from_local_datetime(&local.and_hms_opt(12, 0, 0).unwrap())
+        }
+
+        fn offset_from_local_datetime(
+            &self,
+            local: &chrono::NaiveDateTime,
+        ) -> chrono::LocalResult<FixedOffset> {
+            let fits: Vec<FixedOffset> = [6, 7]
+                .into_iter()
+                .map(|h| FixedOffset::east_opt(h * 3600).unwrap())
+                .filter(|offset| {
+                    let utc = *local - chrono::TimeDelta::seconds(offset.local_minus_utc().into());
+                    self.offset_from_utc_datetime(&utc) == *offset
+                })
+                .collect();
+            match fits.as_slice() {
+                [] => chrono::LocalResult::None,
+                [one] => chrono::LocalResult::Single(*one),
+                [a, b, ..] => chrono::LocalResult::Ambiguous(*a, *b),
+            }
+        }
+
+        fn offset_from_utc_date(&self, utc: &chrono::NaiveDate) -> FixedOffset {
+            self.offset_from_utc_datetime(&utc.and_hms_opt(0, 0, 0).unwrap())
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> FixedOffset {
+            let hours = if utc.and_utc().timestamp() < switch_secs() {
+                6
+            } else {
+                7
+            };
+            FixedOffset::east_opt(hours * 3600).unwrap()
+        }
+    }
+
+    #[test]
+    fn today_starts_at_the_first_local_hour_when_midnight_is_skipped() {
+        let switch_ms = switch_secs() as u64 * 1000;
+        // 10:00 local on the day whose midnight was skipped; the day began at 01:00 (+7).
+        let now = switch_ms + 9 * 3_600_000;
+        assert_eq!(
+            since_ms(TimeRange::Today, now, &SkippedMidnight),
+            Some(switch_ms)
+        );
     }
 
     #[test]

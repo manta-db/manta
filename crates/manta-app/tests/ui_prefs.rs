@@ -28,7 +28,6 @@ fn prefs_fallbacks() {
         theme: ThemePref::Light,
         connections_collapsed: true,
         worktree_collapsed: false,
-
         ..UiPrefs::default()
     };
     let p = d.path().join("sub").join("rt.json");
@@ -87,7 +86,6 @@ fn prefs_writer_keeps_every_field_and_writes_the_latest() {
         theme: ThemePref::Light,
         connections_collapsed: true,
         worktree_collapsed: true,
-
         ..UiPrefs::default()
     };
     assert_eq!(UiPrefs::load(&p), want);

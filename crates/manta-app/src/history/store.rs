@@ -229,11 +229,11 @@ impl HistoryStore {
 }
 
 /// Opens the file (created owner-only), switches to WAL and makes sure the schema exists.
-fn open_file(path: &Path) -> rusqlite::Result<Connection> {
+fn open_file(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(io_error)?;
+        std::fs::create_dir_all(dir)?;
     }
-    restrict(path).map_err(io_error)?;
+    restrict(path)?;
     let conn = Connection::open(path)?;
     conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
     conn.execute_batch(SCHEMA)?;
@@ -259,10 +259,6 @@ fn restrict(path: &Path) -> std::io::Result<()> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
-}
-
-fn io_error(e: std::io::Error) -> rusqlite::Error {
-    rusqlite::Error::ToSqlConversionFailure(Box::new(e))
 }
 
 /// Inserts `run` unless its SQL is blank; true when written.

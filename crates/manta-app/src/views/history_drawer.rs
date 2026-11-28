@@ -10,9 +10,9 @@ use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::history::format::{
-    clock, fmt_duration, full_time, outcome_text, place, preview, source_tag,
+    clear_prompt, clock, fmt_duration, full_time, outcome_text, place, preview, source_tag,
 };
-use manta_app::history::listing::{Item, Listing};
+use manta_app::history::listing::{Item, Listing, Loads};
 use manta_app::history::{
     Filter, FilterChoices, Outcome, OutcomeFilter, PAGE, ScopeKind, TabStart, TimeRange,
     rerun_start,
@@ -66,10 +66,13 @@ pub struct HistoryDrawer {
     sql_view: Entity<EditorState>,
     /// The run whose SQL `sql_view` holds.
     shown: Option<i64>,
+    /// The whole drawer (any control in it), for [`Self::has_focus`].
+    focus: FocusHandle,
     list_focus: FocusHandle,
-    /// Bumped by every reload, so an older result never replaces a newer one.
-    generation: u64,
-    loading_more: bool,
+    /// The reload or page in flight; an older result never replaces a newer one.
+    loads: Loads,
+    /// Why the history could not be read (shown when there is nothing to list).
+    load_error: Option<String>,
     visible: bool,
     /// The next reload selects the newest run (the drawer was just opened).
     select_first: bool,
@@ -141,9 +144,10 @@ impl HistoryDrawer {
             loaded: false,
             sql_view,
             shown: None,
+            focus: cx.focus_handle(),
             list_focus: cx.focus_handle(),
-            generation: 0,
-            loading_more: false,
+            loads: Loads::default(),
+            load_error: None,
             visible: false,
             select_first: false,
             confirm_clear: false,
@@ -178,20 +182,17 @@ impl HistoryDrawer {
 
     /// Whether keyboard focus is inside the drawer (its Query tab takes it back before hiding it).
     pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
-        self.list_focus.contains_focused(window, cx)
-            || self.search.focus_handle(cx).contains_focused(window, cx)
-            || self.sql_view.focus_handle(cx).contains_focused(window, cx)
+        self.focus.contains_focused(window, cx)
     }
 
     /// Reloads the list from the first page, keeping as many runs as are loaded now and the run
     /// at the top of the view where it was (unless the newest run is to be selected).
     fn reload(&mut self, cx: &mut Context<Self>) {
-        self.generation += 1;
-        self.loading_more = false;
-        let generation = self.generation;
+        let generation = self.loads.begin_reload();
         let store = self.history.read(cx).store();
         let filter = self.choices.filter(&self.key, now_ms(), &Local);
-        let limit = PAGE.max(self.listing.runs().len());
+        // A fresh list (just opened, or a new filter) starts from one page.
+        let limit = self.listing.reload_limit(self.select_first);
         let job = cx.background_executor().spawn(async move {
             let result = (store.query(&filter, limit, 0), store.count(&filter));
             (filter, result)
@@ -199,16 +200,17 @@ impl HistoryDrawer {
         cx.spawn(async move |this, cx| {
             let (filter, (runs, count)) = job.await;
             this.update(cx, |drawer, cx| {
-                if drawer.generation != generation {
+                if !drawer.loads.finish_reload(generation) {
                     return;
                 }
+                drawer.loaded = true;
                 match (runs, count) {
                     (Ok(runs), Ok(count)) => {
+                        drawer.load_error = None;
                         let top = drawer.list.logical_scroll_top();
                         let anchor = drawer.listing.run_at_item(top.item_ix);
                         drawer.applied = filter;
                         drawer.count = count;
-                        drawer.loaded = true;
                         drawer.listing.replace(runs, limit, now_ms(), &Local);
                         // `reset` forgets the scroll position and the row heights, so the
                         // view is put back by row index, not by revealing a row.
@@ -224,7 +226,10 @@ impl HistoryDrawer {
                             });
                         }
                     }
-                    (Err(e), _) | (_, Err(e)) => log::warn!("cannot read the query history: {e}"),
+                    (Err(e), _) | (_, Err(e)) => {
+                        log::warn!("cannot read the query history: {e}");
+                        drawer.load_error = Some(e.to_string());
+                    }
                 }
                 cx.notify();
             })
@@ -235,11 +240,13 @@ impl HistoryDrawer {
 
     /// Loads the next page once `visible_end` (the end of the rows on screen) nears the end.
     fn load_more(&mut self, visible_end: usize, cx: &mut Context<Self>) {
-        if self.loading_more || !self.listing.needs_more(visible_end.saturating_sub(1)) {
+        if !self.listing.needs_more(visible_end.saturating_sub(1)) {
             return;
         }
-        self.loading_more = true;
-        let generation = self.generation;
+        // Never while a reload is pending: the page would be cut from the old list.
+        let Some(generation) = self.loads.begin_more() else {
+            return;
+        };
         let store = self.history.read(cx).store();
         let filter = self.applied.clone();
         let offset = self.listing.runs().len();
@@ -249,10 +256,9 @@ impl HistoryDrawer {
         cx.spawn(async move |this, cx| {
             let runs = job.await;
             this.update(cx, |drawer, cx| {
-                if drawer.generation != generation {
+                if !drawer.loads.finish_more(generation) {
                     return;
                 }
-                drawer.loading_more = false;
                 match runs {
                     Ok(runs) => {
                         let before = drawer.listing.items().len();
@@ -285,6 +291,10 @@ impl HistoryDrawer {
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         self.listing.move_selection(delta);
         self.reveal_selection();
+        // The keyboard pages in more runs the way scrolling does.
+        if let Some(item) = self.listing.selected_item() {
+            self.load_more(item + 1, cx);
+        }
         cx.notify();
     }
 
@@ -572,6 +582,10 @@ impl HistoryDrawer {
             return div().into_any_element();
         }
         if self.listing.runs().is_empty() {
+            if let Some(error) = &self.load_error {
+                return empty_state(p, format!("Cannot read the history: {error}"))
+                    .into_any_element();
+            }
             let default = self.choices == FilterChoices::default();
             return empty_state(
                 p,
@@ -594,6 +608,11 @@ impl HistoryDrawer {
     fn render_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let Some(run) = self.listing.selected().cloned() else {
+            // The SQL view is gone with the selection: keep the keyboard in the drawer.
+            if self.sql_view.focus_handle(cx).is_focused(window) {
+                let list = self.list_focus.clone();
+                window.defer(cx, move |window, cx| list.focus(window, cx));
+            }
             return empty_state(p, "Select a run to see it whole").into_any_element();
         };
         if self.shown != Some(run.id) {
@@ -732,11 +751,7 @@ impl Render for HistoryDrawer {
             .child(div().flex_1());
         let header = if self.confirm_clear {
             header
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .child(format!("Delete {} runs shown?", self.count)),
-                )
+                .child(div().text_size(px(11.)).child(clear_prompt(self.count)))
                 .child(primary_button("history-clear-yes", "Yes", None).on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| this.finish_clear(true, cx)),
                 ))
@@ -799,6 +814,7 @@ impl Render for HistoryDrawer {
             .child(self.render_list(cx));
         div()
             .key_context(HISTORY_DRAWER)
+            .track_focus(&self.focus)
             .size_full()
             .flex()
             .flex_col()

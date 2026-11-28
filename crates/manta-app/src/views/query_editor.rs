@@ -31,7 +31,7 @@ use gpui_kit::*;
 use lsp_types::{CompletionContext, CompletionItem, CompletionResponse};
 use manta_app::explain::{Plan, parse_plan, run_explain, strip_explain, supports_analyze};
 use manta_app::history::{
-    DRAWER_MIN_PX, EDITOR_MIN_PX, NewRun, Outcome, Source, TabStart, share_at,
+    DRAWER_MIN_PX, EDITOR_MIN_PX, NewRun, Outcome, Source, TabStart, explain_source, share_at,
 };
 use manta_app::query::{QueryRun, completions, run_query, run_text};
 use manta_app::query_params::{bind_params, param_names};
@@ -436,11 +436,7 @@ impl QueryView {
         let generation = self.start(cx);
         self.pending_record = Some(PendingRecord {
             sql: text,
-            source: if analyze {
-                Source::ExplainAnalyze
-            } else {
-                Source::Explain
-            },
+            source: explain_source(analyze, self.engine),
             at_ms: now_ms(),
             started: Instant::now(),
         });
@@ -567,7 +563,8 @@ impl QueryView {
         if let Some(job) = self.running.take() {
             job.abort();
             self.generation += 1;
-            self.pending_record = None;
+            // A cancelled run is in the history too (often the slow one to come back to).
+            self.record(Outcome::Error("Cancelled".into()), None, cx);
             self.status = Some("Cancelled".into());
             cx.notify();
         }

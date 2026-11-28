@@ -243,6 +243,16 @@ impl Filter {
     }
 }
 
+/// How an Explain is recorded: as Explain Analyze only where it really measures the run (on
+/// other engines Analyze falls back to a plain EXPLAIN, see [`crate::explain::explain_sql`]).
+pub fn explain_source(analyze: bool, engine: EngineKind) -> Source {
+    if analyze && crate::explain::supports_analyze(engine) {
+        Source::ExplainAnalyze
+    } else {
+        Source::Explain
+    }
+}
+
 /// What a new Query tab does once it opens with a run's SQL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabStart {
@@ -420,6 +430,22 @@ mod tests {
         assert_eq!(migrate_legacy(&store, &mut library, &path), 0);
         assert_eq!(library.legacy_history().len(), 2);
         assert_eq!(QueryLibrary::load(&path, 0).legacy_history().len(), 2);
+    }
+
+    #[test]
+    fn explain_analyze_is_recorded_only_where_it_runs() {
+        assert_eq!(
+            explain_source(true, EngineKind::Postgres),
+            Source::ExplainAnalyze
+        );
+        assert_eq!(
+            explain_source(true, EngineKind::MySql),
+            Source::ExplainAnalyze
+        );
+        // SQLite and MariaDB run a plain EXPLAIN when Analyze is asked for.
+        assert_eq!(explain_source(true, EngineKind::Sqlite), Source::Explain);
+        assert_eq!(explain_source(true, EngineKind::MariaDb), Source::Explain);
+        assert_eq!(explain_source(false, EngineKind::Postgres), Source::Explain);
     }
 
     #[test]

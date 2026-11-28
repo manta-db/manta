@@ -4,8 +4,8 @@ use std::fmt::Display;
 
 use chrono::TimeZone;
 
-use super::Run;
 use super::format::day_label;
+use super::{PAGE, Run};
 
 /// The list asks for the next page once it shows an item this close to its end.
 pub const LOAD_MORE_MARGIN: usize = 20;
@@ -171,6 +171,16 @@ impl Listing {
         Some(row + 1 - dropped..row + 1)
     }
 
+    /// How many runs a reload asks for: one page for a fresh list (just opened, or a new
+    /// filter), else as many as are loaded now so the list keeps its length.
+    pub fn reload_limit(&self, fresh: bool) -> usize {
+        if fresh {
+            PAGE
+        } else {
+            PAGE.max(self.runs.len())
+        }
+    }
+
     /// Whether every matching run is loaded.
     pub fn is_exhausted(&self) -> bool {
         self.exhausted
@@ -182,10 +192,57 @@ impl Listing {
     }
 }
 
+/// The loads in flight for a list: a reload, or the next page. A result lands only while it
+/// is still the latest, and a page never starts while a reload is pending (it would be cut from
+/// the old list and land on the new one).
+#[derive(Debug, Default)]
+pub struct Loads {
+    generation: u64,
+    reloading: bool,
+    paging: bool,
+}
+
+impl Loads {
+    /// Starts a reload; anything in flight becomes stale. Returns its generation.
+    pub fn begin_reload(&mut self) -> u64 {
+        self.generation += 1;
+        self.reloading = true;
+        self.paging = false;
+        self.generation
+    }
+
+    /// Whether the reload of `generation` is still the latest (if so, it is over).
+    pub fn finish_reload(&mut self, generation: u64) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.reloading = false;
+        true
+    }
+
+    /// Starts loading the next page, unless a reload or another page is in flight.
+    pub fn begin_more(&mut self) -> Option<u64> {
+        if self.reloading || self.paging {
+            return None;
+        }
+        self.paging = true;
+        Some(self.generation)
+    }
+
+    /// Whether the page of `generation` is still wanted (if so, it is over).
+    pub fn finish_more(&mut self, generation: u64) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.paging = false;
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::history::{Outcome, Run, Source};
+    use crate::history::{Outcome, PAGE, Run, Source};
     use chrono::FixedOffset;
 
     fn tz() -> FixedOffset {
@@ -334,6 +391,32 @@ mod tests {
         assert_eq!(l.run_at_item(3), Some(3));
         assert_eq!(l.run_at_item(2), Some(4));
         assert_eq!(l.run_at_item(9), None);
+    }
+
+    #[test]
+    fn a_page_waits_for_a_pending_reload() {
+        let mut loads = Loads::default();
+        let first = loads.begin_reload();
+        // The reload is still in flight: a page from the old list would land on the new one.
+        assert_eq!(loads.begin_more(), None);
+        assert!(loads.finish_reload(first));
+        let page = loads.begin_more().unwrap();
+        assert_eq!(loads.begin_more(), None, "one page at a time");
+        let second = loads.begin_reload();
+        assert!(!loads.finish_more(page), "a reload makes the page stale");
+        assert!(!loads.finish_reload(first));
+        assert!(loads.finish_reload(second));
+        assert!(loads.begin_more().is_some());
+    }
+
+    #[test]
+    fn a_fresh_list_reloads_one_page() {
+        let now = at(28, 10);
+        let mut l = Listing::default();
+        l.replace((0..250).map(|i| r(i, at(28, 9))).collect(), 300, now, &tz());
+        assert_eq!(l.reload_limit(false), 250);
+        assert_eq!(l.reload_limit(true), PAGE);
+        assert_eq!(Listing::default().reload_limit(false), PAGE);
     }
 
     #[test]
