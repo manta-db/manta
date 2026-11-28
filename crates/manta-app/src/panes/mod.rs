@@ -28,7 +28,9 @@ use manta_app::plus_menu::{
 };
 use manta_app::query::completion_names;
 use manta_app::query_library::QueryLibrary;
-use manta_app::state::{GroupId, TabId, TabKind, WorkspaceState, notification_body, now_ms};
+use manta_app::state::{
+    GroupId, SplitSide, TabId, TabKind, WorkspaceState, notification_body, now_ms,
+};
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::env_label;
 use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, PaletteTarget};
@@ -1108,15 +1110,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let slot = (key.clone(), tab);
-        let exporting = self
-            .tables
-            .get(&slot)
-            .is_some_and(|(v, _)| v.read(cx).exporting())
-            || self
-                .queries
-                .get(&slot)
-                .is_some_and(|(v, _)| v.read(cx).exporting());
-        if !exporting {
+        if !self.exporting(&slot, cx) {
             self.close_tab(key, tab, cx);
         } else if self.close_export_confirm.is_none() && self.delete_confirm.is_none() {
             let keep_focus = cx.focus_handle();
@@ -1129,6 +1123,51 @@ impl Shell {
                 restore_focus,
             });
             cx.notify();
+        }
+    }
+
+    /// Whether the Table or Query tab at `slot` is running an export.
+    fn exporting(&self, slot: &(WorktreeKey, TabId), cx: &App) -> bool {
+        self.tables
+            .get(slot)
+            .is_some_and(|(v, _)| v.read(cx).exporting())
+            || self
+                .queries
+                .get(slot)
+                .is_some_and(|(v, _)| v.read(cx).exporting())
+    }
+
+    /// "Close Others": closes the other tabs of `tab`'s group, leaving any tab with a running
+    /// export open (no confirm).
+    pub(crate) fn close_others(&mut self, key: &WorktreeKey, tab: TabId, cx: &mut Context<Self>) {
+        let others = self
+            .state
+            .worktree(key)
+            .map(|wt| wt.other_tabs(tab))
+            .unwrap_or_default();
+        for other in others {
+            if !self.exporting(&(key.clone(), other), cx) {
+                self.close_tab(key, other, cx);
+            }
+        }
+    }
+
+    /// "Move Tab to Split": moves `tab` into a new pane on `side` of its own pane, then gives
+    /// an agent's terminal the keyboard like activating it does.
+    pub(crate) fn split_tab(
+        &mut self,
+        key: &WorktreeKey,
+        tab: TabId,
+        side: SplitSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let worktree = self.state.worktree_mut(key);
+        let moved = worktree
+            .group_of(tab)
+            .is_some_and(|group| worktree.split_tab(tab, group, side));
+        if moved {
+            self.activate_tab(key, tab, window, cx);
         }
     }
 

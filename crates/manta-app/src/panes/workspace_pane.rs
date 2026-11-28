@@ -8,11 +8,12 @@
 //! approval drawer on the right, which also holds the session history.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::state::{
-    GroupId, SplitAxis, SplitNode, TabGroup, TabId, TabKind, TabState, WorktreeState,
+    GroupId, SplitAxis, SplitNode, SplitSide, TabGroup, TabId, TabKind, TabState, WorktreeState,
     drawer_empty_text, waiting_count,
 };
 use manta_app::ui::brand::agent_icon;
@@ -229,6 +230,10 @@ fn tab_strip(
             let shown = group.active == tab.id;
             let focused = worktree.active_tab == Some(tab.id);
             let (activate_key, close_key, id) = (key.clone(), key.clone(), tab.id);
+            let menu_state = TabMenuState {
+                can_split: worktree.can_split(tab.id, group.id),
+                has_others: group.tabs.len() > 1,
+            };
             let name = SharedString::from(format!("tab-{}", tab.id.0));
             Some(
                 div()
@@ -264,6 +269,12 @@ fn tab_strip(
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.activate_tab(&activate_key, id, window, cx);
                     }))
+                    .context_menu(tab_menu(
+                        cx.entity().downgrade(),
+                        key.clone(),
+                        id,
+                        menu_state,
+                    ))
                     .child(Icon::new(tab_icon(shell, tab)).size_3p5().flex_none())
                     .child(
                         div()
@@ -324,6 +335,83 @@ fn tab_strip(
         )
         .child(plus_slot(shell, Some(group.id), cx))
         .child(div().flex_1())
+}
+
+/// What the tab's context menu enables.
+#[derive(Clone, Copy)]
+struct TabMenuState {
+    can_split: bool,
+    has_others: bool,
+}
+
+/// The tab context menu: Move Tab to Split ▸ Right / Left / Down / Up, Close, Close Others.
+/// The split submenu is a disabled row when the tab is alone in its pane.
+fn tab_menu(
+    shell: WeakEntity<Shell>,
+    key: WorktreeKey,
+    tab: TabId,
+    state: TabMenuState,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, window, cx| {
+        let label = "Move Tab to Split";
+        let menu = if state.can_split {
+            let (shell, key) = (shell.clone(), key.clone());
+            menu.submenu_with_icon(
+                Some(Icon::new(IconName::Columns2)),
+                label,
+                window,
+                cx,
+                move |sub, _, _| {
+                    [
+                        ("Right", IconName::ArrowRight, SplitSide::Right),
+                        ("Left", IconName::ArrowLeft, SplitSide::Left),
+                        ("Down", IconName::ArrowDown, SplitSide::Down),
+                        ("Up", IconName::ArrowUp, SplitSide::Up),
+                    ]
+                    .into_iter()
+                    .fold(sub, |sub, (text, icon, side)| {
+                        let (shell, key) = (shell.clone(), key.clone());
+                        sub.item(PopupMenuItem::new(text).icon(icon).on_click(
+                            move |_, window, cx| {
+                                shell
+                                    .update(cx, |shell, cx| {
+                                        shell.split_tab(&key, tab, side, window, cx)
+                                    })
+                                    .ok();
+                            },
+                        ))
+                    })
+                },
+            )
+        } else {
+            menu.item(
+                PopupMenuItem::new(label)
+                    .icon(IconName::Columns2)
+                    .disabled(true),
+            )
+        };
+        let (close_shell, close_key) = (shell.clone(), key.clone());
+        let (others_shell, others_key) = (shell.clone(), key.clone());
+        menu.separator()
+            .item(PopupMenuItem::new("Close").icon(IconName::Close).on_click(
+                move |_, window, cx| {
+                    close_shell
+                        .update(cx, |shell, cx| {
+                            shell.request_close_tab(&close_key, tab, window, cx)
+                        })
+                        .ok();
+                },
+            ))
+            .item(
+                PopupMenuItem::new("Close Others")
+                    .disabled(!state.has_others)
+                    .on_click(move |_, _, cx| {
+                        others_shell
+                            .update(cx, |shell, cx| shell.close_others(&others_key, tab, cx))
+                            .ok();
+                    }),
+            )
+    }
 }
 
 /// Renders the split tree; `Horizontal` lays children out side by side.
