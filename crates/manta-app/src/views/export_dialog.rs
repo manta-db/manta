@@ -25,7 +25,7 @@ use manta_app::ui::shortcuts::{
 };
 use manta_app::ui::theme_runtime::{mono_font, palette, save_ui_prefs};
 use manta_app::ui::tokens::Palette;
-use manta_core::driver::{ColumnInfo, Value};
+use manta_core::driver::{ColumnInfo, ObjectSchema, Value};
 
 const WIDTH: f32 = 500.;
 const LABEL_WIDTH: f32 = 96.;
@@ -46,8 +46,9 @@ pub struct ExportDialog {
     columns: Vec<ColumnInfo>,
     /// The first loaded rows, for the preview.
     sample: Vec<Vec<Value>>,
-    /// CREATE TABLE text for the preview, when the tab has it.
-    ddl: Option<String>,
+    /// The source table's structure, which CREATE TABLE is built from; `None` disables
+    /// that option.
+    structure: Option<ObjectSchema>,
     /// The dialog panel; it traps Tab.
     focus: FocusHandle,
     /// One per format button; the selected one takes focus when the dialog opens.
@@ -68,7 +69,7 @@ impl ExportDialog {
         subtitle: String,
         columns: Vec<ColumnInfo>,
         rows: &[Vec<Value>],
-        ddl: Option<String>,
+        structure: Option<ObjectSchema>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -91,7 +92,7 @@ impl ExportDialog {
             subtitle,
             columns,
             sample: rows.iter().take(PREVIEW_ROWS).cloned().collect(),
-            ddl,
+            structure,
             focus: cx.focus_handle(),
             format_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             table_input,
@@ -331,20 +332,42 @@ impl ExportDialog {
                     p,
                 ))
                 .when(self.model.create_table_available(), |d| {
-                    d.child(self.check(
-                        "export-sql-create",
-                        "Start with CREATE TABLE",
-                        s.sql.create_table,
-                        |s, v| s.sql.create_table = v,
-                        cx,
-                    ))
+                    let known = self.structure.is_some();
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                self.check(
+                                    "export-sql-create",
+                                    "Start with CREATE TABLE",
+                                    s.sql.create_table && known,
+                                    |s, v| s.sql.create_table = v,
+                                    cx,
+                                )
+                                .disabled(!known),
+                            )
+                            .when(!known, |d| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(p.muted))
+                                        .child("(table structure not loaded)"),
+                                )
+                            }),
+                    )
                 }),
         }
     }
 
     fn render_preview(&self, p: &Palette, cx: &App) -> Stateful<Div> {
         let text = preview(
-            self.model.writer(self.ddl.clone()),
+            self.model.writer(
+                self.structure
+                    .as_ref()
+                    .map(|structure| self.model.create_table_ddl(structure)),
+            ),
             &self.columns,
             &self.sample,
         );

@@ -7,6 +7,7 @@ pub mod confirm_dialog;
 pub mod connection_form;
 pub mod data_grid;
 pub mod engine_picker;
+pub mod export_controller;
 pub mod export_dialog;
 pub mod export_status;
 pub mod history_drawer;

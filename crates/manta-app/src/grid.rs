@@ -22,7 +22,7 @@ pub fn object_ref(engine: EngineKind, schema: Option<&str>, name: &str) -> Strin
 }
 
 /// Splits an [`object_ref`] back into its schema and name.
-fn split_object_ref(engine: EngineKind, object: &str) -> (Option<&str>, &str) {
+pub fn split_object_ref(engine: EngineKind, object: &str) -> (Option<&str>, &str) {
     match (engine, object.split_once('.')) {
         (EngineKind::Postgres, Some((schema, name))) => (Some(schema), name),
         _ => (None, object),

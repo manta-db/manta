@@ -3,9 +3,7 @@
 //! A Schema tab shows the inspector alone. All driver calls run on the tokio runtime.
 
 use std::ops::Range;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -15,19 +13,16 @@ use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
-use manta_app::export::dialog::{ExportDialogModel, ExportOrigin};
-use manta_app::export::run::{ExportError, ExportProgress, run_export, write_loaded};
+use manta_app::export::dialog::ExportOrigin;
 use manta_app::form::engine_label;
 use manta_app::grid::{
     PAGE_SIZE, check_filter, column_editable, edit_block_reason, edit_text, has_next_page,
-    next_sort, page_label, parse_cell_input, reconstruct_ddl, row_pk, unmatched_edits_warning,
+    next_sort, page_label, parse_cell_input, row_pk, split_object_ref, unmatched_edits_warning,
 };
 use manta_app::state::StagedEdits;
 use manta_app::ui::chrome::empty_state;
 use manta_app::ui::components::{access_pill, ghost_button, icon_button, primary_button};
-use manta_app::ui::theme_runtime::{
-    current_ui_prefs, mono_font, palette, save_ui_prefs, with_alpha,
-};
+use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_app::ui::tokens::Palette;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{
@@ -39,8 +34,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::Services;
 use crate::views::data_grid::{self, column_widths};
-use crate::views::export_dialog::{self, ExportDialog, ExportDialogEvent};
-use crate::views::export_status::{self, ExportState, ToastActions};
+use crate::views::export_controller::{ExportController, ExportSource};
 use crate::views::schema_inspector;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,16 +94,7 @@ pub struct TableView {
     h_scroll: ScrollHandle,
     /// The running page fetch; aborting it drops the driver future, which cancels the query.
     in_flight: Option<AbortHandle>,
-    export: ExportState,
-    export_dialog: Option<Entity<ExportDialog>>,
-    export_dialog_events: Option<Subscription>,
-    /// Focus to give back when the Export dialog closes.
-    export_restore_focus: Option<FocusHandle>,
-    /// Repaint or hide timer of `export` (see [`export_status::timer`]).
-    export_timer: Option<Task<()>>,
-    export_job: Option<AbortHandle>,
-    /// The open save prompt; a second Export… waits until it is answered.
-    export_prompt: Option<Task<()>>,
+    export: ExportController<Self>,
     runtime: Handle,
     manager: Arc<ConnectionManager>,
     _subscriptions: Vec<Subscription>,
@@ -118,13 +103,6 @@ pub struct TableView {
 impl Drop for TableView {
     fn drop(&mut self) {
         if let Some(job) = self.in_flight.take() {
-            job.abort();
-        }
-        // The export stops too; its `.part` file is removed either way.
-        if let ExportState::Running { progress, .. } = &self.export {
-            progress.cancel.store(true, Ordering::SeqCst);
-        }
-        if let Some(job) = self.export_job.take() {
             job.abort();
         }
     }
@@ -191,13 +169,7 @@ impl TableView {
             list_scroll: UniformListScrollHandle::new(),
             h_scroll: ScrollHandle::new(),
             in_flight: None,
-            export: ExportState::Idle,
-            export_dialog: None,
-            export_dialog_events: None,
-            export_restore_focus: None,
-            export_timer: None,
-            export_job: None,
-            export_prompt: None,
+            export: ExportController::new(|view: &mut Self| &mut view.export, Self::export_source),
             runtime: services.runtime.clone(),
             manager: services.manager.clone(),
             _subscriptions: subscriptions,
@@ -224,12 +196,17 @@ impl TableView {
 
     /// Opens the Export dialog for the shown page's filter and sort.
     pub fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(page) = &self.page else {
-            return;
-        };
+        let source = self.export_source();
+        self.export.open(source, window, cx);
+    }
+
+    /// What the Export dialog exports: the applied filter and sort, the shown page, and the
+    /// loaded structure (for CREATE TABLE).
+    fn export_source(&self) -> Option<ExportSource> {
+        let page = self.page.as_ref()?;
+        let (_, name) = split_object_ref(self.engine, &self.object);
         let origin = ExportOrigin::Table {
-            // The driver object reference, which `source()` reads from.
-            object: self.object.clone(),
+            object: name.to_string(),
             qualified: self.object.clone(),
             filter: self.filter.clone().filter(|f| !f.trim().is_empty()),
             sort: self.sort.clone(),
@@ -238,228 +215,26 @@ impl TableView {
             page_start: self.offset,
             staged_edits: self.staged.len(),
         };
-        let model = ExportDialogModel::new(origin, self.engine, current_ui_prefs(cx).export);
-        self.show_export_dialog(model, window, cx);
-    }
-
-    fn show_export_dialog(
-        &mut self,
-        model: ExportDialogModel,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.exporting() || self.export_dialog.is_some() {
-            return;
-        }
-        let Some(page) = &self.page else {
-            return;
-        };
-        let subtitle = format!(
-            "{} · {} ({})",
-            self.object,
-            self.connection_name,
-            engine_label(self.engine)
-        );
-        let (columns, rows, ddl) = (
-            page.result.columns.clone(),
-            &page.result.rows,
-            self.export_ddl(),
-        );
-        let dialog =
-            cx.new(|cx| ExportDialog::new(model, subtitle, columns, rows, ddl, window, cx));
-        self.export_dialog_events = Some(cx.subscribe_in(
-            &dialog,
-            window,
-            |this, _, event: &ExportDialogEvent, window, cx| match event {
-                ExportDialogEvent::Confirmed(model) => {
-                    this.choose_export_path(model.clone(), window, cx)
-                }
-                ExportDialogEvent::Cancelled => this.close_export_dialog(window, cx),
+        Some(ExportSource {
+            origin,
+            engine: self.engine,
+            subtitle: format!(
+                "{} · {} ({})",
+                self.object,
+                self.connection_name,
+                engine_label(self.engine)
+            ),
+            columns: page.result.columns.clone(),
+            rows: page.result.rows.clone(),
+            structure: match &self.schema {
+                Loadable::Ready(schema) => Some(schema.clone()),
+                _ => None,
             },
-        ));
-        self.export_restore_focus = window.focused(cx);
-        dialog.read(cx).first_focus().focus(window, cx);
-        self.export_dialog = Some(dialog);
-        cx.notify();
-    }
-
-    fn close_export_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.export_dialog = None;
-        self.export_dialog_events = None;
-        if let Some(focus) = self.export_restore_focus.take() {
-            focus.focus(window, cx);
-        }
-        cx.notify();
-    }
-
-    /// CREATE TABLE text from the loaded structure.
-    fn export_ddl(&self) -> Option<String> {
-        match &self.schema {
-            Loadable::Ready(schema) => Some(reconstruct_ddl(self.engine, schema)),
-            _ => None,
-        }
-    }
-
-    /// The save prompt. A chosen path closes the dialog and starts the export; a cancelled
-    /// prompt leaves the dialog open.
-    fn choose_export_path(
-        &mut self,
-        model: ExportDialogModel,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.export_prompt.is_some() {
-            return;
-        }
-        let dir = current_ui_prefs(cx)
-            .export_dir
-            .or_else(dirs::download_dir)
-            .or_else(dirs::home_dir)
-            .unwrap_or_default();
-        let rx = cx.prompt_for_new_path(&dir, Some(&model.suggested_file_name()));
-        self.export_prompt = Some(cx.spawn_in(window, async move |this, cx| {
-            let picked = rx.await;
-            this.update_in(cx, |view, window, cx| {
-                view.export_prompt = None;
-                match picked {
-                    Ok(Ok(Some(path))) => {
-                        view.close_export_dialog(window, cx);
-                        view.start_export(model, path, cx);
-                    }
-                    Ok(Err(err)) => {
-                        view.close_export_dialog(window, cx);
-                        let reason = format!("The save dialog is unavailable: {err}");
-                        view.set_export(
-                            ExportState::Failed {
-                                rows: 0,
-                                reason,
-                                retry: model,
-                            },
-                            cx,
-                        );
-                    }
-                    Ok(Ok(None)) | Err(_) => {}
-                }
-            })
-            .ok();
-        }));
-    }
-
-    fn start_export(&mut self, model: ExportDialogModel, path: PathBuf, cx: &mut Context<Self>) {
-        if self.exporting() {
-            return;
-        }
-        save_ui_prefs(cx, |p| p.export_dir = path.parent().map(Path::to_path_buf));
-        let ddl = if model.create_table_available() && model.settings.sql.create_table {
-            let Some(ddl) = self.export_ddl() else {
-                let reason = "The table structure is not loaded".to_string();
-                self.set_export(
-                    ExportState::Failed {
-                        rows: 0,
-                        reason,
-                        retry: model,
-                    },
-                    cx,
-                );
-                return;
-            };
-            Some(ddl)
-        } else {
-            None
-        };
-        let writer = model.writer(ddl);
-        let progress = ExportProgress::default();
-        let file_name = path.file_name().map_or_else(
-            || path.display().to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
-        let (job, total) = match model.source() {
-            Some(source) => {
-                let manager = self.manager.clone();
-                let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
-                let progress = progress.clone();
-                let job = self.runtime.spawn(async move {
-                    let driver = manager
-                        .driver(&conn)
-                        .await
-                        .map_err(|e| ExportError::Failed {
-                            rows: 0,
-                            reason: e.to_string(),
-                        })?;
-                    run_export(driver, db, source, writer, path, progress).await
-                });
-                let total = match &model.origin {
-                    ExportOrigin::Table { total, .. } => *total,
-                    ExportOrigin::Query { .. } => None,
-                };
-                (job, total)
-            }
-            None => {
-                let Some(page) = &self.page else {
-                    return;
-                };
-                let (columns, rows) = (page.result.columns.clone(), page.result.rows.clone());
-                let total = Some(rows.len() as u64);
-                let job = self
-                    .runtime
-                    .spawn_blocking(move || write_loaded(&columns, &rows, writer, &path));
-                (job, total)
-            }
-        };
-        self.export_job = Some(job.abort_handle());
-        cx.spawn(async move |this, cx| {
-            let result = match job.await {
-                Ok(result) => result,
-                Err(e) if e.is_cancelled() => return,
-                Err(e) => Err(ExportError::Failed {
-                    rows: 0,
-                    reason: format!("background task failed: {e}"),
-                }),
-            };
-            this.update(cx, |view, cx| {
-                view.export_job = None;
-                let state = match result {
-                    Ok(summary) => ExportState::Done(summary),
-                    Err(ExportError::Cancelled) => ExportState::Cancelled,
-                    Err(ExportError::Failed { rows, reason }) => ExportState::Failed {
-                        rows,
-                        reason,
-                        retry: model,
-                    },
-                };
-                view.set_export(state, cx);
-            })
-            .ok();
+            manager: self.manager.clone(),
+            connection_id: self.key.connection_id.clone(),
+            database: self.key.database.clone(),
+            runtime: self.runtime.clone(),
         })
-        .detach();
-        let running = ExportState::Running {
-            file_name,
-            progress,
-            total,
-        };
-        self.set_export(running, cx);
-    }
-
-    fn set_export(&mut self, state: ExportState, cx: &mut Context<Self>) {
-        self.export_timer = export_status::timer(&state, |view: &mut Self| &mut view.export, cx);
-        self.export = state;
-        cx.notify();
-    }
-
-    fn cancel_export(&mut self) {
-        if let ExportState::Running { progress, .. } = &self.export {
-            progress.cancel.store(true, Ordering::SeqCst);
-        }
-    }
-
-    /// Retry on the Failed toast: the dialog again, with the same choices.
-    fn retry_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let state = std::mem::replace(&mut self.export, ExportState::Idle);
-        self.export_timer = None;
-        if let ExportState::Failed { retry, .. } = state {
-            self.show_export_dialog(retry, window, cx);
-        }
-        cx.notify();
     }
 
     /// Hands the result of a background job to `done` on the UI thread, then re-renders.
@@ -1264,23 +1039,8 @@ impl TableView {
             None if self.loading => empty_state(p, "Loading rows…").into_any_element(),
             None => div().into_any_element(),
         };
-        let toast = export_status::render_toast(
-            &self.export,
-            ToastActions {
-                on_retry: Box::new(
-                    cx.listener(|this, _: &ClickEvent, window, cx| this.retry_export(window, cx)),
-                ),
-                on_dismiss: Box::new(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.set_export(ExportState::Idle, cx)
-                })),
-            },
-            cx,
-        );
-        let strip = export_status::render_strip(
-            &self.export,
-            cx.listener(|this, _: &ClickEvent, _, _| this.cancel_export()),
-            cx,
-        );
+        let toast = self.export.render_toast(cx);
+        let strip = self.export.render_strip(cx);
         div()
             .size_full()
             .flex()
@@ -1326,7 +1086,7 @@ impl Render for TableView {
             .bg(rgb(p.panel))
             .child(self.render_toolbar(cx))
             .child(div().flex_1().min_h_0().child(body))
-            .children(self.export_dialog.clone().map(export_dialog::backdrop))
+            .children(self.export.render_dialog())
     }
 }
 

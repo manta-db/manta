@@ -1,8 +1,10 @@
 //! GUI-free model behind the Export dialog.
 
 use manta_core::connection::EngineKind;
-use manta_core::driver::{ReadSource, SortDirection, SortSpec};
+use manta_core::driver::{ObjectSchema, ReadSource, SortDirection, SortSpec};
 use manta_drivers::sql_util::{quote_ident, quote_qualified};
+
+use crate::grid::reconstruct_ddl;
 
 use super::csv::CsvWriter;
 use super::json::JsonWriter;
@@ -13,7 +15,9 @@ use super::writer::RowWriter;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExportOrigin {
     Table {
+        /// Bare name, for the title and the file name.
         object: String,
+        /// Driver object reference: what is read, and the prefilled SQL table name.
         qualified: String,
         filter: Option<String>,
         sort: Option<SortSpec>,
@@ -197,12 +201,12 @@ impl ExportDialogModel {
         }
         Some(match &self.origin {
             ExportOrigin::Table {
-                object,
+                qualified,
                 filter,
                 sort,
                 ..
             } => ReadSource::Object {
-                object: object.clone(),
+                object: qualified.clone(),
                 filter: filter.clone(),
                 sort: sort.clone(),
             },
@@ -215,16 +219,33 @@ impl ExportDialogModel {
             ExportFormat::Csv => RowWriter::Csv(CsvWriter::new(self.settings.csv)),
             ExportFormat::Json => RowWriter::Json(JsonWriter::new(self.settings.json)),
             ExportFormat::SqlInsert => {
-                let t = self.sql_table.trim();
-                let table = match t.split_once('.') {
-                    Some((schema, name)) => quote_qualified(self.engine, Some(schema), name),
-                    None => quote_ident(self.engine, t),
+                let table = match self.target() {
+                    (Some(schema), name) => quote_qualified(self.engine, Some(schema), name),
+                    (None, name) => quote_ident(self.engine, name),
                 };
                 // CREATE TABLE only for a table origin with the option on, whatever the caller passes.
                 let ddl =
                     ddl.filter(|_| self.create_table_available() && self.settings.sql.create_table);
                 RowWriter::Sql(SqlWriter::new(self.engine, table, self.settings.sql, ddl))
             }
+        }
+    }
+
+    /// CREATE TABLE for the target table name, built from the source table's structure.
+    pub fn create_table_ddl(&self, source: &ObjectSchema) -> String {
+        let (schema, name) = self.target();
+        let mut target = source.clone();
+        target.schema = schema.map(Into::into);
+        target.name = name.into();
+        reconstruct_ddl(self.engine, &target)
+    }
+
+    /// The trimmed table name split on its first '.' into schema and name.
+    fn target(&self) -> (Option<&str>, &str) {
+        let t = self.sql_table.trim();
+        match t.split_once('.') {
+            Some((schema, name)) => (Some(schema), name),
+            None => (None, t),
         }
     }
 
@@ -237,7 +258,7 @@ impl ExportDialogModel {
 mod tests {
     use super::*;
     use crate::export::writer::preview;
-    use manta_core::driver::{ColumnInfo, Value};
+    use manta_core::driver::{ColumnInfo, ObjectSchema, Value};
 
     fn table(filter: Option<&str>, sort: Option<SortSpec>, total: Option<u64>) -> ExportOrigin {
         ExportOrigin::Table {
@@ -307,7 +328,7 @@ mod tests {
         assert_eq!(
             m.source(),
             Some(ReadSource::Object {
-                object: "orders".into(),
+                object: "public.orders".into(),
                 filter: Some("a = 1".into()),
                 sort: Some(sort),
             })
@@ -412,6 +433,49 @@ mod tests {
         t.settings.sql.create_table = true;
         let out = preview(t.writer(ddl()), &cols, &rows);
         assert!(out.starts_with("CREATE TABLE t (id int4);"), "{out}");
+    }
+
+    #[test]
+    fn postgres_table_names() {
+        let m = model(table(None, None, None));
+        assert_eq!(m.title(), "Export orders");
+        assert_eq!(m.suggested_file_name(), "orders.csv");
+        assert!(matches!(
+            m.source(),
+            Some(ReadSource::Object { object, .. }) if object == "public.orders"
+        ));
+    }
+
+    fn orders_schema() -> ObjectSchema {
+        ObjectSchema {
+            name: "orders".into(),
+            schema: Some("public".into()),
+            kind: "table".into(),
+            columns: vec![ColumnInfo {
+                name: "id".into(),
+                data_type: "int4".into(),
+                nullable: false,
+                is_primary_key: true,
+                default_value: None,
+            }],
+            indexes: vec![],
+            foreign_keys: vec![],
+        }
+    }
+
+    #[test]
+    fn create_table_ddl_targets_typed_name() {
+        let mut m = model(table(None, None, None));
+        m.sql_table = " orders_copy ".into();
+        let ddl = m.create_table_ddl(&orders_schema());
+        assert!(ddl.starts_with("CREATE TABLE \"orders_copy\" ("), "{ddl}");
+        assert!(!ddl.contains("\"orders\""), "{ddl}");
+        m.sql_table = "archive.orders_copy".into();
+        let ddl = m.create_table_ddl(&orders_schema());
+        assert!(
+            ddl.starts_with("CREATE TABLE \"archive\".\"orders_copy\" ("),
+            "{ddl}"
+        );
     }
 
     #[test]

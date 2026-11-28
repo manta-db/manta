@@ -4,7 +4,7 @@
 
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -15,10 +15,6 @@ use manta_app::export::run::{ExportProgress, ExportSummary};
 use manta_app::ui::components::{ghost_button, icon_button};
 use manta_app::ui::theme_runtime::{mono_font, palette};
 
-/// How long the Done and Cancelled toasts stay.
-const TOAST_FOR: Duration = Duration::from_secs(6);
-/// Repaint interval of the progress strip.
-const PROGRESS_TICK: Duration = Duration::from_millis(100);
 const BAR_WIDTH: f32 = 180.;
 
 pub enum ExportState {
@@ -31,7 +27,9 @@ pub enum ExportState {
     },
     Done(ExportSummary),
     Failed {
-        rows: u64,
+        /// Rows written before the export failed; `None` when it never started (no file
+        /// was created).
+        rows: Option<u64>,
         reason: String,
         retry: ExportDialogModel,
     },
@@ -41,39 +39,6 @@ pub enum ExportState {
 impl ExportState {
     pub fn running(&self) -> bool {
         matches!(self, Self::Running { .. })
-    }
-}
-
-/// The timer `state` needs on view `V`: a repaint every 100 ms while Running, a hide after
-/// 6 s for Done and Cancelled. `slot` finds the state on the view. The view keeps the task
-/// and replaces it on the next state change, which drops (stops) the old one.
-pub fn timer<V: 'static>(
-    state: &ExportState,
-    slot: fn(&mut V) -> &mut ExportState,
-    cx: &mut Context<V>,
-) -> Option<Task<()>> {
-    match state {
-        ExportState::Running { .. } => Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(PROGRESS_TICK).await;
-                let running = this.update(cx, |view, cx| {
-                    cx.notify();
-                    slot(view).running()
-                });
-                if !matches!(running, Ok(true)) {
-                    break;
-                }
-            }
-        })),
-        ExportState::Done(_) | ExportState::Cancelled => Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(TOAST_FOR).await;
-            this.update(cx, |view, cx| {
-                *slot(view) = ExportState::Idle;
-                cx.notify();
-            })
-            .ok();
-        })),
-        ExportState::Idle | ExportState::Failed { .. } => None,
     }
 }
 
@@ -200,15 +165,22 @@ pub fn render_toast(state: &ExportState, actions: ToastActions, cx: &App) -> Opt
                     ))),
             ),
         ),
-        ExportState::Failed { rows, reason, .. } => (
-            IconName::CircleAlert,
-            p.danger,
-            format!("Export failed after {}", rows_word(*rows)),
-            Some(detail().child(format!(
-                "{}. The partial file was removed.",
-                reason.trim_end_matches('.')
-            ))),
-        ),
+        ExportState::Failed { rows, reason, .. } => {
+            let reason = reason.trim_end_matches('.');
+            let (title, text) = match rows {
+                Some(rows) => (
+                    format!("Export failed after {}", rows_word(*rows)),
+                    format!("{reason}. The partial file was removed."),
+                ),
+                None => ("Export failed".to_string(), format!("{reason}.")),
+            };
+            (
+                IconName::CircleAlert,
+                p.danger,
+                title,
+                Some(detail().child(text)),
+            )
+        }
         ExportState::Cancelled => (
             IconName::CircleAlert,
             p.muted,
