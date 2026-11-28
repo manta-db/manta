@@ -25,8 +25,9 @@ struct SlotInner {
 
 type Slot = Arc<SlotInner>;
 
-/// How long [`ConnectionManager::test`] waits for a connection.
-pub const TEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long [`ConnectionManager::test`] waits for a connection: past the drivers' own 15 s
+/// connect timeouts (SSH, Postgres), so their more precise errors show first.
+pub const TEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How a connection test ended without an error.
 #[derive(Debug, Clone, PartialEq, Eq)]

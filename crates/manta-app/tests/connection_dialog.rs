@@ -148,3 +148,11 @@ fn test_result_texts() {
     }));
     assert!(matches!(host_key, TestResult::HostKey { port: 22, .. }));
 }
+
+#[test]
+fn sub_millisecond_test_reads_under_one() {
+    assert_eq!(
+        test_result(&Ok(TestOutcome::Connected { elapsed_ms: 0 })),
+        TestResult::Line(ResultTone::Success, "✓ Connected · <1 ms".into())
+    );
+}

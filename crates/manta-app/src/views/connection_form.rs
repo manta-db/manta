@@ -439,6 +439,13 @@ impl ConnectionFormView {
             return;
         };
         self.set_engine(engine, window, cx);
+        // A URL typed but not used stays behind no longer: it may hold a password.
+        if self.url_open {
+            self.url_input
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.url_open = false;
+            self.url_error = None;
+        }
         self.step = Step::Form;
         self.tab = FormTab::General;
         self.inputs.name.focus_handle(cx).focus(window, cx);
@@ -530,9 +537,15 @@ impl ConnectionFormView {
             .runtime
             .spawn_blocking(move || ssh.trust_host_key(&host, port, &public_key_openssh));
         self.test_result = None;
+        // Counts as a run: "Testing…" shows, and an edit meanwhile drops the outcome.
+        let seq = self.test.start();
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let result = job.await;
             this.update(cx, |view, cx| {
+                if !view.test.finish(seq) {
+                    return;
+                }
                 match result {
                     Ok(Ok(())) => view.test_connection(cx),
                     Ok(Err(e)) => {
@@ -1322,23 +1335,16 @@ fn field_label(label: &'static str, p: &Palette) -> Div {
         .child(label)
 }
 
-impl Render for ConnectionFormView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl ConnectionFormView {
+    /// Step 2: the tab bar, the selected tab's fields and the footer.
+    fn render_form_parts(
+        &mut self,
+        delete_id: Option<String>,
+        edit_saving: bool,
+        save_label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> (TabBar, Div, Div) {
         let p = palette(cx);
-        let delete_id = self.editing.as_ref().map(|e| e.original.id.clone());
-        // An edit closing mid-save would be stored but never applied live.
-        let edit_saving = self.saving && self.editing.is_some();
-        let picking = self.step == Step::Picker;
-        let save_label = if self.editing.is_some() {
-            "Save changes"
-        } else {
-            "Save"
-        };
-        let title = match (&self.editing, self.step) {
-            (Some(editing), _) => format!("Edit \"{}\"", editing.original.name),
-            (None, Step::Picker) => "New connection".to_string(),
-            (None, Step::Form) => format!("New {} connection", engine_label(self.model.engine)),
-        };
         let kind = form_kind(self.model.engine);
         let tabs = tabs_for(kind);
         let tab = if tabs.contains(&self.tab) {
@@ -1409,13 +1415,38 @@ impl Render for ConnectionFormView {
                     .loading(self.saving)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx))),
             );
-        let (body, footer) = if picking {
+        (tab_bar, body, footer)
+    }
+}
+
+impl Render for ConnectionFormView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let delete_id = self.editing.as_ref().map(|e| e.original.id.clone());
+        // An edit closing mid-save would be stored but never applied live.
+        let edit_saving = self.saving && self.editing.is_some();
+        let picking = self.step == Step::Picker;
+        let save_label = if self.editing.is_some() {
+            "Save changes"
+        } else {
+            "Save"
+        };
+        let title = match (&self.editing, self.step) {
+            (Some(editing), _) => format!("Edit \"{}\"", editing.original.name),
+            (None, Step::Picker) => "New connection".to_string(),
+            (None, Step::Form) => format!("New {} connection", engine_label(self.model.engine)),
+        };
+        // Step 2's parts are only built when shown.
+        let (tab_bar, body, footer) = if picking {
             (
+                None,
                 engine_picker::render_body(self, cx),
                 engine_picker::render_footer(self, cx),
             )
         } else {
-            (body, footer)
+            let (tab_bar, body, footer) =
+                self.render_form_parts(delete_id, edit_saving, save_label, cx);
+            (Some(tab_bar), body, footer)
         };
         let back = !picking && self.editing.is_none();
         div()
@@ -1498,7 +1529,7 @@ impl Render for ConnectionFormView {
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
                     ),
             )
-            .when(!picking, |d| {
+            .when_some(tab_bar, |d, tab_bar| {
                 d.child(
                     div()
                         .flex_none()

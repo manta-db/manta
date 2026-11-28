@@ -204,6 +204,9 @@ pub enum TestResult {
 
 pub fn test_result(result: &manta_core::Result<TestOutcome>) -> TestResult {
     match result {
+        Ok(TestOutcome::Connected { elapsed_ms: 0 }) => {
+            TestResult::Line(ResultTone::Success, "✓ Connected · <1 ms".into())
+        }
         Ok(TestOutcome::Connected { elapsed_ms }) => TestResult::Line(
             ResultTone::Success,
             format!("✓ Connected · {elapsed_ms} ms"),

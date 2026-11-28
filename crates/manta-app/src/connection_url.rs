@@ -67,14 +67,24 @@ fn scheme(text: &str) -> Option<String> {
 
 pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
     let text = text.trim();
+    // A JDBC URL is the plain URL behind a `jdbc:` prefix.
+    let text = match text.get(..5) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("jdbc:") => &text[5..],
+        _ => text,
+    };
     let scheme = scheme(text).ok_or(UrlError::NotAUrl)?;
     let engine = match scheme.as_str() {
         "postgres" | "postgresql" => EngineKind::Postgres,
         "mysql" => EngineKind::MySql,
         "mariadb" => EngineKind::MariaDb,
         "sqlite" | "file" => return parse_file_url(&text[scheme.len() + 1..]),
+        // `user:pass@host` and the like: without `//` the "scheme" is not one.
+        _ if !text[scheme.len() + 1..].starts_with("//") => return Err(UrlError::NotAUrl),
         _ => return Err(UrlError::Unsupported(scheme)),
     };
+    if !text[scheme.len() + 1..].starts_with("//") {
+        return Err(UrlError::NotAUrl);
+    }
     let url = url::Url::parse(text).map_err(|e| match e {
         url::ParseError::InvalidPort => UrlError::BadPort,
         _ => UrlError::NotAUrl,

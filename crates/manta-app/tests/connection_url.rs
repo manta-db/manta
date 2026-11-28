@@ -128,3 +128,21 @@ fn apply_url_sets_given_port_and_file() {
     assert_eq!(form.engine, EngineKind::Sqlite);
     assert_eq!(form.file_path, "/tmp/x.db");
 }
+
+#[test]
+fn jdbc_prefix_is_accepted() {
+    let f = ok("jdbc:postgresql://h:5433/db");
+    assert_eq!(f.engine, EngineKind::Postgres);
+    assert_eq!(f.port, Some(5433));
+    assert_eq!(ok("jdbc:mysql://h/db").engine, EngineKind::MySql);
+    assert_eq!(
+        ok("jdbc:sqlite:/x/y.db").file_path.as_deref(),
+        Some("/x/y.db")
+    );
+}
+
+#[test]
+fn server_scheme_without_slashes_is_not_a_url() {
+    assert_eq!(err("user:pass@host/db"), UrlError::NotAUrl);
+    assert_eq!(err("postgres:h"), UrlError::NotAUrl);
+}
