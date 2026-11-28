@@ -1,5 +1,6 @@
-//! Query history and saved queries, per database (worktree), persisted to
-//! `<data_dir>/manta/queries.json`.
+//! Saved queries, per database (worktree), persisted to `<data_dir>/manta/queries.json`. The
+//! file may still hold the query history kept before `history.db`; it is read once to move it
+//! there (see [`crate::history::migrate_legacy`]).
 //!
 //! GPUI-free so it can be unit-tested; the app wraps it in an entity that writes snapshots
 //! through [`LibraryWriter`] on a background thread.
@@ -10,12 +11,7 @@ use std::sync::{Arc, Mutex};
 use manta_core::connection::WorktreeKey;
 use serde::{Deserialize, Serialize};
 
-/// Runs kept per database; older ones are dropped.
-pub const HISTORY_CAP: usize = 500;
-/// Characters of an error message kept in the history.
-const ERROR_CHARS: usize = 300;
-
-/// How a recorded run ended.
+/// How a run recorded in `queries.json` ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum RunOutcome {
@@ -27,19 +23,7 @@ pub enum RunOutcome {
     Error(String),
 }
 
-impl RunOutcome {
-    /// The first line of `message`, cut to a few hundred characters.
-    pub fn error(message: &str) -> Self {
-        let line = message.lines().next().unwrap_or_default().trim();
-        let mut short: String = line.chars().take(ERROR_CHARS).collect();
-        if short.len() < line.len() {
-            short.push('…');
-        }
-        Self::Error(short)
-    }
-}
-
-/// One run of a Query tab.
+/// One run of a Query tab, as `queries.json` kept it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryItem {
     pub sql: String,
@@ -98,26 +82,6 @@ impl QueryLibrary {
                 self.worktrees.last_mut().expect("just pushed")
             }
         }
-    }
-
-    /// The database's runs, newest first.
-    pub fn history(&self, key: &WorktreeKey) -> &[HistoryItem] {
-        self.entry(key).map_or(&[], |w| w.history.as_slice())
-    }
-
-    /// Records a run at the top of the history. A text already in the history (ignoring
-    /// surrounding whitespace) moves to the top instead of appearing twice; only the newest
-    /// [`HISTORY_CAP`] runs are kept. Blank SQL is ignored.
-    pub fn record_run(&mut self, key: &WorktreeKey, mut item: HistoryItem) {
-        let trimmed = item.sql.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        item.sql = trimmed.to_string();
-        let history = &mut self.entry_mut(key).history;
-        history.retain(|h| h.sql != item.sql);
-        history.insert(0, item);
-        history.truncate(HISTORY_CAP);
     }
 
     /// The database's saved queries, sorted by name (ignoring case).
@@ -298,114 +262,12 @@ impl LibraryWriter {
     }
 }
 
-/// The first non-blank line of `sql`, trimmed.
-pub fn first_line(sql: &str) -> &str {
-    sql.lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or_default()
-}
-
-/// `just now`, `5 min ago`, `3 h ago` or `2 d ago`.
-pub fn relative_time(at_ms: u64, now_ms: u64) -> String {
-    let secs = now_ms.saturating_sub(at_ms) / 1000;
-    match secs {
-        0..60 => "just now".into(),
-        60..3_600 => format!("{} min ago", secs / 60),
-        3_600..86_400 => format!("{} h ago", secs / 3_600),
-        _ => format!("{} d ago", secs / 86_400),
-    }
-}
-
-/// `5 min ago · 12 rows · 34 ms`, `… · 3 affected · …` or `… · error`.
-pub fn history_meta(item: &HistoryItem, now_ms: u64) -> String {
-    let outcome = match &item.outcome {
-        RunOutcome::Rows(1) => "1 row".to_string(),
-        RunOutcome::Rows(n) => format!("{n} rows"),
-        RunOutcome::Affected(n) => format!("{n} affected"),
-        RunOutcome::Error(_) => "error".to_string(),
-    };
-    format!(
-        "{} · {outcome} · {} ms",
-        relative_time(item.at_ms, now_ms),
-        item.duration_ms
-    )
-}
-
-/// Indices of the runs whose SQL contains `filter` (ignoring case); every run when blank.
-pub fn filter_history(items: &[HistoryItem], filter: &str) -> Vec<usize> {
-    let filter = filter.trim().to_lowercase();
-    items
-        .iter()
-        .enumerate()
-        .filter(|(_, h)| filter.is_empty() || h.sql.to_lowercase().contains(&filter))
-        .map(|(i, _)| i)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn key(db: &str) -> WorktreeKey {
         WorktreeKey::new("c1", db)
-    }
-
-    fn run(sql: &str, at_ms: u64) -> HistoryItem {
-        HistoryItem {
-            sql: sql.into(),
-            at_ms,
-            duration_ms: 5,
-            outcome: RunOutcome::Rows(1),
-        }
-    }
-
-    #[test]
-    fn history_is_newest_first_per_database() {
-        let mut lib = QueryLibrary::default();
-        lib.record_run(&key("a"), run("select 1", 1));
-        lib.record_run(&key("a"), run("select 2", 2));
-        lib.record_run(&key("b"), run("select 3", 3));
-        let sqls: Vec<_> = lib.history(&key("a")).iter().map(|h| &h.sql).collect();
-        assert_eq!(sqls, ["select 2", "select 1"]);
-        assert_eq!(lib.history(&key("b")).len(), 1);
-        assert!(lib.history(&key("c")).is_empty());
-    }
-
-    #[test]
-    fn rerun_moves_to_top_and_blank_is_ignored() {
-        let mut lib = QueryLibrary::default();
-        lib.record_run(&key("a"), run("select 1", 1));
-        lib.record_run(&key("a"), run("select 2", 2));
-        lib.record_run(&key("a"), run("  select 1\n", 3));
-        lib.record_run(&key("a"), run("   ", 4));
-        let h = lib.history(&key("a"));
-        assert_eq!(h.len(), 2);
-        assert_eq!((h[0].sql.as_str(), h[0].at_ms), ("select 1", 3));
-    }
-
-    #[test]
-    fn history_is_capped() {
-        let mut lib = QueryLibrary::default();
-        for i in 0..HISTORY_CAP as u64 + 10 {
-            lib.record_run(&key("a"), run(&format!("select {i}"), i));
-        }
-        let h = lib.history(&key("a"));
-        assert_eq!(h.len(), HISTORY_CAP);
-        assert_eq!(h[0].sql, format!("select {}", HISTORY_CAP + 9));
-    }
-
-    #[test]
-    fn error_outcome_keeps_first_line_shortened() {
-        assert_eq!(
-            RunOutcome::error("boom\nstack"),
-            RunOutcome::Error("boom".into())
-        );
-        let RunOutcome::Error(long) = RunOutcome::error(&"x".repeat(1000)) else {
-            panic!()
-        };
-        assert_eq!(long.chars().count(), ERROR_CHARS + 1);
-        assert!(long.ends_with('…'));
     }
 
     #[test]
@@ -440,11 +302,12 @@ mod tests {
     #[test]
     fn forget_connection_drops_only_its_databases() {
         let mut lib = QueryLibrary::default();
-        lib.record_run(&key("a"), run("select 1", 1));
-        lib.record_run(&WorktreeKey::new("c2", "a"), run("select 1", 1));
+        lib.save_new(&key("a"), "q", "select 1", 1).unwrap();
+        lib.save_new(&WorktreeKey::new("c2", "a"), "q", "select 1", 1)
+            .unwrap();
         lib.forget_connection("c1");
-        assert!(lib.history(&key("a")).is_empty());
-        assert_eq!(lib.history(&WorktreeKey::new("c2", "a")).len(), 1);
+        assert!(lib.saved(&key("a")).is_empty());
+        assert_eq!(lib.saved(&WorktreeKey::new("c2", "a")).len(), 1);
     }
 
     #[test]
@@ -452,15 +315,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("manta").join("queries.json");
         let mut lib = QueryLibrary::default();
-        lib.record_run(&key("a"), run("select 1", 1));
-        lib.record_run(
-            &key("a"),
-            HistoryItem {
-                outcome: RunOutcome::Error("nope".into()),
-                ..run("select x", 2)
-            },
-        );
         lib.save_new(&key("a"), "q", "select 1", 1).unwrap();
+        lib.save_new(&key("b"), "r", "select x", 2).unwrap();
         lib.save(&path).unwrap();
         assert_eq!(QueryLibrary::load(&path, 0), lib);
         #[cfg(unix)]
@@ -489,27 +345,14 @@ mod tests {
         let path = dir.path().join("queries.json");
         let writer = LibraryWriter::default();
         let mut lib = QueryLibrary::default();
-        lib.record_run(&key("a"), run("select 1", 1));
+        lib.save_new(&key("a"), "q1", "select 1", 1).unwrap();
         writer.stage(lib.clone());
-        lib.record_run(&key("a"), run("select 2", 2));
+        lib.save_new(&key("a"), "q2", "select 2", 2).unwrap();
         writer.stage(lib.clone());
         writer.flush(&path);
         assert_eq!(QueryLibrary::load(&path, 0), lib);
         std::fs::remove_file(&path).unwrap();
         writer.flush(&path); // Nothing staged: nothing written.
         assert!(!path.exists());
-    }
-
-    #[test]
-    fn display_helpers() {
-        assert_eq!(first_line("\n  select 1\nfrom t"), "select 1");
-        assert_eq!(relative_time(0, 30_000), "just now");
-        assert_eq!(relative_time(0, 5 * 60_000), "5 min ago");
-        assert_eq!(relative_time(0, 3 * 3_600_000), "3 h ago");
-        assert_eq!(relative_time(0, 2 * 86_400_000), "2 d ago");
-        assert_eq!(history_meta(&run("x", 0), 0), "just now · 1 row · 5 ms");
-        let items = [run("SELECT * FROM users", 0), run("select 1", 0)];
-        assert_eq!(filter_history(&items, " Users "), [0]);
-        assert_eq!(filter_history(&items, ""), [0, 1]);
     }
 }

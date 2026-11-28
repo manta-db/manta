@@ -2,6 +2,7 @@
 
 mod library;
 mod panes;
+mod run_history;
 mod views;
 
 use std::path::{Path, PathBuf};

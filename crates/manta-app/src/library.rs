@@ -1,12 +1,11 @@
 //! The query library entity, shared by the shell (saved queries in the worktree column) and
-//! every Query tab (history, Save). Each change notifies observers and is written to disk on a
+//! every Query tab (Save). Each change notifies observers and is written to disk on a
 //! background thread.
 
 use std::path::PathBuf;
 
 use gpui_kit::*;
 use manta_app::query_library::{LibraryWriter, QueryLibrary};
-use manta_app::state::now_ms;
 
 pub struct Library {
     data: QueryLibrary,
@@ -15,10 +14,10 @@ pub struct Library {
 }
 
 impl Library {
-    /// Reads `path` (see [`QueryLibrary::load`] for missing or unreadable files).
-    pub fn load(path: PathBuf) -> Self {
+    /// The library `data`, saved to `path` on every change.
+    pub fn new(data: QueryLibrary, path: PathBuf) -> Self {
         Self {
-            data: QueryLibrary::load(&path, now_ms()),
+            data,
             writer: LibraryWriter::default(),
             path,
         }

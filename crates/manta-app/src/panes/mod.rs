@@ -22,10 +22,12 @@ use manta_app::connection_edit::{
 use manta_app::explorer::{LoadError, Loadable, SchemaGroup, group_objects, shows_schema_level};
 use manta_app::form::StoredSecrets;
 use manta_app::grid::object_ref;
+use manta_app::history::{HistoryStore, migrate_legacy};
 use manta_app::plus_menu::{
     PlusAction, PlusEntry, filter_plus_entries, plus_menu_entries, step_highlight,
 };
 use manta_app::query::completion_names;
+use manta_app::query_library::QueryLibrary;
 use manta_app::state::{SplitAxis, TabId, TabKind, WorkspaceState, notification_body, now_ms};
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::env_label;
@@ -49,13 +51,14 @@ use tokio::task::JoinHandle;
 
 use crate::Services;
 use crate::library::Library;
+use crate::run_history::RunHistory;
 use crate::views::agent_tab::{AgentStatus, AgentTab, style_terminal};
 use crate::views::approval_drawer::{ApprovalCard, CardMeta, DismissCard};
 use crate::views::command_palette::{self, PaletteState};
 use crate::views::confirm_dialog::{self, DeleteConfirm};
 use crate::views::connection_form::{ConnectionFormView, FormEvent};
 use crate::views::plus_menu::PlusMenuState;
-use crate::views::query_editor::{DraftChanged, LinkedSaved, QuerySeed, QueryView};
+use crate::views::query_editor::{DraftChanged, LinkedSaved, QuerySeed, QueryStores, QueryView};
 use crate::views::result_grid::ResultGrid;
 use crate::views::tabular_grid::TableView;
 use crate::views::title_bar;
@@ -90,8 +93,10 @@ pub struct Shell {
     tables: HashMap<(WorktreeKey, TabId), Entity<TableView>>,
     /// Views of Query tabs, with the subscription that stores their drafts.
     queries: HashMap<(WorktreeKey, TabId), (Entity<QueryView>, [Subscription; 2])>,
-    /// Query history and saved queries of every database.
+    /// Saved queries of every database.
     library: Entity<Library>,
+    /// Runs of every Query tab (`history.db`).
+    run_history: Entity<RunHistory>,
     /// The saved query whose row asks "Delete?" in the worktree column.
     saved_delete: Option<(WorktreeKey, String)>,
     /// Views of Result tabs (`manta query --open-tab`).
@@ -131,7 +136,15 @@ impl Shell {
         let plus_menu = PlusMenuState::new(window, cx);
         let palette = PaletteState::new(window, cx);
         let focus = cx.focus_handle();
-        let library = cx.new(|_| Library::load(services.data_dir.join("queries.json")));
+        let queries_path = services.data_dir.join("queries.json");
+        let mut queries = QueryLibrary::load(&queries_path, now_ms());
+        let store = HistoryStore::open(&services.data_dir.join("history.db"), now_ms());
+        migrate_legacy(&store, &mut queries, &queries_path);
+        if let Err(e) = store.prune(now_ms()) {
+            log::warn!("cannot prune the query history: {e}");
+        }
+        let library = cx.new(|_| Library::new(queries, queries_path));
+        let run_history = cx.new(|_| RunHistory::new(store, &ui_prefs));
         let watches = vec![
             // Saved queries are listed in the worktree column.
             cx.observe(&library, |_, _, cx| cx.notify()),
@@ -184,6 +197,7 @@ impl Shell {
             tables: HashMap::new(),
             queries: HashMap::new(),
             library,
+            run_history,
             saved_delete: None,
             results: HashMap::new(),
             cards: HashMap::new(),
@@ -932,7 +946,10 @@ impl Shell {
                         saved,
                         names,
                     },
-                    self.library.clone(),
+                    QueryStores {
+                        library: self.library.clone(),
+                        history: self.run_history.clone(),
+                    },
                     &self.services,
                     window,
                     cx,
@@ -1783,6 +1800,9 @@ impl Shell {
                 self.library.update(cx, |library, cx| {
                     library.change(cx, |l| l.forget_connection(&id))
                 });
+                let forgotten = id.clone();
+                self.run_history
+                    .update(cx, |history, cx| history.forget_connection(forgotten, cx));
                 if self
                     .saved_delete
                     .as_ref()
