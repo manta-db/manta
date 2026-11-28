@@ -197,6 +197,26 @@ pub struct CellEdit {
     pub new_value: Value,
 }
 
+/// New row to insert. Omitted columns use the table's DEFAULT / NULL.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RowInsert {
+    pub values: Vec<(String, Value)>,
+}
+
+/// Row to delete, keyed by primary key column/value pairs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RowDelete {
+    pub primary_key: Vec<(String, Value)>,
+}
+
+/// One staged table mutation executed atomically by [`DriverAdapter::apply_mutations`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum RowMutation {
+    Update(CellEdit),
+    Insert(RowInsert),
+    Delete(RowDelete),
+}
+
 /// Async database driver interface implemented per engine.
 ///
 /// Cancellation is by dropping the future: dropping an unfinished `execute_read`,
@@ -272,6 +292,18 @@ pub trait DriverAdapter: Send + Sync {
 
     /// Applies inline cell edits to a table and returns the number of updated rows.
     async fn apply_edits(&self, database: &str, table: &str, edits: &[CellEdit]) -> Result<u64>;
+
+    /// Applies mixed row mutations (updates, inserts, deletes) atomically in one transaction,
+    /// returning the total affected rows.
+    async fn apply_mutations(
+        &self,
+        database: &str,
+        table: &str,
+        mutations: &[RowMutation],
+    ) -> Result<u64> {
+        let _ = (database, table, mutations);
+        Err(MantaError::Unsupported("row mutations".into()))
+    }
 
     /// Closes the underlying connection/pool cleanly.
     async fn close(&self) -> Result<()>;
@@ -470,5 +502,18 @@ mod tests {
     async fn default_referencing_keys_is_empty() {
         let keys = Mock(0).referencing_keys("db", "t").await.unwrap();
         assert!(keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn default_apply_mutations_is_unsupported() {
+        let err = Mock(0)
+            .apply_mutations(
+                "db",
+                "t",
+                &[RowMutation::Insert(RowInsert { values: vec![] })],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MantaError::Unsupported(_)));
     }
 }

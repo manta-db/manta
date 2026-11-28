@@ -1,7 +1,7 @@
 //! Engine-aware SQL identifier quoting and statement builders.
 
 use manta_core::connection::EngineKind;
-use manta_core::driver::{CellEdit, PageRequest, SortDirection, SortSpec};
+use manta_core::driver::{CellEdit, PageRequest, RowDelete, RowInsert, SortDirection, SortSpec};
 use manta_core::{MantaError, Result};
 
 /// Quotes an identifier for `engine`, doubling embedded quote characters.
@@ -125,6 +125,75 @@ pub fn build_edit_sql_in(
         quote_qualified(engine, schema, table),
         quote_ident(engine, &edit.column),
         placeholder(1),
+        wheres.join(" AND ")
+    ))
+}
+
+/// Builds a parameterised `INSERT` for one row, qualified by `schema` when given.
+///
+/// Parameters, in order: each value in `insert.values`. When `insert.values` is empty,
+/// emits `DEFAULT VALUES` (PostgreSQL/SQLite) or `() VALUES ()` (MySQL/MariaDB).
+pub fn build_insert_sql_in(
+    engine: EngineKind,
+    schema: Option<&str>,
+    table: &str,
+    insert: &RowInsert,
+) -> String {
+    let target = quote_qualified(engine, schema, table);
+    if insert.values.is_empty() {
+        return match engine {
+            EngineKind::MySql | EngineKind::MariaDb => format!("INSERT INTO {target} () VALUES ()"),
+            _ => format!("INSERT INTO {target} DEFAULT VALUES"),
+        };
+    }
+    let cols: Vec<String> = insert
+        .values
+        .iter()
+        .map(|(c, _)| quote_ident(engine, c))
+        .collect();
+    let placeholders: Vec<String> = (1..=insert.values.len())
+        .map(|n| match engine {
+            EngineKind::Postgres => format!("${n}"),
+            _ => "?".to_string(),
+        })
+        .collect();
+    format!(
+        "INSERT INTO {target} ({}) VALUES ({})",
+        cols.join(", "),
+        placeholders.join(", ")
+    )
+}
+
+/// Builds a parameterised `DELETE` for one row, qualified by `schema` when given.
+///
+/// Parameters, in order: each primary-key value. Fails with `QueryRejected` when
+/// `delete.primary_key` is empty.
+pub fn build_delete_sql_in(
+    engine: EngineKind,
+    schema: Option<&str>,
+    table: &str,
+    delete: &RowDelete,
+) -> Result<String> {
+    if delete.primary_key.is_empty() {
+        return Err(MantaError::QueryRejected(
+            "row delete without a primary key would delete every row".into(),
+        ));
+    }
+    let wheres: Vec<String> = delete
+        .primary_key
+        .iter()
+        .enumerate()
+        .map(|(i, (col, _))| {
+            let ph = match engine {
+                EngineKind::Postgres => format!("${}", i + 1),
+                _ => "?".to_string(),
+            };
+            format!("{} = {ph}", quote_ident(engine, col))
+        })
+        .collect();
+    Ok(format!(
+        "DELETE FROM {} WHERE {}",
+        quote_qualified(engine, schema, table),
         wheres.join(" AND ")
     ))
 }

@@ -8,9 +8,14 @@ use std::sync::Arc;
 
 use manta_core::MantaError;
 use manta_core::connection::{ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets};
-use manta_core::driver::{CellEdit, DriverAdapter, DriverRegistry, PageRequest, Value};
+use manta_core::driver::{
+    CellEdit, DriverAdapter, DriverRegistry, PageRequest, RowDelete, RowInsert, Value,
+};
 use manta_drivers::register_builtin_drivers;
-use manta_drivers::sql_util::{build_edit_sql_in, build_page_sql_in, build_select_sql_in};
+use manta_drivers::sql_util::{
+    build_delete_sql_in, build_edit_sql_in, build_insert_sql_in, build_page_sql_in,
+    build_select_sql_in,
+};
 use manta_drivers::ssh::SshTunnelManager;
 
 fn ssh_manager() -> Arc<SshTunnelManager> {
@@ -101,6 +106,78 @@ fn edit_sql_refuses_empty_primary_key_for_every_engine() {
         EngineKind::Sqlite,
     ] {
         let err = build_edit_sql_in(engine, None, "orders", &e).unwrap_err();
+        assert!(
+            matches!(err, MantaError::QueryRejected(_)),
+            "{engine:?}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn insert_and_delete_sql_building() {
+    let ins = RowInsert {
+        values: vec![
+            ("customer_id".into(), Value::Int(42)),
+            ("status".into(), Value::Text("paid".into())),
+        ],
+    };
+    let empty_ins = RowInsert { values: vec![] };
+    let del = RowDelete {
+        primary_key: vec![("id".into(), Value::Int(1)), ("org".into(), Value::Int(2))],
+    };
+
+    assert_eq!(
+        build_insert_sql_in(EngineKind::Postgres, Some("public"), "orders", &ins),
+        "INSERT INTO \"public\".\"orders\" (\"customer_id\", \"status\") VALUES ($1, $2)"
+    );
+    assert_eq!(
+        build_insert_sql_in(EngineKind::Postgres, Some("public"), "orders", &empty_ins),
+        "INSERT INTO \"public\".\"orders\" DEFAULT VALUES"
+    );
+    assert_eq!(
+        build_delete_sql_in(EngineKind::Postgres, Some("public"), "orders", &del).unwrap(),
+        "DELETE FROM \"public\".\"orders\" WHERE \"id\" = $1 AND \"org\" = $2"
+    );
+
+    assert_eq!(
+        build_insert_sql_in(EngineKind::MySql, Some("shop"), "orders", &ins),
+        "INSERT INTO `shop`.`orders` (`customer_id`, `status`) VALUES (?, ?)"
+    );
+    assert_eq!(
+        build_insert_sql_in(EngineKind::MariaDb, Some("shop"), "orders", &empty_ins),
+        "INSERT INTO `shop`.`orders` () VALUES ()"
+    );
+    assert_eq!(
+        build_delete_sql_in(EngineKind::MySql, Some("shop"), "orders", &del).unwrap(),
+        "DELETE FROM `shop`.`orders` WHERE `id` = ? AND `org` = ?"
+    );
+
+    assert_eq!(
+        build_insert_sql_in(EngineKind::Sqlite, None, "orders", &ins),
+        "INSERT INTO \"orders\" (\"customer_id\", \"status\") VALUES (?, ?)"
+    );
+    assert_eq!(
+        build_insert_sql_in(EngineKind::Sqlite, None, "orders", &empty_ins),
+        "INSERT INTO \"orders\" DEFAULT VALUES"
+    );
+    assert_eq!(
+        build_delete_sql_in(EngineKind::Sqlite, None, "orders", &del).unwrap(),
+        "DELETE FROM \"orders\" WHERE \"id\" = ? AND \"org\" = ?"
+    );
+}
+
+#[test]
+fn delete_sql_refuses_empty_primary_key_for_every_engine() {
+    let del = RowDelete {
+        primary_key: vec![],
+    };
+    for engine in [
+        EngineKind::Postgres,
+        EngineKind::MySql,
+        EngineKind::MariaDb,
+        EngineKind::Sqlite,
+    ] {
+        let err = build_delete_sql_in(engine, None, "orders", &del).unwrap_err();
         assert!(
             matches!(err, MantaError::QueryRejected(_)),
             "{engine:?}: {err:?}"
