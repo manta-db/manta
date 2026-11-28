@@ -13,8 +13,8 @@ use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::state::{
-    GroupId, PaneDrop, SplitAxis, SplitNode, SplitSide, TabGroup, TabId, TabKind, TabState,
-    WorktreeState, drawer_empty_text, pane_drop_zone, waiting_count,
+    DropTarget, GroupId, PaneDrop, SplitAxis, SplitNode, SplitSide, TabGroup, TabId, TabKind,
+    TabState, WorktreeState, drawer_empty_text, pane_drop_zone, waiting_count,
 };
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::empty_state;
@@ -213,7 +213,7 @@ fn plus_slot(shell: &Shell, group: Option<GroupId>, cx: &mut Context<Shell>) -> 
 
 /// `group`'s strip: icon + title tabs, then its "+" menu. The shown tab has the `panel` fill
 /// and a 2px underline — `accent` in the focused group, grey elsewhere; × shows on the shown
-/// tab and on hover. A press on the strip's empty space focuses the group.
+/// tab and on hover. A press on the strip's empty tail focuses the group.
 fn tab_strip(
     shell: &Shell,
     key: &WorktreeKey,
@@ -365,7 +365,7 @@ fn tab_strip(
             )
         })
         .collect::<Vec<_>>();
-    let (focus_key, group_id) = (key.clone(), group.id);
+    let (focus_key, group_id, shown) = (key.clone(), group.id, group.active);
     let (tail_key, len) = (key.clone(), group.tabs.len());
     strip_frame(cx)
         .on_drag_move(
@@ -378,17 +378,9 @@ fn tab_strip(
                 }
             }),
         )
-        .on_drop(cx.listener(|this, dragged: &DraggedTab, window, cx| {
-            this.drop_tab(dragged, window, cx);
+        .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
+            this.drop_tab(dragged, group_id, window, cx);
         }))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                if this.state.worktree_mut(&focus_key).focus_group(group_id) {
-                    cx.notify();
-                }
-            }),
-        )
         .child(
             div()
                 .id(SharedString::from(format!("tab-strip-{}", group.id.0)))
@@ -399,19 +391,37 @@ fn tab_strip(
         )
         .child(plus_slot(shell, Some(group.id), cx))
         // The strip's empty tail: dropping here appends.
-        .child(div().flex_1().h_full().on_drag_move(cx.listener(
-            move |this, e: &DragMoveEvent<DraggedTab>, _, cx| {
-                if !e.bounds.contains(&e.event.position) {
-                    return;
-                }
-                let dragged = e.drag(cx);
-                if dragged.key != tail_key {
-                    return;
-                }
-                let tab = dragged.tab;
-                this.set_drop_target(&tail_key, tab, Some(DropTarget::Strip(group_id, len)), cx);
-            },
-        )))
+        .child(
+            div()
+                .flex_1()
+                .h_full()
+                // A press on the empty tail focuses the group (an agent's terminal gets the
+                // keyboard); tabs and their × handle their own presses.
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        this.activate_tab(&focus_key, shown, window, cx);
+                    }),
+                )
+                .on_drag_move(
+                    cx.listener(move |this, e: &DragMoveEvent<DraggedTab>, _, cx| {
+                        if !e.bounds.contains(&e.event.position) {
+                            return;
+                        }
+                        let dragged = e.drag(cx);
+                        if dragged.key != tail_key {
+                            return;
+                        }
+                        let tab = dragged.tab;
+                        this.set_drop_target(
+                            &tail_key,
+                            tab,
+                            Some(DropTarget::Strip(group_id, len)),
+                            cx,
+                        );
+                    }),
+                ),
+        )
 }
 
 /// A tab being dragged: what the drop needs, plus the ghost's icon and title.
@@ -443,15 +453,6 @@ impl Render for DraggedTab {
             .child(Icon::new(self.icon).size_3p5())
             .child(self.title.clone())
     }
-}
-
-/// Where a dragged tab would land.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum DropTarget {
-    /// Into a pane's content: a new pane at an edge, or the pane itself.
-    Pane(GroupId, PaneDrop),
-    /// Into a group's strip at an index (counting the dragged tab where it sits).
-    Strip(GroupId, usize),
 }
 
 /// The tab being dragged and its current drop target.
@@ -615,8 +616,8 @@ fn pane_drop_area(
                 this.set_drop_target(&key, tab, Some(DropTarget::Pane(group, zone)), cx);
             }),
         )
-        .on_drop(cx.listener(|this, dragged: &DraggedTab, window, cx| {
-            this.drop_tab(dragged, window, cx);
+        .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
+            this.drop_tab(dragged, group, window, cx);
         }))
         .when_some(zone, |d, zone| d.child(drop_overlay(zone, cx)))
 }

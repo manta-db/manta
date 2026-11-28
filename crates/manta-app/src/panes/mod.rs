@@ -29,7 +29,8 @@ use manta_app::plus_menu::{
 use manta_app::query::completion_names;
 use manta_app::query_library::QueryLibrary;
 use manta_app::state::{
-    GroupId, PaneDrop, SplitSide, TabId, TabKind, WorkspaceState, notification_body, now_ms,
+    DropTarget, GroupId, PaneDrop, SplitSide, TabId, TabKind, WorkspaceState, notification_body,
+    now_ms,
 };
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::env_label;
@@ -66,7 +67,7 @@ use crate::views::query_editor::{
 use crate::views::result_grid::ResultGrid;
 use crate::views::tabular_grid::{OpenJump, TableView};
 use crate::views::title_bar;
-use workspace_pane::{DraggedTab, DropTarget, TabDrag};
+use workspace_pane::{DraggedTab, TabDrag};
 
 /// Size of a new agent PTY until the terminal view lays out and resizes it.
 const INITIAL_GRID: (u16, u16) = (80, 24);
@@ -701,6 +702,7 @@ impl Shell {
         }
         if open {
             self.plus_menu.group = group;
+            // Only the layout focus: the menu's search field keeps the keyboard.
             if let (Some(group), Some(key)) = (group, self.state.active_worktree_key().cloned()) {
                 self.state.worktree_mut(&key).focus_group(group);
             }
@@ -1213,11 +1215,12 @@ impl Shell {
         }
     }
 
-    /// Drops `dragged` on the recorded target: reorder or move into a strip, split at a pane
-    /// edge, or move into a pane. Ignores another worktree's tab.
+    /// Drops `dragged` on the recorded target, if that target belongs to pane `onto` (where
+    /// it landed). Ignores another worktree's tab.
     pub(crate) fn drop_tab(
         &mut self,
         dragged: &DraggedTab,
+        onto: GroupId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1229,28 +1232,8 @@ impl Shell {
             return;
         }
         let key = dragged.key.clone();
-        let worktree = self.state.worktree_mut(&key);
-        let moved = match target {
-            Some(DropTarget::Strip(group, index)) => {
-                // `index` counts the dragged tab when it sits earlier in the same strip.
-                let from = worktree
-                    .group(group)
-                    .and_then(|g| g.tabs.iter().position(|t| *t == tab));
-                let index = match from {
-                    Some(from) if from < index => index - 1,
-                    _ => index,
-                };
-                worktree.move_tab(tab, group, index)
-            }
-            Some(DropTarget::Pane(group, PaneDrop::Edge(side))) => {
-                worktree.split_tab(tab, group, side)
-            }
-            Some(DropTarget::Pane(group, PaneDrop::Center)) => {
-                let end = worktree.group(group).map_or(0, |g| g.tabs.len());
-                worktree.move_tab(tab, group, end)
-            }
-            None => false,
-        };
+        let moved =
+            target.is_some_and(|target| self.state.worktree_mut(&key).drop_tab(tab, target, onto));
         if moved {
             self.activate_tab(&key, tab, window, cx);
         }

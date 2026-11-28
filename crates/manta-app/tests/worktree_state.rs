@@ -1,6 +1,6 @@
 use manta_app::state::{
-    GroupId, MIN_PANE_RATIO, PaneDrop, SplitAxis, SplitNode, SplitSide, TabGroup, TabId, TabKind,
-    WorkspaceState, WorktreeState, pane_drop_zone,
+    DropTarget, GroupId, MIN_PANE_RATIO, PaneDrop, SplitAxis, SplitNode, SplitSide, TabGroup,
+    TabId, TabKind, WorkspaceState, WorktreeState, pane_drop_zone,
 };
 use manta_app::ui::prefs::UiPrefs;
 use manta_core::connection::WorktreeKey;
@@ -728,4 +728,69 @@ fn pane_drop_zone_picks_the_nearest_edge_band_else_center() {
     assert_eq!(zone(30.0, 2.0), PaneDrop::Edge(SplitSide::Up));
     // A degenerate pane never panics.
     assert_eq!(pane_drop_zone(0.0, 0.0, 0.0, 0.0), PaneDrop::Center);
+}
+
+/// Final review: a drop target recorded for one pane (e.g. from a tab scrolled out of view
+/// under the pointer) must not apply when the drop lands on another pane.
+#[test]
+fn a_drop_only_applies_to_the_pane_it_landed_on() {
+    let mut wt = WorktreeState::default();
+    let a = wt.open_tab(table("a"));
+    let b = wt.open_tab(table("b"));
+    let c = wt.open_tab(table("c"));
+    let left = wt.group_of(a).unwrap();
+    wt.split_tab(c, left, SplitSide::Right);
+    let right = wt.group_of(c).unwrap();
+    let before = wt.clone();
+    assert!(!wt.drop_tab(c, DropTarget::Strip(left, 0), right));
+    assert_eq!(wt, before);
+
+    // Landing on the pane the target names applies it; the index counts the dragged tab.
+    assert!(wt.drop_tab(c, DropTarget::Strip(left, 1), left));
+    assert_eq!(group_tabs(&wt), vec![vec![a, c, b]]);
+    assert!(wt.drop_tab(a, DropTarget::Strip(left, 3), left));
+    assert_eq!(group_tabs(&wt), vec![vec![c, b, a]]);
+    assert_layout_valid(&wt);
+}
+
+#[test]
+fn pane_drops_split_at_an_edge_or_join_at_the_center() {
+    let mut wt = WorktreeState::default();
+    let a = wt.open_tab(table("a"));
+    let b = wt.open_tab(table("b"));
+    let g = wt.group_of(a).unwrap();
+    assert!(wt.drop_tab(b, DropTarget::Pane(g, PaneDrop::Edge(SplitSide::Down)), g));
+    assert_eq!(group_tabs(&wt), vec![vec![a], vec![b]]);
+    let bottom = wt.group_of(b).unwrap();
+    assert!(wt.drop_tab(a, DropTarget::Pane(bottom, PaneDrop::Center), bottom));
+    assert_eq!(group_tabs(&wt), vec![vec![b, a]]);
+    assert_layout_valid(&wt);
+}
+
+/// Final review: repeated splits beside the same pane must keep every pane resizable.
+#[test]
+fn repeated_splits_never_shrink_a_pane_below_the_minimum() {
+    let mut wt = WorktreeState::default();
+    let first = wt.open_tab(table("t0"));
+    let g = wt.group_of(first).unwrap();
+    let tabs: Vec<TabId> = (1..6)
+        .map(|i| wt.open_tab_in(g, table(&format!("t{i}"))))
+        .collect();
+    for tab in tabs.iter().rev() {
+        wt.split_tab(*tab, g, SplitSide::Right);
+    }
+    let sizes = sizes_of(&wt.split_root);
+    assert_eq!(sizes.len(), 6);
+    assert!(
+        sizes.iter().all(|s| *s >= MIN_PANE_RATIO - 1e-5),
+        "{sizes:?}"
+    );
+    assert_layout_valid(&wt);
+    // Every divider can still move.
+    for i in 0..5 {
+        let before = sizes_of(&wt.split_root);
+        let offset: f32 = before[..i].iter().sum();
+        assert!(wt.set_divider(&[], i, offset + before[i] + 0.02));
+        assert_ne!(sizes_of(&wt.split_root), before, "divider {i} is stuck");
+    }
 }

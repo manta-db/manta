@@ -117,6 +117,23 @@ pub enum PaneDrop {
     Center,
 }
 
+/// Where a dragged tab would land.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DropTarget {
+    /// Into a pane's content: a new pane at an edge, or the pane itself.
+    Pane(GroupId, PaneDrop),
+    /// Into a group's strip at an index (counting the dragged tab where it sits).
+    Strip(GroupId, usize),
+}
+
+impl DropTarget {
+    fn group(self) -> GroupId {
+        match self {
+            Self::Pane(group, _) | Self::Strip(group, _) => group,
+        }
+    }
+}
+
 /// The drop zone under point (`x`, `y`) of a `width` × `height` pane: the edge nearest
 /// (relative to the pane's size) when within 25% of it, else the center.
 pub fn pane_drop_zone(x: f32, y: f32, width: f32, height: f32) -> PaneDrop {
@@ -214,7 +231,8 @@ impl SplitNode {
     }
 
     /// Puts `new` beside group `target` along `axis` (before it when `before`). In a split
-    /// already running along `axis` it becomes a sibling taking half of the target's share;
+    /// already running along `axis` it becomes a sibling taking half of the target's share
+    /// (all siblings even out instead when that half would be at most [`MIN_PANE_RATIO`]);
     /// otherwise the target's leaf becomes a 50/50 split. Returns false when `target` is gone.
     fn insert_beside(
         &mut self,
@@ -254,6 +272,11 @@ impl SplitNode {
                     let at = if before { i } else { i + 1 };
                     children.insert(at, Self::Leaf(new.clone()));
                     sizes.insert(at, half);
+                    // Halving again would leave a pane too small to resize: even them out.
+                    if half <= MIN_PANE_RATIO {
+                        let even = 1.0 / sizes.len() as f32;
+                        sizes.iter_mut().for_each(|s| *s = even);
+                    }
                     return true;
                 }
                 children
@@ -494,6 +517,35 @@ impl WorktreeState {
         sizes[index] = first;
         sizes[index + 1] = pair - first;
         true
+    }
+
+    /// Drops the dragged `tab` on `target` after it landed on pane `onto`: reorders or moves
+    /// it into a strip, splits at a pane edge, or moves it into a pane. A target recorded for
+    /// another pane does nothing (returns false), as does one the layout rejects.
+    pub fn drop_tab(&mut self, tab: TabId, target: DropTarget, onto: GroupId) -> bool {
+        if target.group() != onto {
+            return false;
+        }
+        match target {
+            DropTarget::Strip(group, index) => {
+                let from = self
+                    .group(group)
+                    .and_then(|g| g.tabs.iter().position(|t| *t == tab));
+                let index = match from {
+                    Some(from) if from < index => index - 1,
+                    _ => index,
+                };
+                self.move_tab(tab, group, index)
+            }
+            DropTarget::Pane(group, PaneDrop::Edge(side)) => self.split_tab(tab, group, side),
+            DropTarget::Pane(group, PaneDrop::Center) => {
+                if self.group_of(tab) == Some(group) {
+                    return false;
+                }
+                let end = self.group(group).map_or(0, |g| g.tabs.len());
+                self.move_tab(tab, group, end)
+            }
+        }
     }
 
     /// The other tabs of `tab`'s group, in strip order.
