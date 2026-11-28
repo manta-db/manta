@@ -28,7 +28,7 @@ use manta_app::plus_menu::{
 };
 use manta_app::query::completion_names;
 use manta_app::query_library::QueryLibrary;
-use manta_app::state::{SplitAxis, TabId, TabKind, WorkspaceState, notification_body, now_ms};
+use manta_app::state::{TabId, TabKind, WorkspaceState, notification_body, now_ms};
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::env_label;
 use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, PaletteTarget};
@@ -781,7 +781,7 @@ impl Shell {
         key: WorktreeKey,
         request: AgentLaunchRequest,
         launched: manta_core::Result<(AgentLaunchSpec, String)>,
-        split: bool,
+        _split: bool, // Removed with the "+" menu's split choice (Task 4).
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -820,11 +820,7 @@ impl Shell {
         let kind = TabKind::Agent {
             agent_session_id: session_id.clone(),
         };
-        let worktree = self.state.worktree_mut(&key);
-        let tab = match worktree.active_tab {
-            Some(active) if split => worktree.split(active, SplitAxis::Horizontal, kind),
-            _ => worktree.open_tab(kind),
-        };
+        let tab = self.state.worktree_mut(&key).open_tab(kind);
         // A terminal never takes keys from under the confirm dialog.
         if self.state.active_worktree_key() == Some(&key)
             && self.delete_confirm.is_none()

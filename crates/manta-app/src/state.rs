@@ -4,9 +4,10 @@
 //! which entry is active; nothing is dropped, so tabs, drafts, splits and live agent sessions
 //! survive (Review Focus #5).
 //!
-//! Layout model: `tabs` is the worktree's tab strip; `split_root` lays out the panes and each
-//! leaf is the tab a pane currently shows. Tabs not referenced by a leaf stay open but hidden.
-//! Whenever a worktree has tabs, `active_tab` is one of the visible leaves.
+//! Layout model: `tabs` stores every open tab; `split_root` lays out the panes, and each leaf
+//! is a [`TabGroup`] — a pane with its own tab strip and the one tab it shows. Every tab is in
+//! exactly one group. Opening a tab never splits; splits come only from moving a tab.
+//! Whenever a worktree has tabs, `active_tab` (the focused tab) is its group's shown tab.
 //!
 //! Bridge wiring: [`WorkspaceState::apply_ui_event`] and
 //! [`WorkspaceState::apply_approval_event`] fold the bridge's events into the model; the
@@ -85,13 +86,28 @@ pub enum SplitAxis {
     Vertical,
 }
 
-/// Pane layout. A worktree without tabs has an empty root `Split` (no children); after any
-/// change, non-root splits always have at least two children.
+/// Identifier of a tab group (a pane), unique within its worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GroupId(pub u64);
+
+/// A pane: its own tab strip (`tabs`, in strip order) and the tab it shows (`active`).
+/// `tabs` is never empty and always contains `active`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabGroup {
+    pub id: GroupId,
+    pub tabs: Vec<TabId>,
+    pub active: TabId,
+}
+
+/// Pane layout. A worktree without tabs has an empty root `Split` (no children); after any
+/// change, non-root splits always have at least two children. `sizes` holds one ratio per
+/// child, summing to 1.
+#[derive(Debug, Clone, PartialEq)]
 pub enum SplitNode {
-    Leaf(TabId),
+    Leaf(TabGroup),
     Split {
         axis: SplitAxis,
+        sizes: Vec<f32>,
         children: Vec<SplitNode>,
     },
 }
@@ -100,90 +116,68 @@ impl Default for SplitNode {
     fn default() -> Self {
         Self::Split {
             axis: SplitAxis::Horizontal,
+            sizes: Vec::new(),
             children: Vec::new(),
         }
     }
 }
 
 impl SplitNode {
-    /// Visible tabs in layout order.
-    pub fn leaves(&self) -> Vec<TabId> {
+    /// Every group in layout order.
+    pub fn groups(&self) -> Vec<&TabGroup> {
         let mut out = Vec::new();
-        self.collect_leaves(&mut out);
+        self.collect_groups(&mut out);
         out
     }
 
-    fn collect_leaves(&self, out: &mut Vec<TabId>) {
+    fn collect_groups<'a>(&'a self, out: &mut Vec<&'a TabGroup>) {
         match self {
-            Self::Leaf(id) => out.push(*id),
-            Self::Split { children, .. } => children.iter().for_each(|c| c.collect_leaves(out)),
+            Self::Leaf(group) => out.push(group),
+            Self::Split { children, .. } => children.iter().for_each(|c| c.collect_groups(out)),
         }
     }
 
-    fn is_empty(&self) -> bool {
-        matches!(self, Self::Split { children, .. } if children.is_empty())
-    }
-
-    /// Replaces the leaf showing `old` with `new`. Returns false when `old` is not visible.
-    fn replace_leaf(&mut self, old: TabId, new: TabId) -> bool {
+    fn group_mut(&mut self, id: GroupId) -> Option<&mut TabGroup> {
         match self {
-            Self::Leaf(id) if *id == old => {
-                *id = new;
-                true
-            }
-            Self::Leaf(_) => false,
-            Self::Split { children, .. } => children.iter_mut().any(|c| c.replace_leaf(old, new)),
+            Self::Leaf(group) => (group.id == id).then_some(group),
+            Self::Split { children, .. } => children.iter_mut().find_map(|c| c.group_mut(id)),
         }
     }
 
-    /// Puts `new` next to (after) `target`. When `target`'s parent split already runs along
-    /// `axis` the new leaf becomes a sibling; otherwise `target`'s leaf is replaced by a nested
-    /// `Split { axis, [target, new] }`. Returns false when `target` is not visible.
-    fn insert_after(&mut self, target: TabId, axis: SplitAxis, new: TabId) -> bool {
-        match self {
-            Self::Leaf(id) if *id == target => {
-                *self = Self::Split {
-                    axis,
-                    children: vec![Self::Leaf(target), Self::Leaf(new)],
-                };
-                true
-            }
-            Self::Leaf(_) => false,
-            Self::Split {
-                axis: own_axis,
-                children,
-            } => {
-                if *own_axis == axis
-                    && let Some(i) = children.iter().position(|c| *c == Self::Leaf(target))
-                {
-                    children.insert(i + 1, Self::Leaf(new));
-                    return true;
-                }
-                children
-                    .iter_mut()
-                    .any(|c| c.insert_after(target, axis, new))
-            }
-        }
-    }
-
-    /// Removes the leaf showing `id`, collapsing splits left with a single child.
-    fn remove_leaf(&mut self, id: TabId) {
-        let Self::Split { children, .. } = self else {
-            if *self == Self::Leaf(id) {
-                *self = Self::default();
-            }
+    /// Removes the leaf of group `id`. Its ratio goes to the previous sibling (else the next);
+    /// splits left with a single child collapse into it; an emptied root becomes the default.
+    fn remove_group(&mut self, id: GroupId) {
+        if matches!(self, Self::Leaf(g) if g.id == id) {
+            *self = Self::default();
             return;
+        }
+        self.remove_group_inner(id);
+    }
+
+    fn remove_group_inner(&mut self, id: GroupId) -> bool {
+        let Self::Split {
+            sizes, children, ..
+        } = self
+        else {
+            return false;
         };
-        children.retain(|c| *c != Self::Leaf(id));
-        for child in children.iter_mut() {
-            child.remove_leaf(id);
+        if let Some(i) = children
+            .iter()
+            .position(|c| matches!(c, Self::Leaf(g) if g.id == id))
+        {
+            children.remove(i);
+            let share = sizes.remove(i);
+            let last = sizes.len().saturating_sub(1);
+            if let Some(heir) = sizes.get_mut(i.saturating_sub(1).min(last)) {
+                *heir += share;
+            }
+        } else if !children.iter_mut().any(|c| c.remove_group_inner(id)) {
+            return false;
         }
-        children.retain(|c| !c.is_empty());
-        match children.len() {
-            0 => *self = Self::default(),
-            1 => *self = children.pop().expect("one child"),
-            _ => {}
+        if children.len() == 1 {
+            *self = children.pop().expect("one child");
         }
+        true
     }
 }
 
@@ -192,6 +186,7 @@ impl SplitNode {
 pub struct WorktreeState {
     pub tabs: Vec<TabState>,
     pub split_root: SplitNode,
+    /// The focused tab: always the shown tab of its group (the active group).
     pub active_tab: Option<TabId>,
     /// Agent sessions with an open tab in this worktree, in launch order, without duplicates.
     pub live_agents: Vec<String>,
@@ -206,6 +201,7 @@ pub struct WorktreeState {
     /// Rows shown by each Result tab.
     pub results: HashMap<TabId, QueryResult>,
     next_tab_id: u64,
+    next_group_id: u64,
 }
 
 /// A card whose approval reached a final state.
@@ -227,90 +223,93 @@ pub struct HistoryEntry {
 }
 
 impl WorktreeState {
-    /// Opens `kind` as the active tab, shown in the active pane (the previously shown tab stays
-    /// open in the strip) unless that pane shows an agent (see [`Self::show_in_active_pane`]).
-    /// In an empty worktree it becomes the single root pane.
+    /// Every group in layout order.
+    pub fn groups(&self) -> Vec<&TabGroup> {
+        self.split_root.groups()
+    }
+
+    pub fn group(&self, id: GroupId) -> Option<&TabGroup> {
+        self.groups().into_iter().find(|g| g.id == id)
+    }
+
+    /// The group whose strip holds `tab`.
+    pub fn group_of(&self, tab: TabId) -> Option<GroupId> {
+        self.groups()
+            .into_iter()
+            .find(|g| g.tabs.contains(&tab))
+            .map(|g| g.id)
+    }
+
+    /// The group of the focused tab.
+    pub fn active_group(&self) -> Option<GroupId> {
+        self.active_tab.and_then(|t| self.group_of(t))
+    }
+
+    /// The tab each group shows, in layout order.
+    pub fn shown_tabs(&self) -> Vec<TabId> {
+        self.groups().into_iter().map(|g| g.active).collect()
+    }
+
+    /// Opens `kind` at the end of the active group's strip, shows and focuses it. Never
+    /// splits; in an empty worktree it becomes the single root group.
     pub fn open_tab(&mut self, kind: TabKind) -> TabId {
         let id = self.push_tab(kind);
-        self.show_in_active_pane(id);
+        match self.active_group() {
+            Some(group) => self.append_to_group(group, id),
+            None => self.root_group(id),
+        }
         self.active_tab = Some(id);
         id
     }
 
-    fn is_agent_tab(&self, id: TabId) -> bool {
-        self.tabs
-            .iter()
-            .any(|t| t.id == id && matches!(t.kind, TabKind::Agent { .. }))
-    }
-
-    /// Shows the hidden tab `id` in place of the active pane's tab. An agent's pane is never
-    /// replaced (its terminal would vanish): the first visible non-agent pane is reused instead,
-    /// or, when every pane shows an agent, a new pane opens beside the active one. Without a
-    /// visible active tab, `id` becomes the single root pane.
-    fn show_in_active_pane(&mut self, id: TabId) {
-        let leaves = self.split_root.leaves();
-        let shown = match self.active_tab.filter(|a| leaves.contains(a)) {
-            Some(active) if self.is_agent_tab(active) => {
-                match leaves.iter().copied().find(|l| !self.is_agent_tab(*l)) {
-                    Some(other) => self.split_root.replace_leaf(other, id),
-                    None => self
-                        .split_root
-                        .insert_after(active, SplitAxis::Horizontal, id),
-                }
-            }
-            Some(active) => self.split_root.replace_leaf(active, id),
-            None => false,
-        };
-        if !shown {
-            self.split_root = SplitNode::Leaf(id);
+    /// Appends `tab` to `group`'s strip and shows it there (focus unchanged).
+    fn append_to_group(&mut self, group: GroupId, tab: TabId) {
+        if let Some(g) = self.split_root.group_mut(group) {
+            g.tabs.push(tab);
+            g.active = tab;
         }
     }
 
-    /// Opens `kind` in a new pane right after `target`'s pane along `axis` (see
-    /// [`SplitNode`] layout rules) and makes it active. If `target` is not visible, this
-    /// behaves like [`Self::open_tab`].
-    pub fn split(&mut self, target: TabId, axis: SplitAxis, kind: TabKind) -> TabId {
-        if !self.split_root.leaves().contains(&target) {
-            return self.open_tab(kind);
-        }
-        let id = self.push_tab(kind);
-        self.split_root.insert_after(target, axis, id);
-        self.active_tab = Some(id);
-        id
+    /// Makes `tab` the only tab of a new root group.
+    fn root_group(&mut self, tab: TabId) {
+        let id = self.new_group_id();
+        self.split_root = SplitNode::Leaf(TabGroup {
+            id,
+            tabs: vec![tab],
+            active: tab,
+        });
     }
 
-    /// Makes `id` the active tab. A visible tab just gains focus; a hidden one is shown in the
-    /// active pane in place of the tab shown there (agent panes excepted). Returns false (and
-    /// changes nothing) when `id` is not open.
+    fn new_group_id(&mut self) -> GroupId {
+        self.next_group_id += 1;
+        GroupId(self.next_group_id)
+    }
+
+    /// Shows `id` in its own group and focuses it; it never moves. Returns false (and changes
+    /// nothing) when `id` is not open.
     pub fn activate_tab(&mut self, id: TabId) -> bool {
-        if !self.tabs.iter().any(|t| t.id == id) {
+        let Some(group) = self.group_of(id) else {
             return false;
-        }
-        if !self.split_root.leaves().contains(&id) {
-            self.show_in_active_pane(id);
+        };
+        if let Some(g) = self.split_root.group_mut(group) {
+            g.active = id;
         }
         self.active_tab = Some(id);
         true
     }
 
     /// Closes `id` and returns its agent session id when it was an Agent tab and no other
-    /// open tab uses that session, so the caller can revoke the session token. Its pane is
-    /// removed (single-child splits collapse); if it was active, the first visible tab
-    /// becomes active, or — when no pane is left — the last remaining tab is shown as the
-    /// root pane.
+    /// open tab uses that session, so the caller can revoke the session token. Its group then
+    /// shows the tab right of it (else left); an emptied group is removed. Focus moves only
+    /// when `id` was focused: to its group's new shown tab, or — when the group vanished — to
+    /// the group before it in layout order (else the first group).
     pub fn close_tab(&mut self, id: TabId) -> Option<String> {
         let idx = self.tabs.iter().position(|t| t.id == id)?;
         let tab = self.tabs.remove(idx);
         self.results.remove(&id);
-        self.split_root.remove_leaf(id);
+        let next = self.remove_from_group(id);
         if self.active_tab == Some(id) {
-            self.active_tab = self.split_root.leaves().first().copied();
-            if self.active_tab.is_none()
-                && let Some(last) = self.tabs.last()
-            {
-                self.split_root = SplitNode::Leaf(last.id);
-                self.active_tab = Some(last.id);
-            }
+            self.active_tab = next;
         }
         match tab.kind {
             TabKind::Agent { agent_session_id } if !self.uses_session(&agent_session_id) => {
@@ -546,6 +545,31 @@ impl WorktreeState {
         self.tabs.iter().any(
             |t| matches!(&t.kind, TabKind::Agent { agent_session_id: s } if s == agent_session_id),
         )
+    }
+
+    /// Takes `tab` out of its group: the group then shows the tab right of it (else left), or
+    /// is removed when emptied. Returns the tab to focus if `tab` was the focused one: the
+    /// group's new shown tab, or the shown tab of the group before the removed one in layout
+    /// order (else the first group); `None` when no group is left.
+    fn remove_from_group(&mut self, tab: TabId) -> Option<TabId> {
+        let group = self.group_of(tab)?;
+        let order: Vec<GroupId> = self.groups().iter().map(|g| g.id).collect();
+        let g = self.split_root.group_mut(group)?;
+        let i = g.tabs.iter().position(|t| *t == tab)?;
+        g.tabs.remove(i);
+        if !g.tabs.is_empty() {
+            if g.active == tab {
+                g.active = g.tabs[i.min(g.tabs.len() - 1)];
+            }
+            return Some(g.active);
+        }
+        self.split_root.remove_group(group);
+        let pos = order.iter().position(|id| *id == group)?;
+        let fallback = pos
+            .checked_sub(1)
+            .map(|p| order[p])
+            .or_else(|| order.get(pos + 1).copied())?;
+        self.group(fallback).map(|g| g.active)
     }
 
     fn push_tab(&mut self, kind: TabKind) -> TabId {

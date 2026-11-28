@@ -1,4 +1,6 @@
-use manta_app::state::{SplitAxis, SplitNode, TabId, TabKind, WorkspaceState, WorktreeState};
+use manta_app::state::{
+    GroupId, SplitAxis, SplitNode, TabGroup, TabId, TabKind, WorkspaceState, WorktreeState,
+};
 use manta_app::ui::prefs::UiPrefs;
 use manta_core::connection::WorktreeKey;
 
@@ -13,6 +15,78 @@ fn table(object: &str) -> TabKind {
         object: object.into(),
         jump: None,
     }
+}
+
+/// Every tab in exactly one group; groups non-empty and contain their `active`; `active_tab`
+/// is its group's `active`; split sizes match children and sum to 1; non-root splits have at
+/// least two children.
+fn assert_layout_valid(wt: &WorktreeState) {
+    fn walk(node: &SplitNode, root: bool, seen: &mut Vec<TabId>) {
+        match node {
+            SplitNode::Leaf(group) => {
+                assert!(!group.tabs.is_empty(), "empty group {:?}", group.id);
+                assert!(
+                    group.tabs.contains(&group.active),
+                    "group shows a foreign tab"
+                );
+                seen.extend(group.tabs.iter().copied());
+            }
+            SplitNode::Split {
+                sizes, children, ..
+            } => {
+                assert_eq!(sizes.len(), children.len(), "one size per child");
+                if !children.is_empty() {
+                    let sum: f32 = sizes.iter().sum();
+                    assert!((sum - 1.0).abs() < 1e-4, "sizes sum to {sum}");
+                }
+                assert!(
+                    root || children.len() >= 2,
+                    "non-root split with < 2 children"
+                );
+                children.iter().for_each(|c| walk(c, false, seen));
+            }
+        }
+    }
+    let mut seen = Vec::new();
+    walk(&wt.split_root, true, &mut seen);
+    let mut seen_sorted: Vec<u64> = seen.iter().map(|t| t.0).collect();
+    seen_sorted.sort();
+    let mut open: Vec<u64> = wt.tabs.iter().map(|t| t.id.0).collect();
+    open.sort();
+    assert_eq!(seen_sorted, open, "every open tab is in exactly one group");
+    match wt.active_tab {
+        Some(active) => {
+            let group = wt.group_of(active).expect("focused tab has a group");
+            assert_eq!(
+                wt.group(group).unwrap().active,
+                active,
+                "focused tab is shown"
+            );
+        }
+        None => assert!(wt.tabs.is_empty(), "tabs open but nothing focused"),
+    }
+}
+
+/// Lays `groups` side by side (showing each group's last tab) with `sizes`. Tests only.
+fn side_by_side(wt: &mut WorktreeState, groups: &[&[TabId]], sizes: &[f32]) -> Vec<GroupId> {
+    let ids: Vec<GroupId> = (0..groups.len()).map(|i| GroupId(100 + i as u64)).collect();
+    wt.split_root = SplitNode::Split {
+        axis: SplitAxis::Horizontal,
+        sizes: sizes.to_vec(),
+        children: groups
+            .iter()
+            .zip(&ids)
+            .map(|(tabs, id)| {
+                SplitNode::Leaf(TabGroup {
+                    id: *id,
+                    tabs: tabs.to_vec(),
+                    active: *tabs.last().unwrap(),
+                })
+            })
+            .collect(),
+    };
+    wt.active_tab = Some(*groups[0].last().unwrap());
+    ids
 }
 
 /// Review Focus #5: each database keeps its own tabs, drafts, splits and live agents.
@@ -31,7 +105,7 @@ fn switching_databases_preserves_everything() {
         saved: None,
     });
     wt.set_draft(query, "SELECT * FROM orders".into());
-    let agent_tab = wt.split(query, SplitAxis::Vertical, agent("agent-1"));
+    let agent_tab = wt.open_tab(agent("agent-1"));
     let snapshot = ws.active_worktree().expect("db_a active").clone();
 
     ws.select_worktree(db_b.clone());
@@ -39,7 +113,7 @@ fn switching_databases_preserves_everything() {
     let b = ws.active_worktree().expect("db_b active");
     assert_eq!(b.tabs.len(), 1);
     assert_eq!(b.tabs[0].title, "sessions");
-    assert_eq!(b.split_root, SplitNode::Leaf(sessions));
+    assert_eq!(b.shown_tabs(), vec![sessions]);
     assert!(b.live_agents.is_empty());
 
     ws.select_worktree(db_a.clone());
@@ -61,13 +135,10 @@ fn switching_databases_preserves_everything() {
             (agent_tab, agent("agent-1")),
         ]
     );
-    assert_eq!(
-        a.split_root,
-        SplitNode::Split {
-            axis: SplitAxis::Vertical,
-            children: vec![SplitNode::Leaf(query), SplitNode::Leaf(agent_tab)],
-        }
-    );
+    assert_eq!(a.groups().len(), 1);
+    assert_eq!(a.groups()[0].tabs, vec![orders, query, agent_tab]);
+    assert_eq!(a.shown_tabs(), vec![agent_tab]);
+    assert_layout_valid(a);
     assert_eq!(a.live_agents, vec!["agent-1".to_string()]);
     assert_eq!(a.active_tab, Some(agent_tab));
 }
@@ -79,19 +150,19 @@ fn closing_agent_tab_reports_session_for_revocation() {
         draft: String::new(),
         saved: None,
     });
-    let agent_tab = wt.split(query, SplitAxis::Horizontal, agent("agent-1"));
+    let agent_tab = wt.open_tab(agent("agent-1"));
     assert_eq!(wt.live_agents, vec!["agent-1".to_string()]);
 
     assert_eq!(wt.close_tab(agent_tab), Some("agent-1".to_string()));
     assert!(wt.live_agents.is_empty());
-    // The single-child split collapses back to the remaining leaf, which becomes active.
-    assert_eq!(wt.split_root, SplitNode::Leaf(query));
+    assert_eq!(wt.shown_tabs(), vec![query]);
     assert_eq!(wt.active_tab, Some(query));
+    assert_layout_valid(&wt);
 
     assert_eq!(wt.close_tab(query), None);
     assert!(wt.tabs.is_empty());
     assert_eq!(wt.active_tab, None);
-    assert!(wt.split_root.leaves().is_empty());
+    assert_eq!(wt.split_root, SplitNode::default());
     assert_eq!(
         wt.close_tab(query),
         None,
@@ -100,63 +171,152 @@ fn closing_agent_tab_reports_session_for_revocation() {
 }
 
 #[test]
-fn split_along_same_axis_appends_sibling_and_other_axis_nests() {
+fn opening_never_splits_even_when_an_agent_is_shown() {
     let mut wt = WorktreeState::default();
-    let a = wt.open_tab(table("a"));
-    let b = wt.split(a, SplitAxis::Horizontal, table("b"));
-    // Same axis as the parent split: the new leaf goes right after the target, no nesting.
-    let c = wt.split(a, SplitAxis::Horizontal, table("c"));
+    let a = wt.open_tab(agent("s1"));
+    let users = wt.open_object("users".into());
+    assert_eq!(wt.groups().len(), 1);
+    assert_eq!(wt.groups()[0].tabs, vec![a, users]);
+    assert_eq!(wt.shown_tabs(), vec![users]);
+    assert_eq!(wt.active_tab, Some(users));
     assert_eq!(
-        wt.split_root,
-        SplitNode::Split {
-            axis: SplitAxis::Horizontal,
-            children: vec![SplitNode::Leaf(a), SplitNode::Leaf(c), SplitNode::Leaf(b)],
-        }
+        wt.live_agents,
+        vec!["s1".to_string()],
+        "hidden agent stays live"
     );
-    // Different axis: the target leaf is replaced by a nested split [target, new].
-    let d = wt.split(c, SplitAxis::Vertical, table("d"));
-    assert_eq!(
-        wt.split_root,
-        SplitNode::Split {
-            axis: SplitAxis::Horizontal,
-            children: vec![
-                SplitNode::Leaf(a),
-                SplitNode::Split {
-                    axis: SplitAxis::Vertical,
-                    children: vec![SplitNode::Leaf(c), SplitNode::Leaf(d)],
-                },
-                SplitNode::Leaf(b),
-            ],
-        }
-    );
-    assert_eq!(wt.active_tab, Some(d));
-
-    // Closing `c` collapses the nested single-child split into a plain leaf.
-    assert_eq!(wt.close_tab(c), None);
-    assert_eq!(
-        wt.split_root,
-        SplitNode::Split {
-            axis: SplitAxis::Horizontal,
-            children: vec![SplitNode::Leaf(a), SplitNode::Leaf(d), SplitNode::Leaf(b)],
-        }
-    );
-    assert_eq!(wt.active_tab, Some(d));
+    assert_layout_valid(&wt);
 }
 
 #[test]
-fn open_tab_shows_new_tab_in_active_pane_and_close_reveals_a_remaining_tab() {
+fn close_shows_right_neighbour_else_left() {
     let mut wt = WorktreeState::default();
-    let orders = wt.open_tab(table("orders"));
-    assert_eq!(wt.split_root, SplitNode::Leaf(orders));
-    let users = wt.open_tab(table("users"));
-    // The active pane now shows `users`; `orders` stays open in the tab strip.
-    assert_eq!(wt.split_root, SplitNode::Leaf(users));
-    assert_eq!(wt.active_tab, Some(users));
-    assert_eq!(wt.tabs.len(), 2);
+    let a = wt.open_tab(table("a"));
+    let b = wt.open_tab(table("b"));
+    let c = wt.open_tab(table("c"));
+    wt.activate_tab(b);
+    wt.close_tab(b);
+    assert_eq!(wt.shown_tabs(), vec![c]);
+    assert_eq!(wt.active_tab, Some(c));
+    wt.close_tab(c);
+    assert_eq!(wt.shown_tabs(), vec![a]);
+    assert_eq!(wt.active_tab, Some(a));
+    assert_layout_valid(&wt);
+}
 
+#[test]
+fn closing_a_hidden_tab_keeps_the_shown_one() {
+    let mut wt = WorktreeState::default();
+    let a = wt.open_tab(table("a"));
+    let b = wt.open_tab(table("b"));
+    wt.close_tab(a);
+    assert_eq!(wt.shown_tabs(), vec![b]);
+    assert_eq!(wt.active_tab, Some(b));
+    assert_layout_valid(&wt);
+}
+
+#[test]
+fn closing_last_tab_of_a_group_removes_it_and_gives_its_ratio_to_the_previous_sibling() {
+    let mut wt = WorktreeState::default();
+    let a = wt.open_tab(table("a"));
+    let b = wt.open_tab(table("b"));
+    let c = wt.open_tab(table("c"));
+    let ids = side_by_side(&mut wt, &[&[a], &[b], &[c]], &[0.5, 0.25, 0.25]);
+    assert_layout_valid(&wt);
+
+    wt.close_tab(c);
+    match &wt.split_root {
+        SplitNode::Split {
+            sizes, children, ..
+        } => {
+            assert_eq!(sizes, &vec![0.5, 0.5]);
+            assert_eq!(children.len(), 2);
+        }
+        other => panic!("expected a split, got {other:?}"),
+    }
+    assert_layout_valid(&wt);
+
+    // No previous sibling: the next one takes the share; the root collapses to it.
+    wt.close_tab(a);
+    assert_eq!(
+        wt.split_root,
+        SplitNode::Leaf(TabGroup {
+            id: ids[1],
+            tabs: vec![b],
+            active: b,
+        })
+    );
+    assert_eq!(wt.active_tab, Some(b));
+    assert_layout_valid(&wt);
+}
+
+#[test]
+fn focus_moves_to_the_previous_group_when_the_focused_group_vanishes() {
+    let mut wt = WorktreeState::default();
+    let a = wt.open_tab(table("a"));
+    let b = wt.open_tab(table("b"));
+    let c = wt.open_tab(table("c"));
+    side_by_side(&mut wt, &[&[a], &[b], &[c]], &[0.4, 0.3, 0.3]);
+    wt.activate_tab(c);
+    wt.close_tab(c);
+    assert_eq!(wt.active_tab, Some(b));
+    wt.activate_tab(a);
+    wt.close_tab(a);
+    assert_eq!(wt.active_tab, Some(b), "no previous group: the first one");
+    assert_layout_valid(&wt);
+}
+
+/// Review Focus 1: closing a tab elsewhere never steals focus from the focused group.
+#[test]
+fn closing_a_tab_in_an_unfocused_group_keeps_focus() {
+    let mut wt = WorktreeState::default();
+    let users = wt.open_tab(table("users"));
+    let orders = wt.open_tab(table("orders"));
+    let term = wt.open_tab(agent("s1"));
+    side_by_side(&mut wt, &[&[users, orders], &[term]], &[0.5, 0.5]);
+    wt.activate_tab(term);
+
+    wt.close_tab(orders);
+    assert_eq!(wt.active_tab, Some(term));
+    assert_eq!(wt.shown_tabs(), vec![users, term]);
     wt.close_tab(users);
-    assert_eq!(wt.split_root, SplitNode::Leaf(orders));
-    assert_eq!(wt.active_tab, Some(orders));
+    assert_eq!(wt.active_tab, Some(term));
+    assert_eq!(wt.shown_tabs(), vec![term]);
+    assert_layout_valid(&wt);
+}
+
+/// Review Focus 2: closing every tab leaves an empty root, not a phantom group.
+#[test]
+fn closing_every_tab_leaves_an_empty_root() {
+    let mut wt = WorktreeState::default();
+    let a = wt.open_tab(table("a"));
+    let b = wt.open_tab(table("b"));
+    let c = wt.open_tab(agent("s1"));
+    side_by_side(&mut wt, &[&[a, b], &[c]], &[0.5, 0.5]);
+    for tab in [c, a, b] {
+        wt.close_tab(tab);
+        assert_layout_valid(&wt);
+    }
+    assert_eq!(wt.split_root, SplitNode::default());
+    assert_eq!(wt.active_tab, None);
+    assert!(wt.groups().is_empty());
+    // A worktree emptied this way opens normally again.
+    let d = wt.open_tab(table("d"));
+    assert_eq!(wt.shown_tabs(), vec![d]);
+    assert_layout_valid(&wt);
+}
+
+#[test]
+fn open_object_activates_the_existing_tab_in_its_own_group() {
+    let mut wt = WorktreeState::default();
+    let users = wt.open_object("users".into());
+    let term = wt.open_tab(agent("s1"));
+    side_by_side(&mut wt, &[&[users], &[term]], &[0.5, 0.5]);
+    wt.activate_tab(term);
+    assert_eq!(wt.open_object("users".into()), users);
+    assert_eq!(wt.active_tab, Some(users));
+    assert_eq!(wt.shown_tabs(), vec![users, term], "nothing moved");
+    assert_eq!(wt.tabs.len(), 2);
+    assert_layout_valid(&wt);
 }
 
 #[test]
@@ -168,38 +328,27 @@ fn set_draft_only_touches_query_tabs() {
 }
 
 #[test]
-fn activate_tab_reaches_hidden_tabs_and_keeps_visible_layout() {
+fn activate_tab_shows_the_tab_in_its_own_group_without_moving_it() {
     let mut wt = WorktreeState::default();
     let orders = wt.open_tab(table("orders"));
     let users = wt.open_tab(table("users"));
-    // `orders` is hidden behind `users` in the single pane.
-    assert_eq!(wt.split_root, SplitNode::Leaf(users));
+    let term = wt.open_tab(agent("agent-1"));
+    side_by_side(&mut wt, &[&[orders, users], &[term]], &[0.5, 0.5]);
+    wt.activate_tab(term);
 
     assert!(wt.activate_tab(orders));
-    assert_eq!(wt.split_root, SplitNode::Leaf(orders));
+    assert_eq!(wt.shown_tabs(), vec![orders, term]);
     assert_eq!(wt.active_tab, Some(orders));
-    assert_eq!(wt.tabs.len(), 2, "activating never closes a tab");
-
-    // A visible tab just becomes active; the layout is unchanged.
-    let agent_tab = wt.split(orders, SplitAxis::Horizontal, agent("agent-1"));
-    let layout = wt.split_root.clone();
-    assert!(wt.activate_tab(orders));
-    assert_eq!(wt.active_tab, Some(orders));
-    assert_eq!(wt.split_root, layout);
-
-    // A hidden tab replaces the active pane's tab, leaving other panes alone.
-    assert!(wt.activate_tab(users));
     assert_eq!(
-        wt.split_root,
-        SplitNode::Split {
-            axis: SplitAxis::Horizontal,
-            children: vec![SplitNode::Leaf(users), SplitNode::Leaf(agent_tab)],
-        }
+        wt.groups()[0].tabs,
+        vec![orders, users],
+        "activating never moves a tab"
     );
-    assert_eq!(wt.active_tab, Some(users));
+    assert_eq!(wt.tabs.len(), 3, "activating never closes a tab");
 
     assert!(!wt.activate_tab(TabId(999)), "unknown tab is a no-op");
-    assert_eq!(wt.active_tab, Some(users));
+    assert_eq!(wt.active_tab, Some(orders));
+    assert_layout_valid(&wt);
 }
 
 #[test]
@@ -254,7 +403,7 @@ fn collapse_keeps_workspace_state() {
         saved: None,
     });
     wt.set_draft(query, "SELECT 1".into());
-    wt.split(query, SplitAxis::Horizontal, agent("agent-1"));
+    wt.open_tab(agent("agent-1"));
     let snapshot = |ws: &WorkspaceState| {
         (
             ws.selected_connection().map(str::to_string),

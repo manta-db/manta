@@ -321,87 +321,20 @@ fn notification_never_shows_sql() {
     assert!(!body.contains("rename"));
 }
 
+#[allow(dead_code)] // Used again by the agent-opened tab tests (Task 3).
 fn agent_tab(session: &str) -> TabKind {
     TabKind::Agent {
         agent_session_id: session.into(),
     }
 }
 
+#[allow(dead_code)] // Used again by the agent-opened tab tests (Task 3).
 fn result_event(key: &WorktreeKey) -> UiEvent {
     UiEvent::OpenQueryResultTab {
         worktree: key.clone(),
         title: "SELECT 1".into(),
         result: QueryResult::default(),
     }
-}
-
-#[test]
-fn agent_requested_tab_splits_beside_a_lone_agent() {
-    use manta_app::state::{SplitAxis, SplitNode};
-    let a = db("a");
-    let mut ws = WorkspaceState::default();
-    let agent = ws.worktree_mut(&a).open_tab(agent_tab("s1"));
-    ws.apply_ui_event(UiEvent::OpenObjectTab {
-        worktree: a.clone(),
-        object: "orders".into(),
-    });
-    let wt = ws.worktree(&a).unwrap();
-    let orders = wt.tabs.last().unwrap().id;
-    assert_eq!(
-        wt.split_root,
-        SplitNode::Split {
-            axis: SplitAxis::Horizontal,
-            children: vec![SplitNode::Leaf(agent), SplitNode::Leaf(orders)],
-        }
-    );
-    assert_eq!(wt.active_tab, Some(orders));
-}
-
-#[test]
-fn agent_requested_tab_reuses_a_non_agent_pane() {
-    use manta_app::state::SplitAxis;
-    let a = db("a");
-    let mut ws = WorkspaceState::default();
-    let wt = ws.worktree_mut(&a);
-    let users = wt.open_object("users".into());
-    let agent = wt.split(users, SplitAxis::Vertical, agent_tab("s1"));
-    assert_eq!(wt.active_tab, Some(agent));
-
-    ws.apply_ui_event(result_event(&a));
-    let wt = ws.worktree(&a).unwrap();
-    let result = wt.tabs.last().unwrap().id;
-    assert_eq!(wt.split_root.leaves(), vec![result, agent]);
-
-    // A hidden object tab comes back in the non-agent pane too, not over the agent.
-    ws.worktree_mut(&a).activate_tab(agent);
-    ws.apply_ui_event(UiEvent::OpenObjectTab {
-        worktree: a.clone(),
-        object: "users".into(),
-    });
-    let wt = ws.worktree(&a).unwrap();
-    assert_eq!(wt.split_root.leaves(), vec![users, agent]);
-    assert_eq!(wt.active_tab, Some(users));
-}
-
-#[test]
-fn user_opens_replace_the_active_pane_unless_it_is_an_agent() {
-    use manta_app::state::SplitAxis;
-    let a = db("a");
-    let mut ws = WorkspaceState::default();
-    let wt = ws.worktree_mut(&a);
-    let users = wt.open_object("users".into());
-    let agent = wt.split(users, SplitAxis::Horizontal, agent_tab("s1"));
-    // Active pane shows a table: replaced as before.
-    wt.activate_tab(users);
-    let query = wt.open_tab(TabKind::Query {
-        draft: String::new(),
-        saved: None,
-    });
-    assert_eq!(wt.split_root.leaves(), vec![query, agent]);
-    // Active pane shows the agent: the other pane is reused instead.
-    wt.activate_tab(agent);
-    let orders = wt.open_object("orders".into());
-    assert_eq!(wt.split_root.leaves(), vec![orders, agent]);
 }
 
 #[test]

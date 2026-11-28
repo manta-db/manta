@@ -26,11 +26,11 @@ use crate::views::plus_menu::plus_menu;
 
 /// Agent sessions whose tab is visible in the worktree's layout.
 fn visible_sessions(worktree: &WorktreeState) -> Vec<&str> {
-    let leaves = worktree.split_root.leaves();
+    let shown = worktree.shown_tabs();
     worktree
         .tabs
         .iter()
-        .filter(|t| leaves.contains(&t.id))
+        .filter(|t| shown.contains(&t.id))
         .filter_map(|t| match &t.kind {
             TabKind::Agent { agent_session_id } => Some(agent_session_id.as_str()),
             _ => None,
@@ -297,8 +297,8 @@ fn layout(
     cx: &mut Context<Shell>,
 ) -> AnyElement {
     match node {
-        SplitNode::Leaf(id) => pane(shell, key, worktree, *id, cx),
-        SplitNode::Split { axis, children } => div()
+        SplitNode::Leaf(group) => pane(shell, key, worktree, group.active, cx),
+        SplitNode::Split { axis, children, .. } => div()
             .size_full()
             .flex()
             .when(*axis == SplitAxis::Vertical, |d| d.flex_col())
@@ -369,7 +369,7 @@ fn pane(
             None => empty_state(p, "Loading…").into_any_element(),
         },
     };
-    let active = worktree.active_tab == Some(id) && worktree.split_root.leaves().len() > 1;
+    let active = worktree.active_tab == Some(id) && worktree.groups().len() > 1;
     let target = key.clone();
     // A press anywhere in an agent's pane (status strip, docked card body, border) that no
     // focusable child takes keeps the keys going to its terminal.
