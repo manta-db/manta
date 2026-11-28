@@ -26,12 +26,16 @@ use manta_app::grid::{
     insert_block_reason, next_sort, page_label, parse_cell_input, row_pk, split_object_ref,
     unmatched_edits_warning,
 };
+use manta_app::grid_copy::{CopyFormat, format_cell, format_rows};
 use manta_app::row_ops::{RowSelection, StagedChanges, parse_new_cell_input};
 use manta_app::ui::chrome::empty_state;
 use manta_app::ui::components::{
     access_pill, danger_button, ghost_button, icon_button, primary_button,
 };
-use manta_app::ui::shortcuts::{CloseOverlay, PEEK_SHORTCUT_LABEL, PeekReference, TABLE_GRID};
+use manta_app::ui::shortcuts::{
+    COPY_SHORTCUT_LABEL, CloseOverlay, CopyGridCell, DELETE_SHORTCUT_LABEL, DeleteGridRows,
+    PEEK_SHORTCUT_LABEL, PeekReference, TABLE_GRID,
+};
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_app::ui::tokens::Palette;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
@@ -774,6 +778,130 @@ impl TableView {
         cx.notify();
     }
 
+    fn copy_cell(&mut self, row: GridRow, col: usize, cx: &mut Context<Self>) {
+        let Some(page) = &self.page else {
+            return;
+        };
+        let Some(column) = page.result.columns.get(col) else {
+            return;
+        };
+        let text = match row {
+            GridRow::Draft(draft_id) => match self.staged.draft_value(draft_id, &column.name) {
+                Some(v) => format_cell(v),
+                None => "DEFAULT".to_string(),
+            },
+            GridRow::Loaded(r) => {
+                let Some(shown) = self.row_values(r) else {
+                    return;
+                };
+                let Some(val) = shown.get(col) else {
+                    return;
+                };
+                format_cell(val)
+            }
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.commit_status = Some(CommitStatus::Done("Copied".into()));
+        cx.notify();
+    }
+
+    fn copy_selected_cell(&mut self, cx: &mut Context<Self>) {
+        if self.editing.is_some() {
+            return;
+        }
+        if let Some((row, col)) = self.selected_cell {
+            self.copy_cell(row, col, cx);
+        }
+    }
+
+    fn copy_loaded_rows(&mut self, rows: &[usize], format: CopyFormat, cx: &mut Context<Self>) {
+        let Some(page) = &self.page else {
+            return;
+        };
+        let shown: Vec<Vec<Value>> = rows.iter().filter_map(|&r| self.row_values(r)).collect();
+        if shown.is_empty() {
+            return;
+        }
+        let text = format_rows(
+            format,
+            self.engine,
+            &self.object,
+            &page.result.columns,
+            &shown,
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.commit_status = Some(CommitStatus::Done("Copied".into()));
+        cx.notify();
+    }
+
+    fn copy_draft_row(&mut self, draft_id: u64, format: CopyFormat, cx: &mut Context<Self>) {
+        let Some(page) = &self.page else {
+            return;
+        };
+        let Some(draft) = self.staged.draft(draft_id) else {
+            return;
+        };
+        let (cols, vals): (Vec<_>, Vec<_>) = if draft.values.is_empty() {
+            (
+                page.result.columns.clone(),
+                vec![Value::Null; page.result.columns.len()],
+            )
+        } else {
+            page.result
+                .columns
+                .iter()
+                .filter_map(|c| {
+                    let v = self.staged.draft_value(draft_id, &c.name)?;
+                    Some((c.clone(), v.clone()))
+                })
+                .unzip()
+        };
+        let text = format_rows(
+            format,
+            self.engine,
+            &self.object,
+            &cols,
+            std::slice::from_ref(&vals),
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.commit_status = Some(CommitStatus::Done("Copied".into()));
+        cx.notify();
+    }
+
+    fn delete_selected_rows_action(&mut self, cx: &mut Context<Self>) {
+        if self.editing.is_some() {
+            return;
+        }
+        if let Some(draft_id) = self.selected_draft {
+            self.remove_draft(draft_id, cx);
+            return;
+        }
+        let rows = self.selection.rows();
+        if !rows.is_empty() {
+            self.delete_or_toggle_loaded_rows(&rows, cx);
+        }
+    }
+
+    fn right_click_loaded_cell(
+        &mut self,
+        row: usize,
+        col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selection.contains(row) && self.selection.len() > 1 {
+            self.editing = None;
+            self.edit_error = None;
+            self.edit_hint = None;
+            self.selected_draft = None;
+            self.selected_cell = Some((GridRow::Loaded(row), col));
+            self.grid_focus.focus(window, cx);
+            cx.notify();
+        } else {
+            self.select_loaded_cell(row, col, window, cx);
+        }
+    }
+
     fn start_edit(
         &mut self,
         row: GridRow,
@@ -1203,6 +1331,10 @@ impl TableView {
         .key_context(TABLE_GRID)
         .track_focus(&self.grid_focus)
         .on_action(cx.listener(|this, _: &PeekReference, _, cx| this.peek_selected_cell(cx)))
+        .on_action(cx.listener(|this, _: &CopyGridCell, _, cx| this.copy_selected_cell(cx)))
+        .on_action(
+            cx.listener(|this, _: &DeleteGridRows, _, cx| this.delete_selected_rows_action(cx)),
+        )
         .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| this.close_popover(cx)))
         .when(self.loading, |d| d.opacity(0.6))
         .into_any_element()
@@ -1307,7 +1439,58 @@ impl TableView {
                                 cell.child(content)
                             }
                         };
-                        cell.into_any_element()
+                        let weak_menu = weak_self.clone();
+                        cell.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, _, window, cx| {
+                                this.select_draft_cell(draft_id, c, window, cx)
+                            }),
+                        )
+                        .context_menu(move |menu, window, cx| {
+                            let w_cell = weak_menu.clone();
+                            let w_sub = weak_menu.clone();
+                            let w_rem = weak_menu.clone();
+                            menu.item(
+                                PopupMenuItem::new(format!("Copy cell  {COPY_SHORTCUT_LABEL}"))
+                                    .on_click(move |_, _, cx| {
+                                        w_cell
+                                            .update(cx, |this, cx| {
+                                                this.copy_cell(GridRow::Draft(draft_id), c, cx)
+                                            })
+                                            .ok();
+                                    }),
+                            )
+                            .submenu("Copy row", window, cx, move |sub, _, _| {
+                                [
+                                    ("TSV", CopyFormat::Tsv),
+                                    ("CSV", CopyFormat::Csv),
+                                    ("JSON", CopyFormat::Json),
+                                    ("SQL INSERT", CopyFormat::SqlInsert),
+                                ]
+                                .into_iter()
+                                .fold(sub, |sub, (label, fmt)| {
+                                    let w = w_sub.clone();
+                                    sub.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                                        w.update(cx, |this, cx| {
+                                            this.copy_draft_row(draft_id, fmt, cx)
+                                        })
+                                        .ok();
+                                    }))
+                                })
+                            })
+                            .separator()
+                            .item(
+                                PopupMenuItem::new(format!(
+                                    "Remove draft  {DELETE_SHORTCUT_LABEL}"
+                                ))
+                                .on_click(move |_, _, cx| {
+                                    w_rem
+                                        .update(cx, |this, cx| this.remove_draft(draft_id, cx))
+                                        .ok();
+                                }),
+                            )
+                        })
+                        .into_any_element()
                     });
                     return Some(
                         data_grid::body_row_with_tone(p, display_index, data_grid::RowTone::Draft)
@@ -1331,6 +1514,19 @@ impl TableView {
                 } else {
                     data_grid::RowTone::Normal
                 };
+                let target_rows: Vec<usize> = if selected && self.selection.len() > 1 {
+                    self.selection.rows()
+                } else {
+                    vec![r]
+                };
+                let can_duplicate =
+                    self.insert_blocked().is_none() && !self.committing && target_rows.len() == 1;
+                let can_delete = self.edit_blocked().is_none() && !self.committing;
+                let all_targets_deleted = can_delete
+                    && target_rows.iter().all(|&tr| {
+                        self.editable_row_pk(tr)
+                            .is_some_and(|pk| self.staged.is_deleted(&pk))
+                    });
                 let ref_entries: Vec<(String, FkTarget)> = match &self.referencing {
                     Loadable::Ready(keys) => keys
                         .iter()
@@ -1424,18 +1620,19 @@ impl TableView {
                                 )))
                             })
                     };
-                    let has_menu = !cell_targets.is_empty() || !ref_entries.is_empty();
-                    let cell_el: AnyElement = if has_menu {
-                        let menu_targets = cell_targets;
-                        let menu_refs = ref_entries.clone();
-                        let weak_menu = weak_self.clone();
-                        cell.on_mouse_down(
+                    let menu_targets = cell_targets;
+                    let menu_refs = ref_entries.clone();
+                    let menu_rows = target_rows.clone();
+                    let weak_menu = weak_self.clone();
+                    let cell_el: AnyElement = cell
+                        .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, _, window, cx| {
-                                this.select_loaded_cell(r, c, window, cx)
+                                this.right_click_loaded_cell(r, c, window, cx)
                             }),
                         )
                         .context_menu(move |mut menu, window, cx| {
+                            let has_fk = !menu_targets.is_empty() || !menu_refs.is_empty();
                             for target in &menu_targets {
                                 let preview_target = target.clone();
                                 let w_preview = weak_menu.clone();
@@ -1501,12 +1698,85 @@ impl TableView {
                                     },
                                 );
                             }
+                            if has_fk {
+                                menu = menu.separator();
+                            }
+                            let w_cell = weak_menu.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(format!("Copy cell  {COPY_SHORTCUT_LABEL}"))
+                                    .on_click(move |_, _, cx| {
+                                        w_cell
+                                            .update(cx, |this, cx| {
+                                                this.copy_cell(GridRow::Loaded(r), c, cx)
+                                            })
+                                            .ok();
+                                    }),
+                            );
+                            let copy_rows_label = if menu_rows.len() > 1 {
+                                format!("Copy {} rows", menu_rows.len())
+                            } else {
+                                "Copy row".to_string()
+                            };
+                            let rows_for_copy = menu_rows.clone();
+                            let w_copy_rows = weak_menu.clone();
+                            menu = menu.submenu(copy_rows_label, window, cx, move |sub, _, _| {
+                                [
+                                    ("TSV", CopyFormat::Tsv),
+                                    ("CSV", CopyFormat::Csv),
+                                    ("JSON", CopyFormat::Json),
+                                    ("SQL INSERT", CopyFormat::SqlInsert),
+                                ]
+                                .into_iter()
+                                .fold(sub, |sub, (label, fmt)| {
+                                    let w = w_copy_rows.clone();
+                                    let rows_vec = rows_for_copy.clone();
+                                    sub.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                                        w.update(cx, |this, cx| {
+                                            this.copy_loaded_rows(&rows_vec, fmt, cx)
+                                        })
+                                        .ok();
+                                    }))
+                                })
+                            });
+                            if can_duplicate || can_delete {
+                                menu = menu.separator();
+                            }
+                            if can_duplicate {
+                                let w_dup = weak_menu.clone();
+                                menu = menu.item(PopupMenuItem::new("Duplicate row").on_click(
+                                    move |_, window, cx| {
+                                        w_dup
+                                            .update(cx, |this, cx| {
+                                                this.duplicate_loaded_row(r, window, cx)
+                                            })
+                                            .ok();
+                                    },
+                                ));
+                            }
+                            if can_delete {
+                                let delete_label = match (all_targets_deleted, menu_rows.len()) {
+                                    (true, 1) => "Restore row".to_string(),
+                                    (true, n) => format!("Restore {n} rows"),
+                                    (false, 1) => format!("Delete row  {DELETE_SHORTCUT_LABEL}"),
+                                    (false, n) => {
+                                        format!("Delete {n} rows  {DELETE_SHORTCUT_LABEL}")
+                                    }
+                                };
+                                let w_del = weak_menu.clone();
+                                let rows_for_del = menu_rows.clone();
+                                menu = menu.item(PopupMenuItem::new(delete_label).on_click(
+                                    move |_, _, cx| {
+                                        w_del
+                                            .update(cx, |this, cx| {
+                                                this.delete_or_toggle_loaded_rows(&rows_for_del, cx)
+                                            })
+                                            .ok();
+                                    },
+                                ));
+                            }
                             menu
                         })
-                        .into_any_element()
-                    } else {
-                        cell.into_any_element()
-                    };
+                        .into_any_element();
                     if let Some(((pr, pc), ref target)) = self.popover
                         && (pr, pc) == (r, c)
                     {

@@ -1,5 +1,9 @@
+use std::any::Any as _;
+
 use gpui_kit::{KeyBinding, Keystroke};
-use manta_app::ui::shortcuts::{ENGINE_PICKER, allowed_in_terminal, key_bindings};
+use manta_app::ui::shortcuts::{
+    CopyGridCell, DeleteGridRows, ENGINE_PICKER, TABLE_GRID, allowed_in_terminal, key_bindings,
+};
 
 fn ks(source: &'static str) -> Keystroke {
     Keystroke::parse(source).expect("valid keystroke")
@@ -129,4 +133,37 @@ fn engine_picker_keys_are_bound() {
         })
     };
     assert!(bound("up") && bound("down") && bound("enter"));
+}
+
+#[test]
+fn table_grid_chords_are_scoped_to_table_grid() {
+    let bindings = key_bindings();
+    let copy_chord = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+    let copy_bindings: Vec<_> = bindings
+        .iter()
+        .filter(|b| b.action().type_id() == CopyGridCell.type_id())
+        .collect();
+    assert_eq!(copy_bindings.len(), 1, "expected 1 CopyGridCell binding");
+    assert!(is_chord(copy_bindings[0], copy_chord));
+    assert_eq!(
+        copy_bindings[0].predicate().unwrap().to_string(),
+        TABLE_GRID
+    );
+
+    let delete_bindings: Vec<_> = bindings
+        .iter()
+        .filter(|b| b.action().type_id() == DeleteGridRows.type_id())
+        .collect();
+    assert!(
+        !delete_bindings.is_empty(),
+        "expected DeleteGridRows binding(s)"
+    );
+    assert!(delete_bindings.iter().any(|b| is_chord(b, "delete")));
+    for b in &delete_bindings {
+        assert_eq!(b.predicate().unwrap().to_string(), TABLE_GRID);
+    }
 }

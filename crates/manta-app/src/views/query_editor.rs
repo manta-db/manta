@@ -35,6 +35,7 @@ use manta_app::explain::{Plan, parse_plan, run_explain, strip_explain, supports_
 use manta_app::export::dialog::ExportOrigin;
 use manta_app::fk_nav::{FkTarget, PeekSet, PeekState, fk_target, origin_key};
 use manta_app::form::engine_label;
+use manta_app::grid_copy::{CopyFormat, format_cell, format_rows};
 use manta_app::history::{
     DRAWER_MIN_PX, EDITOR_MIN_PX, NewRun, Outcome, Source, TabStart, explain_source, share_at,
 };
@@ -1122,6 +1123,38 @@ impl QueryView {
             .child(history)
     }
 
+    fn copy_result_cell(&mut self, r: usize, c: usize, cx: &mut Context<Self>) {
+        let Some((result, _)) = &self.rows else {
+            return;
+        };
+        let Some(val) = result.rows.get(r).and_then(|row| row.get(c)) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(format_cell(val)));
+        self.status = Some("Copied".into());
+        cx.notify();
+    }
+
+    fn copy_result_row(&mut self, r: usize, format: CopyFormat, cx: &mut Context<Self>) {
+        let Some((result, _)) = &self.rows else {
+            return;
+        };
+        let Some(row) = result.rows.get(r) else {
+            return;
+        };
+        let table = single_origin_table(&result.columns).unwrap_or("results");
+        let text = format_rows(
+            format,
+            self.engine,
+            table,
+            &result.columns,
+            std::slice::from_ref(row),
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.status = Some("Copied".into());
+        cx.notify();
+    }
+
     fn render_results(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         if let Some((panel, _)) = &self.plan {
@@ -1188,60 +1221,105 @@ impl QueryView {
                                             )
                                         },
                                     );
-                                    let cell_el: AnyElement = if let Some(target) = target {
+                                    let weak_menu = weak_self.clone();
+                                    let cell = if let Some(ref target) = target {
                                         let tip = target.tooltip();
                                         let arrow_target = target.clone();
-                                        let preview_target = target.clone();
-                                        let open_target = target;
-                                        let weak_menu = weak_self.clone();
-                                        cell.pr(px(22.))
-                                            .child(data_grid::fk_arrow(p, cell_id, tip).on_click(
+                                        cell.pr(px(22.)).child(
+                                            data_grid::fk_arrow(p, cell_id, tip).on_click(
                                                 cx.listener(move |_, _: &ClickEvent, _, cx| {
                                                     cx.stop_propagation();
                                                     cx.emit(OpenJump(arrow_target.clone()));
                                                 }),
-                                            ))
-                                            .context_menu(move |menu, _, _| {
-                                                let pt = preview_target.clone();
-                                                let ot = open_target.clone();
+                                            ),
+                                        )
+                                    } else {
+                                        cell
+                                    };
+                                    let menu_target = target;
+                                    let cell_el: AnyElement = cell
+                                        .context_menu(move |mut menu, window, cx| {
+                                            if let Some(ref t) = menu_target {
+                                                let pt = t.clone();
+                                                let ot = t.clone();
                                                 let w_preview = weak_menu.clone();
                                                 let w_open = weak_menu.clone();
-                                                menu.item(
-                                                    PopupMenuItem::new(format!(
-                                                        "Preview {} row",
-                                                        pt.table
-                                                    ))
-                                                    .on_click(move |_, _, cx| {
-                                                        w_preview
-                                                            .update(cx, |this, cx| {
-                                                                this.open_popover(
-                                                                    r,
-                                                                    c,
-                                                                    pt.clone(),
-                                                                    cx,
-                                                                )
-                                                            })
-                                                            .ok();
-                                                    }),
-                                                )
-                                                .item(
-                                                    PopupMenuItem::new(format!(
-                                                        "Open {} in new tab",
-                                                        ot.table
-                                                    ))
-                                                    .on_click(move |_, _, cx| {
-                                                        w_open
-                                                            .update(cx, |_, cx| {
-                                                                cx.emit(OpenJump(ot.clone()))
-                                                            })
-                                                            .ok();
-                                                    }),
-                                                )
-                                            })
-                                            .into_any_element()
-                                    } else {
-                                        cell.into_any_element()
-                                    };
+                                                menu = menu
+                                                    .item(
+                                                        PopupMenuItem::new(format!(
+                                                            "Preview {} row",
+                                                            pt.table
+                                                        ))
+                                                        .on_click(move |_, _, cx| {
+                                                            w_preview
+                                                                .update(cx, |this, cx| {
+                                                                    this.open_popover(
+                                                                        r,
+                                                                        c,
+                                                                        pt.clone(),
+                                                                        cx,
+                                                                    )
+                                                                })
+                                                                .ok();
+                                                        }),
+                                                    )
+                                                    .item(
+                                                        PopupMenuItem::new(format!(
+                                                            "Open {} in new tab",
+                                                            ot.table
+                                                        ))
+                                                        .on_click(move |_, _, cx| {
+                                                            w_open
+                                                                .update(cx, |_, cx| {
+                                                                    cx.emit(OpenJump(ot.clone()))
+                                                                })
+                                                                .ok();
+                                                        }),
+                                                    )
+                                                    .separator();
+                                            }
+                                            let w_cell = weak_menu.clone();
+                                            let w_row = weak_menu.clone();
+                                            menu.item(PopupMenuItem::new("Copy cell").on_click(
+                                                move |_, _, cx| {
+                                                    w_cell
+                                                        .update(cx, |this, cx| {
+                                                            this.copy_result_cell(r, c, cx)
+                                                        })
+                                                        .ok();
+                                                },
+                                            ))
+                                            .submenu(
+                                                "Copy row",
+                                                window,
+                                                cx,
+                                                move |sub, _, _| {
+                                                    [
+                                                        ("TSV", CopyFormat::Tsv),
+                                                        ("CSV", CopyFormat::Csv),
+                                                        ("JSON", CopyFormat::Json),
+                                                        ("SQL INSERT", CopyFormat::SqlInsert),
+                                                    ]
+                                                    .into_iter()
+                                                    .fold(sub, |sub, (label, fmt)| {
+                                                        let w = w_row.clone();
+                                                        sub.item(
+                                                            PopupMenuItem::new(label).on_click(
+                                                                move |_, _, cx| {
+                                                                    w.update(cx, |this, cx| {
+                                                                        this.copy_result_row(
+                                                                            r, fmt, cx,
+                                                                        )
+                                                                    })
+                                                                    .ok();
+                                                                },
+                                                            ),
+                                                        )
+                                                    })
+                                                },
+                                            )
+                                        })
+                                        .into_any_element();
                                     if let Some(((pr, pc), ref pop_target)) = this.popover
                                         && (pr, pc) == (r, c)
                                     {
@@ -1454,4 +1532,13 @@ impl Render for QueryView {
             .children(strip)
             .children(self.export.render_dialog())
     }
+}
+
+/// Returns the shared origin table name when every column in `columns` comes from one table.
+fn single_origin_table(columns: &[ColumnInfo]) -> Option<&str> {
+    let first = columns.first()?.origin.as_ref()?.table.as_str();
+    columns
+        .iter()
+        .all(|c| c.origin.as_ref().is_some_and(|o| o.table == first))
+        .then_some(first)
 }

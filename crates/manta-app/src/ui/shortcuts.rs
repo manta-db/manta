@@ -50,6 +50,10 @@ gpui_kit::actions!(
         CopyHistoryRun,
         /// Peeks at the foreign-key target of the selected cell (Ctrl+Enter, Cmd+Enter on macOS).
         PeekReference,
+        /// Copies the selected cell in the Table grid (Ctrl+C, Cmd+C on macOS).
+        CopyGridCell,
+        /// Stages deletion of selected row(s) or removes selected draft in the Table grid (Delete, Cmd+Backspace on macOS).
+        DeleteGridRows,
     ]
 );
 
@@ -112,6 +116,18 @@ const COPY_KEYS: &str = if cfg!(target_os = "macos") {
     "cmd-c"
 } else {
     "ctrl-c"
+};
+/// Display label for [`CopyGridCell`].
+pub const COPY_SHORTCUT_LABEL: &str = if cfg!(target_os = "macos") {
+    "Cmd+C"
+} else {
+    "Ctrl+C"
+};
+/// Display label for [`DeleteGridRows`].
+pub const DELETE_SHORTCUT_LABEL: &str = if cfg!(target_os = "macos") {
+    "⌘⌫"
+} else {
+    "Del"
 };
 /// Save chord of a Query tab.
 const SAVE_QUERY_KEYS: &str = if cfg!(target_os = "macos") {
@@ -180,6 +196,10 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-backspace", DeleteHistoryRun, Some(HISTORY_LIST)),
         KeyBinding::new(COPY_KEYS, CopyHistoryRun, Some(HISTORY_LIST)),
         KeyBinding::new(PEEK_KEYS, PeekReference, Some(TABLE_GRID)),
+        KeyBinding::new(COPY_KEYS, CopyGridCell, Some(TABLE_GRID)),
+        KeyBinding::new("delete", DeleteGridRows, Some(TABLE_GRID)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-backspace", DeleteGridRows, Some(TABLE_GRID)),
     ]
 }
 
