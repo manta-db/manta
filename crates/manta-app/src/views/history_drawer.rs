@@ -4,26 +4,29 @@
 
 use chrono::Local;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Editor, EditorState, Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::history::format::{
     clock, fmt_duration, full_time, outcome_text, place, preview, since_ms, source_tag,
 };
 use manta_app::history::listing::{Item, Listing};
-use manta_app::history::{Filter, Outcome, OutcomeFilter, PAGE, ScopeKind, TimeRange};
+use manta_app::history::{
+    Filter, Outcome, OutcomeFilter, PAGE, ScopeKind, TabStart, TimeRange, rerun_start,
+};
 use manta_app::state::now_ms;
 use manta_app::ui::chrome::empty_state;
 use manta_app::ui::components::{
     focus_on_press, ghost_button, icon_button, primary_button, section_label,
 };
 use manta_app::ui::shortcuts::{
-    CloseOverlay, ConfirmSelection, HISTORY_DRAWER, HISTORY_LIST, SelectNext, SelectPrev,
+    CloseOverlay, ConfirmSelection, CopyHistoryRun, DeleteHistoryRun, HISTORY_DRAWER, HISTORY_LIST,
+    SelectNext, SelectPrev,
 };
 use manta_app::ui::theme_runtime::{mono_font, palette};
-use manta_core::connection::WorktreeKey;
+use manta_core::connection::{EngineKind, WorktreeKey};
 
 use crate::run_history::RunHistory;
 
@@ -33,10 +36,18 @@ pub enum DrawerEvent {
     Load(String),
     /// Hide the drawer.
     Close,
+    /// Open a new Query tab of this database with this SQL, then start `start` there.
+    OpenTab {
+        sql: String,
+        start: Option<TabStart>,
+    },
+    /// The selected run's SQL is on the clipboard.
+    Copied,
 }
 
 pub struct HistoryDrawer {
     key: WorktreeKey,
+    engine: EngineKind,
     history: Entity<RunHistory>,
     search: Entity<InputState>,
     scope: ScopeKind,
@@ -62,6 +73,8 @@ pub struct HistoryDrawer {
     stale: bool,
     /// The next reload selects the newest run (the drawer was just opened).
     select_first: bool,
+    /// The header asks "Delete N runs shown?".
+    confirm_clear: bool,
     /// The history revision the list reflects.
     revision: u64,
     _subscriptions: Vec<Subscription>,
@@ -72,6 +85,7 @@ impl EventEmitter<DrawerEvent> for HistoryDrawer {}
 impl HistoryDrawer {
     pub fn new(
         key: WorktreeKey,
+        engine: EngineKind,
         history: Entity<RunHistory>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -118,6 +132,7 @@ impl HistoryDrawer {
         Self {
             filter: Filter::new(ScopeKind::Database.scope(&key)),
             key,
+            engine,
             history,
             search,
             scope: ScopeKind::default(),
@@ -135,6 +150,7 @@ impl HistoryDrawer {
             visible: false,
             stale: true,
             select_first: false,
+            confirm_clear: false,
             revision,
             _subscriptions: subscriptions,
         }
@@ -272,6 +288,63 @@ impl HistoryDrawer {
         self.listing.move_selection(delta);
         self.reveal_selection();
         cx.notify();
+    }
+
+    /// Opens the selected run in a new tab of this database: it runs there at once only when
+    /// that is safe (see [`rerun_start`]); `name` starts saving it instead.
+    fn open_selected(&mut self, name: bool, cx: &mut Context<Self>) {
+        let Some(run) = self.listing.selected().filter(|run| run.is_of(&self.key)) else {
+            return;
+        };
+        let start = if name {
+            Some(TabStart::Name)
+        } else {
+            rerun_start(run.source, self.engine, &run.sql)
+        };
+        cx.emit(DrawerEvent::OpenTab {
+            sql: run.sql.clone(),
+            start,
+        });
+    }
+
+    fn copy_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(run) = self.listing.selected() {
+            cx.write_to_clipboard(ClipboardItem::new_string(run.sql.clone()));
+            cx.emit(DrawerEvent::Copied);
+        }
+    }
+
+    /// Deletes the selected run; its neighbour is selected instead.
+    fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.listing.selected().map(|run| run.id) else {
+            return;
+        };
+        self.listing.remove(id);
+        self.list.reset(self.listing.items().len());
+        self.count = self.count.saturating_sub(1);
+        self.reveal_selection();
+        self.history
+            .update(cx, |history, cx| history.delete(id, cx));
+        cx.notify();
+    }
+
+    /// Answers "Delete N runs shown?": `yes` deletes every run matching the filter.
+    fn finish_clear(&mut self, yes: bool, cx: &mut Context<Self>) {
+        self.confirm_clear = false;
+        if yes {
+            let filter = self.filter.clone();
+            self.history
+                .update(cx, |history, cx| history.delete_matching(filter, cx));
+        }
+        cx.notify();
+    }
+
+    fn escape(&mut self, cx: &mut Context<Self>) {
+        if self.confirm_clear {
+            self.finish_clear(false, cx);
+        } else {
+            cx.emit(DrawerEvent::Close);
+        }
     }
 
     fn load_selected(&mut self, cx: &mut Context<Self>) {
@@ -529,7 +602,8 @@ impl HistoryDrawer {
             self.sql_view
                 .update(cx, |editor, cx| editor.set_value(sql, window, cx));
         }
-        let database = if run.is_of(&self.key) {
+        let elsewhere = !run.is_of(&self.key);
+        let database = if !elsewhere {
             run.database.clone()
         } else {
             let connection = self.history.read(cx).connection_name(&run);
@@ -596,11 +670,46 @@ impl HistoryDrawer {
                     )),
             )
             .child(
-                div().flex_none().flex().gap_1p5().child(
-                    primary_button("history-load", "Load ↵", None).on_click(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1p5()
+                    .child(primary_button("history-load", "Load ↵", None).on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| this.load_selected(cx)),
+                    ))
+                    .child(
+                        ghost_button(
+                            "history-run-new",
+                            "Run in new tab",
+                            Some(IconName::SquarePlus),
+                        )
+                        .disabled(elsewhere)
+                        .when(elsewhere, |b| b.tooltip("From another database"))
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.open_selected(false, cx)
+                            }),
+                        ),
+                    )
+                    .child(
+                        ghost_button("history-copy", "Copy", Some(IconName::Copy)).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.copy_selected(cx)),
+                        ),
+                    )
+                    .child(
+                        ghost_button("history-save", "Save…", Some(IconName::Save))
+                            .disabled(elsewhere)
+                            .when(elsewhere, |b| b.tooltip("From another database"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.open_selected(true, cx)
+                            })),
+                    )
+                    .child(
+                        ghost_button("history-delete", "Delete", Some(IconName::Trash)).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.delete_selected(cx)),
+                        ),
                     ),
-                ),
             )
             .into_any_element()
     }
@@ -609,6 +718,7 @@ impl HistoryDrawer {
 impl Render for HistoryDrawer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
+        let paused = self.history.read(cx).paused();
         let header = div()
             .flex_none()
             .flex()
@@ -619,11 +729,68 @@ impl Render for HistoryDrawer {
             .border_b_1()
             .border_color(rgb(p.border))
             .child(section_label("History", Some(self.count as usize), cx))
-            .child(div().flex_1())
-            .child(
-                icon_button("history-close", IconName::Close, "Close (Esc)")
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(DrawerEvent::Close))),
-            );
+            .child(div().flex_1());
+        let header = if self.confirm_clear {
+            header
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .child(format!("Delete {} runs shown?", self.count)),
+                )
+                .child(primary_button("history-clear-yes", "Yes", None).on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.finish_clear(true, cx)),
+                ))
+                .child(ghost_button("history-clear-no", "No", None).on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.finish_clear(false, cx)),
+                ))
+        } else {
+            header
+                .child(
+                    icon_button(
+                        "history-pause",
+                        if paused {
+                            IconName::Play
+                        } else {
+                            IconName::Pause
+                        },
+                        if paused {
+                            "Resume recording"
+                        } else {
+                            "Pause recording"
+                        },
+                    )
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            this.history
+                                .update(cx, |history, cx| history.set_paused(!paused, cx));
+                        },
+                    )),
+                )
+                .child(
+                    icon_button("history-clear", IconName::Trash, "Delete the runs shown")
+                        .disabled(self.count == 0)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.confirm_clear = true;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    icon_button("history-close", IconName::Close, "Close (Esc)").on_click(
+                        cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(DrawerEvent::Close)),
+                    ),
+                )
+        };
+        let paused_line = paused.then(|| {
+            div()
+                .flex_none()
+                .px_3()
+                .py_1()
+                .text_size(px(11.))
+                .text_color(rgb(p.muted))
+                .border_b_1()
+                .border_color(rgb(p.border))
+                .child("Paused — runs are not recorded")
+        });
         let list = div()
             .key_context(HISTORY_LIST)
             .track_focus(&self.list_focus)
@@ -648,9 +815,13 @@ impl Render for HistoryDrawer {
                 }
             }))
             .on_action(cx.listener(|this, _: &ConfirmSelection, _, cx| this.load_selected(cx)))
-            .on_action(cx.listener(|_, _: &CloseOverlay, _, cx| cx.emit(DrawerEvent::Close)))
-            .on_action(cx.listener(|_, _: &Escape, _, cx| cx.emit(DrawerEvent::Close)))
+            .on_action(cx.listener(|this, _: &CopyHistoryRun, _, cx| this.copy_selected(cx)))
+            .on_action(cx.listener(|this, _: &DeleteHistoryRun, _, cx| this.delete_selected(cx)))
+            // Esc answers "No" to the clear prompt, else closes the drawer.
+            .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| this.escape(cx)))
+            .on_action(cx.listener(|this, _: &Escape, _, cx| this.escape(cx)))
             .child(header)
+            .children(paused_line)
             .child(
                 div()
                     .flex_1()

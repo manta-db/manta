@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui_kit::*;
-use manta_app::history::{HistoryStore, NewRun, Run};
+use manta_app::history::{Filter, HistoryStore, NewRun, Run};
 use manta_app::state::now_ms;
 use manta_app::ui::prefs::UiPrefs;
 use manta_app::ui::theme_runtime::save_ui_prefs;
@@ -93,6 +93,27 @@ impl RunHistory {
             store.record(&run)?;
             store.prune(now_ms())
         });
+    }
+
+    /// Deletes run `id`.
+    pub fn delete(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.write(cx, move |store| store.delete(id).map(usize::from));
+    }
+
+    /// Deletes every run matching `filter` (Clear shown).
+    pub fn delete_matching(&mut self, filter: Filter, cx: &mut Context<Self>) {
+        self.write(cx, move |store| store.delete_matching(&filter));
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Pauses or resumes recording (remembered in `ui.json`).
+    pub fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
+        self.paused = paused;
+        save_ui_prefs(cx, |prefs| prefs.history_paused = paused);
+        cx.notify();
     }
 
     /// Drops every run of a deleted connection.

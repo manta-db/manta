@@ -30,7 +30,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lsp_types::{CompletionContext, CompletionItem, CompletionResponse};
 use manta_app::explain::{Plan, parse_plan, run_explain, strip_explain, supports_analyze};
-use manta_app::history::{DRAWER_MIN_PX, EDITOR_MIN_PX, NewRun, Outcome, Source, share_at};
+use manta_app::history::{
+    DRAWER_MIN_PX, EDITOR_MIN_PX, NewRun, Outcome, Source, TabStart, share_at,
+};
 use manta_app::query::{QueryRun, completions, run_query, run_text};
 use manta_app::query_params::{bind_params, param_names};
 use manta_app::state::now_ms;
@@ -68,6 +70,13 @@ pub struct LinkedSaved {
     pub name: String,
 }
 
+/// Open a new Query tab of this database with this SQL and start `start` there (from the
+/// History drawer).
+pub struct OpenQueryTab {
+    pub sql: String,
+    pub start: Option<TabStart>,
+}
+
 /// The app-wide stores every Query tab uses: saved queries and the run history.
 pub struct QueryStores {
     pub library: Entity<Library>,
@@ -80,6 +89,8 @@ pub struct QuerySeed {
     pub draft: String,
     pub saved: Option<String>,
     pub names: Vec<String>,
+    /// What the tab does once it opens (a run reused from the History drawer).
+    pub start: Option<TabStart>,
 }
 
 /// Table and column names of the worktree, shared with the completion provider.
@@ -182,6 +193,7 @@ pub struct QueryView {
 
 impl EventEmitter<DraftChanged> for QueryView {}
 impl EventEmitter<LinkedSaved> for QueryView {}
+impl EventEmitter<OpenQueryTab> for QueryView {}
 
 impl Drop for QueryView {
     fn drop(&mut self) {
@@ -217,6 +229,18 @@ impl QueryView {
         window.defer(cx, move |window, cx| {
             focus.update(cx, |editor, cx| editor.focus(window, cx)).ok();
         });
+        if let Some(start) = seed.start {
+            let this = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |view, cx| match start {
+                    TabStart::Run => view.run(cx),
+                    TabStart::Explain => view.explain(false, cx),
+                    TabStart::ExplainAnalyze => view.explain(true, cx),
+                    TabStart::Name => view.start_naming(window, cx),
+                })
+                .ok();
+            });
+        }
         let subscriptions = vec![cx.subscribe_in(
             &editor,
             window,
@@ -641,7 +665,13 @@ impl QueryView {
             Some((drawer, _)) => drawer.clone(),
             None => {
                 let drawer = cx.new(|cx| {
-                    HistoryDrawer::new(self.key.clone(), self.history.clone(), window, cx)
+                    HistoryDrawer::new(
+                        self.key.clone(),
+                        self.engine,
+                        self.history.clone(),
+                        window,
+                        cx,
+                    )
                 });
                 let events = cx.subscribe_in(
                     &drawer,
@@ -649,6 +679,14 @@ impl QueryView {
                     |this: &mut Self, _, event: &DrawerEvent, window, cx| match event {
                         DrawerEvent::Load(sql) => this.load_history(sql.clone(), window, cx),
                         DrawerEvent::Close => this.set_drawer(false, window, cx),
+                        DrawerEvent::OpenTab { sql, start } => cx.emit(OpenQueryTab {
+                            sql: sql.clone(),
+                            start: *start,
+                        }),
+                        DrawerEvent::Copied => {
+                            this.status = Some("Query copied".into());
+                            cx.notify();
+                        }
                     },
                 );
                 self.drawer = Some((drawer.clone(), events));

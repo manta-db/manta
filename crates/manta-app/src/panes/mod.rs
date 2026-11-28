@@ -22,7 +22,7 @@ use manta_app::connection_edit::{
 use manta_app::explorer::{LoadError, Loadable, SchemaGroup, group_objects, shows_schema_level};
 use manta_app::form::StoredSecrets;
 use manta_app::grid::object_ref;
-use manta_app::history::{HistoryStore, migrate_legacy};
+use manta_app::history::{HistoryStore, TabStart, migrate_legacy};
 use manta_app::plus_menu::{
     PlusAction, PlusEntry, filter_plus_entries, plus_menu_entries, step_highlight,
 };
@@ -58,7 +58,9 @@ use crate::views::command_palette::{self, PaletteState};
 use crate::views::confirm_dialog::{self, DeleteConfirm};
 use crate::views::connection_form::{ConnectionFormView, FormEvent};
 use crate::views::plus_menu::PlusMenuState;
-use crate::views::query_editor::{DraftChanged, LinkedSaved, QuerySeed, QueryStores, QueryView};
+use crate::views::query_editor::{
+    DraftChanged, LinkedSaved, OpenQueryTab, QuerySeed, QueryStores, QueryView,
+};
 use crate::views::result_grid::ResultGrid;
 use crate::views::tabular_grid::TableView;
 use crate::views::title_bar;
@@ -92,7 +94,9 @@ pub struct Shell {
     /// Views of Table and Schema tabs. Tab ids are only unique per worktree.
     tables: HashMap<(WorktreeKey, TabId), Entity<TableView>>,
     /// Views of Query tabs, with the subscription that stores their drafts.
-    queries: HashMap<(WorktreeKey, TabId), (Entity<QueryView>, [Subscription; 2])>,
+    queries: HashMap<(WorktreeKey, TabId), (Entity<QueryView>, [Subscription; 3])>,
+    /// What a Query tab opened from the History drawer starts with, until its view exists.
+    pending_starts: HashMap<(WorktreeKey, TabId), TabStart>,
     /// Saved queries of every database.
     library: Entity<Library>,
     /// Runs of every Query tab (`history.db`).
@@ -196,6 +200,7 @@ impl Shell {
             agents: HashMap::new(),
             tables: HashMap::new(),
             queries: HashMap::new(),
+            pending_starts: HashMap::new(),
             library,
             run_history,
             saved_delete: None,
@@ -916,6 +921,24 @@ impl Shell {
         }
     }
 
+    /// Opens a Query tab of `key` holding `sql`; once its view exists it starts `start`.
+    fn open_query_with(
+        &mut self,
+        key: &WorktreeKey,
+        sql: String,
+        start: Option<TabStart>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.state.worktree_mut(key).open_tab(TabKind::Query {
+            draft: sql,
+            saved: None,
+        });
+        if let Some(start) = start {
+            self.pending_starts.insert((key.clone(), id), start);
+        }
+        cx.notify();
+    }
+
     /// Opens an empty Query tab in the active database.
     fn open_query(&mut self, cx: &mut Context<Self>) {
         let Some(key) = self.state.active_worktree_key().cloned() else {
@@ -959,6 +982,7 @@ impl Shell {
                         draft,
                         saved,
                         names,
+                        start: self.pending_starts.remove(&(key.clone(), id)),
                     },
                     QueryStores {
                         library: self.library.clone(),
@@ -984,8 +1008,12 @@ impl Shell {
                     .link_query(id, &event.id, &event.name);
                 cx.notify();
             });
+            let target = key.clone();
+            let opens = cx.subscribe(&view, move |shell, _, event: &OpenQueryTab, cx| {
+                shell.open_query_with(&target, event.sql.clone(), event.start, cx);
+            });
             self.queries
-                .insert((key.clone(), id), (view, [drafts, links]));
+                .insert((key.clone(), id), (view, [drafts, links, opens]));
         }
     }
 
