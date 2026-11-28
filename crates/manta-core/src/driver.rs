@@ -141,6 +141,26 @@ pub struct QueryResult {
     pub total_count: Option<u64>,
 }
 
+/// What `stream_read` reads.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReadSource {
+    /// A read-only statement, as the Query tab runs it.
+    Query(String),
+    /// `SELECT *` from a driver object reference, with the Table tab's accepted filter and sort.
+    Object {
+        object: String,
+        filter: Option<String>,
+        sort: Option<SortSpec>,
+    },
+}
+
+/// One message of a `stream_read` channel.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReadBatch {
+    Columns(Vec<ColumnInfo>),
+    Rows(Vec<Vec<Value>>),
+}
+
 /// Single inline cell modification keyed by primary key column/value pairs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CellEdit {
@@ -178,6 +198,40 @@ pub trait DriverAdapter: Send + Sync {
         query: &str,
         limit: Option<usize>,
     ) -> Result<QueryResult>;
+
+    /// Streams a read to `tx`: `Columns` exactly once (even for zero rows), then `Rows`
+    /// batches of 1..=`batch` rows, all inside one read-only transaction. Returns the
+    /// number of rows sent. When `tx`'s receiver is gone it stops reading and returns
+    /// `Ok` with the rows sent so far. Dropping the future cancels the query server-side,
+    /// as for `execute_read`.
+    async fn stream_read(
+        &self,
+        database: &str,
+        source: ReadSource,
+        batch: usize,
+        tx: tokio::sync::mpsc::Sender<ReadBatch>,
+    ) -> Result<u64> {
+        let ReadSource::Query(sql) = source else {
+            return Err(MantaError::Unsupported("streaming object reads".into()));
+        };
+        let result = self.execute_read(database, &sql, None).await?;
+        if tx.send(ReadBatch::Columns(result.columns)).await.is_err() {
+            return Ok(0);
+        }
+        let mut sent = 0u64;
+        let mut rows = result.rows.into_iter();
+        loop {
+            let chunk: Vec<Vec<Value>> = rows.by_ref().take(batch.max(1)).collect();
+            if chunk.is_empty() {
+                return Ok(sent);
+            }
+            let n = chunk.len() as u64;
+            if tx.send(ReadBatch::Rows(chunk)).await.is_err() {
+                return Ok(sent);
+            }
+            sent += n;
+        }
+    }
 
     /// Executes a mutating statement and returns execution metadata.
     async fn execute_write(&self, database: &str, statement: &str) -> Result<QueryResult>;
@@ -248,6 +302,86 @@ pub trait DriverProvider: Send + Sync {
 mod tests {
     use super::*;
     use crate::connection::EnvTag;
+
+    struct Mock(usize);
+
+    #[async_trait]
+    impl DriverAdapter for Mock {
+        fn engine(&self) -> EngineKind {
+            EngineKind::Sqlite
+        }
+        fn capabilities(&self) -> DriverCapabilities {
+            unimplemented!()
+        }
+        async fn list_databases(&self) -> Result<Vec<String>> {
+            unimplemented!()
+        }
+        async fn get_schema(&self, _: &str, _: Option<&str>) -> Result<SchemaSummary> {
+            unimplemented!()
+        }
+        async fn fetch_page(&self, _: &str, _: PageRequest) -> Result<QueryResult> {
+            unimplemented!()
+        }
+        async fn execute_read(&self, _: &str, _: &str, _: Option<usize>) -> Result<QueryResult> {
+            let col = |n: &str| ColumnInfo {
+                name: n.into(),
+                data_type: "int".into(),
+                nullable: true,
+                is_primary_key: false,
+                default_value: None,
+            };
+            Ok(QueryResult {
+                columns: vec![col("a"), col("b")],
+                rows: (0..self.0)
+                    .map(|i| vec![Value::Int(i as i64), Value::Null])
+                    .collect(),
+                ..Default::default()
+            })
+        }
+        async fn execute_write(&self, _: &str, _: &str) -> Result<QueryResult> {
+            unimplemented!()
+        }
+        async fn apply_edits(&self, _: &str, _: &str, _: &[CellEdit]) -> Result<u64> {
+            unimplemented!()
+        }
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn drain(n: usize) -> (Vec<ReadBatch>, Result<u64>) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let res = Mock(n)
+            .stream_read("db", ReadSource::Query("select".into()), 1000, tx)
+            .await;
+        let mut got = vec![];
+        while let Some(m) = rx.recv().await {
+            got.push(m);
+        }
+        (got, res)
+    }
+
+    #[tokio::test]
+    async fn default_stream_read_sends_columns_then_chunks() {
+        let (got, res) = drain(2500).await;
+        assert_eq!(res.unwrap(), 2500);
+        let lens: Vec<_> = got
+            .iter()
+            .map(|m| match m {
+                ReadBatch::Columns(c) => ("c", c.len()),
+                ReadBatch::Rows(r) => ("r", r.len()),
+            })
+            .collect();
+        assert_eq!(lens, [("c", 2), ("r", 1000), ("r", 1000), ("r", 500)]);
+    }
+
+    #[tokio::test]
+    async fn default_stream_read_zero_rows_sends_columns_only() {
+        let (got, res) = drain(0).await;
+        assert_eq!(res.unwrap(), 0);
+        assert_eq!(got.len(), 1);
+        assert!(matches!(got[0], ReadBatch::Columns(_)));
+    }
 
     #[tokio::test]
     async fn connect_returns_unsupported_for_unregistered_engine() {

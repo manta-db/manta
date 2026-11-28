@@ -10,7 +10,7 @@ use manta_core::MantaError;
 use manta_core::connection::{ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets};
 use manta_core::driver::{CellEdit, DriverAdapter, DriverRegistry, PageRequest, Value};
 use manta_drivers::register_builtin_drivers;
-use manta_drivers::sql_util::{build_edit_sql_in, build_page_sql_in};
+use manta_drivers::sql_util::{build_edit_sql_in, build_page_sql_in, build_select_sql_in};
 use manta_drivers::ssh::SshTunnelManager;
 
 fn ssh_manager() -> Arc<SshTunnelManager> {
@@ -39,6 +39,21 @@ fn edit() -> CellEdit {
         column: "status".into(),
         new_value: Value::Text("shipped".into()),
     }
+}
+
+#[test]
+fn select_sql_matches_page_sql_without_limit() {
+    let req = page_req();
+    assert_eq!(
+        build_select_sql_in(
+            EngineKind::Postgres,
+            Some("public"),
+            "orders",
+            Some("total > 5"),
+            req.sort.as_ref()
+        ),
+        "SELECT * FROM \"public\".\"orders\" WHERE (total > 5) ORDER BY \"id\" DESC"
+    );
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Engine-aware SQL identifier quoting and statement builders.
 
 use manta_core::connection::EngineKind;
-use manta_core::driver::{CellEdit, PageRequest, SortDirection};
+use manta_core::driver::{CellEdit, PageRequest, SortDirection, SortSpec};
 use manta_core::{MantaError, Result};
 
 /// Quotes an identifier for `engine`, doubling embedded quote characters.
@@ -34,12 +34,35 @@ pub fn build_page_sql_in(
     schema: Option<&str>,
     req: &PageRequest,
 ) -> (String, String) {
-    let mut from = format!("FROM {}", quote_qualified(engine, schema, &req.object));
-    if let Some(filter) = req.filter.as_deref().filter(|f| !f.trim().is_empty()) {
-        from.push_str(&format!(" WHERE ({filter})"));
-    }
-    let mut sql = format!("SELECT * {from}");
-    if let Some(sort) = &req.sort {
+    let sql = build_select_sql_in(
+        engine,
+        schema,
+        &req.object,
+        req.filter.as_deref(),
+        req.sort.as_ref(),
+    );
+    let count = format!(
+        "SELECT COUNT(*) {}",
+        from_clause(engine, schema, &req.object, req.filter.as_deref())
+    );
+    (
+        format!("{sql} LIMIT {} OFFSET {}", req.limit, req.offset),
+        count,
+    )
+}
+
+/// Builds `SELECT *` over the object with an optional filter and sort, without a limit.
+///
+/// `filter` is a raw boolean SQL expression supplied by the caller (it cannot be bound).
+pub fn build_select_sql_in(
+    engine: EngineKind,
+    schema: Option<&str>,
+    object: &str,
+    filter: Option<&str>,
+    sort: Option<&SortSpec>,
+) -> String {
+    let mut sql = format!("SELECT * {}", from_clause(engine, schema, object, filter));
+    if let Some(sort) = sort {
         let dir = match sort.direction {
             SortDirection::Asc => "ASC",
             SortDirection::Desc => "DESC",
@@ -49,8 +72,20 @@ pub fn build_page_sql_in(
             quote_ident(engine, &sort.column)
         ));
     }
-    sql.push_str(&format!(" LIMIT {} OFFSET {}", req.limit, req.offset));
-    (sql, format!("SELECT COUNT(*) {from}"))
+    sql
+}
+
+fn from_clause(
+    engine: EngineKind,
+    schema: Option<&str>,
+    object: &str,
+    filter: Option<&str>,
+) -> String {
+    let mut from = format!("FROM {}", quote_qualified(engine, schema, object));
+    if let Some(filter) = filter.filter(|f| !f.trim().is_empty()) {
+        from.push_str(&format!(" WHERE ({filter})"));
+    }
+    from
 }
 
 /// Builds a parameterised `UPDATE` for one cell edit.
