@@ -428,34 +428,14 @@ async fn run_query(
     let stmt = client.prepare(sql).await.map_err(pg_err)?;
     let (types, columns) = describe(&stmt);
     let mut msgs = None;
-    if !types.is_empty() {
-        client
-            .simple_query("SAVEPOINT manta_decl")
-            .await
-            .map_err(pg_err)?;
-        match client
-            .execute(&format!("DECLARE {CURSOR} NO SCROLL CURSOR FOR {sql}"), &[])
-            .await
-        {
-            Ok(_) => {
-                let fetch = match limit {
-                    Some(l) => format!("FETCH FORWARD {} FROM {CURSOR}", l.saturating_add(1)),
-                    None => format!("FETCH ALL FROM {CURSOR}"),
-                };
-                let fetched = client.simple_query(&fetch).await.map_err(pg_err)?;
-                client
-                    .simple_query(&format!("CLOSE {CURSOR}; RELEASE SAVEPOINT manta_decl"))
-                    .await
-                    .map_err(pg_err)?;
-                msgs = Some(fetched);
-            }
-            Err(_) => {
-                client
-                    .simple_query("ROLLBACK TO SAVEPOINT manta_decl")
-                    .await
-                    .map_err(pg_err)?;
-            }
-        }
+    if !types.is_empty() && declare_cursor(client, sql).await? {
+        let fetch = match limit {
+            Some(l) => format!("FETCH FORWARD {} FROM {CURSOR}", l.saturating_add(1)),
+            None => format!("FETCH ALL FROM {CURSOR}"),
+        };
+        let fetched = client.simple_query(&fetch).await.map_err(pg_err)?;
+        close_cursor(client).await?;
+        msgs = Some(fetched);
     }
     let msgs = match msgs {
         Some(m) => m,
@@ -482,6 +462,38 @@ async fn run_query(
         truncated,
         total_count: None,
     })
+}
+
+/// Declares the read cursor inside a savepoint. `false` means the server refused a cursor
+/// for this statement (EXPLAIN, SHOW, ...); the savepoint is rolled back so the
+/// transaction stays usable.
+async fn declare_cursor(client: &Client, sql: &str) -> Result<bool> {
+    client
+        .simple_query("SAVEPOINT manta_decl")
+        .await
+        .map_err(pg_err)?;
+    match client
+        .execute(&format!("DECLARE {CURSOR} NO SCROLL CURSOR FOR {sql}"), &[])
+        .await
+    {
+        Ok(_) => Ok(true),
+        Err(_) => {
+            client
+                .simple_query("ROLLBACK TO SAVEPOINT manta_decl")
+                .await
+                .map_err(pg_err)?;
+            Ok(false)
+        }
+    }
+}
+
+/// Closes the cursor from `declare_cursor` and releases its savepoint.
+async fn close_cursor(client: &Client) -> Result<()> {
+    client
+        .simple_query(&format!("CLOSE {CURSOR}; RELEASE SAVEPOINT manta_decl"))
+        .await
+        .map_err(pg_err)?;
+    Ok(())
 }
 
 /// Column types and `ColumnInfo`s of a prepared statement.
@@ -558,22 +570,7 @@ async fn run_stream(
     let mut sent = 0u64;
     let mut declared = false;
     if !types.is_empty() {
-        client
-            .simple_query("SAVEPOINT manta_decl")
-            .await
-            .map_err(pg_err)?;
-        match client
-            .execute(&format!("DECLARE {CURSOR} NO SCROLL CURSOR FOR {sql}"), &[])
-            .await
-        {
-            Ok(_) => declared = true,
-            Err(_) => {
-                client
-                    .simple_query("ROLLBACK TO SAVEPOINT manta_decl")
-                    .await
-                    .map_err(pg_err)?;
-            }
-        }
+        declared = declare_cursor(client, sql).await?;
     }
     if declared {
         let fetch = format!("FETCH FORWARD {batch} FROM {CURSOR}");
@@ -588,13 +585,11 @@ async fn run_stream(
                 break;
             }
         }
-        client
-            .simple_query(&format!("CLOSE {CURSOR}; RELEASE SAVEPOINT manta_decl"))
-            .await
-            .map_err(pg_err)?;
+        close_cursor(client).await?;
     } else {
         *plain = false;
         let msgs = client.simple_query(sql).await.map_err(pg_err)?;
+        // Ignored: a vanished receiver just ends the stream.
         let _ = send_chunks(tx, &types, &msgs, batch, &mut sent).await;
     }
     Ok(sent)

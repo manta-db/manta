@@ -1309,23 +1309,53 @@ async fn live_pg_stream_read_explain_falls_back() {
 #[ignore = "needs MANTA_TEST_PG_URL"]
 async fn live_pg_stream_read_dropped_receiver_leaves_pool_clean() {
     let d = pg().await;
+    let observer = pg().await;
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let run = d.stream_read(
         "postgres",
-        ReadSource::Query("SELECT g FROM generate_series(1, 100000) g".into()),
+        ReadSource::Query(
+            "SELECT pg_backend_pid()::bigint AS pid, g FROM generate_series(1, 100000) g".into(),
+        ),
         100,
         tx,
     );
     let recv = async {
         assert!(matches!(rx.recv().await, Some(ReadBatch::Columns(_))));
-        assert!(matches!(rx.recv().await, Some(ReadBatch::Rows(_))));
+        let pid = match rx.recv().await {
+            Some(ReadBatch::Rows(rows)) => match rows[0][0] {
+                Value::Int(p) => p,
+                ref v => panic!("{v:?}"),
+            },
+            other => panic!("{other:?}"),
+        };
         drop(rx);
+        pid
     };
-    let (res, ()) = tokio::join!(run, recv);
+    let (res, pid) = tokio::join!(run, recv);
     assert!(res.unwrap() < 100000);
+    // The streamed backend is either gone or idle: never left inside the transaction.
+    let r = observer
+        .execute_read(
+            "postgres",
+            &format!("SELECT state FROM pg_stat_activity WHERE pid = {pid}"),
+            None,
+        )
+        .await
+        .unwrap();
+    if let Some(row) = r.rows.first() {
+        assert_eq!(row[0], Value::Text("idle".into()), "backend {pid}");
+    }
+    // Whichever pooled connection serves these has no leftover cursor.
     for _ in 0..5 {
-        let r = d.execute_read("postgres", "SELECT 1", None).await.unwrap();
-        assert_eq!(r.rows[0][0], Value::Int(1));
+        let r = d
+            .execute_read(
+                "postgres",
+                "SELECT count(*) FROM pg_cursors WHERE name <> 'manta_cur'",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.rows[0][0], Value::Int(0));
     }
 }
 
