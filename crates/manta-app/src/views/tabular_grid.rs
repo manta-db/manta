@@ -14,6 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
 use manta_app::export::dialog::ExportOrigin;
+use manta_app::fk_nav::{FkTarget, fk_target, keys_for_column};
 use manta_app::form::engine_label;
 use manta_app::grid::{
     PAGE_SIZE, check_filter, column_editable, edit_block_reason, edit_text, has_next_page,
@@ -99,6 +100,11 @@ pub struct TableView {
     manager: Arc<ConnectionManager>,
     _subscriptions: Vec<Subscription>,
 }
+
+/// Emitted when the user jumps to a referenced or referencing table from an FK affordance.
+pub struct OpenJump(pub FkTarget);
+
+impl EventEmitter<OpenJump> for TableView {}
 
 impl Drop for TableView {
     fn drop(&mut self) {
@@ -702,6 +708,32 @@ impl TableView {
         .into_any_element()
     }
 
+    /// Shown values of row `r` with staged edits already substituted.
+    pub(crate) fn row_values(&self, r: usize) -> Option<Vec<Value>> {
+        let page = self.page.as_ref()?;
+        let row = page.result.rows.get(r)?;
+        let columns = &page.result.columns;
+        let schema_columns = match &self.schema {
+            Loadable::Ready(schema) => schema.columns.as_slice(),
+            _ => &[],
+        };
+        let pk = (!self.staged.is_empty())
+            .then(|| row_pk(schema_columns, columns, row))
+            .flatten();
+        Some(
+            columns
+                .iter()
+                .enumerate()
+                .map(|(c, column)| {
+                    pk.as_ref()
+                        .and_then(|pk| self.staged.get(pk, &column.name))
+                        .unwrap_or(&row[c])
+                        .clone()
+                })
+                .collect(),
+        )
+    }
+
     /// Builds only the rows in `range` (the visible ones).
     fn render_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = palette(cx);
@@ -709,32 +741,42 @@ impl TableView {
             return Vec::new();
         };
         let columns = &page.result.columns;
-        let schema_columns = match &self.schema {
-            Loadable::Ready(schema) => schema.columns.as_slice(),
-            _ => &[],
+        let schema = match &self.schema {
+            Loadable::Ready(schema) => Some(schema),
+            _ => None,
         };
+        let schema_columns = schema.map(|s| s.columns.as_slice()).unwrap_or(&[]);
         range
             .filter_map(|r| {
                 let row = page.result.rows.get(r)?;
                 let pk = (!self.staged.is_empty())
                     .then(|| row_pk(schema_columns, columns, row))
                     .flatten();
+                let shown_row = self.row_values(r)?;
                 let selected = self.selected_row == Some(r);
                 let cells = columns.iter().enumerate().map(|(c, column)| {
                     let staged = pk.as_ref().and_then(|pk| self.staged.get(pk, &column.name));
-                    let value = staged.unwrap_or(&row[c]);
-                    let cell = data_grid::body_cell(
-                        p,
-                        r * columns.len() + c,
-                        page.widths[c],
-                        value,
-                        staged.is_some(),
-                    )
-                    .on_click(cx.listener(
-                        move |this, event: &ClickEvent, window, cx| {
-                            this.cell_clicked(r, c, event.click_count(), window, cx)
-                        },
-                    ));
+                    let value = &shown_row[c];
+                    let cell_id = r * columns.len() + c;
+                    let jump = (self.editing != Some((r, c)))
+                        .then(|| {
+                            let fk = *keys_for_column(schema?, &column.name).first()?;
+                            fk_target(
+                                self.engine,
+                                self.access,
+                                &self.key.database,
+                                fk,
+                                columns,
+                                &shown_row,
+                            )
+                        })
+                        .flatten();
+                    let cell =
+                        data_grid::body_cell(p, cell_id, page.widths[c], value, staged.is_some())
+                            .when(jump.is_some(), |d| d.pr(px(22.)))
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                this.cell_clicked(r, c, event.click_count(), window, cx)
+                            }));
                     if self.editing == Some((r, c)) {
                         cell.child(
                             div()
@@ -746,6 +788,15 @@ impl TableView {
                         )
                     } else {
                         cell.child(data_grid::cell_value(p, value, staged.is_some()))
+                            .when_some(jump, |d, target| {
+                                let tip = target.tooltip();
+                                d.child(data_grid::fk_arrow(p, cell_id, tip).on_click(cx.listener(
+                                    move |_, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.emit(OpenJump(target.clone()));
+                                    },
+                                )))
+                            })
                     }
                 });
                 Some(

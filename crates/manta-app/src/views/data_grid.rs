@@ -11,6 +11,7 @@ use std::ops::Range;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::grid::{
@@ -125,6 +126,7 @@ pub fn header_row(p: &Palette, cells: impl IntoIterator<Item = impl IntoElement>
 /// Body row `index`: `selected` fill, else zebra on odd rows and `hover` under the pointer.
 pub fn body_row(p: &Palette, index: usize, selected: bool) -> Div {
     let row = div()
+        .group("grid-row")
         .flex()
         .h(px(ROW_HEIGHT))
         .border_b_1()
@@ -135,6 +137,34 @@ pub fn body_row(p: &Palette, index: usize, selected: bool) -> Div {
         row.when(row_is_zebra(index), |d| d.bg(rgb(p.zebra)))
             .hover(|s| s.bg(rgb(p.hover)))
     }
+}
+
+/// Foreign-key jump arrow pinned to a cell's right edge: muted at rest, full opacity on
+/// row hover, accent on hover.
+pub fn fk_arrow(p: &Palette, id: usize, tooltip: String) -> Stateful<Div> {
+    let accent = p.accent;
+    div()
+        .id(("fk-arrow", id))
+        .absolute()
+        .right_1()
+        .top_0()
+        .bottom_0()
+        .my_auto()
+        .w(px(16.))
+        .h(px(16.))
+        .rounded(px(3.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_size(px(11.))
+        .text_color(rgb(p.muted))
+        .opacity(0.45)
+        .group_hover("grid-row", |s| s.opacity(1.0))
+        .hover(move |s| s.text_color(rgb(accent)).bg(with_alpha(accent, 0.14)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .child("→")
 }
 
 /// Body cell holding `value` (numbers right-aligned; a staged edit tinted, with an inset

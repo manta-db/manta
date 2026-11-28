@@ -62,7 +62,7 @@ use crate::views::query_editor::{
     DraftChanged, LinkedSaved, OpenQueryTab, QuerySeed, QueryStores, QueryView,
 };
 use crate::views::result_grid::ResultGrid;
-use crate::views::tabular_grid::TableView;
+use crate::views::tabular_grid::{OpenJump, TableView};
 use crate::views::title_bar;
 
 /// Size of a new agent PTY until the terminal view lays out and resizes it.
@@ -95,8 +95,9 @@ pub struct Shell {
     /// Every agent tab, keyed by `agent_session_id` and kept outside the per-worktree views so
     /// switching databases never drops a PTY.
     agents: HashMap<String, AgentTab>,
-    /// Views of Table and Schema tabs. Tab ids are only unique per worktree.
-    tables: HashMap<(WorktreeKey, TabId), Entity<TableView>>,
+    /// Views of Table and Schema tabs, with the subscription that opens FK jump tabs.
+    /// Tab ids are only unique per worktree.
+    tables: HashMap<(WorktreeKey, TabId), (Entity<TableView>, Subscription)>,
     /// Views of Query tabs, with the subscription that stores their drafts.
     queries: HashMap<(WorktreeKey, TabId), (Entity<QueryView>, [Subscription; 3])>,
     /// What a Query tab opened from the History drawer starts with, until its view exists.
@@ -932,7 +933,17 @@ impl Shell {
                     cx,
                 )
             });
-            self.tables.insert((key.clone(), id), view);
+            let wk = key.clone();
+            let sub = cx.subscribe(&view, move |this, _, event: &OpenJump, cx| {
+                let t = &event.0;
+                this.state.worktree_mut(&wk).open_jump(
+                    t.object.clone(),
+                    t.filter.clone(),
+                    t.tab_title(),
+                );
+                cx.notify();
+            });
+            self.tables.insert((key.clone(), id), (view, sub));
         }
     }
 
@@ -1085,7 +1096,7 @@ impl Shell {
         let exporting = self
             .tables
             .get(&slot)
-            .is_some_and(|v| v.read(cx).exporting())
+            .is_some_and(|(v, _)| v.read(cx).exporting())
             || self
                 .queries
                 .get(&slot)
@@ -1140,7 +1151,7 @@ impl Shell {
         let Some(slot) = self.active_export_slot(cx) else {
             return;
         };
-        if let Some(view) = self.tables.get(&slot) {
+        if let Some((view, _)) = self.tables.get(&slot) {
             view.update(cx, |v, cx| v.open_export(window, cx));
         } else if let Some((view, _)) = self.queries.get(&slot) {
             view.update(cx, |v, cx| v.open_export(window, cx));
@@ -1154,7 +1165,7 @@ impl Shell {
         let enabled = self
             .tables
             .get(&slot)
-            .is_some_and(|v| v.read(cx).can_export())
+            .is_some_and(|(v, _)| v.read(cx).can_export())
             || self
                 .queries
                 .get(&slot)
@@ -2031,7 +2042,7 @@ impl Shell {
             *conn = new.clone();
         }
         self.sync_history_names(cx);
-        for ((key, _), view) in &self.tables {
+        for ((key, _), (view, _)) in &self.tables {
             if key.connection_id == id {
                 view.update(cx, |view, cx| view.set_connection(new, cx));
             }

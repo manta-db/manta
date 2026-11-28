@@ -356,7 +356,7 @@ fn pane(
         }
         TabKind::Table { .. } | TabKind::Schema { .. } => {
             match shell.tables.get(&(key.clone(), id)) {
-                Some(view) => view.clone().into_any_element(),
+                Some((view, _)) => view.clone().into_any_element(),
                 None => empty_state(p, "Loading…").into_any_element(),
             }
         }
