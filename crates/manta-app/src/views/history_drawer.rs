@@ -4,17 +4,21 @@
 
 use chrono::Local;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Editor, EditorState, Escape};
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::input::{Editor, EditorState, Escape, Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::history::format::{
-    clock, fmt_duration, full_time, outcome_text, preview, source_tag,
+    clock, fmt_duration, full_time, outcome_text, place, preview, since_ms, source_tag,
 };
 use manta_app::history::listing::{Item, Listing};
-use manta_app::history::{Filter, Outcome, PAGE, ScopeKind};
+use manta_app::history::{Filter, Outcome, OutcomeFilter, PAGE, ScopeKind, TimeRange};
 use manta_app::state::now_ms;
 use manta_app::ui::chrome::empty_state;
-use manta_app::ui::components::{focus_on_press, icon_button, primary_button, section_label};
+use manta_app::ui::components::{
+    focus_on_press, ghost_button, icon_button, primary_button, section_label,
+};
 use manta_app::ui::shortcuts::{
     CloseOverlay, ConfirmSelection, HISTORY_DRAWER, HISTORY_LIST, SelectNext, SelectPrev,
 };
@@ -34,6 +38,10 @@ pub enum DrawerEvent {
 pub struct HistoryDrawer {
     key: WorktreeKey,
     history: Entity<RunHistory>,
+    search: Entity<InputState>,
+    scope: ScopeKind,
+    outcome: OutcomeFilter,
+    range: TimeRange,
     filter: Filter,
     listing: Listing,
     list: ListState,
@@ -74,29 +82,47 @@ impl HistoryDrawer {
                 .soft_wrap(true)
                 .line_number(false)
         });
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search history"));
         let list = ListState::new(0, ListAlignment::Top, px(200.));
         let this = cx.entity().downgrade();
         list.set_scroll_handler(move |event, _, cx| {
             let end = event.visible_range.end;
             this.update(cx, |drawer, cx| drawer.load_more(end, cx)).ok();
         });
-        let subscriptions = vec![cx.observe(&history, |drawer: &mut Self, history, cx| {
-            let revision = history.read(cx).revision();
-            if revision == drawer.revision {
-                return;
-            }
-            drawer.revision = revision;
-            if drawer.visible {
-                drawer.reload(cx);
-            } else {
-                drawer.stale = true;
-            }
-        })];
+        let subscriptions = vec![
+            cx.subscribe_in(
+                &search,
+                window,
+                |drawer: &mut Self, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => drawer.apply_filter(cx),
+                    InputEvent::PressEnter { .. } => drawer.load_selected(cx),
+                    _ => {}
+                },
+            ),
+            cx.observe(&history, |drawer: &mut Self, history, cx| {
+                let revision = history.read(cx).revision();
+                if revision == drawer.revision {
+                    // Something else changed (connection names): just repaint.
+                    cx.notify();
+                    return;
+                }
+                drawer.revision = revision;
+                if drawer.visible {
+                    drawer.reload(cx);
+                } else {
+                    drawer.stale = true;
+                }
+            }),
+        ];
         let revision = history.read(cx).revision();
         Self {
             filter: Filter::new(ScopeKind::Database.scope(&key)),
             key,
             history,
+            search,
+            scope: ScopeKind::default(),
+            outcome: OutcomeFilter::default(),
+            range: TimeRange::default(),
             listing: Listing::default(),
             list,
             count: 0,
@@ -115,7 +141,7 @@ impl HistoryDrawer {
     }
 
     /// Shows the drawer with the newest run selected: reloads it if the history changed
-    /// meanwhile and, with `focus`, moves keyboard focus to the list.
+    /// meanwhile and, with `focus`, moves keyboard focus to the search field.
     pub fn show(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.visible = true;
         if self.stale {
@@ -125,8 +151,22 @@ impl HistoryDrawer {
             self.select_newest();
         }
         if focus {
-            self.list_focus.focus(window, cx);
+            self.search
+                .update(cx, |search, cx| search.focus(window, cx));
         }
+    }
+
+    /// Rebuilds the filter from the search text and the three choices, then lists the newest
+    /// matching runs from the top.
+    fn apply_filter(&mut self, cx: &mut Context<Self>) {
+        self.filter = Filter {
+            scope: self.scope.scope(&self.key),
+            outcome: self.outcome,
+            since_ms: since_ms(self.range, now_ms(), &Local),
+            words: Filter::words_from(&self.search.read(cx).value()),
+        };
+        self.select_first = true;
+        self.reload(cx);
     }
 
     pub fn hide(&mut self) {
@@ -136,11 +176,8 @@ impl HistoryDrawer {
     /// Whether keyboard focus is inside the drawer (its Query tab takes it back before hiding it).
     pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
         self.list_focus.contains_focused(window, cx)
-            || self
-                .sql_view
-                .read(cx)
-                .focus_handle(cx)
-                .contains_focused(window, cx)
+            || self.search.focus_handle(cx).contains_focused(window, cx)
+            || self.sql_view.focus_handle(cx).contains_focused(window, cx)
     }
 
     /// Reloads the list from the first page, keeping as many runs as are loaded now.
@@ -267,8 +304,12 @@ impl HistoryDrawer {
         let id = run.id;
         let selected = self.listing.selected().is_some_and(|r| r.id == id);
         let failed = matches!(run.outcome, Outcome::Error(_));
+        let connection = self.history.read(cx).connection_name(run);
         let meta = format!(
-            "{} · {} ·",
+            "{}{} · {} ·",
+            place(run, &connection, &self.filter.scope)
+                .map(|place| format!("{place} · "))
+                .unwrap_or_default(),
             clock(run.at_ms, &Local),
             fmt_duration(run.duration_ms)
         );
@@ -349,6 +390,109 @@ impl HistoryDrawer {
         div().w_full().px_1().child(row).into_any_element()
     }
 
+    /// The search field and the scope, outcome and time menus.
+    fn render_filters(&self, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
+        let this = cx.entity().downgrade();
+        let scope_menu = {
+            let (this, current) = (this.clone(), self.scope);
+            ghost_button(
+                "history-scope",
+                current.label(),
+                Some(IconName::ChevronDown),
+            )
+            .xsmall()
+            .dropdown_menu(move |mut m, _, _| {
+                for choice in ScopeKind::ALL {
+                    let this = this.clone();
+                    m = m.item(
+                        PopupMenuItem::new(choice.label())
+                            .checked(choice == current)
+                            .on_click(move |_, _, cx| {
+                                this.update(cx, |d, cx| {
+                                    d.scope = choice;
+                                    d.apply_filter(cx);
+                                })
+                                .ok();
+                            }),
+                    );
+                }
+                m
+            })
+        };
+        let outcome_menu = {
+            let (this, current) = (this.clone(), self.outcome);
+            ghost_button(
+                "history-outcome",
+                current.label(),
+                Some(IconName::ChevronDown),
+            )
+            .xsmall()
+            .dropdown_menu(move |mut m, _, _| {
+                for choice in OutcomeFilter::ALL {
+                    let this = this.clone();
+                    m = m.item(
+                        PopupMenuItem::new(choice.label())
+                            .checked(choice == current)
+                            .on_click(move |_, _, cx| {
+                                this.update(cx, |d, cx| {
+                                    d.outcome = choice;
+                                    d.apply_filter(cx);
+                                })
+                                .ok();
+                            }),
+                    );
+                }
+                m
+            })
+        };
+        let range_menu = {
+            let current = self.range;
+            ghost_button(
+                "history-range",
+                current.label(),
+                Some(IconName::ChevronDown),
+            )
+            .xsmall()
+            .dropdown_menu(move |mut m, _, _| {
+                for choice in TimeRange::ALL {
+                    let this = this.clone();
+                    m = m.item(
+                        PopupMenuItem::new(choice.label())
+                            .checked(choice == current)
+                            .on_click(move |_, _, cx| {
+                                this.update(cx, |d, cx| {
+                                    d.range = choice;
+                                    d.apply_filter(cx);
+                                })
+                                .ok();
+                            }),
+                    );
+                }
+                m
+            })
+        };
+        div()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1p5()
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(120.))
+                    .child(Input::new(&self.search).xsmall()),
+            )
+            .child(scope_menu)
+            .child(outcome_menu)
+            .child(range_menu)
+    }
+
     fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         if !self.loaded {
@@ -388,7 +532,8 @@ impl HistoryDrawer {
         let database = if run.is_of(&self.key) {
             run.database.clone()
         } else {
-            format!("from {} · {}", run.connection_name, run.database)
+            let connection = self.history.read(cx).connection_name(&run);
+            format!("from {connection} · {}", run.database)
         };
         let (result, failed) = match &run.outcome {
             Outcome::Error(message) => (message.clone(), true),
@@ -494,7 +639,14 @@ impl Render for HistoryDrawer {
             // A press on the drawer keeps keyboard focus in it (the SQL view takes focus itself).
             .on_mouse_down(MouseButton::Left, focus_on_press(self.list_focus.clone()))
             .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.move_selection(-1, cx)))
-            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.move_selection(1, cx)))
+            .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
+                // From the search field, Down moves into the list.
+                if this.search.focus_handle(cx).is_focused(window) {
+                    this.list_focus.focus(window, cx);
+                } else {
+                    this.move_selection(1, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ConfirmSelection, _, cx| this.load_selected(cx)))
             .on_action(cx.listener(|_, _: &CloseOverlay, _, cx| cx.emit(DrawerEvent::Close)))
             .on_action(cx.listener(|_, _: &Escape, _, cx| cx.emit(DrawerEvent::Close)))
@@ -513,6 +665,7 @@ impl Render for HistoryDrawer {
                             .flex_col()
                             .border_r_1()
                             .border_color(rgb(p.border))
+                            .child(self.render_filters(cx))
                             .child(list),
                     )
                     .child(self.render_detail(window, cx)),

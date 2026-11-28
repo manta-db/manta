@@ -456,6 +456,19 @@ impl Shell {
         Some(name)
     }
 
+    /// Hands the connection names to the run history (it shows them for other connections).
+    fn sync_history_names(&self, cx: &mut Context<Self>) {
+        let Loadable::Ready(list) = &self.connections else {
+            return;
+        };
+        let names = list
+            .iter()
+            .map(|c| (c.id.clone(), c.name.clone()))
+            .collect();
+        self.run_history
+            .update(cx, |history, cx| history.set_connection_names(names, cx));
+    }
+
     fn connection(&self, id: &str) -> Option<&ConnectionConfig> {
         match &self.connections {
             Loadable::Ready(list) => list.iter().find(|c| c.id == id),
@@ -488,8 +501,9 @@ impl Shell {
             .services
             .runtime
             .spawn_blocking(move || store.list().map_err(LoadError::from));
-        Self::on_done(cx, job, |shell, result, _| {
+        Self::on_done(cx, job, |shell, result, cx| {
             shell.connections = result.into();
+            shell.sync_history_names(cx);
         });
     }
 
@@ -1846,6 +1860,7 @@ impl Shell {
         {
             *conn = new.clone();
         }
+        self.sync_history_names(cx);
         for ((key, _), view) in &self.tables {
             if key.connection_id == id {
                 view.update(cx, |view, cx| view.set_connection(new, cx));

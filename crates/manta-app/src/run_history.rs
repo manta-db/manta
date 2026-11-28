@@ -2,10 +2,11 @@
 //! History drawers read it. Writes go to `history.db` off the UI thread; observers are notified
 //! once a write has landed.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui_kit::*;
-use manta_app::history::{HistoryStore, NewRun};
+use manta_app::history::{HistoryStore, NewRun, Run};
 use manta_app::state::now_ms;
 use manta_app::ui::prefs::UiPrefs;
 use manta_app::ui::theme_runtime::save_ui_prefs;
@@ -20,6 +21,8 @@ pub struct RunHistory {
     share: f32,
     /// New Query tabs open with the drawer shown (remembered in `ui.json`).
     open: bool,
+    /// Live connection names by id (a run keeps the name it had when it ran).
+    names: HashMap<String, String>,
 }
 
 impl RunHistory {
@@ -30,7 +33,25 @@ impl RunHistory {
             revision: 0,
             share: prefs.history_share,
             open: prefs.history_open,
+            names: HashMap::new(),
         }
+    }
+
+    /// Takes the current connection names (after a load or an edit).
+    pub fn set_connection_names(&mut self, names: HashMap<String, String>, cx: &mut Context<Self>) {
+        self.names = names;
+        cx.notify();
+    }
+
+    /// The name to show for a run's connection: its live name, else the one it had when it ran,
+    /// else its id.
+    pub fn connection_name(&self, run: &Run) -> String {
+        self.names
+            .get(&run.connection_id)
+            .cloned()
+            .filter(|name| !name.is_empty())
+            .or_else(|| Some(run.connection_name.clone()).filter(|name| !name.is_empty()))
+            .unwrap_or_else(|| run.connection_id.clone())
     }
 
     pub fn store(&self) -> Arc<HistoryStore> {
