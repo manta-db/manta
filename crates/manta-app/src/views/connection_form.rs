@@ -8,28 +8,29 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_app::form::{
-    ConnectionForm, Field, FieldError, PROFILES, SshAuth, StoredSecrets, engine_label,
-};
+use manta_app::connection_dialog::Picker;
+use manta_app::form::{ConnectionForm, Field, FieldError, SshAuth, StoredSecrets, engine_label};
 use manta_app::ui::chrome::env_label;
 use manta_app::ui::components::{
-    ACCESS_PILL_ALPHA, composite, danger_button, ghost_button, icon_button, primary_button,
-    section_label,
+    ACCESS_PILL_ALPHA, composite, danger_button, engine_badge, ghost_button, icon_button,
+    primary_button, section_label,
 };
 use manta_app::ui::shortcuts::{
-    CloseOverlay, NewQuery, OpenApprovals, OpenPalette, OpenTable, ToggleConnections,
-    ToggleWorktree,
+    CloseOverlay, ConfirmSelection, ENGINE_PICKER, NewQuery, OpenApprovals, OpenPalette, OpenTable,
+    SelectNext, SelectPrev, ToggleConnections, ToggleWorktree,
 };
 use manta_app::ui::theme_runtime::palette;
 use manta_app::ui::tokens::Palette;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag};
 use manta_drivers::store::ConnectionStore;
 use tokio::runtime::Handle;
+
+use crate::views::engine_picker;
 
 /// Emitted to the shell when the form is done (or, for `DeleteRequested`, asks it to act).
 pub enum FormEvent {
@@ -154,6 +155,13 @@ enum SaveError {
     Store(String),
 }
 
+/// Where the dialog is: choosing the engine (New only) or filling the form.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    Picker,
+    Form,
+}
+
 pub struct ConnectionFormView {
     /// Source of truth for the non-text fields; text fields are read from `inputs` on save.
     model: ConnectionForm,
@@ -166,6 +174,11 @@ pub struct ConnectionFormView {
     editing: Option<Editing>,
     store: Arc<ConnectionStore>,
     runtime: Handle,
+    pub(crate) step: Step,
+    pub(crate) picker: Picker,
+    /// The engine picker's search field.
+    pub(crate) search: Entity<InputState>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<FormEvent> for ConnectionFormView {}
@@ -285,6 +298,19 @@ impl ConnectionFormView {
             tls_client_key,
             repo_path: text_input(window, cx, "/path/to/project (optional)", false, &repo),
         };
+        let search = text_input(window, cx, "Search engines…", false, "");
+        let search_sub = cx.subscribe_in(&search, window, |this, search, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                let query = search.read(cx).value().to_string();
+                this.picker.set_query(&query);
+                cx.notify();
+            }
+        });
+        let step = if editing.is_some() {
+            Step::Form
+        } else {
+            Step::Picker
+        };
         Self {
             model,
             inputs,
@@ -294,6 +320,10 @@ impl ConnectionFormView {
             editing,
             store,
             runtime,
+            step,
+            picker: Picker::default(),
+            search,
+            _subscriptions: vec![search_sub],
         }
     }
 
@@ -304,7 +334,7 @@ impl ConnectionFormView {
 
     /// Cancel, ✕ and Esc. An edit closing mid-save would be stored but never applied live,
     /// so they do nothing then.
-    fn cancel(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn cancel(&mut self, cx: &mut Context<Self>) {
         if self.saving && self.editing.is_some() {
             return;
         }
@@ -313,7 +343,36 @@ impl ConnectionFormView {
 
     /// What gets keyboard focus when the dialog opens.
     pub fn first_focus(&self, cx: &App) -> FocusHandle {
-        self.inputs.name.focus_handle(cx)
+        match self.step {
+            Step::Picker => self.search.focus_handle(cx),
+            Step::Form => self.inputs.name.focus_handle(cx),
+        }
+    }
+
+    /// Next, Enter or a double-click in the picker: the form for the current tile. Typed
+    /// values are kept; the port follows the engine as when switching engines.
+    pub(crate) fn go_to_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.step != Step::Picker {
+            return;
+        }
+        let Some(engine) = self.picker.current() else {
+            return;
+        };
+        self.set_engine(engine, window, cx);
+        self.step = Step::Form;
+        self.inputs.name.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// Back from the form to the picker (New only), with the form's engine current.
+    fn back_to_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.is_some() {
+            return;
+        }
+        self.picker.select(self.model.engine);
+        self.step = Step::Picker;
+        self.search.focus_handle(cx).focus(window, cx);
+        cx.notify();
     }
 
     /// Whether a save is in flight.
@@ -506,30 +565,6 @@ impl ConnectionFormView {
             .when_some(error, |d, msg| {
                 d.child(div().text_xs().text_color(rgb(p.danger)).child(msg))
             })
-    }
-
-    /// Engine buttons. When editing, the engine is locked: the other engines are disabled
-    /// and the selected one does nothing.
-    fn render_engine_picker(&self, cx: &mut Context<Self>) -> Div {
-        let locked = self.editing.is_some();
-        div()
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .children(PROFILES.iter().map(|p| p.engine).map(|engine| {
-                let selected = engine == self.model.engine;
-                Button::new(SharedString::from(format!("engine-{engine:?}")))
-                    .label(engine_label(engine))
-                    .small()
-                    .outline()
-                    .selected(selected)
-                    .disabled(locked && !selected)
-                    .when(!locked, |b| {
-                        b.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.set_engine(engine, window, cx)
-                        }))
-                    })
-            }))
     }
 
     /// A secret field. When editing and a value is stored, a ghost Clear button marks it to
@@ -894,19 +929,22 @@ impl Render for ConnectionFormView {
         let delete_id = self.editing.as_ref().map(|e| e.original.id.clone());
         // An edit closing mid-save would be stored but never applied live.
         let edit_saving = self.saving && self.editing.is_some();
-        let (title, save_label) = if self.editing.is_some() {
-            ("Edit connection", "Save changes")
+        let picking = self.step == Step::Picker;
+        let save_label = if self.editing.is_some() {
+            "Save changes"
         } else {
-            ("New connection", "Save")
+            "Save"
+        };
+        let title = match (&self.editing, self.step) {
+            (Some(editing), _) => format!("Edit \"{}\"", editing.original.name),
+            (None, Step::Picker) => "New connection".to_string(),
+            (None, Step::Form) => format!("New {} connection", engine_label(self.model.engine)),
         };
         let body = div()
             .flex()
             .flex_col()
             .gap_2()
-            .max_w(px(560.))
             .child(self.field(p, "Name", &self.inputs.name, Some(Field::Name)))
-            .child(div().text_xs().text_color(rgb(p.muted)).child("Engine"))
-            .child(self.render_engine_picker(cx))
             .child(
                 div()
                     .text_xs()
@@ -956,8 +994,31 @@ impl Render for ConnectionFormView {
                     .loading(self.saving)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx))),
             );
+        let (body, footer) = if picking {
+            (
+                engine_picker::render_body(self, cx),
+                engine_picker::render_footer(self, cx),
+            )
+        } else {
+            (body, footer)
+        };
+        let back = !picking && self.editing.is_none();
         div()
             .id("connection-dialog")
+            .when(picking, |d| {
+                d.key_context(ENGINE_PICKER)
+                    .on_action(cx.listener(|this, _: &SelectPrev, _, cx| {
+                        this.picker.step(-1);
+                        cx.notify();
+                    }))
+                    .on_action(cx.listener(|this, _: &SelectNext, _, cx| {
+                        this.picker.step(1);
+                        cx.notify();
+                    }))
+                    .on_action(cx.listener(|this, _: &ConfirmSelection, window, cx| {
+                        this.go_to_form(window, cx)
+                    }))
+            })
             .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| this.cancel(cx)))
             // Modal: the app shortcuts wait until the dialog is closed.
             .on_action(|_: &OpenPalette, _, _| {})
@@ -989,11 +1050,25 @@ impl Render for ConnectionFormView {
                     .pr_2()
                     .border_b_1()
                     .border_color(rgb(p.border))
-                    .child(
-                        Icon::new(IconName::PlugZap)
-                            .size(px(14.))
-                            .text_color(rgb(p.accent)),
-                    )
+                    .when(back, |d| {
+                        d.child(
+                            icon_button("connection-back", IconName::ChevronLeft, "Back").on_click(
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.back_to_picker(window, cx)
+                                }),
+                            ),
+                        )
+                    })
+                    .when(picking, |d| {
+                        d.child(
+                            Icon::new(IconName::PlugZap)
+                                .size(px(14.))
+                                .text_color(rgb(p.accent)),
+                        )
+                    })
+                    .when(!picking, |d| {
+                        d.child(engine_badge(self.model.engine, px(18.), cx))
+                    })
                     .child(
                         div()
                             .flex_1()

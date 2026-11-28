@@ -6,6 +6,7 @@ pub mod command_palette;
 pub mod confirm_dialog;
 pub mod connection_form;
 pub mod data_grid;
+pub mod engine_picker;
 pub mod history_drawer;
 pub mod plan_panel;
 pub mod plus_menu;

@@ -57,6 +57,8 @@ pub const TERMINAL: &str = manta_terminal::view::KEY_CONTEXT;
 pub const COMMAND_PALETTE: &str = "CommandPalette";
 /// Key context of the "+" menu's content.
 pub const PLUS_MENU: &str = "PlusMenu";
+/// Key context of the connection dialog's engine picker (step 1).
+pub const ENGINE_PICKER: &str = "EnginePicker";
 /// Key context of a Query tab.
 pub const QUERY_VIEW: &str = "QueryView";
 /// Explain chords of a Query tab. Not Ctrl on macOS, where Ctrl+E is the editor's "end of line".
@@ -136,6 +138,9 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("up", SelectPrev, Some(PLUS_MENU)),
         KeyBinding::new("down", SelectNext, Some(PLUS_MENU)),
         KeyBinding::new("enter", ConfirmSelection, Some(PLUS_MENU)),
+        KeyBinding::new("up", SelectPrev, Some(ENGINE_PICKER)),
+        KeyBinding::new("down", SelectNext, Some(ENGINE_PICKER)),
+        KeyBinding::new("enter", ConfirmSelection, Some(ENGINE_PICKER)),
         KeyBinding::new(SAVE_QUERY_KEYS, SaveQuery, Some(QUERY_VIEW)),
         KeyBinding::new(EXPLAIN_KEYS, ExplainQuery, Some(QUERY_VIEW)),
         KeyBinding::new(EXPLAIN_ANALYZE_KEYS, ExplainAnalyzeQuery, Some(QUERY_VIEW)),

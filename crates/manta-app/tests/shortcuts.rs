@@ -1,5 +1,5 @@
 use gpui_kit::{KeyBinding, Keystroke};
-use manta_app::ui::shortcuts::{allowed_in_terminal, key_bindings};
+use manta_app::ui::shortcuts::{ENGINE_PICKER, allowed_in_terminal, key_bindings};
 
 fn ks(source: &'static str) -> Keystroke {
     Keystroke::parse(source).expect("valid keystroke")
@@ -116,4 +116,17 @@ fn history_chords_are_bound() {
     assert!(bound("up", "HistoryDrawer") && bound("down", "HistoryDrawer"));
     assert!(bound("enter", "HistoryList") && bound("delete", "HistoryList"));
     assert!(bound(copy, "HistoryList"));
+}
+
+#[test]
+fn engine_picker_keys_are_bound() {
+    let bindings = key_bindings();
+    let bound = |chord: &'static str| {
+        bindings.iter().any(|b| {
+            is_chord(b, chord)
+                && b.predicate()
+                    .is_some_and(|p| p.to_string() == ENGINE_PICKER)
+        })
+    };
+    assert!(bound("up") && bound("down") && bound("enter"));
 }
