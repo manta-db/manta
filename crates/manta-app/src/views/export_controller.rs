@@ -63,11 +63,8 @@ pub struct ExportController<V: 'static> {
 
 impl<V: 'static> Drop for ExportController<V> {
     fn drop(&mut self) {
-        // The export stops with its tab; its `.part` file is removed either way.
-        self.cancel();
-        if let Some(job) = self.job.take() {
-            job.abort();
-        }
+        // The export stops with its tab; its temp file is removed either way.
+        self.stop_job();
     }
 }
 
@@ -250,18 +247,21 @@ impl<V: 'static> ExportController<V> {
             }
             None => {
                 let (columns, rows) = (source.columns, source.rows);
+                let cancel = progress.cancel.clone();
                 let job = source
                     .runtime
-                    .spawn_blocking(move || write_loaded(&columns, &rows, writer, &path));
+                    .spawn_blocking(move || write_loaded(&columns, &rows, writer, &path, &cancel));
                 // `write_loaded` reports no progress: the bar is indeterminate.
                 (job, None)
             }
         };
+        let id = job.id();
         self.job = Some(job.abort_handle());
         let slot = self.slot;
         cx.spawn(async move |host, cx| {
             let result = match job.await {
                 Ok(result) => result,
+                // Aborted by Cancel, which already showed Cancelled.
                 Err(e) if e.is_cancelled() => return,
                 Err(e) => Err(ExportError::Failed {
                     rows: 0,
@@ -270,7 +270,13 @@ impl<V: 'static> ExportController<V> {
             };
             host.update(cx, |host, cx| {
                 let this = slot(host);
-                this.job = None;
+                if this.job.as_ref().map(AbortHandle::id) == Some(id) {
+                    this.job = None;
+                } else if !(result.is_ok() && matches!(this.state, ExportState::Cancelled)) {
+                    // Cancelled while the job was ending. Only a file renamed into place
+                    // before the click is worth correcting the Cancelled toast for.
+                    return;
+                }
                 let state = match result {
                     Ok(summary) => ExportState::Done(summary),
                     Err(ExportError::Cancelled) => ExportState::Cancelled,
@@ -326,10 +332,25 @@ impl<V: 'static> ExportController<V> {
         cx.notify();
     }
 
-    fn cancel(&self) {
+    /// Stops the running job: the flag stops a write that can no longer be aborted before
+    /// its rename, and the abort drops the read, which cancels it server-side and frees the
+    /// connection at once (SQLite).
+    fn stop_job(&mut self) {
         if let ExportState::Running { progress, .. } = &self.state {
             progress.cancel.store(true, Ordering::SeqCst);
         }
+        if let Some(job) = self.job.take() {
+            job.abort();
+        }
+    }
+
+    /// Cancel on the strip: Cancelled at once, without waiting for the job to notice.
+    fn cancel(&mut self, cx: &mut Context<V>) {
+        if !self.running() {
+            return;
+        }
+        self.stop_job();
+        self.set_state(ExportState::Cancelled, cx);
     }
 
     /// Retry on the Failed toast: the dialog again, with the same choices. With nothing to
@@ -351,7 +372,7 @@ impl<V: 'static> ExportController<V> {
         let slot = self.slot;
         export_status::render_strip(
             &self.state,
-            cx.listener(move |host, _: &ClickEvent, _, _| slot(host).cancel()),
+            cx.listener(move |host, _: &ClickEvent, _, cx| slot(host).cancel(cx)),
             cx,
         )
     }

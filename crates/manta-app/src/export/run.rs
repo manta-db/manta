@@ -46,7 +46,7 @@ fn failed(rows: u64, reason: impl Display) -> ExportError {
 /// Writes all of `source` to `path` with `writer`. Creates its own temp file next to `path`
 /// first (fails before any query if the folder is not writable), streams batches of
 /// EXPORT_BATCH through a bounded channel (capacity 4) into a blocking writer thread, checks
-/// `progress.cancel` per batch, then fsyncs and renames over `path`.
+/// `progress.cancel` per batch and before the rename, then fsyncs and renames over `path`.
 /// On any failure or cancel the temp file is removed and `path` is untouched.
 pub async fn run_export(
     driver: Arc<dyn DriverAdapter>,
@@ -79,10 +79,11 @@ pub async fn run_export(
     if cancel.load(Ordering::SeqCst) {
         return Err(ExportError::Cancelled);
     }
-    let bytes = tokio::task::spawn_blocking(move || part.commit())
+    // An aborted job cannot stop this thread, so `commit` checks `cancel` before the rename.
+    let bytes = tokio::task::spawn_blocking(move || part.commit(&cancel))
         .await
         .map_err(|e| failed(rows, e))?
-        .map_err(|e| failed(rows, e))?;
+        .map_err(|stop| stop.into_error(rows))?;
     Ok(ExportSummary {
         rows,
         bytes,
@@ -91,21 +92,23 @@ pub async fn run_export(
     })
 }
 
-/// Same as run_export for rows already in memory ("This page only" / "rows shown").
+/// Same as run_export for rows already in memory ("This page only" / "rows shown"). A set
+/// `cancel` stops it before the rename.
 pub fn write_loaded(
     columns: &[ColumnInfo],
     rows: &[Vec<Value>],
     mut writer: RowWriter,
     path: &Path,
+    cancel: &AtomicBool,
 ) -> Result<ExportSummary, ExportError> {
     let start = Instant::now();
     let mut part = PartFile::create(path).map_err(|e| failed(0, e))?;
-    let bytes = writer
+    writer
         .begin(&mut part, columns)
         .and_then(|_| writer.rows(&mut part, rows))
         .and_then(|_| writer.finish(&mut part))
-        .and_then(|_| part.commit())
         .map_err(|e| failed(0, e))?;
+    let bytes = part.commit(cancel).map_err(|stop| stop.into_error(0))?;
     Ok(ExportSummary {
         rows: rows.len() as u64,
         bytes,
@@ -118,6 +121,15 @@ pub fn write_loaded(
 enum Stop {
     Cancelled,
     Io(io::Error),
+}
+
+impl Stop {
+    fn into_error(self, rows: u64) -> ExportError {
+        match self {
+            Self::Cancelled => ExportError::Cancelled,
+            Self::Io(e) => failed(rows, e),
+        }
+    }
 }
 
 impl From<io::Error> for Stop {
@@ -194,12 +206,16 @@ impl PartFile {
         }
     }
 
-    /// Flushes, fsyncs and renames over the target. Returns the byte count.
-    fn commit(mut self) -> io::Result<u64> {
+    /// Flushes, fsyncs and, unless `cancel` is set, renames over the target. Returns the
+    /// byte count.
+    fn commit(mut self, cancel: &AtomicBool) -> Result<u64, Stop> {
         self.out.flush()?;
         let file = self.out.get_ref();
         file.sync_all()?;
         let bytes = file.metadata()?.len();
+        if cancel.load(Ordering::SeqCst) {
+            return Err(Stop::Cancelled);
+        }
         fs::rename(&self.part, &self.target)?;
         self.committed = true;
         Ok(bytes)
@@ -304,13 +320,14 @@ mod tests {
 
     /// The shared SQLite connection still answers, so no reader is parked on it.
     async fn assert_driver_free(driver: &Arc<dyn DriverAdapter>) {
-        let r = timeout(
-            Duration::from_secs(10),
-            driver.execute_read("main", "SELECT 1", None),
-        )
-        .await
-        .expect("connection still busy")
-        .unwrap();
+        assert_driver_free_within(driver, Duration::from_secs(10)).await
+    }
+
+    async fn assert_driver_free_within(driver: &Arc<dyn DriverAdapter>, within: Duration) {
+        let r = timeout(within, driver.execute_read("main", "SELECT 1", None))
+            .await
+            .expect("connection still busy")
+            .unwrap();
         assert_eq!(r.rows[0][0], Value::Int(1));
     }
 
@@ -596,7 +613,7 @@ mod tests {
         let rows: Vec<Vec<Value>> = (1..=3)
             .map(|i| vec![Value::Int(i), Value::Int(i * 10)])
             .collect();
-        let summary = write_loaded(&cols, &rows, csv(), &path).unwrap();
+        let summary = write_loaded(&cols, &rows, csv(), &path, &AtomicBool::new(false)).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.lines().count(), 4, "{text}");
         assert_eq!(summary.rows, 3);
@@ -657,5 +674,65 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), "keep me");
         assert_eq!(temp_files(out.path()), vec![unrelated]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn abort_before_first_batch_frees_connection_at_once() {
+        let dir = TempDir::new().unwrap();
+        let driver = sqlite(&dir, 0).await;
+        let path = dir.path().join("out.csv");
+        std::fs::write(&path, "old").unwrap();
+        let progress = ExportProgress::default();
+        // The sort has to read every row before the first one comes out.
+        let slow = format!("{ENDLESS} ORDER BY i DESC");
+        let task = tokio::spawn(run_export(
+            driver.clone(),
+            "main".into(),
+            ReadSource::Query(slow),
+            csv(),
+            path.clone(),
+            progress.clone(),
+        ));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            progress.rows.load(Ordering::SeqCst),
+            0,
+            "not before the first batch"
+        );
+        // What Cancel does: set the flag and abort the job.
+        progress.cancel.store(true, Ordering::SeqCst);
+        task.abort();
+        let res = timeout(Duration::from_secs(2), task)
+            .await
+            .expect("the aborted export did not end promptly");
+        assert!(res.unwrap_err().is_cancelled());
+        assert_driver_free_within(&driver, Duration::from_secs(2)).await;
+        timeout(Duration::from_secs(5), async {
+            while !temp_files(dir.path()).is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the temp file outlived the aborted export");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+    }
+
+    #[test]
+    fn cancelled_write_never_replaces_target() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("out.csv");
+        std::fs::write(&path, "old").unwrap();
+        let cols = vec![ColumnInfo {
+            name: "a".into(),
+            data_type: "int4".into(),
+            nullable: true,
+            is_primary_key: false,
+            default_value: None,
+        }];
+        let cancel = AtomicBool::new(true);
+        let res = write_loaded(&cols, &[vec![Value::Int(1)]], csv(), &path, &cancel);
+        assert!(matches!(res, Err(ExportError::Cancelled)), "{res:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+        assert!(temp_files(dir.path()).is_empty());
     }
 }
