@@ -8,13 +8,13 @@ use async_trait::async_trait;
 use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{
     CellEdit, ColumnInfo, DataModel, DriverAdapter, DriverCapabilities, ForeignKeyInfo, IndexInfo,
-    ObjectSchema, PageRequest, QueryResult, SchemaSummary, Value,
+    ObjectSchema, PageRequest, QueryResult, ReadBatch, ReadSource, SchemaSummary, Value,
 };
 use manta_core::{MantaError, Result};
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, params_from_iter};
 
-use crate::sql_util::{build_edit_sql_in, build_page_sql_in, quote_ident};
+use crate::sql_util::{build_edit_sql_in, build_page_sql_in, build_select_sql_in, quote_ident};
 
 const ENGINE: EngineKind = EngineKind::Sqlite;
 
@@ -49,12 +49,9 @@ fn from_sql(v: ValueRef<'_>) -> Value {
     }
 }
 
-/// Runs `sql` and collects up to `limit` rows (plus a truncation flag).
-fn run_query(conn: &Connection, sql: &str, limit: Option<usize>) -> Result<QueryResult> {
-    let start = Instant::now();
-    let mut stmt = conn.prepare(sql).map_err(db_err)?;
-    let columns: Vec<ColumnInfo> = stmt
-        .columns()
+/// Result-column metadata of a prepared statement.
+fn column_infos(stmt: &rusqlite::Statement<'_>) -> Vec<ColumnInfo> {
+    stmt.columns()
         .iter()
         .map(|c| ColumnInfo {
             name: c.name().to_string(),
@@ -63,7 +60,14 @@ fn run_query(conn: &Connection, sql: &str, limit: Option<usize>) -> Result<Query
             is_primary_key: false,
             default_value: None,
         })
-        .collect();
+        .collect()
+}
+
+/// Runs `sql` and collects up to `limit` rows (plus a truncation flag).
+fn run_query(conn: &Connection, sql: &str, limit: Option<usize>) -> Result<QueryResult> {
+    let start = Instant::now();
+    let mut stmt = conn.prepare(sql).map_err(db_err)?;
+    let columns = column_infos(&stmt);
     let width = columns.len();
     let mut rows = Vec::new();
     let mut truncated = false;
@@ -415,6 +419,68 @@ impl DriverAdapter for SqliteDriver {
         let query = query.to_string();
         self.with_conn(move |conn| read_only(conn, |conn| run_query(conn, &query, limit)))
             .await
+    }
+
+    async fn stream_read(
+        &self,
+        database: &str,
+        source: ReadSource,
+        batch: usize,
+        tx: tokio::sync::mpsc::Sender<ReadBatch>,
+    ) -> Result<u64> {
+        let batch = batch.max(1);
+        let sql = match source {
+            ReadSource::Query(sql) => sql,
+            ReadSource::Object {
+                object,
+                filter,
+                sort,
+            } => build_select_sql_in(
+                ENGINE,
+                schema_of(database),
+                &object,
+                filter.as_deref(),
+                sort.as_ref(),
+            ),
+        };
+        // `with_conn` runs on a blocking thread, so `blocking_send` is allowed here.
+        self.with_conn(move |conn| {
+            read_only(conn, |conn| {
+                let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+                let columns = column_infos(&stmt);
+                let width = columns.len();
+                if tx.blocking_send(ReadBatch::Columns(columns)).is_err() {
+                    return Ok(0);
+                }
+                let mut sent = 0u64;
+                let mut rows = Vec::with_capacity(batch);
+                let mut cursor = stmt.query([]).map_err(db_err)?;
+                while let Some(row) = cursor.next().map_err(db_err)? {
+                    let mut out = Vec::with_capacity(width);
+                    for i in 0..width {
+                        out.push(from_sql(row.get_ref(i).map_err(db_err)?));
+                    }
+                    rows.push(out);
+                    if rows.len() == batch {
+                        let n = rows.len() as u64;
+                        let full = std::mem::replace(&mut rows, Vec::with_capacity(batch));
+                        if tx.blocking_send(ReadBatch::Rows(full)).is_err() {
+                            return Ok(sent);
+                        }
+                        sent += n;
+                    }
+                }
+                if !rows.is_empty() {
+                    let n = rows.len() as u64;
+                    if tx.blocking_send(ReadBatch::Rows(rows)).is_err() {
+                        return Ok(sent);
+                    }
+                    sent += n;
+                }
+                Ok(sent)
+            })
+        })
+        .await
     }
 
     async fn execute_write(&self, _database: &str, statement: &str) -> Result<QueryResult> {
