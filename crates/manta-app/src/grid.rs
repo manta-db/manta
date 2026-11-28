@@ -118,6 +118,18 @@ pub fn edit_block_reason(object: &ObjectSchema, access: AccessMode) -> Option<&'
     }
 }
 
+/// Why new rows cannot be inserted into the object, or `None` when they can.
+/// Unlike inline cell edits and deletes, inserting a row does not require a primary key.
+pub fn insert_block_reason(object: &ObjectSchema, access: AccessMode) -> Option<&'static str> {
+    if object.kind.contains("view") {
+        Some("Views are read-only")
+    } else if access == AccessMode::ReadOnly {
+        Some("The connection is read-only")
+    } else {
+        None
+    }
+}
+
 /// Whether cells of `column` may be edited inline. Primary-key columns never are: every
 /// staged edit is addressed by the row's original key, so re-keying a row would make the
 /// row's other edits match nothing.

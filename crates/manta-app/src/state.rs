@@ -947,6 +947,11 @@ impl StagedEdits {
         std::mem::take(&mut self.edits)
     }
 
+    /// All staged cell edits in staging order.
+    pub fn as_slice(&self) -> &[CellEdit] {
+        &self.edits
+    }
+
     fn position(&self, row_pk: &[(String, Value)], column: &str) -> Option<usize> {
         self.edits
             .iter()
