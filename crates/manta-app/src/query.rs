@@ -153,6 +153,11 @@ pub async fn run_query(
     }
 }
 
+/// Whether `sql` may be run again by an export: only what the policy accepts as a read.
+pub fn exportable(engine: EngineKind, access: AccessMode, sql: &str) -> bool {
+    check_execution(engine, access, ExecutionIntent::Read, sql).is_ok()
+}
+
 /// The text a run executes: the selection when it holds more than whitespace, otherwise the
 /// whole editor. `None` when there is nothing to run.
 pub fn run_text(text: &str, selection: &str) -> Option<String> {
@@ -190,4 +195,23 @@ pub fn completions(prefix: &str, names: &[String]) -> Vec<String> {
             word.starts_with(&prefix) && word != prefix
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exportable_only_for_reads() {
+        for engine in [EngineKind::Sqlite, EngineKind::Postgres, EngineKind::MySql] {
+            for access in [AccessMode::ReadOnly, AccessMode::AutoApprove] {
+                assert!(exportable(engine, access, "SELECT 1"), "{engine:?}");
+                assert!(
+                    !exportable(engine, access, "UPDATE t SET a = 1"),
+                    "{engine:?}"
+                );
+                assert!(exportable(engine, access, "EXPLAIN SELECT 1"), "{engine:?}");
+            }
+        }
+    }
 }

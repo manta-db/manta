@@ -30,10 +30,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lsp_types::{CompletionContext, CompletionItem, CompletionResponse};
 use manta_app::explain::{Plan, parse_plan, run_explain, strip_explain, supports_analyze};
+use manta_app::export::dialog::ExportOrigin;
+use manta_app::form::engine_label;
 use manta_app::history::{
     DRAWER_MIN_PX, EDITOR_MIN_PX, NewRun, Outcome, Source, TabStart, explain_source, share_at,
 };
-use manta_app::query::{QueryRun, completions, run_query, run_text};
+use manta_app::query::{QueryRun, completions, exportable, run_query, run_text};
 use manta_app::query_params::{bind_params, param_names};
 use manta_app::state::now_ms;
 use manta_app::ui::chrome::empty_state;
@@ -52,6 +54,7 @@ use crate::Services;
 use crate::library::Library;
 use crate::run_history::RunHistory;
 use crate::views::data_grid::{self, column_widths};
+use crate::views::export_controller::{ExportController, ExportSource};
 use crate::views::history_drawer::{DrawerEvent, HistoryDrawer};
 use crate::views::plan_panel::{PlanCopied, PlanPanel};
 
@@ -161,6 +164,8 @@ pub struct QueryView {
     error: Option<String>,
     /// Rows of the last read, with their column widths.
     rows: Option<(QueryResult, Vec<Pixels>)>,
+    /// The bound SQL of the read result in `rows` (what Export → All rows runs again).
+    shown_sql: Option<String>,
     /// The last Explain's plan (shown instead of rows), with its copy notice subscription.
     plan: Option<(Entity<PlanPanel>, Subscription)>,
     list_scroll: UniformListScrollHandle,
@@ -188,6 +193,7 @@ pub struct QueryView {
     /// A value field per placeholder name seen so far (kept when a name disappears, so its
     /// value comes back with it).
     param_inputs: HashMap<String, (Entity<InputState>, Subscription)>,
+    export: ExportController<Self>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -267,6 +273,7 @@ impl QueryView {
             status: None,
             error: None,
             rows: None,
+            shown_sql: None,
             plan: None,
             list_scroll: UniformListScrollHandle::new(),
             h_scroll: ScrollHandle::new(),
@@ -284,6 +291,7 @@ impl QueryView {
             name_error: None,
             params: Vec::new(),
             param_inputs: HashMap::new(),
+            export: ExportController::new(|view: &mut Self| &mut view.export, Self::export_source),
             _subscriptions: subscriptions,
         };
         view.sync_params(window, cx);
@@ -332,6 +340,58 @@ impl QueryView {
         cx.notify();
     }
 
+    /// Whether an export is running in this tab.
+    pub fn exporting(&self) -> bool {
+        self.export.running()
+    }
+
+    /// Opens the Export dialog for the result shown.
+    pub fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let source = self.export_source();
+        self.export.open(source, window, cx);
+    }
+
+    /// The bound SQL of the tabular result shown, when the policy still takes it as a read.
+    fn export_sql(&self) -> Option<&str> {
+        let sql = self.shown_sql.as_deref()?;
+        let tabular = self
+            .rows
+            .as_ref()
+            .is_some_and(|(result, _)| !result.columns.is_empty());
+        (tabular && exportable(self.engine, self.access, sql)).then_some(sql)
+    }
+
+    /// What the Export dialog exports: the result shown, and its SQL to run again for All rows.
+    /// `None` while a plan shows or a run is under way.
+    fn export_source(&self) -> Option<ExportSource> {
+        if self.plan.is_some() || self.running.is_some() {
+            return None;
+        }
+        let sql = self.export_sql()?.to_string();
+        let (result, _) = self.rows.as_ref()?;
+        Some(ExportSource {
+            origin: ExportOrigin::Query {
+                sql,
+                shown_rows: result.rows.len(),
+                truncated: result.truncated,
+            },
+            engine: self.engine,
+            subtitle: format!(
+                "{} · {} ({})",
+                self.key.database,
+                self.connection_name,
+                engine_label(self.engine)
+            ),
+            columns: result.columns.clone(),
+            rows: result.rows.clone(),
+            structure: None,
+            manager: self.manager.clone(),
+            connection_id: self.key.connection_id.clone(),
+            database: self.key.database.clone(),
+            runtime: self.runtime.clone(),
+        })
+    }
+
     /// Replaces the table and column names offered by completion.
     pub fn set_names(&mut self, names: Vec<String>) {
         *self.names.borrow_mut() = names;
@@ -371,6 +431,7 @@ impl QueryView {
         self.status = None;
         self.error = None;
         self.rows = None;
+        self.shown_sql = None;
         self.plan = None;
         self.generation
     }
@@ -393,6 +454,7 @@ impl QueryView {
         let manager = self.manager.clone();
         let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
         let (engine, access) = (self.engine, self.access);
+        let shown_sql = sql.clone();
         let job = self.runtime.spawn(async move {
             let driver = manager.driver(&conn).await?;
             run_query(&*driver, engine, access, &db, &sql).await
@@ -409,7 +471,7 @@ impl QueryView {
                     return;
                 }
                 view.running = None;
-                view.finish(result, cx);
+                view.finish(result, shown_sql, cx);
                 cx.notify();
             })
             .ok();
@@ -525,7 +587,8 @@ impl QueryView {
             .update(cx, |history, cx| history.record(run, cx));
     }
 
-    fn finish(&mut self, result: Result<QueryRun, String>, cx: &mut Context<Self>) {
+    /// Shows how the run of `sql` (parameters bound) ended.
+    fn finish(&mut self, result: Result<QueryRun, String>, sql: String, cx: &mut Context<Self>) {
         let explained = self
             .pending_record
             .as_ref()
@@ -552,6 +615,7 @@ impl QueryView {
                     }
                     let widths = column_widths(&run.result);
                     self.rows = Some((run.result, widths));
+                    self.shown_sql = Some(sql);
                     self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 }
             }
@@ -826,6 +890,15 @@ impl QueryView {
             });
         let save = ghost_button("query-save", "Save", Some(IconName::Save))
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.save(window, cx)));
+        let readable = self.export_sql().is_some();
+        let export = ghost_button("query-export", "Export", Some(IconName::Download))
+            .disabled(
+                !readable || self.plan.is_some() || self.running.is_some() || self.exporting(),
+            )
+            .when(!readable && self.running.is_none(), |b| {
+                b.tooltip("Only read results can be exported")
+            })
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_export(window, cx)));
         let history = ghost_button("query-history-toggle", "History", Some(IconName::Clock))
             .tooltip(if cfg!(target_os = "macos") {
                 "History (⌘Y)"
@@ -887,6 +960,7 @@ impl QueryView {
             .child(button)
             .child(explain)
             .child(save)
+            .child(export)
             .child(middle)
             .when_some(status, |d, status| {
                 d.child(div().flex_none().text_color(rgb(p.muted)).child(status))
@@ -935,6 +1009,8 @@ impl Render for QueryView {
         let probe = canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
             .absolute()
             .size_full();
+        let toast = self.export.render_toast(cx);
+        let strip = self.export.render_strip(cx);
         let drawer = self
             .drawer
             .as_ref()
@@ -1014,6 +1090,8 @@ impl Render for QueryView {
                     .child(div().flex_1().min_h_0().child(self.render_results(cx))),
             ),
         };
+        // The toast sits in the results' (or the drawer's) bottom-right corner.
+        let main = main.children(toast);
         div()
             .key_context(QUERY_VIEW)
             .on_action(cx.listener(|this, _: &SaveQuery, window, cx| this.save(window, cx)))
@@ -1054,11 +1132,15 @@ impl Render for QueryView {
                 }),
             )
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(rgb(p.panel))
             .child(self.render_toolbar(cx))
             .children(self.render_params(cx))
             .child(div().flex_1().min_h_0().flex().child(main))
+            // No bottom bar here: the running strip goes under the results.
+            .children(strip)
+            .children(self.export.render_dialog())
     }
 }
