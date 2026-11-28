@@ -10,11 +10,13 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_dialog::{
-    FormTab, Picker, TabMarker, first_error_tab, tab_marker, tabs_for,
+    FormTab, Picker, ResultTone, TabMarker, TestResult, TestState, first_error_tab, tab_marker,
+    tabs_for, test_result,
 };
 use manta_app::form::{
     ConnectionForm, Field, FieldError, FormKind, SshAuth, StoredSecrets, engine_label, form_kind,
@@ -30,6 +32,8 @@ use manta_app::ui::shortcuts::{
 use manta_app::ui::theme_runtime::palette;
 use manta_app::ui::tokens::Palette;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag};
+use manta_drivers::manager::ConnectionManager;
+use manta_drivers::ssh::SshTunnelManager;
 use manta_drivers::store::ConnectionStore;
 use tokio::runtime::Handle;
 
@@ -153,6 +157,40 @@ struct Inputs {
     repo_path: Entity<InputState>,
 }
 
+/// What the dialog saves and tests through.
+pub struct FormServices {
+    pub store: Arc<ConnectionStore>,
+    pub manager: Arc<ConnectionManager>,
+    pub ssh: Arc<SshTunnelManager>,
+    pub runtime: Handle,
+}
+
+impl Inputs {
+    /// Every input of the form.
+    fn all(&self) -> [Entity<InputState>; 18] {
+        [
+            self.name.clone(),
+            self.host.clone(),
+            self.port.clone(),
+            self.username.clone(),
+            self.password.clone(),
+            self.database.clone(),
+            self.file_path.clone(),
+            self.sqlcipher_key.clone(),
+            self.ssh_host.clone(),
+            self.ssh_port.clone(),
+            self.ssh_username.clone(),
+            self.ssh_password.clone(),
+            self.ssh_key_path.clone(),
+            self.ssh_passphrase.clone(),
+            self.tls_ca_cert.clone(),
+            self.tls_client_cert.clone(),
+            self.tls_client_key.clone(),
+            self.repo_path.clone(),
+        ]
+    }
+}
+
 enum SaveError {
     Invalid(Vec<FieldError>),
     Store(String),
@@ -176,7 +214,15 @@ pub struct ConnectionFormView {
     /// `Some` when editing a saved connection.
     editing: Option<Editing>,
     store: Arc<ConnectionStore>,
+    /// Test connection runs through it (never its cache).
+    manager: Arc<ConnectionManager>,
+    /// Trusts an unknown SSH host key from Test's "Trust & retry".
+    ssh: Arc<SshTunnelManager>,
     runtime: Handle,
+    /// Which Test run may still show its result.
+    test: TestState,
+    /// What the last Test showed; cleared by any edit.
+    test_result: Option<TestResult>,
     pub(crate) step: Step,
     /// The step 2 tab shown.
     tab: FormTab,
@@ -205,21 +251,15 @@ fn text_input(
 }
 
 impl ConnectionFormView {
-    pub fn new(
-        store: Arc<ConnectionStore>,
-        runtime: Handle,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(services: FormServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = ConnectionForm::new(EngineKind::Sqlite);
-        Self::with_model(model, None, store, runtime, window, cx)
+        Self::with_model(model, None, services, window, cx)
     }
 
     /// The form for editing `cfg`, prefilled except for its secrets; `stored` says which
     /// secrets are saved for it (their fields show "(unchanged)").
     pub fn edit(
-        store: Arc<ConnectionStore>,
-        runtime: Handle,
+        services: FormServices,
         cfg: ConnectionConfig,
         stored: StoredSecrets,
         window: &mut Window,
@@ -231,17 +271,22 @@ impl ConnectionFormView {
             stored,
             cleared: StoredSecrets::default(),
         };
-        Self::with_model(model, Some(editing), store, runtime, window, cx)
+        Self::with_model(model, Some(editing), services, window, cx)
     }
 
     fn with_model(
         model: ConnectionForm,
         editing: Option<Editing>,
-        store: Arc<ConnectionStore>,
-        runtime: Handle,
+        services: FormServices,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let FormServices {
+            store,
+            manager,
+            ssh,
+            runtime,
+        } = services;
         let stored = editing.as_ref().map(|e| e.stored).unwrap_or_default();
         let mut secret = |which: Secret| {
             let placeholder = if which.is_set(&stored) {
@@ -316,6 +361,15 @@ impl ConnectionFormView {
         } else {
             Step::Picker
         };
+        // Any typed change makes a shown or running Test result stale.
+        let mut subscriptions = vec![search_sub];
+        for input in inputs.all() {
+            subscriptions.push(cx.subscribe_in(&input, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.input_changed(cx);
+                }
+            }));
+        }
         Self {
             model,
             inputs,
@@ -324,12 +378,16 @@ impl ConnectionFormView {
             saving: false,
             editing,
             store,
+            manager,
+            ssh,
             runtime,
+            test: TestState::default(),
+            test_result: None,
             step,
             tab: FormTab::General,
             picker: Picker::default(),
             search,
-            _subscriptions: vec![search_sub],
+            _subscriptions: subscriptions,
         }
     }
 
@@ -369,6 +427,108 @@ impl ConnectionFormView {
         self.tab = FormTab::General;
         self.inputs.name.focus_handle(cx).focus(window, cx);
         cx.notify();
+    }
+
+    /// The form changed: a shown or running Test result no longer applies.
+    fn input_changed(&mut self, cx: &mut Context<Self>) {
+        if self.test.running() || self.test_result.is_some() {
+            self.test.invalidate();
+            self.test_result = None;
+        }
+        cx.notify();
+    }
+
+    /// Test connection: validates like Save, then connects with the current values off the
+    /// UI thread (edit mode: stored secrets merged with the edits) and shows the outcome.
+    fn test_connection(&mut self, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        let form = self.collect(cx);
+        let seq = self.test.start();
+        self.test_result = None;
+        self.status = None;
+        let store = self.store.clone();
+        let editing = self
+            .editing
+            .as_ref()
+            .map(|e| (e.original.clone(), e.cleared));
+        // Reading the client key and the OS keyring both block.
+        let prepare = self.runtime.spawn_blocking(move || match editing {
+            None => form.to_config_and_secrets().map_err(Ok),
+            Some((original, cleared)) => {
+                let (cfg, edits) = form.to_config_and_edits(&original, &cleared).map_err(Ok)?;
+                let secrets = store.merged_secrets(&cfg, &edits).map_err(Err)?;
+                Ok((cfg, secrets))
+            }
+        });
+        let manager = self.manager.clone();
+        let runtime = self.runtime.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = match prepare.await {
+                Ok(Ok((cfg, secrets))) => {
+                    let run = runtime.spawn(async move { manager.test(cfg, secrets).await });
+                    Ok(run.await.unwrap_or_else(|e| {
+                        Err(manta_core::MantaError::Connection(format!(
+                            "test task failed: {e}"
+                        )))
+                    }))
+                }
+                Ok(Err(Ok(errors))) => Err(errors),
+                Ok(Err(Err(e))) => Ok(Err(e)),
+                Err(e) => Ok(Err(manta_core::MantaError::Connection(format!(
+                    "test task failed: {e}"
+                )))),
+            };
+            this.update(cx, |view, cx| {
+                if !view.test.finish(seq) {
+                    return;
+                }
+                match outcome {
+                    Ok(result) => view.test_result = Some(test_result(&result)),
+                    Err(errors) => view.show_errors(errors),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Trust & retry: records the SSH host key Test reported, then tests again.
+    fn trust_and_retry(
+        &mut self,
+        host: String,
+        port: u16,
+        public_key_openssh: String,
+        cx: &mut Context<Self>,
+    ) {
+        let ssh = self.ssh.clone();
+        let job = self
+            .runtime
+            .spawn_blocking(move || ssh.trust_host_key(&host, port, &public_key_openssh));
+        self.test_result = None;
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            this.update(cx, |view, cx| {
+                match result {
+                    Ok(Ok(())) => view.test_connection(cx),
+                    Ok(Err(e)) => {
+                        view.test_result = Some(test_result(&Err(e)));
+                    }
+                    Err(e) => {
+                        view.test_result = Some(TestResult::Line(
+                            ResultTone::Danger,
+                            format!("Could not trust the host key: {e}"),
+                        ));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Shows validation `errors` (none clears them) and switches to the first tab holding one.
@@ -412,7 +572,7 @@ impl ConnectionFormView {
             state.set_value("", window, cx);
             state.set_placeholder(which.placeholder(), window, cx);
         });
-        cx.notify();
+        self.input_changed(cx);
     }
 
     /// The model with the text fields filled from the inputs.
@@ -453,6 +613,8 @@ impl ConnectionFormView {
         }
         self.model.engine = engine;
         self.errors.clear();
+        self.test.invalidate();
+        self.test_result = None;
         cx.notify();
     }
 
@@ -544,6 +706,7 @@ impl ConnectionFormView {
                     Ok(Ok(Some(paths))) => {
                         if let Some(path) = paths.into_iter().next() {
                             apply(view, path, window, cx);
+                            view.input_changed(cx);
                         }
                     }
                     Ok(Err(e)) => view.status = Some(format!("File picker unavailable: {e}")),
@@ -646,7 +809,7 @@ impl ConnectionFormView {
             .child(env_dot(tag, cx))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.model.env_tag = tag;
-                cx.notify();
+                this.input_changed(cx);
             }))
         }))
     }
@@ -759,7 +922,7 @@ impl ConnectionFormView {
                     .label("Connect through an SSH tunnel")
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.model.ssh_enabled = *checked;
-                        cx.notify();
+                        this.input_changed(cx);
                     })),
             )
             .when(enabled, |d| {
@@ -800,7 +963,7 @@ impl ConnectionFormView {
                                 .on_click(cx.listener(
                                     move |this, _: &ClickEvent, _, cx| {
                                         this.model.ssh_auth = auth;
-                                        cx.notify();
+                                        this.input_changed(cx);
                                     },
                                 ))
                             }),
@@ -838,7 +1001,7 @@ impl ConnectionFormView {
                     .label("Encrypt with TLS")
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.model.tls_enabled = *checked;
-                        cx.notify();
+                        this.input_changed(cx);
                     })),
             )
             .when(enabled, |d| {
@@ -862,7 +1025,7 @@ impl ConnectionFormView {
                             .label("Accept invalid server certificates (insecure)")
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 this.model.tls_accept_invalid_certs = *checked;
-                                cx.notify();
+                                this.input_changed(cx);
                             })),
                     )
             })
@@ -910,7 +1073,7 @@ impl ConnectionFormView {
                                     this.inputs
                                         .repo_path
                                         .update(cx, |state, cx| state.set_value("", window, cx));
-                                    cx.notify();
+                                    this.input_changed(cx);
                                 },
                             )),
                         )
@@ -926,7 +1089,7 @@ impl ConnectionFormView {
                         } else {
                             AccessMode::ApprovalRequired
                         };
-                        cx.notify();
+                        this.input_changed(cx);
                     })),
             )
             .child(
@@ -939,7 +1102,7 @@ impl ConnectionFormView {
                         } else {
                             AccessMode::ApprovalRequired
                         };
-                        cx.notify();
+                        this.input_changed(cx);
                     })),
             )
             .when(self.model.shows_prod_warning(), |d| {
@@ -963,6 +1126,70 @@ impl ConnectionFormView {
                         )),
                 )
             })
+    }
+}
+
+impl ConnectionFormView {
+    /// The footer's message: a save or picker failure, else the last Test result.
+    fn render_footer_note(&self, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
+        let note = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_1()
+            .min_w_0()
+            .text_xs();
+        if let Some(status) = self.status.clone() {
+            return note.child(div().truncate().text_color(rgb(p.danger)).child(status));
+        }
+        if self.test.running() {
+            return note.child(div().text_color(rgb(p.muted)).child("Testing…"));
+        }
+        match self.test_result.clone() {
+            None => note,
+            Some(TestResult::Line(tone, text)) => {
+                let color = match tone {
+                    ResultTone::Success => p.success,
+                    ResultTone::Warning => p.warning,
+                    ResultTone::Danger => p.danger,
+                };
+                note.child(
+                    div()
+                        .id("test-result")
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(color))
+                        .tooltip({
+                            let text = text.clone();
+                            move |window, cx| Tooltip::new(text.clone()).build(window, cx)
+                        })
+                        .child(text),
+                )
+            }
+            Some(TestResult::HostKey {
+                host,
+                port,
+                fingerprint,
+                public_key_openssh,
+            }) => note
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(p.warning))
+                        .child(format!(
+                            "Unknown SSH host key {host}:{port} ({fingerprint})"
+                        )),
+                )
+                .child(
+                    ghost_button("trust-host-key", "Trust & retry", None).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            this.trust_and_retry(host.clone(), port, public_key_openssh.clone(), cx)
+                        },
+                    )),
+                ),
+        }
     }
 }
 
@@ -1080,13 +1307,12 @@ impl Render for ConnectionFormView {
                 )
             })
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_xs()
-                    .text_color(rgb(p.danger))
-                    .when_some(self.status.clone(), |d, s| d.child(s)),
+                ghost_button("test-connection", "Test connection", None)
+                    .loading(self.test.running())
+                    .disabled(self.saving)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.test_connection(cx))),
             )
+            .child(self.render_footer_note(cx))
             .child(
                 ghost_button("cancel-connection", "Cancel", None)
                     .disabled(edit_saving)

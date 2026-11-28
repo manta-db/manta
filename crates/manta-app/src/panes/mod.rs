@@ -56,7 +56,7 @@ use crate::views::agent_tab::{AgentStatus, AgentTab, style_terminal};
 use crate::views::approval_drawer::{ApprovalCard, CardMeta, DismissCard};
 use crate::views::command_palette::{self, PaletteState};
 use crate::views::confirm_dialog::{self, DeleteConfirm};
-use crate::views::connection_form::{ConnectionFormView, FormEvent};
+use crate::views::connection_form::{ConnectionFormView, FormEvent, FormServices};
 use crate::views::plus_menu::PlusMenuState;
 use crate::views::query_editor::{
     DraftChanged, LinkedSaved, OpenQueryTab, QuerySeed, QueryStores, QueryView,
@@ -1536,9 +1536,8 @@ impl Shell {
         if self.form.is_some() {
             return;
         }
-        let store = self.services.store.clone();
-        let runtime = self.services.runtime.clone();
-        let form = cx.new(|cx| ConnectionFormView::new(store, runtime, window, cx));
+        let services = self.form_services();
+        let form = cx.new(|cx| ConnectionFormView::new(services, window, cx));
         self.show_form(form, window, cx);
     }
 
@@ -1587,12 +1586,11 @@ impl Shell {
                 if shell.form.is_some() {
                     return;
                 }
-                let store = shell.services.store.clone();
-                let runtime = shell.services.runtime.clone();
+                let services = shell.form_services();
                 // Without the flags, empty secret fields still keep the stored values.
                 let flags = stored.as_ref().copied().unwrap_or_default();
                 let form = cx.new(|cx| {
-                    let mut form = ConnectionFormView::edit(store, runtime, cfg, flags, window, cx);
+                    let mut form = ConnectionFormView::edit(services, cfg, flags, window, cx);
                     if stored.is_err() {
                         // The error text is not shown: it could quote a stored value.
                         form.set_status("Could not read the stored secrets.".into(), cx);
@@ -1604,6 +1602,16 @@ impl Shell {
             .ok();
         })
         .detach();
+    }
+
+    /// What the connection dialog saves and tests through.
+    fn form_services(&self) -> FormServices {
+        FormServices {
+            store: self.services.store.clone(),
+            manager: self.services.manager.clone(),
+            ssh: self.services.ssh.clone(),
+            runtime: self.services.runtime.clone(),
+        }
     }
 
     /// Shows `form` as a modal dialog over the window and handles what it emits.
