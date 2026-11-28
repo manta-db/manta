@@ -40,8 +40,7 @@ fn plus_menu_entries_order_and_shortcuts() {
     assert_eq!(
         entries[3].action,
         PlusAction::LaunchAgent {
-            kind: AgentKind::ClaudeCode,
-            split: false
+            kind: AgentKind::ClaudeCode
         }
     );
     assert_eq!(entries[5].action, PlusAction::CustomCommand);

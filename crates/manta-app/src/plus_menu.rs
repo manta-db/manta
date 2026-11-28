@@ -9,10 +9,9 @@ pub enum PlusAction {
     NewQuery,
     OpenTable,
     Approvals,
-    /// `split` opens the agent in a pane right of the active tab instead of a new tab.
+    /// Opens the agent as a tab of the group whose "+" was used.
     LaunchAgent {
         kind: AgentKind,
-        split: bool,
     },
     /// Asks for a command line, then launches it like an agent.
     CustomCommand,
@@ -67,7 +66,7 @@ pub fn plus_menu_entries(detected: &[(AgentKind, bool)]) -> Vec<PlusEntry> {
             action: if kind == AgentKind::Custom {
                 PlusAction::CustomCommand
             } else {
-                PlusAction::LaunchAgent { kind, split: false }
+                PlusAction::LaunchAgent { kind }
             },
             enabled: installed,
             disabled_hint: (!installed).then_some("not found"),

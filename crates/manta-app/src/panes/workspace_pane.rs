@@ -1,5 +1,5 @@
-//! Center pane: the active worktree's tab strip with the "+" menu (new query, approvals,
-//! agents), and its panes laid out by the split tree. Agent tabs host a terminal, Table and
+//! Center pane: the active worktree's panes laid out by the split tree, each a tab group with
+//! its own tab strip and "+" menu (new query, approvals, agents). Agent tabs host a terminal, Table and
 //! Schema tabs a [`TableView`](crate::views::tabular_grid::TableView), Query tabs a
 //! [`QueryView`](crate::views::query_editor::QueryView), Result tabs a
 //! [`ResultGrid`](crate::views::result_grid::ResultGrid).
@@ -12,7 +12,8 @@ use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::state::{
-    SplitAxis, SplitNode, TabId, TabKind, TabState, WorktreeState, drawer_empty_text, waiting_count,
+    GroupId, SplitAxis, SplitNode, TabGroup, TabId, TabKind, TabState, WorktreeState,
+    drawer_empty_text, waiting_count,
 };
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::empty_state;
@@ -122,27 +123,34 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
             toggle_history,
         )
     });
-    pane.child(tab_strip(shell, key, worktree, cx))
-        .when_some(shell.agent_error.clone(), |d, err| {
-            d.child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(rgb(p.border))
-                    .text_xs()
-                    .text_color(rgb(p.danger))
-                    .child(err),
-            )
-        })
-        .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .child(div().flex_1().min_w_0().h_full().child(body))
-                .children(drawer),
+    // A worktree without tabs has no pane; a bare strip keeps its "+" menu reachable.
+    pane.when(worktree.tabs.is_empty(), |d| {
+        d.child(
+            strip_frame(cx)
+                .child(div().flex_1())
+                .child(plus_slot(shell, None, cx)),
         )
+    })
+    .when_some(shell.agent_error.clone(), |d, err| {
+        d.child(
+            div()
+                .px_3()
+                .py_1()
+                .border_b_1()
+                .border_color(rgb(p.border))
+                .text_xs()
+                .text_color(rgb(p.danger))
+                .child(err),
+        )
+    })
+    .child(
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .child(div().flex_1().min_w_0().h_full().child(body))
+            .children(drawer),
+    )
 }
 
 fn tab_label(shell: &Shell, tab: &TabState) -> String {
@@ -178,113 +186,143 @@ fn agent_running(shell: &Shell, tab: &TabState) -> bool {
     }
 }
 
-/// Icon + title tabs (close × on hover or when active; active = `panel` fill with a 2px
-/// accent underline), then the "+" menu.
-fn tab_strip(
-    shell: &Shell,
-    key: &WorktreeKey,
-    worktree: &WorktreeState,
-    cx: &mut Context<Shell>,
-) -> Div {
+/// The strip's background row (34px tall, like a tab).
+fn strip_frame(cx: &mut Context<Shell>) -> Div {
     let p = palette(cx);
-    let tabs = worktree.tabs.iter().map(|tab| {
-        let active = worktree.active_tab == Some(tab.id);
-        let (activate_key, close_key, id) = (key.clone(), key.clone(), tab.id);
-        let group = SharedString::from(format!("tab-{}", tab.id.0));
-        div()
-            .id(group.clone())
-            .group(group.clone())
-            .relative()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_1p5()
-            .h(px(34.))
-            .pl_3()
-            .pr_1p5()
-            .border_r_1()
-            .border_color(rgb(p.border))
-            .text_sm()
-            .cursor_pointer()
-            .text_color(rgb(if active { p.text } else { p.muted }))
-            .when(active, |d| {
-                d.bg(rgb(p.panel)).child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .h(px(2.))
-                        .bg(rgb(p.accent)),
-                )
-            })
-            .when(!active, |d| d.hover(|s| s.bg(rgb(p.hover))))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.activate_tab(&activate_key, id, window, cx);
-            }))
-            .child(Icon::new(tab_icon(shell, tab)).size_3p5().flex_none())
-            .child(
-                div()
-                    .max_w(px(260.))
-                    .truncate()
-                    .child(tab_label(shell, tab)),
-            )
-            .when(agent_running(shell, tab), |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .size(px(6.))
-                        .rounded_full()
-                        .bg(rgb(p.success)),
-                )
-            })
-            .child(
-                div()
-                    .flex_none()
-                    .when(!active, |d| {
-                        d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.))
-                    })
-                    .child(
-                        icon_button(
-                            SharedString::from(format!("close-tab-{}", tab.id.0)),
-                            IconName::Close,
-                            "Close tab",
-                        )
-                        .xsmall()
-                        .on_click(cx.listener(
-                            move |this, _: &ClickEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.request_close_tab(&close_key, id, window, cx);
-                            },
-                        )),
-                    ),
-            )
-    });
     div()
         .flex()
         .flex_none()
         .items_center()
+        .h(px(34.))
         .bg(rgb(p.tabbar))
         .border_b_1()
         .border_color(rgb(p.border))
+}
+
+/// The "+" menu of `group`'s strip.
+fn plus_slot(shell: &Shell, group: Option<GroupId>, cx: &mut Context<Shell>) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(34.))
+        .px_1p5()
+        .child(plus_menu(shell, &shell.plus_menu, group, cx))
+}
+
+/// `group`'s strip: icon + title tabs, then its "+" menu. The shown tab has the `panel` fill
+/// and a 2px underline — `accent` in the focused group, grey elsewhere; × shows on the shown
+/// tab and on hover. A press on the strip's empty space focuses the group.
+fn tab_strip(
+    shell: &Shell,
+    key: &WorktreeKey,
+    worktree: &WorktreeState,
+    group: &TabGroup,
+    cx: &mut Context<Shell>,
+) -> Div {
+    let p = palette(cx);
+    let tabs = group
+        .tabs
+        .iter()
+        .filter_map(|id| {
+            let tab = worktree.tabs.iter().find(|t| t.id == *id)?;
+            let shown = group.active == tab.id;
+            let focused = worktree.active_tab == Some(tab.id);
+            let (activate_key, close_key, id) = (key.clone(), key.clone(), tab.id);
+            let name = SharedString::from(format!("tab-{}", tab.id.0));
+            Some(
+                div()
+                    .id(name.clone())
+                    .group(name.clone())
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1p5()
+                    .h(px(34.))
+                    .pl_3()
+                    .pr_1p5()
+                    .border_r_1()
+                    .border_color(rgb(p.border))
+                    .text_sm()
+                    .cursor_pointer()
+                    .text_color(rgb(if shown { p.text } else { p.muted }))
+                    .when(shown, |d| {
+                        d.bg(rgb(p.panel)).child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .h(px(2.))
+                                .when(focused, |d| d.bg(rgb(p.accent)))
+                                // Grey: `muted` at half strength over the `panel` fill.
+                                .when(!focused, |d| d.bg(rgb(p.muted)).opacity(0.5)),
+                        )
+                    })
+                    .when(!shown, |d| d.hover(|s| s.bg(rgb(p.hover))))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.activate_tab(&activate_key, id, window, cx);
+                    }))
+                    .child(Icon::new(tab_icon(shell, tab)).size_3p5().flex_none())
+                    .child(
+                        div()
+                            .max_w(px(260.))
+                            .truncate()
+                            .child(tab_label(shell, tab)),
+                    )
+                    .when(agent_running(shell, tab), |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(rgb(p.success)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .when(!shown, |d| {
+                                d.opacity(0.).group_hover(name.clone(), |s| s.opacity(1.))
+                            })
+                            .child(
+                                icon_button(
+                                    SharedString::from(format!("close-tab-{}", tab.id.0)),
+                                    IconName::Close,
+                                    "Close tab",
+                                )
+                                .xsmall()
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        this.request_close_tab(&close_key, id, window, cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+        })
+        .collect::<Vec<_>>();
+    let (focus_key, group_id) = (key.clone(), group.id);
+    strip_frame(cx)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                if this.state.worktree_mut(&focus_key).focus_group(group_id) {
+                    cx.notify();
+                }
+            }),
+        )
         .child(
             div()
-                .id("tab-strip")
+                .id(SharedString::from(format!("tab-strip-{}", group.id.0)))
                 .flex()
                 .min_w_0()
                 .overflow_x_scroll()
                 .children(tabs),
         )
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                // Same height as a tab, so the strip does not shrink when no tab is open.
-                .h(px(34.))
-                .px_1p5()
-                .child(plus_menu(shell, &shell.plus_menu, cx)),
-        )
+        .child(plus_slot(shell, Some(group.id), cx))
         .child(div().flex_1())
 }
 
@@ -297,7 +335,18 @@ fn layout(
     cx: &mut Context<Shell>,
 ) -> AnyElement {
     match node {
-        SplitNode::Leaf(group) => pane(shell, key, worktree, group.active, cx),
+        SplitNode::Leaf(group) => div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(tab_strip(shell, key, worktree, group, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(pane(shell, key, worktree, group.active, cx)),
+            )
+            .into_any_element(),
         SplitNode::Split { axis, children, .. } => div()
             .size_full()
             .flex()
@@ -369,7 +418,6 @@ fn pane(
             None => empty_state(p, "Loading…").into_any_element(),
         },
     };
-    let active = worktree.active_tab == Some(id) && worktree.groups().len() > 1;
     let target = key.clone();
     // A press anywhere in an agent's pane (status strip, docked card body, border) that no
     // focusable child takes keeps the keys going to its terminal.
@@ -382,8 +430,6 @@ fn pane(
     };
     div()
         .size_full()
-        .border_1()
-        .border_color(rgb(if active { p.selected } else { p.panel }))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _: &MouseDownEvent, _, cx| {

@@ -28,7 +28,7 @@ use manta_app::plus_menu::{
 };
 use manta_app::query::completion_names;
 use manta_app::query_library::QueryLibrary;
-use manta_app::state::{TabId, TabKind, WorkspaceState, notification_body, now_ms};
+use manta_app::state::{GroupId, TabId, TabKind, WorkspaceState, notification_body, now_ms};
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::env_label;
 use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, PaletteTarget};
@@ -680,14 +680,24 @@ impl Shell {
         cx.notify();
     }
 
-    /// Opens or closes the "+" menu; opening re-detects the agents and clears the search.
+    /// Opens or closes `group`'s "+" menu; opening first focuses that group (so whatever the
+    /// menu opens lands there), re-detects the agents and clears the search.
     pub(crate) fn set_plus_menu_open(
         &mut self,
+        group: Option<GroupId>,
         open: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Another pane's menu closing late must not close the one just opened.
+        if !open && self.plus_menu.group != group {
+            return;
+        }
         if open {
+            self.plus_menu.group = group;
+            if let (Some(group), Some(key)) = (group, self.state.active_worktree_key().cloned()) {
+                self.state.worktree_mut(&key).focus_group(group);
+            }
             self.plus_menu.detected = self
                 .services
                 .agents
@@ -716,28 +726,23 @@ impl Shell {
             PlusAction::NewQuery => self.open_query(cx),
             PlusAction::OpenTable => self.open_palette(Some(PaletteKind::Table), window, cx),
             PlusAction::Approvals => self.toggle_approvals(cx),
-            PlusAction::LaunchAgent { kind, split } => self.launch_agent(kind, split, window, cx),
-            PlusAction::CustomCommand => self.launch_agent(AgentKind::Custom, false, window, cx),
+            PlusAction::LaunchAgent { kind } => self.launch_agent(kind, window, cx),
+            PlusAction::CustomCommand => self.launch_agent(AgentKind::Custom, window, cx),
         }
         cx.notify();
     }
 
     /// Issues a scoped token and builds the launch spec on the tokio runtime, then spawns the
-    /// PTY and opens the agent tab in the worktree that was active when the user asked;
-    /// `split` puts it right of the active tab instead of in a new tab.
-    fn launch_agent(
-        &mut self,
-        kind: AgentKind,
-        split: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// PTY and opens the agent tab in the worktree and group that were active when the user
+    /// asked.
+    fn launch_agent(&mut self, kind: AgentKind, window: &mut Window, cx: &mut Context<Self>) {
         self.plus_menu.open = false;
         self.agent_error = None;
         cx.notify();
         let Some(key) = self.state.active_worktree_key().cloned() else {
             return;
         };
+        let target = self.state.worktree(&key).and_then(|wt| wt.active_group());
         let Some(conn) = self.connection(&key.connection_id).cloned() else {
             return;
         };
@@ -769,7 +774,7 @@ impl Shell {
                 return;
             };
             this.update_in(cx, |shell, window, cx| {
-                shell.open_agent_tab(key, request, launched, split, window, cx);
+                shell.open_agent_tab(key, target, request, launched, window, cx);
             })
             .ok();
         })
@@ -779,9 +784,9 @@ impl Shell {
     fn open_agent_tab(
         &mut self,
         key: WorktreeKey,
+        target: Option<GroupId>,
         request: AgentLaunchRequest,
         launched: manta_core::Result<(AgentLaunchSpec, String)>,
-        _split: bool, // Removed with the "+" menu's split choice (Task 4).
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -820,7 +825,11 @@ impl Shell {
         let kind = TabKind::Agent {
             agent_session_id: session_id.clone(),
         };
-        let tab = self.state.worktree_mut(&key).open_tab(kind);
+        let worktree = self.state.worktree_mut(&key);
+        let tab = match target {
+            Some(group) => worktree.open_tab_in(group, kind),
+            None => worktree.open_tab(kind),
+        };
         // A terminal never takes keys from under the confirm dialog.
         if self.state.active_worktree_key() == Some(&key)
             && self.delete_confirm.is_none()
@@ -1382,7 +1391,7 @@ impl Shell {
         match action {
             AppAction::NewQuery => self.open_query(cx),
             AppAction::NewConnection => self.open_form(window, cx),
-            AppAction::LaunchAgent(kind) => self.launch_agent(kind, false, window, cx),
+            AppAction::LaunchAgent(kind) => self.launch_agent(kind, window, cx),
             AppAction::OpenApprovals => self.toggle_approvals(cx),
             AppAction::Reconnect => {
                 if let Some(id) = self.state.selected_connection().map(str::to_string) {
@@ -1629,7 +1638,7 @@ impl Shell {
         if self.palette.open {
             self.close_palette(window, cx);
         } else if self.plus_menu.open {
-            self.set_plus_menu_open(false, window, cx);
+            self.set_plus_menu_open(self.plus_menu.group, false, window, cx);
         } else {
             cx.propagate();
         }

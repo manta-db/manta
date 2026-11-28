@@ -1,7 +1,8 @@
-//! The tab strip's "+" menu (Orca style): a search field, then New Query / Open Table… /
-//! Approvals with their shortcut labels, a separator, and the agents. Each agent opens a
-//! submenu ("Open as tab" / "Split right"); "Custom command" adds the command line.
-//! ↑/↓ move a highlight over the enabled entries and Enter runs it (an agent opens as a tab).
+//! A tab strip's "+" menu (Orca style): a search field, then New Query / Open Table… /
+//! Approvals with their shortcut labels, a separator, and the agents. Choosing an agent opens
+//! it as a tab; "Custom command" opens a submenu asking for the command line first.
+//! ↑/↓ move a highlight over the enabled entries and Enter runs it. Every pane has its own
+//! "+"; one menu state is shared and records which pane's menu is open.
 //! Entries and filtering come from [`manta_app::plus_menu`].
 
 use gpui_kit::assets::IconName;
@@ -12,6 +13,7 @@ use gpui_kit::component::{Icon, Selectable, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::plus_menu::{PlusAction, PlusEntry};
+use manta_app::state::GroupId;
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::components::{icon_button, kbd};
 use manta_app::ui::shortcuts::{ConfirmSelection, PLUS_MENU, SelectNext, SelectPrev};
@@ -23,6 +25,8 @@ use crate::panes::Shell;
 /// Open state, inputs and agent detection of the "+" menu; owned by the shell.
 pub struct PlusMenuState {
     pub open: bool,
+    /// The group whose "+" opened the menu (`None`: the strip of a worktree without tabs).
+    pub group: Option<GroupId>,
     /// Filters the entries by label.
     pub search: Entity<InputState>,
     /// "Custom command" text, split on whitespace (no quoting).
@@ -37,6 +41,7 @@ impl PlusMenuState {
     pub fn new(window: &mut Window, cx: &mut App) -> Self {
         Self {
             open: false,
+            group: None,
             search: cx.new(|cx| InputState::new(window, cx).placeholder("Search…")),
             custom: cx.new(|cx| InputState::new(window, cx).placeholder("aider --model sonnet")),
             detected: Vec::new(),
@@ -136,7 +141,18 @@ fn separator(cx: &App) -> Div {
 }
 
 /// The "+" button and its menu.
-pub fn plus_menu(shell: &Shell, menu: &PlusMenuState, cx: &mut Context<Shell>) -> Popover {
+/// The "+" menu of `group`'s strip (`None`: a worktree without tabs).
+pub fn plus_menu(
+    shell: &Shell,
+    menu: &PlusMenuState,
+    group: Option<GroupId>,
+    cx: &mut Context<Shell>,
+) -> Popover {
+    let open = menu.open && menu.group == group;
+    let id = SharedString::from(match group {
+        Some(g) => format!("plus-menu-{}", g.0),
+        None => "plus-menu".into(),
+    });
     let weak = cx.entity().downgrade();
     let entries = shell.plus_entries(cx);
     let highlight = entries
@@ -167,15 +183,17 @@ pub fn plus_menu(shell: &Shell, menu: &PlusMenuState, cx: &mut Context<Shell>) -
             })
             .collect()
     };
-    Popover::new("plus-menu")
+    Popover::new(id.clone())
         .anchor(Anchor::TopLeft)
-        .open(menu.open)
+        .open(open)
         .track_focus(&menu.search.focus_handle(cx))
         .on_open_change(move |open, window, cx| {
-            weak.update(cx, |shell, cx| shell.set_plus_menu_open(*open, window, cx))
-                .ok();
+            weak.update(cx, |shell, cx| {
+                shell.set_plus_menu_open(group, *open, window, cx)
+            })
+            .ok();
         })
-        .trigger(icon_button("plus-menu", IconName::Plus, "New tab…").selected(menu.open))
+        .trigger(icon_button(id, IconName::Plus, "New tab…").selected(open))
         .p_1p5()
         .child(
             div()
@@ -220,12 +238,7 @@ fn entry_row(
         cx,
     );
     match entry.action {
-        PlusAction::LaunchAgent { kind, .. } if entry.enabled => {
-            agent_submenu(entry.label, kind, row, None, cx).into_any_element()
-        }
-        PlusAction::CustomCommand => {
-            agent_submenu(entry.label, AgentKind::Custom, row, Some(menu), cx).into_any_element()
-        }
+        PlusAction::CustomCommand => custom_submenu(entry.label, row, menu, cx).into_any_element(),
         action => {
             let hint = entry.disabled_hint.filter(|_| !entry.enabled);
             row.base
@@ -247,13 +260,12 @@ fn entry_row(
     }
 }
 
-/// An agent row with a chevron; clicking it opens "Open as tab" / "Split right" to its
-/// right. The custom command (`custom = Some`) also asks for the command line there.
-fn agent_submenu(
+/// The custom command row with a chevron; it opens the command line input and an
+/// "Open as tab" button to its right.
+fn custom_submenu(
     label: &'static str,
-    kind: AgentKind,
     row: MenuRow,
-    custom: Option<&PlusMenuState>,
+    menu: &PlusMenuState,
     cx: &mut Context<Shell>,
 ) -> Popover {
     let p = palette(cx);
@@ -266,38 +278,30 @@ fn agent_submenu(
         ),
         selected: row.selected,
     };
-    let choice = |split: bool| {
-        let (id, icon, text) = if split {
-            ("split", IconName::Columns2, "Split right")
-        } else {
-            ("tab", IconName::SquarePlus, "Open as tab")
-        };
-        let id = SharedString::from(format!("plus-sub-{label}-{id}"));
-        menu_row(id, icon, text, true, false, cx)
-            .base
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.run_plus_action(PlusAction::LaunchAgent { kind, split }, window, cx);
-            }))
-    };
-    let (as_tab, split) = (choice(false), choice(true));
-    let popover = Popover::new(SharedString::from(format!("plus-sub-{label}")))
+    let as_tab = menu_row(
+        SharedString::from(format!("plus-sub-{label}-tab")),
+        IconName::SquarePlus,
+        "Open as tab",
+        true,
+        false,
+        cx,
+    )
+    .base
+    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+        this.run_plus_action(PlusAction::CustomCommand, window, cx);
+    }));
+    Popover::new(SharedString::from(format!("plus-sub-{label}")))
         .anchor(Anchor::LeftCenter)
         .offset(px(6.))
         .trigger(trigger)
-        .p_1p5();
-    let popover = match custom {
-        Some(menu) => popover.track_focus(&menu.custom.focus_handle(cx)),
-        None => popover,
-    };
-    popover.child(
-        div()
-            .w(px(SUBMENU_WIDTH))
-            .flex()
-            .flex_col()
-            .when_some(custom, |d, menu| {
-                d.child(div().pb_1p5().child(Input::new(&menu.custom).small()))
-            })
-            .child(as_tab)
-            .child(split),
-    )
+        .p_1p5()
+        .track_focus(&menu.custom.focus_handle(cx))
+        .child(
+            div()
+                .w(px(SUBMENU_WIDTH))
+                .flex()
+                .flex_col()
+                .child(div().pb_1p5().child(Input::new(&menu.custom).small()))
+                .child(as_tab),
+        )
 }
