@@ -4613,11 +4613,13 @@ dependencies = [
  "manta-drivers",
  "manta-terminal",
  "notify-rust",
+ "percent-encoding",
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "url",
  "uuid",
 ]
 

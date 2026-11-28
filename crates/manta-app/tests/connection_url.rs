@@ -1,0 +1,130 @@
+use manta_app::connection_url::{UrlError, UrlFill, parse_connection_url};
+use manta_app::form::ConnectionForm;
+use manta_core::connection::EngineKind;
+
+fn ok(text: &str) -> UrlFill {
+    match parse_connection_url(text) {
+        Ok(fill) => fill,
+        Err(e) => panic!("{text}: {e}"),
+    }
+}
+
+fn err(text: &str) -> UrlError {
+    match parse_connection_url(text) {
+        Ok(_) => panic!("{text} parsed"),
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn postgres_url_fills_all() {
+    let f = ok("postgres://harry:pw@db.internal:6543/analytics?sslmode=require");
+    assert_eq!(f.engine, EngineKind::Postgres);
+    assert_eq!(f.host.as_deref(), Some("db.internal"));
+    assert_eq!(f.port, Some(6543));
+    assert_eq!(f.username.as_deref(), Some("harry"));
+    assert_eq!(f.password.as_deref(), Some("pw"));
+    assert_eq!(f.database.as_deref(), Some("analytics"));
+    assert!(f.tls);
+}
+
+#[test]
+fn schemes_map_to_engines() {
+    assert_eq!(ok("postgresql://h").engine, EngineKind::Postgres);
+    assert_eq!(ok("mysql://h").engine, EngineKind::MySql);
+    assert_eq!(ok("mariadb://h").engine, EngineKind::MariaDb);
+    assert_eq!(ok("MYSQL://h").engine, EngineKind::MySql);
+    assert!(ok("mysql://h?ssl=TRUE").tls);
+    assert!(ok("postgres://h?sslmode=verify-full").tls);
+    assert!(!ok("postgres://h?sslmode=disable").tls);
+}
+
+#[test]
+fn trims_and_decodes() {
+    let f = ok("  postgres://u%40x:p%3Aw@h/db%20x\n");
+    assert_eq!(f.username.as_deref(), Some("u@x"));
+    assert_eq!(f.password.as_deref(), Some("p:w"));
+    assert_eq!(f.database.as_deref(), Some("db x"));
+}
+
+#[test]
+fn ipv6_host_loses_brackets() {
+    assert_eq!(ok("postgres://[::1]:5432/x").host.as_deref(), Some("::1"));
+}
+
+#[test]
+fn missing_parts_are_none() {
+    let f = ok("postgres://h");
+    assert_eq!(f.host.as_deref(), Some("h"));
+    assert_eq!(f.port, None);
+    assert_eq!(f.username, None);
+    assert_eq!(f.password, None);
+    assert_eq!(f.database, None);
+    assert!(!f.tls);
+}
+
+#[test]
+fn sqlite_paths() {
+    let f = ok("sqlite:///abs/a.db");
+    assert_eq!(f.engine, EngineKind::Sqlite);
+    assert_eq!(f.file_path.as_deref(), Some("/abs/a.db"));
+    assert_eq!(ok("sqlite:rel.db").file_path.as_deref(), Some("rel.db"));
+    assert_eq!(
+        ok("file:/x/y.db?mode=ro").file_path.as_deref(),
+        Some("/x/y.db")
+    );
+    assert_eq!(err("sqlite://"), UrlError::MissingPath);
+}
+
+#[test]
+fn bad_input_errors() {
+    assert_eq!(err("hello"), UrlError::NotAUrl);
+    assert_eq!(err(""), UrlError::NotAUrl);
+    assert_eq!(err("mongodb://h"), UrlError::Unsupported("mongodb".into()));
+    assert_eq!(err("postgres://h:99999/x"), UrlError::BadPort);
+    assert_eq!(err("postgres://h:0/x"), UrlError::BadPort);
+}
+
+#[test]
+fn error_texts() {
+    assert_eq!(
+        UrlError::Unsupported("mongodb".into()).to_string(),
+        "“mongodb” URLs are not supported — PostgreSQL, MySQL, MariaDB and SQLite URLs are supported"
+    );
+    assert_eq!(UrlError::BadPort.to_string(), "Port must be 1-65535");
+}
+
+#[test]
+fn errors_never_echo_password() {
+    for text in ["postgres://u:s3cret@h:99999/x", "redis://u:s3cret@h"] {
+        assert!(!err(text).to_string().contains("s3cret"), "{text}");
+    }
+}
+
+#[test]
+fn apply_url_merges() {
+    let mut form = ConnectionForm::new(EngineKind::Postgres);
+    form.name = "keep".into();
+    form.password = "typed".into();
+    form.ssh_enabled = true;
+    form.tls_enabled = true;
+    form.apply_url(&ok("mysql://u@h"));
+    assert_eq!(form.engine, EngineKind::MySql);
+    assert_eq!(form.port, "3306");
+    assert_eq!(form.username, "u");
+    assert_eq!(form.host, "h");
+    assert_eq!(form.name, "keep");
+    assert_eq!(form.password, "typed");
+    assert!(form.ssh_enabled);
+    assert!(form.tls_enabled);
+}
+
+#[test]
+fn apply_url_sets_given_port_and_file() {
+    let mut form = ConnectionForm::new(EngineKind::Postgres);
+    form.apply_url(&ok("postgres://h:6543"));
+    assert_eq!(form.port, "6543");
+    form.apply_url(&ok("sqlite:///tmp/x.db"));
+    assert_eq!(form.engine, EngineKind::Sqlite);
+    assert_eq!(form.file_path, "/tmp/x.db");
+}

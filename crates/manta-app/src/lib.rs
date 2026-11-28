@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod connection_dialog;
 pub mod connection_edit;
+pub mod connection_url;
 pub mod explain;
 pub mod explorer;
 pub mod form;
