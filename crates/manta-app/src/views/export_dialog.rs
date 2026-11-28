@@ -1,0 +1,584 @@
+//! The Export dialog: Format, Rows, the format's Options, a live Preview of the first rows,
+//! and Cancel / Export…. Choices live in the GPUI-free [`ExportDialogModel`]; format and
+//! options are saved to `ui.json` on every change. The owning tab shows it over its body and
+//! acts on [`ExportDialogEvent`].
+//!
+//! Keyboard: focus starts on the Format control, Tab follows the visual order and stays in
+//! the dialog, Enter exports (except in the table-name field), Esc cancels.
+
+use gpui_kit::assets::IconName;
+use gpui_kit::base::FocusTrapElement as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::radio::Radio;
+use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use manta_app::export::dialog::{ExportDialogModel, ExportOrigin, RowsChoice, thousands};
+use manta_app::export::writer::preview;
+use manta_app::export::{Delimiter, ExportFormat, ExportSettings};
+use manta_app::ui::components::{composite, ghost_button, kbd, primary_button};
+use manta_app::ui::shortcuts::{
+    CloseOverlay, NewQuery, OpenApprovals, OpenPalette, OpenTable, ToggleConnections,
+    ToggleWorktree,
+};
+use manta_app::ui::theme_runtime::{mono_font, palette, save_ui_prefs};
+use manta_app::ui::tokens::Palette;
+use manta_core::driver::{ColumnInfo, Value};
+
+const WIDTH: f32 = 500.;
+const LABEL_WIDTH: f32 = 96.;
+/// Rows shown in the preview (the writer's `preview` takes at most this many).
+const PREVIEW_ROWS: usize = 3;
+
+pub enum ExportDialogEvent {
+    Confirmed(ExportDialogModel),
+    Cancelled,
+}
+
+impl EventEmitter<ExportDialogEvent> for ExportDialog {}
+
+pub struct ExportDialog {
+    model: ExportDialogModel,
+    /// `<qualified object> · <connection> (<engine>)`.
+    subtitle: String,
+    columns: Vec<ColumnInfo>,
+    /// The first loaded rows, for the preview.
+    sample: Vec<Vec<Value>>,
+    /// CREATE TABLE text for the preview, when the tab has it.
+    ddl: Option<String>,
+    /// The dialog panel; it traps Tab.
+    focus: FocusHandle,
+    /// One per format button; the selected one takes focus when the dialog opens.
+    format_focus: [FocusHandle; 3],
+    table_input: Entity<InputState>,
+    _subscriptions: Vec<Subscription>,
+}
+
+const FORMATS: [(ExportFormat, &str); 3] = [
+    (ExportFormat::Csv, "CSV"),
+    (ExportFormat::Json, "JSON"),
+    (ExportFormat::SqlInsert, "SQL INSERT"),
+];
+
+impl ExportDialog {
+    pub fn new(
+        model: ExportDialogModel,
+        subtitle: String,
+        columns: Vec<ColumnInfo>,
+        rows: &[Vec<Value>],
+        ddl: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let table_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("schema.table")
+                .default_value(model.sql_table.clone())
+        });
+        let subscriptions = vec![cx.subscribe(
+            &table_input,
+            |this: &mut Self, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.model.sql_table = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        )];
+        Self {
+            model,
+            subtitle,
+            columns,
+            sample: rows.iter().take(PREVIEW_ROWS).cloned().collect(),
+            ddl,
+            focus: cx.focus_handle(),
+            format_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
+            table_input,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Where focus starts: the selected format.
+    pub fn first_focus(&self) -> FocusHandle {
+        let i = FORMATS
+            .iter()
+            .position(|(f, _)| *f == self.model.settings.format)
+            .unwrap_or(0);
+        self.format_focus[i].clone()
+    }
+
+    fn set_settings(&mut self, change: impl FnOnce(&mut ExportSettings), cx: &mut Context<Self>) {
+        change(&mut self.model.settings);
+        let settings = self.model.settings;
+        save_ui_prefs(cx, |p| p.export = settings);
+        cx.notify();
+    }
+
+    fn confirm(&mut self, cx: &mut Context<Self>) {
+        if self.model.can_export().is_ok() {
+            cx.emit(ExportDialogEvent::Confirmed(self.model.clone()));
+        }
+    }
+
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        cx.emit(ExportDialogEvent::Cancelled);
+    }
+
+    /// Rows the export will write, when known (for `… N more rows`).
+    fn rows_to_write(&self) -> Option<u64> {
+        match (&self.model.origin, self.model.rows) {
+            (ExportOrigin::Table { page_rows, .. }, RowsChoice::Loaded) => Some(*page_rows as u64),
+            (ExportOrigin::Table { total, .. }, RowsChoice::All) => *total,
+            (ExportOrigin::Query { shown_rows, .. }, RowsChoice::Loaded) => {
+                Some(*shown_rows as u64)
+            }
+            (
+                ExportOrigin::Query {
+                    shown_rows,
+                    truncated,
+                    ..
+                },
+                RowsChoice::All,
+            ) => (!truncated).then_some(*shown_rows as u64),
+        }
+    }
+
+    /// A joined row of choices; the selected one is highlighted.
+    fn segmented<T: Copy + PartialEq + 'static>(
+        &self,
+        id: &'static str,
+        choices: &[(T, &'static str)],
+        current: T,
+        set: fn(&mut ExportSettings, T),
+        focus: Option<&[FocusHandle; 3]>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = palette(cx);
+        div()
+            .flex()
+            .flex_none()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(rgb(p.border))
+            .overflow_hidden()
+            .children(choices.iter().enumerate().map(|(i, &(value, label))| {
+                Button::new((id, i))
+                    .label(label)
+                    .small()
+                    .ghost()
+                    .selected(value == current)
+                    .when_some(focus.map(|f| &f[i]), |b, handle| b.track_focus(handle))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.set_settings(|s| set(s, value), cx)
+                    }))
+            }))
+    }
+
+    fn check(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        checked: bool,
+        set: fn(&mut ExportSettings, bool),
+        cx: &mut Context<Self>,
+    ) -> Checkbox {
+        Checkbox::new(id)
+            .label(label)
+            .checked(checked)
+            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                let checked = *checked;
+                this.set_settings(|s| set(s, checked), cx)
+            }))
+    }
+
+    fn render_rows(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let choices = self.model.rows_section()?;
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .children(
+                    choices
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (choice, label, hint))| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    Radio::new(("export-rows", i))
+                                        .label(label)
+                                        .checked(self.model.rows == choice)
+                                        .on_click(cx.listener(move |this, _: &bool, _, cx| {
+                                            this.model.rows = choice;
+                                            cx.notify();
+                                        })),
+                                )
+                                .when_some(hint, |d, hint| {
+                                    d.child(
+                                        div()
+                                            .pl(px(24.))
+                                            .text_xs()
+                                            .text_color(rgb(p.muted))
+                                            .child(hint),
+                                    )
+                                })
+                        }),
+                ),
+        )
+    }
+
+    fn render_options(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let s = self.model.settings;
+        let options = div().flex().flex_col().gap_2();
+        match s.format {
+            ExportFormat::Csv => options
+                .child(self.check(
+                    "export-csv-header",
+                    "Header row",
+                    s.csv.header,
+                    |s, v| s.csv.header = v,
+                    cx,
+                ))
+                .child(option_row(
+                    "Delimiter",
+                    self.segmented(
+                        "export-csv-delimiter",
+                        &[
+                            (Delimiter::Comma, "Comma"),
+                            (Delimiter::Semicolon, "Semicolon"),
+                            (Delimiter::Tab, "Tab"),
+                        ],
+                        s.csv.delimiter,
+                        |s, v| s.csv.delimiter = v,
+                        None,
+                        cx,
+                    ),
+                    p,
+                ))
+                .child(option_row(
+                    "NULL as",
+                    self.segmented(
+                        "export-csv-null",
+                        &[(false, "Empty"), (true, "NULL")],
+                        s.csv.null_as_text,
+                        |s, v| s.csv.null_as_text = v,
+                        None,
+                        cx,
+                    ),
+                    p,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(self.check(
+                            "export-csv-bom",
+                            "UTF-8 BOM",
+                            s.csv.bom,
+                            |s, v| s.csv.bom = v,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(p.muted))
+                                .child("(Excel on Windows)"),
+                        ),
+                ),
+            ExportFormat::Json => options
+                .child(option_row(
+                    "Shape",
+                    self.segmented(
+                        "export-json-shape",
+                        &[(false, "Array of objects"), (true, "JSON Lines")],
+                        s.json.lines,
+                        |s, v| s.json.lines = v,
+                        None,
+                        cx,
+                    ),
+                    p,
+                ))
+                .child(self.check(
+                    "export-json-pretty",
+                    "Pretty print",
+                    s.json.pretty,
+                    |s, v| s.json.pretty = v,
+                    cx,
+                )),
+            ExportFormat::SqlInsert => options
+                .child(option_row(
+                    "Table name",
+                    div()
+                        .w(px(220.))
+                        .font_family(mono_font(cx))
+                        .child(Input::new(&self.table_input).small()),
+                    p,
+                ))
+                .child(option_row(
+                    "Rows per INSERT",
+                    self.segmented(
+                        "export-sql-batch",
+                        &[(1u16, "1"), (100, "100"), (1000, "1000")],
+                        s.sql.rows_per_insert,
+                        |s, v| s.sql.rows_per_insert = v,
+                        None,
+                        cx,
+                    ),
+                    p,
+                ))
+                .when(self.model.create_table_available(), |d| {
+                    d.child(self.check(
+                        "export-sql-create",
+                        "Start with CREATE TABLE",
+                        s.sql.create_table,
+                        |s, v| s.sql.create_table = v,
+                        cx,
+                    ))
+                }),
+        }
+    }
+
+    fn render_preview(&self, p: &Palette, cx: &App) -> Stateful<Div> {
+        let text = preview(
+            self.model.writer(self.ddl.clone()),
+            &self.columns,
+            &self.sample,
+        );
+        let more = match self.rows_to_write() {
+            Some(n) => n
+                .checked_sub(self.sample.len() as u64)
+                .filter(|n| *n > 0)
+                .map(|n| format!("… {} more rows", thousands(n))),
+            None => Some("… more rows".to_string()),
+        };
+        div()
+            .id("export-preview")
+            .max_h(px(120.))
+            .overflow_scroll()
+            .px_2p5()
+            .py_2()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(p.border))
+            .bg(rgb(p.bg))
+            .font_family(mono_font(cx))
+            .text_size(px(11.))
+            .text_color(rgb(p.text))
+            .children(
+                text.lines()
+                    // GPUI draws no tab stops; show a tab as an arrow and a space.
+                    .map(|line| div().whitespace_nowrap().child(line.replace('\t', "→ "))),
+            )
+            .when_some(more, |d, more| {
+                d.child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_color(rgb(p.muted))
+                        .child(more),
+                )
+            })
+    }
+}
+
+/// A muted caption and its control on one line.
+fn option_row(label: &'static str, control: impl IntoElement, p: &Palette) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2p5()
+        .child(div().text_color(rgb(p.muted)).child(label))
+        .child(control)
+}
+
+/// One section: the muted label column and its content.
+fn section(label: &'static str, content: impl IntoElement, p: &Palette) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(14.))
+        .child(
+            div()
+                .flex_none()
+                .w(px(LABEL_WIDTH))
+                .pt_1()
+                .text_color(rgb(p.muted))
+                .child(label),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .flex_1()
+                .min_w_0()
+                .child(content),
+        )
+}
+
+impl Render for ExportDialog {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let can_export = self.model.can_export();
+        let format = self.segmented(
+            "export-format",
+            &FORMATS,
+            self.model.settings.format,
+            |s, v| s.format = v,
+            Some(&self.format_focus),
+            cx,
+        );
+        let staged = self.model.staged_hint().map(|hint| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2p5()
+                .py_1p5()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(composite(p.warning, 0.4, p.popover)))
+                .bg(rgb(composite(p.warning, 0.12, p.popover)))
+                .child(
+                    Icon::new(IconName::TriangleAlert)
+                        .size_3p5()
+                        .text_color(rgb(p.warning)),
+                )
+                .child(hint)
+        });
+        div()
+            .id("export-dialog")
+            .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| this.cancel(cx)))
+            .on_action(cx.listener(|this, _: &Escape, _, cx| this.cancel(cx)))
+            // Modal: the app shortcuts wait until the dialog is closed.
+            .on_action(|_: &OpenPalette, _, _| {})
+            .on_action(|_: &OpenTable, _, _| {})
+            .on_action(|_: &NewQuery, _, _| {})
+            .on_action(|_: &OpenApprovals, _, _| {})
+            .on_action(|_: &ToggleConnections, _, _| {})
+            .on_action(|_: &ToggleWorktree, _, _| {})
+            // Enter exports from any control but the table-name field, before a focused
+            // button or checkbox would take it.
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let ks = &event.keystroke;
+                let in_table_input = this.table_input.focus_handle(cx).is_focused(window);
+                if ks.key == "enter" && !ks.modifiers.modified() && !in_table_input {
+                    cx.stop_propagation();
+                    this.confirm(cx);
+                }
+            }))
+            .w(px(WIDTH))
+            .max_w(relative(0.9))
+            .flex()
+            .flex_col()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgb(p.popover_border))
+            .bg(rgb(p.popover))
+            .shadow_lg()
+            .text_sm()
+            .text_color(rgb(p.text))
+            .child(
+                div()
+                    .px(px(18.))
+                    .pt(px(14.))
+                    .pb(px(10.))
+                    .border_b_1()
+                    .border_color(rgb(p.border))
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(self.model.title()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .truncate()
+                            .child(self.subtitle.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .px(px(18.))
+                    .py_3()
+                    .child(section("Format", format, p))
+                    .when_some(self.render_rows(p, cx), |d, rows| {
+                        d.child(section("Rows", rows, p))
+                    })
+                    .child(section("Options", self.render_options(p, cx), p))
+                    .children(staged)
+                    .child(self.render_preview(p, cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(18.))
+                    .py_2p5()
+                    .border_t_1()
+                    .border_color(rgb(p.border))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .child(kbd("Enter", cx))
+                            .child("Export ·")
+                            .child(kbd("Esc", cx))
+                            .child("Cancel"),
+                    )
+                    .child(
+                        ghost_button("export-dialog-cancel", "Cancel", None)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
+                    )
+                    .child(
+                        primary_button("export-dialog-confirm", "Export…", None)
+                            .disabled(can_export.is_err())
+                            .when_some(can_export.err(), |b, reason| b.tooltip(reason))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.confirm(cx))),
+                    ),
+            )
+            .focus_trap("export-dialog-trap", &self.focus)
+    }
+}
+
+/// Black at about 45 %: the tab behind the dialog.
+const BACKDROP_RGBA: u32 = 0x0000_0073;
+
+/// The dimmed layer over the tab, with the dialog near its top. It takes every press, and a
+/// press on it leaves keyboard focus in the dialog.
+pub fn backdrop(dialog: Entity<ExportDialog>) -> Stateful<Div> {
+    div()
+        .id("export-dialog-backdrop")
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .occlude()
+        .bg(rgba(BACKDROP_RGBA))
+        .flex()
+        .flex_col()
+        .items_center()
+        .pt(px(44.))
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            if !window.default_prevented() {
+                window.prevent_default();
+            }
+            cx.stop_propagation();
+        })
+        .child(dialog)
+}

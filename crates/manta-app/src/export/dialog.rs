@@ -45,7 +45,7 @@ pub struct ExportDialogModel {
 }
 
 /// `48213` -> `48,213`.
-fn thousands(n: u64) -> String {
+pub fn thousands(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
@@ -55,6 +55,23 @@ fn thousands(n: u64) -> String {
         out.push(c);
     }
     out
+}
+
+/// Progress of a running export: `12,000 / 48,213`, or `12,000 rows` without a total.
+pub fn progress_label(rows: u64, total: Option<u64>) -> String {
+    match total {
+        Some(total) => format!("{} / {}", thousands(rows), thousands(total)),
+        None => format!("{} rows", thousands(rows)),
+    }
+}
+
+/// File size for the toast: `900 B`, `6.2 MB`.
+pub fn size_label(bytes: u64) -> String {
+    const UNITS: [(u64, &str); 3] = [(1_000_000_000, "GB"), (1_000_000, "MB"), (1_000, "KB")];
+    match UNITS.iter().find(|(size, _)| bytes >= *size) {
+        Some((size, unit)) => format!("{:.1} {unit}", bytes as f64 / *size as f64),
+        None => format!("{bytes} B"),
+    }
 }
 
 impl ExportDialogModel {
@@ -203,6 +220,9 @@ impl ExportDialogModel {
                     Some((schema, name)) => quote_qualified(self.engine, Some(schema), name),
                     None => quote_ident(self.engine, t),
                 };
+                // CREATE TABLE only for a table origin with the option on, whatever the caller passes.
+                let ddl =
+                    ddl.filter(|_| self.create_table_available() && self.settings.sql.create_table);
                 RowWriter::Sql(SqlWriter::new(self.engine, table, self.settings.sql, ddl))
             }
         }
@@ -364,6 +384,46 @@ mod tests {
         assert!(out.contains("INSERT INTO \"public\".\"orders\" "), "{out}");
         let out = insert_preview(EngineKind::MySql, "orders");
         assert!(out.contains("INSERT INTO `orders` "), "{out}");
+    }
+
+    #[test]
+    fn create_table_ddl_only_for_table_origin() {
+        let cols = vec![ColumnInfo {
+            name: "id".into(),
+            data_type: "int4".into(),
+            nullable: true,
+            is_primary_key: false,
+            default_value: None,
+        }];
+        let rows = [vec![Value::Int(1)]];
+        let ddl = || Some("CREATE TABLE t (id int4);".to_string());
+
+        let mut q = model(query(false));
+        q.settings.format = ExportFormat::SqlInsert;
+        q.settings.sql.create_table = true;
+        q.sql_table = "t".into();
+        let out = preview(q.writer(ddl()), &cols, &rows);
+        assert!(!out.contains("CREATE TABLE"), "{out}");
+
+        let mut t = model(table(None, None, None));
+        t.settings.format = ExportFormat::SqlInsert;
+        let out = preview(t.writer(ddl()), &cols, &rows);
+        assert!(!out.contains("CREATE TABLE"), "option off: {out}");
+        t.settings.sql.create_table = true;
+        let out = preview(t.writer(ddl()), &cols, &rows);
+        assert!(out.starts_with("CREATE TABLE t (id int4);"), "{out}");
+    }
+
+    #[test]
+    fn progress_labels() {
+        assert_eq!(progress_label(12_000, Some(48_213)), "12,000 / 48,213");
+        assert_eq!(progress_label(12_000, None), "12,000 rows");
+    }
+
+    #[test]
+    fn size_labels() {
+        assert_eq!(size_label(6_200_000), "6.2 MB");
+        assert_eq!(size_label(900), "900 B");
     }
 
     #[test]
