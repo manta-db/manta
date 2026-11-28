@@ -7,18 +7,21 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
-use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_app::connection_dialog::Picker;
-use manta_app::form::{ConnectionForm, Field, FieldError, SshAuth, StoredSecrets, engine_label};
-use manta_app::ui::chrome::env_label;
+use manta_app::connection_dialog::{
+    FormTab, Picker, TabMarker, first_error_tab, tab_marker, tabs_for,
+};
+use manta_app::form::{
+    ConnectionForm, Field, FieldError, FormKind, SshAuth, StoredSecrets, engine_label, form_kind,
+};
 use manta_app::ui::components::{
-    ACCESS_PILL_ALPHA, composite, danger_button, engine_badge, ghost_button, icon_button,
-    primary_button, section_label,
+    ACCESS_PILL_ALPHA, composite, danger_button, engine_badge, env_dot, ghost_button, icon_button,
+    primary_button,
 };
 use manta_app::ui::shortcuts::{
     CloseOverlay, ConfirmSelection, ENGINE_PICKER, NewQuery, OpenApprovals, OpenPalette, OpenTable,
@@ -175,6 +178,8 @@ pub struct ConnectionFormView {
     store: Arc<ConnectionStore>,
     runtime: Handle,
     pub(crate) step: Step,
+    /// The step 2 tab shown.
+    tab: FormTab,
     pub(crate) picker: Picker,
     /// The engine picker's search field.
     pub(crate) search: Entity<InputState>,
@@ -321,6 +326,7 @@ impl ConnectionFormView {
             store,
             runtime,
             step,
+            tab: FormTab::General,
             picker: Picker::default(),
             search,
             _subscriptions: vec![search_sub],
@@ -360,8 +366,17 @@ impl ConnectionFormView {
         };
         self.set_engine(engine, window, cx);
         self.step = Step::Form;
+        self.tab = FormTab::General;
         self.inputs.name.focus_handle(cx).focus(window, cx);
         cx.notify();
+    }
+
+    /// Shows validation `errors` (none clears them) and switches to the first tab holding one.
+    fn show_errors(&mut self, errors: Vec<FieldError>) {
+        if let Some(tab) = first_error_tab(form_kind(self.model.engine), &errors) {
+            self.tab = tab;
+        }
+        self.errors = errors;
     }
 
     /// Back from the form to the picker (New only), with the form's engine current.
@@ -451,8 +466,9 @@ impl ConnectionFormView {
         // Reading the client key and the OS keyring both block.
         let job = match &self.editing {
             None => {
-                self.errors = form.validate();
-                if !self.errors.is_empty() {
+                let errors = form.validate();
+                if !errors.is_empty() {
+                    self.show_errors(errors);
                     cx.notify();
                     return;
                 }
@@ -493,7 +509,7 @@ impl ConnectionFormView {
                 view.saving = false;
                 match result {
                     Ok(Ok(event)) => cx.emit(event),
-                    Ok(Err(SaveError::Invalid(errors))) => view.errors = errors,
+                    Ok(Err(SaveError::Invalid(errors))) => view.show_errors(errors),
                     Ok(Err(SaveError::Store(msg))) => {
                         view.status = Some(format!("Could not save: {msg}"))
                     }
@@ -560,7 +576,7 @@ impl ConnectionFormView {
             .flex()
             .flex_col()
             .gap_1()
-            .child(div().text_xs().text_color(rgb(p.muted)).child(label))
+            .child(field_label(label, p))
             .child(Input::new(input).small())
             .when_some(error, |d, msg| {
                 d.child(div().text_xs().text_color(rgb(p.danger)).child(msg))
@@ -586,7 +602,7 @@ impl ConnectionFormView {
             .flex()
             .flex_col()
             .gap_1()
-            .child(div().text_xs().text_color(rgb(p.muted)).child(label))
+            .child(field_label(label, p))
             .child(
                 div()
                     .flex()
@@ -618,27 +634,49 @@ impl ConnectionFormView {
             })
     }
 
+    /// Environment as one joined control: each part is a coloured dot and its label.
     fn render_env_picker(&self, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
+        segmented(p).children([EnvTag::Local, EnvTag::Staging, EnvTag::Prod].map(|tag| {
+            segment(
+                SharedString::from(format!("env-{tag:?}")),
+                tag == self.model.env_tag,
+                p,
+            )
+            .child(env_dot(tag, cx))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.model.env_tag = tag;
+                cx.notify();
+            }))
+        }))
+    }
+
+    /// Name and Environment on one row.
+    fn render_name_row(&self, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
         div()
             .flex()
-            .gap_1()
-            .children([EnvTag::Local, EnvTag::Staging, EnvTag::Prod].map(|tag| {
-                let label = env_label(tag);
-                Button::new(SharedString::from(format!("env-{label}")))
-                    .label(label)
-                    .small()
-                    .outline()
-                    .selected(tag == self.model.env_tag)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.model.env_tag = tag;
-                        cx.notify();
-                    }))
-            }))
+            .items_start()
+            .gap_3()
+            .child(
+                self.field(p, "Name", &self.inputs.name, Some(Field::Name))
+                    .flex_1()
+                    .min_w_0(),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(field_label("Environment", p))
+                    .child(self.render_env_picker(cx)),
+            )
     }
 
     fn render_file_section(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
-        section("Database file", cx)
+        tab_body()
+            .child(self.render_name_row(cx))
             .child(
                 div()
                     .flex()
@@ -647,7 +685,7 @@ impl ConnectionFormView {
                     .child(
                         self.field(
                             p,
-                            "File path",
+                            "Database file",
                             &self.inputs.file_path,
                             Some(Field::FilePath),
                         )
@@ -676,22 +714,37 @@ impl ConnectionFormView {
 
     fn render_server_section(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
-        section("Server", cx)
+        tab_body()
+            .child(self.render_name_row(cx))
             .child(
                 div()
                     .flex()
                     .gap_2()
                     .child(
                         self.field(p, "Host", &self.inputs.host, Some(Field::Host))
-                            .flex_1(),
+                            .flex_1()
+                            .min_w_0(),
                     )
                     .child(
                         self.field(p, "Port", &self.inputs.port, Some(Field::Port))
                             .w(px(96.)),
                     ),
             )
-            .child(self.field(p, "Username", &self.inputs.username, None))
-            .child(self.secret_field(p, "Password", Secret::Password, None, cx))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        self.field(p, "Username", &self.inputs.username, None)
+                            .flex_1()
+                            .min_w_0(),
+                    )
+                    .child(
+                        self.secret_field(p, "Password", Secret::Password, None, cx)
+                            .flex_1()
+                            .min_w_0(),
+                    ),
+            )
             .child(self.field(p, "Database", &self.inputs.database, None))
     }
 
@@ -699,7 +752,7 @@ impl ConnectionFormView {
         let p = palette(cx);
         let enabled = self.model.ssh_enabled;
         let key_auth = self.model.ssh_auth == SshAuth::PrivateKey;
-        section("SSH tunnel", cx)
+        tab_body()
             .child(
                 Switch::new("ssh-enabled")
                     .checked(enabled)
@@ -730,22 +783,28 @@ impl ConnectionFormView {
                     Some(Field::SshUsername),
                 ))
                 .child(
-                    div().flex().gap_1().children(
-                        [
-                            ("Password", SshAuth::Password),
-                            ("Private key", SshAuth::PrivateKey),
-                        ]
-                        .map(|(label, auth)| {
-                            Button::new(SharedString::from(format!("ssh-auth-{label}")))
-                                .label(label)
-                                .small()
-                                .outline()
-                                .selected(self.model.ssh_auth == auth)
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.model.ssh_auth = auth;
-                                    cx.notify();
-                                }))
-                        }),
+                    div().flex().child(
+                        segmented(p).children(
+                            [
+                                ("Password", SshAuth::Password),
+                                ("Private key", SshAuth::PrivateKey),
+                            ]
+                            .map(|(label, auth)| {
+                                segment(
+                                    SharedString::from(format!("ssh-auth-{label}")),
+                                    self.model.ssh_auth == auth,
+                                    p,
+                                )
+                                .text_sm()
+                                .child(label)
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
+                                        this.model.ssh_auth = auth;
+                                        cx.notify();
+                                    },
+                                ))
+                            }),
+                        ),
                     ),
                 )
                 .when(!key_auth, |d| {
@@ -772,7 +831,7 @@ impl ConnectionFormView {
     fn render_tls_section(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let enabled = self.model.tls_enabled;
-        section("TLS", cx)
+        tab_body()
             .child(
                 Switch::new("tls-enabled")
                     .checked(enabled)
@@ -813,13 +872,8 @@ impl ConnectionFormView {
         let p = palette(cx);
         let has_repo = !self.inputs.repo_path.read(cx).value().trim().is_empty();
         let mode = self.model.access_mode;
-        section("Workspace & safety", cx)
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(p.muted))
-                    .child("Project repo path"),
-            )
+        tab_body()
+            .child(field_label("Project repo path", p))
             .child(
                 div()
                     .flex()
@@ -912,20 +966,52 @@ impl ConnectionFormView {
     }
 }
 
-/// A titled group of fields.
-fn section(title: &'static str, cx: &App) -> Div {
+/// A joined row of choices (see [`segment`]).
+fn segmented(p: &Palette) -> Div {
     div()
         .flex()
-        .flex_col()
-        .gap_2()
-        .pt_4()
-        .child(section_label(title, None, cx))
+        .flex_none()
+        .h(px(28.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(p.border))
+        .overflow_hidden()
+}
+
+/// One choice of a [`segmented`] row; the selected one is tinted with the accent.
+fn segment(id: SharedString, selected: bool, p: &Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .px_2p5()
+        .cursor_pointer()
+        .when(selected, |d| {
+            d.bg(rgb(composite(p.accent, 0.22, p.popover)))
+                .text_color(rgb(p.text))
+        })
+        .when(!selected, |d| {
+            d.text_color(rgb(p.muted)).hover(|s| s.bg(rgb(p.hover)))
+        })
+}
+
+/// The fields of one tab.
+fn tab_body() -> Div {
+    div().flex().flex_col().gap_3()
+}
+
+/// A field's label: readable text colour, a little heavier than body text.
+fn field_label(label: &'static str, p: &Palette) -> Div {
+    div()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(p.text))
+        .child(label)
 }
 
 impl Render for ConnectionFormView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
-        let file_engine = self.model.is_file_engine();
         let delete_id = self.editing.as_ref().map(|e| e.original.id.clone());
         // An edit closing mid-save would be stored but never applied live.
         let edit_saving = self.saving && self.editing.is_some();
@@ -940,25 +1026,42 @@ impl Render for ConnectionFormView {
             (None, Step::Picker) => "New connection".to_string(),
             (None, Step::Form) => format!("New {} connection", engine_label(self.model.engine)),
         };
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(self.field(p, "Name", &self.inputs.name, Some(Field::Name)))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(p.muted))
-                    .child("Environment"),
-            )
-            .child(self.render_env_picker(cx))
-            .when(file_engine, |d| d.child(self.render_file_section(cx)))
-            .when(!file_engine, |d| {
-                d.child(self.render_server_section(cx))
-                    .child(self.render_ssh_section(cx))
-                    .child(self.render_tls_section(cx))
-            })
-            .child(self.render_workspace_section(cx));
+        let kind = form_kind(self.model.engine);
+        let tabs = tabs_for(kind);
+        let tab = if tabs.contains(&self.tab) {
+            self.tab
+        } else {
+            FormTab::General
+        };
+        let collected = self.collect(cx);
+        let tab_bar = TabBar::new("connection-tabs")
+            .underline()
+            .small()
+            .px_4()
+            .selected_index(tabs.iter().position(|t| *t == tab).unwrap_or(0))
+            .children(tabs.iter().map(|&t| {
+                let dot = match tab_marker(&collected, &self.errors, t) {
+                    TabMarker::None => None,
+                    TabMarker::On => Some(p.accent),
+                    TabMarker::Error => Some(p.danger),
+                };
+                Tab::new().label(t.label()).when_some(dot, |tab, color| {
+                    tab.suffix(div().size(px(6.)).rounded_full().bg(rgb(color)))
+                })
+            }))
+            .on_click(cx.listener(move |this, index: &usize, _, cx| {
+                if let Some(&t) = tabs.get(*index) {
+                    this.tab = t;
+                    cx.notify();
+                }
+            }));
+        let body = match (tab, kind) {
+            (FormTab::General, FormKind::File) => self.render_file_section(cx),
+            (FormTab::General, FormKind::Server) => self.render_server_section(cx),
+            (FormTab::Ssh, _) => self.render_ssh_section(cx),
+            (FormTab::Tls, _) => self.render_tls_section(cx),
+            (FormTab::Safety, _) => self.render_workspace_section(cx),
+        };
         let footer = div()
             .flex()
             .items_center()
@@ -1083,6 +1186,15 @@ impl Render for ConnectionFormView {
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
                     ),
             )
+            .when(!picking, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .border_b_1()
+                        .border_color(rgb(p.border))
+                        .child(tab_bar),
+                )
+            })
             .child(
                 div()
                     .id("connection-form")
