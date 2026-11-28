@@ -13,7 +13,7 @@
 //! Explain (Ctrl+E) shows the plan of the selection (or the text) instead of rows; Explain
 //! Analyze (Ctrl+Shift+E, PostgreSQL and MySQL) really runs it, read-only, to measure it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -25,19 +25,19 @@ use gpui_kit::component::button::DropdownButton;
 use gpui_kit::component::input::{
     CompletionProvider, Editor, EditorState, Escape, Input, InputEvent, InputState, Rope,
 };
-use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lsp_types::{CompletionContext, CompletionItem, CompletionResponse};
 use manta_app::explain::{Plan, parse_plan, run_explain, strip_explain, supports_analyze};
-use manta_app::history::{NewRun, Outcome, Source};
+use manta_app::history::{DRAWER_MIN_PX, EDITOR_MIN_PX, NewRun, Outcome, Source, share_at};
 use manta_app::query::{QueryRun, completions, run_query, run_text};
 use manta_app::query_params::{bind_params, param_names};
 use manta_app::state::now_ms;
 use manta_app::ui::chrome::empty_state;
 use manta_app::ui::components::{focus_on_press, ghost_button, primary_button};
 use manta_app::ui::shortcuts::{
-    CloseOverlay, ExplainAnalyzeQuery, ExplainQuery, QUERY_VIEW, SaveQuery,
+    CloseOverlay, ExplainAnalyzeQuery, ExplainQuery, QUERY_VIEW, SaveQuery, ToggleHistory,
 };
 use manta_app::ui::theme_runtime::{mono_font, palette};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
@@ -50,6 +50,7 @@ use crate::Services;
 use crate::library::Library;
 use crate::run_history::RunHistory;
 use crate::views::data_grid::{self, column_widths};
+use crate::views::history_drawer::{DrawerEvent, HistoryDrawer};
 use crate::views::plan_panel::{PlanCopied, PlanPanel};
 
 const RUN_SHORTCUT: &str = if cfg!(target_os = "macos") {
@@ -158,6 +159,14 @@ pub struct QueryView {
     library: Entity<Library>,
     history: Entity<RunHistory>,
     pending_record: Option<PendingRecord>,
+    /// The History drawer, created the first time it opens and kept for the tab's life.
+    drawer: Option<(Entity<HistoryDrawer>, Subscription)>,
+    /// The drawer is shown (in place of the results).
+    drawer_open: bool,
+    /// Bounds of the editor + drawer area, captured while painting (for the drag handle).
+    body_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// The drawer's top edge is being dragged.
+    dragging: bool,
     /// Id of the saved query this tab edits.
     saved: Option<String>,
     /// The name field shown by Save in an unlinked tab, with its subscription.
@@ -240,8 +249,12 @@ impl QueryView {
             runtime: services.runtime.clone(),
             manager: services.manager.clone(),
             library,
+            drawer_open: history.read(cx).open_by_default(),
             history,
             pending_record: None,
+            drawer: None,
+            body_bounds: Rc::default(),
+            dragging: false,
             saved: seed.saved,
             naming: None,
             name_error: None,
@@ -250,6 +263,10 @@ impl QueryView {
             _subscriptions: subscriptions,
         };
         view.sync_params(window, cx);
+        if view.drawer_open {
+            // A drawer open at startup leaves focus in the editor.
+            view.show_drawer(false, window, cx);
+        }
         view
     }
 
@@ -320,8 +337,15 @@ impl QueryView {
         }
     }
 
-    /// Clears the last outcome before a new run or explain; returns its generation.
-    fn start(&mut self) -> u64 {
+    /// Clears the last outcome before a new run or explain and hides the History drawer, so the
+    /// result shows (the drawer's open state is not remembered for this); returns the generation.
+    fn start(&mut self, cx: &mut Context<Self>) -> u64 {
+        if self.drawer_open {
+            self.drawer_open = false;
+            if let Some((drawer, _)) = &self.drawer {
+                drawer.update(cx, |drawer, _| drawer.hide());
+            }
+        }
         self.generation += 1;
         self.status = None;
         self.error = None;
@@ -337,7 +361,7 @@ impl QueryView {
         let Some((text, sql)) = self.bound_text(cx) else {
             return;
         };
-        let generation = self.start();
+        let generation = self.start(cx);
         // The history keeps the text as written, placeholders included.
         self.pending_record = Some(PendingRecord {
             sql: text,
@@ -388,7 +412,7 @@ impl QueryView {
             Some((statement, asked)) => (statement.to_string(), analyze || asked),
             None => (bound, analyze),
         };
-        let generation = self.start();
+        let generation = self.start(cx);
         self.pending_record = Some(PendingRecord {
             sql: text,
             source: if analyze {
@@ -435,14 +459,19 @@ impl QueryView {
         cx.notify();
     }
 
-    /// Before a run or Explain replaces the plan panel: if keyboard focus is in it, move it to
-    /// the editor, so focus never ends up outside the tab (where its shortcuts stop working).
+    /// Before a run or Explain replaces the plan panel or hides the History drawer: if keyboard
+    /// focus is in one of them, move it to the editor, so focus never ends up outside the tab
+    /// (where its shortcuts stop working).
     fn reclaim_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let in_panel = self
             .plan
             .as_ref()
             .is_some_and(|(panel, _)| panel.read(cx).has_focus(window, cx));
-        if in_panel {
+        let in_drawer = self
+            .drawer
+            .as_ref()
+            .is_some_and(|(drawer, _)| drawer.read(cx).has_focus(window, cx));
+        if in_panel || in_drawer {
             self.editor
                 .update(cx, |editor, cx| editor.focus(window, cx));
         }
@@ -605,6 +634,74 @@ impl QueryView {
         cx.notify();
     }
 
+    /// Shows the History drawer (creating it the first time); `focus` moves keyboard focus into
+    /// it.
+    fn show_drawer(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let drawer = match &self.drawer {
+            Some((drawer, _)) => drawer.clone(),
+            None => {
+                let drawer = cx.new(|cx| {
+                    HistoryDrawer::new(self.key.clone(), self.history.clone(), window, cx)
+                });
+                let events = cx.subscribe_in(
+                    &drawer,
+                    window,
+                    |this: &mut Self, _, event: &DrawerEvent, window, cx| match event {
+                        DrawerEvent::Load(sql) => this.load_history(sql.clone(), window, cx),
+                        DrawerEvent::Close => this.set_drawer(false, window, cx),
+                    },
+                );
+                self.drawer = Some((drawer.clone(), events));
+                drawer
+            }
+        };
+        self.drawer_open = true;
+        drawer.update(cx, |drawer, cx| drawer.show(focus, window, cx));
+        cx.notify();
+    }
+
+    /// Opens or closes the History drawer at the user's request (remembered for new tabs).
+    /// Closing it gives the keyboard back to the editor.
+    fn set_drawer(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if open {
+            self.show_drawer(true, window, cx);
+        } else {
+            self.drawer_open = false;
+            if let Some((drawer, _)) = &self.drawer {
+                drawer.update(cx, |drawer, _| drawer.hide());
+            }
+            self.editor
+                .update(cx, |editor, cx| editor.focus(window, cx));
+            cx.notify();
+        }
+        self.history
+            .update(cx, |history, cx| history.remember_open(open, cx));
+    }
+
+    /// Loads a past run into the editor, replacing its text (Ctrl+Z brings the text back).
+    fn load_history(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            editor.replace_all(sql.clone(), window, cx);
+            editor.focus(window, cx);
+        });
+        self.sync_params(window, cx);
+        cx.emit(DraftChanged(sql));
+        cx.notify();
+    }
+
+    /// Drags the drawer's top edge to `y`; `done` remembers the height.
+    fn drag_drawer(&mut self, y: Pixels, done: bool, cx: &mut Context<Self>) {
+        let body = self.body_bounds.get();
+        let share = share_at(
+            y.as_f32(),
+            body.origin.y.as_f32(),
+            body.size.height.as_f32(),
+        );
+        self.history
+            .update(cx, |history, cx| history.set_share(share, done, cx));
+        cx.notify();
+    }
+
     /// One value field per placeholder of the editor text; nothing without placeholders.
     fn render_params(&self, cx: &mut Context<Self>) -> Option<Div> {
         if self.params.is_empty() {
@@ -686,6 +783,16 @@ impl QueryView {
             });
         let save = ghost_button("query-save", "Save", Some(IconName::Save))
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.save(window, cx)));
+        let history = ghost_button("query-history-toggle", "History", Some(IconName::Clock))
+            .tooltip(if cfg!(target_os = "macos") {
+                "History (⌘Y)"
+            } else {
+                "History (Ctrl+Shift+H)"
+            })
+            .selected(self.drawer_open)
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.set_drawer(!this.drawer_open, window, cx)
+            }));
         let middle = match &self.naming {
             Some((input, _)) => div()
                 .flex_1()
@@ -741,6 +848,7 @@ impl QueryView {
             .when_some(status, |d, status| {
                 d.child(div().flex_none().text_color(rgb(p.muted)).child(status))
             })
+            .child(history)
     }
 
     fn render_results(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -780,19 +888,68 @@ impl QueryView {
 impl Render for QueryView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
+        let bounds = self.body_bounds.clone();
+        let probe = canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
+            .absolute()
+            .size_full();
+        let drawer = self
+            .drawer
+            .as_ref()
+            .filter(|_| self.drawer_open)
+            .map(|(drawer, _)| drawer.clone());
         let main = div()
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
             .flex()
             .flex_col()
+            .child(probe)
             .child(
                 div()
                     .flex_1()
-                    .min_h_0()
+                    .min_h(px(EDITOR_MIN_PX))
                     .child(Editor::new(&self.editor).bordered(false).size_full()),
-            )
-            .child(
+            );
+        let main = match drawer {
+            // The drawer takes the results' place; they stay as they were, hidden.
+            Some(drawer) => main
+                .child(
+                    div()
+                        .id("history-drawer-handle")
+                        .group("history-drawer-handle")
+                        .flex_none()
+                        // A 7 px band to grab, drawn as a hairline that lights up on hover.
+                        .h(px(7.))
+                        .flex()
+                        .items_center()
+                        .cursor_row_resize()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(1.))
+                                .bg(rgb(p.border))
+                                .group_hover("history-drawer-handle", |s| {
+                                    s.h(px(2.)).bg(rgb(p.accent))
+                                }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                                this.dragging = true;
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .h(relative(self.history.read(cx).share()))
+                        .min_h(px(DRAWER_MIN_PX))
+                        .child(drawer),
+                ),
+            None => main.child(
                 div()
                     .flex_1()
                     .min_h_0()
@@ -812,7 +969,8 @@ impl Render for QueryView {
                         )
                     })
                     .child(div().flex_1().min_h_0().child(self.render_results(cx))),
-            );
+            ),
+        };
         div()
             .key_context(QUERY_VIEW)
             .on_action(cx.listener(|this, _: &SaveQuery, window, cx| this.save(window, cx)))
@@ -824,11 +982,33 @@ impl Render for QueryView {
                 this.reclaim_focus(window, cx);
                 this.explain(true, cx)
             }))
+            .on_action(cx.listener(|this, _: &ToggleHistory, window, cx| {
+                this.set_drawer(!this.drawer_open, window, cx)
+            }))
             // A press on the results, the gaps or the toolbar keeps typing in the editor;
             // the toolbar's buttons and fields take focus themselves.
             .on_mouse_down(
                 MouseButton::Left,
                 focus_on_press(self.editor.focus_handle(cx)),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if !this.dragging {
+                    return;
+                }
+                if event.pressed_button == Some(MouseButton::Left) {
+                    this.drag_drawer(event.position.y, false, cx);
+                } else {
+                    this.dragging = false;
+                    this.drag_drawer(event.position.y, true, cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                    if std::mem::take(&mut this.dragging) {
+                        this.drag_drawer(event.position.y, true, cx);
+                    }
+                }),
             )
             .size_full()
             .flex()

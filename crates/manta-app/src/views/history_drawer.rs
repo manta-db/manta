@@ -1,0 +1,521 @@
+//! The History drawer of a Query tab: under the editor, in place of the results. On the left the
+//! runs of this database under day headers (newest first, loaded a page at a time); on the
+//! right the selected run's whole SQL, its details and Load.
+
+use chrono::Local;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Editor, EditorState, Escape};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use manta_app::history::format::{
+    clock, fmt_duration, full_time, outcome_text, preview, source_tag,
+};
+use manta_app::history::listing::{Item, Listing};
+use manta_app::history::{Filter, Outcome, PAGE, ScopeKind};
+use manta_app::state::now_ms;
+use manta_app::ui::chrome::empty_state;
+use manta_app::ui::components::{focus_on_press, icon_button, primary_button, section_label};
+use manta_app::ui::shortcuts::{
+    CloseOverlay, ConfirmSelection, HISTORY_DRAWER, HISTORY_LIST, SelectNext, SelectPrev,
+};
+use manta_app::ui::theme_runtime::{mono_font, palette};
+use manta_core::connection::WorktreeKey;
+
+use crate::run_history::RunHistory;
+
+/// What the drawer asks of its Query tab.
+pub enum DrawerEvent {
+    /// Put this SQL in the editor.
+    Load(String),
+    /// Hide the drawer.
+    Close,
+}
+
+pub struct HistoryDrawer {
+    key: WorktreeKey,
+    history: Entity<RunHistory>,
+    filter: Filter,
+    listing: Listing,
+    list: ListState,
+    /// Runs matching the filter (not only the loaded ones).
+    count: u64,
+    /// A first page has arrived (until then the list shows nothing, not an empty state).
+    loaded: bool,
+    /// Read-only, highlighted SQL of the selected run.
+    sql_view: Entity<EditorState>,
+    /// The run whose SQL `sql_view` holds.
+    shown: Option<i64>,
+    list_focus: FocusHandle,
+    /// Bumped by every reload, so an older result never replaces a newer one.
+    generation: u64,
+    loading_more: bool,
+    visible: bool,
+    /// The history changed while the drawer was hidden.
+    stale: bool,
+    /// The next reload selects the newest run (the drawer was just opened).
+    select_first: bool,
+    /// The history revision the list reflects.
+    revision: u64,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<DrawerEvent> for HistoryDrawer {}
+
+impl HistoryDrawer {
+    pub fn new(
+        key: WorktreeKey,
+        history: Entity<RunHistory>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let sql_view = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("sql")
+                .soft_wrap(true)
+                .line_number(false)
+        });
+        let list = ListState::new(0, ListAlignment::Top, px(200.));
+        let this = cx.entity().downgrade();
+        list.set_scroll_handler(move |event, _, cx| {
+            let end = event.visible_range.end;
+            this.update(cx, |drawer, cx| drawer.load_more(end, cx)).ok();
+        });
+        let subscriptions = vec![cx.observe(&history, |drawer: &mut Self, history, cx| {
+            let revision = history.read(cx).revision();
+            if revision == drawer.revision {
+                return;
+            }
+            drawer.revision = revision;
+            if drawer.visible {
+                drawer.reload(cx);
+            } else {
+                drawer.stale = true;
+            }
+        })];
+        let revision = history.read(cx).revision();
+        Self {
+            filter: Filter::new(ScopeKind::Database.scope(&key)),
+            key,
+            history,
+            listing: Listing::default(),
+            list,
+            count: 0,
+            loaded: false,
+            sql_view,
+            shown: None,
+            list_focus: cx.focus_handle(),
+            generation: 0,
+            loading_more: false,
+            visible: false,
+            stale: true,
+            select_first: false,
+            revision,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Shows the drawer with the newest run selected: reloads it if the history changed
+    /// meanwhile and, with `focus`, moves keyboard focus to the list.
+    pub fn show(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.visible = true;
+        if self.stale {
+            self.select_first = true;
+            self.reload(cx);
+        } else {
+            self.select_newest();
+        }
+        if focus {
+            self.list_focus.focus(window, cx);
+        }
+    }
+
+    pub fn hide(&mut self) {
+        self.visible = false;
+    }
+
+    /// Whether keyboard focus is inside the drawer (its Query tab takes it back before hiding it).
+    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.list_focus.contains_focused(window, cx)
+            || self
+                .sql_view
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+    }
+
+    /// Reloads the list from the first page, keeping as many runs as are loaded now.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        self.stale = false;
+        self.generation += 1;
+        self.loading_more = false;
+        let generation = self.generation;
+        let store = self.history.read(cx).store();
+        let filter = self.filter.clone();
+        let limit = PAGE.max(self.listing.runs().len());
+        let job = cx
+            .background_executor()
+            .spawn(async move { (store.query(&filter, limit, 0), store.count(&filter)) });
+        cx.spawn(async move |this, cx| {
+            let (runs, count) = job.await;
+            this.update(cx, |drawer, cx| {
+                if drawer.generation != generation {
+                    return;
+                }
+                match (runs, count) {
+                    (Ok(runs), Ok(count)) => {
+                        drawer.count = count;
+                        drawer.loaded = true;
+                        drawer.listing.replace(runs, limit, now_ms(), &Local);
+                        drawer.list.reset(drawer.listing.items().len());
+                        if std::mem::take(&mut drawer.select_first) {
+                            drawer.select_newest();
+                        } else {
+                            drawer.reveal_selection();
+                        }
+                    }
+                    (Err(e), _) | (_, Err(e)) => log::warn!("cannot read the query history: {e}"),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Loads the next page once `visible_end` (the end of the rows on screen) nears the end.
+    fn load_more(&mut self, visible_end: usize, cx: &mut Context<Self>) {
+        if self.loading_more || !self.listing.needs_more(visible_end.saturating_sub(1)) {
+            return;
+        }
+        self.loading_more = true;
+        let generation = self.generation;
+        let store = self.history.read(cx).store();
+        let filter = self.filter.clone();
+        let offset = self.listing.runs().len();
+        let job = cx
+            .background_executor()
+            .spawn(async move { store.query(&filter, PAGE, offset) });
+        cx.spawn(async move |this, cx| {
+            let runs = job.await;
+            this.update(cx, |drawer, cx| {
+                if drawer.generation != generation {
+                    return;
+                }
+                drawer.loading_more = false;
+                match runs {
+                    Ok(runs) => {
+                        let before = drawer.listing.items().len();
+                        drawer.listing.append(runs, PAGE, now_ms(), &Local);
+                        let after = drawer.listing.items().len();
+                        drawer.list.splice(before..before, after - before);
+                    }
+                    Err(e) => log::warn!("cannot read the query history: {e}"),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn select_newest(&mut self) {
+        if let Some(id) = self.listing.runs().first().map(|run| run.id) {
+            self.listing.select(id);
+        }
+        self.reveal_selection();
+    }
+
+    fn reveal_selection(&self) {
+        if let Some(item) = self.listing.selected_item() {
+            self.list.scroll_to_reveal_item(item);
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.listing.move_selection(delta);
+        self.reveal_selection();
+        cx.notify();
+    }
+
+    fn load_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(run) = self.listing.selected() {
+            cx.emit(DrawerEvent::Load(run.sql.clone()));
+        }
+    }
+
+    fn render_item(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        match self.listing.items().get(ix) {
+            Some(Item::Day(label)) => div()
+                .px_3()
+                .pt_2()
+                .pb_1()
+                .text_size(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(p.muted))
+                .child(label.clone())
+                .into_any_element(),
+            Some(Item::Run(i)) => self.render_run(ix, *i, cx),
+            None => div().into_any_element(),
+        }
+    }
+
+    fn render_run(&mut self, ix: usize, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let mono = mono_font(cx);
+        let run = &self.listing.runs()[i];
+        let id = run.id;
+        let selected = self.listing.selected().is_some_and(|r| r.id == id);
+        let failed = matches!(run.outcome, Outcome::Error(_));
+        let meta = format!(
+            "{} · {} ·",
+            clock(run.at_ms, &Local),
+            fmt_duration(run.duration_ms)
+        );
+        let row = div()
+            .id(("history-run", ix))
+            .w_full()
+            .px_2()
+            .py_1p5()
+            .flex()
+            .gap_2()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .when(selected, |d| {
+                d.bg(rgb(p.selected))
+                    .border_l_2()
+                    .border_color(rgb(p.accent))
+            })
+            .when(!selected, |d| d.hover(|s| s.bg(rgb(p.hover))))
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.listing.select(id);
+                this.list_focus.focus(window, cx);
+                if event.click_count() == 2 {
+                    this.load_selected(cx);
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .mt(px(5.))
+                    .size(px(7.))
+                    .rounded_full()
+                    .bg(rgb(if failed { p.danger } else { p.success })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .font_family(mono)
+                            .text_size(px(12.))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .line_clamp(2)
+                            .child(preview(&run.sql)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .mt_0p5()
+                            .text_size(px(11.))
+                            .text_color(rgb(p.muted))
+                            .child(div().flex_none().child(meta))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .when(failed, |d| d.text_color(rgb(p.danger)))
+                                    .child(outcome_text(&run.outcome)),
+                            )
+                            .when_some(source_tag(run.source), |d, tag| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .px_1()
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(rgb(p.border))
+                                        .text_size(px(10.))
+                                        .child(tag),
+                                )
+                            }),
+                    ),
+            );
+        div().w_full().px_1().child(row).into_any_element()
+    }
+
+    fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        if !self.loaded {
+            return div().into_any_element();
+        }
+        if self.listing.runs().is_empty() {
+            let default = self.filter == Filter::new(ScopeKind::Database.scope(&self.key));
+            return empty_state(
+                p,
+                if default {
+                    "Runs from this database show up here"
+                } else {
+                    "No run matches"
+                },
+            )
+            .into_any_element();
+        }
+        list(
+            self.list.clone(),
+            cx.processor(|this, ix: usize, _window, cx| this.render_item(ix, cx)),
+        )
+        .size_full()
+        .into_any_element()
+    }
+
+    fn render_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let Some(run) = self.listing.selected().cloned() else {
+            return empty_state(p, "Select a run to see it whole").into_any_element();
+        };
+        if self.shown != Some(run.id) {
+            self.shown = Some(run.id);
+            let sql = run.sql.clone();
+            self.sql_view
+                .update(cx, |editor, cx| editor.set_value(sql, window, cx));
+        }
+        let database = if run.is_of(&self.key) {
+            run.database.clone()
+        } else {
+            format!("from {} · {}", run.connection_name, run.database)
+        };
+        let (result, failed) = match &run.outcome {
+            Outcome::Error(message) => (message.clone(), true),
+            outcome => (outcome_text(outcome), false),
+        };
+        let row = |label: &'static str, value: Div| {
+            div()
+                .flex()
+                .gap_3()
+                .text_size(px(11.))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(64.))
+                        .text_color(rgb(p.muted))
+                        .child(label),
+                )
+                .child(value.flex_1().min_w_0())
+        };
+        // In a short drawer the SQL keeps a few lines and the column scrolls.
+        div()
+            .id("history-detail")
+            .flex_1()
+            .min_w(px(240.))
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(64.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .overflow_hidden()
+                    .child(
+                        Editor::new(&self.sql_view)
+                            .readonly(true)
+                            .bordered(false)
+                            .size_full(),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(row("Database", div().child(database)))
+                    .child(row("Ran", div().child(full_time(run.at_ms, &Local))))
+                    .child(row("Duration", div().child(fmt_duration(run.duration_ms))))
+                    .child(row(
+                        "Result",
+                        div()
+                            .when(failed, |d| d.text_color(rgb(p.danger)))
+                            .child(result),
+                    )),
+            )
+            .child(
+                div().flex_none().flex().gap_1p5().child(
+                    primary_button("history-load", "Load ↵", None).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.load_selected(cx)),
+                    ),
+                ),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for HistoryDrawer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let header = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .child(section_label("History", Some(self.count as usize), cx))
+            .child(div().flex_1())
+            .child(
+                icon_button("history-close", IconName::Close, "Close (Esc)")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(DrawerEvent::Close))),
+            );
+        let list = div()
+            .key_context(HISTORY_LIST)
+            .track_focus(&self.list_focus)
+            .flex_1()
+            .min_h_0()
+            .child(self.render_list(cx));
+        div()
+            .key_context(HISTORY_DRAWER)
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(p.panel))
+            // A press on the drawer keeps keyboard focus in it (the SQL view takes focus itself).
+            .on_mouse_down(MouseButton::Left, focus_on_press(self.list_focus.clone()))
+            .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.move_selection(-1, cx)))
+            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.move_selection(1, cx)))
+            .on_action(cx.listener(|this, _: &ConfirmSelection, _, cx| this.load_selected(cx)))
+            .on_action(cx.listener(|_, _: &CloseOverlay, _, cx| cx.emit(DrawerEvent::Close)))
+            .on_action(cx.listener(|_, _: &Escape, _, cx| cx.emit(DrawerEvent::Close)))
+            .child(header)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(
+                        div()
+                            .w(relative(0.45))
+                            .min_w(px(240.))
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .border_r_1()
+                            .border_color(rgb(p.border))
+                            .child(list),
+                    )
+                    .child(self.render_detail(window, cx)),
+            )
+    }
+}

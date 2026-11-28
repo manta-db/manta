@@ -8,11 +8,18 @@ use gpui_kit::*;
 use manta_app::history::{HistoryStore, NewRun};
 use manta_app::state::now_ms;
 use manta_app::ui::prefs::UiPrefs;
+use manta_app::ui::theme_runtime::save_ui_prefs;
 
 pub struct RunHistory {
     store: Arc<HistoryStore>,
     /// Runs are not recorded (remembered in `ui.json`).
     paused: bool,
+    /// Bumped once each write has landed, so drawers know to reload.
+    revision: u64,
+    /// The drawer's share of the editor + drawer height (remembered in `ui.json`).
+    share: f32,
+    /// New Query tabs open with the drawer shown (remembered in `ui.json`).
+    open: bool,
 }
 
 impl RunHistory {
@@ -20,7 +27,40 @@ impl RunHistory {
         Self {
             store: Arc::new(store),
             paused: prefs.history_paused,
+            revision: 0,
+            share: prefs.history_share,
+            open: prefs.history_open,
         }
+    }
+
+    pub fn store(&self) -> Arc<HistoryStore> {
+        self.store.clone()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn share(&self) -> f32 {
+        self.share
+    }
+
+    /// Sets the drawer's height share; `save` remembers it (at the end of a drag).
+    pub fn set_share(&mut self, share: f32, save: bool, cx: &mut Context<Self>) {
+        self.share = share;
+        if save {
+            save_ui_prefs(cx, |prefs| prefs.history_share = share);
+        }
+    }
+
+    pub fn open_by_default(&self) -> bool {
+        self.open
+    }
+
+    /// Remembers whether the user last opened or closed the drawer.
+    pub fn remember_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.open = open;
+        save_ui_prefs(cx, |prefs| prefs.history_open = open);
     }
 
     /// Records `run` (nothing while paused) and drops runs past the retention limits.
@@ -54,7 +94,11 @@ impl RunHistory {
         });
         cx.spawn(async move |this, cx| {
             job.await;
-            this.update(cx, |_, cx| cx.notify()).ok();
+            this.update(cx, |history, cx| {
+                history.revision += 1;
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }
