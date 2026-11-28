@@ -98,3 +98,22 @@ fn explain_chords_are_bound_in_query_tabs() {
         assert_eq!(binding.predicate().unwrap().to_string(), "QueryView");
     }
 }
+
+#[test]
+fn history_chords_are_bound() {
+    let bindings = key_bindings();
+    let bound = |chord: &'static str, context: &str| {
+        bindings
+            .iter()
+            .any(|b| is_chord(b, chord) && b.predicate().is_some_and(|p| p.to_string() == context))
+    };
+    let (toggle, copy) = if cfg!(target_os = "macos") {
+        ("cmd-y", "cmd-c")
+    } else {
+        ("ctrl-shift-h", "ctrl-c")
+    };
+    assert!(bound(toggle, "QueryView"));
+    assert!(bound("up", "HistoryDrawer") && bound("down", "HistoryDrawer"));
+    assert!(bound("enter", "HistoryList") && bound("delete", "HistoryList"));
+    assert!(bound(copy, "HistoryList"));
+}

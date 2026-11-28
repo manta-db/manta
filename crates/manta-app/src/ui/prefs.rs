@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use crate::history::DEFAULT_SHARE;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemePref {
@@ -15,11 +17,30 @@ pub enum ThemePref {
     Dark,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct UiPrefs {
     pub theme: ThemePref,
     pub connections_collapsed: bool,
     pub worktree_collapsed: bool,
+    /// A Query tab opens with its History drawer shown.
+    pub history_open: bool,
+    /// The History drawer's share of the editor + drawer height (0..1, exclusive).
+    pub history_share: f32,
+    /// Runs are not recorded in the history.
+    pub history_paused: bool,
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            theme: ThemePref::default(),
+            connections_collapsed: false,
+            worktree_collapsed: false,
+            history_open: false,
+            history_share: DEFAULT_SHARE,
+            history_paused: false,
+        }
+    }
 }
 
 pub fn default_ui_prefs_path() -> Option<PathBuf> {
@@ -58,6 +79,19 @@ impl UiPrefs {
         }
         if let Some(b) = value.get("worktree_collapsed").and_then(|v| v.as_bool()) {
             prefs.worktree_collapsed = b;
+        }
+        if let Some(b) = value.get("history_open").and_then(|v| v.as_bool()) {
+            prefs.history_open = b;
+        }
+        if let Some(share) = value
+            .get("history_share")
+            .and_then(|v| v.as_f64())
+            .filter(|share| *share > 0. && *share < 1.)
+        {
+            prefs.history_share = share as f32;
+        }
+        if let Some(b) = value.get("history_paused").and_then(|v| v.as_bool()) {
+            prefs.history_paused = b;
         }
         prefs
     }

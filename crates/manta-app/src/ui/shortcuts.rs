@@ -40,6 +40,12 @@ gpui_kit::actions!(
         ExplainQuery,
         /// Explains it with ANALYZE, running it read-only (Ctrl+Shift+E, Cmd+Shift+E on macOS).
         ExplainAnalyzeQuery,
+        /// Shows or hides the Query tab's History drawer (Ctrl+Shift+H, Cmd+Y on macOS).
+        ToggleHistory,
+        /// Deletes the selected History entry (Delete).
+        DeleteHistoryRun,
+        /// Copies the selected History entry's SQL (Ctrl+C, Cmd+C on macOS).
+        CopyHistoryRun,
     ]
 );
 
@@ -63,6 +69,21 @@ const EXPLAIN_ANALYZE_KEYS: &str = if cfg!(target_os = "macos") {
     "cmd-shift-e"
 } else {
     "ctrl-shift-e"
+};
+/// Key context of the History drawer (search field and list).
+pub const HISTORY_DRAWER: &str = "HistoryDrawer";
+/// Key context of the History list.
+pub const HISTORY_LIST: &str = "HistoryList";
+/// History chord of a Query tab. Ctrl+Y and Ctrl+H are the editor's Redo and Replace there.
+const HISTORY_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-y"
+} else {
+    "ctrl-shift-h"
+};
+const COPY_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-c"
+} else {
+    "ctrl-c"
 };
 /// Save chord of a Query tab.
 const SAVE_QUERY_KEYS: &str = if cfg!(target_os = "macos") {
@@ -118,6 +139,14 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(SAVE_QUERY_KEYS, SaveQuery, Some(QUERY_VIEW)),
         KeyBinding::new(EXPLAIN_KEYS, ExplainQuery, Some(QUERY_VIEW)),
         KeyBinding::new(EXPLAIN_ANALYZE_KEYS, ExplainAnalyzeQuery, Some(QUERY_VIEW)),
+        KeyBinding::new(HISTORY_KEYS, ToggleHistory, Some(QUERY_VIEW)),
+        KeyBinding::new("up", SelectPrev, Some(HISTORY_DRAWER)),
+        KeyBinding::new("down", SelectNext, Some(HISTORY_DRAWER)),
+        KeyBinding::new("enter", ConfirmSelection, Some(HISTORY_LIST)),
+        KeyBinding::new("delete", DeleteHistoryRun, Some(HISTORY_LIST)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-backspace", DeleteHistoryRun, Some(HISTORY_LIST)),
+        KeyBinding::new(COPY_KEYS, CopyHistoryRun, Some(HISTORY_LIST)),
     ]
 }
 

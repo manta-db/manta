@@ -28,6 +28,8 @@ fn prefs_fallbacks() {
         theme: ThemePref::Light,
         connections_collapsed: true,
         worktree_collapsed: false,
+
+        ..UiPrefs::default()
     };
     let p = d.path().join("sub").join("rt.json");
     want.save(&p).unwrap();
@@ -85,6 +87,8 @@ fn prefs_writer_keeps_every_field_and_writes_the_latest() {
         theme: ThemePref::Light,
         connections_collapsed: true,
         worktree_collapsed: true,
+
+        ..UiPrefs::default()
     };
     assert_eq!(UiPrefs::load(&p), want);
 
@@ -139,4 +143,36 @@ fn prefs_writer_update_does_not_wait_for_a_running_save() {
     writer.flush_with(|prefs| second = Some(*prefs));
     let second = second.expect("second save ran");
     assert!(second.connections_collapsed && second.worktree_collapsed);
+}
+
+#[test]
+fn history_prefs_round_trip_and_fall_back() {
+    let d = tempfile::tempdir().unwrap();
+    let defaults = UiPrefs::default();
+    assert_eq!(
+        (
+            defaults.history_open,
+            defaults.history_share,
+            defaults.history_paused
+        ),
+        (false, 0.5, false)
+    );
+    let want = UiPrefs {
+        history_open: true,
+        history_share: 0.3,
+        history_paused: true,
+        ..UiPrefs::default()
+    };
+    let p = d.path().join("ui.json");
+    want.save(&p).unwrap();
+    assert_eq!(UiPrefs::load(&p), want);
+    for bad in [
+        r#"{"history_share":7}"#,
+        r#"{"history_share":0}"#,
+        r#"{"history_share":"x"}"#,
+    ] {
+        assert_eq!(UiPrefs::load(&write(&d, bad)).history_share, 0.5, "{bad}");
+    }
+    let old = UiPrefs::load(&write(&d, r#"{"theme":"dark"}"#));
+    assert_eq!((old.history_open, old.history_paused), (false, false));
 }
