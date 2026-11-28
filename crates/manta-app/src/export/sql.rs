@@ -7,7 +7,7 @@ use manta_core::driver::{ColumnInfo, Value};
 use manta_drivers::sql_util::quote_ident;
 
 use super::options::SqlOptions;
-use super::value_text::{exact_number_digits, is_exact_number_type};
+use super::value_text::{exact_number_digits, is_exact_number_type, unique_names};
 
 pub struct SqlWriter {
     engine: EngineKind,
@@ -40,9 +40,9 @@ impl SqlWriter {
     }
 
     pub fn begin(&mut self, w: &mut dyn Write, columns: &[ColumnInfo]) -> io::Result<()> {
-        let cols: Vec<String> = columns
+        let cols: Vec<String> = unique_names(columns)
             .iter()
-            .map(|c| quote_ident(self.engine, &c.name))
+            .map(|name| quote_ident(self.engine, name))
             .collect();
         self.head = format!("INSERT INTO {} ({}) VALUES", self.table, cols.join(", "));
         self.exact = columns
@@ -249,6 +249,19 @@ mod tests {
             let out = run_with(engine, 1, None, &[col("order", "int4")], &ids(1));
             assert!(out.contains(want), "{engine:?}: {out}");
         }
+    }
+
+    #[test]
+    fn sql_duplicate_column_names_made_unique() {
+        let cols = [col("id", "int4"), col("id", "int4"), col("id", "int4")];
+        let out = run_with(EngineKind::Postgres, 1, None, &cols, &[]);
+        assert_eq!(out, "");
+        let rows = [vec![Value::Int(1), Value::Int(2), Value::Int(3)]];
+        let out = run_with(EngineKind::Postgres, 1, None, &cols, &rows);
+        assert!(
+            out.starts_with("INSERT INTO \"t\" (\"id\", \"id_2\", \"id_3\") VALUES"),
+            "{out}"
+        );
     }
 
     #[test]

@@ -1,5 +1,22 @@
 //! Text forms of values shared by the export writers.
 
+use manta_core::driver::ColumnInfo;
+
+/// Column names with repeats suffixed `_2`, `_3`, ...
+pub fn unique_names(columns: &[ColumnInfo]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::with_capacity(columns.len());
+    for c in columns {
+        let mut name = c.name.clone();
+        let mut n = 2;
+        while names.contains(&name) {
+            name = format!("{}_{n}", c.name);
+            n += 1;
+        }
+        names.push(name);
+    }
+    names
+}
+
 /// True for column types whose values must keep their exact digits.
 pub fn is_exact_number_type(data_type: &str) -> bool {
     let base = data_type.split('(').next().unwrap_or("").trim();

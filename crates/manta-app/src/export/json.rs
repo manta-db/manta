@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use manta_core::driver::{ColumnInfo, Value};
 
 use super::options::JsonOptions;
-use super::value_text::{exact_number_digits, hex, is_exact_number_type};
+use super::value_text::{exact_number_digits, hex, is_exact_number_type, unique_names};
 
 pub struct JsonWriter {
     opts: JsonOptions,
@@ -25,7 +25,7 @@ impl JsonWriter {
     }
 
     pub fn begin(&mut self, w: &mut dyn Write, columns: &[ColumnInfo]) -> io::Result<()> {
-        self.keys = unique_keys(columns);
+        self.keys = unique_names(columns);
         self.exact = columns
             .iter()
             .map(|c| is_exact_number_type(&c.data_type))
@@ -103,21 +103,6 @@ fn json_value(v: &Value) -> serde_json::Value {
         Value::Bytes(b) => J::String(hex(b)),
         Value::Json(j) => j.clone(),
     }
-}
-
-/// Column names with repeats suffixed `_2`, `_3`, ...
-fn unique_keys(columns: &[ColumnInfo]) -> Vec<String> {
-    let mut keys: Vec<String> = Vec::with_capacity(columns.len());
-    for c in columns {
-        let mut key = c.name.clone();
-        let mut n = 2;
-        while keys.contains(&key) {
-            key = format!("{}_{n}", c.name);
-            n += 1;
-        }
-        keys.push(key);
-    }
-    keys
 }
 
 #[cfg(test)]
