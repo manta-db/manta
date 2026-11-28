@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::export::ExportSettings;
+use crate::export::{ExportSettings, SqlOptions};
 use crate::history::DEFAULT_SHARE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -32,6 +32,7 @@ pub struct UiPrefs {
     /// Format and options of the last export (the Rows choice is never remembered).
     pub export: ExportSettings,
     /// Folder of the last export, offered again by the next save dialog.
+    #[serde(serialize_with = "serialize_dir")]
     pub export_dir: Option<PathBuf>,
 }
 
@@ -127,41 +128,53 @@ impl UiPrefs {
     }
 }
 
-/// `export` read key by key: a bad value (at any depth) keeps the default for that key only.
+/// `export` read leaf by leaf: a leaf the option types reject (wrong type, unknown variant) keeps
+/// its default and nothing else is affected.
 fn tolerant_export(stored: &serde_json::Value) -> ExportSettings {
     let mut merged = serde_json::to_value(ExportSettings::default()).unwrap_or_default();
-    overlay(&mut merged, stored);
-    serde_json::from_value(merged).unwrap_or_default()
-}
-
-/// Copies `stored` onto `base` leaf by leaf, keeping a leaf only if the whole still parses.
-fn overlay(base: &mut serde_json::Value, stored: &serde_json::Value) {
-    let (Some(base_map), Some(stored_map)) = (base.as_object_mut(), stored.as_object()) else {
-        return;
-    };
-    for (key, new) in stored_map {
-        let Some(slot) = base_map.get_mut(key) else {
+    let mut leaves = Vec::new();
+    collect_leaves(stored, String::new(), &mut leaves);
+    for (pointer, leaf) in leaves {
+        let Some(slot) = merged.pointer_mut(&pointer) else {
             continue;
         };
-        if slot.is_object() {
-            overlay(slot, new);
-        } else {
-            let old = std::mem::replace(slot, new.clone());
-            if !leaf_parses(key, slot) {
-                *slot = old;
+        let old = std::mem::replace(slot, leaf);
+        if serde_json::from_value::<ExportSettings>(merged.clone()).is_err()
+            && let Some(slot) = merged.pointer_mut(&pointer)
+        {
+            *slot = old;
+        }
+    }
+    let mut settings: ExportSettings = serde_json::from_value(merged).unwrap_or_default();
+    // The dialog offers only these batch sizes.
+    if !matches!(settings.sql.rows_per_insert, 1 | 100 | 1000) {
+        settings.sql.rows_per_insert = SqlOptions::default().rows_per_insert;
+    }
+    settings
+}
+
+/// JSON pointers of every non-object value under `value`.
+fn collect_leaves(
+    value: &serde_json::Value,
+    pointer: String,
+    out: &mut Vec<(String, serde_json::Value)>,
+) {
+    match value.as_object() {
+        Some(map) => {
+            for (key, child) in map {
+                let key = key.replace('~', "~0").replace('/', "~1");
+                collect_leaves(child, format!("{pointer}/{key}"), out);
             }
         }
+        None if !pointer.is_empty() => out.push((pointer, value.clone())),
+        None => {}
     }
 }
 
-/// A leaf is valid when its type matches the default's and, for enums, it is a known variant.
-fn leaf_parses(key: &str, v: &serde_json::Value) -> bool {
-    match key {
-        "format" => serde_json::from_value::<crate::export::ExportFormat>(v.clone()).is_ok(),
-        "delimiter" => serde_json::from_value::<crate::export::Delimiter>(v.clone()).is_ok(),
-        "rows_per_insert" => v.as_u64().is_some_and(|n| n <= u16::MAX as u64),
-        _ => v.is_boolean(),
-    }
+/// A path that is not valid UTF-8 cannot be written to JSON; it is skipped rather than failing
+/// the whole save.
+fn serialize_dir<S: serde::Serializer>(dir: &Option<PathBuf>, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_some(&dir.as_deref().and_then(Path::to_str))
 }
 
 /// The persisted prefs, shared by everything that changes them (theme switch, column
@@ -197,12 +210,12 @@ impl PrefsWriter {
         }
     }
 
-    /// Changes some fields; the next flush writes them.
     /// The latest prefs, including changes not yet written.
     pub fn current(&self) -> UiPrefs {
         lock(&self.state).prefs.clone()
     }
 
+    /// Changes some fields; the next flush writes them.
     pub fn update(&self, change: impl FnOnce(&mut UiPrefs)) {
         let mut state = lock(&self.state);
         change(&mut state.prefs);
@@ -272,5 +285,49 @@ mod tests {
             load_text(r#"{"export": 5, "export_dir": 7}"#),
             UiPrefs::default()
         );
+    }
+
+    #[test]
+    fn export_settings_bad_leaves_fall_back_individually() {
+        let got = load_text(
+            r#"{"export": {"format": "json",
+                "csv": {"delimiter": "pipe", "header": "yes", "bom": true},
+                "json": {"lines": true},
+                "sql": {"rows_per_insert": 7, "create_table": true}}}"#,
+        );
+        let mut want = ExportSettings {
+            format: ExportFormat::Json,
+            ..ExportSettings::default()
+        };
+        want.csv.bom = true;
+        want.json.lines = true;
+        want.sql.create_table = true;
+        assert_eq!(got.export, want);
+        for n in [0, 50, 70000] {
+            let got = load_text(&format!(
+                r#"{{"export": {{"sql": {{"rows_per_insert": {n}}}}}}}"#
+            ));
+            assert_eq!(got.export, ExportSettings::default());
+        }
+        let got = load_text(r#"{"export": {"sql": {"rows_per_insert": 1000}}}"#);
+        assert_eq!(got.export.sql.rows_per_insert, 1000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_export_dir_does_not_block_saving() {
+        use std::os::unix::ffi::OsStringExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("ui.json");
+        let bad = PathBuf::from(std::ffi::OsString::from_vec(vec![b'/', 0xff]));
+        let prefs = UiPrefs {
+            theme: ThemePref::Dark,
+            export_dir: Some(bad),
+            ..UiPrefs::default()
+        };
+        prefs.save(&p).unwrap();
+        let got = UiPrefs::load(&p);
+        assert_eq!(got.theme, ThemePref::Dark);
+        assert_eq!(got.export_dir, None);
     }
 }
