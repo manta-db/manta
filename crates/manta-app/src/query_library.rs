@@ -61,8 +61,8 @@ pub struct SavedQuery {
 struct WorktreeQueries {
     connection_id: String,
     database: String,
-    /// Newest first.
-    #[serde(default)]
+    /// Newest first. Only the history kept before `history.db` existed; read once to migrate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     history: Vec<HistoryItem>,
     #[serde(default)]
     saved: Vec<SavedQuery>,
@@ -188,6 +188,26 @@ impl QueryLibrary {
         let before = entry.saved.len();
         entry.saved.retain(|q| q.id != id);
         entry.saved.len() != before
+    }
+
+    /// Every database's history from before `history.db`, with the database it ran on.
+    pub fn legacy_history(&self) -> Vec<(WorktreeKey, HistoryItem)> {
+        self.worktrees
+            .iter()
+            .flat_map(|w| {
+                let key = WorktreeKey::new(&w.connection_id, &w.database);
+                w.history.iter().map(move |h| (key.clone(), h.clone()))
+            })
+            .collect()
+    }
+
+    /// Drops the history arrays (after they moved to `history.db`); a database left with no
+    /// saved queries is dropped too.
+    pub fn clear_history(&mut self) {
+        for w in &mut self.worktrees {
+            w.history.clear();
+        }
+        self.worktrees.retain(|w| !w.saved.is_empty());
     }
 
     /// Drops everything recorded for a deleted connection.

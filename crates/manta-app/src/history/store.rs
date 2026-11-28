@@ -3,8 +3,11 @@
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
+use manta_core::connection::WorktreeKey;
 use rusqlite::types::Value;
 use rusqlite::{Connection, Row, params, params_from_iter};
+
+use crate::query_library::{HistoryItem, RunOutcome};
 
 use super::{
     Filter, NewRun, Outcome, OutcomeFilter, RETENTION_MS, RETENTION_RUNS, Run, Scope, Source,
@@ -172,6 +175,48 @@ impl HistoryStore {
             [RETENTION_RUNS as i64],
         )?;
         Ok(old + over)
+    }
+}
+
+impl HistoryStore {
+    /// Imports the history kept in `queries.json` before this log existed (as Runs of unknown
+    /// connection name), and notes that it did, in one transaction.
+    pub fn import_legacy(&self, entries: &[(WorktreeKey, HistoryItem)]) -> rusqlite::Result<usize> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut written = 0;
+        for (key, item) in entries {
+            let run = NewRun {
+                connection_id: key.connection_id.clone(),
+                connection_name: String::new(),
+                database: key.database.clone(),
+                source: Source::Query,
+                sql: item.sql.clone(),
+                at_ms: item.at_ms,
+                duration_ms: item.duration_ms,
+                outcome: match &item.outcome {
+                    RunOutcome::Rows(n) => Outcome::Rows(*n),
+                    RunOutcome::Affected(n) => Outcome::Affected(*n),
+                    RunOutcome::Error(message) => Outcome::Error(message.clone()),
+                },
+            };
+            written += usize::from(insert(&tx, &run)?);
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('legacy_imported', '1')",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(written)
+    }
+
+    /// Whether [`Self::import_legacy`] already ran.
+    pub fn legacy_imported(&self) -> rusqlite::Result<bool> {
+        self.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'legacy_imported')",
+            [],
+            |row| row.get(0),
+        )
     }
 }
 
