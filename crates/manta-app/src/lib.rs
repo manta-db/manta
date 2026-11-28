@@ -6,6 +6,7 @@ pub mod connection_edit;
 pub mod connection_url;
 pub mod explain;
 pub mod explorer;
+pub mod export;
 pub mod form;
 pub mod grid;
 pub mod history;

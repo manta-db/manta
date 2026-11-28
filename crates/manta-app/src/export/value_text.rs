@@ -1,0 +1,51 @@
+//! Text forms of values shared by the export writers.
+
+/// True for column types whose values must keep their exact digits.
+pub fn is_exact_number_type(data_type: &str) -> bool {
+    let base = data_type.split('(').next().unwrap_or("").trim();
+    ["numeric", "decimal", "newdecimal", "longlong"]
+        .iter()
+        .any(|t| base.eq_ignore_ascii_case(t))
+}
+
+/// Returns `text` when it matches `^-?\d+(\.\d+)?$`.
+pub fn exact_number_digits(text: &str) -> Option<&str> {
+    let body = text.strip_prefix('-').unwrap_or(text);
+    let (int, frac) = match body.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (body, None),
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    (digits(int) && frac.is_none_or(digits)).then_some(text)
+}
+
+/// `0x` followed by lowercase hex.
+pub fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(2 + bytes.len() * 2);
+    s.push_str("0x");
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_number_detection() {
+        for t in ["numeric(10,2)", "NUMERIC", "newdecimal", "longlong"] {
+            assert!(is_exact_number_type(t), "{t}");
+        }
+        for t in ["int4", "text"] {
+            assert!(!is_exact_number_type(t), "{t}");
+        }
+        assert_eq!(exact_number_digits("129.90"), Some("129.90"));
+        for t in ["NaN", "1e5", "12."] {
+            assert_eq!(exact_number_digits(t), None, "{t}");
+        }
+        assert_eq!(hex(&[0xde, 0xad]), "0xdead");
+    }
+}
