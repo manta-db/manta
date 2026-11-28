@@ -16,12 +16,20 @@ pub struct JsonWriter {
 
 impl JsonWriter {
     pub fn new(opts: JsonOptions) -> Self {
-        Self { opts, keys: Vec::new(), exact: Vec::new(), wrote_row: false }
+        Self {
+            opts,
+            keys: Vec::new(),
+            exact: Vec::new(),
+            wrote_row: false,
+        }
     }
 
     pub fn begin(&mut self, w: &mut dyn Write, columns: &[ColumnInfo]) -> io::Result<()> {
         self.keys = unique_keys(columns);
-        self.exact = columns.iter().map(|c| is_exact_number_type(&c.data_type)).collect();
+        self.exact = columns
+            .iter()
+            .map(|c| is_exact_number_type(&c.data_type))
+            .collect();
         self.wrote_row = false;
         if !self.opts.lines {
             w.write_all(b"[")?;
@@ -51,7 +59,11 @@ impl JsonWriter {
 
     pub fn finish(&mut self, w: &mut dyn Write) -> io::Result<()> {
         if !self.opts.lines {
-            let close = if self.opts.pretty && self.wrote_row { "\n]" } else { "]" };
+            let close = if self.opts.pretty && self.wrote_row {
+                "\n]"
+            } else {
+                "]"
+            };
             w.write_all(close.as_bytes())?;
         }
         w.flush()
@@ -141,7 +153,10 @@ mod tests {
     }
 
     fn two_rows() -> Vec<Vec<Value>> {
-        vec![vec![Value::Int(1), Value::Null], vec![Value::Int(2), t("x")]]
+        vec![
+            vec![Value::Int(1), Value::Null],
+            vec![Value::Int(2), t("x")],
+        ]
     }
 
     fn id_note() -> Vec<ColumnInfo> {
@@ -151,9 +166,15 @@ mod tests {
     #[test]
     fn json_array_pretty() {
         let out = run(opts(false, true), &id_note(), &two_rows());
-        assert_eq!(out, "[\n  {\"id\":1,\"note\":null},\n  {\"id\":2,\"note\":\"x\"}\n]");
+        assert_eq!(
+            out,
+            "[\n  {\"id\":1,\"note\":null},\n  {\"id\":2,\"note\":\"x\"}\n]"
+        );
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v, serde_json::json!([{"id":1,"note":null},{"id":2,"note":"x"}]));
+        assert_eq!(
+            v,
+            serde_json::json!([{"id":1,"note":null},{"id":2,"note":"x"}])
+        );
     }
 
     #[test]
@@ -189,7 +210,13 @@ mod tests {
 
     #[test]
     fn json_values() {
-        let cols = vec![col("a", "bool"), col("b", "int8"), col("c", "float8"), col("d", "json"), col("e", "bytea")];
+        let cols = vec![
+            col("a", "bool"),
+            col("b", "int8"),
+            col("c", "float8"),
+            col("d", "json"),
+            col("e", "bytea"),
+        ];
         let rows = vec![vec![
             Value::Bool(true),
             Value::Int(-3),
@@ -198,10 +225,22 @@ mod tests {
             Value::Bytes(vec![0xde, 0xad]),
         ]];
         let out = run(opts(true, false), &cols, &rows);
-        assert_eq!(out, "{\"a\":true,\"b\":-3,\"c\":\"NaN\",\"d\":{\"a\":[1]},\"e\":\"0xdead\"}\n");
-        let rows = vec![vec![Value::Bool(false), Value::Int(0), Value::Float(1.5), Value::Null, Value::Null]];
+        assert_eq!(
+            out,
+            "{\"a\":true,\"b\":-3,\"c\":\"NaN\",\"d\":{\"a\":[1]},\"e\":\"0xdead\"}\n"
+        );
+        let rows = vec![vec![
+            Value::Bool(false),
+            Value::Int(0),
+            Value::Float(1.5),
+            Value::Null,
+            Value::Null,
+        ]];
         let out = run(opts(true, false), &cols, &rows);
-        assert_eq!(out, "{\"a\":false,\"b\":0,\"c\":1.5,\"d\":null,\"e\":null}\n");
+        assert_eq!(
+            out,
+            "{\"a\":false,\"b\":0,\"c\":1.5,\"d\":null,\"e\":null}\n"
+        );
     }
 
     #[test]
@@ -232,7 +271,11 @@ mod tests {
 
     #[test]
     fn json_escapes_control_chars() {
-        let out = run(opts(true, false), &[col("a", "text")], &[vec![t("a\nb\u{1}")]]);
+        let out = run(
+            opts(true, false),
+            &[col("a", "text")],
+            &[vec![t("a\nb\u{1}")]],
+        );
         assert_eq!(out, "{\"a\":\"a\\nb\\u0001\"}\n");
         let v: serde_json::Value = serde_json::from_str(out.trim_end()).unwrap();
         assert_eq!(v["a"], "a\nb\u{1}");

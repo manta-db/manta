@@ -44,7 +44,12 @@ pub struct CsvOptions {
 
 impl Default for CsvOptions {
     fn default() -> Self {
-        Self { header: true, delimiter: Delimiter::Comma, null_as_text: false, bom: false }
+        Self {
+            header: true,
+            delimiter: Delimiter::Comma,
+            null_as_text: false,
+            bom: false,
+        }
     }
 }
 
@@ -58,7 +63,10 @@ pub struct JsonOptions {
 
 impl Default for JsonOptions {
     fn default() -> Self {
-        Self { lines: false, pretty: true }
+        Self {
+            lines: false,
+            pretty: true,
+        }
     }
 }
 
@@ -72,7 +80,10 @@ pub struct SqlOptions {
 
 impl Default for SqlOptions {
     fn default() -> Self {
-        Self { rows_per_insert: 100, create_table: false }
+        Self {
+            rows_per_insert: 100,
+            create_table: false,
+        }
     }
 }
 

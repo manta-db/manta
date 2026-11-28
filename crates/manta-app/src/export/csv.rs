@@ -107,8 +107,17 @@ mod tests {
 
     #[test]
     fn csv_quotes_per_rfc4180() {
-        let o = CsvOptions { header: false, ..Default::default() };
-        let rows = vec![vec![t("a,b"), t("say \"hi\""), t("line1\nline2"), t("cr\r"), t("plain")]];
+        let o = CsvOptions {
+            header: false,
+            ..Default::default()
+        };
+        let rows = vec![vec![
+            t("a,b"),
+            t("say \"hi\""),
+            t("line1\nline2"),
+            t("cr\r"),
+            t("plain"),
+        ]];
         assert_eq!(
             s(run(o, &["a", "b", "c", "d", "e"], &rows)),
             "\"a,b\",\"say \"\"hi\"\"\",\"line1\nline2\",\"cr\r\",plain\n"
@@ -117,10 +126,18 @@ mod tests {
 
     #[test]
     fn csv_semicolon_and_tab_quote_their_own_delimiter() {
-        let semi = CsvOptions { header: false, delimiter: Delimiter::Semicolon, ..Default::default() };
+        let semi = CsvOptions {
+            header: false,
+            delimiter: Delimiter::Semicolon,
+            ..Default::default()
+        };
         let rows = vec![vec![t("a;b"), t("a,b")]];
         assert_eq!(s(run(semi, &["x", "y"], &rows)), "\"a;b\";a,b\n");
-        let tab = CsvOptions { header: false, delimiter: Delimiter::Tab, ..Default::default() };
+        let tab = CsvOptions {
+            header: false,
+            delimiter: Delimiter::Tab,
+            ..Default::default()
+        };
         let rows = vec![vec![t("a\tb"), t("c")]];
         assert_eq!(s(run(tab, &["x", "y"], &rows)), "\"a\tb\"\tc\n");
     }
@@ -128,15 +145,25 @@ mod tests {
     #[test]
     fn csv_null_empty_or_text() {
         let rows = vec![vec![Value::Null, t("NULL")]];
-        let o = CsvOptions { header: false, ..Default::default() };
+        let o = CsvOptions {
+            header: false,
+            ..Default::default()
+        };
         assert_eq!(s(run(o, &["a", "b"], &rows)), ",NULL\n");
-        let o = CsvOptions { header: false, null_as_text: true, ..Default::default() };
+        let o = CsvOptions {
+            header: false,
+            null_as_text: true,
+            ..Default::default()
+        };
         assert_eq!(s(run(o, &["a", "b"], &rows)), "NULL,NULL\n");
     }
 
     #[test]
     fn csv_value_text() {
-        let o = CsvOptions { header: false, ..Default::default() };
+        let o = CsvOptions {
+            header: false,
+            ..Default::default()
+        };
         let rows = vec![vec![
             Value::Bool(true),
             Value::Int(-3),
@@ -152,24 +179,39 @@ mod tests {
 
     #[test]
     fn csv_bom_and_header() {
-        let o = CsvOptions { bom: true, ..Default::default() };
+        let o = CsvOptions {
+            bom: true,
+            ..Default::default()
+        };
         let out = run(o, &["a"], &[vec![t("x")]]);
         assert_eq!(&out[..3], &[0xEF, 0xBB, 0xBF]);
         assert_eq!(s(out[3..].to_vec()), "a\nx\n");
-        let o = CsvOptions { header: false, ..Default::default() };
+        let o = CsvOptions {
+            header: false,
+            ..Default::default()
+        };
         assert_eq!(s(run(o, &["a"], &[vec![t("x")]])), "x\n");
     }
 
     #[test]
     fn empty_csv() {
         assert_eq!(s(run(CsvOptions::default(), &["a", "b"], &[])), "a,b\n");
-        let o = CsvOptions { header: false, ..Default::default() };
+        let o = CsvOptions {
+            header: false,
+            ..Default::default()
+        };
         assert_eq!(s(run(o, &["a", "b"], &[])), "");
     }
 
     #[test]
     fn non_ascii_round_trips() {
-        let o = CsvOptions { header: false, ..Default::default() };
-        assert_eq!(s(run(o, &["a"], &[vec![t("Tiếng Việt ✓")]])), "Tiếng Việt ✓\n");
+        let o = CsvOptions {
+            header: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            s(run(o, &["a"], &[vec![t("Tiếng Việt ✓")]])),
+            "Tiếng Việt ✓\n"
+        );
     }
 }
