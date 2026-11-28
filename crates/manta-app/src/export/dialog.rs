@@ -122,6 +122,17 @@ impl ExportDialogModel {
         }
     }
 
+    /// The dialog again after a failed run, for what the tab shows now (`origin`): the
+    /// failed run's format, options and table name, and its Rows choice where both offer one.
+    pub fn retry_from(failed: &Self, origin: ExportOrigin) -> Self {
+        let mut model = Self::new(origin, failed.engine, failed.settings);
+        if failed.rows_section().is_some() && model.rows_section().is_some() {
+            model.rows = failed.rows;
+        }
+        model.sql_table = failed.sql_table.clone();
+        model
+    }
+
     pub fn title(&self) -> String {
         match &self.origin {
             ExportOrigin::Table { object, .. } => format!("Export {object}"),
@@ -569,5 +580,43 @@ mod tests {
         assert_eq!(model(query(false)).title(), "Export query result");
         assert!(model(table(None, None, None)).create_table_available());
         assert!(!model(query(false)).create_table_available());
+    }
+    #[test]
+    fn retry_takes_the_current_origin_and_keeps_the_choices() {
+        let mut failed = model(table(Some("bad filter"), None, Some(10)));
+        failed.settings.format = ExportFormat::SqlInsert;
+        failed.settings.sql.rows_per_insert = 1;
+        failed.rows = RowsChoice::Loaded;
+        failed.sql_table = "orders_copy".into();
+        let r = ExportDialogModel::retry_from(&failed, table(Some("a = 1"), None, Some(3)));
+        assert_eq!(r.origin, table(Some("a = 1"), None, Some(3)));
+        assert_eq!(r.settings, failed.settings);
+        assert_eq!(r.rows, RowsChoice::Loaded);
+        assert_eq!(r.sql_table, "orders_copy");
+        assert_eq!(r.engine, EngineKind::Postgres);
+        assert_eq!(r.source(), None);
+        let mut all = failed.clone();
+        all.rows = RowsChoice::All;
+        let r = ExportDialogModel::retry_from(&all, table(Some("a = 1"), None, Some(3)));
+        assert!(matches!(
+            r.source(),
+            Some(ReadSource::Object { filter: Some(f), .. }) if f == "a = 1"
+        ));
+    }
+
+    #[test]
+    fn retry_keeps_rows_only_where_there_is_a_choice() {
+        let mut failed = model(query(true));
+        failed.rows = RowsChoice::Loaded;
+        let mut new_sql = query(true);
+        if let ExportOrigin::Query { sql, .. } = &mut new_sql {
+            *sql = "SELECT 2".into();
+        }
+        let r = ExportDialogModel::retry_from(&failed, new_sql.clone());
+        assert_eq!(r.rows, RowsChoice::Loaded);
+        assert_eq!(r.origin, new_sql);
+        // No Rows choice was made on an untruncated result: the new one starts at All.
+        let r = ExportDialogModel::retry_from(&model(query(false)), query(true));
+        assert_eq!(r.rows, RowsChoice::All);
     }
 }

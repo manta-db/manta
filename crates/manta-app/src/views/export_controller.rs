@@ -353,8 +353,9 @@ impl<V: 'static> ExportController<V> {
         self.set_state(ExportState::Cancelled, cx);
     }
 
-    /// Retry on the Failed toast: the dialog again, with the same choices. With nothing to
-    /// export right now (no page loaded, a run under way) the toast stays.
+    /// Retry on the Failed toast: the dialog again with the same choices, for what the tab
+    /// shows now (a fixed filter or query). With nothing to export right now (no page
+    /// loaded, a run under way) the toast stays.
     fn retry(&mut self, source: Option<ExportSource>, window: &mut Window, cx: &mut Context<V>) {
         if source.is_none() {
             return;
@@ -362,7 +363,8 @@ impl<V: 'static> ExportController<V> {
         let state = std::mem::replace(&mut self.state, ExportState::Idle);
         self.timer = None;
         if let (ExportState::Failed { retry, .. }, Some(source)) = (state, source) {
-            self.show_dialog(retry, source, window, cx);
+            let model = ExportDialogModel::retry_from(&retry, source.origin.clone());
+            self.show_dialog(model, source, window, cx);
         }
         cx.notify();
     }
