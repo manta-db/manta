@@ -81,7 +81,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
         )
         .into_any_element()
     } else {
-        layout(shell, key, worktree, &worktree.split_root, cx)
+        layout(shell, key, worktree, &worktree.split_root, &[], cx)
     };
     let docked = visible_sessions(worktree);
     let undocked = card_views(shell, worktree, |s| !docked.contains(&s));
@@ -627,6 +627,7 @@ fn layout(
     key: &WorktreeKey,
     worktree: &WorktreeState,
     node: &SplitNode,
+    path: &[usize],
     cx: &mut Context<Shell>,
 ) -> AnyElement {
     match node {
@@ -643,19 +644,134 @@ fn layout(
                 cx,
             )))
             .into_any_element(),
-        SplitNode::Split { axis, children, .. } => div()
-            .size_full()
-            .flex()
-            .when(*axis == SplitAxis::Vertical, |d| d.flex_col())
-            .children(children.iter().map(|child| {
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .child(layout(shell, key, worktree, child, cx))
-            }))
-            .into_any_element(),
+        SplitNode::Split {
+            axis,
+            sizes,
+            children,
+        } => {
+            let horizontal = *axis == SplitAxis::Horizontal;
+            let mut items = Vec::new();
+            for (i, (child, size)) in children.iter().zip(sizes).enumerate() {
+                if i > 0 {
+                    items.push(divider(path, i - 1, horizontal, cx).into_any_element());
+                }
+                let mut child_path = path.to_vec();
+                child_path.push(i);
+                items.push(
+                    div()
+                        .flex_basis(relative(*size))
+                        .flex_shrink(1.)
+                        .min_w_0()
+                        .min_h_0()
+                        .when(horizontal, |d| d.h_full())
+                        .when(!horizontal, |d| d.w_full())
+                        .child(layout(shell, key, worktree, child, &child_path, cx))
+                        .into_any_element(),
+                );
+            }
+            let (resize_key, own_path) = (key.clone(), path.to_vec());
+            div()
+                .size_full()
+                .flex()
+                .when(!horizontal, |d| d.flex_col())
+                .on_drag_move(
+                    cx.listener(move |this, e: &DragMoveEvent<DividerDrag>, _, cx| {
+                        let drag = e.drag(cx);
+                        if drag.path != own_path {
+                            return;
+                        }
+                        let index = drag.index;
+                        let (offset, length) = if horizontal {
+                            (e.event.position.x - e.bounds.origin.x, e.bounds.size.width)
+                        } else {
+                            (e.event.position.y - e.bounds.origin.y, e.bounds.size.height)
+                        };
+                        if f32::from(length) <= 0.0 {
+                            return;
+                        }
+                        let at = f32::from(offset) / f32::from(length);
+                        if this
+                            .state
+                            .worktree_mut(&resize_key)
+                            .set_divider(&own_path, index, at)
+                        {
+                            cx.notify();
+                        }
+                    }),
+                )
+                .children(items)
+                .into_any_element()
+        }
     }
+}
+
+/// Dragging a divider: the split (`path` from the root) and the boundary after child `index`.
+#[derive(Clone)]
+struct DividerDrag {
+    path: Vec<usize>,
+    index: usize,
+}
+
+/// A divider shows no ghost while dragged.
+impl Render for DividerDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// The 1px line between two panes (2px `accent` while hovered) with a 5px hit area; dragging
+/// it resizes the panes on both sides.
+fn divider(path: &[usize], index: usize, horizontal: bool, cx: &mut Context<Shell>) -> Div {
+    let p = palette(cx);
+    let id = SharedString::from(format!(
+        "divider-{}-{index}",
+        path.iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(".")
+    ));
+    let payload = DividerDrag {
+        path: path.to_vec(),
+        index,
+    };
+    let line = div()
+        .bg(rgb(p.border))
+        .when(horizontal, |d| d.w(px(1.)).h_full())
+        .when(!horizontal, |d| d.h(px(1.)).w_full())
+        .group_hover(id.clone(), |s| {
+            let s = s.bg(rgb(p.accent));
+            if horizontal { s.w(px(2.)) } else { s.h(px(2.)) }
+        });
+    let hit = div()
+        .id(id.clone())
+        .group(id)
+        .absolute()
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(horizontal, |d| {
+            d.top_0()
+                .bottom_0()
+                .left(px(-2.))
+                .w(px(5.))
+                .cursor(CursorStyle::ResizeLeftRight)
+        })
+        .when(!horizontal, |d| {
+            d.left_0()
+                .right_0()
+                .top(px(-2.))
+                .h(px(5.))
+                .cursor(CursorStyle::ResizeUpDown)
+        })
+        .on_drag(payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
+        .child(line);
+    div()
+        .relative()
+        .flex_none()
+        .bg(rgb(p.border))
+        .when(horizontal, |d| d.w(px(1.)).h_full())
+        .when(!horizontal, |d| d.h(px(1.)).w_full())
+        .child(hit)
 }
 
 fn pane(
