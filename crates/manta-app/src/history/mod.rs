@@ -6,11 +6,14 @@
 
 use std::path::Path;
 
-use manta_core::connection::WorktreeKey;
+use manta_core::classifier::QueryClassifier;
+use manta_core::connection::{EngineKind, WorktreeKey};
 
 use crate::query_library::QueryLibrary;
+use crate::query_params::param_names;
 
 pub mod format;
+pub mod listing;
 mod store;
 
 pub use store::HistoryStore;
@@ -218,6 +221,49 @@ impl Filter {
     }
 }
 
+/// What a new Query tab does once it opens with a run's SQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabStart {
+    Run,
+    Explain,
+    ExplainAnalyze,
+    /// Ask for a name to save the text under.
+    Name,
+}
+
+/// What "Run in new tab" starts for a run's SQL: nothing when the text has parameters (they
+/// need values first); Explain again for an Explain; otherwise the same kind of run, but only
+/// for a read, so a write never re-runs from the history by accident.
+pub fn rerun_start(source: Source, engine: EngineKind, sql: &str) -> Option<TabStart> {
+    if !param_names(engine, sql).is_empty() {
+        return None;
+    }
+    let read = || QueryClassifier::classify(engine, sql).is_read_only();
+    match source {
+        Source::Explain => Some(TabStart::Explain),
+        Source::Query => read().then_some(TabStart::Run),
+        Source::ExplainAnalyze => read().then_some(TabStart::ExplainAnalyze),
+    }
+}
+
+/// The History drawer is never shorter than this.
+pub const DRAWER_MIN_PX: f32 = 180.;
+/// The editor above the drawer is never shorter than this.
+pub const EDITOR_MIN_PX: f32 = 120.;
+/// The drawer's share of the editor + drawer area until the user drags it.
+pub const DEFAULT_SHARE: f32 = 0.5;
+
+/// The drawer's share of the editor + drawer area (`body_top`, `body_height`) when its top edge
+/// is dragged to `pointer_y`, keeping both minimums; [`DEFAULT_SHARE`] when they do not fit.
+pub fn share_at(pointer_y: f32, body_top: f32, body_height: f32) -> f32 {
+    if body_height < DRAWER_MIN_PX + EDITOR_MIN_PX {
+        return DEFAULT_SHARE;
+    }
+    let drawer =
+        (body_top + body_height - pointer_y).clamp(DRAWER_MIN_PX, body_height - EDITOR_MIN_PX);
+    drawer / body_height
+}
+
 /// Moves the history kept in `queries.json` (before `history.db`) into `store`, then rewrites
 /// `queries.json` without it (saved queries stay). Runs are imported once: when the rewrite failed
 /// last time, the leftover arrays are only cleared. A failed import leaves `queries.json` as it
@@ -294,5 +340,40 @@ mod tests {
         assert_eq!(migrate_legacy(&store, &mut library, &path), 0);
         assert_eq!(store.count(&Filter::new(Scope::All)).unwrap(), 2);
         assert!(QueryLibrary::load(&path, 0).legacy_history().is_empty());
+    }
+
+    #[test]
+    fn rerun_runs_only_reads_without_parameters() {
+        let e = EngineKind::Sqlite;
+        assert_eq!(
+            rerun_start(Source::Query, e, "select 1"),
+            Some(TabStart::Run)
+        );
+        assert_eq!(rerun_start(Source::Query, e, "delete from t"), None);
+        assert_eq!(
+            rerun_start(Source::Query, e, "select * from t where id = :id"),
+            None
+        );
+        assert_eq!(
+            rerun_start(Source::Explain, e, "delete from t"),
+            Some(TabStart::Explain)
+        );
+        assert_eq!(
+            rerun_start(Source::ExplainAnalyze, e, "select 1"),
+            Some(TabStart::ExplainAnalyze)
+        );
+        assert_eq!(
+            rerun_start(Source::ExplainAnalyze, e, "update t set x = 1"),
+            None
+        );
+    }
+
+    #[test]
+    fn drawer_share_keeps_both_minimums() {
+        assert_eq!(share_at(400., 0., 800.), 0.5);
+        assert_eq!(share_at(790., 0., 800.), 180. / 800.);
+        assert_eq!(share_at(10., 0., 800.), 680. / 800.);
+        assert_eq!(share_at(500., 100., 800.), 0.5);
+        assert_eq!(share_at(100., 0., 250.), DEFAULT_SHARE);
     }
 }
