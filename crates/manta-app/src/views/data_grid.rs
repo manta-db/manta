@@ -176,6 +176,7 @@ pub fn body_cell(
     width: Pixels,
     value: &Value,
     staged: bool,
+    selected_cell: bool,
 ) -> Stateful<Div> {
     let numeric = matches!(value, Value::Int(_) | Value::Float(_));
     div()
@@ -199,6 +200,17 @@ pub fn body_cell(
                     .size_full()
                     .border_1()
                     .border_color(with_alpha(p.staged, p.staged_border_alpha)),
+            )
+        })
+        .when(selected_cell, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .border_1()
+                    .border_color(rgb(p.accent)),
             )
         })
 }
@@ -230,7 +242,7 @@ pub fn read_only_rows(
             Some(
                 body_row(p, r, false)
                     .children(row.iter().enumerate().map(|(c, value)| {
-                        body_cell(p, r * columns + c, widths[c], value, false)
+                        body_cell(p, r * columns + c, widths[c], value, false, false)
                             .child(cell_value(p, value, false))
                     }))
                     .into_any_element(),

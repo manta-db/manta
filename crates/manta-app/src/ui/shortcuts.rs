@@ -48,6 +48,8 @@ gpui_kit::actions!(
         DeleteHistoryRun,
         /// Copies the selected History entry's SQL (Ctrl+C, Cmd+C on macOS).
         CopyHistoryRun,
+        /// Peeks at the foreign-key target of the selected cell (Ctrl+Enter, Cmd+Enter on macOS).
+        PeekReference,
     ]
 );
 
@@ -63,6 +65,20 @@ pub const PLUS_MENU: &str = "PlusMenu";
 pub const ENGINE_PICKER: &str = "EnginePicker";
 /// Key context of a Query tab.
 pub const QUERY_VIEW: &str = "QueryView";
+/// Key context of a Table tab's data grid.
+pub const TABLE_GRID: &str = "TableGrid";
+/// Peek-reference chord of a Table grid.
+const PEEK_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-enter"
+} else {
+    "ctrl-enter"
+};
+/// Display label for [`PeekReference`].
+pub const PEEK_SHORTCUT_LABEL: &str = if cfg!(target_os = "macos") {
+    "Cmd+Enter"
+} else {
+    "Ctrl+Enter"
+};
 /// Explain chords of a Query tab. Not Ctrl on macOS, where Ctrl+E is the editor's "end of line".
 const EXPLAIN_KEYS: &str = if cfg!(target_os = "macos") {
     "cmd-e"
@@ -163,6 +179,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-backspace", DeleteHistoryRun, Some(HISTORY_LIST)),
         KeyBinding::new(COPY_KEYS, CopyHistoryRun, Some(HISTORY_LIST)),
+        KeyBinding::new(PEEK_KEYS, PeekReference, Some(TABLE_GRID)),
     ]
 }
 

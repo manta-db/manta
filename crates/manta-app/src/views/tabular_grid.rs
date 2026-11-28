@@ -9,13 +9,17 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Disableable as _, Selectable as _};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
 use manta_app::export::dialog::ExportOrigin;
-use manta_app::fk_nav::{FkTarget, PeekSet, fk_target, keys_for_column, referencing_target};
+use manta_app::fk_nav::{
+    FkTarget, PeekSet, PeekState, fk_target, keys_for_column, referencing_target,
+};
 use manta_app::form::engine_label;
 use manta_app::grid::{
     PAGE_SIZE, check_filter, column_editable, edit_block_reason, edit_text, has_next_page,
@@ -24,6 +28,7 @@ use manta_app::grid::{
 use manta_app::state::StagedEdits;
 use manta_app::ui::chrome::empty_state;
 use manta_app::ui::components::{access_pill, ghost_button, icon_button, primary_button};
+use manta_app::ui::shortcuts::{CloseOverlay, PEEK_SHORTCUT_LABEL, PeekReference, TABLE_GRID};
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_app::ui::tokens::Palette;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
@@ -40,6 +45,9 @@ use crate::views::data_grid::{self, column_widths};
 use crate::views::export_controller::{ExportController, ExportSource};
 use crate::views::fk_peek;
 use crate::views::schema_inspector;
+
+/// Reserved `PeekSet` slot for the cell-anchored peek popover (one at a time).
+const POPOVER_SLOT: usize = usize::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -84,6 +92,12 @@ pub struct TableView {
     filter_input: Entity<InputState>,
     filter_error: Option<String>,
     selected_row: Option<usize>,
+    selected_cell: Option<(usize, usize)>,
+    grid_focus: FocusHandle,
+    /// Open cell-anchored peek popover: `((row, col), target)`.
+    popover: Option<((usize, usize), FkTarget)>,
+    /// Grid scroll offsets when `popover` opened; changing either closes it.
+    popover_scroll: Option<(Pixels, Pixels)>,
     /// Cell (row, column) being edited in `edit_input`.
     editing: Option<(usize, usize)>,
     edit_input: Entity<InputState>,
@@ -178,6 +192,10 @@ impl TableView {
             filter_input,
             filter_error: None,
             selected_row: None,
+            selected_cell: None,
+            grid_focus: cx.focus_handle(),
+            popover: None,
+            popover_scroll: None,
             editing: None,
             edit_input,
             edit_error: None,
@@ -333,8 +351,62 @@ impl TableView {
 
     fn clear_peeks(&mut self) {
         self.peeks.clear();
+        self.popover = None;
+        self.popover_scroll = None;
         for (_, job) in self.peek_tasks.drain() {
             job.abort();
+        }
+    }
+
+    fn scroll_offsets(&self) -> (Pixels, Pixels) {
+        (
+            self.list_scroll.0.borrow().base_handle.offset().y,
+            self.h_scroll.offset().x,
+        )
+    }
+
+    fn close_popover(&mut self, cx: &mut Context<Self>) {
+        if self.popover.take().is_some() {
+            self.popover_scroll = None;
+            self.peeks.close(POPOVER_SLOT);
+            if let Some(job) = self.peek_tasks.remove(&POPOVER_SLOT) {
+                job.abort();
+            }
+            cx.notify();
+        }
+    }
+
+    fn open_popover(&mut self, r: usize, c: usize, target: FkTarget, cx: &mut Context<Self>) {
+        self.popover = Some(((r, c), target.clone()));
+        self.popover_scroll = Some(self.scroll_offsets());
+        self.start_peek(POPOVER_SLOT, target, cx);
+    }
+
+    fn peek_selected_cell(&mut self, cx: &mut Context<Self>) {
+        let Some((r, c)) = self.selected_cell else {
+            return;
+        };
+        let (Some(page), Loadable::Ready(schema)) = (&self.page, &self.schema) else {
+            return;
+        };
+        let Some(column) = page.result.columns.get(c) else {
+            return;
+        };
+        let Some(shown_row) = self.row_values(r) else {
+            return;
+        };
+        let Some(fk) = keys_for_column(schema, &column.name).first().copied() else {
+            return;
+        };
+        if let Some(target) = fk_target(
+            self.engine,
+            self.access,
+            &self.key.database,
+            fk,
+            &page.result.columns,
+            &shown_row,
+        ) {
+            self.open_popover(r, c, target, cx);
         }
     }
 
@@ -407,6 +479,7 @@ impl TableView {
                     let widths = column_widths(&result);
                     view.page = Some(Page { result, widths });
                     view.selected_row = None;
+                    view.selected_cell = None;
                     view.editing = None;
                     view.edit_error = None;
                     view.edit_hint = None;
@@ -472,6 +545,22 @@ impl TableView {
         )
     }
 
+    fn select_cell(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // Clicking elsewhere abandons an unfinished edit.
+        self.editing = None;
+        self.edit_error = None;
+        self.edit_hint = None;
+        if self.selected_row != Some(row) {
+            self.clear_peeks();
+        } else {
+            self.close_popover(cx);
+        }
+        self.selected_row = Some(row);
+        self.selected_cell = Some((row, col));
+        self.grid_focus.focus(window, cx);
+        cx.notify();
+    }
+
     fn cell_clicked(
         &mut self,
         row: usize,
@@ -483,18 +572,11 @@ impl TableView {
         if self.editing == Some((row, col)) {
             return;
         }
-        // Clicking elsewhere abandons an unfinished edit.
-        self.editing = None;
-        self.edit_error = None;
-        self.edit_hint = None;
-        if self.selected_row != Some(row) {
-            self.clear_peeks();
-        }
-        self.selected_row = Some(row);
+        self.select_cell(row, col, window, cx);
         if click_count >= 2 {
             self.start_edit(row, col, window, cx);
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn start_edit(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -780,6 +862,10 @@ impl TableView {
             &self.list_scroll,
             &self.h_scroll,
         )
+        .key_context(TABLE_GRID)
+        .track_focus(&self.grid_focus)
+        .on_action(cx.listener(|this, _: &PeekReference, _, cx| this.peek_selected_cell(cx)))
+        .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| this.close_popover(cx)))
         .when(self.loading, |d| d.opacity(0.6))
         .into_any_element()
     }
@@ -830,30 +916,68 @@ impl TableView {
                     .flatten();
                 let shown_row = self.row_values(r)?;
                 let selected = self.selected_row == Some(r);
+                let ref_entries: Vec<(String, FkTarget)> = match &self.referencing {
+                    Loadable::Ready(keys) => keys
+                        .iter()
+                        .filter_map(|key| {
+                            let target = referencing_target(
+                                self.engine,
+                                self.access,
+                                &self.key.database,
+                                key,
+                                columns,
+                                &shown_row,
+                            )?;
+                            let label = format!("{} ({})", target.table, key.columns.join(", "));
+                            Some((label, target))
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let mono = mono_font(cx);
+                let weak_self = cx.entity().downgrade();
                 let cells = columns.iter().enumerate().map(|(c, column)| {
                     let staged = pk.as_ref().and_then(|pk| self.staged.get(pk, &column.name));
                     let value = &shown_row[c];
                     let cell_id = r * columns.len() + c;
-                    let jump = (self.editing != Some((r, c)))
-                        .then(|| {
-                            let fk = *keys_for_column(schema?, &column.name).first()?;
-                            fk_target(
-                                self.engine,
-                                self.access,
-                                &self.key.database,
-                                fk,
-                                columns,
-                                &shown_row,
-                            )
-                        })
-                        .flatten();
-                    let cell =
-                        data_grid::body_cell(p, cell_id, page.widths[c], value, staged.is_some())
-                            .when(jump.is_some(), |d| d.pr(px(22.)))
-                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                                this.cell_clicked(r, c, event.click_count(), window, cx)
-                            }));
-                    if self.editing == Some((r, c)) {
+                    let cell_targets: Vec<FkTarget> = if self.editing == Some((r, c)) {
+                        Vec::new()
+                    } else {
+                        schema
+                            .map(|s| {
+                                keys_for_column(s, &column.name)
+                                    .into_iter()
+                                    .filter_map(|fk| {
+                                        fk_target(
+                                            self.engine,
+                                            self.access,
+                                            &self.key.database,
+                                            fk,
+                                            columns,
+                                            &shown_row,
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let jump = cell_targets.first().cloned();
+                    let is_selected_cell = self.selected_cell == Some((r, c));
+                    let cell = data_grid::body_cell(
+                        p,
+                        cell_id,
+                        page.widths[c],
+                        value,
+                        staged.is_some(),
+                        is_selected_cell,
+                    )
+                    .when(jump.is_some(), |d| d.pr(px(22.)))
+                    .on_click(cx.listener(
+                        move |this, event: &ClickEvent, window, cx| {
+                            this.cell_clicked(r, c, event.click_count(), window, cx)
+                        },
+                    ));
+                    let cell = if self.editing == Some((r, c)) {
                         cell.child(
                             div()
                                 .w_full()
@@ -873,6 +997,124 @@ impl TableView {
                                     },
                                 )))
                             })
+                    };
+                    let has_menu = !cell_targets.is_empty() || !ref_entries.is_empty();
+                    let cell_el: AnyElement = if has_menu {
+                        let menu_targets = cell_targets;
+                        let menu_refs = ref_entries.clone();
+                        let weak_menu = weak_self.clone();
+                        cell.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, _, window, cx| {
+                                this.select_cell(r, c, window, cx)
+                            }),
+                        )
+                        .context_menu(move |mut menu, window, cx| {
+                            for target in &menu_targets {
+                                let preview_target = target.clone();
+                                let w_preview = weak_menu.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(format!(
+                                        "Preview {} row  {PEEK_SHORTCUT_LABEL}",
+                                        target.table
+                                    ))
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            w_preview
+                                                .update(cx, |this, cx| {
+                                                    this.open_popover(
+                                                        r,
+                                                        c,
+                                                        preview_target.clone(),
+                                                        cx,
+                                                    )
+                                                })
+                                                .ok();
+                                        },
+                                    ),
+                                );
+                                let open_target = target.clone();
+                                let w_open = weak_menu.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(format!("Open {} in new tab", target.table))
+                                        .on_click(move |_, _, cx| {
+                                            w_open
+                                                .update(cx, |_, cx| {
+                                                    cx.emit(OpenJump(open_target.clone()))
+                                                })
+                                                .ok();
+                                        }),
+                                );
+                            }
+                            if !menu_refs.is_empty() {
+                                if !menu_targets.is_empty() {
+                                    menu = menu.separator();
+                                }
+                                let sub_refs = menu_refs.clone();
+                                let w_sub = weak_menu.clone();
+                                menu = menu.submenu(
+                                    "Referenced by",
+                                    window,
+                                    cx,
+                                    move |mut sub, _, _| {
+                                        for (label, target) in &sub_refs {
+                                            let t = target.clone();
+                                            let w = w_sub.clone();
+                                            sub = sub.item(
+                                                PopupMenuItem::new(label.clone()).on_click(
+                                                    move |_, _, cx| {
+                                                        w.update(cx, |_, cx| {
+                                                            cx.emit(OpenJump(t.clone()))
+                                                        })
+                                                        .ok();
+                                                    },
+                                                ),
+                                            );
+                                        }
+                                        sub
+                                    },
+                                );
+                            }
+                            menu
+                        })
+                        .into_any_element()
+                    } else {
+                        cell.into_any_element()
+                    };
+                    if let Some(((pr, pc), ref target)) = self.popover
+                        && (pr, pc) == (r, c)
+                    {
+                        let state = self.peeks.get(POPOVER_SLOT).unwrap_or(&PeekState::Loading);
+                        let w_close = weak_self.clone();
+                        let w_open = weak_self.clone();
+                        let open_target = target.clone();
+                        Popover::new(("fk-peek-popover", cell_id))
+                            .anchor(Anchor::TopLeft)
+                            .open(true)
+                            .on_open_change(move |open, _, cx| {
+                                if !open {
+                                    w_close.update(cx, |this, cx| this.close_popover(cx)).ok();
+                                }
+                            })
+                            .trigger(fk_peek::CellAnchor(cell_el))
+                            .p_2()
+                            .child(fk_peek::peek_popover_card(
+                                p,
+                                target,
+                                state,
+                                mono.clone(),
+                                move |_, _, cx| {
+                                    w_open
+                                        .update(cx, |this, cx| {
+                                            this.close_popover(cx);
+                                            cx.emit(OpenJump(open_target.clone()));
+                                        })
+                                        .ok();
+                                },
+                            ))
+                            .into_any_element()
+                    } else {
+                        cell_el
                     }
                 });
                 Some(
@@ -1405,6 +1647,14 @@ impl TableView {
 
 impl Render for TableView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.popover.is_some() && self.popover_scroll != Some(self.scroll_offsets()) {
+            self.popover = None;
+            self.popover_scroll = None;
+            self.peeks.close(POPOVER_SLOT);
+            if let Some(job) = self.peek_tasks.remove(&POPOVER_SLOT) {
+                job.abort();
+            }
+        }
         let p = palette(cx);
         let body = match self.mode {
             Mode::Data => self.render_data(cx).into_any_element(),
