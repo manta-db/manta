@@ -114,6 +114,10 @@ impl SqlWriter {
                 };
                 format!("'{s}'")
             }
+            // SQLite reads an out-of-range literal as ±Inf; it has no NaN (stored as NULL).
+            Value::Float(f) if self.engine == EngineKind::Sqlite && f.is_infinite() => {
+                if *f > 0.0 { "9e999" } else { "-9e999" }.into()
+            }
             Value::Float(_) => "NULL".into(),
             Value::Text(t) if exact && exact_number_digits(t).is_some() => t.clone(),
             Value::Text(t) => quote_text(t, mysql),
@@ -222,6 +226,11 @@ mod tests {
             (Value::Json(serde_json::json!({"a":1})), ["'{\"a\":1}'"; 3]),
             (Value::Null, ["NULL"; 3]),
             (Value::Float(f64::NAN), ["'NaN'", "NULL", "NULL"]),
+            (Value::Float(f64::INFINITY), ["'Infinity'", "NULL", "9e999"]),
+            (
+                Value::Float(f64::NEG_INFINITY),
+                ["'-Infinity'", "NULL", "-9e999"],
+            ),
         ];
         for (v, want) in cases {
             for (engine, want) in [Postgres, MySql, Sqlite].into_iter().zip(want) {
