@@ -21,14 +21,14 @@ impl CsvWriter {
             w.write_all(&[0xEF, 0xBB, 0xBF])?;
         }
         if self.opts.header {
-            self.line(w, columns.iter().map(|c| c.name.clone()))?;
+            self.line(w, columns.iter().map(|c| (c.name.clone(), false)))?;
         }
         Ok(())
     }
 
     pub fn rows(&mut self, w: &mut dyn Write, rows: &[Vec<Value>]) -> io::Result<()> {
         for row in rows {
-            self.line(w, row.iter().map(|v| self.cell(v)))?;
+            self.line(w, row.iter().map(|v| (self.cell(v), self.quote_empty(v))))?;
         }
         Ok(())
     }
@@ -50,17 +50,29 @@ impl CsvWriter {
         }
     }
 
-    fn line(&self, w: &mut dyn Write, cells: impl Iterator<Item = String>) -> io::Result<()> {
+    /// Under NULL as Empty, an empty string is written `""` so it differs from NULL (as
+    /// PostgreSQL's COPY CSV does).
+    fn quote_empty(&self, v: &Value) -> bool {
+        !self.opts.null_as_text && matches!(v, Value::Text(t) if t.is_empty())
+    }
+
+    /// Writes one line of `(cell, always quote)`.
+    fn line(
+        &self,
+        w: &mut dyn Write,
+        cells: impl Iterator<Item = (String, bool)>,
+    ) -> io::Result<()> {
         let delim = self.opts.delimiter.byte();
         let mut first = true;
-        for cell in cells {
+        for (cell, quote) in cells {
             if !first {
                 w.write_all(&[delim])?;
             }
             first = false;
-            let needs_quotes = cell
-                .bytes()
-                .any(|b| b == delim || matches!(b, b'"' | b'\n' | b'\r'));
+            let needs_quotes = quote
+                || cell
+                    .bytes()
+                    .any(|b| b == delim || matches!(b, b'"' | b'\n' | b'\r'));
             if needs_quotes {
                 write!(w, "\"{}\"", cell.replace('"', "\"\""))?;
             } else {
@@ -156,6 +168,23 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(s(run(o, &["a", "b"], &rows)), "NULL,NULL\n");
+    }
+
+    #[test]
+    fn csv_empty_text_differs_from_null_as_empty() {
+        let rows = vec![vec![Value::Null, t(""), t("x")]];
+        let o = CsvOptions {
+            header: false,
+            ..Default::default()
+        };
+        assert_eq!(s(run(o, &["a", "b", "c"], &rows)), ",\"\",x\n");
+        // With NULL written as `NULL` an empty field is already unambiguous.
+        let o = CsvOptions {
+            header: false,
+            null_as_text: true,
+            ..Default::default()
+        };
+        assert_eq!(s(run(o, &["a", "b", "c"], &rows)), "NULL,,x\n");
     }
 
     #[test]
