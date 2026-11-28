@@ -194,6 +194,28 @@ impl TimeRange {
     }
 }
 
+/// What the user picked in the History drawer: scope, outcome, time range and search text.
+/// The filter is rebuilt from it on every load, so a time range follows the clock.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FilterChoices {
+    pub scope: ScopeKind,
+    pub outcome: OutcomeFilter,
+    pub range: TimeRange,
+    pub text: String,
+}
+
+impl FilterChoices {
+    /// The filter these choices mean for a tab of `key` at `now_ms`.
+    pub fn filter<Tz: chrono::TimeZone>(&self, key: &WorktreeKey, now_ms: u64, tz: &Tz) -> Filter {
+        Filter {
+            scope: self.scope.scope(key),
+            outcome: self.outcome,
+            since_ms: format::since_ms(self.range, now_ms, tz),
+            words: Filter::words_from(&self.text),
+        }
+    }
+}
+
 /// The runs to list: in `scope`, with the outcome, at or after `since_ms`, and containing every
 /// word (lowercase).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,11 +288,16 @@ pub fn share_at(pointer_y: f32, body_top: f32, body_height: f32) -> f32 {
 
 /// Moves the history kept in `queries.json` (before `history.db`) into `store`, then rewrites
 /// `queries.json` without it (saved queries stay). Runs are imported once: when the rewrite failed
-/// last time, the leftover arrays are only cleared. A failed import leaves `queries.json` as it
-/// is. Returns how many runs were imported.
+/// last time, the leftover arrays are only cleared. A failed import, or a store that only lives
+/// in memory, leaves `queries.json` as it is. Returns how many runs were imported.
 pub fn migrate_legacy(store: &HistoryStore, library: &mut QueryLibrary, path: &Path) -> usize {
     let legacy = library.legacy_history();
     if legacy.is_empty() {
+        return 0;
+    }
+    // A log kept in memory would lose the runs at exit: keep them in queries.json for now.
+    if !store.is_persistent() {
+        log::warn!("history.db is not usable; the old query history stays in queries.json");
         return 0;
     }
     let imported = match store.legacy_imported() {
@@ -340,6 +367,59 @@ mod tests {
         assert_eq!(migrate_legacy(&store, &mut library, &path), 0);
         assert_eq!(store.count(&Filter::new(Scope::All)).unwrap(), 2);
         assert!(QueryLibrary::load(&path, 0).legacy_history().is_empty());
+    }
+
+    #[test]
+    fn filter_choices_follow_the_clock() {
+        use chrono::{FixedOffset, TimeZone as _};
+        let tz = FixedOffset::east_opt(7 * 3600).unwrap();
+        let at = |d: u32, h: u32| {
+            tz.with_ymd_and_hms(2026, 11, d, h, 0, 0)
+                .unwrap()
+                .timestamp_millis() as u64
+        };
+        let key = WorktreeKey::new("c1", "a");
+        assert_eq!(
+            FilterChoices::default().filter(&key, at(28, 9), &tz),
+            Filter::new(Scope::Database(key.clone()))
+        );
+        let choices = FilterChoices {
+            range: TimeRange::LastHour,
+            text: "  Users ".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            choices.filter(&key, at(28, 9), &tz).since_ms,
+            Some(at(28, 8))
+        );
+        let later = choices.filter(&key, at(28, 15), &tz);
+        assert_eq!(later.since_ms, Some(at(28, 14)));
+        assert_eq!(later.words, ["users"]);
+        let today = FilterChoices {
+            range: TimeRange::Today,
+            ..Default::default()
+        };
+        assert_eq!(today.filter(&key, at(29, 1), &tz).since_ms, Some(at(29, 0)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migration_skips_an_in_memory_store() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let locked = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(locked.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let store = HistoryStore::open(&locked.path().join("history.db"), 0);
+        std::fs::set_permissions(locked.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if store.is_persistent() {
+            return; // root ignores directory permissions
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queries.json");
+        std::fs::write(&path, LEGACY).unwrap();
+        let mut library = QueryLibrary::load(&path, 0);
+        assert_eq!(migrate_legacy(&store, &mut library, &path), 0);
+        assert_eq!(library.legacy_history().len(), 2);
+        assert_eq!(QueryLibrary::load(&path, 0).legacy_history().len(), 2);
     }
 
     #[test]

@@ -355,6 +355,8 @@ impl QueryView {
             Err(err) => {
                 self.status = None;
                 self.error = Some(err);
+                // The error shows where the results are, under the drawer.
+                self.hide_drawer_for_result(cx);
                 cx.notify();
                 None
             }
@@ -364,12 +366,7 @@ impl QueryView {
     /// Clears the last outcome before a new run or explain and hides the History drawer, so the
     /// result shows (the drawer's open state is not remembered for this); returns the generation.
     fn start(&mut self, cx: &mut Context<Self>) -> u64 {
-        if self.drawer_open {
-            self.drawer_open = false;
-            if let Some((drawer, _)) = &self.drawer {
-                drawer.update(cx, |drawer, _| drawer.hide());
-            }
-        }
+        self.hide_drawer_for_result(cx);
         self.generation += 1;
         self.status = None;
         self.error = None;
@@ -656,6 +653,17 @@ impl QueryView {
         self.editor
             .update(cx, |editor, cx| editor.focus(window, cx));
         cx.notify();
+    }
+
+    /// Hides the History drawer so a result or an error shows in its place (not remembered as
+    /// the user's choice).
+    fn hide_drawer_for_result(&mut self, cx: &mut Context<Self>) {
+        if self.drawer_open {
+            self.drawer_open = false;
+            if let Some((drawer, _)) = &self.drawer {
+                drawer.update(cx, |drawer, _| drawer.hide());
+            }
+        }
     }
 
     /// Shows the History drawer (creating it the first time); `focus` moves keyboard focus into

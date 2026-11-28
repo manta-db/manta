@@ -10,11 +10,12 @@ use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::history::format::{
-    clock, fmt_duration, full_time, outcome_text, place, preview, since_ms, source_tag,
+    clock, fmt_duration, full_time, outcome_text, place, preview, source_tag,
 };
 use manta_app::history::listing::{Item, Listing};
 use manta_app::history::{
-    Filter, Outcome, OutcomeFilter, PAGE, ScopeKind, TabStart, TimeRange, rerun_start,
+    Filter, FilterChoices, Outcome, OutcomeFilter, PAGE, ScopeKind, TabStart, TimeRange,
+    rerun_start,
 };
 use manta_app::state::now_ms;
 use manta_app::ui::chrome::empty_state;
@@ -50,10 +51,11 @@ pub struct HistoryDrawer {
     engine: EngineKind,
     history: Entity<RunHistory>,
     search: Entity<InputState>,
-    scope: ScopeKind,
-    outcome: OutcomeFilter,
-    range: TimeRange,
-    filter: Filter,
+    /// What the user picked; the filter is rebuilt from it on every load (time ranges follow
+    /// the clock).
+    choices: FilterChoices,
+    /// The filter of the list on screen (paging and Clear shown use exactly this).
+    applied: Filter,
     listing: Listing,
     list: ListState,
     /// Runs matching the filter (not only the loaded ones).
@@ -69,8 +71,6 @@ pub struct HistoryDrawer {
     generation: u64,
     loading_more: bool,
     visible: bool,
-    /// The history changed while the drawer was hidden.
-    stale: bool,
     /// The next reload selects the newest run (the drawer was just opened).
     select_first: bool,
     /// The header asks "Delete N runs shown?".
@@ -121,23 +121,20 @@ impl HistoryDrawer {
                     return;
                 }
                 drawer.revision = revision;
+                // A hidden drawer reloads when it is shown again.
                 if drawer.visible {
                     drawer.reload(cx);
-                } else {
-                    drawer.stale = true;
                 }
             }),
         ];
         let revision = history.read(cx).revision();
         Self {
-            filter: Filter::new(ScopeKind::Database.scope(&key)),
+            applied: Filter::new(ScopeKind::Database.scope(&key)),
             key,
             engine,
             history,
             search,
-            scope: ScopeKind::default(),
-            outcome: OutcomeFilter::default(),
-            range: TimeRange::default(),
+            choices: FilterChoices::default(),
             listing: Listing::default(),
             list,
             count: 0,
@@ -148,7 +145,6 @@ impl HistoryDrawer {
             generation: 0,
             loading_more: false,
             visible: false,
-            stale: true,
             select_first: false,
             confirm_clear: false,
             revision,
@@ -156,16 +152,12 @@ impl HistoryDrawer {
         }
     }
 
-    /// Shows the drawer with the newest run selected: reloads it if the history changed
-    /// meanwhile and, with `focus`, moves keyboard focus to the search field.
+    /// Shows the drawer, reloaded (new runs, the clock's time ranges and day headers) with the
+    /// newest run selected; with `focus`, moves keyboard focus to the search field.
     pub fn show(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.visible = true;
-        if self.stale {
-            self.select_first = true;
-            self.reload(cx);
-        } else {
-            self.select_newest();
-        }
+        self.select_first = true;
+        self.reload(cx);
         if focus {
             self.search
                 .update(cx, |search, cx| search.focus(window, cx));
@@ -175,12 +167,7 @@ impl HistoryDrawer {
     /// Rebuilds the filter from the search text and the three choices, then lists the newest
     /// matching runs from the top.
     fn apply_filter(&mut self, cx: &mut Context<Self>) {
-        self.filter = Filter {
-            scope: self.scope.scope(&self.key),
-            outcome: self.outcome,
-            since_ms: since_ms(self.range, now_ms(), &Local),
-            words: Filter::words_from(&self.search.read(cx).value()),
-        };
+        self.choices.text = self.search.read(cx).value().to_string();
         self.select_first = true;
         self.reload(cx);
     }
@@ -196,34 +183,45 @@ impl HistoryDrawer {
             || self.sql_view.focus_handle(cx).contains_focused(window, cx)
     }
 
-    /// Reloads the list from the first page, keeping as many runs as are loaded now.
+    /// Reloads the list from the first page, keeping as many runs as are loaded now and the run
+    /// at the top of the view where it was (unless the newest run is to be selected).
     fn reload(&mut self, cx: &mut Context<Self>) {
-        self.stale = false;
         self.generation += 1;
         self.loading_more = false;
         let generation = self.generation;
         let store = self.history.read(cx).store();
-        let filter = self.filter.clone();
+        let filter = self.choices.filter(&self.key, now_ms(), &Local);
         let limit = PAGE.max(self.listing.runs().len());
-        let job = cx
-            .background_executor()
-            .spawn(async move { (store.query(&filter, limit, 0), store.count(&filter)) });
+        let job = cx.background_executor().spawn(async move {
+            let result = (store.query(&filter, limit, 0), store.count(&filter));
+            (filter, result)
+        });
         cx.spawn(async move |this, cx| {
-            let (runs, count) = job.await;
+            let (filter, (runs, count)) = job.await;
             this.update(cx, |drawer, cx| {
                 if drawer.generation != generation {
                     return;
                 }
                 match (runs, count) {
                     (Ok(runs), Ok(count)) => {
+                        let top = drawer.list.logical_scroll_top();
+                        let anchor = drawer.listing.run_at_item(top.item_ix);
+                        drawer.applied = filter;
                         drawer.count = count;
                         drawer.loaded = true;
                         drawer.listing.replace(runs, limit, now_ms(), &Local);
+                        // `reset` forgets the scroll position and the row heights, so the
+                        // view is put back by row index, not by revealing a row.
                         drawer.list.reset(drawer.listing.items().len());
                         if std::mem::take(&mut drawer.select_first) {
                             drawer.select_newest();
-                        } else {
-                            drawer.reveal_selection();
+                        } else if let Some(item_ix) =
+                            anchor.and_then(|id| drawer.listing.item_of_run(id))
+                        {
+                            drawer.list.scroll_to(ListOffset {
+                                item_ix,
+                                offset_in_item: top.offset_in_item,
+                            });
                         }
                     }
                     (Err(e), _) | (_, Err(e)) => log::warn!("cannot read the query history: {e}"),
@@ -243,7 +241,7 @@ impl HistoryDrawer {
         self.loading_more = true;
         let generation = self.generation;
         let store = self.history.read(cx).store();
-        let filter = self.filter.clone();
+        let filter = self.applied.clone();
         let offset = self.listing.runs().len();
         let job = cx
             .background_executor()
@@ -275,7 +273,7 @@ impl HistoryDrawer {
         if let Some(id) = self.listing.runs().first().map(|run| run.id) {
             self.listing.select(id);
         }
-        self.reveal_selection();
+        self.list.scroll_to(ListOffset::default());
     }
 
     fn reveal_selection(&self) {
@@ -319,8 +317,10 @@ impl HistoryDrawer {
         let Some(id) = self.listing.selected().map(|run| run.id) else {
             return;
         };
-        self.listing.remove(id);
-        self.list.reset(self.listing.items().len());
+        // Only the rows that went leave the list, so it keeps its scroll position.
+        if let Some(rows) = self.listing.remove(id) {
+            self.list.splice(rows, 0);
+        }
         self.count = self.count.saturating_sub(1);
         self.reveal_selection();
         self.history
@@ -332,7 +332,7 @@ impl HistoryDrawer {
     fn finish_clear(&mut self, yes: bool, cx: &mut Context<Self>) {
         self.confirm_clear = false;
         if yes {
-            let filter = self.filter.clone();
+            let filter = self.applied.clone();
             self.history
                 .update(cx, |history, cx| history.delete_matching(filter, cx));
         }
@@ -380,7 +380,7 @@ impl HistoryDrawer {
         let connection = self.history.read(cx).connection_name(run);
         let meta = format!(
             "{}{} · {} ·",
-            place(run, &connection, &self.filter.scope)
+            place(run, &connection, &self.applied.scope)
                 .map(|place| format!("{place} · "))
                 .unwrap_or_default(),
             clock(run.at_ms, &Local),
@@ -468,7 +468,7 @@ impl HistoryDrawer {
         let p = palette(cx);
         let this = cx.entity().downgrade();
         let scope_menu = {
-            let (this, current) = (this.clone(), self.scope);
+            let (this, current) = (this.clone(), self.choices.scope);
             ghost_button(
                 "history-scope",
                 current.label(),
@@ -483,7 +483,7 @@ impl HistoryDrawer {
                             .checked(choice == current)
                             .on_click(move |_, _, cx| {
                                 this.update(cx, |d, cx| {
-                                    d.scope = choice;
+                                    d.choices.scope = choice;
                                     d.apply_filter(cx);
                                 })
                                 .ok();
@@ -494,7 +494,7 @@ impl HistoryDrawer {
             })
         };
         let outcome_menu = {
-            let (this, current) = (this.clone(), self.outcome);
+            let (this, current) = (this.clone(), self.choices.outcome);
             ghost_button(
                 "history-outcome",
                 current.label(),
@@ -509,7 +509,7 @@ impl HistoryDrawer {
                             .checked(choice == current)
                             .on_click(move |_, _, cx| {
                                 this.update(cx, |d, cx| {
-                                    d.outcome = choice;
+                                    d.choices.outcome = choice;
                                     d.apply_filter(cx);
                                 })
                                 .ok();
@@ -520,7 +520,7 @@ impl HistoryDrawer {
             })
         };
         let range_menu = {
-            let current = self.range;
+            let current = self.choices.range;
             ghost_button(
                 "history-range",
                 current.label(),
@@ -535,7 +535,7 @@ impl HistoryDrawer {
                             .checked(choice == current)
                             .on_click(move |_, _, cx| {
                                 this.update(cx, |d, cx| {
-                                    d.range = choice;
+                                    d.choices.range = choice;
                                     d.apply_filter(cx);
                                 })
                                 .ok();
@@ -572,7 +572,7 @@ impl HistoryDrawer {
             return div().into_any_element();
         }
         if self.listing.runs().is_empty() {
-            let default = self.filter == Filter::new(ScopeKind::Database.scope(&self.key));
+            let default = self.choices == FilterChoices::default();
             return empty_state(
                 p,
                 if default {
@@ -631,7 +631,7 @@ impl HistoryDrawer {
         div()
             .id("history-detail")
             .flex_1()
-            .min_w(px(240.))
+            .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()

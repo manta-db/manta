@@ -117,14 +117,32 @@ impl Listing {
         self.selected = Some(self.runs[target].id);
     }
 
-    /// Drops run `id` from the list; when it was selected, the next run (else the previous one)
-    /// is selected instead.
-    pub fn remove(&mut self, id: i64) {
-        let Some(pos) = self.runs.iter().position(|r| r.id == id) else {
-            return;
-        };
+    /// The row showing run `id`.
+    pub fn item_of_run(&self, id: i64) -> Option<usize> {
+        let index = self.runs.iter().position(|r| r.id == id)?;
+        self.items.iter().position(|item| *item == Item::Run(index))
+    }
+
+    /// The run a row stands for: its own, or for a day header the first run under it.
+    pub fn run_at_item(&self, ix: usize) -> Option<i64> {
+        self.items[ix.min(self.items.len())..]
+            .iter()
+            .find_map(|item| match item {
+                Item::Run(i) => Some(self.runs[*i].id),
+                Item::Day(_) => None,
+            })
+            .filter(|_| ix < self.items.len())
+    }
+
+    /// Drops run `id` from the list and returns the rows that went (its own, and its day's
+    /// header when it was the last run of that day); when it was selected, the next run (else
+    /// the previous one) is selected instead.
+    pub fn remove(&mut self, id: i64) -> Option<std::ops::Range<usize>> {
+        let pos = self.runs.iter().position(|r| r.id == id)?;
+        let row = self.items.iter().position(|item| *item == Item::Run(pos))?;
         self.runs.remove(pos);
-        let mut items = Vec::with_capacity(self.items.len());
+        let before = self.items.len();
+        let mut items = Vec::with_capacity(before);
         for item in self.items.drain(..) {
             match item {
                 Item::Run(i) if i == pos => {}
@@ -140,6 +158,7 @@ impl Listing {
             .filter(|&i| !empty_day(i, &items))
             .map(|i| items[i].clone())
             .collect();
+        let dropped = before - kept.len();
         self.items = kept;
         if self.selected == Some(id) {
             self.selected = self
@@ -148,6 +167,8 @@ impl Listing {
                 .or_else(|| pos.checked_sub(1).and_then(|p| self.runs.get(p)))
                 .map(|r| r.id);
         }
+        // The run's row and, when it emptied its day, the header just above it.
+        Some(row + 1 - dropped..row + 1)
     }
 
     /// Whether every matching run is loaded.
@@ -276,6 +297,43 @@ mod tests {
         assert_eq!((ids(&l), l.selected().unwrap().id), (vec![5, 3], 3));
         l.remove(3);
         assert_eq!(l.selected().unwrap().id, 5);
+    }
+
+    #[test]
+    fn remove_reports_the_rows_it_dropped() {
+        let now = at(28, 10);
+        let mut l = Listing::default();
+        l.replace(
+            vec![r(5, at(28, 9)), r(4, at(28, 8)), r(3, at(27, 20))],
+            10,
+            now,
+            &tz(),
+        );
+        // TODAY, 5, 4, YESTERDAY, 3: a run of a day with others is one row...
+        assert_eq!(l.remove(4), Some(2..3));
+        // ...the last run of a day takes its header with it.
+        assert_eq!(l.remove(3), Some(2..4));
+        assert_eq!(l.items(), [Item::Day("TODAY".into()), Item::Run(0)]);
+        assert_eq!(l.remove(99), None);
+    }
+
+    #[test]
+    fn rows_map_to_runs_and_back() {
+        let now = at(28, 10);
+        let mut l = Listing::default();
+        l.replace(
+            vec![r(5, at(28, 9)), r(4, at(28, 8)), r(3, at(27, 20))],
+            10,
+            now,
+            &tz(),
+        );
+        assert_eq!(l.item_of_run(3), Some(4));
+        assert_eq!(l.item_of_run(99), None);
+        // A day header stands for the first run under it.
+        assert_eq!(l.run_at_item(0), Some(5));
+        assert_eq!(l.run_at_item(3), Some(3));
+        assert_eq!(l.run_at_item(2), Some(4));
+        assert_eq!(l.run_at_item(9), None);
     }
 
     #[test]

@@ -39,6 +39,8 @@ const COLUMNS: &str = "id, connection_id, connection_name, database, source, sql
 /// can be shared with background threads.
 pub struct HistoryStore {
     conn: Mutex<Connection>,
+    /// False when the file was unusable and the log lives in memory for this session.
+    persistent: bool,
 }
 
 impl HistoryStore {
@@ -47,8 +49,8 @@ impl HistoryStore {
     /// `<name>.corrupt-<now_ms>` and a fresh one is created; if even that fails, the log lives in
     /// memory for this session.
     pub fn open(path: &Path, now_ms: u64) -> Self {
-        let conn = match open_file(path) {
-            Ok(conn) => conn,
+        let (conn, persistent) = match open_file(path) {
+            Ok(conn) => (conn, true),
             Err(e) => {
                 let mut aside = path.as_os_str().to_owned();
                 aside.push(format!(".corrupt-{now_ms}"));
@@ -68,7 +70,7 @@ impl HistoryStore {
                     let _ = std::fs::remove_file(sibling);
                 }
                 match open_file(path) {
-                    Ok(conn) => conn,
+                    Ok(conn) => (conn, true),
                     Err(e) => {
                         log::warn!(
                             "cannot create {} ({e}); history is kept in memory",
@@ -76,14 +78,20 @@ impl HistoryStore {
                         );
                         let conn = Connection::open_in_memory().expect("in-memory SQLite");
                         conn.execute_batch(SCHEMA).expect("history schema");
-                        conn
+                        (conn, false)
                     }
                 }
             }
         };
         Self {
             conn: Mutex::new(conn),
+            persistent,
         }
+    }
+
+    /// Whether the log is on disk (false: in memory for this session, see [`Self::open`]).
+    pub fn is_persistent(&self) -> bool {
+        self.persistent
     }
 
     fn conn(&self) -> MutexGuard<'_, Connection> {
