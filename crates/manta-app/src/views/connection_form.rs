@@ -18,6 +18,7 @@ use manta_app::connection_dialog::{
     FormTab, Picker, ResultTone, TabMarker, TestResult, TestState, first_error_tab, tab_marker,
     tabs_for, test_result,
 };
+use manta_app::connection_url::parse_connection_url;
 use manta_app::form::{
     ConnectionForm, Field, FieldError, FormKind, SshAuth, StoredSecrets, engine_label, form_kind,
 };
@@ -229,6 +230,11 @@ pub struct ConnectionFormView {
     pub(crate) picker: Picker,
     /// The engine picker's search field.
     pub(crate) search: Entity<InputState>,
+    /// "Paste a connection URL…" was clicked: its field shows in the picker footer.
+    pub(crate) url_open: bool,
+    pub(crate) url_input: Entity<InputState>,
+    /// Why the pasted URL was not used.
+    pub(crate) url_error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -356,6 +362,13 @@ impl ConnectionFormView {
                 cx.notify();
             }
         });
+        let url_input = text_input(
+            window,
+            cx,
+            "postgres://user:password@host:5432/database",
+            false,
+            "",
+        );
         let step = if editing.is_some() {
             Step::Form
         } else {
@@ -387,6 +400,9 @@ impl ConnectionFormView {
             tab: FormTab::General,
             picker: Picker::default(),
             search,
+            url_open: false,
+            url_input,
+            url_error: None,
             _subscriptions: subscriptions,
         }
     }
@@ -537,6 +553,74 @@ impl ConnectionFormView {
             self.tab = tab;
         }
         self.errors = errors;
+    }
+
+    /// "Paste a connection URL…": shows the URL field and focuses it.
+    pub(crate) fn open_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.url_open = true;
+        self.url_error = None;
+        self.url_input.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// Enter in the picker: Use for the URL field when it has focus, else Next.
+    fn confirm_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.url_open && self.url_input.focus_handle(cx).is_focused(window) {
+            self.use_url(window, cx);
+        } else {
+            self.go_to_form(window, cx);
+        }
+    }
+
+    /// Use: fills the form from the pasted URL (keeping what was typed and not in it) and
+    /// goes to step 2. The field is emptied afterwards since it may hold a password.
+    pub(crate) fn use_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.step != Step::Picker {
+            return;
+        }
+        let text = self.url_input.read(cx).value().to_string();
+        let fill = match parse_connection_url(&text) {
+            Ok(fill) => fill,
+            Err(e) => {
+                self.url_error = Some(e.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let mut form = self.collect(cx);
+        form.apply_url(&fill);
+        self.load_inputs(&form, window, cx);
+        self.model.engine = form.engine;
+        self.model.tls_enabled = form.tls_enabled;
+        self.errors.clear();
+        self.picker.select(fill.engine);
+        self.url_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.url_open = false;
+        self.url_error = None;
+        self.step = Step::Form;
+        self.tab = FormTab::General;
+        self.inputs.name.focus_handle(cx).focus(window, cx);
+        self.input_changed(cx);
+    }
+
+    /// Writes the text fields a URL can fill from `form` into their inputs.
+    fn load_inputs(&mut self, form: &ConnectionForm, window: &mut Window, cx: &mut Context<Self>) {
+        let i = &self.inputs;
+        for (input, value) in [
+            (&i.name, &form.name),
+            (&i.host, &form.host),
+            (&i.port, &form.port),
+            (&i.username, &form.username),
+            (&i.password, &form.password),
+            (&i.database, &form.database),
+            (&i.file_path, &form.file_path),
+        ] {
+            if input.read(cx).value().as_ref() != value.as_str() {
+                let value = value.clone();
+                input.update(cx, |state, cx| state.set_value(value, window, cx));
+            }
+        }
     }
 
     /// Back from the form to the picker (New only), with the form's engine current.
@@ -1345,7 +1429,7 @@ impl Render for ConnectionFormView {
                         cx.notify();
                     }))
                     .on_action(cx.listener(|this, _: &ConfirmSelection, window, cx| {
-                        this.go_to_form(window, cx)
+                        this.confirm_picker(window, cx)
                     }))
             })
             .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| this.cancel(cx)))

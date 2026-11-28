@@ -3,7 +3,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{Disableable as _, Icon};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::form::{EngineProfile, engine_label};
@@ -102,27 +102,58 @@ fn tile(
         }))
 }
 
-/// The picker footer: Cancel and Next.
+/// The picker footer: the URL link (or its field), Cancel and Next.
 pub fn render_footer(view: &ConnectionFormView, cx: &mut Context<ConnectionFormView>) -> Div {
     let p = palette(cx);
-    div()
+    let row = div()
         .flex()
         .items_center()
         .gap_2()
         .px_4()
         .py_2()
         .border_t_1()
-        .border_color(rgb(p.border))
-        .child(div().flex_1())
-        .child(
-            ghost_button("cancel-connection", "Cancel", None)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
+        .border_color(rgb(p.border));
+    let row = if view.url_open {
+        row.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&view.url_input).small()),
+                        )
+                        .child(primary_button("use-url", "Use", None).on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| this.use_url(window, cx),
+                        ))),
+                )
+                .when_some(view.url_error.clone(), |d, error| {
+                    d.child(div().text_xs().text_color(rgb(p.danger)).child(error))
+                }),
         )
-        .child(
-            primary_button("picker-next", "Next ›", None)
-                .disabled(view.picker.current().is_none())
-                .on_click(
-                    cx.listener(|this, _: &ClickEvent, window, cx| this.go_to_form(window, cx)),
-                ),
-        )
+    } else {
+        row.child(div().flex_1().flex().child(
+            ghost_button("paste-url", "Paste a connection URL…", None).on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| this.open_url(window, cx)),
+            ),
+        ))
+    };
+    row.child(
+        ghost_button("cancel-connection", "Cancel", None)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
+    )
+    .child(
+        primary_button("picker-next", "Next ›", None)
+            .disabled(view.picker.current().is_none())
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.go_to_form(window, cx))),
+    )
 }
