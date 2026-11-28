@@ -7,8 +7,9 @@ use std::time::Instant;
 use async_trait::async_trait;
 use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{
-    CellEdit, ColumnInfo, DataModel, DriverAdapter, DriverCapabilities, ForeignKeyInfo, IndexInfo,
-    ObjectSchema, PageRequest, QueryResult, ReadBatch, ReadSource, SchemaSummary, Value,
+    CellEdit, ColumnInfo, ColumnOrigin, DataModel, DriverAdapter, DriverCapabilities,
+    ForeignKeyInfo, IndexInfo, ObjectSchema, PageRequest, QueryResult, ReadBatch, ReadSource,
+    ReferencingKey, SchemaSummary, Value,
 };
 use manta_core::{MantaError, Result};
 use rusqlite::types::{Value as SqlValue, ValueRef};
@@ -51,15 +52,29 @@ fn from_sql(v: ValueRef<'_>) -> Value {
 
 /// Result-column metadata of a prepared statement.
 fn column_infos(stmt: &rusqlite::Statement<'_>) -> Vec<ColumnInfo> {
+    let metas = stmt.columns_with_metadata();
     stmt.columns()
-        .iter()
-        .map(|c| ColumnInfo {
-            name: c.name().to_string(),
-            data_type: c.decl_type().unwrap_or_default().to_string(),
-            nullable: true,
-            is_primary_key: false,
-            default_value: None,
-            origin: None,
+        .into_iter()
+        .zip(metas)
+        .map(|(c, m)| {
+            let origin = match (m.table_name(), m.origin_name()) {
+                (Some(table), Some(column)) if !table.is_empty() && !column.is_empty() => {
+                    Some(ColumnOrigin {
+                        database: m.database_name().map(str::to_string),
+                        table: table.to_string(),
+                        column: column.to_string(),
+                    })
+                }
+                _ => None,
+            };
+            ColumnInfo {
+                name: c.name().to_string(),
+                data_type: c.decl_type().unwrap_or_default().to_string(),
+                nullable: true,
+                is_primary_key: false,
+                default_value: None,
+                origin,
+            }
         })
         .collect()
 }
@@ -259,6 +274,62 @@ fn pragma_rows<T>(
     rows.collect::<rusqlite::Result<_>>().map_err(db_err)
 }
 
+fn primary_key_columns(conn: &Connection, db_quoted: &str, table: &str) -> Result<Vec<String>> {
+    let tbl = quote_ident(ENGINE, table);
+    let mut pk_cols = pragma_rows(
+        conn,
+        &format!("PRAGMA {db_quoted}.table_info({tbl})"),
+        |r| Ok((r.get::<_, i64>(5)?, r.get::<_, String>(1)?)),
+    )?;
+    pk_cols.retain(|(pk, _)| *pk > 0);
+    pk_cols.sort_by_key(|(pk, _)| *pk);
+    Ok(pk_cols.into_iter().map(|(_, name)| name).collect())
+}
+
+fn table_foreign_keys(
+    conn: &Connection,
+    db_quoted: &str,
+    table: &str,
+) -> Result<Vec<ForeignKeyInfo>> {
+    let tbl = quote_ident(ENGINE, table);
+    // One row per (fk id, column); rows for a key are contiguous and ordered by seq.
+    let fk_rows = pragma_rows(
+        conn,
+        &format!("PRAGMA {db_quoted}.foreign_key_list({tbl})"),
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        },
+    )?;
+    let mut foreign_keys: Vec<ForeignKeyInfo> = Vec::new();
+    let mut last_id = None;
+    for (id, ref_table, from, to) in fk_rows {
+        if last_id != Some(id) {
+            foreign_keys.push(ForeignKeyInfo {
+                name: None,
+                columns: Vec::new(),
+                referenced_table: ref_table,
+                referenced_columns: Vec::new(),
+                referenced_database: None,
+            });
+            last_id = Some(id);
+        }
+        let fk = foreign_keys.last_mut().expect("pushed above");
+        fk.columns.push(from);
+        fk.referenced_columns.extend(to);
+    }
+    for fk in &mut foreign_keys {
+        if fk.referenced_columns.is_empty() {
+            fk.referenced_columns = primary_key_columns(conn, db_quoted, &fk.referenced_table)?;
+        }
+    }
+    Ok(foreign_keys)
+}
+
 fn object_schema(
     conn: &Connection,
     database: &str,
@@ -301,32 +372,7 @@ fn object_schema(
         });
     }
 
-    // One row per (fk id, column); rows for a key are contiguous and ordered by seq.
-    let fk_rows = pragma_rows(conn, &format!("PRAGMA {db}.foreign_key_list({tbl})"), |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, Option<String>>(4)?,
-        ))
-    })?;
-    let mut foreign_keys: Vec<ForeignKeyInfo> = Vec::new();
-    let mut last_id = None;
-    for (id, table, from, to) in fk_rows {
-        if last_id != Some(id) {
-            foreign_keys.push(ForeignKeyInfo {
-                name: None,
-                columns: Vec::new(),
-                referenced_table: table,
-                referenced_columns: Vec::new(),
-                referenced_database: None,
-            });
-            last_id = Some(id);
-        }
-        let fk = foreign_keys.last_mut().expect("pushed above");
-        fk.columns.push(from);
-        fk.referenced_columns.extend(to);
-    }
+    let foreign_keys = table_foreign_keys(conn, &db, name)?;
 
     Ok(ObjectSchema {
         name: name.to_string(),
@@ -393,6 +439,41 @@ impl DriverAdapter for SqliteDriver {
                 .map(|(name, kind)| object_schema(conn, &database, &name, kind))
                 .collect::<Result<_>>()?;
             Ok(SchemaSummary { database, objects })
+        })
+        .await
+    }
+
+    async fn referencing_keys(&self, database: &str, object: &str) -> Result<Vec<ReferencingKey>> {
+        let database = database.to_string();
+        let object = object.to_string();
+        self.with_conn(move |conn| {
+            let db = quote_ident(ENGINE, &database);
+            let master = format!("{db}.sqlite_master");
+            let sql = format!(
+                "SELECT name FROM {master} WHERE type = 'table' \
+                 AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+            let tables: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(db_err)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(db_err)?;
+            let mut out = Vec::new();
+            for table in tables {
+                for fk in table_foreign_keys(conn, &db, &table)? {
+                    if fk.referenced_table.eq_ignore_ascii_case(&object) {
+                        out.push(ReferencingKey {
+                            name: fk.name,
+                            table: table.clone(),
+                            database: None,
+                            columns: fk.columns,
+                            referenced_columns: fk.referenced_columns,
+                        });
+                    }
+                }
+            }
+            Ok(out)
         })
         .await
     }
