@@ -23,11 +23,14 @@ use manta_app::fk_nav::{
 use manta_app::form::engine_label;
 use manta_app::grid::{
     PAGE_SIZE, check_filter, column_editable, edit_block_reason, edit_text, has_next_page,
-    next_sort, page_label, parse_cell_input, row_pk, split_object_ref, unmatched_edits_warning,
+    insert_block_reason, next_sort, page_label, parse_cell_input, row_pk, split_object_ref,
+    unmatched_edits_warning,
 };
-use manta_app::state::StagedEdits;
+use manta_app::row_ops::{RowSelection, StagedChanges, parse_new_cell_input};
 use manta_app::ui::chrome::empty_state;
-use manta_app::ui::components::{access_pill, ghost_button, icon_button, primary_button};
+use manta_app::ui::components::{
+    access_pill, danger_button, ghost_button, icon_button, primary_button,
+};
 use manta_app::ui::shortcuts::{CloseOverlay, PEEK_SHORTCUT_LABEL, PeekReference, TABLE_GRID};
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_app::ui::tokens::Palette;
@@ -64,6 +67,14 @@ enum CommitStatus {
     Failed(String),
 }
 
+/// Identifies a row in the Table grid: either a staged draft row pinned at the top, or a
+/// 0-based loaded page row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GridRow {
+    Draft(u64),
+    Loaded(usize),
+}
+
 /// The page currently shown, with the column widths computed when it arrived.
 struct Page {
     result: QueryResult,
@@ -91,20 +102,23 @@ pub struct TableView {
     filter: Option<String>,
     filter_input: Entity<InputState>,
     filter_error: Option<String>,
-    selected_row: Option<usize>,
-    selected_cell: Option<(usize, usize)>,
+    /// Multi-row selection of 0-based loaded page rows.
+    selection: RowSelection,
+    /// Selected draft row id (mutually exclusive with loaded-row `selection`).
+    selected_draft: Option<u64>,
+    selected_cell: Option<(GridRow, usize)>,
     grid_focus: FocusHandle,
-    /// Open cell-anchored peek popover: `((row, col), target)`.
+    /// Open cell-anchored peek popover: `((loaded_row, col), target)`.
     popover: Option<((usize, usize), FkTarget)>,
     /// Grid scroll offsets when `popover` opened; changing either closes it.
     popover_scroll: Option<(Pixels, Pixels)>,
     /// Cell (row, column) being edited in `edit_input`.
-    editing: Option<(usize, usize)>,
+    editing: Option<(GridRow, usize)>,
     edit_input: Entity<InputState>,
     edit_error: Option<String>,
     /// Why the last double-clicked cell could not be edited.
     edit_hint: Option<&'static str>,
-    staged: StagedEdits,
+    staged: StagedChanges,
     show_preview: bool,
     committing: bool,
     commit_status: Option<CommitStatus>,
@@ -191,7 +205,8 @@ impl TableView {
             filter: initial_filter,
             filter_input,
             filter_error: None,
-            selected_row: None,
+            selection: RowSelection::default(),
+            selected_draft: None,
             selected_cell: None,
             grid_focus: cx.focus_handle(),
             popover: None,
@@ -200,7 +215,7 @@ impl TableView {
             edit_input,
             edit_error: None,
             edit_hint: None,
-            staged: StagedEdits::default(),
+            staged: StagedChanges::default(),
             show_preview: false,
             committing: false,
             commit_status: None,
@@ -383,7 +398,10 @@ impl TableView {
     }
 
     fn peek_selected_cell(&mut self, cx: &mut Context<Self>) {
-        let Some((r, c)) = self.selected_cell else {
+        if self.editing.is_some() {
+            return;
+        }
+        let Some((GridRow::Loaded(r), c)) = self.selected_cell else {
             return;
         };
         let (Some(page), Loadable::Ready(schema)) = (&self.page, &self.schema) else {
@@ -478,7 +496,13 @@ impl TableView {
                 Ok(result) => {
                     let widths = column_widths(&result);
                     view.page = Some(Page { result, widths });
-                    view.selected_row = None;
+                    view.selection.clear();
+                    if view
+                        .selected_draft
+                        .is_some_and(|id| view.staged.draft(id).is_none())
+                    {
+                        view.selected_draft = None;
+                    }
                     view.selected_cell = None;
                     view.editing = None;
                     view.edit_error = None;
@@ -530,6 +554,15 @@ impl TableView {
         }
     }
 
+    /// Why new rows cannot be inserted right now (`None` when they can).
+    fn insert_blocked(&self) -> Option<&'static str> {
+        match &self.schema {
+            Loadable::Ready(schema) => insert_block_reason(schema, self.access),
+            Loadable::Loading => Some("Loading the table structure…"),
+            Loadable::Failed(_) => Some("The table structure could not be loaded"),
+        }
+    }
+
     /// Primary key of page row `row`, when the table is editable and the key is in the page.
     fn editable_row_pk(&self, row: usize) -> Option<Vec<(String, Value)>> {
         if self.edit_blocked().is_some() || self.committing {
@@ -545,85 +578,322 @@ impl TableView {
         )
     }
 
-    fn select_cell(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn select_loaded_cell(
+        &mut self,
+        row: usize,
+        col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Clicking elsewhere abandons an unfinished edit.
         self.editing = None;
         self.edit_error = None;
         self.edit_hint = None;
-        if self.selected_row != Some(row) {
+        self.selected_draft = None;
+        let same_single = self.selection.len() == 1 && self.selection.contains(row);
+        if !same_single {
             self.clear_peeks();
         } else {
             self.close_popover(cx);
         }
-        self.selected_row = Some(row);
-        self.selected_cell = Some((row, col));
+        self.selection.select_only(row);
+        self.selected_cell = Some((GridRow::Loaded(row), col));
         self.grid_focus.focus(window, cx);
         cx.notify();
     }
 
-    fn cell_clicked(
+    fn select_draft_cell(
+        &mut self,
+        draft_id: u64,
+        col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing = None;
+        self.edit_error = None;
+        self.edit_hint = None;
+        self.clear_peeks();
+        self.selection.clear();
+        self.selected_draft = Some(draft_id);
+        self.selected_cell = Some((GridRow::Draft(draft_id), col));
+        self.grid_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn loaded_cell_clicked(
         &mut self,
         row: usize,
+        col: usize,
+        click_count: usize,
+        modifiers: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editing == Some((GridRow::Loaded(row), col)) {
+            return;
+        }
+        let ctrl_or_cmd = modifiers.secondary(cx) || modifiers.control;
+        if modifiers.shift {
+            self.editing = None;
+            self.edit_error = None;
+            self.edit_hint = None;
+            self.selected_draft = None;
+            self.clear_peeks();
+            self.selection.select_range(row);
+            self.selected_cell = Some((GridRow::Loaded(row), col));
+            self.grid_focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if ctrl_or_cmd {
+            self.editing = None;
+            self.edit_error = None;
+            self.edit_hint = None;
+            self.selected_draft = None;
+            self.clear_peeks();
+            self.selection.toggle(row);
+            self.selected_cell = if self.selection.contains(row) {
+                Some((GridRow::Loaded(row), col))
+            } else {
+                self.selection
+                    .rows()
+                    .last()
+                    .map(|&r| (GridRow::Loaded(r), col))
+            };
+            self.grid_focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        self.select_loaded_cell(row, col, window, cx);
+        if click_count >= 2 {
+            self.start_edit(GridRow::Loaded(row), col, window, cx);
+            cx.notify();
+        }
+    }
+
+    fn draft_cell_clicked(
+        &mut self,
+        draft_id: u64,
         col: usize,
         click_count: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.editing == Some((row, col)) {
+        if self.editing == Some((GridRow::Draft(draft_id), col)) {
             return;
         }
-        self.select_cell(row, col, window, cx);
+        self.select_draft_cell(draft_id, col, window, cx);
         if click_count >= 2 {
-            self.start_edit(row, col, window, cx);
+            self.start_edit(GridRow::Draft(draft_id), col, window, cx);
             cx.notify();
         }
     }
 
-    fn start_edit(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pk) = self.editable_row_pk(row) else {
+    fn add_empty_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.insert_blocked().is_some() || self.committing || self.page.is_none() {
+            return;
+        }
+        let id = self.staged.add_empty_draft();
+        self.commit_status = None;
+        self.select_draft_cell(id, 0, window, cx);
+        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    fn duplicate_loaded_row(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.insert_blocked().is_some() || self.committing {
+            return;
+        }
+        let Some(shown_row) = self.row_values(row) else {
             return;
         };
         let (Some(page), Loadable::Ready(schema)) = (&self.page, &self.schema) else {
             return;
         };
-        let column = &page.result.columns[col].name;
-        if !column_editable(&schema.columns, column) {
-            self.edit_hint = Some("Primary key columns are read-only");
-            return;
-        }
-        let original = &page.result.rows[row][col];
-        let current = self.staged.get(&pk, column).unwrap_or(original);
-        let text = edit_text(current);
-        self.editing = Some((row, col));
-        self.edit_error = None;
-        self.edit_input.update(cx, |input, cx| {
-            input.set_value(text, window, cx);
-            input.focus(window, cx);
-        });
+        let id =
+            self.staged
+                .add_duplicate_draft(self.engine, schema, &page.result.columns, &shown_row);
+        self.commit_status = None;
+        self.select_draft_cell(id, 0, window, cx);
+        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
 
-    /// Enter in the cell editor: parse back to the original value's type and stage it.
+    fn remove_draft(&mut self, draft_id: u64, cx: &mut Context<Self>) {
+        self.staged.remove_draft(draft_id);
+        if self.selected_draft == Some(draft_id) {
+            self.selected_draft = None;
+        }
+        if matches!(self.selected_cell, Some((GridRow::Draft(id), _)) if id == draft_id) {
+            self.selected_cell = None;
+        }
+        if matches!(self.editing, Some((GridRow::Draft(id), _)) if id == draft_id) {
+            self.editing = None;
+            self.edit_error = None;
+        }
+        self.commit_status = None;
+        cx.notify();
+    }
+
+    fn delete_or_toggle_loaded_rows(&mut self, rows: &[usize], cx: &mut Context<Self>) {
+        if self.edit_blocked().is_some() || self.committing || rows.is_empty() {
+            return;
+        }
+        let pks: Vec<Vec<(String, Value)>> = rows
+            .iter()
+            .filter_map(|&r| self.editable_row_pk(r))
+            .collect();
+        if pks.is_empty() {
+            return;
+        }
+        let all_deleted = pks.iter().all(|pk| self.staged.is_deleted(pk));
+        if all_deleted {
+            for pk in &pks {
+                self.staged.unmark_deleted(pk);
+            }
+        } else {
+            for pk in pks {
+                self.staged.mark_deleted(pk);
+            }
+            if let Some((GridRow::Loaded(r), _)) = self.editing
+                && rows.contains(&r)
+            {
+                self.editing = None;
+                self.edit_error = None;
+            }
+        }
+        self.clear_peeks();
+        self.commit_status = None;
+        cx.notify();
+    }
+
+    fn restore_loaded_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        let Some(pk) = self.editable_row_pk(row) else {
+            return;
+        };
+        self.staged.unmark_deleted(&pk);
+        self.commit_status = None;
+        cx.notify();
+    }
+
+    fn start_edit(
+        &mut self,
+        row: GridRow,
+        col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match row {
+            GridRow::Draft(draft_id) => {
+                if self.insert_blocked().is_some() || self.committing {
+                    return;
+                }
+                let Some(page) = &self.page else {
+                    return;
+                };
+                let Some(column) = page.result.columns.get(col) else {
+                    return;
+                };
+                let text = self
+                    .staged
+                    .draft_value(draft_id, &column.name)
+                    .map(edit_text)
+                    .unwrap_or_default();
+                self.editing = Some((GridRow::Draft(draft_id), col));
+                self.edit_error = None;
+                self.edit_hint = None;
+                self.edit_input.update(cx, |input, cx| {
+                    input.set_value(text, window, cx);
+                    input.focus(window, cx);
+                });
+            }
+            GridRow::Loaded(r) => {
+                let Some(pk) = self.editable_row_pk(r) else {
+                    return;
+                };
+                if self.staged.is_deleted(&pk) {
+                    self.edit_hint = Some("Restore row before editing");
+                    return;
+                }
+                let (Some(page), Loadable::Ready(schema)) = (&self.page, &self.schema) else {
+                    return;
+                };
+                let column = &page.result.columns[col].name;
+                if !column_editable(&schema.columns, column) {
+                    self.edit_hint = Some("Primary key columns are read-only");
+                    return;
+                }
+                let original = &page.result.rows[r][col];
+                let current = self.staged.edits.get(&pk, column).unwrap_or(original);
+                let text = edit_text(current);
+                self.editing = Some((GridRow::Loaded(r), col));
+                self.edit_error = None;
+                self.edit_input.update(cx, |input, cx| {
+                    input.set_value(text, window, cx);
+                    input.focus(window, cx);
+                });
+            }
+        }
+    }
+
+    /// Enter in the cell editor: parse and stage the new cell value.
     fn finish_edit(&mut self, cx: &mut Context<Self>) {
         let Some((row, col)) = self.editing else {
             return;
         };
         let text = self.edit_input.read(cx).value().to_string();
-        let (Some(pk), Some(page)) = (self.editable_row_pk(row), &self.page) else {
-            self.editing = None;
-            cx.notify();
-            return;
-        };
-        let column = page.result.columns[col].name.clone();
-        let original = page.result.rows[row][col].clone();
-        match parse_cell_input(&original, &text) {
-            Ok(value) => {
-                self.staged
-                    .stage_against_original(pk, column, value, &original);
-                self.commit_status = None;
-                self.editing = None;
-                self.edit_error = None;
+        match row {
+            GridRow::Draft(draft_id) => {
+                let Some(page) = &self.page else {
+                    self.editing = None;
+                    cx.notify();
+                    return;
+                };
+                let Some(col_info) = page.result.columns.get(col) else {
+                    self.editing = None;
+                    cx.notify();
+                    return;
+                };
+                let col_name = col_info.name.clone();
+                let data_type = match &self.schema {
+                    Loadable::Ready(schema) => schema
+                        .columns
+                        .iter()
+                        .find(|c| c.name == col_name)
+                        .map(|c| c.data_type.as_str())
+                        .unwrap_or(col_info.data_type.as_str()),
+                    _ => col_info.data_type.as_str(),
+                };
+                match parse_new_cell_input(data_type, &text) {
+                    Ok(value) => {
+                        self.staged.set_draft_value(draft_id, col_name, value);
+                        self.commit_status = None;
+                        self.editing = None;
+                        self.edit_error = None;
+                        self.clear_peeks();
+                    }
+                    Err(err) => self.edit_error = Some(err),
+                }
             }
-            Err(err) => self.edit_error = Some(err),
+            GridRow::Loaded(r) => {
+                let (Some(pk), Some(page)) = (self.editable_row_pk(r), &self.page) else {
+                    self.editing = None;
+                    cx.notify();
+                    return;
+                };
+                let column = page.result.columns[col].name.clone();
+                let original = page.result.rows[r][col].clone();
+                match parse_cell_input(&original, &text) {
+                    Ok(value) => {
+                        self.staged
+                            .edits
+                            .stage_against_original(pk, column, value, &original);
+                        self.commit_status = None;
+                        self.editing = None;
+                        self.edit_error = None;
+                        self.clear_peeks();
+                    }
+                    Err(err) => self.edit_error = Some(err),
+                }
+            }
         }
         cx.notify();
     }
@@ -638,12 +908,50 @@ impl TableView {
         let (Some(pk), Some(page)) = (self.editable_row_pk(row), &self.page) else {
             return;
         };
+        if self.staged.is_deleted(&pk) {
+            return;
+        }
         let column = page.result.columns[col].name.clone();
         let original = page.result.rows[row][col].clone();
         self.staged
+            .edits
             .stage_against_original(pk, column, Value::Null, &original);
-        if self.editing == Some((row, col)) {
+        if self.editing == Some((GridRow::Loaded(row), col)) {
             self.editing = None;
+        }
+        self.clear_peeks();
+        self.commit_status = None;
+        cx.notify();
+    }
+
+    fn set_draft_null(&mut self, draft_id: u64, col: usize, cx: &mut Context<Self>) {
+        let Some(page) = &self.page else {
+            return;
+        };
+        let Some(column) = page.result.columns.get(col) else {
+            return;
+        };
+        self.staged
+            .set_draft_value(draft_id, column.name.clone(), Value::Null);
+        if self.editing == Some((GridRow::Draft(draft_id), col)) {
+            self.editing = None;
+            self.edit_error = None;
+        }
+        self.commit_status = None;
+        cx.notify();
+    }
+
+    fn use_draft_default(&mut self, draft_id: u64, col: usize, cx: &mut Context<Self>) {
+        let Some(page) = &self.page else {
+            return;
+        };
+        let Some(column) = page.result.columns.get(col) else {
+            return;
+        };
+        self.staged.clear_draft_value(draft_id, &column.name);
+        if self.editing == Some((GridRow::Draft(draft_id), col)) {
+            self.editing = None;
+            self.edit_error = None;
         }
         self.commit_status = None;
         cx.notify();
@@ -651,22 +959,40 @@ impl TableView {
 
     fn discard(&mut self, cx: &mut Context<Self>) {
         self.staged.discard();
+        self.selected_draft = None;
+        if matches!(self.selected_cell, Some((GridRow::Draft(_), _))) {
+            self.selected_cell = None;
+        }
+        if matches!(self.editing, Some((GridRow::Draft(_), _))) {
+            self.editing = None;
+            self.edit_error = None;
+        }
         self.show_preview = false;
         self.commit_status = None;
+        self.clear_peeks();
         cx.notify();
     }
 
-    /// Applies every staged edit in one driver transaction. On success the page reloads;
-    /// on failure the edits stay staged and the error is shown.
+    /// Applies every staged mutation (deletes, updates, inserts) in one atomic driver
+    /// transaction. On success the page reloads; on failure all staged changes are restored
+    /// and the error is shown.
     fn commit(&mut self, cx: &mut Context<Self>) {
-        if self.committing || self.staged.is_empty() || self.edit_blocked().is_some() {
+        if self.committing || self.staged.is_empty() {
+            return;
+        }
+        let needs_edit_perm = !self.staged.deletes.is_empty() || !self.staged.edits.is_empty();
+        let needs_insert_perm = !self.staged.inserts.is_empty();
+        if (needs_edit_perm && self.edit_blocked().is_some())
+            || (needs_insert_perm && self.insert_blocked().is_some())
+        {
             return;
         }
         self.committing = true;
         self.editing = None;
         self.commit_status = None;
-        let edits = self.staged.take();
-        let count = edits.len();
+        let snap = self.staged.take_snapshot();
+        let mutations = snap.mutations();
+        let count = mutations.len();
         let manager = self.manager.clone();
         let (conn, db, object) = (
             self.key.connection_id.clone(),
@@ -675,31 +1001,30 @@ impl TableView {
         );
         let job = self.runtime.spawn(async move {
             let result = match manager.driver(&conn).await {
-                Ok(driver) => driver.apply_edits(&db, &object, &edits).await,
+                Ok(driver) => driver.apply_mutations(&db, &object, &mutations).await,
                 Err(err) => Err(err),
             };
-            // The edits come back on failure so they can be staged again.
-            Ok::<_, LoadError>(result.map_err(|err| (err.to_string(), edits)))
+            // The snapshot comes back on failure so all staged changes can be restored.
+            Ok::<_, LoadError>(result.map_err(|err| (err.to_string(), snap)))
         });
         Self::on_done(cx, job, move |view, result, cx| {
             view.committing = false;
             match result {
-                Ok(Ok(updated)) => {
+                Ok(Ok(affected)) => {
                     view.show_preview = false;
-                    view.commit_status = Some(match unmatched_edits_warning(updated, count) {
+                    view.selected_draft = None;
+                    view.commit_status = Some(match unmatched_edits_warning(affected, count) {
                         Some(warning) => CommitStatus::Warning(format!("Committed. {warning}")),
                         None => CommitStatus::Done(format!(
-                            "Committed: {updated} row{} updated",
-                            if updated == 1 { "" } else { "s" }
+                            "Committed: {count} {} ({affected} row{} affected)",
+                            if count == 1 { "change" } else { "changes" },
+                            if affected == 1 { "" } else { "s" }
                         )),
                     });
                     view.load_page(cx);
                 }
-                Ok(Err((err, edits))) => {
-                    for edit in edits {
-                        view.staged
-                            .stage(edit.primary_key, edit.column, edit.new_value);
-                    }
+                Ok(Err((err, snap))) => {
+                    view.staged.restore(snap);
                     view.commit_status =
                         Some(CommitStatus::Failed(format!("Commit failed: {err}")));
                 }
@@ -795,6 +1120,18 @@ impl TableView {
                             ),
                     )
                     .child(
+                        ghost_button("table-add-row", "+ Row", None)
+                            .flex_none()
+                            .disabled(
+                                self.insert_blocked().is_some()
+                                    || self.committing
+                                    || self.page.is_none(),
+                            )
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.add_empty_row(window, cx)
+                            })),
+                    )
+                    .child(
                         ghost_button("table-refresh", "Refresh", Some(IconName::RefreshCw))
                             .flex_none()
                             .on_click(
@@ -849,9 +1186,10 @@ impl TableView {
                     )
             }),
         );
+        let total_rows = self.staged.inserts.len() + page.result.rows.len();
         let rows = uniform_list(
             "grid-rows",
-            page.result.rows.len(),
+            total_rows,
             cx.processor(|this, range: Range<usize>, _window, cx| this.render_rows(range, cx)),
         );
         data_grid::frame(
@@ -879,7 +1217,7 @@ impl TableView {
             Loadable::Ready(schema) => schema.columns.as_slice(),
             _ => &[],
         };
-        let pk = (!self.staged.is_empty())
+        let pk = (!self.staged.edits.is_empty())
             .then(|| row_pk(schema_columns, columns, row))
             .flatten();
         Some(
@@ -888,7 +1226,7 @@ impl TableView {
                 .enumerate()
                 .map(|(c, column)| {
                     pk.as_ref()
-                        .and_then(|pk| self.staged.get(pk, &column.name))
+                        .and_then(|pk| self.staged.edits.get(pk, &column.name))
                         .unwrap_or(&row[c])
                         .clone()
                 })
@@ -896,26 +1234,103 @@ impl TableView {
         )
     }
 
-    /// Builds only the rows in `range` (the visible ones).
+    /// Builds only the rows in `range` (the visible ones): pinned draft rows at
+    /// `0..draft_count`, followed by loaded page rows at `draft_count..`.
     fn render_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = palette(cx);
         let Some(page) = &self.page else {
             return Vec::new();
         };
         let columns = &page.result.columns;
+        let draft_count = self.staged.inserts.len();
         let schema = match &self.schema {
             Loadable::Ready(schema) => Some(schema),
             _ => None,
         };
         let schema_columns = schema.map(|s| s.columns.as_slice()).unwrap_or(&[]);
+        let mono = mono_font(cx);
+        let weak_self = cx.entity().downgrade();
         range
-            .filter_map(|r| {
+            .filter_map(|display_index| {
+                if display_index < draft_count {
+                    let draft_id = self.staged.inserts[display_index].id;
+                    let cells = columns.iter().enumerate().map(|(c, column)| {
+                        let cell_id = display_index * columns.len() + c;
+                        let val_opt = self.staged.draft_value(draft_id, &column.name).cloned();
+                        let layout_val = val_opt.as_ref().unwrap_or(&Value::Null);
+                        let is_selected_cell =
+                            self.selected_cell == Some((GridRow::Draft(draft_id), c));
+                        let cell = data_grid::body_cell(
+                            p,
+                            cell_id,
+                            page.widths[c],
+                            layout_val,
+                            false,
+                            is_selected_cell,
+                        )
+                        .on_click(cx.listener(
+                            move |this, event: &ClickEvent, window, cx| {
+                                this.draft_cell_clicked(
+                                    draft_id,
+                                    c,
+                                    event.click_count(),
+                                    window,
+                                    cx,
+                                )
+                            },
+                        ));
+                        let cell = if self.editing == Some((GridRow::Draft(draft_id), c)) {
+                            cell.child(
+                                div()
+                                    .w_full()
+                                    .on_action(
+                                        cx.listener(|this, _: &Escape, _, cx| this.cancel_edit(cx)),
+                                    )
+                                    .child(Input::new(&self.edit_input).xsmall()),
+                            )
+                        } else {
+                            let content = match &val_opt {
+                                Some(v) => data_grid::cell_value(p, v, false),
+                                None => data_grid::default_cell_value(p),
+                            };
+                            if c == 0 {
+                                cell.gap_1()
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(p.success))
+                                            .child("+"),
+                                    )
+                                    .child(content)
+                            } else {
+                                cell.child(content)
+                            }
+                        };
+                        cell.into_any_element()
+                    });
+                    return Some(
+                        data_grid::body_row_with_tone(p, display_index, data_grid::RowTone::Draft)
+                            .children(cells)
+                            .into_any_element(),
+                    );
+                }
+
+                let r = display_index - draft_count;
                 let row = page.result.rows.get(r)?;
-                let pk = (!self.staged.is_empty())
+                let pk = (!self.staged.edits.is_empty() || !self.staged.deletes.is_empty())
                     .then(|| row_pk(schema_columns, columns, row))
                     .flatten();
+                let is_deleted = pk.as_ref().is_some_and(|pk| self.staged.is_deleted(pk));
                 let shown_row = self.row_values(r)?;
-                let selected = self.selected_row == Some(r);
+                let selected = self.selection.contains(r);
+                let tone = if is_deleted {
+                    data_grid::RowTone::Deleted
+                } else if selected {
+                    data_grid::RowTone::Selected
+                } else {
+                    data_grid::RowTone::Normal
+                };
                 let ref_entries: Vec<(String, FkTarget)> = match &self.referencing {
                     Loadable::Ready(keys) => keys
                         .iter()
@@ -934,35 +1349,39 @@ impl TableView {
                         .collect(),
                     _ => Vec::new(),
                 };
-                let mono = mono_font(cx);
-                let weak_self = cx.entity().downgrade();
                 let cells = columns.iter().enumerate().map(|(c, column)| {
-                    let staged = pk.as_ref().and_then(|pk| self.staged.get(pk, &column.name));
+                    let staged = (!is_deleted)
+                        .then(|| {
+                            pk.as_ref()
+                                .and_then(|pk| self.staged.edits.get(pk, &column.name))
+                        })
+                        .flatten();
                     let value = &shown_row[c];
-                    let cell_id = r * columns.len() + c;
-                    let cell_targets: Vec<FkTarget> = if self.editing == Some((r, c)) {
-                        Vec::new()
-                    } else {
-                        schema
-                            .map(|s| {
-                                keys_for_column(s, &column.name)
-                                    .into_iter()
-                                    .filter_map(|fk| {
-                                        fk_target(
-                                            self.engine,
-                                            self.access,
-                                            &self.key.database,
-                                            fk,
-                                            columns,
-                                            &shown_row,
-                                        )
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default()
-                    };
+                    let cell_id = display_index * columns.len() + c;
+                    let cell_targets: Vec<FkTarget> =
+                        if self.editing == Some((GridRow::Loaded(r), c)) {
+                            Vec::new()
+                        } else {
+                            schema
+                                .map(|s| {
+                                    keys_for_column(s, &column.name)
+                                        .into_iter()
+                                        .filter_map(|fk| {
+                                            fk_target(
+                                                self.engine,
+                                                self.access,
+                                                &self.key.database,
+                                                fk,
+                                                columns,
+                                                &shown_row,
+                                            )
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        };
                     let jump = cell_targets.first().cloned();
-                    let is_selected_cell = self.selected_cell == Some((r, c));
+                    let is_selected_cell = self.selected_cell == Some((GridRow::Loaded(r), c));
                     let cell = data_grid::body_cell(
                         p,
                         cell_id,
@@ -974,10 +1393,17 @@ impl TableView {
                     .when(jump.is_some(), |d| d.pr(px(22.)))
                     .on_click(cx.listener(
                         move |this, event: &ClickEvent, window, cx| {
-                            this.cell_clicked(r, c, event.click_count(), window, cx)
+                            this.loaded_cell_clicked(
+                                r,
+                                c,
+                                event.click_count(),
+                                event.modifiers(),
+                                window,
+                                cx,
+                            )
                         },
                     ));
-                    let cell = if self.editing == Some((r, c)) {
+                    let cell = if self.editing == Some((GridRow::Loaded(r), c)) {
                         cell.child(
                             div()
                                 .w_full()
@@ -1006,7 +1432,7 @@ impl TableView {
                         cell.on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, _, window, cx| {
-                                this.select_cell(r, c, window, cx)
+                                this.select_loaded_cell(r, c, window, cx)
                             }),
                         )
                         .context_menu(move |mut menu, window, cx| {
@@ -1118,7 +1544,7 @@ impl TableView {
                     }
                 });
                 Some(
-                    data_grid::body_row(p, r, selected)
+                    data_grid::body_row_with_tone(p, r, tone)
                         .children(cells)
                         .into_any_element(),
                 )
@@ -1126,13 +1552,246 @@ impl TableView {
             .collect()
     }
 
+    /// Side panel for the current selection: draft row detail, multi-row summary, or single
+    /// loaded row detail.
+    fn render_detail_panel(&self, page: &Page, cx: &mut Context<Self>) -> Option<Div> {
+        if let Some(draft_id) = self.selected_draft {
+            return self.render_draft_detail(page, draft_id, cx);
+        }
+        let rows = self.selection.rows();
+        if rows.len() > 1 {
+            return Some(self.render_multi_row_detail(&rows, cx));
+        }
+        let &r = rows.first()?;
+        self.render_row_detail(page, r, cx)
+    }
+
+    fn render_draft_detail(
+        &self,
+        page: &Page,
+        draft_id: u64,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let _draft = self.staged.draft(draft_id)?;
+        let p = palette(cx);
+        let schema_columns = match &self.schema {
+            Loadable::Ready(schema) => schema.columns.as_slice(),
+            _ => &[],
+        };
+        let mono = mono_font(cx);
+        let fields = page.result.columns.iter().enumerate().map(|(c, column)| {
+            let val_opt = self.staged.draft_value(draft_id, &column.name);
+            let nullable = schema_columns
+                .iter()
+                .find(|s| s.name == column.name)
+                .is_none_or(|s| s.nullable);
+            let can_use_default = val_opt.is_some();
+            let can_set_null = nullable && val_opt != Some(&Value::Null);
+            div()
+                .px_3()
+                .py_1p5()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .border_b_1()
+                .border_color(rgb(p.border))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(p.muted))
+                                .child(column.name.clone()),
+                        )
+                        .when(can_use_default, |d| {
+                            d.child(
+                                Button::new(("draft-default", c))
+                                    .label("Use DEFAULT")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.use_draft_default(draft_id, c, cx)
+                                    })),
+                            )
+                        })
+                        .when(can_set_null, |d| {
+                            d.child(
+                                Button::new(("draft-null", c))
+                                    .label("Set NULL")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.set_draft_null(draft_id, c, cx)
+                                    })),
+                            )
+                        }),
+                )
+                .child(match val_opt {
+                    Some(value) => div()
+                        .px_1()
+                        .rounded(px(4.))
+                        .font_family(mono.clone())
+                        .text_size(px(data_grid::MONO_SIZE))
+                        .bg(with_alpha(p.success, 0.13))
+                        .when(*value == Value::Null, |d| {
+                            d.italic().text_color(rgb(p.muted))
+                        })
+                        .child(value.to_string()),
+                    None => div()
+                        .px_1()
+                        .font_family(mono.clone())
+                        .text_size(px(data_grid::MONO_SIZE))
+                        .italic()
+                        .text_color(rgb(p.muted))
+                        .child("DEFAULT"),
+                })
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w(px(300.))
+                .h_full()
+                .border_l_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.sidebar))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_3()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(rgb(p.border))
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex_1()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.success))
+                                .child(format!("NEW ROW #{draft_id}")),
+                        )
+                        .child(
+                            Button::new("draft-remove")
+                                .label("Remove draft")
+                                .xsmall()
+                                .ghost()
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.remove_draft(draft_id, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("draft-detail-close")
+                                .label("×")
+                                .xsmall()
+                                .ghost()
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.selected_draft = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("draft-detail")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .children(fields),
+                ),
+        )
+    }
+
+    fn render_multi_row_detail(&self, rows: &[usize], cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
+        let n = rows.len();
+        let can_delete = self.edit_blocked().is_none() && !self.committing;
+        let all_deleted = rows.iter().all(|&r| {
+            self.editable_row_pk(r)
+                .is_some_and(|pk| self.staged.is_deleted(&pk))
+        });
+        let rows_owned = rows.to_vec();
+        let delete_label = if all_deleted {
+            format!("Restore {n} rows")
+        } else {
+            format!("Delete {n} rows")
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(300.))
+            .h_full()
+            .border_l_1()
+            .border_color(rgb(p.border))
+            .bg(rgb(p.sidebar))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .px_3()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(rgb(p.border))
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .child(div().flex_1().child(format!("{n} ROWS SELECTED")))
+                    .child(
+                        Button::new("multi-detail-close")
+                            .label("×")
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.selection.clear();
+                                this.selected_cell = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .child(format!("{n} rows selected in this page.")),
+                    )
+                    .when(can_delete, |d| {
+                        let btn = if all_deleted {
+                            ghost_button("multi-restore-rows", delete_label.clone(), None)
+                        } else {
+                            danger_button("multi-delete-rows", delete_label.clone(), None)
+                        };
+                        d.child(
+                            btn.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.delete_or_toggle_loaded_rows(&rows_owned, cx)
+                            })),
+                        )
+                    }),
+            )
+    }
+
     /// Side panel listing the selected row's columns, with "Set NULL" per nullable column,
-    /// inline FK peeks and links, and a "Referenced by" section at the bottom.
+    /// row actions, inline FK peeks and links, and a "Referenced by" section at the bottom.
     fn render_row_detail(&self, page: &Page, r: usize, cx: &mut Context<Self>) -> Option<Div> {
         let p = palette(cx);
         let row = page.result.rows.get(r)?;
         let shown_row = self.row_values(r)?;
         let pk = self.editable_row_pk(r);
+        let is_deleted = pk.as_ref().is_some_and(|pk| self.staged.is_deleted(pk));
+        let can_duplicate = self.insert_blocked().is_none() && !self.committing;
         let schema = match &self.schema {
             Loadable::Ready(schema) => Some(schema),
             _ => None,
@@ -1140,14 +1799,19 @@ impl TableView {
         let schema_columns = schema.map(|s| s.columns.as_slice()).unwrap_or(&[]);
         let mono = mono_font(cx);
         let fields = page.result.columns.iter().enumerate().map(|(c, column)| {
-            let staged = pk.as_ref().and_then(|pk| self.staged.get(pk, &column.name));
+            let staged = (!is_deleted)
+                .then(|| {
+                    pk.as_ref()
+                        .and_then(|pk| self.staged.edits.get(pk, &column.name))
+                })
+                .flatten();
             let value = staged.unwrap_or(&row[c]);
             // SQLite reports `INTEGER PRIMARY KEY` as nullable; keys are never offered.
             let nullable = schema_columns
                 .iter()
                 .find(|s| s.name == column.name)
                 .is_some_and(|s| s.nullable && !s.is_primary_key);
-            let can_set_null = pk.is_some() && nullable && *value != Value::Null;
+            let can_set_null = !is_deleted && pk.is_some() && nullable && *value != Value::Null;
             let fk_links: Vec<(usize, FkTarget)> = schema
                 .map(|s| {
                     s.foreign_keys
@@ -1395,6 +2059,7 @@ impl TableView {
                     div()
                         .flex()
                         .items_center()
+                        .gap_1()
                         .px_3()
                         .py_1()
                         .border_b_1()
@@ -1406,13 +2071,54 @@ impl TableView {
                                 .flex_1()
                                 .child(format!("ROW {}", self.offset + r as u64 + 1)),
                         )
+                        .when(can_duplicate, |d| {
+                            d.child(
+                                Button::new("row-detail-duplicate")
+                                    .label("Duplicate row")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, window, cx| {
+                                            this.duplicate_loaded_row(r, window, cx)
+                                        },
+                                    )),
+                            )
+                        })
+                        .when(pk.is_some(), |d| {
+                            if is_deleted {
+                                d.child(
+                                    Button::new("row-detail-restore")
+                                        .label("Restore row")
+                                        .xsmall()
+                                        .ghost()
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _, cx| {
+                                                this.restore_loaded_row(r, cx)
+                                            },
+                                        )),
+                                )
+                            } else {
+                                d.child(
+                                    Button::new("row-detail-delete")
+                                        .label("Delete row")
+                                        .xsmall()
+                                        .ghost()
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _, cx| {
+                                                this.delete_or_toggle_loaded_rows(&[r], cx)
+                                            },
+                                        )),
+                                )
+                            }
+                        })
                         .child(
                             Button::new("row-detail-close")
                                 .label("×")
                                 .xsmall()
                                 .ghost()
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.selected_row = None;
+                                    this.selection.clear();
+                                    this.selected_cell = None;
                                     this.clear_peeks();
                                     cx.notify();
                                 })),
@@ -1556,13 +2262,26 @@ impl TableView {
                 },
             ))
             .when(n > 0 || self.committing, |d| {
+                let deletes = self.staged.delete_count();
+                let commit_btn = if deletes > 0 {
+                    danger_button(
+                        "staged-commit",
+                        format!(
+                            "Commit ({deletes} {})",
+                            if deletes == 1 { "delete" } else { "deletes" }
+                        ),
+                        None,
+                    )
+                } else {
+                    primary_button("staged-commit", "Commit", None)
+                };
                 d.child(if self.committing {
                     div().flex_none().child("Committing…")
                 } else {
                     div()
                         .flex_none()
                         .text_color(rgb(p.staged_text))
-                        .child(format!("{n} staged edit{}", if n == 1 { "" } else { "s" }))
+                        .child(self.staged.summary_label())
                 })
                 .child(
                     ghost_button("staged-preview-toggle", "Preview SQL", None)
@@ -1581,7 +2300,7 @@ impl TableView {
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.discard(cx))),
                 )
                 .child(
-                    primary_button("staged-commit", "Commit", None)
+                    commit_btn
                         .flex_none()
                         .disabled(self.committing)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.commit(cx))),
@@ -1605,10 +2324,7 @@ impl TableView {
                 .size_full()
                 .flex()
                 .child(div().flex_1().min_w_0().child(self.render_grid(page, cx)))
-                .children(
-                    self.selected_row
-                        .and_then(|r| self.render_row_detail(page, r, cx)),
-                )
+                .children(self.render_detail_panel(page, cx))
                 .into_any_element(),
             None if self.loading => empty_state(p, "Loading rows…").into_any_element(),
             None => div().into_any_element(),

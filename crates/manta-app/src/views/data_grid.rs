@@ -123,19 +123,46 @@ pub fn header_row(p: &Palette, cells: impl IntoIterator<Item = impl IntoElement>
         .children(cells)
 }
 
+/// Visual state of a grid body row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowTone {
+    Normal,
+    Selected,
+    Draft,
+    Deleted,
+}
+
 /// Body row `index`: `selected` fill, else zebra on odd rows and `hover` under the pointer.
 pub fn body_row(p: &Palette, index: usize, selected: bool) -> Div {
+    body_row_with_tone(
+        p,
+        index,
+        if selected {
+            RowTone::Selected
+        } else {
+            RowTone::Normal
+        },
+    )
+}
+
+/// Body row `index` styled according to [`RowTone`].
+pub fn body_row_with_tone(p: &Palette, index: usize, tone: RowTone) -> Div {
     let row = div()
         .group("grid-row")
         .flex()
         .h(px(ROW_HEIGHT))
         .border_b_1()
         .border_color(rgb(p.grid_line));
-    if selected {
-        row.bg(rgb(p.selected))
-    } else {
-        row.when(row_is_zebra(index), |d| d.bg(rgb(p.zebra)))
-            .hover(|s| s.bg(rgb(p.hover)))
+    match tone {
+        RowTone::Normal => row
+            .when(row_is_zebra(index), |d| d.bg(rgb(p.zebra)))
+            .hover(|s| s.bg(rgb(p.hover))),
+        RowTone::Selected => row.bg(rgb(p.selected)),
+        RowTone::Draft => row.bg(with_alpha(p.success, 0.13)),
+        RowTone::Deleted => row
+            .bg(with_alpha(p.danger, 0.13))
+            .text_color(rgb(p.muted))
+            .line_through(),
     }
 }
 
@@ -225,6 +252,16 @@ pub fn cell_value(p: &Palette, value: &Value, staged: bool) -> Div {
             d.text_color(rgb(p.muted))
         })
         .child(cell_preview(value))
+}
+
+/// Placeholder text for an unset column of a draft row (`DEFAULT`).
+pub fn default_cell_value(p: &Palette) -> Div {
+    div()
+        .min_w_0()
+        .truncate()
+        .italic()
+        .text_color(rgb(p.muted))
+        .child("DEFAULT")
 }
 
 /// Rows `range` of `result`, without any interaction.
