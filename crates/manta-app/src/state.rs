@@ -43,6 +43,7 @@ pub struct TabId(pub u64);
 pub enum TabKind {
     Table {
         object: String,
+        jump: Option<String>,
     },
     /// `saved`: id of the saved query this tab edits (Save overwrites it).
     Query {
@@ -63,7 +64,7 @@ pub enum TabKind {
 impl TabKind {
     fn default_title(&self) -> String {
         match self {
-            Self::Table { object } | Self::Schema { object } => object.clone(),
+            Self::Table { object, .. } | Self::Schema { object } => object.clone(),
             Self::Query { .. } => "Query".into(),
             Self::Agent { .. } => "Agent".into(),
             Self::Result { title } => title.clone(),
@@ -384,10 +385,13 @@ impl WorktreeState {
         }
     }
 
-    /// Shows `object`'s Table tab, opening one unless it is already open.
+    /// Shows `object`'s Table tab, opening one unless a plain (non-jump) one is already open.
     pub fn open_object(&mut self, object: String) -> TabId {
         let open = self.tabs.iter().find_map(|t| match &t.kind {
-            TabKind::Table { object: o } if *o == object => Some(t.id),
+            TabKind::Table {
+                object: o,
+                jump: None,
+            } if *o == object => Some(t.id),
             _ => None,
         });
         match open {
@@ -395,8 +399,20 @@ impl WorktreeState {
                 self.activate_tab(id);
                 id
             }
-            None => self.open_tab(TabKind::Table { object }),
+            None => self.open_tab(TabKind::Table { object, jump: None }),
         }
+    }
+
+    /// Always opens a new Table tab of `object` filtered by `filter`, titled `title`; activates it.
+    pub fn open_jump(&mut self, object: String, filter: String, title: String) -> TabId {
+        let id = self.open_tab(TabKind::Table {
+            object,
+            jump: Some(filter),
+        });
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+            tab.title = title;
+        }
+        id
     }
 
     /// Every card on screen: undecided and running ones, then finished ones.
@@ -948,5 +964,56 @@ fn sql_literal(value: &Value) -> String {
         Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
         Value::Json(j) => format!("'{}'", j.to_string().replace('\'', "''")),
         Value::Bytes(b) => format!("<{} bytes>", b.len()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_jump_always_opens_new_tab() {
+        let mut wt = WorktreeState::default();
+        let t1 = wt.open_jump(
+            "customers".into(),
+            "\"id\" = 42".into(),
+            "customers · id = 42".into(),
+        );
+        let t2 = wt.open_jump(
+            "customers".into(),
+            "\"id\" = 42".into(),
+            "customers · id = 42".into(),
+        );
+        assert_ne!(t1, t2);
+        assert_eq!(wt.tabs.len(), 2);
+        assert_eq!(wt.active_tab, Some(t2));
+        for tab in &wt.tabs {
+            assert_eq!(tab.title, "customers · id = 42");
+            assert_eq!(
+                tab.kind,
+                TabKind::Table {
+                    object: "customers".into(),
+                    jump: Some("\"id\" = 42".into()),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn open_object_skips_jump_tabs() {
+        let mut wt = WorktreeState::default();
+        let jump_id = wt.open_jump(
+            "customers".into(),
+            "\"id\" = 42".into(),
+            "customers · id = 42".into(),
+        );
+        let plain_id = wt.open_object("customers".into());
+        assert_ne!(plain_id, jump_id);
+        assert_eq!(wt.tabs.len(), 2);
+        assert_eq!(wt.active_tab, Some(plain_id));
+
+        let reused = wt.open_object("customers".into());
+        assert_eq!(reused, plain_id);
+        assert_eq!(wt.tabs.len(), 2);
     }
 }

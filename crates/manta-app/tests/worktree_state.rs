@@ -11,6 +11,7 @@ fn agent(id: &str) -> TabKind {
 fn table(object: &str) -> TabKind {
     TabKind::Table {
         object: object.into(),
+        jump: None,
     }
 }
 

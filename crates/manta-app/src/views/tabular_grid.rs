@@ -109,17 +109,22 @@ impl Drop for TableView {
 }
 
 impl TableView {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         key: WorktreeKey,
         connection: &ConnectionConfig,
         object: String,
         inspector_only: bool,
+        initial_filter: Option<String>,
         services: &Services,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. amount > 10 AND kind = 'x'"));
+        if let Some(ref filter) = initial_filter {
+            filter_input.update(cx, |s, cx| s.set_value(filter.clone(), window, cx));
+        }
         let edit_input = cx.new(|cx| InputState::new(window, cx));
         let subscriptions = vec![
             cx.subscribe(
@@ -154,7 +159,7 @@ impl TableView {
             loading: false,
             offset: 0,
             sort: None,
-            filter: None,
+            filter: initial_filter,
             filter_input,
             filter_error: None,
             selected_row: None,

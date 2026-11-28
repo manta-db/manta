@@ -907,23 +907,26 @@ impl Shell {
         ) else {
             return;
         };
-        let missing: Vec<(TabId, String, bool)> = worktree
+        let missing: Vec<(TabId, String, bool, Option<String>)> = worktree
             .tabs
             .iter()
             .filter_map(|t| match &t.kind {
-                TabKind::Table { object } => Some((t.id, object.clone(), false)),
-                TabKind::Schema { object } => Some((t.id, object.clone(), true)),
+                TabKind::Table { object, jump } => {
+                    Some((t.id, object.clone(), false, jump.clone()))
+                }
+                TabKind::Schema { object } => Some((t.id, object.clone(), true, None)),
                 _ => None,
             })
             .filter(|(id, ..)| !self.tables.contains_key(&(key.clone(), *id)))
             .collect();
-        for (id, object, inspector_only) in missing {
+        for (id, object, inspector_only, initial_filter) in missing {
             let view = cx.new(|cx| {
                 TableView::new(
                     key.clone(),
                     &conn,
                     object,
                     inspector_only,
+                    initial_filter,
                     &self.services,
                     window,
                     cx,

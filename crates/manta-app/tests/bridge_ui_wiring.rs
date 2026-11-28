@@ -97,6 +97,7 @@ fn open_object_tab_reuses_existing() {
     ws.select_worktree(a.clone());
     let users = ws.worktree_mut(&a).open_tab(TabKind::Table {
         object: "public.users".into(),
+        jump: None,
     });
     let query = ws.worktree_mut(&a).open_tab(TabKind::Query {
         draft: String::new(),
@@ -121,7 +122,8 @@ fn open_object_tab_reuses_existing() {
     assert_eq!(
         wt.tabs.last().unwrap().kind,
         TabKind::Table {
-            object: "public.orders".into()
+            object: "public.orders".into(),
+            jump: None,
         }
     );
     assert_eq!(wt.active_tab, Some(wt.tabs.last().unwrap().id));
