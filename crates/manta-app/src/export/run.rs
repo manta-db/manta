@@ -1,7 +1,9 @@
-//! Runs an export: streams a read into `<path>.part`, then renames it over `path`.
+//! Runs an export: streams a read into a temp file next to `path`, then renames it over
+//! `path`.
 
+use std::ffi::OsString;
 use std::fmt::Display;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,11 +43,11 @@ fn failed(rows: u64, reason: impl Display) -> ExportError {
     }
 }
 
-/// Writes all of `source` to `path` with `writer`. Opens `<path>.part` first (fails before
-/// any query if the folder is not writable), streams batches of EXPORT_BATCH through a
-/// bounded channel (capacity 4) into a blocking writer thread, checks `progress.cancel` per
-/// batch, then fsyncs and renames over `path`. On any failure or cancel the .part is removed
-/// and `path` is untouched.
+/// Writes all of `source` to `path` with `writer`. Creates its own temp file next to `path`
+/// first (fails before any query if the folder is not writable), streams batches of
+/// EXPORT_BATCH through a bounded channel (capacity 4) into a blocking writer thread, checks
+/// `progress.cancel` per batch, then fsyncs and renames over `path`.
+/// On any failure or cancel the temp file is removed and `path` is untouched.
 pub async fn run_export(
     driver: Arc<dyn DriverAdapter>,
     database: String,
@@ -125,7 +127,7 @@ impl From<io::Error> for Stop {
 }
 
 /// Writes every batch from `rx` into `part`. Returning drops `rx`, which stops the reader
-/// (SQLite parks in `blocking_send` until then), and on an error also removes the `.part`.
+/// (SQLite parks in `blocking_send` until then), and on an error also removes the temp file.
 fn drain(
     mut rx: mpsc::Receiver<ReadBatch>,
     mut writer: RowWriter,
@@ -152,7 +154,11 @@ fn drain(
     Ok(part)
 }
 
-/// A buffered `<path>.part`, removed on drop unless committed.
+/// Numbers this process's temp files.
+static NEXT_PART: AtomicU64 = AtomicU64::new(0);
+
+/// A buffered temp file of its own, `.<file name>.<pid>-<n>.part` next to the target,
+/// removed on drop unless committed.
 struct PartFile {
     out: BufWriter<File>,
     part: PathBuf,
@@ -161,16 +167,31 @@ struct PartFile {
 }
 
 impl PartFile {
+    /// Creates a new temp file, never opening one that exists: two exports to one target
+    /// (or a file that happens to have the name) never share it.
     fn create(target: &Path) -> io::Result<Self> {
-        let mut part = target.as_os_str().to_owned();
-        part.push(".part");
-        let part = PathBuf::from(part);
-        Ok(Self {
-            out: BufWriter::new(File::create(&part)?),
-            part,
-            target: target.to_path_buf(),
-            committed: false,
-        })
+        let name = target
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
+        loop {
+            let n = NEXT_PART.fetch_add(1, Ordering::Relaxed);
+            let mut temp = OsString::from(".");
+            temp.push(name);
+            temp.push(format!(".{}-{n}.part", std::process::id()));
+            let part = target.with_file_name(temp);
+            match OpenOptions::new().write(true).create_new(true).open(&part) {
+                Ok(file) => {
+                    return Ok(Self {
+                        out: BufWriter::new(file),
+                        part,
+                        target: target.to_path_buf(),
+                        committed: false,
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Flushes, fsyncs and renames over the target. Returns the byte count.
@@ -251,10 +272,15 @@ mod tests {
         RowWriter::Csv(CsvWriter::new(CsvOptions::default()))
     }
 
-    fn part_of(path: &Path) -> PathBuf {
-        let mut s = path.as_os_str().to_owned();
-        s.push(".part");
-        PathBuf::from(s)
+    /// The `.part` files in `dir`.
+    fn temp_files(dir: &Path) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().ends_with(".part"))
+            .collect();
+        out.sort();
+        out
     }
 
     fn table() -> ReadSource {
@@ -310,7 +336,7 @@ mod tests {
         assert_eq!(summary.bytes, text.len() as u64);
         assert_eq!(summary.path, path);
         assert_eq!(progress.rows.load(Ordering::SeqCst), 50_000);
-        assert!(!part_of(&path).exists());
+        assert!(temp_files(dir.path()).is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -336,7 +362,7 @@ mod tests {
         .expect("cancel did not return promptly");
         assert!(matches!(res, Err(ExportError::Cancelled)), "{res:?}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
-        assert!(!part_of(&path).exists());
+        assert!(temp_files(dir.path()).is_empty());
         assert_driver_free(&driver).await;
     }
 
@@ -361,11 +387,11 @@ mod tests {
         })
         .await
         .expect("no rows were written");
-        assert!(part_of(&path).exists());
+        assert_eq!(temp_files(dir.path()).len(), 1);
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         timeout(Duration::from_secs(10), async {
-            while part_of(&path).exists() {
+            while !temp_files(dir.path()).is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -393,7 +419,7 @@ mod tests {
             matches!(res, Err(ExportError::Failed { rows: 0, .. })),
             "{res:?}"
         );
-        assert!(!part_of(&path).exists());
+        assert!(temp_files(dir.path()).is_empty());
         assert!(!path.exists());
     }
 
@@ -552,7 +578,7 @@ mod tests {
         .unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]");
         assert_eq!(summary.rows, 0);
-        assert!(!part_of(&path).exists());
+        assert!(temp_files(dir.path()).is_empty());
     }
 
     #[test]
@@ -575,6 +601,61 @@ mod tests {
         assert_eq!(text.lines().count(), 4, "{text}");
         assert_eq!(summary.rows, 3);
         assert_eq!(summary.bytes, text.len() as u64);
-        assert!(!part_of(&path).exists());
+        assert!(temp_files(dir.path()).is_empty());
+    }
+    /// `SELECT id, name` for `n` rows named `<tag><i>`, and the CSV it exports to.
+    fn tagged(tag: &str, n: u32) -> (ReadSource, String) {
+        let sql = format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {n}) \
+             SELECT i AS id, '{tag}' || i AS name FROM n"
+        );
+        let mut csv = String::from("id,name\n");
+        for i in 1..=n {
+            csv.push_str(&format!("{i},{tag}{i}\n"));
+        }
+        (ReadSource::Query(sql), csv)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_exports_to_one_target_never_interleave() {
+        let (db_a, db_b, out) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        // Two connections, so both reads really run at once.
+        let (a, b) = (sqlite(&db_a, 0).await, sqlite(&db_b, 0).await);
+        let path = out.path().join("out.csv");
+        // Someone else's file that happens to carry the old fixed temp name.
+        let unrelated = out.path().join("out.csv.part");
+        std::fs::write(&unrelated, "keep me").unwrap();
+        let (src_a, csv_a) = tagged("a", 200_000);
+        let (src_b, csv_b) = tagged("b", 200_000);
+        let run = |driver, source| {
+            tokio::spawn(run_export(
+                driver,
+                "main".into(),
+                source,
+                csv(),
+                path.clone(),
+                ExportProgress::default(),
+            ))
+        };
+        let (ra, rb) = tokio::join!(run(a, src_a), run(b, src_b));
+        let (ra, rb) = (ra.unwrap(), rb.unwrap());
+        for r in [&ra, &rb] {
+            assert!(
+                matches!(r, Ok(_) | Err(ExportError::Failed { .. })),
+                "{r:?}"
+            );
+        }
+        assert!(ra.is_ok() || rb.is_ok(), "{ra:?} {rb:?}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text == csv_a || text == csv_b,
+            "the target is not one whole export"
+        );
+        assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), "keep me");
+        assert_eq!(temp_files(out.path()), vec![unrelated]);
     }
 }
