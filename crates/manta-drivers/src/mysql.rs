@@ -12,18 +12,18 @@ use async_trait::async_trait;
 use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{
     CellEdit, ColumnInfo, DataModel, DriverAdapter, DriverCapabilities, ForeignKeyInfo, IndexInfo,
-    ObjectSchema, PageRequest, QueryResult, SchemaSummary, Value,
+    ObjectSchema, PageRequest, QueryResult, ReadBatch, ReadSource, SchemaSummary, Value,
 };
 use manta_core::{MantaError, Result};
 use mysql_async::consts::{ColumnFlags, ColumnType};
-use mysql_async::prelude::Queryable;
+use mysql_async::prelude::{Protocol, Queryable};
 use mysql_async::{
     ClientIdentity, Column, Conn, Opts, OptsBuilder, Params, Pool, PoolConstraints, PoolOpts, Row,
     SslOpts, TxOpts, Value as MyValue,
 };
 
 use crate::cancel::{ExecGuard, Executions};
-use crate::sql_util::{build_edit_sql_in, build_page_sql_in, quote_ident};
+use crate::sql_util::{build_edit_sql_in, build_page_sql_in, build_select_sql_in, quote_ident};
 use crate::ssh::{SshTunnel, SshTunnelManager};
 
 /// MySQL error `ER_CANT_CHANGE_TX_CHARACTERISTICS` (same code on MariaDB).
@@ -333,12 +333,7 @@ impl MySqlDriver {
         // and would otherwise run outside the READ ONLY transaction.
         // The guard is disarmed however the body ends: only a dropped future may cancel.
         let body: Result<Vec<QueryResult>> = async {
-            conn.query_drop("SET SESSION TRANSACTION READ ONLY")
-                .await
-                .map_err(my_err)?;
-            conn.query_drop("START TRANSACTION READ ONLY")
-                .await
-                .map_err(my_err)?;
+            enter_read_only(&mut conn).await?;
             let mut out = Vec::new();
             for (sql, limit) in queries {
                 out.push(run_prepared(&mut conn, &self.opts, sql, *limit).await?);
@@ -351,22 +346,115 @@ impl MySqlDriver {
             Ok(out) => (out, None),
             Err(e) => (Vec::new(), Some(e)),
         };
-        let restored = match conn.query_drop("ROLLBACK").await {
-            Ok(()) => conn.query_drop("SET SESSION TRANSACTION READ WRITE").await,
-            Err(e) => Err(e),
-        };
-        if let Err(e) = restored {
-            // Never hand a connection with unknown tx/session state back to the pool.
-            let _ = conn.disconnect().await;
-            if failure.is_none() {
-                return Err(my_err(e));
-            }
+        let restored = leave_read_only(conn).await;
+        if let Err(e) = restored
+            && failure.is_none()
+        {
+            return Err(my_err(e));
         }
         match failure {
             Some(e) => Err(e),
             None => Ok(out),
         }
     }
+}
+
+/// Makes the session read-only and opens a read-only transaction. Session-level read-only is
+/// what makes MySQL refuse DDL too: DDL implicitly commits and would otherwise run outside the
+/// READ ONLY transaction.
+async fn enter_read_only(conn: &mut Conn) -> Result<()> {
+    conn.query_drop("SET SESSION TRANSACTION READ ONLY")
+        .await
+        .map_err(my_err)?;
+    conn.query_drop("START TRANSACTION READ ONLY")
+        .await
+        .map_err(my_err)
+}
+
+/// Undoes `enter_read_only`. On failure the connection is disconnected: never hand one with
+/// unknown tx/session state back to the pool.
+async fn leave_read_only(mut conn: Conn) -> std::result::Result<(), mysql_async::Error> {
+    let restored = match conn.query_drop("ROLLBACK").await {
+        Ok(()) => conn.query_drop("SET SESSION TRANSACTION READ WRITE").await,
+        Err(e) => Err(e),
+    };
+    if restored.is_err() {
+        let _ = conn.disconnect().await;
+    }
+    restored
+}
+
+/// Stops a result set early: kills the running statement from a second connection instead of
+/// draining the unread rows, then reads whatever was already in flight (which ends with an
+/// "interrupted" error, ignored).
+async fn kill_and_drain<P: Protocol>(
+    opts: &Opts,
+    conn_id: u32,
+    result: mysql_async::QueryResult<'_, '_, P>,
+) {
+    if let Ok(mut killer) = Conn::new(opts.clone()).await {
+        let _ = killer.query_drop(format!("KILL QUERY {conn_id}")).await;
+        let _ = killer.disconnect().await;
+    }
+    let _ = result.drop_result().await;
+}
+
+/// Streams one statement on a connection already inside a read-only transaction: the columns
+/// first, then the rows in chunks of `batch`. Returns the rows sent; a vanished receiver ends
+/// the stream early (the server-side query is killed) with `Ok`.
+async fn run_stream(
+    conn: &mut Conn,
+    opts: &Opts,
+    sql: &str,
+    batch: usize,
+    tx: &tokio::sync::mpsc::Sender<ReadBatch>,
+) -> Result<u64> {
+    let sql = sql.trim().trim_end_matches(';').trim_end();
+    let stmt = conn.prep(sql).await.map_err(my_err)?;
+    let conn_id = conn.id();
+    let run = async {
+        let mut result = conn.exec_iter(&stmt, ()).await.map_err(my_err)?;
+        let columns: Vec<ColumnInfo> = result
+            .columns()
+            .as_deref()
+            .map(|c| c.iter().map(column_info).collect())
+            .unwrap_or_default();
+        let mut sent = 0u64;
+        let mut rows = Vec::with_capacity(batch);
+        let mut receiver_gone = tx.send(ReadBatch::Columns(columns)).await.is_err();
+        while !receiver_gone {
+            let Some(row) = result.next().await.map_err(my_err)? else {
+                break;
+            };
+            rows.push(convert_row(&row));
+            if rows.len() == batch {
+                let n = rows.len() as u64;
+                let full = std::mem::replace(&mut rows, Vec::with_capacity(batch));
+                receiver_gone = tx.send(ReadBatch::Rows(full)).await.is_err();
+                if !receiver_gone {
+                    sent += n;
+                }
+            }
+        }
+        if !receiver_gone && !rows.is_empty() {
+            let n = rows.len() as u64;
+            receiver_gone = tx.send(ReadBatch::Rows(rows)).await.is_err();
+            if !receiver_gone {
+                sent += n;
+            }
+        }
+        if receiver_gone {
+            kill_and_drain(opts, conn_id, result).await;
+        } else {
+            result.drop_result().await.map_err(my_err)?;
+        }
+        Ok::<_, MantaError>(sent)
+    };
+    let out = run.await;
+    let closed = conn.close(stmt).await;
+    let sent = out?;
+    closed.map_err(my_err)?;
+    Ok(sent)
 }
 
 /// Prepares and runs one statement. When `limit` cuts the result short, the server-side query
@@ -398,12 +486,7 @@ async fn run_prepared(
             rows.push(convert_row(&row));
         }
         if truncated {
-            if let Ok(mut killer) = Conn::new(opts.clone()).await {
-                let _ = killer.query_drop(format!("KILL QUERY {conn_id}")).await;
-                let _ = killer.disconnect().await;
-            }
-            // Reads whatever was already in flight; ends with an "interrupted" error.
-            let _ = result.drop_result().await;
+            kill_and_drain(opts, conn_id, result).await;
         } else {
             result.drop_result().await.map_err(my_err)?;
         }
@@ -593,6 +676,41 @@ impl DriverAdapter for MySqlDriver {
             _ => None,
         };
         Ok(page)
+    }
+
+    async fn stream_read(
+        &self,
+        database: &str,
+        source: ReadSource,
+        batch: usize,
+        tx: tokio::sync::mpsc::Sender<ReadBatch>,
+    ) -> Result<u64> {
+        let batch = batch.max(1);
+        let sql = match source {
+            ReadSource::Query(sql) => sql,
+            ReadSource::Object {
+                object,
+                filter,
+                sort,
+            } => build_select_sql_in(
+                self.engine,
+                self.effective_db(database),
+                &object,
+                filter.as_deref(),
+                sort.as_ref(),
+            ),
+        };
+        let (mut conn, mut exec) = self.acquire(database).await?;
+        // Same lifecycle as `read_only`; the guard is disarmed however the body ends.
+        let streamed = match enter_read_only(&mut conn).await {
+            Ok(()) => run_stream(&mut conn, &self.opts, &sql, batch, &tx).await,
+            Err(e) => Err(e),
+        };
+        exec.finish();
+        let restored = leave_read_only(conn).await;
+        let sent = streamed?;
+        restored.map_err(my_err)?;
+        Ok(sent)
     }
 
     async fn execute_read(

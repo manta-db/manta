@@ -1374,3 +1374,218 @@ async fn mysql_driver() -> manta_drivers::mysql::MySqlDriver {
         .await
         .unwrap()
 }
+
+// -------------------------------------------------------------- mysql stream_read
+
+/// Drops a test table even when an assertion panics (own thread + runtime: `Drop` is sync).
+struct DropTable(String);
+
+impl Drop for DropTable {
+    fn drop(&mut self) {
+        let t = self.0.clone();
+        let _ = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let d = mysql().await;
+                    let _ = d
+                        .execute_write("", &format!("DROP TABLE IF EXISTS {t}"))
+                        .await;
+                })
+        })
+        .join();
+    }
+}
+
+async fn mysql_stream_table(d: &dyn DriverAdapter, rows: i64) -> (String, DropTable) {
+    let t = uniq("stream");
+    let guard = DropTable(t.clone());
+    d.execute_write(
+        "",
+        &format!(
+            "CREATE TABLE {t} (id BIGINT PRIMARY KEY, name VARCHAR(32));
+             INSERT INTO {t} WITH RECURSIVE s(g) AS (SELECT 1 UNION ALL SELECT g + 1 FROM s WHERE g < {rows})
+             SELECT g, CONCAT('row', g) FROM s"
+        ),
+    )
+    .await
+    .unwrap();
+    (t, guard)
+}
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_MYSQL_URL"]
+async fn live_mysql_stream_read_batches_and_snapshot() {
+    let d = mysql().await;
+    // The recursive CTE depth limit defaults to 1000, so insert in chunks of 1000.
+    let t = uniq("stream");
+    let _guard = DropTable(t.clone());
+    d.execute_write(
+        "",
+        &format!("CREATE TABLE {t} (id BIGINT PRIMARY KEY, name VARCHAR(32))"),
+    )
+    .await
+    .unwrap();
+    for start in [0, 1000, 2000] {
+        d.execute_write(
+            "",
+            &format!(
+                "INSERT INTO {t} WITH RECURSIVE s(g) AS (SELECT {} UNION ALL SELECT g + 1 FROM s WHERE g < {})
+                 SELECT g, CONCAT('row', g) FROM s",
+                start + 1,
+                (start + 1000).min(2500)
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let source = ReadSource::Object {
+        object: t.clone(),
+        filter: None,
+        sort: Some(SortSpec {
+            column: "id".into(),
+            direction: SortDirection::Asc,
+        }),
+    };
+    let run = d.stream_read("", source, 1000, tx);
+    let recv = async {
+        let mut got = Vec::new();
+        while let Some(b) = rx.recv().await {
+            if got.len() == 1 {
+                d.execute_write("", &format!("INSERT INTO {t} VALUES (99999, 'late')"))
+                    .await
+                    .unwrap();
+            }
+            got.push(b);
+        }
+        got
+    };
+    let (res, got) = tokio::join!(run, recv);
+    assert_eq!(res.unwrap(), 2500);
+    match &got[0] {
+        ReadBatch::Columns(c) => {
+            let names: Vec<_> = c.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names, ["id", "name"]);
+        }
+        other => panic!("{other:?}"),
+    }
+    let sizes: Vec<_> = got[1..].iter().map(|b| batch_ids(b).len()).collect();
+    assert_eq!(sizes, [1000, 1000, 500]);
+    let all: Vec<i64> = got[1..].iter().flat_map(batch_ids).collect();
+    assert_eq!(all, (1..=2500).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_MYSQL_URL"]
+async fn live_mysql_stream_read_object_filter_sort() {
+    let d = mysql().await;
+    let (t, _guard) = mysql_stream_table(d.as_ref(), 900).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let source = ReadSource::Object {
+        object: t.clone(),
+        filter: Some("id <= 3".into()),
+        sort: Some(SortSpec {
+            column: "id".into(),
+            direction: SortDirection::Desc,
+        }),
+    };
+    let n = d.stream_read("", source, 1000, tx).await.unwrap();
+    assert_eq!(n, 3);
+    assert!(matches!(rx.recv().await, Some(ReadBatch::Columns(_))));
+    assert_eq!(batch_ids(&rx.recv().await.unwrap()), [3, 2, 1]);
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let source = ReadSource::Object {
+        object: t.clone(),
+        filter: Some("id < 0".into()),
+        sort: None,
+    };
+    assert_eq!(d.stream_read("", source, 1000, tx).await.unwrap(), 0);
+    assert!(matches!(rx.recv().await, Some(ReadBatch::Columns(_))));
+    assert!(rx.recv().await.is_none());
+}
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_MYSQL_URL"]
+async fn live_mysql_stream_read_show_tables() {
+    let d = mysql().await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let r = d
+        .stream_read("", ReadSource::Query("SHOW TABLES".into()), 1000, tx)
+        .await;
+    assert!(r.is_ok(), "{r:?}");
+    assert!(matches!(rx.recv().await, Some(ReadBatch::Columns(_))));
+}
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_MYSQL_URL"]
+async fn live_mysql_stream_read_dropped_receiver_leaves_pool_clean() {
+    let d = mysql().await;
+    let observer = mysql().await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let run = d.stream_read(
+        "",
+        ReadSource::Query(
+            "SELECT CONNECTION_ID() AS cid, a.ordinal_position AS g \
+             FROM information_schema.columns a, information_schema.columns b"
+                .into(),
+        ),
+        100,
+        tx,
+    );
+    let recv = async {
+        assert!(matches!(rx.recv().await, Some(ReadBatch::Columns(_))));
+        let id = match rx.recv().await {
+            Some(ReadBatch::Rows(rows)) => match rows[0][0] {
+                Value::Int(p) => p,
+                ref v => panic!("{v:?}"),
+            },
+            other => panic!("{other:?}"),
+        };
+        drop(rx);
+        id
+    };
+    let (res, id) = tokio::join!(run, recv);
+    // The cross join has millions of rows; the stream stopped long before the end.
+    assert!(res.unwrap() < 1_000_000);
+    // The streamed connection is either gone or sleeping: never still running the query.
+    let r = observer
+        .execute_read(
+            "",
+            &format!("SELECT command FROM information_schema.processlist WHERE id = {id}"),
+            None,
+        )
+        .await
+        .unwrap();
+    if let Some(row) = r.rows.first() {
+        assert_eq!(row[0], Value::Text("Sleep".into()), "connection {id}");
+    }
+    // ...and not inside a transaction.
+    let r = observer
+        .execute_read(
+            "",
+            &format!("SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_mysql_thread_id = {id}"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r.rows[0][0],
+        Value::Int(0),
+        "connection {id} still in a transaction"
+    );
+    // Whichever pooled connection serves these is writable again (session READ ONLY restored).
+    let t = uniq("writable");
+    let _guard = DropTable(t.clone());
+    d.execute_write("", &format!("CREATE TABLE {t} (a INT)"))
+        .await
+        .unwrap();
+    for _ in 0..10 {
+        d.execute_write("", &format!("INSERT INTO {t} VALUES (1)"))
+            .await
+            .unwrap();
+    }
+}
