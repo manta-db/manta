@@ -18,7 +18,12 @@ use manta_app::form::{
 };
 use manta_app::ui::chrome::env_label;
 use manta_app::ui::components::{
-    ACCESS_PILL_ALPHA, composite, danger_button, ghost_button, primary_button, section_label,
+    ACCESS_PILL_ALPHA, composite, danger_button, ghost_button, icon_button, primary_button,
+    section_label,
+};
+use manta_app::ui::shortcuts::{
+    CloseOverlay, NewQuery, OpenApprovals, OpenPalette, OpenTable, ToggleConnections,
+    ToggleWorktree,
 };
 use manta_app::ui::theme_runtime::palette;
 use manta_app::ui::tokens::Palette;
@@ -41,6 +46,11 @@ pub enum FormEvent {
     DeleteRequested(String),
     Cancelled,
 }
+
+/// Width of the dialog panel.
+const DIALOG_WIDTH: f32 = 560.;
+/// Height of the dialog body, fixed so switching steps or tabs does not resize the panel.
+const BODY_HEIGHT: f32 = 420.;
 
 /// Placeholder of a secret field whose value is stored (edit mode).
 const UNCHANGED: &str = "(unchanged)";
@@ -290,6 +300,20 @@ impl ConnectionFormView {
     /// Whether this is the edit form of connection `id`.
     pub fn edits(&self, id: &str) -> bool {
         self.editing.as_ref().is_some_and(|e| e.original.id == id)
+    }
+
+    /// Cancel, ✕ and Esc. An edit closing mid-save would be stored but never applied live,
+    /// so they do nothing then.
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        if self.saving && self.editing.is_some() {
+            return;
+        }
+        cx.emit(FormEvent::Cancelled);
+    }
+
+    /// What gets keyboard focus when the dialog opens.
+    pub fn first_focus(&self, cx: &App) -> FocusHandle {
+        self.inputs.name.focus_handle(cx)
     }
 
     /// Whether a save is in flight.
@@ -925,9 +949,7 @@ impl Render for ConnectionFormView {
             .child(
                 ghost_button("cancel-connection", "Cancel", None)
                     .disabled(edit_saving)
-                    .on_click(
-                        cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(FormEvent::Cancelled)),
-                    ),
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
             )
             .child(
                 primary_button("save-connection", save_label, None)
@@ -935,21 +957,38 @@ impl Render for ConnectionFormView {
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx))),
             );
         div()
-            .size_full()
+            .id("connection-dialog")
+            .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| this.cancel(cx)))
+            // Modal: the app shortcuts wait until the dialog is closed.
+            .on_action(|_: &OpenPalette, _, _| {})
+            .on_action(|_: &OpenTable, _, _| {})
+            .on_action(|_: &NewQuery, _, _| {})
+            .on_action(|_: &OpenApprovals, _, _| {})
+            .on_action(|_: &ToggleConnections, _, _| {})
+            .on_action(|_: &ToggleWorktree, _, _| {})
+            .w(px(DIALOG_WIDTH))
+            .max_w(relative(0.9))
+            .max_h(relative(0.9))
             .flex()
             .flex_col()
-            .bg(rgb(p.panel))
+            .overflow_hidden()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgb(p.popover_border))
+            .bg(rgb(p.popover))
+            .shadow_lg()
+            .text_color(rgb(p.text))
             .child(
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
                     .gap_2()
-                    .h(px(34.))
-                    .px_4()
+                    .h(px(40.))
+                    .pl_4()
+                    .pr_2()
                     .border_b_1()
                     .border_color(rgb(p.border))
-                    .bg(rgb(p.tabbar))
                     .child(
                         Icon::new(IconName::PlugZap)
                             .size(px(14.))
@@ -957,21 +996,29 @@ impl Render for ConnectionFormView {
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(title),
+                    )
+                    .child(
+                        icon_button("close-connection-dialog", IconName::Close, "Close")
+                            .disabled(edit_saving)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
                     ),
             )
             .child(
                 div()
                     .id("connection-form")
-                    .flex_1()
+                    .h(px(BODY_HEIGHT))
+                    .flex_shrink_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .px_4()
                     .py_3()
                     .child(body),
             )
-            .child(footer)
+            .child(footer.flex_none())
     }
 }

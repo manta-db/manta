@@ -82,6 +82,8 @@ pub struct Shell {
     collapsed: HashSet<WorktreeKey>,
     /// The open "new connection" or "edit connection" form, shown in place of the workspace.
     form: Option<(Entity<ConnectionFormView>, Subscription)>,
+    /// Where keyboard focus goes back to when the connection dialog closes.
+    form_restore_focus: Option<FocusHandle>,
     /// Connection id whose row menu (Edit…, Delete…) is open.
     row_menu: Option<String>,
     /// The open "delete connection" confirm dialog.
@@ -194,6 +196,7 @@ impl Shell {
             completion_names: HashMap::new(),
             collapsed: HashSet::new(),
             form: None,
+            form_restore_focus: None,
             row_menu: None,
             delete_confirm: None,
             delete_error: None,
@@ -1603,7 +1606,7 @@ impl Shell {
         .detach();
     }
 
-    /// Shows `form` in place of the workspace and handles what it emits.
+    /// Shows `form` as a modal dialog over the window and handles what it emits.
     fn show_form(
         &mut self,
         form: Entity<ConnectionFormView>,
@@ -1614,7 +1617,7 @@ impl Shell {
             cx.subscribe_in(&form, window, |shell, _, event: &FormEvent, window, cx| {
                 match event {
                     FormEvent::Saved(id) => {
-                        shell.form = None;
+                        shell.close_form(window, cx);
                         shell.reload_connections(cx);
                         shell.select_connection(id.clone(), cx);
                     }
@@ -1623,17 +1626,31 @@ impl Shell {
                         new,
                         secrets_edited,
                     } => {
-                        shell.form = None;
+                        shell.close_form(window, cx);
                         let change = classify_change(old, new, *secrets_edited);
                         shell.apply_connection_change(old, new, change, cx);
                         shell.reload_connections(cx);
                     }
                     FormEvent::DeleteRequested(id) => shell.request_delete(id.clone(), window, cx),
-                    FormEvent::Cancelled => shell.form = None,
+                    FormEvent::Cancelled => shell.close_form(window, cx),
                 }
                 cx.notify();
             });
+        self.form_restore_focus = window.focused(cx);
+        let first = form.read(cx).first_focus(cx);
+        first.focus(window, cx);
         self.form = Some((form, subscription));
+        cx.notify();
+    }
+
+    /// Drops the connection dialog and gives keyboard focus back to where it was (the shell
+    /// when that is gone).
+    fn close_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.form = None;
+        self.form_restore_focus
+            .take()
+            .unwrap_or_else(|| self.focus.clone())
+            .focus(window, cx);
         cx.notify();
     }
 
@@ -1740,6 +1757,7 @@ impl Shell {
             .is_some_and(|(form, _)| form.read(cx).edits(&id))
         {
             self.form = None;
+            self.form_restore_focus = None;
         }
         self.delete_connection(id, cx);
         cx.notify();
@@ -1981,13 +1999,9 @@ impl Render for Shell {
                 0.
             })
         };
-        let center = match &self.form {
-            Some((form, _)) => form.clone().into_any_element(),
-            None => workspace_pane::render(self, cx)
-                .rounded_bl(bottom_left(2))
-                .rounded_br(px(corners.bottom_right))
-                .into_any_element(),
-        };
+        let center = workspace_pane::render(self, cx)
+            .rounded_bl(bottom_left(2))
+            .rounded_br(px(corners.bottom_right));
         div()
             .id("shell")
             .key_context(shortcuts::WORKSPACE)
@@ -2076,8 +2090,38 @@ impl Render for Shell {
             .when(self.palette.open, |d| {
                 d.child(command_palette::render(&self.palette, cx))
             })
+            .when_some(self.form.as_ref(), |d, (form, _)| {
+                d.child(connection_dialog_backdrop(form.clone()))
+            })
             .when_some(self.delete_confirm.as_ref(), |d, confirm| {
                 d.child(confirm_dialog::render(confirm, cx))
             })
     }
 }
+
+/// The dimmed full-window layer under the connection dialog. It takes every press so the app
+/// behind stays untouched, and a press on it keeps keyboard focus (and the typed values).
+fn connection_dialog_backdrop(form: Entity<ConnectionFormView>) -> Stateful<Div> {
+    div()
+        .id("connection-dialog-backdrop")
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .occlude()
+        .bg(rgba(BACKDROP_RGBA))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            if !window.default_prevented() {
+                window.prevent_default();
+            }
+            cx.stop_propagation();
+        })
+        .child(form)
+}
+
+/// Black at about 55 %: the app behind the connection dialog.
+const BACKDROP_RGBA: u32 = 0x0000_008c;
