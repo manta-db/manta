@@ -1548,9 +1548,14 @@ async fn live_mysql_stream_read_dropped_receiver_leaves_pool_clean() {
         drop(rx);
         id
     };
+    // The cross join has ~10M rows: finishing within the timeout means the server-side query
+    // was killed; a plain drain of the unread rows would take far longer.
+    let run = tokio::time::timeout(std::time::Duration::from_secs(5), run);
     let (res, id) = tokio::join!(run, recv);
-    // The cross join has millions of rows; the stream stopped long before the end.
-    assert!(res.unwrap() < 1_000_000);
+    let sent = res
+        .expect("stream_read must stop promptly (KILL QUERY)")
+        .unwrap();
+    assert!(sent < 1_000_000);
     // The streamed connection is either gone or sleeping: never still running the query.
     let r = observer
         .execute_read(
@@ -1577,7 +1582,10 @@ async fn live_mysql_stream_read_dropped_receiver_leaves_pool_clean() {
         Value::Int(0),
         "connection {id} still in a transaction"
     );
-    // Whichever pooled connection serves these is writable again (session READ ONLY restored).
+    // Whichever pooled connection serves these is writable again. Note: the pool resets
+    // connections on return (COM_RESET_CONNECTION), which also rolls back and clears session
+    // READ ONLY, so this and the checks above are a backstop, not proof that
+    // `leave_read_only` ran; only the timeout above deterministically guards the kill.
     let t = uniq("writable");
     let _guard = DropTable(t.clone());
     d.execute_write("", &format!("CREATE TABLE {t} (a INT)"))

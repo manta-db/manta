@@ -329,8 +329,6 @@ impl MySqlDriver {
         queries: &[(String, Option<usize>)],
     ) -> Result<Vec<QueryResult>> {
         let (mut conn, mut exec) = self.acquire(database).await?;
-        // Session-level read-only is what makes MySQL refuse DDL too: DDL implicitly commits
-        // and would otherwise run outside the READ ONLY transaction.
         // The guard is disarmed however the body ends: only a dropped future may cancel.
         let body: Result<Vec<QueryResult>> = async {
             enter_read_only(&mut conn).await?;
