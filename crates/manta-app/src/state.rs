@@ -86,6 +86,31 @@ pub enum SplitAxis {
     Vertical,
 }
 
+/// Which side of a pane a moved tab's new pane goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitSide {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl SplitSide {
+    fn axis(self) -> SplitAxis {
+        match self {
+            Self::Left | Self::Right => SplitAxis::Horizontal,
+            Self::Up | Self::Down => SplitAxis::Vertical,
+        }
+    }
+
+    fn before(self) -> bool {
+        matches!(self, Self::Left | Self::Up)
+    }
+}
+
+/// The smallest share of its split a pane can be resized to.
+pub const MIN_PANE_RATIO: f32 = 0.1;
+
 /// Identifier of a tab group (a pane), unique within its worktree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GroupId(pub u64);
@@ -141,6 +166,67 @@ impl SplitNode {
         match self {
             Self::Leaf(group) => (group.id == id).then_some(group),
             Self::Split { children, .. } => children.iter_mut().find_map(|c| c.group_mut(id)),
+        }
+    }
+
+    /// The node reached by following child indices `path` from here.
+    fn node_at_mut(&mut self, path: &[usize]) -> Option<&mut SplitNode> {
+        match path.split_first() {
+            None => Some(self),
+            Some((i, rest)) => match self {
+                Self::Split { children, .. } => children.get_mut(*i)?.node_at_mut(rest),
+                Self::Leaf(_) => None,
+            },
+        }
+    }
+
+    /// Puts `new` beside group `target` along `axis` (before it when `before`). In a split
+    /// already running along `axis` it becomes a sibling taking half of the target's share;
+    /// otherwise the target's leaf becomes a 50/50 split. Returns false when `target` is gone.
+    fn insert_beside(
+        &mut self,
+        target: GroupId,
+        axis: SplitAxis,
+        before: bool,
+        new: &TabGroup,
+    ) -> bool {
+        match self {
+            Self::Leaf(g) if g.id == target => {
+                let old = std::mem::take(self);
+                let (first, second) = if before {
+                    (Self::Leaf(new.clone()), old)
+                } else {
+                    (old, Self::Leaf(new.clone()))
+                };
+                *self = Self::Split {
+                    axis,
+                    sizes: vec![0.5, 0.5],
+                    children: vec![first, second],
+                };
+                true
+            }
+            Self::Leaf(_) => false,
+            Self::Split {
+                axis: own_axis,
+                sizes,
+                children,
+            } => {
+                if *own_axis == axis
+                    && let Some(i) = children
+                        .iter()
+                        .position(|c| matches!(c, Self::Leaf(g) if g.id == target))
+                {
+                    let half = sizes[i] / 2.0;
+                    sizes[i] = half;
+                    let at = if before { i } else { i + 1 };
+                    children.insert(at, Self::Leaf(new.clone()));
+                    sizes.insert(at, half);
+                    return true;
+                }
+                children
+                    .iter_mut()
+                    .any(|c| c.insert_beside(target, axis, before, new))
+            }
         }
     }
 
@@ -283,6 +369,106 @@ impl WorktreeState {
     fn new_group_id(&mut self) -> GroupId {
         self.next_group_id += 1;
         GroupId(self.next_group_id)
+    }
+
+    /// Opens `kind` at the end of `group`'s strip, shows and focuses it; like [`Self::open_tab`]
+    /// when `group` is gone.
+    pub fn open_tab_in(&mut self, group: GroupId, kind: TabKind) -> TabId {
+        if self.group(group).is_none() {
+            return self.open_tab(kind);
+        }
+        let id = self.push_tab(kind);
+        self.append_to_group(group, id);
+        self.active_tab = Some(id);
+        id
+    }
+
+    /// Focuses `group`'s shown tab. False when the group is gone.
+    pub fn focus_group(&mut self, group: GroupId) -> bool {
+        let Some(shown) = self.group(group).map(|g| g.active) else {
+            return false;
+        };
+        self.active_tab = Some(shown);
+        true
+    }
+
+    /// Whether `tab` can move into a new pane beside `target`: both exist and `tab` is not the
+    /// only tab of `target` (a pane cannot split away from itself).
+    pub fn can_split(&self, tab: TabId, target: GroupId) -> bool {
+        self.group_of(tab).is_some()
+            && self
+                .group(target)
+                .is_some_and(|g| g.tabs.as_slice() != [tab])
+    }
+
+    /// Moves `tab` alone into a new pane on `side` of `target` and focuses it (see
+    /// [`SplitNode::insert_beside`] for the layout rule). Its old pane closes when emptied.
+    /// Returns false (no change) unless [`Self::can_split`].
+    pub fn split_tab(&mut self, tab: TabId, target: GroupId, side: SplitSide) -> bool {
+        if !self.can_split(tab, target) {
+            return false;
+        }
+        self.remove_from_group(tab);
+        let new = TabGroup {
+            id: self.new_group_id(),
+            tabs: vec![tab],
+            active: tab,
+        };
+        self.split_root
+            .insert_beside(target, side.axis(), side.before(), &new);
+        self.active_tab = Some(tab);
+        true
+    }
+
+    /// Moves `tab` to position `index` (clamped; counted after taking `tab` out) of `to`'s
+    /// strip, where it is shown and focused; reorders when `to` is its own group. Its old pane
+    /// closes when emptied. False (no change) when `tab` or `to` is gone.
+    pub fn move_tab(&mut self, tab: TabId, to: GroupId, index: usize) -> bool {
+        let Some(from) = self.group_of(tab) else {
+            return false;
+        };
+        if self.group(to).is_none() {
+            return false;
+        }
+        if from != to {
+            self.remove_from_group(tab);
+        }
+        let Some(g) = self.split_root.group_mut(to) else {
+            return false;
+        };
+        g.tabs.retain(|t| *t != tab);
+        g.tabs.insert(index.min(g.tabs.len()), tab);
+        g.active = tab;
+        self.active_tab = Some(tab);
+        true
+    }
+
+    /// Moves the boundary between children `index` and `index + 1` of the split at `path`
+    /// (child indices from the root) to `at`, a fraction of that split's length. Only those two
+    /// children change; each keeps at least [`MIN_PANE_RATIO`]. False when there is no such
+    /// divider.
+    pub fn set_divider(&mut self, path: &[usize], index: usize, at: f32) -> bool {
+        let Some(SplitNode::Split { sizes, .. }) = self.split_root.node_at_mut(path) else {
+            return false;
+        };
+        if index + 1 >= sizes.len() {
+            return false;
+        }
+        let offset: f32 = sizes[..index].iter().sum();
+        let pair = sizes[index] + sizes[index + 1];
+        let min = MIN_PANE_RATIO.min(pair / 2.0);
+        let first = (at - offset).clamp(min, pair - min);
+        sizes[index] = first;
+        sizes[index + 1] = pair - first;
+        true
+    }
+
+    /// The other tabs of `tab`'s group, in strip order.
+    pub fn other_tabs(&self, tab: TabId) -> Vec<TabId> {
+        self.group_of(tab)
+            .and_then(|g| self.group(g))
+            .map(|g| g.tabs.iter().copied().filter(|t| *t != tab).collect())
+            .unwrap_or_default()
     }
 
     /// Shows `id` in its own group and focuses it; it never moves. Returns false (and changes

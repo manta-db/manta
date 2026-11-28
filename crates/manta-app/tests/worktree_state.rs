@@ -1,5 +1,6 @@
 use manta_app::state::{
-    GroupId, SplitAxis, SplitNode, TabGroup, TabId, TabKind, WorkspaceState, WorktreeState,
+    GroupId, MIN_PANE_RATIO, SplitAxis, SplitNode, SplitSide, TabGroup, TabId, TabKind,
+    WorkspaceState, WorktreeState,
 };
 use manta_app::ui::prefs::UiPrefs;
 use manta_core::connection::WorktreeKey;
@@ -491,4 +492,222 @@ fn saved_query_tabs_link_and_unlink() {
         }
     );
     assert_eq!(wt.query_link(scratch), Some("q2"));
+}
+
+fn sizes_of(node: &SplitNode) -> Vec<f32> {
+    match node {
+        SplitNode::Split { sizes, .. } => sizes.clone(),
+        SplitNode::Leaf(_) => panic!("expected a split"),
+    }
+}
+
+fn group_tabs(wt: &WorktreeState) -> Vec<Vec<TabId>> {
+    wt.groups().iter().map(|g| g.tabs.clone()).collect()
+}
+
+fn assert_close(actual: &[f32], expected: &[f32]) {
+    assert_eq!(actual.len(), expected.len(), "{actual:?} vs {expected:?}");
+    for (a, e) in actual.iter().zip(expected) {
+        assert!((a - e).abs() < 1e-5, "{actual:?} vs {expected:?}");
+    }
+}
+
+#[test]
+fn split_right_of_own_group_creates_a_sibling_with_half_the_ratio() {
+    let mut wt = WorktreeState::default();
+    let users = wt.open_tab(table("users"));
+    let orders = wt.open_tab(table("orders"));
+    let g = wt.group_of(users).unwrap();
+    assert!(wt.can_split(orders, g));
+    assert!(wt.split_tab(orders, g, SplitSide::Right));
+    match &wt.split_root {
+        SplitNode::Split { axis, sizes, .. } => {
+            assert_eq!(*axis, SplitAxis::Horizontal);
+            assert_close(sizes, &[0.5, 0.5]);
+        }
+        other => panic!("expected a split, got {other:?}"),
+    }
+    assert_eq!(group_tabs(&wt), vec![vec![users], vec![orders]]);
+    assert_eq!(wt.active_tab, Some(orders));
+    assert_layout_valid(&wt);
+}
+
+#[test]
+fn split_down_inside_a_horizontal_split_nests_a_vertical_split() {
+    let mut wt = WorktreeState::default();
+    let a = wt.open_tab(table("a"));
+    let b = wt.open_tab(table("b"));
+    let c = wt.open_tab(table("c"));
+    let g = wt.group_of(a).unwrap();
+    wt.split_tab(c, g, SplitSide::Right);
+    let right = wt.group_of(c).unwrap();
+    // `b` leaves the left group for a new group under the right one.
+    assert!(wt.split_tab(b, right, SplitSide::Down));
+    match &wt.split_root {
+        SplitNode::Split {
+            axis: SplitAxis::Horizontal,
+            sizes,
+            children,
+        } => {
+            assert_close(sizes, &[0.5, 0.5]);
+            assert!(matches!(children[0], SplitNode::Leaf(_)));
+            match &children[1] {
+                SplitNode::Split {
+                    axis: SplitAxis::Vertical,
+                    sizes,
+                    ..
+                } => assert_close(sizes, &[0.5, 0.5]),
+                other => panic!("expected a vertical split, got {other:?}"),
+            }
+        }
+        other => panic!("expected a horizontal split, got {other:?}"),
+    }
+    assert_eq!(group_tabs(&wt), vec![vec![a], vec![c], vec![b]]);
+    assert_layout_valid(&wt);
+}
+
+#[test]
+fn split_left_and_up_insert_before_target() {
+    let mut wt = WorktreeState::default();
+    let a = wt.open_tab(table("a"));
+    let b = wt.open_tab(table("b"));
+    let c = wt.open_tab(table("c"));
+    let g = wt.group_of(a).unwrap();
+    wt.split_tab(b, g, SplitSide::Left);
+    assert_eq!(group_tabs(&wt), vec![vec![b], vec![a, c]]);
+    wt.split_tab(c, g, SplitSide::Up);
+    assert_eq!(group_tabs(&wt), vec![vec![b], vec![c], vec![a]]);
+    assert_layout_valid(&wt);
+}
+
+#[test]
+fn split_same_axis_twice_halves_the_target_share() {
+    let mut wt = WorktreeState::default();
+    let a = wt.open_tab(table("a"));
+    let b = wt.open_tab(table("b"));
+    let c = wt.open_tab(table("c"));
+    let g = wt.group_of(a).unwrap();
+    wt.split_tab(c, g, SplitSide::Right);
+    wt.split_tab(b, g, SplitSide::Right);
+    assert_eq!(group_tabs(&wt), vec![vec![a], vec![b], vec![c]]);
+    assert_close(&sizes_of(&wt.split_root), &[0.25, 0.25, 0.5]);
+    assert_layout_valid(&wt);
+}
+
+#[test]
+fn splitting_the_only_tab_of_its_own_group_is_a_noop() {
+    let mut wt = WorktreeState::default();
+    let a = wt.open_tab(table("a"));
+    let g = wt.group_of(a).unwrap();
+    let before = wt.clone();
+    assert!(!wt.can_split(a, g));
+    assert!(!wt.split_tab(a, g, SplitSide::Right));
+    assert_eq!(wt, before);
+}
+
+#[test]
+fn moving_the_last_tab_out_removes_the_source_group_and_collapses() {
+    let mut wt = WorktreeState::default();
+    let a = wt.open_tab(table("a"));
+    let b = wt.open_tab(table("b"));
+    let left = wt.group_of(a).unwrap();
+    wt.split_tab(b, left, SplitSide::Right);
+    assert!(wt.move_tab(b, left, 0));
+    assert_eq!(group_tabs(&wt), vec![vec![b, a]]);
+    assert!(matches!(wt.split_root, SplitNode::Leaf(_)));
+    assert_eq!(wt.active_tab, Some(b));
+    assert_eq!(wt.shown_tabs(), vec![b]);
+    assert_layout_valid(&wt);
+}
+
+#[test]
+fn move_tab_reorders_within_a_group() {
+    let mut wt = WorktreeState::default();
+    let a = wt.open_tab(table("a"));
+    let b = wt.open_tab(table("b"));
+    let c = wt.open_tab(table("c"));
+    let g = wt.group_of(a).unwrap();
+    assert!(wt.move_tab(c, g, 0));
+    assert_eq!(group_tabs(&wt), vec![vec![c, a, b]]);
+    assert!(wt.move_tab(c, g, 99), "index clamps to the end");
+    assert_eq!(group_tabs(&wt), vec![vec![a, b, c]]);
+    assert_layout_valid(&wt);
+}
+
+/// Review Focus 3: a drop that lands after its tab or group is gone changes nothing.
+#[test]
+fn stale_ids_are_noops() {
+    let mut wt = WorktreeState::default();
+    let a = wt.open_tab(table("a"));
+    let b = wt.open_tab(table("b"));
+    let g = wt.group_of(a).unwrap();
+    wt.split_tab(b, g, SplitSide::Right);
+    let before = wt.clone();
+    assert!(!wt.move_tab(TabId(999), g, 0));
+    assert!(!wt.move_tab(a, GroupId(999), 0));
+    assert!(!wt.split_tab(TabId(999), g, SplitSide::Down));
+    assert!(!wt.split_tab(a, GroupId(999), SplitSide::Down));
+    assert!(!wt.focus_group(GroupId(999)));
+    assert!(!wt.set_divider(&[0], 0, 0.3), "path into a leaf");
+    assert!(
+        !wt.set_divider(&[], 1, 0.3),
+        "no divider after the last child"
+    );
+    assert_eq!(wt, before);
+}
+
+/// Review Focus 4: dragging a divider to the extreme clamps, never a zero-size pane.
+#[test]
+fn set_divider_moves_only_the_two_neighbours_and_clamps() {
+    let mut wt = WorktreeState::default();
+    let a = wt.open_tab(table("a"));
+    let b = wt.open_tab(table("b"));
+    let c = wt.open_tab(table("c"));
+    side_by_side(&mut wt, &[&[a], &[b], &[c]], &[0.5, 0.25, 0.25]);
+    assert!(wt.set_divider(&[], 0, 0.6));
+    assert_close(&sizes_of(&wt.split_root), &[0.6, 0.15, 0.25]);
+    assert!(wt.set_divider(&[], 0, 0.74));
+    assert_close(&sizes_of(&wt.split_root), &[0.65, 0.1, 0.25]);
+    assert!(wt.set_divider(&[], 0, -1.0));
+    assert_close(&sizes_of(&wt.split_root), &[0.1, 0.65, 0.25]);
+    assert_eq!(MIN_PANE_RATIO, 0.1);
+    assert_layout_valid(&wt);
+}
+
+#[test]
+fn open_tab_in_targets_the_group_and_falls_back_when_gone() {
+    let mut wt = WorktreeState::default();
+    let a = wt.open_tab(table("a"));
+    let b = wt.open_tab(table("b"));
+    let left = wt.group_of(a).unwrap();
+    wt.split_tab(b, left, SplitSide::Right);
+    let right = wt.group_of(b).unwrap();
+    assert!(wt.focus_group(left));
+    assert_eq!(wt.active_tab, Some(a));
+
+    let q = wt.open_tab_in(right, table("q"));
+    assert_eq!(group_tabs(&wt), vec![vec![a], vec![b, q]]);
+    assert_eq!(wt.active_tab, Some(q));
+
+    wt.focus_group(left);
+    let r = wt.open_tab_in(GroupId(999), table("r"));
+    assert_eq!(
+        group_tabs(&wt),
+        vec![vec![a, r], vec![b, q]],
+        "falls back to the active group"
+    );
+    assert_layout_valid(&wt);
+}
+
+#[test]
+fn other_tabs_lists_the_rest_of_the_group() {
+    let mut wt = WorktreeState::default();
+    let a = wt.open_tab(table("a"));
+    let b = wt.open_tab(table("b"));
+    let c = wt.open_tab(table("c"));
+    let g = wt.group_of(a).unwrap();
+    wt.split_tab(c, g, SplitSide::Right);
+    assert_eq!(wt.other_tabs(b), vec![a]);
+    assert!(wt.other_tabs(c).is_empty());
+    assert!(wt.other_tabs(TabId(999)).is_empty());
 }
