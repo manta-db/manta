@@ -28,8 +28,7 @@ use manta_app::ui::components::{
     primary_button,
 };
 use manta_app::ui::shortcuts::{
-    CloseOverlay, ConfirmSelection, ENGINE_PICKER, NewQuery, OpenApprovals, OpenPalette, OpenTable,
-    SelectNext, SelectPrev, ToggleConnections, ToggleWorktree,
+    CloseOverlay, ConfirmSelection, ENGINE_PICKER, SelectNext, SelectPrev, swallow_app_shortcuts,
 };
 use manta_app::ui::theme_runtime::palette;
 use manta_app::ui::tokens::Palette;
@@ -1523,8 +1522,7 @@ impl Render for ConnectionFormView {
             (Some(tab_bar), body, footer)
         };
         let back = !picking && self.editing.is_none();
-        div()
-            .id("connection-dialog")
+        swallow_app_shortcuts(div().id("connection-dialog"))
             .when(picking, |d| {
                 d.key_context(ENGINE_PICKER)
                     .on_action(cx.listener(|this, _: &SelectPrev, _, cx| {
@@ -1540,13 +1538,6 @@ impl Render for ConnectionFormView {
                     }))
             })
             .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| this.cancel(cx)))
-            // Modal: the app shortcuts wait until the dialog is closed.
-            .on_action(|_: &OpenPalette, _, _| {})
-            .on_action(|_: &OpenTable, _, _| {})
-            .on_action(|_: &NewQuery, _, _| {})
-            .on_action(|_: &OpenApprovals, _, _| {})
-            .on_action(|_: &ToggleConnections, _, _| {})
-            .on_action(|_: &ToggleWorktree, _, _| {})
             .w(px(DIALOG_WIDTH))
             .max_w(relative(0.9))
             .max_h(relative(0.9))

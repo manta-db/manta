@@ -1122,7 +1122,14 @@ impl Shell {
             return;
         };
         self.focus.focus(window, cx);
-        self.close_tab(&confirm.key, confirm.tab, cx);
+        // The tab may be gone already; closing it would resurrect an empty worktree.
+        if self
+            .state
+            .worktree(&confirm.key)
+            .is_some_and(|wt| wt.tabs.iter().any(|t| t.id == confirm.tab))
+        {
+            self.close_tab(&confirm.key, confirm.tab, cx);
+        }
     }
 
     /// Opens the Export dialog of the active Table or Query tab, when its Export is enabled.
@@ -1929,6 +1936,13 @@ impl Shell {
     /// dropped, as closing their tab does), then closes every tab of its worktrees and
     /// forgets the worktrees (and the selection when it pointed there).
     fn close_connection_views(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self
+            .close_export_confirm
+            .as_ref()
+            .is_some_and(|c| c.key.connection_id == id)
+        {
+            self.close_export_confirm = None;
+        }
         let sessions: Vec<String> = self
             .agents
             .iter()

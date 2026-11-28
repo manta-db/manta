@@ -19,10 +19,7 @@ use manta_app::export::dialog::{ExportDialogModel, ExportOrigin, RowsChoice, tho
 use manta_app::export::writer::preview;
 use manta_app::export::{Delimiter, ExportFormat, ExportSettings};
 use manta_app::ui::components::{composite, ghost_button, kbd, primary_button};
-use manta_app::ui::shortcuts::{
-    CloseOverlay, ExportData, NewQuery, OpenApprovals, OpenPalette, OpenTable, ToggleConnections,
-    ToggleWorktree,
-};
+use manta_app::ui::shortcuts::{CloseOverlay, swallow_app_shortcuts};
 use manta_app::ui::theme_runtime::{mono_font, palette, save_ui_prefs};
 use manta_app::ui::tokens::Palette;
 use manta_core::driver::{ColumnInfo, ObjectSchema, Value};
@@ -473,18 +470,9 @@ impl Render for ExportDialog {
                 )
                 .child(hint)
         });
-        div()
-            .id("export-dialog")
+        swallow_app_shortcuts(div().id("export-dialog"))
             .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| this.cancel(cx)))
             .on_action(cx.listener(|this, _: &Escape, _, cx| this.cancel(cx)))
-            // Modal: the app shortcuts wait until the dialog is closed.
-            .on_action(|_: &OpenPalette, _, _| {})
-            .on_action(|_: &OpenTable, _, _| {})
-            .on_action(|_: &NewQuery, _, _| {})
-            .on_action(|_: &OpenApprovals, _, _| {})
-            .on_action(|_: &ToggleConnections, _, _| {})
-            .on_action(|_: &ToggleWorktree, _, _| {})
-            .on_action(|_: &ExportData, _, _| {})
             // Enter exports from any control but the table-name field, before a focused
             // button or checkbox would take it.
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {

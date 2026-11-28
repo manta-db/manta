@@ -901,9 +901,7 @@ impl QueryView {
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.save(window, cx)));
         let readable = self.export_sql().is_some();
         let export = ghost_button("query-export", "Export", Some(IconName::Download))
-            .disabled(
-                !readable || self.plan.is_some() || self.running.is_some() || self.exporting(),
-            )
+            .disabled(!self.can_export())
             .when(!readable && self.running.is_none(), |b| {
                 b.tooltip("Only read results can be exported")
             })

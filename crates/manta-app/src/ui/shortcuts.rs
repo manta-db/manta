@@ -9,7 +9,7 @@
 //! [`allowed_in_terminal`] are bound in plain [`WORKSPACE`]. Ctrl+Shift+C/V are not bound at
 //! all, so they stay the terminal's copy and paste.
 
-use gpui_kit::{App, KeyBinding, Keystroke};
+use gpui_kit::{App, InteractiveElement, KeyBinding, Keystroke};
 
 gpui_kit::actions!(
     manta,
@@ -166,7 +166,31 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     ]
 }
 
+/// Makes `el` swallow every app shortcut, for a modal: they do nothing until it closes. Every
+/// modal calls this, so a new app shortcut only needs adding here.
+pub fn swallow_app_shortcuts<E: InteractiveElement>(el: E) -> E {
+    el.on_action(|_: &OpenPalette, _, _| {})
+        .on_action(|_: &OpenTable, _, _| {})
+        .on_action(|_: &NewQuery, _, _| {})
+        .on_action(|_: &OpenApprovals, _, _| {})
+        .on_action(|_: &ToggleConnections, _, _| {})
+        .on_action(|_: &ToggleWorktree, _, _| {})
+        .on_action(|_: &ExportData, _, _| {})
+}
+
 /// Registers [`key_bindings`]; call once at startup.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys(key_bindings());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_chord_is_not_allowed_in_terminal() {
+        assert!(!allowed_in_terminal(
+            &Keystroke::parse("ctrl-shift-x").unwrap()
+        ));
+    }
 }

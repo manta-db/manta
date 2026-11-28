@@ -1,16 +1,13 @@
-//! Confirm dialog for deleting a connection: a modal over the whole window with the
-//! connection's name, its environment and what the delete tears down. Cancel has keyboard
-//! focus when it opens; Esc cancels. While it is open the app shortcuts do nothing and a
-//! click outside the panel only keeps focus in it.
+//! Confirm dialogs, modals over the whole window: deleting a connection (its name, its
+//! environment and what the delete tears down) and closing a tab while it exports. The safe
+//! button has keyboard focus when a dialog opens; Esc takes it. While one is open the app
+//! shortcuts do nothing and a click outside the panel only keeps focus in it.
 
 use gpui_kit::*;
 use manta_app::connection_edit::{DeleteImpact, delete_message};
 use manta_app::state::TabId;
 use manta_app::ui::components::{danger_button, env_dot, ghost_button};
-use manta_app::ui::shortcuts::{
-    CloseOverlay, ExportData, NewQuery, OpenApprovals, OpenPalette, OpenTable, ToggleConnections,
-    ToggleWorktree,
-};
+use manta_app::ui::shortcuts::{CloseOverlay, swallow_app_shortcuts};
 use manta_app::ui::theme_runtime::palette;
 use manta_core::connection::{EnvTag, WorktreeKey};
 
@@ -35,17 +32,8 @@ pub struct DeleteConfirm {
 pub fn render(state: &DeleteConfirm, cx: &mut Context<Shell>) -> Stateful<Div> {
     let p = palette(cx);
     let cancel_focus = state.cancel_focus.clone();
-    let panel = div()
-        .id("delete-connection-dialog")
+    let panel = swallow_app_shortcuts(div().id("delete-connection-dialog"))
         .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| this.cancel_delete(window, cx)))
-        // Modal: the app shortcuts wait until the dialog is closed.
-        .on_action(|_: &OpenPalette, _, _| {})
-        .on_action(|_: &OpenTable, _, _| {})
-        .on_action(|_: &NewQuery, _, _| {})
-        .on_action(|_: &OpenApprovals, _, _| {})
-        .on_action(|_: &ToggleConnections, _, _| {})
-        .on_action(|_: &ToggleWorktree, _, _| {})
-        .on_action(|_: &ExportData, _, _| {})
         .w(px(WIDTH))
         .max_w(relative(0.9))
         .flex()
@@ -123,19 +111,10 @@ pub struct CloseExportConfirm {
 pub fn render_close_export(state: &CloseExportConfirm, cx: &mut Context<Shell>) -> Stateful<Div> {
     let p = palette(cx);
     let keep_focus = state.keep_focus.clone();
-    let panel = div()
-        .id("close-export-dialog")
+    let panel = swallow_app_shortcuts(div().id("close-export-dialog"))
         .on_action(
             cx.listener(|this, _: &CloseOverlay, window, cx| this.keep_exporting(window, cx)),
         )
-        // Modal: the app shortcuts wait until the dialog is closed.
-        .on_action(|_: &OpenPalette, _, _| {})
-        .on_action(|_: &OpenTable, _, _| {})
-        .on_action(|_: &NewQuery, _, _| {})
-        .on_action(|_: &OpenApprovals, _, _| {})
-        .on_action(|_: &ToggleConnections, _, _| {})
-        .on_action(|_: &ToggleWorktree, _, _| {})
-        .on_action(|_: &ExportData, _, _| {})
         .w(px(WIDTH))
         .max_w(relative(0.9))
         .flex()

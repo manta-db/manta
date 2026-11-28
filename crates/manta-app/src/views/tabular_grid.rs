@@ -626,7 +626,7 @@ impl TableView {
                     .child(
                         ghost_button("table-export", "Export", Some(IconName::Download))
                             .flex_none()
-                            .disabled(self.exporting() || self.page.is_none())
+                            .disabled(!self.can_export())
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.open_export(window, cx)
                             })),
