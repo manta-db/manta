@@ -1845,8 +1845,12 @@ async fn live_pg_referencing_keys() {
 async fn live_pg_apply_mutations_and_rollback() {
     let d = pg().await;
     let t = uniq("mut");
+    let t_ident = uniq("ident");
     let _cleanup = PgCleanup {
-        stmts: vec![format!("DROP TABLE IF EXISTS public.{t}")],
+        stmts: vec![
+            format!("DROP TABLE IF EXISTS public.{t_ident}"),
+            format!("DROP TABLE IF EXISTS public.{t}"),
+        ],
     };
     d.execute_write(
         "postgres",
@@ -1856,11 +1860,23 @@ async fn live_pg_apply_mutations_and_rollback() {
                 name text NOT NULL DEFAULT 'anon', \
                 tag text UNIQUE\
              ); \
+             CREATE TABLE public.{t_ident} (\
+                id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, \
+                name text NOT NULL\
+             ); \
              INSERT INTO public.{t} (name, tag) VALUES ('keep', 'k1'), ('drop', 'd1')"
         ),
     )
     .await
     .unwrap();
+
+    let ident_schema = d
+        .get_schema("postgres", Some(&format!("public.{t_ident}")))
+        .await
+        .unwrap();
+    let ident_cols = &ident_schema.objects[0].columns;
+    assert!(ident_cols[0].is_auto_generated, "{ident_cols:?}");
+    assert!(!ident_cols[1].is_auto_generated, "{ident_cols:?}");
 
     // Batch 1: Insert with explicit values + Insert DEFAULT VALUES + Update + Delete.
     let affected = d
@@ -2223,6 +2239,11 @@ async fn live_mysql_apply_mutations_and_rollback() {
     )
     .await
     .unwrap();
+
+    let my_schema = d.get_schema(db, Some(&t)).await.unwrap();
+    let my_cols = &my_schema.objects[0].columns;
+    assert!(my_cols[0].is_auto_generated, "{my_cols:?}");
+    assert!(!my_cols[1].is_auto_generated, "{my_cols:?}");
 
     // Batch 1: explicit Insert + empty Insert (() VALUES ()) + Update + Delete.
     let affected = d

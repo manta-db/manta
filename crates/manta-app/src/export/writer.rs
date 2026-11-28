@@ -82,6 +82,7 @@ mod tests {
             nullable: true,
             is_primary_key: false,
             default_value: None,
+            is_auto_generated: false,
             origin: None,
         }];
         let rows: Vec<Vec<Value>> = (1..=10).map(|i| vec![Value::Int(i)]).collect();
@@ -101,6 +102,7 @@ mod tests {
                 nullable: true,
                 is_primary_key: false,
                 default_value: None,
+                is_auto_generated: false,
                 origin: None,
             },
             ColumnInfo {
@@ -109,6 +111,7 @@ mod tests {
                 nullable: true,
                 is_primary_key: false,
                 default_value: None,
+                is_auto_generated: false,
                 origin: None,
             },
         ];

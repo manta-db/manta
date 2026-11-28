@@ -1,8 +1,8 @@
 //! Clipboard copy formatters (Cell, TSV, CSV, JSON, SQL INSERT) for Table and Query grids.
 
 use manta_core::connection::EngineKind;
-use manta_core::driver::{ColumnInfo, Value};
-use manta_drivers::sql_util::quote_qualified;
+use manta_core::driver::{ColumnInfo, RowInsert, Value};
+use manta_drivers::sql_util::{build_insert_sql_in, quote_qualified};
 
 use crate::export::csv::CsvWriter;
 use crate::export::json::JsonWriter;
@@ -10,6 +10,7 @@ use crate::export::options::{CsvOptions, JsonOptions, SqlOptions};
 use crate::export::sql::SqlWriter;
 use crate::export::value_text::hex;
 use crate::grid::split_object_ref;
+use crate::row_ops::DraftRow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyFormat {
@@ -110,6 +111,71 @@ pub fn format_rows(
     }
 }
 
+/// Formats a staged [`DraftRow`] for clipboard copy:
+/// - `Tsv` / `Csv`: keeps every table column in positional order, writing unset `DEFAULT`
+///   cells as empty so pasted columns stay aligned.
+/// - `Json`: emits only explicitly set columns (`"{}"` when all columns are `DEFAULT`).
+/// - `SqlInsert`: emits `INSERT INTO <target> DEFAULT VALUES;` / `() VALUES ();` when all
+///   columns are `DEFAULT`, otherwise only the explicitly set columns.
+pub fn format_draft_row(
+    format: CopyFormat,
+    engine: EngineKind,
+    object: &str,
+    columns: &[ColumnInfo],
+    draft: &DraftRow,
+) -> String {
+    let find_val = |col_name: &str| {
+        draft
+            .values
+            .iter()
+            .find(|(c, _)| c == col_name)
+            .map(|(_, v)| v)
+    };
+    match format {
+        CopyFormat::Tsv | CopyFormat::Csv => {
+            let row: Vec<Value> = columns
+                .iter()
+                .map(|c| find_val(&c.name).cloned().unwrap_or(Value::Null))
+                .collect();
+            format_rows(format, engine, object, columns, std::slice::from_ref(&row))
+        }
+        CopyFormat::Json => {
+            let (set_cols, set_vals): (Vec<ColumnInfo>, Vec<Value>) = columns
+                .iter()
+                .filter_map(|c| Some((c.clone(), find_val(&c.name)?.clone())))
+                .unzip();
+            if set_cols.is_empty() {
+                return "{}".into();
+            }
+            format_rows(
+                CopyFormat::Json,
+                engine,
+                object,
+                &set_cols,
+                std::slice::from_ref(&set_vals),
+            )
+        }
+        CopyFormat::SqlInsert => {
+            let (set_cols, set_vals): (Vec<ColumnInfo>, Vec<Value>) = columns
+                .iter()
+                .filter_map(|c| Some((c.clone(), find_val(&c.name)?.clone())))
+                .unzip();
+            if set_cols.is_empty() {
+                let (schema, name) = split_object_ref(engine, object);
+                let sql = build_insert_sql_in(engine, schema, name, &RowInsert { values: vec![] });
+                return format!("{sql};");
+            }
+            format_rows(
+                CopyFormat::SqlInsert,
+                engine,
+                object,
+                &set_cols,
+                std::slice::from_ref(&set_vals),
+            )
+        }
+    }
+}
+
 fn format_tsv(columns: &[ColumnInfo], rows: &[Vec<Value>]) -> String {
     let mut lines = Vec::with_capacity(rows.len() + usize::from(rows.len() > 1));
     if rows.len() > 1 {
@@ -164,6 +230,7 @@ mod tests {
             nullable: true,
             is_primary_key: false,
             default_value: None,
+            is_auto_generated: false,
             origin: None,
         }
     }
@@ -304,5 +371,119 @@ mod tests {
             "{my}"
         );
         assert!(my.contains("(1, '00123', 49.90)"), "{my}");
+    }
+
+    #[test]
+    fn format_draft_row_preserves_columns_for_tsv_csv_and_omits_defaults_for_json_sql() {
+        use crate::row_ops::DraftRow;
+
+        let cols = vec![
+            col("id", "int4"),
+            col("email", "text"),
+            col("name", "text"),
+            col("role", "text"),
+        ];
+
+        // Partially filled draft: only `name` is set.
+        let partial = DraftRow {
+            id: 1,
+            values: vec![("name".into(), Value::Text("Ada".into()))],
+        };
+        assert_eq!(
+            format_draft_row(
+                CopyFormat::Tsv,
+                EngineKind::Postgres,
+                "public.users",
+                &cols,
+                &partial
+            ),
+            "\t\tAda\t"
+        );
+        assert_eq!(
+            format_draft_row(
+                CopyFormat::Csv,
+                EngineKind::Postgres,
+                "public.users",
+                &cols,
+                &partial
+            ),
+            ",,Ada,"
+        );
+        assert_eq!(
+            format_draft_row(
+                CopyFormat::Json,
+                EngineKind::Postgres,
+                "public.users",
+                &cols,
+                &partial
+            ),
+            r#"{"name":"Ada"}"#
+        );
+        assert_eq!(
+            format_draft_row(
+                CopyFormat::SqlInsert,
+                EngineKind::Postgres,
+                "public.users",
+                &cols,
+                &partial
+            ),
+            "INSERT INTO \"public\".\"users\" (\"name\") VALUES\n  ('Ada');"
+        );
+
+        // Completely empty draft (all DEFAULT).
+        let empty = DraftRow {
+            id: 2,
+            values: vec![],
+        };
+        assert_eq!(
+            format_draft_row(
+                CopyFormat::Tsv,
+                EngineKind::Postgres,
+                "public.users",
+                &cols,
+                &empty
+            ),
+            "\t\t\t"
+        );
+        assert_eq!(
+            format_draft_row(
+                CopyFormat::Csv,
+                EngineKind::Postgres,
+                "public.users",
+                &cols,
+                &empty
+            ),
+            ",,,"
+        );
+        assert_eq!(
+            format_draft_row(
+                CopyFormat::Json,
+                EngineKind::Postgres,
+                "public.users",
+                &cols,
+                &empty
+            ),
+            "{}"
+        );
+        assert_eq!(
+            format_draft_row(
+                CopyFormat::SqlInsert,
+                EngineKind::Postgres,
+                "public.users",
+                &cols,
+                &empty
+            ),
+            "INSERT INTO \"public\".\"users\" DEFAULT VALUES;"
+        );
+        assert_eq!(
+            format_draft_row(
+                CopyFormat::SqlInsert,
+                EngineKind::MySql,
+                "users",
+                &cols,
+                &empty
+            ),
+            "INSERT INTO `users` () VALUES ();"
+        );
     }
 }

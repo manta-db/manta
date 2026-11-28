@@ -569,6 +569,7 @@ fn describe(stmt: &tokio_postgres::Statement) -> (Vec<Type>, Vec<ColumnInfo>) {
             nullable: true,
             is_primary_key: false,
             default_value: None,
+            is_auto_generated: false,
             origin: None,
         })
         .collect();
@@ -688,7 +689,7 @@ async fn object_schema(
     let columns = client
         .query(
             "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, \
-                    pg_get_expr(d.adbin, d.adrelid) \
+                    pg_get_expr(d.adbin, d.adrelid), a.attidentity::text \
              FROM pg_attribute a \
              LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
              WHERE a.attrelid = $1::int8::oid AND a.attnum > 0 AND NOT a.attisdropped \
@@ -700,12 +701,14 @@ async fn object_schema(
         .iter()
         .map(|r| {
             let col: String = r.get(0);
+            let identity: String = r.get(4);
             ColumnInfo {
                 is_primary_key: pk.contains(&col),
                 name: col,
                 data_type: r.get(1),
                 nullable: r.get(2),
                 default_value: r.get(3),
+                is_auto_generated: matches!(identity.as_str(), "a" | "d"),
                 origin: None,
             }
         })
@@ -1030,27 +1033,50 @@ impl DriverAdapter for PostgresDriver {
             let tx = client.transaction().await.map_err(pg_err)?;
             let mut affected = 0u64;
             for mutation in mutations {
-                let (sql, params): (String, Vec<PgText<'_>>) = match mutation {
-                    RowMutation::Insert(insert) => (
+                let built: Result<(String, Vec<PgText<'_>>)> = match mutation {
+                    RowMutation::Insert(insert) => Ok((
                         build_insert_sql_in(ENGINE, schema, table, insert),
                         insert.values.iter().map(|(_, v)| PgText(v)).collect(),
-                    ),
-                    RowMutation::Update(edit) => (
-                        build_edit_sql_in(ENGINE, schema, table, edit)?,
-                        std::iter::once(&edit.new_value)
-                            .chain(edit.primary_key.iter().map(|(_, v)| v))
-                            .map(PgText)
-                            .collect(),
-                    ),
-                    RowMutation::Delete(delete) => (
-                        build_delete_sql_in(ENGINE, schema, table, delete)?,
-                        delete.primary_key.iter().map(|(_, v)| PgText(v)).collect(),
-                    ),
+                    )),
+                    RowMutation::Update(edit) => build_edit_sql_in(ENGINE, schema, table, edit)
+                        .map(|sql| {
+                            let params = std::iter::once(&edit.new_value)
+                                .chain(edit.primary_key.iter().map(|(_, v)| v))
+                                .map(PgText)
+                                .collect();
+                            (sql, params)
+                        }),
+                    RowMutation::Delete(delete) => {
+                        build_delete_sql_in(ENGINE, schema, table, delete).map(|sql| {
+                            let params =
+                                delete.primary_key.iter().map(|(_, v)| PgText(v)).collect();
+                            (sql, params)
+                        })
+                    }
                 };
-                let stmt = tx.prepare(&sql).await.map_err(pg_err)?;
+                let (sql, params) = match built {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
+                };
+                let stmt = match tx.prepare(&sql).await.map_err(pg_err) {
+                    Ok(stmt) => stmt,
+                    Err(e) => {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
+                };
                 let refs: Vec<&(dyn ToSql + Sync)> =
                     params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
-                affected += tx.execute(&stmt, &refs).await.map_err(pg_err)?;
+                match tx.execute(&stmt, &refs).await.map_err(pg_err) {
+                    Ok(n) => affected += n,
+                    Err(e) => {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
+                }
             }
             tx.commit().await.map_err(pg_err)?;
             Ok(affected)

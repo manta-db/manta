@@ -443,6 +443,7 @@ mod tests {
             nullable: true,
             is_primary_key: false,
             default_value: None,
+            is_auto_generated: false,
             origin: None,
         }];
         preview(m.writer(None), &cols, &[vec![Value::Int(1)]])
@@ -464,6 +465,7 @@ mod tests {
             nullable: true,
             is_primary_key: false,
             default_value: None,
+            is_auto_generated: false,
             origin: None,
         }];
         let rows = [vec![Value::Int(1)]];
@@ -507,6 +509,7 @@ mod tests {
                 nullable: false,
                 is_primary_key: true,
                 default_value: None,
+                is_auto_generated: false,
                 origin: None,
             }],
             indexes: vec![],

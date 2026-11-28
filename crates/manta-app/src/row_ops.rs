@@ -41,7 +41,8 @@ impl StagedChanges {
     }
 
     /// Adds a draft row copying `shown_row`, omitting auto-generated primary-key columns
-    /// (PK columns with a `default_value` or SQLite `INTEGER PRIMARY KEY`).
+    /// (PK columns marked `is_auto_generated`, PK columns with a `default_value`, or a
+    /// single-column SQLite `INTEGER PRIMARY KEY`).
     pub fn add_duplicate_draft(
         &mut self,
         engine: EngineKind,
@@ -49,6 +50,7 @@ impl StagedChanges {
         columns: &[ColumnInfo],
         shown_row: &[Value],
     ) -> u64 {
+        let pk_count = schema.columns.iter().filter(|c| c.is_primary_key).count();
         let mut values = Vec::new();
         for (col, val) in columns.iter().zip(shown_row.iter()) {
             let schema_col = schema.columns.iter().find(|c| {
@@ -57,8 +59,10 @@ impl StagedChanges {
             });
             let is_auto_pk = schema_col.is_some_and(|sc| {
                 sc.is_primary_key
-                    && (sc.default_value.is_some()
+                    && (sc.is_auto_generated
+                        || sc.default_value.is_some()
                         || (engine == EngineKind::Sqlite
+                            && pk_count == 1
                             && sc.data_type.eq_ignore_ascii_case("integer")))
             });
             if !is_auto_pk {
@@ -401,6 +405,7 @@ mod tests {
             nullable: !pk,
             is_primary_key: pk,
             default_value: default.map(String::from),
+            is_auto_generated: false,
             origin: None,
         }
     }
@@ -523,6 +528,68 @@ mod tests {
             vec![
                 ("code".into(), Value::Text("VN".into())),
                 ("name".into(), Value::Text("Vietnam".into())),
+            ]
+        );
+
+        // MySQL AUTO_INCREMENT PK (no default_value, is_auto_generated = true) is omitted.
+        let my_cols = vec![
+            ColumnInfo {
+                is_auto_generated: true,
+                ..col("id", "int", true, None)
+            },
+            col("name", "varchar(64)", false, None),
+        ];
+        let my_schema = schema("table", my_cols.clone());
+        let d_my = s.add_duplicate_draft(
+            EngineKind::MySql,
+            &my_schema,
+            &my_cols,
+            &[Value::Int(10), Value::Text("Gizmo".into())],
+        );
+        assert_eq!(
+            s.draft(d_my).unwrap().values,
+            vec![("name".into(), Value::Text("Gizmo".into()))]
+        );
+
+        // PostgreSQL GENERATED AS IDENTITY PK (no default_value, is_auto_generated = true) is omitted.
+        let pg_id_cols = vec![
+            ColumnInfo {
+                is_auto_generated: true,
+                ..col("id", "bigint", true, None)
+            },
+            col("name", "text", false, None),
+        ];
+        let pg_id_schema = schema("table", pg_id_cols.clone());
+        let d_pg_id = s.add_duplicate_draft(
+            EngineKind::Postgres,
+            &pg_id_schema,
+            &pg_id_cols,
+            &[Value::Int(99), Value::Text("Ident".into())],
+        );
+        assert_eq!(
+            s.draft(d_pg_id).unwrap().values,
+            vec![("name".into(), Value::Text("Ident".into()))]
+        );
+
+        // SQLite composite INTEGER PK is NOT auto-generated -> both PK columns kept.
+        let comp_cols = vec![
+            col("a", "INTEGER", true, None),
+            col("b", "INTEGER", true, None),
+            col("note", "TEXT", false, None),
+        ];
+        let comp_schema = schema("table", comp_cols.clone());
+        let d_comp = s.add_duplicate_draft(
+            EngineKind::Sqlite,
+            &comp_schema,
+            &comp_cols,
+            &[Value::Int(1), Value::Int(2), Value::Text("pair".into())],
+        );
+        assert_eq!(
+            s.draft(d_comp).unwrap().values,
+            vec![
+                ("a".into(), Value::Int(1)),
+                ("b".into(), Value::Int(2)),
+                ("note".into(), Value::Text("pair".into())),
             ]
         );
     }

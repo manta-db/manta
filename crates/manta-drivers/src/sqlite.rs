@@ -76,6 +76,7 @@ fn column_infos(stmt: &rusqlite::Statement<'_>) -> Vec<ColumnInfo> {
                 nullable: true,
                 is_primary_key: false,
                 default_value: None,
+                is_auto_generated: false,
                 origin,
             }
         })
@@ -349,6 +350,7 @@ fn object_schema(
             nullable: r.get::<_, i64>(3)? == 0,
             is_primary_key: r.get::<_, i64>(5)? > 0,
             default_value: r.get(4)?,
+            is_auto_generated: false,
             origin: None,
         })
     })?;

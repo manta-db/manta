@@ -151,6 +151,7 @@ fn column_info(col: &Column) -> ColumnInfo {
         nullable: !col.flags().contains(ColumnFlags::NOT_NULL_FLAG),
         is_primary_key: col.flags().contains(ColumnFlags::PRI_KEY_FLAG),
         default_value: None,
+        is_auto_generated: col.flags().contains(ColumnFlags::AUTO_INCREMENT_FLAG),
         origin,
     }
 }
@@ -590,7 +591,7 @@ impl DriverAdapter for MySqlDriver {
             };
             let cols: Vec<Row> = conn
                 .exec(
-                    "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT \
+                    "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, EXTRA \
                      FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
                      ORDER BY ORDINAL_POSITION",
                     (db.as_str(), name.as_str()),
@@ -605,6 +606,7 @@ impl DriverAdapter for MySqlDriver {
                     nullable: text(r, 2) == "YES",
                     is_primary_key: text(r, 3) == "PRI",
                     default_value: r.get::<Option<String>, _>(4).flatten(),
+                    is_auto_generated: text(r, 5).to_ascii_lowercase().contains("auto_increment"),
                     origin: None,
                 })
                 .collect();
@@ -850,29 +852,49 @@ impl DriverAdapter for MySqlDriver {
                 .map_err(my_err)?;
             let mut affected = 0u64;
             for mutation in mutations {
-                let (sql, params): (String, Vec<MyValue>) = match mutation {
-                    RowMutation::Insert(insert) => (
+                let built: Result<(String, Vec<MyValue>)> = match mutation {
+                    RowMutation::Insert(insert) => Ok((
                         build_insert_sql_in(self.engine, schema.as_deref(), table, insert),
                         insert.values.iter().map(|(_, v)| to_my(v)).collect(),
-                    ),
-                    RowMutation::Update(edit) => (
-                        build_edit_sql_in(self.engine, schema.as_deref(), table, edit)?,
-                        std::iter::once(&edit.new_value)
-                            .chain(edit.primary_key.iter().map(|(_, v)| v))
-                            .map(to_my)
-                            .collect(),
-                    ),
-                    RowMutation::Delete(delete) => (
-                        build_delete_sql_in(self.engine, schema.as_deref(), table, delete)?,
-                        delete.primary_key.iter().map(|(_, v)| to_my(v)).collect(),
-                    ),
+                    )),
+                    RowMutation::Update(edit) => {
+                        build_edit_sql_in(self.engine, schema.as_deref(), table, edit).map(|sql| {
+                            let params = std::iter::once(&edit.new_value)
+                                .chain(edit.primary_key.iter().map(|(_, v)| v))
+                                .map(to_my)
+                                .collect();
+                            (sql, params)
+                        })
+                    }
+                    RowMutation::Delete(delete) => {
+                        build_delete_sql_in(self.engine, schema.as_deref(), table, delete).map(
+                            |sql| {
+                                let params =
+                                    delete.primary_key.iter().map(|(_, v)| to_my(v)).collect();
+                                (sql, params)
+                            },
+                        )
+                    }
                 };
-                let result = tx
-                    .exec_iter(sql, Params::Positional(params))
-                    .await
-                    .map_err(my_err)?;
+                let (sql, params) = match built {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let _ = tx.rollback().await;
+                        return Err(e);
+                    }
+                };
+                let result = match tx.exec_iter(sql, Params::Positional(params)).await {
+                    Ok(result) => result,
+                    Err(e) => {
+                        let _ = tx.rollback().await;
+                        return Err(my_err(e));
+                    }
+                };
                 affected += result.affected_rows();
-                result.drop_result().await.map_err(my_err)?;
+                if let Err(e) = result.drop_result().await {
+                    let _ = tx.rollback().await;
+                    return Err(my_err(e));
+                }
             }
             tx.commit().await.map_err(my_err)?;
             Ok(affected)

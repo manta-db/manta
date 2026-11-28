@@ -16,6 +16,7 @@ fn col(name: &str, data_type: &str, pk: bool) -> ColumnInfo {
         nullable: !pk,
         is_primary_key: pk,
         default_value: None,
+        is_auto_generated: false,
         origin: None,
     }
 }

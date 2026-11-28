@@ -26,7 +26,7 @@ use manta_app::grid::{
     insert_block_reason, next_sort, page_label, parse_cell_input, row_pk, split_object_ref,
     unmatched_edits_warning,
 };
-use manta_app::grid_copy::{CopyFormat, format_cell, format_rows};
+use manta_app::grid_copy::{CopyFormat, format_cell, format_draft_row, format_rows};
 use manta_app::row_ops::{RowSelection, StagedChanges, parse_new_cell_input};
 use manta_app::ui::chrome::empty_state;
 use manta_app::ui::components::{
@@ -473,6 +473,9 @@ impl TableView {
     /// Fetches the page at `self.offset` with the current sort and filter, cancelling a
     /// fetch still running.
     fn load_page(&mut self, cx: &mut Context<Self>) {
+        if self.committing {
+            return;
+        }
         self.clear_peeks();
         if let Some(job) = self.in_flight.take() {
             job.abort();
@@ -525,6 +528,9 @@ impl TableView {
     }
 
     fn apply_filter(&mut self, cx: &mut Context<Self>) {
+        if self.committing {
+            return;
+        }
         let text = self.filter_input.read(cx).value().to_string();
         match check_filter(self.engine, self.access, &self.object, &text) {
             Ok(filter) => {
@@ -539,12 +545,18 @@ impl TableView {
     }
 
     fn toggle_sort(&mut self, column: &str, cx: &mut Context<Self>) {
+        if self.committing {
+            return;
+        }
         self.sort = next_sort(self.sort.as_ref(), column);
         self.offset = 0;
         self.load_page(cx);
     }
 
     fn go_to_offset(&mut self, offset: u64, cx: &mut Context<Self>) {
+        if self.committing {
+            return;
+        }
         self.offset = offset;
         self.load_page(cx);
     }
@@ -722,6 +734,9 @@ impl TableView {
     }
 
     fn remove_draft(&mut self, draft_id: u64, cx: &mut Context<Self>) {
+        if self.committing {
+            return;
+        }
         self.staged.remove_draft(draft_id);
         if self.selected_draft == Some(draft_id) {
             self.selected_draft = None;
@@ -732,6 +747,9 @@ impl TableView {
         if matches!(self.editing, Some((GridRow::Draft(id), _)) if id == draft_id) {
             self.editing = None;
             self.edit_error = None;
+        }
+        if self.staged.is_empty() {
+            self.show_preview = false;
         }
         self.commit_status = None;
         cx.notify();
@@ -764,6 +782,9 @@ impl TableView {
                 self.edit_error = None;
             }
         }
+        if self.staged.is_empty() {
+            self.show_preview = false;
+        }
         self.clear_peeks();
         self.commit_status = None;
         cx.notify();
@@ -774,6 +795,10 @@ impl TableView {
             return;
         };
         self.staged.unmark_deleted(&pk);
+        if self.staged.is_empty() {
+            self.show_preview = false;
+        }
+        self.clear_peeks();
         self.commit_status = None;
         cx.notify();
     }
@@ -841,27 +866,12 @@ impl TableView {
         let Some(draft) = self.staged.draft(draft_id) else {
             return;
         };
-        let (cols, vals): (Vec<_>, Vec<_>) = if draft.values.is_empty() {
-            (
-                page.result.columns.clone(),
-                vec![Value::Null; page.result.columns.len()],
-            )
-        } else {
-            page.result
-                .columns
-                .iter()
-                .filter_map(|c| {
-                    let v = self.staged.draft_value(draft_id, &c.name)?;
-                    Some((c.clone(), v.clone()))
-                })
-                .unzip()
-        };
-        let text = format_rows(
+        let text = format_draft_row(
             format,
             self.engine,
             &self.object,
-            &cols,
-            std::slice::from_ref(&vals),
+            &page.result.columns,
+            draft,
         );
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.commit_status = Some(CommitStatus::Done("Copied".into()));
@@ -1053,6 +1063,9 @@ impl TableView {
     }
 
     fn set_draft_null(&mut self, draft_id: u64, col: usize, cx: &mut Context<Self>) {
+        if self.committing || self.insert_blocked().is_some() {
+            return;
+        }
         let Some(page) = &self.page else {
             return;
         };
@@ -1070,6 +1083,9 @@ impl TableView {
     }
 
     fn use_draft_default(&mut self, draft_id: u64, col: usize, cx: &mut Context<Self>) {
+        if self.committing || self.insert_blocked().is_some() {
+            return;
+        }
         let Some(page) = &self.page else {
             return;
         };
@@ -1086,6 +1102,9 @@ impl TableView {
     }
 
     fn discard(&mut self, cx: &mut Context<Self>) {
+        if self.committing {
+            return;
+        }
         self.staged.discard();
         self.selected_draft = None;
         if matches!(self.selected_cell, Some((GridRow::Draft(_), _))) {
@@ -1102,8 +1121,8 @@ impl TableView {
     }
 
     /// Applies every staged mutation (deletes, updates, inserts) in one atomic driver
-    /// transaction. On success the page reloads; on failure all staged changes are restored
-    /// and the error is shown.
+    /// transaction. Staged changes stay visible while committing so there is no flicker and
+    /// any failure (including background task failure) leaves them intact for retry.
     fn commit(&mut self, cx: &mut Context<Self>) {
         if self.committing || self.staged.is_empty() {
             return;
@@ -1118,8 +1137,7 @@ impl TableView {
         self.committing = true;
         self.editing = None;
         self.commit_status = None;
-        let snap = self.staged.take_snapshot();
-        let mutations = snap.mutations();
+        let mutations = self.staged.mutations();
         let count = mutations.len();
         let manager = self.manager.clone();
         let (conn, db, object) = (
@@ -1128,19 +1146,18 @@ impl TableView {
             self.object.clone(),
         );
         let job = self.runtime.spawn(async move {
-            let result = match manager.driver(&conn).await {
-                Ok(driver) => driver.apply_mutations(&db, &object, &mutations).await,
-                Err(err) => Err(err),
-            };
-            // The snapshot comes back on failure so all staged changes can be restored.
-            Ok::<_, LoadError>(result.map_err(|err| (err.to_string(), snap)))
+            let driver = manager.driver(&conn).await?;
+            Ok::<_, LoadError>(driver.apply_mutations(&db, &object, &mutations).await?)
         });
         Self::on_done(cx, job, move |view, result, cx| {
             view.committing = false;
             match result {
-                Ok(Ok(affected)) => {
-                    view.show_preview = false;
+                Ok(affected) => {
+                    view.staged.discard();
+                    view.selection.clear();
                     view.selected_draft = None;
+                    view.selected_cell = None;
+                    view.show_preview = false;
                     view.commit_status = Some(match unmatched_edits_warning(affected, count) {
                         Some(warning) => CommitStatus::Warning(format!("Committed. {warning}")),
                         None => CommitStatus::Done(format!(
@@ -1150,11 +1167,6 @@ impl TableView {
                         )),
                     });
                     view.load_page(cx);
-                }
-                Ok(Err((err, snap))) => {
-                    view.staged.restore(snap);
-                    view.commit_status =
-                        Some(CommitStatus::Failed(format!("Commit failed: {err}")));
                 }
                 Err(err) => {
                     view.commit_status = Some(CommitStatus::Failed(format!("Commit failed: {err}")))
@@ -1243,6 +1255,7 @@ impl TableView {
                     .child(
                         ghost_button("filter-apply", "Apply", None)
                             .flex_none()
+                            .disabled(self.committing)
                             .on_click(
                                 cx.listener(|this, _: &ClickEvent, _, cx| this.apply_filter(cx)),
                             ),
@@ -1262,6 +1275,7 @@ impl TableView {
                     .child(
                         ghost_button("table-refresh", "Refresh", Some(IconName::RefreshCw))
                             .flex_none()
+                            .disabled(self.committing)
                             .on_click(
                                 cx.listener(|this, _: &ClickEvent, _, cx| this.load_page(cx)),
                             ),
@@ -1552,7 +1566,7 @@ impl TableView {
                                 .and_then(|pk| self.staged.edits.get(pk, &column.name))
                         })
                         .flatten();
-                    let value = &shown_row[c];
+                    let value = if is_deleted { &row[c] } else { &shown_row[c] };
                     let cell_id = display_index * columns.len() + c;
                     let cell_targets: Vec<FkTarget> =
                         if self.editing == Some((GridRow::Loaded(r), c)) {
@@ -1966,6 +1980,7 @@ impl TableView {
                                 .ghost()
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.selected_draft = None;
+                                    this.selected_cell = None;
                                     cx.notify();
                                 })),
                         ),
@@ -2502,7 +2517,7 @@ impl TableView {
             .child(
                 icon_button("page-prev", IconName::ChevronLeft, "Previous page")
                     .flex_none()
-                    .disabled(!has_prev || self.loading)
+                    .disabled(!has_prev || self.loading || self.committing)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.go_to_offset(offset.saturating_sub(PAGE_SIZE as u64), cx)
                     })),
@@ -2510,7 +2525,7 @@ impl TableView {
             .child(
                 icon_button("page-next", IconName::ChevronRight, "Next page")
                     .flex_none()
-                    .disabled(!has_next || self.loading)
+                    .disabled(!has_next || self.loading || self.committing)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.go_to_offset(offset + shown as u64, cx)
                     })),

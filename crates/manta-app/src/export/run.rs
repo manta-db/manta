@@ -608,6 +608,7 @@ mod tests {
             nullable: true,
             is_primary_key: false,
             default_value: None,
+            is_auto_generated: false,
             origin: None,
         };
         let cols = vec![col("a"), col("b")];
@@ -729,6 +730,7 @@ mod tests {
             nullable: true,
             is_primary_key: false,
             default_value: None,
+            is_auto_generated: false,
             origin: None,
         }];
         let cancel = AtomicBool::new(true);

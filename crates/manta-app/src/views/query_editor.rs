@@ -1204,6 +1204,7 @@ impl QueryView {
                                                     nullable: true,
                                                     is_primary_key: false,
                                                     default_value: None,
+                                                    is_auto_generated: false,
                                                     origin: None,
                                                 })
                                                 .collect();
@@ -1534,11 +1535,17 @@ impl Render for QueryView {
     }
 }
 
-/// Returns the shared origin table name when every column in `columns` comes from one table.
+/// Returns the shared origin table name when every column in `columns` comes from one table
+/// (matching both database and table name so cross-database joins of identically named tables
+/// do not falsely collide).
 fn single_origin_table(columns: &[ColumnInfo]) -> Option<&str> {
-    let first = columns.first()?.origin.as_ref()?.table.as_str();
+    let first = columns.first()?.origin.as_ref()?;
     columns
         .iter()
-        .all(|c| c.origin.as_ref().is_some_and(|o| o.table == first))
-        .then_some(first)
+        .all(|c| {
+            c.origin
+                .as_ref()
+                .is_some_and(|o| o.database == first.database && o.table == first.table)
+        })
+        .then_some(first.table.as_str())
 }

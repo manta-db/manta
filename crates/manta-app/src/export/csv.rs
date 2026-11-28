@@ -96,6 +96,7 @@ mod tests {
             nullable: true,
             is_primary_key: false,
             default_value: None,
+            is_auto_generated: false,
             origin: None,
         }
     }

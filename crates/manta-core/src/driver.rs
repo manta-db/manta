@@ -102,6 +102,8 @@ pub struct ColumnInfo {
     pub nullable: bool,
     pub is_primary_key: bool,
     pub default_value: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_auto_generated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<ColumnOrigin>,
 }
@@ -395,6 +397,7 @@ mod tests {
                 nullable: true,
                 is_primary_key: false,
                 default_value: None,
+                is_auto_generated: false,
                 origin: None,
             };
             Ok(QueryResult {
@@ -469,15 +472,18 @@ mod tests {
             nullable: true,
             is_primary_key: false,
             default_value: None,
+            is_auto_generated: false,
             origin: None,
         };
         let v = serde_json::to_value(&col).unwrap();
         assert!(v.as_object().unwrap().get("origin").is_none());
+        assert!(v.as_object().unwrap().get("is_auto_generated").is_none());
         let decoded: ColumnInfo = serde_json::from_str(
             r#"{"name":"a","data_type":"int","nullable":true,"is_primary_key":false,"default_value":null}"#,
         )
         .unwrap();
         assert_eq!(decoded.origin, None);
+        assert!(!decoded.is_auto_generated);
     }
 
     #[test]
