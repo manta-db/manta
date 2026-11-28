@@ -9,13 +9,16 @@ use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{
     CellEdit, ColumnInfo, ColumnOrigin, DataModel, DriverAdapter, DriverCapabilities,
     ForeignKeyInfo, IndexInfo, ObjectSchema, PageRequest, QueryResult, ReadBatch, ReadSource,
-    ReferencingKey, SchemaSummary, Value,
+    ReferencingKey, RowMutation, SchemaSummary, Value,
 };
 use manta_core::{MantaError, Result};
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, params_from_iter};
 
-use crate::sql_util::{build_edit_sql_in, build_page_sql_in, build_select_sql_in, quote_ident};
+use crate::sql_util::{
+    build_delete_sql_in, build_edit_sql_in, build_insert_sql_in, build_page_sql_in,
+    build_select_sql_in, quote_ident,
+};
 
 const ENGINE: EngineKind = EngineKind::Sqlite;
 
@@ -595,19 +598,47 @@ impl DriverAdapter for SqliteDriver {
     }
 
     async fn apply_edits(&self, database: &str, table: &str, edits: &[CellEdit]) -> Result<u64> {
+        let mutations: Vec<RowMutation> = edits.iter().cloned().map(RowMutation::Update).collect();
+        self.apply_mutations(database, table, &mutations).await
+    }
+
+    async fn apply_mutations(
+        &self,
+        database: &str,
+        table: &str,
+        mutations: &[RowMutation],
+    ) -> Result<u64> {
         let database = database.to_string();
         let table = table.to_string();
-        let edits = edits.to_vec();
+        let mutations = mutations.to_vec();
         self.with_conn(move |conn| {
             // Dropping `tx` on error rolls everything back.
             let tx = conn.transaction().map_err(db_err)?;
             let mut affected = 0u64;
-            for edit in &edits {
-                let sql = build_edit_sql_in(ENGINE, schema_of(&database), &table, edit)?;
-                let params = std::iter::once(&edit.new_value)
-                    .chain(edit.primary_key.iter().map(|(_, v)| v))
-                    .map(to_sql);
-                affected += tx.execute(&sql, params_from_iter(params)).map_err(db_err)? as u64;
+            for mutation in &mutations {
+                match mutation {
+                    RowMutation::Update(edit) => {
+                        let sql = build_edit_sql_in(ENGINE, schema_of(&database), &table, edit)?;
+                        let params = std::iter::once(&edit.new_value)
+                            .chain(edit.primary_key.iter().map(|(_, v)| v))
+                            .map(to_sql);
+                        affected +=
+                            tx.execute(&sql, params_from_iter(params)).map_err(db_err)? as u64;
+                    }
+                    RowMutation::Insert(insert) => {
+                        let sql = build_insert_sql_in(ENGINE, schema_of(&database), &table, insert);
+                        let params = insert.values.iter().map(|(_, v)| to_sql(v));
+                        affected +=
+                            tx.execute(&sql, params_from_iter(params)).map_err(db_err)? as u64;
+                    }
+                    RowMutation::Delete(delete) => {
+                        let sql =
+                            build_delete_sql_in(ENGINE, schema_of(&database), &table, delete)?;
+                        let params = delete.primary_key.iter().map(|(_, v)| to_sql(v));
+                        affected +=
+                            tx.execute(&sql, params_from_iter(params)).map_err(db_err)? as u64;
+                    }
+                }
             }
             tx.commit().map_err(db_err)?;
             Ok(affected)
