@@ -25,12 +25,15 @@ use gpui_kit::component::button::DropdownButton;
 use gpui_kit::component::input::{
     CompletionProvider, Editor, EditorState, Escape, Input, InputEvent, InputState, Rope,
 };
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lsp_types::{CompletionContext, CompletionItem, CompletionResponse};
 use manta_app::explain::{Plan, parse_plan, run_explain, strip_explain, supports_analyze};
 use manta_app::export::dialog::ExportOrigin;
+use manta_app::fk_nav::{FkTarget, PeekSet, PeekState, fk_target, origin_key};
 use manta_app::form::engine_label;
 use manta_app::history::{
     DRAWER_MIN_PX, EDITOR_MIN_PX, NewRun, Outcome, Source, TabStart, explain_source, share_at,
@@ -45,7 +48,9 @@ use manta_app::ui::shortcuts::{
 };
 use manta_app::ui::theme_runtime::{mono_font, palette};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
-use manta_core::driver::{DriverProvider as _, QueryResult};
+use manta_core::driver::{
+    ColumnInfo, DriverProvider as _, ObjectSchema, PageRequest, QueryResult, Value,
+};
 use manta_drivers::manager::ConnectionManager;
 use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
@@ -55,8 +60,10 @@ use crate::library::Library;
 use crate::run_history::RunHistory;
 use crate::views::data_grid::{self, column_widths};
 use crate::views::export_controller::{ExportController, ExportSource};
+use crate::views::fk_peek;
 use crate::views::history_drawer::{DrawerEvent, HistoryDrawer};
 use crate::views::plan_panel::{PlanCopied, PlanPanel};
+use crate::views::tabular_grid::OpenJump;
 
 const RUN_SHORTCUT: &str = if cfg!(target_os = "macos") {
     "⌘↩"
@@ -194,16 +201,30 @@ pub struct QueryView {
     /// value comes back with it).
     param_inputs: HashMap<String, (Entity<InputState>, Subscription)>,
     export: ExportController<Self>,
+    /// Lazily loaded schemas of the current result's origin tables, keyed by object ref.
+    origin_schemas: HashMap<String, ObjectSchema>,
+    origin_task: Option<AbortHandle>,
+    peeks: PeekSet,
+    peek_task: Option<AbortHandle>,
+    popover: Option<((usize, usize), FkTarget)>,
+    popover_scroll: Option<(Pixels, Pixels)>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<DraftChanged> for QueryView {}
 impl EventEmitter<LinkedSaved> for QueryView {}
 impl EventEmitter<OpenQueryTab> for QueryView {}
+impl EventEmitter<OpenJump> for QueryView {}
 
 impl Drop for QueryView {
     fn drop(&mut self) {
         if let Some(job) = self.running.take() {
+            job.abort();
+        }
+        if let Some(job) = self.origin_task.take() {
+            job.abort();
+        }
+        if let Some(job) = self.peek_task.take() {
             job.abort();
         }
     }
@@ -292,6 +313,12 @@ impl QueryView {
             params: Vec::new(),
             param_inputs: HashMap::new(),
             export: ExportController::new(|view: &mut Self| &mut view.export, Self::export_source),
+            origin_schemas: HashMap::new(),
+            origin_task: None,
+            peeks: PeekSet::default(),
+            peek_task: None,
+            popover: None,
+            popover_scroll: None,
             _subscriptions: subscriptions,
         };
         view.sync_params(window, cx);
@@ -432,6 +459,114 @@ impl QueryView {
         }
     }
 
+    fn scroll_offsets(&self) -> (Pixels, Pixels) {
+        (
+            self.list_scroll.0.borrow().base_handle.offset().y,
+            self.h_scroll.offset().x,
+        )
+    }
+
+    fn close_popover(&mut self, cx: &mut Context<Self>) {
+        if self.popover.take().is_some() {
+            self.popover_scroll = None;
+            self.peeks.clear();
+            if let Some(job) = self.peek_task.take() {
+                job.abort();
+            }
+            cx.notify();
+        }
+    }
+
+    fn open_popover(&mut self, r: usize, c: usize, target: FkTarget, cx: &mut Context<Self>) {
+        if let Some(job) = self.peek_task.take() {
+            job.abort();
+        }
+        self.popover = Some(((r, c), target.clone()));
+        self.popover_scroll = Some(self.scroll_offsets());
+        let gen_id = self.peeks.open(0);
+        let manager = self.manager.clone();
+        let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
+        let request = PageRequest {
+            object: target.object,
+            limit: 1,
+            offset: 0,
+            sort: None,
+            filter: Some(target.filter),
+        };
+        let job = self.runtime.spawn(async move {
+            let driver = manager.driver(&conn).await?;
+            driver.fetch_page(&db, request).await
+        });
+        self.peek_task = Some(job.abort_handle());
+        cx.spawn(async move |this, cx| {
+            let result = match job.await {
+                Ok(result) => result.map_err(|e| e.to_string()),
+                Err(e) if e.is_cancelled() => return,
+                Err(e) => Err(format!("background task failed: {e}")),
+            };
+            this.update(cx, |view, cx| {
+                view.peeks.finish(0, gen_id, result);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn load_origin_schemas(
+        &mut self,
+        columns: &[ColumnInfo],
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let mut tables: Vec<String> = columns
+            .iter()
+            .filter_map(|c| c.origin.as_ref())
+            .filter(|o| o.database.as_deref().is_none_or(|d| d == self.key.database))
+            .map(|o| o.table.clone())
+            .collect();
+        tables.sort();
+        tables.dedup();
+        if tables.is_empty() {
+            return;
+        }
+        let manager = self.manager.clone();
+        let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
+        let job = self.runtime.spawn(async move {
+            let Ok(driver) = manager.driver(&conn).await else {
+                return Vec::new();
+            };
+            let mut loaded = Vec::new();
+            for table in tables {
+                if let Ok(summary) = driver.get_schema(&db, Some(&table)).await
+                    && let Some(obj) = summary.objects.into_iter().next()
+                {
+                    loaded.push((table, obj));
+                }
+            }
+            loaded
+        });
+        self.origin_task = Some(job.abort_handle());
+        cx.spawn(async move |this, cx| {
+            let Ok(loaded) = job.await else {
+                return;
+            };
+            this.update(cx, |view, cx| {
+                if view.generation != generation {
+                    return;
+                }
+                view.origin_task = None;
+                for (table, schema) in loaded {
+                    view.origin_schemas.insert(table, schema);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Clears the last outcome before a new run or explain and hides the History drawer, so the
     /// result shows (the drawer's open state is not remembered for this); returns the generation.
     fn start(&mut self, cx: &mut Context<Self>) -> u64 {
@@ -442,6 +577,16 @@ impl QueryView {
         self.rows = None;
         self.shown_sql = None;
         self.plan = None;
+        self.origin_schemas.clear();
+        if let Some(job) = self.origin_task.take() {
+            job.abort();
+        }
+        self.popover = None;
+        self.popover_scroll = None;
+        self.peeks.clear();
+        if let Some(job) = self.peek_task.take() {
+            job.abort();
+        }
         self.generation
     }
 
@@ -623,6 +768,8 @@ impl QueryView {
                         self.show_plan(plan, cx);
                     }
                     let widths = column_widths(&run.result);
+                    let generation = self.generation;
+                    self.load_origin_schemas(&run.result.columns, generation, cx);
                     self.rows = Some((run.result, widths));
                     self.shown_sql = Some(sql);
                     self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -994,9 +1141,149 @@ impl QueryView {
                 let rows = uniform_list(
                     "query-rows",
                     result.rows.len(),
-                    cx.processor(|this, range: Range<usize>, _window, _cx| match &this.rows {
+                    cx.processor(|this, range: Range<usize>, _window, cx| match &this.rows {
                         Some((result, widths)) => {
-                            data_grid::read_only_rows(p, result, widths, range)
+                            let mono = mono_font(cx);
+                            let weak_self = cx.entity().downgrade();
+                            let col_count = result.columns.len();
+                            data_grid::read_only_rows_with(
+                                p,
+                                result,
+                                widths,
+                                range,
+                                |r, c, cell| {
+                                    let cell_id = r * col_count + c;
+                                    let target = origin_key(
+                                        &result.columns,
+                                        c,
+                                        &this.key.database,
+                                        &this.origin_schemas,
+                                    )
+                                    .and_then(
+                                        |(fk, indices)| {
+                                            let row = result.rows.get(r)?;
+                                            let fk_cols: Vec<ColumnInfo> = fk
+                                                .columns
+                                                .iter()
+                                                .map(|name| ColumnInfo {
+                                                    name: name.clone(),
+                                                    data_type: String::new(),
+                                                    nullable: true,
+                                                    is_primary_key: false,
+                                                    default_value: None,
+                                                    origin: None,
+                                                })
+                                                .collect();
+                                            let fk_vals: Vec<Value> = indices
+                                                .iter()
+                                                .filter_map(|&idx| row.get(idx).cloned())
+                                                .collect();
+                                            fk_target(
+                                                this.engine,
+                                                this.access,
+                                                &this.key.database,
+                                                fk,
+                                                &fk_cols,
+                                                &fk_vals,
+                                            )
+                                        },
+                                    );
+                                    let cell_el: AnyElement = if let Some(target) = target {
+                                        let tip = target.tooltip();
+                                        let arrow_target = target.clone();
+                                        let preview_target = target.clone();
+                                        let open_target = target;
+                                        let weak_menu = weak_self.clone();
+                                        cell.pr(px(22.))
+                                            .child(data_grid::fk_arrow(p, cell_id, tip).on_click(
+                                                cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    cx.emit(OpenJump(arrow_target.clone()));
+                                                }),
+                                            ))
+                                            .context_menu(move |menu, _, _| {
+                                                let pt = preview_target.clone();
+                                                let ot = open_target.clone();
+                                                let w_preview = weak_menu.clone();
+                                                let w_open = weak_menu.clone();
+                                                menu.item(
+                                                    PopupMenuItem::new(format!(
+                                                        "Preview {} row",
+                                                        pt.table
+                                                    ))
+                                                    .on_click(move |_, _, cx| {
+                                                        w_preview
+                                                            .update(cx, |this, cx| {
+                                                                this.open_popover(
+                                                                    r,
+                                                                    c,
+                                                                    pt.clone(),
+                                                                    cx,
+                                                                )
+                                                            })
+                                                            .ok();
+                                                    }),
+                                                )
+                                                .item(
+                                                    PopupMenuItem::new(format!(
+                                                        "Open {} in new tab",
+                                                        ot.table
+                                                    ))
+                                                    .on_click(move |_, _, cx| {
+                                                        w_open
+                                                            .update(cx, |_, cx| {
+                                                                cx.emit(OpenJump(ot.clone()))
+                                                            })
+                                                            .ok();
+                                                    }),
+                                                )
+                                            })
+                                            .into_any_element()
+                                    } else {
+                                        cell.into_any_element()
+                                    };
+                                    if let Some(((pr, pc), ref pop_target)) = this.popover
+                                        && (pr, pc) == (r, c)
+                                    {
+                                        let state =
+                                            this.peeks.get(0).unwrap_or(&PeekState::Loading);
+                                        let w_close = weak_self.clone();
+                                        let w_open = weak_self.clone();
+                                        let open_target = pop_target.clone();
+                                        Popover::new(("query-fk-peek-popover", cell_id))
+                                            .anchor(Anchor::TopLeft)
+                                            .open(true)
+                                            .on_open_change(move |open, _, cx| {
+                                                if !open {
+                                                    w_close
+                                                        .update(cx, |this, cx| {
+                                                            this.close_popover(cx)
+                                                        })
+                                                        .ok();
+                                                }
+                                            })
+                                            .trigger(fk_peek::CellAnchor(cell_el))
+                                            .p_2()
+                                            .child(fk_peek::peek_popover_card(
+                                                p,
+                                                pop_target,
+                                                state,
+                                                mono.clone(),
+                                                move |_, _, cx| {
+                                                    w_open
+                                                        .update(cx, |this, cx| {
+                                                            this.close_popover(cx);
+                                                            cx.emit(OpenJump(open_target.clone()));
+                                                        })
+                                                        .ok();
+                                                },
+                                            ))
+                                            .into_any_element()
+                                    } else {
+                                        cell_el
+                                    }
+                                },
+                            )
                         }
                         None => Vec::new(),
                     }),
@@ -1011,6 +1298,14 @@ impl QueryView {
 
 impl Render for QueryView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.popover.is_some() && self.popover_scroll != Some(self.scroll_offsets()) {
+            self.popover = None;
+            self.popover_scroll = None;
+            self.peeks.clear();
+            if let Some(job) = self.peek_task.take() {
+                job.abort();
+            }
+        }
         let p = palette(cx);
         let bounds = self.body_bounds.clone();
         let probe = canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
@@ -1112,6 +1407,9 @@ impl Render for QueryView {
             }))
             .on_action(cx.listener(|this, _: &ToggleHistory, window, cx| {
                 this.set_drawer(!this.drawer_open, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| {
+                this.close_popover(cx);
             }))
             // A press on the results, the gaps or the toolbar keeps typing in the editor;
             // the toolbar's buttons and fields take focus themselves.

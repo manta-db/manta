@@ -235,6 +235,19 @@ pub fn read_only_rows(
     widths: &[Pixels],
     range: Range<usize>,
 ) -> Vec<AnyElement> {
+    read_only_rows_with(p, result, widths, range, |_, _, cell| {
+        cell.into_any_element()
+    })
+}
+
+/// Rows `range` of `result`, passing each body cell through `decorate(row, col, cell)`.
+pub fn read_only_rows_with(
+    p: &Palette,
+    result: &QueryResult,
+    widths: &[Pixels],
+    range: Range<usize>,
+    mut decorate: impl FnMut(usize, usize, Stateful<Div>) -> AnyElement,
+) -> Vec<AnyElement> {
     let columns = result.columns.len();
     range
         .filter_map(|r| {
@@ -242,8 +255,9 @@ pub fn read_only_rows(
             Some(
                 body_row(p, r, false)
                     .children(row.iter().enumerate().map(|(c, value)| {
-                        body_cell(p, r * columns + c, widths[c], value, false, false)
-                            .child(cell_value(p, value, false))
+                        let cell = body_cell(p, r * columns + c, widths[c], value, false, false)
+                            .child(cell_value(p, value, false));
+                        decorate(r, c, cell)
                     }))
                     .into_any_element(),
             )

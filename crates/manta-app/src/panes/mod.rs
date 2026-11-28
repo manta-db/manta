@@ -98,8 +98,8 @@ pub struct Shell {
     /// Views of Table and Schema tabs, with the subscription that opens FK jump tabs.
     /// Tab ids are only unique per worktree.
     tables: HashMap<(WorktreeKey, TabId), (Entity<TableView>, Subscription)>,
-    /// Views of Query tabs, with the subscription that stores their drafts.
-    queries: HashMap<(WorktreeKey, TabId), (Entity<QueryView>, [Subscription; 3])>,
+    /// Views of Query tabs, with subscriptions for drafts, links, opens, and FK jumps.
+    queries: HashMap<(WorktreeKey, TabId), (Entity<QueryView>, [Subscription; 4])>,
     /// What a Query tab opened from the History drawer starts with, until its view exists.
     pending_starts: HashMap<(WorktreeKey, TabId), TabStart>,
     /// Saved queries of every database.
@@ -1038,8 +1038,18 @@ impl Shell {
             let opens = cx.subscribe(&view, move |shell, _, event: &OpenQueryTab, cx| {
                 shell.open_query_with(&target, event.sql.clone(), event.start, cx);
             });
+            let target = key.clone();
+            let jumps = cx.subscribe(&view, move |shell, _, event: &OpenJump, cx| {
+                let t = &event.0;
+                shell.state.worktree_mut(&target).open_jump(
+                    t.object.clone(),
+                    t.filter.clone(),
+                    t.tab_title(),
+                );
+                cx.notify();
+            });
             self.queries
-                .insert((key.clone(), id), (view, [drafts, links, opens]));
+                .insert((key.clone(), id), (view, [drafts, links, opens, jumps]));
         }
     }
 
