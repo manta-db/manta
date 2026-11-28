@@ -3,9 +3,10 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{DriverAdapter, DriverProvider, DriverRegistry};
 use manta_core::{MantaError, Result};
 use tokio::sync::OnceCell;
@@ -23,6 +24,18 @@ struct SlotInner {
 }
 
 type Slot = Arc<SlotInner>;
+
+/// How long [`ConnectionManager::test`] waits for a connection.
+pub const TEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How a connection test ended without an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TestOutcome {
+    /// Connected (and closed again) in this many whole milliseconds.
+    Connected { elapsed_ms: u64 },
+    /// The database file does not exist yet; connecting would create it.
+    FileMissing,
+}
 
 /// Resolves and caches drivers for saved connections; used by both the UI and the bridge.
 pub struct ConnectionManager {
@@ -42,6 +55,35 @@ impl ConnectionManager {
 
     fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<String, Slot>> {
         self.slots.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Connects with `cfg` and `secrets` (an unsaved or edited config), then closes the
+    /// driver again. Never touches the cache. A file database whose file is missing (in a
+    /// directory that exists) is reported without connecting, since opening would create it.
+    pub async fn test(
+        &self,
+        cfg: ConnectionConfig,
+        secrets: ResolvedSecrets,
+    ) -> Result<TestOutcome> {
+        if matches!(cfg.engine, EngineKind::Sqlite | EngineKind::DuckDb)
+            && let Some(path) = &cfg.file_path
+            && path.as_os_str() != ":memory:"
+            && !path.exists()
+            && path
+                .parent()
+                .is_none_or(|dir| dir.as_os_str().is_empty() || dir.is_dir())
+        {
+            return Ok(TestOutcome::FileMissing);
+        }
+        let started = Instant::now();
+        let driver = tokio::time::timeout(TEST_TIMEOUT, self.registry.connect(cfg, secrets))
+            .await
+            .map_err(|_| {
+                MantaError::Connection(format!("timed out after {} s", TEST_TIMEOUT.as_secs()))
+            })??;
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let _ = driver.close().await;
+        Ok(TestOutcome::Connected { elapsed_ms })
     }
 
     /// True when a driver for `id` is connected and cached.

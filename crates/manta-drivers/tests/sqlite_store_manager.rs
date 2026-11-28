@@ -8,7 +8,7 @@ use manta_core::driver::{
     CellEdit, DriverAdapter, DriverFactory, DriverProvider, DriverRegistry, PageRequest,
     SortDirection, SortSpec, Value,
 };
-use manta_drivers::manager::ConnectionManager;
+use manta_drivers::manager::{ConnectionManager, TestOutcome};
 use manta_drivers::register_builtin_drivers;
 use manta_drivers::sql_util::quote_ident;
 use manta_drivers::sqlite::SqliteDriver;
@@ -866,4 +866,54 @@ mod secret_edit {
         );
         assert!(!s.contains("hunter2"));
     }
+}
+
+/// A manager with the built-in drivers and an empty store.
+fn builtin_manager(dir: &tempfile::TempDir) -> ConnectionManager {
+    let mut reg = DriverRegistry::new();
+    register_builtin_drivers(&mut reg, test_ssh());
+    let store = ConnectionStore::new(
+        dir.path().join("connections.json"),
+        Arc::new(InMemorySecretStore::default()),
+    );
+    ConnectionManager::new(reg, Arc::new(store))
+}
+
+#[tokio::test]
+async fn test_connects_to_existing_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let cfg = sqlite_cfg("t", path);
+    SqliteDriver::connect(&cfg, &ResolvedSecrets::default())
+        .await
+        .unwrap();
+    let mgr = builtin_manager(&dir);
+    let outcome = mgr
+        .test(cfg.clone(), ResolvedSecrets::default())
+        .await
+        .unwrap();
+    assert!(matches!(outcome, TestOutcome::Connected { .. }));
+    assert!(!mgr.is_connected(&cfg.id));
+}
+
+#[tokio::test]
+async fn test_missing_file_creates_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("new.db");
+    let mgr = builtin_manager(&dir);
+    let outcome = mgr
+        .test(sqlite_cfg("n", path.clone()), ResolvedSecrets::default())
+        .await
+        .unwrap();
+    assert_eq!(outcome, TestOutcome::FileMissing);
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn test_missing_directory_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = builtin_manager(&dir);
+    let cfg = sqlite_cfg("m", dir.path().join("nope").join("x.db"));
+    assert!(mgr.test(cfg, ResolvedSecrets::default()).await.is_err());
+    assert!(!dir.path().join("nope").exists());
 }
