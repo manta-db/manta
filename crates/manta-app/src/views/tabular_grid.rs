@@ -194,6 +194,11 @@ impl TableView {
         self.export.running()
     }
 
+    /// Whether the Export button is enabled: Data mode, a page loaded, no export running.
+    pub fn can_export(&self) -> bool {
+        self.mode == Mode::Data && self.page.is_some() && !self.exporting()
+    }
+
     /// Opens the Export dialog for the shown page's filter and sort.
     pub fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let source = self.export_source();

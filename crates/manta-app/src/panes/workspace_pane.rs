@@ -252,9 +252,9 @@ fn tab_strip(
                         )
                         .xsmall()
                         .on_click(cx.listener(
-                            move |this, _: &ClickEvent, _, cx| {
+                            move |this, _: &ClickEvent, window, cx| {
                                 cx.stop_propagation();
-                                this.close_tab(&close_key, id, cx);
+                                this.request_close_tab(&close_key, id, window, cx);
                             },
                         )),
                     ),

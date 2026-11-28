@@ -34,8 +34,8 @@ use manta_app::ui::chrome::env_label;
 use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, PaletteTarget};
 use manta_app::ui::prefs::{ThemePref, UiPrefs};
 use manta_app::ui::shortcuts::{
-    self, CloseOverlay, NewQuery, OpenApprovals, OpenPalette, OpenTable, ToggleConnections,
-    ToggleWorktree,
+    self, CloseOverlay, ExportData, NewQuery, OpenApprovals, OpenPalette, OpenTable,
+    ToggleConnections, ToggleWorktree,
 };
 use manta_app::ui::theme_runtime::{ActiveTheme, palette, save_ui_prefs, set_theme_pref};
 use manta_core::agent::{AgentKind, AgentLaunchSpec};
@@ -55,7 +55,7 @@ use crate::run_history::RunHistory;
 use crate::views::agent_tab::{AgentStatus, AgentTab, style_terminal};
 use crate::views::approval_drawer::{ApprovalCard, CardMeta, DismissCard};
 use crate::views::command_palette::{self, PaletteState};
-use crate::views::confirm_dialog::{self, DeleteConfirm};
+use crate::views::confirm_dialog::{self, CloseExportConfirm, DeleteConfirm};
 use crate::views::connection_form::{ConnectionFormView, FormEvent, FormServices};
 use crate::views::plus_menu::PlusMenuState;
 use crate::views::query_editor::{
@@ -88,6 +88,8 @@ pub struct Shell {
     row_menu: Option<String>,
     /// The open "delete connection" confirm dialog.
     delete_confirm: Option<DeleteConfirm>,
+    /// The open "close tab while exporting" confirm dialog.
+    close_export_confirm: Option<CloseExportConfirm>,
     /// Why the last connection delete failed, shown above the connections list.
     delete_error: Option<String>,
     /// Every agent tab, keyed by `agent_session_id` and kept outside the per-worktree views so
@@ -177,9 +179,12 @@ impl Shell {
             }),
             // A closed tab or another worktree's hidden terminal leaves nothing focused. An
             // open confirm dialog keeps the focus.
-            cx.on_focus_lost(window, |shell, window, cx| match &shell.delete_confirm {
-                Some(confirm) => confirm.cancel_focus.focus(window, cx),
-                None => shell.focus.focus(window, cx),
+            cx.on_focus_lost(window, |shell, window, cx| {
+                match (&shell.delete_confirm, &shell.close_export_confirm) {
+                    (Some(confirm), _) => confirm.cancel_focus.focus(window, cx),
+                    (None, Some(confirm)) => confirm.keep_focus.focus(window, cx),
+                    (None, None) => shell.focus.focus(window, cx),
+                }
             }),
         ];
         focus.focus(window, cx);
@@ -199,6 +204,7 @@ impl Shell {
             form_restore_focus: None,
             row_menu: None,
             delete_confirm: None,
+            close_export_confirm: None,
             delete_error: None,
             agents: HashMap::new(),
             tables: HashMap::new(),
@@ -819,7 +825,10 @@ impl Shell {
             _ => worktree.open_tab(kind),
         };
         // A terminal never takes keys from under the confirm dialog.
-        if self.state.active_worktree_key() == Some(&key) && self.delete_confirm.is_none() {
+        if self.state.active_worktree_key() == Some(&key)
+            && self.delete_confirm.is_none()
+            && self.close_export_confirm.is_none()
+        {
             terminal.focus_handle(cx).focus(window, cx);
         }
         let conn = &request.connection;
@@ -1061,6 +1070,88 @@ impl Shell {
         cx.notify();
     }
 
+    /// The tab's close button: asks first when an export is running in it, else closes it.
+    pub(crate) fn request_close_tab(
+        &mut self,
+        key: &WorktreeKey,
+        tab: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let slot = (key.clone(), tab);
+        let exporting = self
+            .tables
+            .get(&slot)
+            .is_some_and(|v| v.read(cx).exporting())
+            || self
+                .queries
+                .get(&slot)
+                .is_some_and(|(v, _)| v.read(cx).exporting());
+        if !exporting {
+            self.close_tab(key, tab, cx);
+        } else if self.close_export_confirm.is_none() && self.delete_confirm.is_none() {
+            let keep_focus = cx.focus_handle();
+            let restore_focus = window.focused(cx);
+            keep_focus.focus(window, cx);
+            self.close_export_confirm = Some(CloseExportConfirm {
+                key: key.clone(),
+                tab,
+                keep_focus,
+                restore_focus,
+            });
+            cx.notify();
+        }
+    }
+
+    /// Keep exporting (or Esc) in the close confirm: closes it and gives focus back.
+    pub(crate) fn keep_exporting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(confirm) = self.close_export_confirm.take() else {
+            return;
+        };
+        confirm
+            .restore_focus
+            .unwrap_or_else(|| self.focus.clone())
+            .focus(window, cx);
+        cx.notify();
+    }
+
+    /// Cancel export and close in the close confirm: closing the tab drops its view, which
+    /// cancels the export and removes its `.part` file.
+    pub(crate) fn confirm_close_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(confirm) = self.close_export_confirm.take() else {
+            return;
+        };
+        self.focus.focus(window, cx);
+        self.close_tab(&confirm.key, confirm.tab, cx);
+    }
+
+    /// Opens the Export dialog of the active Table or Query tab, when its Export is enabled.
+    fn export_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(slot) = self.active_export_slot(cx) else {
+            return;
+        };
+        if let Some(view) = self.tables.get(&slot) {
+            view.update(cx, |v, cx| v.open_export(window, cx));
+        } else if let Some((view, _)) = self.queries.get(&slot) {
+            view.update(cx, |v, cx| v.open_export(window, cx));
+        }
+    }
+
+    /// The active tab's key when it is a Table or Query tab whose Export is enabled.
+    fn active_export_slot(&self, cx: &App) -> Option<(WorktreeKey, TabId)> {
+        let key = self.state.active_worktree_key()?;
+        let slot = (key.clone(), self.state.worktree(key)?.active_tab?);
+        let enabled = self
+            .tables
+            .get(&slot)
+            .is_some_and(|v| v.read(cx).can_export())
+            || self
+                .queries
+                .get(&slot)
+                .is_some_and(|(v, _)| v.read(cx).can_export());
+        enabled.then_some(slot)
+    }
+
     /// Closes a tab of `key`. For an agent tab, revokes its token, then drops the PTY.
     fn close_tab(&mut self, key: &WorktreeKey, tab: TabId, cx: &mut Context<Self>) {
         // Dropping a table or query view cancels its running fetch or query.
@@ -1281,6 +1372,7 @@ impl Shell {
             AppAction::ThemeSystem => set_theme_pref(ThemePref::System, window, cx),
             AppAction::ToggleConnections => self.toggle_connections(cx),
             AppAction::ToggleWorktree => self.toggle_worktree(cx),
+            AppAction::Export => self.export_active(window, cx),
         }
         cx.notify();
     }
@@ -1331,6 +1423,13 @@ impl Shell {
             }
         }
         items.push(action("Open Approvals", None, AppAction::OpenApprovals));
+        if self.active_export_slot(cx).is_some() {
+            items.push(action(
+                "Export…",
+                active_location.clone(),
+                AppAction::Export,
+            ));
+        }
         if let Some(conn) = self
             .state
             .selected_connection()
@@ -2031,6 +2130,9 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &NewQuery, _, cx| this.open_query(cx)))
             .on_action(cx.listener(|this, _: &OpenApprovals, _, cx| this.toggle_approvals(cx)))
             .on_action(
+                cx.listener(|this, _: &ExportData, window, cx| this.export_active(window, cx)),
+            )
+            .on_action(
                 cx.listener(|this, _: &ToggleConnections, _, cx| this.toggle_connections(cx)),
             )
             .on_action(cx.listener(|this, _: &ToggleWorktree, _, cx| this.toggle_worktree(cx)))
@@ -2103,6 +2205,9 @@ impl Render for Shell {
             })
             .when_some(self.delete_confirm.as_ref(), |d, confirm| {
                 d.child(confirm_dialog::render(confirm, cx))
+            })
+            .when_some(self.close_export_confirm.as_ref(), |d, confirm| {
+                d.child(confirm_dialog::render_close_export(confirm, cx))
             })
     }
 }

@@ -20,7 +20,7 @@ use manta_app::export::writer::preview;
 use manta_app::export::{Delimiter, ExportFormat, ExportSettings};
 use manta_app::ui::components::{composite, ghost_button, kbd, primary_button};
 use manta_app::ui::shortcuts::{
-    CloseOverlay, NewQuery, OpenApprovals, OpenPalette, OpenTable, ToggleConnections,
+    CloseOverlay, ExportData, NewQuery, OpenApprovals, OpenPalette, OpenTable, ToggleConnections,
     ToggleWorktree,
 };
 use manta_app::ui::theme_runtime::{mono_font, palette, save_ui_prefs};
@@ -484,6 +484,7 @@ impl Render for ExportDialog {
             .on_action(|_: &OpenApprovals, _, _| {})
             .on_action(|_: &ToggleConnections, _, _| {})
             .on_action(|_: &ToggleWorktree, _, _| {})
+            .on_action(|_: &ExportData, _, _| {})
             // Enter exports from any control but the table-name field, before a focused
             // button or checkbox would take it.
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {

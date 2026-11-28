@@ -22,6 +22,8 @@ gpui_kit::actions!(
         NewQuery,
         /// Shows the approvals (Ctrl+Shift+A).
         OpenApprovals,
+        /// Opens the Export dialog for the active Table or Query tab (Ctrl+Shift+X, Cmd+Shift+X on macOS).
+        ExportData,
         /// Collapses or reopens the Connections column (Ctrl+B).
         ToggleConnections,
         /// Collapses or reopens the worktree column (Ctrl+Shift+B).
@@ -71,6 +73,14 @@ const EXPLAIN_ANALYZE_KEYS: &str = if cfg!(target_os = "macos") {
     "cmd-shift-e"
 } else {
     "ctrl-shift-e"
+};
+/// Export chord. Bound app-wide (not in a view's context) so it works whichever part of the
+/// tab holds focus; the shell routes it to the active Table or Query tab. Not an
+/// [`allowed_in_terminal`] chord, so an agent tab never sees it.
+const EXPORT_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-x"
+} else {
+    "ctrl-shift-x"
 };
 /// Key context of the History drawer (search field and list).
 pub const HISTORY_DRAWER: &str = "HistoryDrawer";
@@ -130,6 +140,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         app_binding("ctrl-shift-a", OpenApprovals),
         app_binding("ctrl-b", ToggleConnections),
         app_binding("ctrl-shift-b", ToggleWorktree),
+        app_binding(EXPORT_KEYS, ExportData),
         app_binding("escape", CloseOverlay),
         KeyBinding::new("up", SelectPrev, Some(COMMAND_PALETTE)),
         KeyBinding::new("down", SelectNext, Some(COMMAND_PALETTE)),

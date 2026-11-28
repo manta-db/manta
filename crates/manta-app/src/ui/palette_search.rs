@@ -35,6 +35,8 @@ pub enum AppAction {
     ThemeSystem,
     ToggleConnections,
     ToggleWorktree,
+    /// Opens the Export dialog of the active Table or Query tab.
+    Export,
 }
 
 impl AppAction {
@@ -45,6 +47,7 @@ impl AppAction {
             Self::OpenApprovals => Some("Ctrl+Shift+A"),
             Self::ToggleConnections => Some("Ctrl+B"),
             Self::ToggleWorktree => Some("Ctrl+Shift+B"),
+            Self::Export => Some("Ctrl+Shift+X"),
             _ => None,
         }
     }
@@ -124,4 +127,14 @@ fn match_rank(title: &str, query: &str) -> Option<u8> {
     }
     let mut rest = title.chars();
     query.chars().all(|q| rest.any(|c| c == q)).then_some(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_action_has_shortcut_label() {
+        assert_eq!(AppAction::Export.shortcut(), Some("Ctrl+Shift+X"));
+    }
 }
