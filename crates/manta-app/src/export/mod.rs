@@ -3,6 +3,8 @@
 pub mod csv;
 pub mod json;
 pub mod options;
+pub mod sql;
 pub mod value_text;
+pub mod writer;
 
 pub use options::*;
