@@ -59,7 +59,13 @@ fn build_target(
     let mut filter_parts = Vec::with_capacity(target_cols.len());
     let mut display_parts = Vec::with_capacity(target_cols.len());
     for (src, dst) in source_cols.iter().zip(target_cols.iter()) {
-        let idx = columns.iter().position(|c| c.name == *src)?;
+        let idx = columns.iter().position(|c| {
+            if engine == EngineKind::Postgres {
+                c.name == *src
+            } else {
+                c.name.eq_ignore_ascii_case(src)
+            }
+        })?;
         let val = row.get(idx)?;
         if matches!(val, Value::Null) {
             return None;
@@ -148,13 +154,23 @@ pub fn origin_key<'a>(
         let mut indices = Vec::with_capacity(fk.columns.len());
         let mut all_present = true;
         for fk_col in &fk.columns {
-            if let Some(i) = columns.iter().position(|c| {
-                c.origin.as_ref().is_some_and(|o| {
-                    o.database.as_deref().is_none_or(|d| d == database)
-                        && o.table == origin.table
-                        && o.column == *fk_col
+            if *fk_col == origin.column {
+                indices.push(col);
+                continue;
+            }
+            if let Some(i) = columns
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    c.origin.as_ref().is_some_and(|o| {
+                        o.database.as_deref().is_none_or(|d| d == database)
+                            && o.table == origin.table
+                            && o.column == *fk_col
+                    })
                 })
-            }) {
+                .map(|(i, _)| i)
+                .min_by_key(|&i| i.abs_diff(col))
+            {
                 indices.push(i);
             } else {
                 all_present = false;
@@ -600,5 +616,60 @@ mod tests {
         let g = set.open(2);
         set.finish(2, g, Err("boom".into()));
         assert_eq!(set.get(2), Some(&PeekState::Failed("boom".into())));
+    }
+
+    #[test]
+    fn sqlite_referencing_target_matches_column_case_insensitively() {
+        let key = ReferencingKey {
+            name: None,
+            table: "child".into(),
+            database: None,
+            columns: vec!["pid".into()],
+            referenced_columns: vec!["ID".into()],
+        };
+        let cols = [col("id")];
+        let row = [Value::Int(7)];
+        let t = referencing_target(
+            EngineKind::Sqlite,
+            AccessMode::ReadOnly,
+            "main",
+            &key,
+            &cols,
+            &row,
+        )
+        .unwrap();
+        assert_eq!(t.filter, "\"pid\" = 7");
+    }
+
+    #[test]
+    fn origin_key_uses_clicked_column_on_self_join() {
+        let mut schemas = HashMap::new();
+        schemas.insert(
+            "orders".into(),
+            ObjectSchema {
+                name: "orders".into(),
+                schema: None,
+                kind: "table".into(),
+                columns: vec![],
+                indexes: vec![],
+                foreign_keys: vec![fk(&["customer_id"], "customers", &["id"])],
+            },
+        );
+        let mut c0 = col("c1");
+        c0.origin = Some(ColumnOrigin {
+            database: Some("main".into()),
+            table: "orders".into(),
+            column: "customer_id".into(),
+        });
+        let mut c1 = col("c2");
+        c1.origin = Some(ColumnOrigin {
+            database: Some("main".into()),
+            table: "orders".into(),
+            column: "customer_id".into(),
+        });
+        let (_, idxs0) = origin_key(&[c0.clone(), c1.clone()], 0, "main", &schemas).unwrap();
+        let (_, idxs1) = origin_key(&[c0, c1], 1, "main", &schemas).unwrap();
+        assert_eq!(idxs0, vec![0]);
+        assert_eq!(idxs1, vec![1]);
     }
 }

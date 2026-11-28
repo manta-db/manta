@@ -138,3 +138,23 @@ async fn referencing_keys_finds_children() {
     assert_eq!(k2.columns, vec!["x", "y"]);
     assert_eq!(k2.referenced_columns, vec!["a", "b"]);
 }
+
+#[tokio::test]
+async fn get_schema_matches_sqlite_table_case_insensitively() {
+    let d = driver().await;
+    d.execute_write(
+        "main",
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES PARENT(ID));",
+    )
+    .await
+    .unwrap();
+    let child = d.get_schema("main", Some("child")).await.unwrap();
+    let fk = &child.objects[0].foreign_keys[0];
+    let target = d
+        .get_schema("main", Some(&fk.referenced_table))
+        .await
+        .unwrap();
+    assert_eq!(target.objects.len(), 1);
+    assert_eq!(target.objects[0].name, "parent");
+}

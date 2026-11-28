@@ -417,7 +417,7 @@ impl DriverAdapter for SqliteDriver {
                  AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'"
             );
             if object.is_some() {
-                sql.push_str(" AND name = ?1");
+                sql.push_str(" AND name = ?1 COLLATE NOCASE");
             }
             sql.push_str(" ORDER BY name");
             let mut stmt = conn.prepare(&sql).map_err(db_err)?;

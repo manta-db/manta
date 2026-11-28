@@ -1646,7 +1646,7 @@ impl TableView {
 }
 
 impl Render for TableView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.popover.is_some() && self.popover_scroll != Some(self.scroll_offsets()) {
             self.popover = None;
             self.popover_scroll = None;
@@ -1654,6 +1654,7 @@ impl Render for TableView {
             if let Some(job) = self.peek_tasks.remove(&POPOVER_SLOT) {
                 job.abort();
             }
+            self.grid_focus.focus(window, cx);
         }
         let p = palette(cx);
         let body = match self.mode {

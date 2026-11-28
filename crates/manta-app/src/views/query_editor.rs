@@ -1297,7 +1297,7 @@ impl QueryView {
 }
 
 impl Render for QueryView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.popover.is_some() && self.popover_scroll != Some(self.scroll_offsets()) {
             self.popover = None;
             self.popover_scroll = None;
@@ -1305,6 +1305,8 @@ impl Render for QueryView {
             if let Some(job) = self.peek_task.take() {
                 job.abort();
             }
+            self.editor
+                .update(cx, |editor, cx| editor.focus(window, cx));
         }
         let p = palette(cx);
         let bounds = self.body_bounds.clone();
@@ -1408,8 +1410,12 @@ impl Render for QueryView {
             .on_action(cx.listener(|this, _: &ToggleHistory, window, cx| {
                 this.set_drawer(!this.drawer_open, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| {
-                this.close_popover(cx);
+            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+                if this.popover.is_some() {
+                    this.close_popover(cx);
+                    this.editor
+                        .update(cx, |editor, cx| editor.focus(window, cx));
+                }
             }))
             // A press on the results, the gaps or the toolbar keeps typing in the editor;
             // the toolbar's buttons and fields take focus themselves.
