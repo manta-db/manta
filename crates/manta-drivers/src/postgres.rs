@@ -17,7 +17,7 @@ use deadpool_postgres::{ManagerConfig, Object, Pool, RecyclingMethod, Runtime};
 use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{
     CellEdit, ColumnInfo, DataModel, DriverAdapter, DriverCapabilities, ForeignKeyInfo, IndexInfo,
-    ObjectSchema, PageRequest, QueryResult, SchemaSummary, Value,
+    ObjectSchema, PageRequest, QueryResult, ReadBatch, ReadSource, SchemaSummary, Value,
 };
 use manta_core::{MantaError, Result};
 use tokio_postgres::tls::MakeTlsConnect;
@@ -26,7 +26,7 @@ use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::cancel::{ExecGuard, Executions};
-use crate::sql_util::{build_edit_sql_in, build_page_sql_in};
+use crate::sql_util::{build_edit_sql_in, build_page_sql_in, build_select_sql_in};
 use crate::ssh::{SshTunnel, SshTunnelManager};
 use crate::tls::build_rustls_config;
 
@@ -426,18 +426,7 @@ async fn run_query(
     let start = Instant::now();
     let sql = sql.trim().trim_end_matches(';').trim_end();
     let stmt = client.prepare(sql).await.map_err(pg_err)?;
-    let types: Vec<Type> = stmt.columns().iter().map(|c| c.type_().clone()).collect();
-    let columns: Vec<ColumnInfo> = stmt
-        .columns()
-        .iter()
-        .map(|c| ColumnInfo {
-            name: c.name().to_string(),
-            data_type: c.type_().name().to_string(),
-            nullable: true,
-            is_primary_key: false,
-            default_value: None,
-        })
-        .collect();
+    let (types, columns) = describe(&stmt);
     let mut msgs = None;
     if !types.is_empty() {
         client
@@ -478,13 +467,7 @@ async fn run_query(
     let mut rows = Vec::new();
     for m in &msgs {
         if let SimpleQueryMessage::Row(r) = m {
-            rows.push(
-                types
-                    .iter()
-                    .enumerate()
-                    .map(|(i, ty)| from_text(ty, r.get(i)))
-                    .collect::<Vec<_>>(),
-            );
+            rows.push(row_values(&types, r));
         }
     }
     let truncated = limit.is_some_and(|l| rows.len() > l);
@@ -499,6 +482,122 @@ async fn run_query(
         truncated,
         total_count: None,
     })
+}
+
+/// Column types and `ColumnInfo`s of a prepared statement.
+fn describe(stmt: &tokio_postgres::Statement) -> (Vec<Type>, Vec<ColumnInfo>) {
+    let types = stmt.columns().iter().map(|c| c.type_().clone()).collect();
+    let columns = stmt
+        .columns()
+        .iter()
+        .map(|c| ColumnInfo {
+            name: c.name().to_string(),
+            data_type: c.type_().name().to_string(),
+            nullable: true,
+            is_primary_key: false,
+            default_value: None,
+        })
+        .collect();
+    (types, columns)
+}
+
+/// Converts one simple-protocol row to typed values.
+fn row_values(types: &[Type], row: &tokio_postgres::SimpleQueryRow) -> Vec<Value> {
+    types
+        .iter()
+        .enumerate()
+        .map(|(i, ty)| from_text(ty, row.get(i)))
+        .collect()
+}
+
+/// Sends `rows` in chunks of `batch`; returns `None` once the receiver is gone.
+async fn send_chunks(
+    tx: &tokio::sync::mpsc::Sender<ReadBatch>,
+    types: &[Type],
+    msgs: &[SimpleQueryMessage],
+    batch: usize,
+    sent: &mut u64,
+) -> Option<()> {
+    let mut rows = Vec::with_capacity(batch);
+    for m in msgs {
+        if let SimpleQueryMessage::Row(r) = m {
+            rows.push(row_values(types, r));
+            if rows.len() == batch {
+                let n = rows.len() as u64;
+                let full = std::mem::replace(&mut rows, Vec::with_capacity(batch));
+                tx.send(ReadBatch::Rows(full)).await.ok()?;
+                *sent += n;
+            }
+        }
+    }
+    if !rows.is_empty() {
+        let n = rows.len() as u64;
+        tx.send(ReadBatch::Rows(rows)).await.ok()?;
+        *sent += n;
+    }
+    Some(())
+}
+
+/// Streams one statement on a connection already inside a read-only transaction: the
+/// columns first, then rows fetched `batch` at a time from a cursor. Without a cursor
+/// (EXPLAIN, SHOW, ...) the statement runs once and `*plain` is cleared. Returns the rows
+/// sent; a vanished receiver ends the stream early with `Ok`.
+async fn run_stream(
+    client: &Client,
+    sql: &str,
+    batch: usize,
+    tx: &tokio::sync::mpsc::Sender<ReadBatch>,
+    plain: &mut bool,
+) -> Result<u64> {
+    let sql = sql.trim().trim_end_matches(';').trim_end();
+    let stmt = client.prepare(sql).await.map_err(pg_err)?;
+    let (types, columns) = describe(&stmt);
+    if tx.send(ReadBatch::Columns(columns)).await.is_err() {
+        return Ok(0);
+    }
+    let mut sent = 0u64;
+    let mut declared = false;
+    if !types.is_empty() {
+        client
+            .simple_query("SAVEPOINT manta_decl")
+            .await
+            .map_err(pg_err)?;
+        match client
+            .execute(&format!("DECLARE {CURSOR} NO SCROLL CURSOR FOR {sql}"), &[])
+            .await
+        {
+            Ok(_) => declared = true,
+            Err(_) => {
+                client
+                    .simple_query("ROLLBACK TO SAVEPOINT manta_decl")
+                    .await
+                    .map_err(pg_err)?;
+            }
+        }
+    }
+    if declared {
+        let fetch = format!("FETCH FORWARD {batch} FROM {CURSOR}");
+        loop {
+            let msgs = client.simple_query(&fetch).await.map_err(pg_err)?;
+            let before = sent;
+            if send_chunks(tx, &types, &msgs, batch, &mut sent)
+                .await
+                .is_none()
+                || sent == before
+            {
+                break;
+            }
+        }
+        client
+            .simple_query(&format!("CLOSE {CURSOR}; RELEASE SAVEPOINT manta_decl"))
+            .await
+            .map_err(pg_err)?;
+    } else {
+        *plain = false;
+        let msgs = client.simple_query(sql).await.map_err(pg_err)?;
+        let _ = send_chunks(tx, &types, &msgs, batch, &mut sent).await;
+    }
+    Ok(sent)
 }
 
 fn kind_label(relkind: &str) -> &'static str {
@@ -706,6 +805,37 @@ impl DriverAdapter for PostgresDriver {
             _ => None,
         };
         Ok(page)
+    }
+
+    async fn stream_read(
+        &self,
+        database: &str,
+        source: ReadSource,
+        batch: usize,
+        tx: tokio::sync::mpsc::Sender<ReadBatch>,
+    ) -> Result<u64> {
+        let batch = batch.max(1);
+        let sql = match source {
+            ReadSource::Query(sql) => sql,
+            ReadSource::Object {
+                object,
+                filter,
+                sort,
+            } => {
+                let (schema, table) = split_object(&object);
+                build_select_sql_in(ENGINE, schema, table, filter.as_deref(), sort.as_ref())
+            }
+        };
+        let mut conn = self.acquire(database).await?;
+        conn.dirty = true;
+        let mut exec = self.track(&conn, Some("BEGIN READ ONLY")).await?;
+        let mut plain = true;
+        let result = run_stream(conn.client(), &sql, batch, &tx, &mut plain).await;
+        exec.finish();
+        let rolled_back = conn.reset_read(plain).await;
+        let sent = result?;
+        rolled_back?;
+        Ok(sent)
     }
 
     async fn execute_read(

@@ -1171,6 +1171,164 @@ async fn live_pg_failed_edits_do_not_fire_cancels() {
         .unwrap();
 }
 
+// ------------------------------------------------------------- postgres stream_read
+
+use manta_core::driver::{ReadBatch, ReadSource, SortDirection, SortSpec};
+
+async fn pg_stream_table(d: &dyn DriverAdapter, rows: i64) -> String {
+    let t = uniq("stream");
+    d.execute_write(
+        "postgres",
+        &format!(
+            "CREATE TABLE {t} (id bigint PRIMARY KEY, name text);
+             INSERT INTO {t} SELECT g, 'row' || g FROM generate_series(1, {rows}) g"
+        ),
+    )
+    .await
+    .unwrap();
+    t
+}
+
+fn batch_ids(batch: &ReadBatch) -> Vec<i64> {
+    match batch {
+        ReadBatch::Rows(rows) => rows
+            .iter()
+            .map(|r| match r[0] {
+                Value::Int(i) => i,
+                ref v => panic!("{v:?}"),
+            })
+            .collect(),
+        ReadBatch::Columns(_) => panic!("unexpected Columns"),
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_PG_URL"]
+async fn live_pg_stream_read_batches_and_snapshot() {
+    let d = pg().await;
+    let t = pg_stream_table(d.as_ref(), 2500).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let source = ReadSource::Object {
+        object: t.clone(),
+        filter: None,
+        sort: Some(SortSpec {
+            column: "id".into(),
+            direction: SortDirection::Asc,
+        }),
+    };
+    let run = d.stream_read("postgres", source, 1000, tx);
+    let recv = async {
+        let mut got = Vec::new();
+        while let Some(b) = rx.recv().await {
+            if got.len() == 1 {
+                d.execute_write(
+                    "postgres",
+                    &format!("INSERT INTO {t} VALUES (99999, 'late')"),
+                )
+                .await
+                .unwrap();
+            }
+            got.push(b);
+        }
+        got
+    };
+    let (res, got) = tokio::join!(run, recv);
+    assert_eq!(res.unwrap(), 2500);
+    match &got[0] {
+        ReadBatch::Columns(c) => {
+            let names: Vec<_> = c.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names, ["id", "name"]);
+        }
+        other => panic!("{other:?}"),
+    }
+    let sizes: Vec<_> = got[1..].iter().map(|b| batch_ids(b).len()).collect();
+    assert_eq!(sizes, [1000, 1000, 500]);
+    let all: Vec<i64> = got[1..].iter().flat_map(batch_ids).collect();
+    assert_eq!(all, (1..=2500).collect::<Vec<_>>());
+    d.execute_write("postgres", &format!("DROP TABLE {t}"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_PG_URL"]
+async fn live_pg_stream_read_object_filter_sort() {
+    let d = pg().await;
+    let t = pg_stream_table(d.as_ref(), 2500).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let source = ReadSource::Object {
+        object: t.clone(),
+        filter: Some("id <= 3".into()),
+        sort: Some(SortSpec {
+            column: "id".into(),
+            direction: SortDirection::Desc,
+        }),
+    };
+    let n = d.stream_read("postgres", source, 1000, tx).await.unwrap();
+    assert_eq!(n, 3);
+    assert!(matches!(rx.recv().await, Some(ReadBatch::Columns(_))));
+    assert_eq!(batch_ids(&rx.recv().await.unwrap()), [3, 2, 1]);
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let source = ReadSource::Object {
+        object: t.clone(),
+        filter: Some("id < 0".into()),
+        sort: None,
+    };
+    assert_eq!(
+        d.stream_read("postgres", source, 1000, tx).await.unwrap(),
+        0
+    );
+    assert!(matches!(rx.recv().await, Some(ReadBatch::Columns(_))));
+    assert!(rx.recv().await.is_none());
+    d.execute_write("postgres", &format!("DROP TABLE {t}"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_PG_URL"]
+async fn live_pg_stream_read_explain_falls_back() {
+    let d = pg().await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let n = d
+        .stream_read(
+            "postgres",
+            ReadSource::Query("EXPLAIN SELECT 1".into()),
+            1000,
+            tx,
+        )
+        .await
+        .unwrap();
+    assert!(n >= 1);
+    assert!(matches!(rx.recv().await, Some(ReadBatch::Columns(_))));
+    assert!(matches!(rx.recv().await, Some(ReadBatch::Rows(_))));
+}
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_PG_URL"]
+async fn live_pg_stream_read_dropped_receiver_leaves_pool_clean() {
+    let d = pg().await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let run = d.stream_read(
+        "postgres",
+        ReadSource::Query("SELECT g FROM generate_series(1, 100000) g".into()),
+        100,
+        tx,
+    );
+    let recv = async {
+        assert!(matches!(rx.recv().await, Some(ReadBatch::Columns(_))));
+        assert!(matches!(rx.recv().await, Some(ReadBatch::Rows(_))));
+        drop(rx);
+    };
+    let (res, ()) = tokio::join!(run, recv);
+    assert!(res.unwrap() < 100000);
+    for _ in 0..5 {
+        let r = d.execute_read("postgres", "SELECT 1", None).await.unwrap();
+        assert_eq!(r.rows[0][0], Value::Int(1));
+    }
+}
+
 async fn pg_driver() -> manta_drivers::postgres::PostgresDriver {
     let url = std::env::var("MANTA_TEST_PG_URL").expect("MANTA_TEST_PG_URL not set");
     let (cfg, secrets) = config_from_url(&url, EngineKind::Postgres);
