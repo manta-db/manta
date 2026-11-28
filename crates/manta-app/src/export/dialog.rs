@@ -1,0 +1,376 @@
+//! GUI-free model behind the Export dialog.
+
+use manta_core::connection::EngineKind;
+use manta_core::driver::{ReadSource, SortDirection, SortSpec};
+use manta_drivers::sql_util::{quote_ident, quote_qualified};
+
+use super::csv::CsvWriter;
+use super::json::JsonWriter;
+use super::options::{ExportFormat, ExportSettings};
+use super::sql::SqlWriter;
+use super::writer::RowWriter;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExportOrigin {
+    Table {
+        object: String,
+        qualified: String,
+        filter: Option<String>,
+        sort: Option<SortSpec>,
+        total: Option<u64>,
+        page_rows: usize,
+        page_start: u64,
+        staged_edits: usize,
+    },
+    Query {
+        sql: String,
+        shown_rows: usize,
+        truncated: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowsChoice {
+    All,
+    Loaded,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportDialogModel {
+    pub origin: ExportOrigin,
+    pub engine: EngineKind,
+    pub settings: ExportSettings,
+    pub rows: RowsChoice,
+    pub sql_table: String,
+}
+
+/// `48213` -> `48,213`.
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+impl ExportDialogModel {
+    pub fn new(origin: ExportOrigin, engine: EngineKind, settings: ExportSettings) -> Self {
+        let sql_table = match &origin {
+            ExportOrigin::Table { qualified, .. } => qualified.clone(),
+            ExportOrigin::Query { .. } => String::new(),
+        };
+        Self {
+            origin,
+            engine,
+            settings,
+            rows: RowsChoice::All,
+            sql_table,
+        }
+    }
+
+    pub fn title(&self) -> String {
+        match &self.origin {
+            ExportOrigin::Table { object, .. } => format!("Export {object}"),
+            ExportOrigin::Query { .. } => "Export query result".to_string(),
+        }
+    }
+
+    /// Label and optional hint for each Rows choice; `None` when there is nothing to choose.
+    pub fn rows_section(&self) -> Option<[(RowsChoice, String, Option<String>); 2]> {
+        match &self.origin {
+            ExportOrigin::Table {
+                filter,
+                sort,
+                total,
+                page_rows,
+                page_start,
+                ..
+            } => {
+                let label = match total {
+                    Some(n) => format!("All {} matching rows", thousands(*n)),
+                    None => "All matching rows".to_string(),
+                };
+                let mut parts = Vec::new();
+                if let Some(f) = filter {
+                    parts.push(format!("WHERE {f}"));
+                }
+                if let Some(s) = sort {
+                    let arrow = match s.direction {
+                        SortDirection::Asc => "↑",
+                        SortDirection::Desc => "↓",
+                    };
+                    parts.push(format!("sorted by {} {arrow}", s.column));
+                }
+                let hint = (!parts.is_empty()).then(|| parts.join(" · "));
+                let page_hint = format!(
+                    "Rows {}–{}",
+                    thousands(page_start + 1),
+                    thousands(page_start + *page_rows as u64)
+                );
+                Some([
+                    (RowsChoice::All, label, hint),
+                    (
+                        RowsChoice::Loaded,
+                        "This page only".to_string(),
+                        Some(page_hint),
+                    ),
+                ])
+            }
+            ExportOrigin::Query {
+                shown_rows,
+                truncated: true,
+                ..
+            } => Some([
+                (
+                    RowsChoice::All,
+                    "All rows".to_string(),
+                    Some("Runs the query again, read-only, without the 1000-row limit".to_string()),
+                ),
+                (
+                    RowsChoice::Loaded,
+                    format!("The {} rows shown", thousands(*shown_rows as u64)),
+                    None,
+                ),
+            ]),
+            ExportOrigin::Query { .. } => None,
+        }
+    }
+
+    pub fn staged_hint(&self) -> Option<&'static str> {
+        match &self.origin {
+            ExportOrigin::Table { staged_edits, .. } if *staged_edits > 0 => {
+                Some("Staged edits are not included")
+            }
+            _ => None,
+        }
+    }
+
+    pub fn can_export(&self) -> Result<(), &'static str> {
+        if self.settings.format == ExportFormat::SqlInsert && self.sql_table.trim().is_empty() {
+            return Err("Enter a table name");
+        }
+        Ok(())
+    }
+
+    pub fn suggested_file_name(&self) -> String {
+        let ext = match self.settings.format {
+            ExportFormat::Csv => "csv",
+            ExportFormat::Json => "json",
+            ExportFormat::SqlInsert => "sql",
+        };
+        let base = match &self.origin {
+            ExportOrigin::Table { object, .. } => object.as_str(),
+            ExportOrigin::Query { .. } => "query",
+        };
+        let base: String = base
+            .chars()
+            .map(|c| if "/\\:*?\"<>|".contains(c) { '_' } else { c })
+            .collect();
+        format!("{base}.{ext}")
+    }
+
+    /// What to stream from the driver; `None` when exporting the rows already loaded.
+    pub fn source(&self) -> Option<ReadSource> {
+        if self.rows == RowsChoice::Loaded {
+            return None;
+        }
+        Some(match &self.origin {
+            ExportOrigin::Table {
+                object,
+                filter,
+                sort,
+                ..
+            } => ReadSource::Object {
+                object: object.clone(),
+                filter: filter.clone(),
+                sort: sort.clone(),
+            },
+            ExportOrigin::Query { sql, .. } => ReadSource::Query(sql.clone()),
+        })
+    }
+
+    pub fn writer(&self, ddl: Option<String>) -> RowWriter {
+        match self.settings.format {
+            ExportFormat::Csv => RowWriter::Csv(CsvWriter::new(self.settings.csv)),
+            ExportFormat::Json => RowWriter::Json(JsonWriter::new(self.settings.json)),
+            ExportFormat::SqlInsert => {
+                let t = self.sql_table.trim();
+                let table = match t.split_once('.') {
+                    Some((schema, name)) => quote_qualified(self.engine, Some(schema), name),
+                    None => quote_ident(self.engine, t),
+                };
+                RowWriter::Sql(SqlWriter::new(self.engine, table, self.settings.sql, ddl))
+            }
+        }
+    }
+
+    pub fn create_table_available(&self) -> bool {
+        matches!(self.origin, ExportOrigin::Table { .. })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::export::writer::preview;
+    use manta_core::driver::{ColumnInfo, Value};
+
+    fn table(filter: Option<&str>, sort: Option<SortSpec>, total: Option<u64>) -> ExportOrigin {
+        ExportOrigin::Table {
+            object: "orders".into(),
+            qualified: "public.orders".into(),
+            filter: filter.map(Into::into),
+            sort,
+            total,
+            page_rows: 100,
+            page_start: 0,
+            staged_edits: 0,
+        }
+    }
+
+    fn model(origin: ExportOrigin) -> ExportDialogModel {
+        ExportDialogModel::new(origin, EngineKind::Postgres, ExportSettings::default())
+    }
+
+    fn query(truncated: bool) -> ExportOrigin {
+        ExportOrigin::Query {
+            sql: "SELECT 1".into(),
+            shown_rows: 1000,
+            truncated,
+        }
+    }
+
+    #[test]
+    fn table_rows_labels() {
+        let sort = SortSpec {
+            column: "created_at".into(),
+            direction: SortDirection::Desc,
+        };
+        let m = model(table(Some("status = 'paid'"), Some(sort), Some(48213)));
+        let [a, b] = m.rows_section().unwrap();
+        assert_eq!(a.1, "All 48,213 matching rows");
+        assert_eq!(
+            a.2.as_deref(),
+            Some("WHERE status = 'paid' · sorted by created_at ↓")
+        );
+        assert_eq!(b.1, "This page only");
+        assert_eq!(b.2.as_deref(), Some("Rows 1–100"));
+
+        let [a, _] = model(table(None, None, None)).rows_section().unwrap();
+        assert_eq!(a.1, "All matching rows");
+        assert_eq!(a.2, None);
+    }
+
+    #[test]
+    fn query_rows_only_when_truncated() {
+        let [a, b] = model(query(true)).rows_section().unwrap();
+        assert_eq!(a.1, "All rows");
+        assert_eq!(
+            a.2.as_deref(),
+            Some("Runs the query again, read-only, without the 1000-row limit")
+        );
+        assert_eq!(b.1, "The 1,000 rows shown");
+        assert!(model(query(false)).rows_section().is_none());
+    }
+
+    #[test]
+    fn table_source_uses_applied_filter_not_box_text() {
+        let sort = SortSpec {
+            column: "id".into(),
+            direction: SortDirection::Asc,
+        };
+        let m = model(table(Some("a = 1"), Some(sort.clone()), None));
+        assert_eq!(
+            m.source(),
+            Some(ReadSource::Object {
+                object: "orders".into(),
+                filter: Some("a = 1".into()),
+                sort: Some(sort),
+            })
+        );
+    }
+
+    #[test]
+    fn query_source_is_bound_sql() {
+        assert_eq!(
+            model(query(true)).source(),
+            Some(ReadSource::Query("SELECT 1".into()))
+        );
+    }
+
+    #[test]
+    fn loaded_has_no_source() {
+        let mut m = model(query(true));
+        m.rows = RowsChoice::Loaded;
+        assert_eq!(m.source(), None);
+    }
+
+    #[test]
+    fn sql_table_required_for_query() {
+        let mut m = model(query(false));
+        m.settings.format = ExportFormat::SqlInsert;
+        assert_eq!(m.can_export(), Err("Enter a table name"));
+        m.sql_table = "t".into();
+        assert_eq!(m.can_export(), Ok(()));
+    }
+
+    #[test]
+    fn staged_hint_shown_only_with_staged_edits() {
+        let mut m = model(table(None, None, None));
+        assert_eq!(m.staged_hint(), None);
+        if let ExportOrigin::Table { staged_edits, .. } = &mut m.origin {
+            *staged_edits = 2;
+        }
+        assert_eq!(m.staged_hint(), Some("Staged edits are not included"));
+    }
+
+    #[test]
+    fn suggested_names() {
+        let mut m = model(table(None, None, None));
+        assert_eq!(m.suggested_file_name(), "orders.csv");
+        m.settings.format = ExportFormat::Json;
+        assert_eq!(m.suggested_file_name(), "orders.json");
+        m.settings.format = ExportFormat::SqlInsert;
+        assert_eq!(m.suggested_file_name(), "orders.sql");
+        assert_eq!(model(query(false)).suggested_file_name(), "query.csv");
+        let mut odd = model(table(None, None, None));
+        if let ExportOrigin::Table { object, .. } = &mut odd.origin {
+            *object = "a/b\\c:d*e?f\"g<h>i|j".into();
+        }
+        assert_eq!(odd.suggested_file_name(), "a_b_c_d_e_f_g_h_i_j.csv");
+    }
+
+    fn insert_preview(engine: EngineKind, table: &str) -> String {
+        let mut m = ExportDialogModel::new(query(false), engine, ExportSettings::default());
+        m.settings.format = ExportFormat::SqlInsert;
+        m.sql_table = table.into();
+        let cols = vec![ColumnInfo {
+            name: "id".into(),
+            data_type: "int4".into(),
+            nullable: true,
+            is_primary_key: false,
+            default_value: None,
+        }];
+        preview(m.writer(None), &cols, &[vec![Value::Int(1)]])
+    }
+
+    #[test]
+    fn sql_table_is_quoted_by_writer() {
+        let out = insert_preview(EngineKind::Postgres, " public.orders ");
+        assert!(out.contains("INSERT INTO \"public\".\"orders\" "), "{out}");
+        let out = insert_preview(EngineKind::MySql, "orders");
+        assert!(out.contains("INSERT INTO `orders` "), "{out}");
+    }
+
+    #[test]
+    fn title_and_create_table() {
+        assert_eq!(model(table(None, None, None)).title(), "Export orders");
+        assert_eq!(model(query(false)).title(), "Export query result");
+        assert!(model(table(None, None, None)).create_table_available());
+        assert!(!model(query(false)).create_table_available());
+    }
+}

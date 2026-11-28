@@ -1,6 +1,7 @@
 //! GUI-free export of query/table rows to files.
 
 pub mod csv;
+pub mod dialog;
 pub mod json;
 pub mod options;
 pub mod run;
