@@ -18,7 +18,7 @@ use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{
     CellEdit, ColumnInfo, ColumnOrigin, DataModel, DriverAdapter, DriverCapabilities,
     ForeignKeyInfo, IndexInfo, ObjectSchema, PageRequest, QueryResult, ReadBatch, ReadSource,
-    ReferencingKey, SchemaSummary, Value,
+    ReferencingKey, RowMutation, SchemaSummary, Value,
 };
 use manta_core::{MantaError, Result};
 use tokio_postgres::tls::MakeTlsConnect;
@@ -27,7 +27,10 @@ use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::cancel::{ExecGuard, Executions};
-use crate::sql_util::{build_edit_sql_in, build_page_sql_in, build_select_sql_in, quote_qualified};
+use crate::sql_util::{
+    build_delete_sql_in, build_edit_sql_in, build_insert_sql_in, build_page_sql_in,
+    build_select_sql_in, quote_qualified,
+};
 use crate::ssh::{SshTunnel, SshTunnelManager};
 use crate::tls::build_rustls_config;
 
@@ -1004,6 +1007,16 @@ impl DriverAdapter for PostgresDriver {
     }
 
     async fn apply_edits(&self, database: &str, table: &str, edits: &[CellEdit]) -> Result<u64> {
+        let mutations: Vec<RowMutation> = edits.iter().cloned().map(RowMutation::Update).collect();
+        self.apply_mutations(database, table, &mutations).await
+    }
+
+    async fn apply_mutations(
+        &self,
+        database: &str,
+        table: &str,
+        mutations: &[RowMutation],
+    ) -> Result<u64> {
         let (schema, table) = split_object(table);
         let mut conn = self.acquire(database).await?;
         // Discarded (not recycled) unless it completes; dropping the future cancels the
@@ -1016,13 +1029,25 @@ impl DriverAdapter for PostgresDriver {
         let out: Result<u64> = async {
             let tx = client.transaction().await.map_err(pg_err)?;
             let mut affected = 0u64;
-            for edit in edits {
-                let sql = build_edit_sql_in(ENGINE, schema, table, edit)?;
+            for mutation in mutations {
+                let (sql, params): (String, Vec<PgText<'_>>) = match mutation {
+                    RowMutation::Insert(insert) => (
+                        build_insert_sql_in(ENGINE, schema, table, insert),
+                        insert.values.iter().map(|(_, v)| PgText(v)).collect(),
+                    ),
+                    RowMutation::Update(edit) => (
+                        build_edit_sql_in(ENGINE, schema, table, edit)?,
+                        std::iter::once(&edit.new_value)
+                            .chain(edit.primary_key.iter().map(|(_, v)| v))
+                            .map(PgText)
+                            .collect(),
+                    ),
+                    RowMutation::Delete(delete) => (
+                        build_delete_sql_in(ENGINE, schema, table, delete)?,
+                        delete.primary_key.iter().map(|(_, v)| PgText(v)).collect(),
+                    ),
+                };
                 let stmt = tx.prepare(&sql).await.map_err(pg_err)?;
-                let params: Vec<PgText<'_>> = std::iter::once(&edit.new_value)
-                    .chain(edit.primary_key.iter().map(|(_, v)| v))
-                    .map(PgText)
-                    .collect();
                 let refs: Vec<&(dyn ToSql + Sync)> =
                     params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
                 affected += tx.execute(&stmt, &refs).await.map_err(pg_err)?;

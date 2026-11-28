@@ -9,7 +9,7 @@ use std::sync::Arc;
 use manta_core::MantaError;
 use manta_core::connection::{ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets};
 use manta_core::driver::{
-    CellEdit, DriverAdapter, DriverRegistry, PageRequest, RowDelete, RowInsert, Value,
+    CellEdit, DriverAdapter, DriverRegistry, PageRequest, RowDelete, RowInsert, RowMutation, Value,
 };
 use manta_drivers::register_builtin_drivers;
 use manta_drivers::sql_util::{
@@ -1838,6 +1838,126 @@ async fn live_pg_referencing_keys() {
     assert_eq!(k2.columns, vec!["pa", "pb"]);
     assert_eq!(k2.referenced_columns, vec!["a", "b"]);
     assert_eq!(k2.database, None);
+}
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_PG_URL"]
+async fn live_pg_apply_mutations_and_rollback() {
+    let d = pg().await;
+    let t = uniq("mut");
+    let _cleanup = PgCleanup {
+        stmts: vec![format!("DROP TABLE IF EXISTS public.{t}")],
+    };
+    d.execute_write(
+        "postgres",
+        &format!(
+            "CREATE TABLE public.{t} (\
+                id serial PRIMARY KEY, \
+                name text NOT NULL DEFAULT 'anon', \
+                tag text UNIQUE\
+             ); \
+             INSERT INTO public.{t} (name, tag) VALUES ('keep', 'k1'), ('drop', 'd1')"
+        ),
+    )
+    .await
+    .unwrap();
+
+    // Batch 1: Insert with explicit values + Insert DEFAULT VALUES + Update + Delete.
+    let affected = d
+        .apply_mutations(
+            "postgres",
+            &format!("public.{t}"),
+            &[
+                RowMutation::Insert(RowInsert {
+                    values: vec![
+                        ("name".into(), Value::Text("added".into())),
+                        ("tag".into(), Value::Text("a1".into())),
+                    ],
+                }),
+                RowMutation::Insert(RowInsert { values: vec![] }),
+                RowMutation::Update(CellEdit {
+                    primary_key: vec![("id".into(), Value::Int(1))],
+                    column: "name".into(),
+                    new_value: Value::Text("kept".into()),
+                }),
+                RowMutation::Delete(RowDelete {
+                    primary_key: vec![("id".into(), Value::Int(2))],
+                }),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(affected, 4);
+
+    let r = d
+        .execute_read(
+            "postgres",
+            &format!("SELECT id, name, tag FROM public.{t} ORDER BY id"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r.rows,
+        vec![
+            vec![
+                Value::Int(1),
+                Value::Text("kept".into()),
+                Value::Text("k1".into()),
+            ],
+            vec![
+                Value::Int(3),
+                Value::Text("added".into()),
+                Value::Text("a1".into()),
+            ],
+            vec![Value::Int(4), Value::Text("anon".into()), Value::Null],
+        ]
+    );
+
+    // Batch 2: valid Insert + duplicate tag Insert -> error, first Insert must roll back.
+    let err = d
+        .apply_mutations(
+            "postgres",
+            &format!("public.{t}"),
+            &[
+                RowMutation::Insert(RowInsert {
+                    values: vec![
+                        ("name".into(), Value::Text("ghost".into())),
+                        ("tag".into(), Value::Text("g1".into())),
+                    ],
+                }),
+                RowMutation::Insert(RowInsert {
+                    values: vec![
+                        ("name".into(), Value::Text("dup".into())),
+                        ("tag".into(), Value::Text("a1".into())),
+                    ],
+                }),
+            ],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MantaError::Driver(_)), "{err:?}");
+
+    // Verify rollback and pool cleanliness across several reads.
+    for _ in 0..4 {
+        let r = d
+            .execute_read(
+                "postgres",
+                &format!("SELECT name FROM public.{t} ORDER BY id"),
+                None,
+            )
+            .await
+            .unwrap();
+        let names: Vec<&Value> = r.rows.iter().map(|row| &row[0]).collect();
+        assert_eq!(
+            names,
+            vec![
+                &Value::Text("kept".into()),
+                &Value::Text("added".into()),
+                &Value::Text("anon".into()),
+            ]
+        );
+    }
 }
 
 struct MySqlCleanup {
