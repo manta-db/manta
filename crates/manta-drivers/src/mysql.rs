@@ -13,7 +13,7 @@ use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{
     CellEdit, ColumnInfo, ColumnOrigin, DataModel, DriverAdapter, DriverCapabilities,
     ForeignKeyInfo, IndexInfo, ObjectSchema, PageRequest, QueryResult, ReadBatch, ReadSource,
-    ReferencingKey, SchemaSummary, Value,
+    ReferencingKey, RowMutation, SchemaSummary, Value,
 };
 use manta_core::{MantaError, Result};
 use mysql_async::consts::{ColumnFlags, ColumnType};
@@ -24,7 +24,10 @@ use mysql_async::{
 };
 
 use crate::cancel::{ExecGuard, Executions};
-use crate::sql_util::{build_edit_sql_in, build_page_sql_in, build_select_sql_in, quote_ident};
+use crate::sql_util::{
+    build_delete_sql_in, build_edit_sql_in, build_insert_sql_in, build_page_sql_in,
+    build_select_sql_in, quote_ident,
+};
 use crate::ssh::{SshTunnel, SshTunnelManager};
 
 /// MySQL error `ER_CANT_CHANGE_TX_CHARACTERISTICS` (same code on MariaDB).
@@ -826,6 +829,16 @@ impl DriverAdapter for MySqlDriver {
     }
 
     async fn apply_edits(&self, database: &str, table: &str, edits: &[CellEdit]) -> Result<u64> {
+        let mutations: Vec<RowMutation> = edits.iter().cloned().map(RowMutation::Update).collect();
+        self.apply_mutations(database, table, &mutations).await
+    }
+
+    async fn apply_mutations(
+        &self,
+        database: &str,
+        table: &str,
+        mutations: &[RowMutation],
+    ) -> Result<u64> {
         let (mut conn, mut exec) = self.acquire(database).await?;
         let schema = self.effective_db(database).map(str::to_string);
         // Dropping `tx` on error rolls everything back.
@@ -836,12 +849,24 @@ impl DriverAdapter for MySqlDriver {
                 .await
                 .map_err(my_err)?;
             let mut affected = 0u64;
-            for edit in edits {
-                let sql = build_edit_sql_in(self.engine, schema.as_deref(), table, edit)?;
-                let params: Vec<MyValue> = std::iter::once(&edit.new_value)
-                    .chain(edit.primary_key.iter().map(|(_, v)| v))
-                    .map(to_my)
-                    .collect();
+            for mutation in mutations {
+                let (sql, params): (String, Vec<MyValue>) = match mutation {
+                    RowMutation::Insert(insert) => (
+                        build_insert_sql_in(self.engine, schema.as_deref(), table, insert),
+                        insert.values.iter().map(|(_, v)| to_my(v)).collect(),
+                    ),
+                    RowMutation::Update(edit) => (
+                        build_edit_sql_in(self.engine, schema.as_deref(), table, edit)?,
+                        std::iter::once(&edit.new_value)
+                            .chain(edit.primary_key.iter().map(|(_, v)| v))
+                            .map(to_my)
+                            .collect(),
+                    ),
+                    RowMutation::Delete(delete) => (
+                        build_delete_sql_in(self.engine, schema.as_deref(), table, delete)?,
+                        delete.primary_key.iter().map(|(_, v)| to_my(v)).collect(),
+                    ),
+                };
                 let result = tx
                     .exec_iter(sql, Params::Positional(params))
                     .await

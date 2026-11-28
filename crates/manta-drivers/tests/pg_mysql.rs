@@ -2195,3 +2195,122 @@ async fn live_mysql_referencing_keys() {
     assert_eq!(k2.columns, vec!["pa", "pb"]);
     assert_eq!(k2.referenced_columns, vec!["a", "b"]);
 }
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_MYSQL_URL"]
+async fn live_mysql_apply_mutations_and_rollback() {
+    let d = mysql().await;
+    let db = "test";
+    let t = uniq("mut");
+    let _cleanup = MySqlCleanup {
+        stmts: vec![format!("DROP TABLE IF EXISTS `{db}`.`{t}`")],
+    };
+    d.execute_write(
+        db,
+        &format!(
+            "CREATE TABLE `{t}` (\
+                id INT AUTO_INCREMENT PRIMARY KEY, \
+                name VARCHAR(64) NOT NULL DEFAULT 'anon', \
+                tag VARCHAR(64) UNIQUE\
+             ) ENGINE=InnoDB"
+        ),
+    )
+    .await
+    .unwrap();
+    d.execute_write(
+        db,
+        &format!("INSERT INTO `{t}` (name, tag) VALUES ('keep', 'k1'), ('drop', 'd1')"),
+    )
+    .await
+    .unwrap();
+
+    // Batch 1: explicit Insert + empty Insert (() VALUES ()) + Update + Delete.
+    let affected = d
+        .apply_mutations(
+            db,
+            &t,
+            &[
+                RowMutation::Insert(RowInsert {
+                    values: vec![
+                        ("name".into(), Value::Text("added".into())),
+                        ("tag".into(), Value::Text("a1".into())),
+                    ],
+                }),
+                RowMutation::Insert(RowInsert { values: vec![] }),
+                RowMutation::Update(CellEdit {
+                    primary_key: vec![("id".into(), Value::Int(1))],
+                    column: "name".into(),
+                    new_value: Value::Text("kept".into()),
+                }),
+                RowMutation::Delete(RowDelete {
+                    primary_key: vec![("id".into(), Value::Int(2))],
+                }),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(affected, 4);
+
+    let r = d
+        .execute_read(
+            db,
+            &format!("SELECT id, name, tag FROM `{t}` ORDER BY id"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r.rows,
+        vec![
+            vec![
+                Value::Int(1),
+                Value::Text("kept".into()),
+                Value::Text("k1".into()),
+            ],
+            vec![
+                Value::Int(3),
+                Value::Text("added".into()),
+                Value::Text("a1".into()),
+            ],
+            vec![Value::Int(4), Value::Text("anon".into()), Value::Null],
+        ]
+    );
+
+    // Batch 2: valid Insert + duplicate tag Insert -> error, first Insert rolled back.
+    let err = d
+        .apply_mutations(
+            db,
+            &t,
+            &[
+                RowMutation::Insert(RowInsert {
+                    values: vec![
+                        ("name".into(), Value::Text("ghost".into())),
+                        ("tag".into(), Value::Text("g1".into())),
+                    ],
+                }),
+                RowMutation::Insert(RowInsert {
+                    values: vec![
+                        ("name".into(), Value::Text("dup".into())),
+                        ("tag".into(), Value::Text("a1".into())),
+                    ],
+                }),
+            ],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MantaError::Driver(_)), "{err:?}");
+
+    let r = d
+        .execute_read(db, &format!("SELECT name FROM `{t}` ORDER BY id"), None)
+        .await
+        .unwrap();
+    let names: Vec<&Value> = r.rows.iter().map(|row| &row[0]).collect();
+    assert_eq!(
+        names,
+        vec![
+            &Value::Text("kept".into()),
+            &Value::Text("added".into()),
+            &Value::Text("anon".into()),
+        ]
+    );
+}
