@@ -40,7 +40,11 @@ impl RowWriter {
     }
 }
 
-/// Renders the first 3 rows through `writer`.
+/// Longest preview line, in characters; a longer one is cut and ends in `…`.
+pub const PREVIEW_LINE_CHARS: usize = 300;
+
+/// Renders the first 3 rows through `writer`, each line cut at PREVIEW_LINE_CHARS (a large
+/// value would otherwise be laid out whole on every render).
 pub fn preview(mut writer: RowWriter, columns: &[ColumnInfo], rows: &[Vec<Value>]) -> String {
     let mut out = Vec::new();
     let sample = &rows[..rows.len().min(3)];
@@ -49,7 +53,20 @@ pub fn preview(mut writer: RowWriter, columns: &[ColumnInfo], rows: &[Vec<Value>
         .begin(&mut out, columns)
         .and_then(|_| writer.rows(&mut out, sample))
         .and_then(|_| writer.finish(&mut out));
-    String::from_utf8_lossy(&out).into_owned()
+    let text = String::from_utf8_lossy(&out);
+    let mut capped = String::new();
+    for line in text.split_inclusive('\n') {
+        let (body, end) = line.strip_suffix('\n').map_or((line, ""), |b| (b, "\n"));
+        match body.char_indices().nth(PREVIEW_LINE_CHARS) {
+            Some((cut, _)) => {
+                capped.push_str(&body[..cut]);
+                capped.push('…');
+            }
+            None => capped.push_str(body),
+        }
+        capped.push_str(end);
+    }
+    capped
 }
 
 #[cfg(test)]
@@ -73,5 +90,54 @@ mod tests {
         };
         let out = preview(RowWriter::Csv(CsvWriter::new(opts)), &cols, &rows);
         assert_eq!(out.lines().count(), 3, "{out}");
+    }
+    #[test]
+    fn preview_caps_long_lines() {
+        let cols = vec![
+            ColumnInfo {
+                name: "id".into(),
+                data_type: "int4".into(),
+                nullable: true,
+                is_primary_key: false,
+                default_value: None,
+            },
+            ColumnInfo {
+                name: "blob".into(),
+                data_type: "bytea".into(),
+                nullable: true,
+                is_primary_key: false,
+                default_value: None,
+            },
+        ];
+        let rows = vec![
+            vec![Value::Int(1), Value::Bytes(vec![0xab; 1_000_000])],
+            vec![Value::Int(2), Value::Text("é".repeat(300))],
+            vec![Value::Int(3), Value::Text("short".into())],
+        ];
+        let opts = CsvOptions {
+            header: false,
+            ..CsvOptions::default()
+        };
+        let out = preview(RowWriter::Csv(CsvWriter::new(opts)), &cols, &rows);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        assert_eq!(lines[0].chars().count(), PREVIEW_LINE_CHARS + 1);
+        assert!(lines[0].starts_with("1,0xabab"), "{}", lines[0]);
+        assert!(lines[0].ends_with("ab…"), "{}", lines[0]);
+        // Cut on a character boundary, counted in characters.
+        assert_eq!(
+            lines[1],
+            format!("2,{}…", "é".repeat(PREVIEW_LINE_CHARS - 2))
+        );
+        assert_eq!(lines[2], "3,short");
+        assert!(out.ends_with("3,short\n"));
+        // A line of exactly the limit is kept whole.
+        let exact = vec![vec![
+            Value::Int(4),
+            Value::Text("x".repeat(PREVIEW_LINE_CHARS - 2)),
+        ]];
+        let out = preview(RowWriter::Csv(CsvWriter::new(opts)), &cols, &exact);
+        assert_eq!(out.trim_end().chars().count(), PREVIEW_LINE_CHARS);
+        assert!(!out.contains('…'));
     }
 }
