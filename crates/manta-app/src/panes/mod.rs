@@ -29,7 +29,7 @@ use manta_app::plus_menu::{
 use manta_app::query::completion_names;
 use manta_app::query_library::QueryLibrary;
 use manta_app::state::{
-    GroupId, SplitSide, TabId, TabKind, WorkspaceState, notification_body, now_ms,
+    GroupId, PaneDrop, SplitSide, TabId, TabKind, WorkspaceState, notification_body, now_ms,
 };
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::env_label;
@@ -66,6 +66,7 @@ use crate::views::query_editor::{
 use crate::views::result_grid::ResultGrid;
 use crate::views::tabular_grid::{OpenJump, TableView};
 use crate::views::title_bar;
+use workspace_pane::{DraggedTab, DropTarget, TabDrag};
 
 /// Size of a new agent PTY until the terminal view lays out and resizes it.
 const INITIAL_GRID: (u16, u16) = (80, 24);
@@ -120,6 +121,8 @@ pub struct Shell {
     history_open: bool,
     /// The tab strip's "+" menu.
     plus_menu: PlusMenuState,
+    /// The tab being dragged and where it would land (set by drag-move handlers).
+    tab_drag: Option<TabDrag>,
     /// The command palette (Ctrl+K).
     palette: PaletteState,
     /// Keyboard focus of the shell itself, so the app shortcuts work while no control has
@@ -221,6 +224,7 @@ impl Shell {
             drawer_open: false,
             history_open: false,
             plus_menu,
+            tab_drag: None,
             palette,
             focus,
             agent_error: None,
@@ -1168,6 +1172,87 @@ impl Shell {
             .is_some_and(|group| worktree.split_tab(tab, group, side));
         if moved {
             self.activate_tab(key, tab, window, cx);
+        }
+    }
+
+    /// Records where the dragged `tab` of `key` would land; a target it cannot use (splitting
+    /// the only tab of its own pane, dropping into its own pane) shows nothing.
+    pub(crate) fn set_drop_target(
+        &mut self,
+        key: &WorktreeKey,
+        tab: TabId,
+        target: Option<DropTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(worktree) = self.state.worktree(key) else {
+            return;
+        };
+        let target = target.filter(|t| match *t {
+            DropTarget::Pane(group, PaneDrop::Edge(_)) => worktree.can_split(tab, group),
+            DropTarget::Pane(group, PaneDrop::Center) => worktree.group_of(tab) != Some(group),
+            DropTarget::Strip(group, _) => worktree.group(group).is_some(),
+        });
+        let next = Some(TabDrag { tab, target });
+        if self.tab_drag != next {
+            self.tab_drag = next;
+            cx.notify();
+        }
+    }
+
+    /// Forgets the drop target when `left` says the pointer left it.
+    pub(crate) fn leave_drop_target(
+        &mut self,
+        left: impl Fn(&DropTarget) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(drag) = &mut self.tab_drag
+            && drag.target.as_ref().is_some_and(left)
+        {
+            drag.target = None;
+            cx.notify();
+        }
+    }
+
+    /// Drops `dragged` on the recorded target: reorder or move into a strip, split at a pane
+    /// edge, or move into a pane. Ignores another worktree's tab.
+    pub(crate) fn drop_tab(
+        &mut self,
+        dragged: &DraggedTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(TabDrag { tab, target }) = self.tab_drag.take() else {
+            return;
+        };
+        cx.notify();
+        if tab != dragged.tab || self.state.active_worktree_key() != Some(&dragged.key) {
+            return;
+        }
+        let key = dragged.key.clone();
+        let worktree = self.state.worktree_mut(&key);
+        let moved = match target {
+            Some(DropTarget::Strip(group, index)) => {
+                // `index` counts the dragged tab when it sits earlier in the same strip.
+                let from = worktree
+                    .group(group)
+                    .and_then(|g| g.tabs.iter().position(|t| *t == tab));
+                let index = match from {
+                    Some(from) if from < index => index - 1,
+                    _ => index,
+                };
+                worktree.move_tab(tab, group, index)
+            }
+            Some(DropTarget::Pane(group, PaneDrop::Edge(side))) => {
+                worktree.split_tab(tab, group, side)
+            }
+            Some(DropTarget::Pane(group, PaneDrop::Center)) => {
+                let end = worktree.group(group).map_or(0, |g| g.tabs.len());
+                worktree.move_tab(tab, group, end)
+            }
+            None => false,
+        };
+        if moved {
+            self.activate_tab(&key, tab, window, cx);
         }
     }
 

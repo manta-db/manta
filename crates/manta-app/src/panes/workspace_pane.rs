@@ -13,8 +13,8 @@ use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::state::{
-    GroupId, SplitAxis, SplitNode, SplitSide, TabGroup, TabId, TabKind, TabState, WorktreeState,
-    drawer_empty_text, waiting_count,
+    GroupId, PaneDrop, SplitAxis, SplitNode, SplitSide, TabGroup, TabId, TabKind, TabState,
+    WorktreeState, drawer_empty_text, pane_drop_zone, waiting_count,
 };
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::empty_state;
@@ -222,12 +222,33 @@ fn tab_strip(
     cx: &mut Context<Shell>,
 ) -> Div {
     let p = palette(cx);
+    let drag_active = cx.has_active_drag();
+    let strip_target = match shell.tab_drag.as_ref().and_then(|d| d.target) {
+        Some(DropTarget::Strip(g, index)) if drag_active && g == group.id => Some(index),
+        _ => None,
+    };
     let tabs = group
         .tabs
         .iter()
-        .filter_map(|id| {
+        .enumerate()
+        .filter_map(|(pos, id)| {
             let tab = worktree.tabs.iter().find(|t| t.id == *id)?;
             let shown = group.active == tab.id;
+            // Insertion bar: left edge of the tab at the drop index, right edge of the last
+            // tab when dropping at the end.
+            let bar = match strip_target {
+                Some(index) if index == pos => Some(true),
+                Some(index) if index == pos + 1 && pos + 1 == group.tabs.len() => Some(false),
+                _ => None,
+            };
+            let dragging = drag_active && shell.tab_drag.as_ref().is_some_and(|d| d.tab == tab.id);
+            let payload = DraggedTab {
+                key: key.clone(),
+                tab: tab.id,
+                icon: tab_icon(shell, tab),
+                title: tab_label(shell, tab).into(),
+            };
+            let (move_key, group_id) = (key.clone(), group.id);
             let focused = worktree.active_tab == Some(tab.id);
             let (activate_key, close_key, id) = (key.clone(), key.clone(), tab.id);
             let menu_state = TabMenuState {
@@ -266,9 +287,38 @@ fn tab_strip(
                         )
                     })
                     .when(!shown, |d| d.hover(|s| s.bg(rgb(p.hover))))
+                    .when(dragging, |d| d.opacity(0.4))
+                    .when_some(bar, |d, left| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top_1()
+                                .bottom_1()
+                                .w(px(2.))
+                                .bg(rgb(p.accent))
+                                .when(left, |d| d.left_0())
+                                .when(!left, |d| d.right_0()),
+                        )
+                    })
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.activate_tab(&activate_key, id, window, cx);
                     }))
+                    .on_drag(payload, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                    .on_drag_move(
+                        cx.listener(move |this, e: &DragMoveEvent<DraggedTab>, _, cx| {
+                            if !e.bounds.contains(&e.event.position) {
+                                return;
+                            }
+                            let dragged = e.drag(cx);
+                            if dragged.key != move_key {
+                                return;
+                            }
+                            let tab = dragged.tab;
+                            let after = e.event.position.x > e.bounds.center().x;
+                            let target = DropTarget::Strip(group_id, pos + usize::from(after));
+                            this.set_drop_target(&move_key, tab, Some(target), cx);
+                        }),
+                    )
                     .context_menu(tab_menu(
                         cx.entity().downgrade(),
                         key.clone(),
@@ -316,7 +366,21 @@ fn tab_strip(
         })
         .collect::<Vec<_>>();
     let (focus_key, group_id) = (key.clone(), group.id);
+    let (tail_key, len) = (key.clone(), group.tabs.len());
     strip_frame(cx)
+        .on_drag_move(
+            cx.listener(move |this, e: &DragMoveEvent<DraggedTab>, _, cx| {
+                if !e.bounds.contains(&e.event.position) {
+                    this.leave_drop_target(
+                        |t| matches!(t, DropTarget::Strip(g, _) if *g == group_id),
+                        cx,
+                    );
+                }
+            }),
+        )
+        .on_drop(cx.listener(|this, dragged: &DraggedTab, window, cx| {
+            this.drop_tab(dragged, window, cx);
+        }))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _: &MouseDownEvent, _, cx| {
@@ -334,7 +398,103 @@ fn tab_strip(
                 .children(tabs),
         )
         .child(plus_slot(shell, Some(group.id), cx))
-        .child(div().flex_1())
+        // The strip's empty tail: dropping here appends.
+        .child(div().flex_1().h_full().on_drag_move(cx.listener(
+            move |this, e: &DragMoveEvent<DraggedTab>, _, cx| {
+                if !e.bounds.contains(&e.event.position) {
+                    return;
+                }
+                let dragged = e.drag(cx);
+                if dragged.key != tail_key {
+                    return;
+                }
+                let tab = dragged.tab;
+                this.set_drop_target(&tail_key, tab, Some(DropTarget::Strip(group_id, len)), cx);
+            },
+        )))
+}
+
+/// A tab being dragged: what the drop needs, plus the ghost's icon and title.
+#[derive(Clone)]
+pub(crate) struct DraggedTab {
+    pub key: WorktreeKey,
+    pub tab: TabId,
+    pub icon: IconName,
+    pub title: SharedString,
+}
+
+/// The ghost that follows the pointer: icon + title on `selected` with `popover_border`.
+impl Render for DraggedTab {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .h(px(30.))
+            .px_3()
+            .rounded_md()
+            .bg(rgb(p.selected))
+            .border_1()
+            .border_color(rgb(p.popover_border))
+            .shadow_lg()
+            .text_sm()
+            .text_color(rgb(p.text))
+            .child(Icon::new(self.icon).size_3p5())
+            .child(self.title.clone())
+    }
+}
+
+/// Where a dragged tab would land.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum DropTarget {
+    /// Into a pane's content: a new pane at an edge, or the pane itself.
+    Pane(GroupId, PaneDrop),
+    /// Into a group's strip at an index (counting the dragged tab where it sits).
+    Strip(GroupId, usize),
+}
+
+/// The tab being dragged and its current drop target.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TabDrag {
+    pub tab: TabId,
+    pub target: Option<DropTarget>,
+}
+
+/// The translucent accent preview of a pane drop: the half becoming the new pane, or all of
+/// it for the center.
+fn drop_overlay(zone: PaneDrop, cx: &mut Context<Shell>) -> Div {
+    let p = palette(cx);
+    let fill = rgba((p.accent << 8) | 0x38);
+    let edge = rgba((p.accent << 8) | 0xcc);
+    let overlay = div()
+        .absolute()
+        .rounded(px(3.))
+        .border_1()
+        .border_color(edge)
+        .bg(fill);
+    let inset = px(4.);
+    match zone {
+        PaneDrop::Center => overlay.top(inset).bottom(inset).left(inset).right(inset),
+        PaneDrop::Edge(SplitSide::Left) => overlay
+            .top(inset)
+            .bottom(inset)
+            .left(inset)
+            .w(relative(0.5)),
+        PaneDrop::Edge(SplitSide::Right) => overlay
+            .top(inset)
+            .bottom(inset)
+            .right(inset)
+            .w(relative(0.5)),
+        PaneDrop::Edge(SplitSide::Up) => {
+            overlay.left(inset).right(inset).top(inset).h(relative(0.5))
+        }
+        PaneDrop::Edge(SplitSide::Down) => overlay
+            .left(inset)
+            .right(inset)
+            .bottom(inset)
+            .h(relative(0.5)),
+    }
 }
 
 /// What the tab's context menu enables.
@@ -414,6 +574,53 @@ fn tab_menu(
     }
 }
 
+/// A pane's content area as a drop target: tracks the zone under the pointer and shows its
+/// preview while a tab is dragged over it.
+fn pane_drop_area(
+    shell: &Shell,
+    key: &WorktreeKey,
+    group: GroupId,
+    cx: &mut Context<Shell>,
+) -> Div {
+    let zone = match shell.tab_drag.as_ref().and_then(|d| d.target) {
+        Some(DropTarget::Pane(g, zone)) if cx.has_active_drag() && g == group => Some(zone),
+        _ => None,
+    };
+    let key = key.clone();
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .on_drag_move(
+            cx.listener(move |this, e: &DragMoveEvent<DraggedTab>, _, cx| {
+                if !e.bounds.contains(&e.event.position) {
+                    this.leave_drop_target(
+                        |t| matches!(t, DropTarget::Pane(g, _) if *g == group),
+                        cx,
+                    );
+                    return;
+                }
+                let dragged = e.drag(cx);
+                if dragged.key != key {
+                    return;
+                }
+                let tab = dragged.tab;
+                let at = e.event.position - e.bounds.origin;
+                let zone = pane_drop_zone(
+                    f32::from(at.x),
+                    f32::from(at.y),
+                    f32::from(e.bounds.size.width),
+                    f32::from(e.bounds.size.height),
+                );
+                this.set_drop_target(&key, tab, Some(DropTarget::Pane(group, zone)), cx);
+            }),
+        )
+        .on_drop(cx.listener(|this, dragged: &DraggedTab, window, cx| {
+            this.drop_tab(dragged, window, cx);
+        }))
+        .when_some(zone, |d, zone| d.child(drop_overlay(zone, cx)))
+}
+
 /// Renders the split tree; `Horizontal` lays children out side by side.
 fn layout(
     shell: &Shell,
@@ -428,12 +635,13 @@ fn layout(
             .flex()
             .flex_col()
             .child(tab_strip(shell, key, worktree, group, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(pane(shell, key, worktree, group.active, cx)),
-            )
+            .child(pane_drop_area(shell, key, group.id, cx).child(pane(
+                shell,
+                key,
+                worktree,
+                group.active,
+                cx,
+            )))
             .into_any_element(),
         SplitNode::Split { axis, children, .. } => div()
             .size_full()

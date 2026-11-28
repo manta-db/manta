@@ -108,6 +108,39 @@ impl SplitSide {
     }
 }
 
+/// Where a tab dragged over a pane's content would land.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneDrop {
+    /// A new pane on that side.
+    Edge(SplitSide),
+    /// Into the pane itself.
+    Center,
+}
+
+/// The drop zone under point (`x`, `y`) of a `width` × `height` pane: the edge nearest
+/// (relative to the pane's size) when within 25% of it, else the center.
+pub fn pane_drop_zone(x: f32, y: f32, width: f32, height: f32) -> PaneDrop {
+    if width <= 0.0 || height <= 0.0 {
+        return PaneDrop::Center;
+    }
+    let (fx, fy) = (x / width, y / height);
+    let (dist, side) = [
+        (fx, SplitSide::Left),
+        (1.0 - fx, SplitSide::Right),
+        (fy, SplitSide::Up),
+        (1.0 - fy, SplitSide::Down),
+    ]
+    .into_iter()
+    .fold((f32::INFINITY, SplitSide::Left), |best, cur| {
+        if cur.0 < best.0 { cur } else { best }
+    });
+    if dist < 0.25 {
+        PaneDrop::Edge(side)
+    } else {
+        PaneDrop::Center
+    }
+}
+
 /// The smallest share of its split a pane can be resized to.
 pub const MIN_PANE_RATIO: f32 = 0.1;
 

@@ -1,6 +1,6 @@
 use manta_app::state::{
-    GroupId, MIN_PANE_RATIO, SplitAxis, SplitNode, SplitSide, TabGroup, TabId, TabKind,
-    WorkspaceState, WorktreeState,
+    GroupId, MIN_PANE_RATIO, PaneDrop, SplitAxis, SplitNode, SplitSide, TabGroup, TabId, TabKind,
+    WorkspaceState, WorktreeState, pane_drop_zone,
 };
 use manta_app::ui::prefs::UiPrefs;
 use manta_core::connection::WorktreeKey;
@@ -710,4 +710,22 @@ fn other_tabs_lists_the_rest_of_the_group() {
     assert_eq!(wt.other_tabs(b), vec![a]);
     assert!(wt.other_tabs(c).is_empty());
     assert!(wt.other_tabs(TabId(999)).is_empty());
+}
+
+#[test]
+fn pane_drop_zone_picks_the_nearest_edge_band_else_center() {
+    let zone = |x, y| pane_drop_zone(x, y, 400.0, 200.0);
+    assert_eq!(zone(10.0, 100.0), PaneDrop::Edge(SplitSide::Left));
+    assert_eq!(zone(390.0, 100.0), PaneDrop::Edge(SplitSide::Right));
+    assert_eq!(zone(200.0, 10.0), PaneDrop::Edge(SplitSide::Up));
+    assert_eq!(zone(200.0, 190.0), PaneDrop::Edge(SplitSide::Down));
+    assert_eq!(zone(200.0, 100.0), PaneDrop::Center);
+    // Bands are 25% of the pane's width / height.
+    assert_eq!(zone(99.0, 100.0), PaneDrop::Edge(SplitSide::Left));
+    assert_eq!(zone(101.0, 100.0), PaneDrop::Center);
+    // A corner goes to the edge nearest relative to the pane's size.
+    assert_eq!(zone(5.0, 5.0), PaneDrop::Edge(SplitSide::Left));
+    assert_eq!(zone(30.0, 2.0), PaneDrop::Edge(SplitSide::Up));
+    // A degenerate pane never panics.
+    assert_eq!(pane_drop_zone(0.0, 0.0, 0.0, 0.0), PaneDrop::Center);
 }
