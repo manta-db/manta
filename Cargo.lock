@@ -4603,6 +4603,7 @@ dependencies = [
 name = "manta-app"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "dirs 6.0.0",
  "gpui-kit",
  "log",
@@ -4612,6 +4613,7 @@ dependencies = [
  "manta-drivers",
  "manta-terminal",
  "notify-rust",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

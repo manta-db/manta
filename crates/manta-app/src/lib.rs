@@ -6,6 +6,7 @@ pub mod explain;
 pub mod explorer;
 pub mod form;
 pub mod grid;
+pub mod history;
 pub mod plus_menu;
 pub mod query;
 pub mod query_library;
