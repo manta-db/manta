@@ -162,7 +162,6 @@ pub fn fk_arrow(p: &Palette, id: usize, tooltip: String) -> Stateful<Div> {
         .opacity(0.45)
         .group_hover("grid-row", |s| s.opacity(1.0))
         .hover(move |s| s.text_color(rgb(accent)).bg(with_alpha(accent, 0.14)))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
         .child("→")
 }
