@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use crate::export::ExportSettings;
 use crate::history::DEFAULT_SHARE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -17,7 +18,7 @@ pub enum ThemePref {
     Dark,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UiPrefs {
     pub theme: ThemePref,
     pub connections_collapsed: bool,
@@ -28,6 +29,10 @@ pub struct UiPrefs {
     pub history_share: f32,
     /// Runs are not recorded in the history.
     pub history_paused: bool,
+    /// Format and options of the last export (the Rows choice is never remembered).
+    pub export: ExportSettings,
+    /// Folder of the last export, offered again by the next save dialog.
+    pub export_dir: Option<PathBuf>,
 }
 
 impl Default for UiPrefs {
@@ -39,6 +44,8 @@ impl Default for UiPrefs {
             history_open: false,
             history_share: DEFAULT_SHARE,
             history_paused: false,
+            export: ExportSettings::default(),
+            export_dir: None,
         }
     }
 }
@@ -93,6 +100,16 @@ impl UiPrefs {
         if let Some(b) = value.get("history_paused").and_then(|v| v.as_bool()) {
             prefs.history_paused = b;
         }
+        if let Some(export) = value.get("export") {
+            prefs.export = tolerant_export(export);
+        }
+        if let Some(dir) = value
+            .get("export_dir")
+            .and_then(|v| v.as_str())
+            .filter(|d| !d.is_empty())
+        {
+            prefs.export_dir = Some(PathBuf::from(dir));
+        }
         prefs
     }
 
@@ -107,6 +124,43 @@ impl UiPrefs {
         f.write_all(json.as_bytes())?;
         f.sync_all()?;
         std::fs::rename(&tmp, path)
+    }
+}
+
+/// `export` read key by key: a bad value (at any depth) keeps the default for that key only.
+fn tolerant_export(stored: &serde_json::Value) -> ExportSettings {
+    let mut merged = serde_json::to_value(ExportSettings::default()).unwrap_or_default();
+    overlay(&mut merged, stored);
+    serde_json::from_value(merged).unwrap_or_default()
+}
+
+/// Copies `stored` onto `base` leaf by leaf, keeping a leaf only if the whole still parses.
+fn overlay(base: &mut serde_json::Value, stored: &serde_json::Value) {
+    let (Some(base_map), Some(stored_map)) = (base.as_object_mut(), stored.as_object()) else {
+        return;
+    };
+    for (key, new) in stored_map {
+        let Some(slot) = base_map.get_mut(key) else {
+            continue;
+        };
+        if slot.is_object() {
+            overlay(slot, new);
+        } else {
+            let old = std::mem::replace(slot, new.clone());
+            if !leaf_parses(key, slot) {
+                *slot = old;
+            }
+        }
+    }
+}
+
+/// A leaf is valid when its type matches the default's and, for enums, it is a known variant.
+fn leaf_parses(key: &str, v: &serde_json::Value) -> bool {
+    match key {
+        "format" => serde_json::from_value::<crate::export::ExportFormat>(v.clone()).is_ok(),
+        "delimiter" => serde_json::from_value::<crate::export::Delimiter>(v.clone()).is_ok(),
+        "rows_per_insert" => v.as_u64().is_some_and(|n| n <= u16::MAX as u64),
+        _ => v.is_boolean(),
     }
 }
 
@@ -144,6 +198,11 @@ impl PrefsWriter {
     }
 
     /// Changes some fields; the next flush writes them.
+    /// The latest prefs, including changes not yet written.
+    pub fn current(&self) -> UiPrefs {
+        lock(&self.state).prefs.clone()
+    }
+
     pub fn update(&self, change: impl FnOnce(&mut UiPrefs)) {
         let mut state = lock(&self.state);
         change(&mut state.prefs);
@@ -165,10 +224,53 @@ impl PrefsWriter {
         // newer one; the state lock is released before the (slow) write.
         let latest = {
             let mut state = lock(&self.state);
-            std::mem::take(&mut state.dirty).then_some(state.prefs)
+            std::mem::take(&mut state.dirty).then(|| state.prefs.clone())
         };
         if let Some(prefs) = latest {
             save(&prefs);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::export::{Delimiter, ExportFormat, ExportSettings};
+
+    fn load_text(text: &str) -> UiPrefs {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("ui.json");
+        std::fs::write(&p, text).unwrap();
+        UiPrefs::load(&p)
+    }
+
+    #[test]
+    fn export_settings_round_trip() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("ui.json");
+        let mut want = UiPrefs::default();
+        want.export.format = ExportFormat::SqlInsert;
+        want.export.csv.delimiter = Delimiter::Tab;
+        want.export.csv.bom = true;
+        want.export.json.lines = true;
+        want.export.sql.rows_per_insert = 1000;
+        want.export.sql.create_table = true;
+        want.export_dir = Some(PathBuf::from("/tmp/out"));
+        want.save(&p).unwrap();
+        assert_eq!(UiPrefs::load(&p), want);
+    }
+
+    #[test]
+    fn export_settings_tolerant() {
+        let got = load_text(r#"{"export": {"format": "bogus", "csv": {"header": false}}}"#);
+        let mut want = ExportSettings::default();
+        want.csv.header = false;
+        assert_eq!(got.export, want);
+        assert_eq!(got.export_dir, None);
+        assert_eq!(load_text("{}").export, ExportSettings::default());
+        assert_eq!(
+            load_text(r#"{"export": 5, "export_dir": 7}"#),
+            UiPrefs::default()
+        );
     }
 }

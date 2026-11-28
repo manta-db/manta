@@ -110,7 +110,7 @@ fn prefs_writer_update_does_not_wait_for_a_running_save() {
         std::thread::spawn(move || {
             let mut seen = None;
             writer.flush_with(|prefs| {
-                seen = Some(*prefs);
+                seen = Some(prefs.clone());
                 started_tx.send(()).unwrap();
                 release_rx.recv().unwrap(); // A slow disk.
             });
@@ -138,7 +138,7 @@ fn prefs_writer_update_does_not_wait_for_a_running_save() {
 
     // The change made during the save is written by the next flush.
     let mut second = None;
-    writer.flush_with(|prefs| second = Some(*prefs));
+    writer.flush_with(|prefs| second = Some(prefs.clone()));
     let second = second.expect("second save ran");
     assert!(second.connections_collapsed && second.worktree_collapsed);
 }

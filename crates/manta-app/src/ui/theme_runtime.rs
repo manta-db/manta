@@ -95,7 +95,7 @@ pub fn init_theme(
     cx.set_global(ThemeSettings {
         prefs_path,
         embedded_fonts,
-        writer: PrefsWriter::new(prefs),
+        writer: PrefsWriter::new(prefs.clone()),
     });
     set_theme_pref(pref, window, cx);
     window
@@ -118,6 +118,13 @@ pub fn set_theme_pref(pref: ThemePref, window: &mut Window, cx: &mut App) {
         return;
     }
     save_ui_prefs(cx, |prefs| prefs.theme = pref);
+}
+
+/// The persisted prefs including unwritten changes; the defaults before the theme is initialized.
+pub fn current_ui_prefs(cx: &App) -> UiPrefs {
+    cx.try_global::<ThemeSettings>()
+        .map(|s| s.writer.current())
+        .unwrap_or_default()
 }
 
 /// Applies `change` to the persisted prefs and writes them on a background thread. A failed
