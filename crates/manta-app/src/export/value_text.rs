@@ -1,6 +1,60 @@
 //! Text forms of values shared by the export writers.
 
-use manta_core::driver::ColumnInfo;
+use manta_core::connection::EngineKind;
+use manta_core::driver::{ColumnInfo, Value};
+
+/// Formats `v` as a SQL literal for `engine`. When `exact` is true, numeric-looking text is
+/// emitted bare (for `NUMERIC`/`DECIMAL` columns in SQL export); when false, `Value::Text` is
+/// always quoted.
+pub(crate) fn sql_literal(engine: EngineKind, v: &Value, exact: bool) -> String {
+    let mysql = matches!(engine, EngineKind::MySql | EngineKind::MariaDb);
+    let pg = engine == EngineKind::Postgres;
+    match v {
+        Value::Null => "NULL".into(),
+        Value::Bool(b) => match (b, pg || mysql) {
+            (true, true) => "TRUE".into(),
+            (false, true) => "FALSE".into(),
+            (true, false) => "1".into(),
+            (false, false) => "0".into(),
+        },
+        Value::Int(i) => i.to_string(),
+        Value::Float(f) if f.is_finite() => f.to_string(),
+        Value::Float(f) if pg => {
+            let s = if f.is_nan() {
+                "NaN"
+            } else if *f > 0.0 {
+                "Infinity"
+            } else {
+                "-Infinity"
+            };
+            format!("'{s}'")
+        }
+        // SQLite reads an out-of-range literal as ±Inf; it has no NaN (stored as NULL).
+        Value::Float(f) if engine == EngineKind::Sqlite && f.is_infinite() => {
+            if *f > 0.0 { "9e999" } else { "-9e999" }.into()
+        }
+        Value::Float(_) => "NULL".into(),
+        Value::Text(t) if exact && exact_number_digits(t).is_some() => t.clone(),
+        Value::Text(t) => quote_text(t, mysql),
+        Value::Bytes(b) => {
+            let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+            if pg {
+                format!("'\\x{hex}'::bytea")
+            } else {
+                format!("X'{hex}'")
+            }
+        }
+        Value::Json(j) => quote_text(&j.to_string(), mysql),
+    }
+}
+
+fn quote_text(t: &str, backslash_escapes: bool) -> String {
+    let mut s = t.replace('\'', "''");
+    if backslash_escapes {
+        s = s.replace('\\', "\\\\");
+    }
+    format!("'{s}'")
+}
 
 /// Column names with repeats suffixed `_2`, `_3`, ...
 pub fn unique_names(columns: &[ColumnInfo]) -> Vec<String> {

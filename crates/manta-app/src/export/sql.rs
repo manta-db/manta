@@ -7,7 +7,7 @@ use manta_core::driver::{ColumnInfo, Value};
 use manta_drivers::sql_util::quote_ident;
 
 use super::options::SqlOptions;
-use super::value_text::{exact_number_digits, is_exact_number_type, unique_names};
+use super::value_text::{is_exact_number_type, sql_literal, unique_names};
 
 pub struct SqlWriter {
     engine: EngineKind,
@@ -92,54 +92,8 @@ impl SqlWriter {
     }
 
     fn literal(&self, v: &Value, exact: bool) -> String {
-        let mysql = matches!(self.engine, EngineKind::MySql | EngineKind::MariaDb);
-        let pg = self.engine == EngineKind::Postgres;
-        match v {
-            Value::Null => "NULL".into(),
-            Value::Bool(b) => match (b, pg || mysql) {
-                (true, true) => "TRUE".into(),
-                (false, true) => "FALSE".into(),
-                (true, false) => "1".into(),
-                (false, false) => "0".into(),
-            },
-            Value::Int(i) => i.to_string(),
-            Value::Float(f) if f.is_finite() => f.to_string(),
-            Value::Float(f) if pg => {
-                let s = if f.is_nan() {
-                    "NaN"
-                } else if *f > 0.0 {
-                    "Infinity"
-                } else {
-                    "-Infinity"
-                };
-                format!("'{s}'")
-            }
-            // SQLite reads an out-of-range literal as ±Inf; it has no NaN (stored as NULL).
-            Value::Float(f) if self.engine == EngineKind::Sqlite && f.is_infinite() => {
-                if *f > 0.0 { "9e999" } else { "-9e999" }.into()
-            }
-            Value::Float(_) => "NULL".into(),
-            Value::Text(t) if exact && exact_number_digits(t).is_some() => t.clone(),
-            Value::Text(t) => quote_text(t, mysql),
-            Value::Bytes(b) => {
-                let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
-                if pg {
-                    format!("'\\x{hex}'::bytea")
-                } else {
-                    format!("X'{hex}'")
-                }
-            }
-            Value::Json(j) => quote_text(&j.to_string(), mysql),
-        }
+        sql_literal(self.engine, v, exact)
     }
-}
-
-fn quote_text(t: &str, backslash_escapes: bool) -> String {
-    let mut s = t.replace('\'', "''");
-    if backslash_escapes {
-        s = s.replace('\\', "\\\\");
-    }
-    format!("'{s}'")
 }
 
 #[cfg(test)]
