@@ -2,6 +2,7 @@
 //! inline edits staged until committed) and a Structure view with the schema inspector.
 //! A Schema tab shows the inspector alone. All driver calls run on the tokio runtime.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -14,7 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
 use manta_app::export::dialog::ExportOrigin;
-use manta_app::fk_nav::{FkTarget, fk_target, keys_for_column};
+use manta_app::fk_nav::{FkTarget, PeekSet, fk_target, keys_for_column, referencing_target};
 use manta_app::form::engine_label;
 use manta_app::grid::{
     PAGE_SIZE, check_filter, column_editable, edit_block_reason, edit_text, has_next_page,
@@ -27,7 +28,8 @@ use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_app::ui::tokens::Palette;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{
-    DriverProvider as _, ObjectSchema, PageRequest, QueryResult, SortDirection, SortSpec, Value,
+    DriverProvider as _, ObjectSchema, PageRequest, QueryResult, ReferencingKey, SortDirection,
+    SortSpec, Value,
 };
 use manta_drivers::manager::ConnectionManager;
 use tokio::runtime::Handle;
@@ -36,6 +38,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use crate::Services;
 use crate::views::data_grid::{self, column_widths};
 use crate::views::export_controller::{ExportController, ExportSource};
+use crate::views::fk_peek;
 use crate::views::schema_inspector;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -95,6 +98,9 @@ pub struct TableView {
     h_scroll: ScrollHandle,
     /// The running page fetch; aborting it drops the driver future, which cancels the query.
     in_flight: Option<AbortHandle>,
+    peeks: PeekSet,
+    peek_tasks: HashMap<usize, AbortHandle>,
+    referencing: Loadable<Vec<ReferencingKey>>,
     export: ExportController<Self>,
     runtime: Handle,
     manager: Arc<ConnectionManager>,
@@ -109,6 +115,9 @@ impl EventEmitter<OpenJump> for TableView {}
 impl Drop for TableView {
     fn drop(&mut self) {
         if let Some(job) = self.in_flight.take() {
+            job.abort();
+        }
+        for (_, job) in self.peek_tasks.drain() {
             job.abort();
         }
     }
@@ -180,6 +189,9 @@ impl TableView {
             list_scroll: UniformListScrollHandle::new(),
             h_scroll: ScrollHandle::new(),
             in_flight: None,
+            peeks: PeekSet::default(),
+            peek_tasks: HashMap::new(),
+            referencing: Loadable::Loading,
             export: ExportController::new(|view: &mut Self| &mut view.export, Self::export_source),
             runtime: services.runtime.clone(),
             manager: services.manager.clone(),
@@ -286,6 +298,7 @@ impl TableView {
 
     fn load_schema(&mut self, cx: &mut Context<Self>) {
         self.schema = Loadable::Loading;
+        self.referencing = Loadable::Loading;
         let manager = self.manager.clone();
         let (conn, db, object) = (
             self.key.connection_id.clone(),
@@ -302,11 +315,71 @@ impl TableView {
                 .ok_or_else(|| LoadError::Other(format!("object not found: {object}")))
         });
         Self::on_done(cx, job, |view, result, _| view.schema = result.into());
+
+        let manager = self.manager.clone();
+        let (conn, db, object) = (
+            self.key.connection_id.clone(),
+            self.key.database.clone(),
+            self.object.clone(),
+        );
+        let ref_job = self.runtime.spawn(async move {
+            let driver = manager.driver(&conn).await?;
+            Ok::<_, LoadError>(driver.referencing_keys(&db, &object).await?)
+        });
+        Self::on_done(cx, ref_job, |view, result, _| {
+            view.referencing = result.into();
+        });
+    }
+
+    fn clear_peeks(&mut self) {
+        self.peeks.clear();
+        for (_, job) in self.peek_tasks.drain() {
+            job.abort();
+        }
+    }
+
+    fn start_peek(&mut self, slot: usize, target: FkTarget, cx: &mut Context<Self>) {
+        if let Some(job) = self.peek_tasks.remove(&slot) {
+            job.abort();
+        }
+        let gen_id = self.peeks.open(slot);
+        let manager = self.manager.clone();
+        let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
+        let request = PageRequest {
+            object: target.object,
+            limit: 1,
+            offset: 0,
+            sort: None,
+            filter: Some(target.filter),
+        };
+        let job = self.runtime.spawn(async move {
+            let driver = manager.driver(&conn).await?;
+            Ok::<_, LoadError>(driver.fetch_page(&db, request).await?)
+        });
+        self.peek_tasks.insert(slot, job.abort_handle());
+        Self::on_done(cx, job, move |view, result, _| {
+            view.peeks
+                .finish(slot, gen_id, result.map_err(|e| e.to_string()));
+        });
+        cx.notify();
+    }
+
+    fn toggle_peek(&mut self, slot: usize, target: FkTarget, cx: &mut Context<Self>) {
+        if self.peeks.is_open(slot) {
+            self.peeks.close(slot);
+            if let Some(job) = self.peek_tasks.remove(&slot) {
+                job.abort();
+            }
+            cx.notify();
+        } else {
+            self.start_peek(slot, target, cx);
+        }
     }
 
     /// Fetches the page at `self.offset` with the current sort and filter, cancelling a
     /// fetch still running.
     fn load_page(&mut self, cx: &mut Context<Self>) {
+        self.clear_peeks();
         if let Some(job) = self.in_flight.take() {
             job.abort();
         }
@@ -414,6 +487,9 @@ impl TableView {
         self.editing = None;
         self.edit_error = None;
         self.edit_hint = None;
+        if self.selected_row != Some(row) {
+            self.clear_peeks();
+        }
         self.selected_row = Some(row);
         if click_count >= 2 {
             self.start_edit(row, col, window, cx);
@@ -808,15 +884,18 @@ impl TableView {
             .collect()
     }
 
-    /// Side panel listing the selected row's columns, with "Set NULL" per nullable column.
+    /// Side panel listing the selected row's columns, with "Set NULL" per nullable column,
+    /// inline FK peeks and links, and a "Referenced by" section at the bottom.
     fn render_row_detail(&self, page: &Page, r: usize, cx: &mut Context<Self>) -> Option<Div> {
         let p = palette(cx);
         let row = page.result.rows.get(r)?;
+        let shown_row = self.row_values(r)?;
         let pk = self.editable_row_pk(r);
-        let schema_columns = match &self.schema {
-            Loadable::Ready(schema) => schema.columns.as_slice(),
-            _ => &[],
+        let schema = match &self.schema {
+            Loadable::Ready(schema) => Some(schema),
+            _ => None,
         };
+        let schema_columns = schema.map(|s| s.columns.as_slice()).unwrap_or(&[]);
         let mono = mono_font(cx);
         let fields = page.result.columns.iter().enumerate().map(|(c, column)| {
             let staged = pk.as_ref().and_then(|pk| self.staged.get(pk, &column.name));
@@ -827,6 +906,26 @@ impl TableView {
                 .find(|s| s.name == column.name)
                 .is_some_and(|s| s.nullable && !s.is_primary_key);
             let can_set_null = pk.is_some() && nullable && *value != Value::Null;
+            let fk_links: Vec<(usize, FkTarget)> = schema
+                .map(|s| {
+                    s.foreign_keys
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, fk)| fk.columns.iter().any(|col| col == &column.name))
+                        .filter_map(|(idx, fk)| {
+                            fk_target(
+                                self.engine,
+                                self.access,
+                                &self.key.database,
+                                fk,
+                                &page.result.columns,
+                                &shown_row,
+                            )
+                            .map(|t| (idx, t))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             div()
                 .px_3()
                 .py_1p5()
@@ -878,7 +977,168 @@ impl TableView {
                         })
                         .child(value.to_string()),
                 )
+                .children(fk_links.into_iter().map(|(fk_idx, target)| {
+                    let open = self.peeks.is_open(fk_idx);
+                    let peek_state = self.peeks.get(fk_idx);
+                    let toggle_target = target.clone();
+                    let jump_target = target.clone();
+                    let table_name = target.table.clone();
+                    let mono_inner = mono.clone();
+                    let accent = p.accent;
+                    div()
+                        .mt_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .id(("fk-peek-toggle", c * 1024 + fk_idx))
+                                        .w(px(16.))
+                                        .h(px(16.))
+                                        .rounded(px(3.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(rgb(p.muted))
+                                        .hover(move |s| {
+                                            s.text_color(rgb(accent)).bg(with_alpha(accent, 0.14))
+                                        })
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _, cx| {
+                                                this.toggle_peek(fk_idx, toggle_target.clone(), cx);
+                                            },
+                                        ))
+                                        .child(if open { "▾" } else { "▸" }),
+                                )
+                                .child(
+                                    div()
+                                        .id(("fk-detail-jump", c * 1024 + fk_idx))
+                                        .text_xs()
+                                        .text_color(rgb(accent))
+                                        .cursor_pointer()
+                                        .hover(|s| s.underline())
+                                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                            cx.emit(OpenJump(jump_target.clone()));
+                                        }))
+                                        .child(format!("→ {table_name}")),
+                                ),
+                        )
+                        .when_some(peek_state, |d, state| {
+                            d.child(
+                                div()
+                                    .ml_3()
+                                    .pl_2()
+                                    .py_1()
+                                    .border_l_2()
+                                    .border_color(rgb(p.border))
+                                    .child(fk_peek::peek_body(p, state, &table_name, mono_inner)),
+                            )
+                        })
+                }))
         });
+        let referenced_by = match &self.referencing {
+            Loadable::Loading => Some(
+                div()
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.muted))
+                            .child("Referenced by"),
+                    )
+                    .child(div().text_xs().text_color(rgb(p.muted)).child("Loading…")),
+            ),
+            Loadable::Failed(err) => Some(
+                div()
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.muted))
+                            .child("Referenced by"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(p.danger))
+                            .child(err.to_string()),
+                    ),
+            ),
+            Loadable::Ready(keys) => {
+                let entries: Vec<(String, FkTarget)> = keys
+                    .iter()
+                    .filter_map(|key| {
+                        let target = referencing_target(
+                            self.engine,
+                            self.access,
+                            &self.key.database,
+                            key,
+                            &page.result.columns,
+                            &shown_row,
+                        )?;
+                        let label = format!("{}.{}", target.table, key.columns.join(", "));
+                        Some((label, target))
+                    })
+                    .collect();
+                (!entries.is_empty()).then(|| {
+                    let accent = p.accent;
+                    div()
+                        .px_3()
+                        .py_2()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.muted))
+                                .child("Referenced by"),
+                        )
+                        .children(entries.into_iter().enumerate().map(|(i, (label, target))| {
+                            div()
+                                .id(("ref-by", i))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .py_0p5()
+                                .text_xs()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(p.hover)))
+                                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                    cx.emit(OpenJump(target.clone()));
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(mono.clone())
+                                        .child(label),
+                                )
+                                .child(div().flex_none().text_color(rgb(accent)).child("→ open"))
+                        }))
+                })
+            }
+        };
         Some(
             div()
                 .flex()
@@ -911,6 +1171,7 @@ impl TableView {
                                 .ghost()
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.selected_row = None;
+                                    this.clear_peeks();
                                     cx.notify();
                                 })),
                         ),
@@ -921,7 +1182,8 @@ impl TableView {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
-                        .children(fields),
+                        .children(fields)
+                        .when_some(referenced_by, |d, section| d.child(section)),
                 ),
         )
     }
