@@ -1181,11 +1181,38 @@ impl TableView {
         let toggle = |id: &'static str, label: &'static str, mode: Mode| {
             Button::new(id)
                 .label(label)
-                .small()
+                .xsmall()
                 .ghost()
                 .selected(self.mode == mode)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_mode(mode, cx)))
         };
+        let add_disabled =
+            self.insert_blocked().is_some() || self.committing || self.page.is_none();
+        let success = p.success;
+        let add_row_btn = div()
+            .id("table-add-row")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .h(px(24.))
+            .px_2()
+            .rounded(px(6.))
+            .border_1()
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .bg(with_alpha(success, 0.12))
+            .border_color(with_alpha(success, 0.32))
+            .text_color(rgb(success))
+            .when(add_disabled, |d| d.opacity(0.4))
+            .when(!add_disabled, |d| {
+                d.cursor_pointer()
+                    .hover(move |s| s.bg(with_alpha(success, 0.22)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.add_empty_row(window, cx)
+                    }))
+            })
+            .child("+ Row");
         div()
             .flex()
             .flex_none()
@@ -1198,16 +1225,25 @@ impl TableView {
             .border_color(rgb(p.border))
             .text_sm()
             .when(!self.inspector_only, |d| {
-                d.child(toggle("mode-data", "Data", Mode::Data))
-                    .child(toggle("mode-structure", "Structure", Mode::Structure))
+                d.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_0p5()
+                        .p(px(2.))
+                        .rounded(px(6.))
+                        .bg(rgb(p.bg))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .child(toggle("mode-data", "Data", Mode::Data))
+                        .child(toggle("mode-structure", "Structure", Mode::Structure)),
+                )
             })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(self.object.clone()),
-            )
+            .when(self.inspector_only, |d| {
+                d.child(div().flex_none().truncate().child(self.object.clone()))
+            })
+            .child(div().flex_1().min_w_0())
             .when(self.mode == Mode::Data, |d| {
                 d.when_some(self.edit_blocked(), |d, reason| {
                     d.child(
@@ -1218,11 +1254,29 @@ impl TableView {
                             .child(format!("Editing disabled: {reason}")),
                     )
                 })
+                .child(add_row_btn)
+                .child(v_sep(p))
+                .child(
+                    ghost_button("table-refresh", "Refresh", Some(IconName::RefreshCw))
+                        .flex_none()
+                        .disabled(self.committing)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.load_page(cx))),
+                )
+                .child(
+                    ghost_button("table-export", "Export", Some(IconName::Download))
+                        .flex_none()
+                        .disabled(!self.can_export())
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.open_export(window, cx)
+                        })),
+                )
+                .child(v_sep(p))
             })
+            .child(access_pill(self.access, cx))
     }
 
-    /// WHERE field, Apply, Refresh and the access pill. The field shrinks first, so the strip
-    /// fits a narrow split; paging lives in the bottom bar.
+    /// Dedicated full-width WHERE bar + Apply button. Table actions live in the toolbar above
+    /// and paging lives in the bottom bar so narrow splits keep plenty of room for filters.
     fn render_filter_bar(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         div()
@@ -1235,7 +1289,7 @@ impl TableView {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
                     .px_3()
                     .py_1()
                     .child(
@@ -1253,42 +1307,16 @@ impl TableView {
                         ),
                     )
                     .child(
-                        ghost_button("filter-apply", "Apply", None)
+                        Button::new("filter-apply")
+                            .label("Apply")
+                            .small()
+                            .outline()
                             .flex_none()
                             .disabled(self.committing)
                             .on_click(
                                 cx.listener(|this, _: &ClickEvent, _, cx| this.apply_filter(cx)),
                             ),
-                    )
-                    .child(
-                        ghost_button("table-add-row", "+ Row", None)
-                            .flex_none()
-                            .disabled(
-                                self.insert_blocked().is_some()
-                                    || self.committing
-                                    || self.page.is_none(),
-                            )
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.add_empty_row(window, cx)
-                            })),
-                    )
-                    .child(
-                        ghost_button("table-refresh", "Refresh", Some(IconName::RefreshCw))
-                            .flex_none()
-                            .disabled(self.committing)
-                            .on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| this.load_page(cx)),
-                            ),
-                    )
-                    .child(
-                        ghost_button("table-export", "Export", Some(IconName::Download))
-                            .flex_none()
-                            .disabled(!self.can_export())
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.open_export(window, cx)
-                            })),
-                    )
-                    .child(access_pill(self.access, cx)),
+                    ),
             )
             .when_some(self.filter_error.clone(), |d, err| {
                 d.child(error_line(p, format!("Filter rejected: {err}")))
@@ -1426,7 +1454,7 @@ impl TableView {
                             },
                         ));
                         let cell = if self.editing == Some((GridRow::Draft(draft_id), c)) {
-                            cell.child(
+                            cell.px(px(2.)).child(
                                 div()
                                     .w_full()
                                     .on_action(
@@ -1614,7 +1642,7 @@ impl TableView {
                         },
                     ));
                     let cell = if self.editing == Some((GridRow::Loaded(r), c)) {
-                        cell.child(
+                        cell.px(px(2.)).child(
                             div()
                                 .w_full()
                                 .on_action(
@@ -1965,15 +1993,6 @@ impl TableView {
                                 .child(format!("NEW ROW #{draft_id}")),
                         )
                         .child(
-                            Button::new("draft-remove")
-                                .label("Remove draft")
-                                .xsmall()
-                                .ghost()
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.remove_draft(draft_id, cx)
-                                })),
-                        )
-                        .child(
                             Button::new("draft-detail-close")
                                 .label("×")
                                 .xsmall()
@@ -1992,6 +2011,56 @@ impl TableView {
                         .min_h_0()
                         .overflow_y_scroll()
                         .children(fields),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2p5()
+                        .py_1p5()
+                        .border_t_1()
+                        .border_color(rgb(p.border))
+                        .bg(rgb(p.tabbar))
+                        .child(
+                            Button::new("draft-detail-copy")
+                                .label("Copy")
+                                .icon(Icon::new(IconName::Copy))
+                                .xsmall()
+                                .ghost()
+                                .tooltip("Copy row as TSV")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.copy_draft_row(draft_id, CopyFormat::Tsv, cx)
+                                })),
+                        )
+                        .child(div().flex_1())
+                        .child({
+                            let danger = p.danger;
+                            let disabled = self.committing;
+                            div()
+                                .id("draft-remove")
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .h(px(22.))
+                                .px_2()
+                                .rounded(px(5.))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(danger))
+                                .when(disabled, |d| d.opacity(0.4))
+                                .when(!disabled, |d| {
+                                    d.cursor_pointer()
+                                        .hover(move |s| s.bg(with_alpha(danger, 0.14)))
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _, cx| {
+                                                this.remove_draft(draft_id, cx)
+                                            },
+                                        ))
+                                })
+                                .child("Remove draft")
+                        }),
                 ),
         )
     }
@@ -2355,48 +2424,9 @@ impl TableView {
                         .child(
                             div()
                                 .flex_1()
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .child(format!("ROW {}", self.offset + r as u64 + 1)),
                         )
-                        .when(can_duplicate, |d| {
-                            d.child(
-                                Button::new("row-detail-duplicate")
-                                    .label("Duplicate row")
-                                    .xsmall()
-                                    .ghost()
-                                    .on_click(cx.listener(
-                                        move |this, _: &ClickEvent, window, cx| {
-                                            this.duplicate_loaded_row(r, window, cx)
-                                        },
-                                    )),
-                            )
-                        })
-                        .when(pk.is_some(), |d| {
-                            if is_deleted {
-                                d.child(
-                                    Button::new("row-detail-restore")
-                                        .label("Restore row")
-                                        .xsmall()
-                                        .ghost()
-                                        .on_click(cx.listener(
-                                            move |this, _: &ClickEvent, _, cx| {
-                                                this.restore_loaded_row(r, cx)
-                                            },
-                                        )),
-                                )
-                            } else {
-                                d.child(
-                                    Button::new("row-detail-delete")
-                                        .label("Delete row")
-                                        .xsmall()
-                                        .ghost()
-                                        .on_click(cx.listener(
-                                            move |this, _: &ClickEvent, _, cx| {
-                                                this.delete_or_toggle_loaded_rows(&[r], cx)
-                                            },
-                                        )),
-                                )
-                            }
-                        })
                         .child(
                             Button::new("row-detail-close")
                                 .label("×")
@@ -2418,6 +2448,81 @@ impl TableView {
                         .overflow_y_scroll()
                         .children(fields)
                         .when_some(referenced_by, |d, section| d.child(section)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2p5()
+                        .py_1p5()
+                        .border_t_1()
+                        .border_color(rgb(p.border))
+                        .bg(rgb(p.tabbar))
+                        .when(can_duplicate, |d| {
+                            d.child(
+                                Button::new("row-detail-duplicate")
+                                    .label("Duplicate")
+                                    .xsmall()
+                                    .outline()
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, window, cx| {
+                                            this.duplicate_loaded_row(r, window, cx)
+                                        },
+                                    )),
+                            )
+                        })
+                        .child(
+                            Button::new("row-detail-copy")
+                                .label("Copy")
+                                .icon(Icon::new(IconName::Copy))
+                                .xsmall()
+                                .ghost()
+                                .tooltip("Copy row as TSV")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.copy_loaded_rows(&[r], CopyFormat::Tsv, cx)
+                                })),
+                        )
+                        .child(div().flex_1())
+                        .when(pk.is_some(), |d| {
+                            if is_deleted {
+                                d.child(
+                                    Button::new("row-detail-restore")
+                                        .label("Restore")
+                                        .xsmall()
+                                        .outline()
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _, cx| {
+                                                this.restore_loaded_row(r, cx)
+                                            },
+                                        )),
+                                )
+                            } else {
+                                let danger = p.danger;
+                                d.child(
+                                    div()
+                                        .id("row-detail-delete")
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .h(px(22.))
+                                        .px_2()
+                                        .rounded(px(5.))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(danger))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(with_alpha(danger, 0.14)))
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _, cx| {
+                                                this.delete_or_toggle_loaded_rows(&[r], cx)
+                                            },
+                                        ))
+                                        .child("Delete"),
+                                )
+                            }
+                        }),
                 ),
         )
     }
@@ -2691,6 +2796,10 @@ impl Render for TableView {
             .child(div().flex_1().min_h_0().child(body))
             .children(self.export.render_dialog())
     }
+}
+
+fn v_sep(p: &Palette) -> Div {
+    div().w(px(1.)).h(px(16.)).bg(rgb(p.border)).flex_none()
 }
 
 fn error_line(p: &Palette, text: impl Into<SharedString>) -> Div {
