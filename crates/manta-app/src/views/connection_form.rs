@@ -14,7 +14,7 @@ use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::form::{
-    ConnectionForm, ENGINES, Field, FieldError, SshAuth, StoredSecrets, default_port, engine_label,
+    ConnectionForm, Field, FieldError, PROFILES, SshAuth, StoredSecrets, engine_label,
 };
 use manta_app::ui::chrome::env_label;
 use manta_app::ui::components::{
@@ -346,15 +346,12 @@ impl ConnectionFormView {
 
     /// Switches engine; replaces the port when it is empty or still the old engine's default.
     fn set_engine(&mut self, engine: EngineKind, window: &mut Window, cx: &mut Context<Self>) {
-        let old_default = default_port(self.model.engine).map(|p| p.to_string());
-        let current = self.inputs.port.read(cx).value().to_string();
-        if current.trim().is_empty() || Some(current.trim()) == old_default.as_deref() {
-            let new = default_port(engine)
-                .map(|p| p.to_string())
-                .unwrap_or_default();
+        let mut form = self.collect(cx);
+        form.switch_engine(engine);
+        if form.port != self.inputs.port.read(cx).value().as_ref() {
             self.inputs
                 .port
-                .update(cx, |state, cx| state.set_value(new, window, cx));
+                .update(cx, |state, cx| state.set_value(form.port, window, cx));
         }
         self.model.engine = engine;
         self.errors.clear();
@@ -495,7 +492,7 @@ impl ConnectionFormView {
             .flex()
             .flex_wrap()
             .gap_1()
-            .children(ENGINES.into_iter().map(|engine| {
+            .children(PROFILES.iter().map(|p| p.engine).map(|engine| {
                 let selected = engine == self.model.engine;
                 Button::new(SharedString::from(format!("engine-{engine:?}")))
                     .label(engine_label(engine))

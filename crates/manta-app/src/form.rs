@@ -11,19 +11,104 @@ use manta_core::connection::{
 };
 use manta_drivers::store::{SecretEdit, SecretEdits};
 
-/// Engines the app can connect to (those with a built-in driver).
-pub const ENGINES: [EngineKind; 4] = [
-    EngineKind::Sqlite,
-    EngineKind::Postgres,
-    EngineKind::MySql,
-    EngineKind::MariaDb,
+/// Group of engines in the picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Category {
+    Relational,
+    Analytics,
+    DocumentKeyValue,
+}
+
+impl Category {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Relational => "Relational",
+            Self::Analytics => "Analytics",
+            Self::DocumentKeyValue => "Document & key-value",
+        }
+    }
+}
+
+/// Which form an engine uses: a local file, or a server reached over the network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormKind {
+    File,
+    Server,
+}
+
+/// What the engine picker knows about an engine. Its name is [`engine_label`].
+pub struct EngineProfile {
+    pub engine: EngineKind,
+    pub category: Category,
+    /// Extra words the picker search matches (besides the label).
+    pub aliases: &'static [&'static str],
+}
+
+/// Engines the app can connect to (those with a built-in driver), in picker order.
+pub const PROFILES: [EngineProfile; 4] = [
+    EngineProfile {
+        engine: EngineKind::Sqlite,
+        category: Category::Relational,
+        aliases: &["sqlite", "sqlite3"],
+    },
+    EngineProfile {
+        engine: EngineKind::Postgres,
+        category: Category::Relational,
+        aliases: &["pg", "postgres", "psql"],
+    },
+    EngineProfile {
+        engine: EngineKind::MySql,
+        category: Category::Relational,
+        aliases: &["mysql"],
+    },
+    EngineProfile {
+        engine: EngineKind::MariaDb,
+        category: Category::Relational,
+        aliases: &["maria", "mariadb"],
+    },
 ];
 
 const DEFAULT_SSH_PORT: &str = "22";
 
+/// The form an engine uses.
+pub fn form_kind(engine: EngineKind) -> FormKind {
+    match engine {
+        EngineKind::Sqlite | EngineKind::DuckDb => FormKind::File,
+        EngineKind::Postgres
+        | EngineKind::MySql
+        | EngineKind::MariaDb
+        | EngineKind::MsSql
+        | EngineKind::ClickHouse
+        | EngineKind::MongoDb
+        | EngineKind::Redis => FormKind::Server,
+    }
+}
+
 /// True for engines whose database is a local file rather than a server.
 pub fn is_file_engine(engine: EngineKind) -> bool {
-    matches!(engine, EngineKind::Sqlite | EngineKind::DuckDb)
+    form_kind(engine) == FormKind::File
+}
+
+/// The picker profile of `engine`, when it has a driver.
+pub fn profile(engine: EngineKind) -> Option<&'static EngineProfile> {
+    PROFILES.iter().find(|p| p.engine == engine)
+}
+
+/// Profiles whose label or an alias contains `query` (ignoring case and surrounding
+/// spaces), by category then picker order. A blank query lists them all.
+pub fn filter_profiles(query: &str) -> Vec<&'static EngineProfile> {
+    let q = query.trim().to_lowercase();
+    let mut found: Vec<&'static EngineProfile> = PROFILES
+        .iter()
+        .filter(|p| {
+            q.is_empty()
+                || engine_label(p.engine).to_lowercase().contains(&q)
+                || p.aliases.iter().any(|a| a.contains(&q))
+        })
+        .collect();
+    // Stable: keeps picker order inside a category.
+    found.sort_by_key(|p| p.category);
+    found
 }
 
 /// The engine's usual server port, prefilled in the form.
@@ -200,6 +285,19 @@ impl ConnectionForm {
             tls_accept_invalid_certs: false,
             project_repo_path: None,
         }
+    }
+
+    /// Switches to `engine`. The port follows it when blank or still the old engine's
+    /// default; a port the user typed is kept.
+    pub fn switch_engine(&mut self, engine: EngineKind) {
+        let old_default = default_port(self.engine).map(|p| p.to_string());
+        let current = self.port.trim();
+        if current.is_empty() || Some(current) == old_default.as_deref() {
+            self.port = default_port(engine)
+                .map(|p| p.to_string())
+                .unwrap_or_default();
+        }
+        self.engine = engine;
     }
 
     /// Whether the engine is file based (path) rather than network based (host/port).
