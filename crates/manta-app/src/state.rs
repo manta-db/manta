@@ -572,20 +572,90 @@ impl WorktreeState {
 
     /// Shows `object`'s Table tab, opening one unless a plain (non-jump) one is already open.
     pub fn open_object(&mut self, object: String) -> TabId {
-        let open = self.tabs.iter().find_map(|t| match &t.kind {
-            TabKind::Table {
-                object: o,
-                jump: None,
-            } if *o == object => Some(t.id),
-            _ => None,
-        });
-        match open {
+        match self.plain_table_tab(&object) {
             Some(id) => {
                 self.activate_tab(id);
                 id
             }
             None => self.open_tab(TabKind::Table { object, jump: None }),
         }
+    }
+
+    /// Opens `kind` for an agent (`manta open`, `manta query --open-tab`) without covering any
+    /// agent's terminal: it is shown in the first group (layout order) not showing an agent,
+    /// taking focus only when that is the focused group; when every group shows an agent it
+    /// joins the active group's strip in the background. Never splits.
+    pub fn open_tab_for_agent(&mut self, kind: TabKind) -> TabId {
+        let id = self.push_tab(kind);
+        match (self.agent_free_group(), self.active_group()) {
+            (Some(group), _) => {
+                self.append_to_group(group, id);
+                self.follow_if_focused(group, id);
+            }
+            (None, Some(active)) => {
+                if let Some(g) = self.split_root.group_mut(active) {
+                    g.tabs.push(id);
+                }
+            }
+            (None, None) => {
+                self.root_group(id);
+                self.active_tab = Some(id);
+            }
+        }
+        id
+    }
+
+    /// `manta open` of `object`: an open plain Table tab is shown in its own group unless that
+    /// group shows an agent (then nothing changes); otherwise opens like
+    /// [`Self::open_tab_for_agent`].
+    pub fn open_object_for_agent(&mut self, object: String) -> TabId {
+        let Some(id) = self.plain_table_tab(&object) else {
+            return self.open_tab_for_agent(TabKind::Table { object, jump: None });
+        };
+        let group = self.group_of(id).expect("open tabs have a group");
+        let shows_agent = self
+            .group(group)
+            .is_some_and(|g| g.active != id && self.is_agent_tab(g.active));
+        if !shows_agent {
+            if let Some(g) = self.split_root.group_mut(group) {
+                g.active = id;
+            }
+            self.follow_if_focused(group, id);
+        }
+        id
+    }
+
+    /// The first group in layout order whose shown tab is not an agent.
+    fn agent_free_group(&self) -> Option<GroupId> {
+        self.groups()
+            .into_iter()
+            .find(|g| !self.is_agent_tab(g.active))
+            .map(|g| g.id)
+    }
+
+    /// Focuses `tab` (now shown in `group`) when `group` is the active group or nothing is
+    /// focused.
+    fn follow_if_focused(&mut self, group: GroupId, tab: TabId) {
+        if self.active_tab.is_none() || self.active_group() == Some(group) {
+            self.active_tab = Some(tab);
+        }
+    }
+
+    fn is_agent_tab(&self, id: TabId) -> bool {
+        self.tabs
+            .iter()
+            .any(|t| t.id == id && matches!(t.kind, TabKind::Agent { .. }))
+    }
+
+    /// The open Table tab of `object` without a jump filter.
+    fn plain_table_tab(&self, object: &str) -> Option<TabId> {
+        self.tabs.iter().find_map(|t| match &t.kind {
+            TabKind::Table {
+                object: o,
+                jump: None,
+            } if o == object => Some(t.id),
+            _ => None,
+        })
     }
 
     /// Always opens a new Table tab of `object` filtered by `filter`, titled `title`; activates it.
@@ -847,7 +917,7 @@ impl WorkspaceState {
     pub fn apply_ui_event(&mut self, event: UiEvent) {
         match event {
             UiEvent::OpenObjectTab { worktree, object } => {
-                self.worktree_mut(&worktree).open_object(object);
+                self.worktree_mut(&worktree).open_object_for_agent(object);
             }
             UiEvent::OpenQueryResultTab {
                 worktree,
@@ -855,7 +925,7 @@ impl WorkspaceState {
                 result,
             } => {
                 let wt = self.worktree_mut(&worktree);
-                let id = wt.open_tab(TabKind::Result { title });
+                let id = wt.open_tab_for_agent(TabKind::Result { title });
                 wt.results.insert(id, result);
             }
             UiEvent::AuditLogged {

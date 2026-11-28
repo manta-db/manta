@@ -321,20 +321,97 @@ fn notification_never_shows_sql() {
     assert!(!body.contains("rename"));
 }
 
-#[allow(dead_code)] // Used again by the agent-opened tab tests (Task 3).
 fn agent_tab(session: &str) -> TabKind {
     TabKind::Agent {
         agent_session_id: session.into(),
     }
 }
 
-#[allow(dead_code)] // Used again by the agent-opened tab tests (Task 3).
 fn result_event(key: &WorktreeKey) -> UiEvent {
     UiEvent::OpenQueryResultTab {
         worktree: key.clone(),
         title: "SELECT 1".into(),
         result: QueryResult::default(),
     }
+}
+
+fn open_object_event(key: &WorktreeKey, object: &str) -> UiEvent {
+    UiEvent::OpenObjectTab {
+        worktree: key.clone(),
+        object: object.into(),
+    }
+}
+
+fn shown(ws: &WorkspaceState, key: &WorktreeKey) -> Vec<manta_app::state::TabId> {
+    ws.worktree(key).unwrap().shown_tabs()
+}
+
+#[test]
+fn agent_opened_tab_beside_a_lone_agent_goes_to_the_background() {
+    let a = db("a");
+    let mut ws = WorkspaceState::default();
+    let agent = ws.worktree_mut(&a).open_tab(agent_tab("s1"));
+    ws.apply_ui_event(open_object_event(&a, "orders"));
+    let wt = ws.worktree(&a).unwrap();
+    let orders = wt.tabs.last().unwrap().id;
+    assert_eq!(wt.groups().len(), 1, "never splits");
+    assert_eq!(wt.groups()[0].tabs, vec![agent, orders]);
+    assert_eq!(shown(&ws, &a), vec![agent], "terminal stays on top");
+    assert_eq!(ws.worktree(&a).unwrap().active_tab, Some(agent));
+}
+
+#[test]
+fn agent_opened_tab_shows_in_the_nearest_non_agent_group_without_focus() {
+    use manta_app::state::SplitSide;
+    let a = db("a");
+    let mut ws = WorkspaceState::default();
+    let wt = ws.worktree_mut(&a);
+    let users = wt.open_object("users".into());
+    let agent = wt.open_tab(agent_tab("s1"));
+    let g = wt.group_of(users).unwrap();
+    wt.split_tab(agent, g, SplitSide::Right);
+    assert_eq!(wt.active_tab, Some(agent));
+
+    ws.apply_ui_event(result_event(&a));
+    let wt = ws.worktree(&a).unwrap();
+    let result = wt.tabs.last().unwrap().id;
+    assert_eq!(wt.groups()[0].tabs, vec![users, result]);
+    assert_eq!(shown(&ws, &a), vec![result, agent]);
+    assert_eq!(
+        ws.worktree(&a).unwrap().active_tab,
+        Some(agent),
+        "focus stays"
+    );
+}
+
+/// Review Focus 5: re-opening a table that sits behind the agent's terminal changes nothing.
+#[test]
+fn agent_reopening_a_table_behind_its_terminal_changes_nothing() {
+    let a = db("a");
+    let mut ws = WorkspaceState::default();
+    let wt = ws.worktree_mut(&a);
+    wt.open_object("orders".into());
+    let agent = wt.open_tab(agent_tab("s1"));
+    let before = ws.worktree(&a).unwrap().clone();
+    ws.apply_ui_event(open_object_event(&a, "orders"));
+    let wt = ws.worktree(&a).unwrap();
+    assert_eq!(wt, &before);
+    assert_eq!(wt.shown_tabs(), vec![agent]);
+}
+
+#[test]
+fn agent_opened_tab_in_the_focused_group_takes_focus() {
+    let a = db("a");
+    let mut ws = WorkspaceState::default();
+    ws.worktree_mut(&a).open_tab(TabKind::Query {
+        draft: String::new(),
+        saved: None,
+    });
+    ws.apply_ui_event(result_event(&a));
+    let wt = ws.worktree(&a).unwrap();
+    let result = wt.tabs.last().unwrap().id;
+    assert_eq!(wt.shown_tabs(), vec![result]);
+    assert_eq!(wt.active_tab, Some(result));
 }
 
 #[test]
