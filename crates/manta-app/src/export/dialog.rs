@@ -113,11 +113,19 @@ impl ExportDialogModel {
             ExportOrigin::Table { qualified, .. } => qualified.clone(),
             ExportOrigin::Query { .. } => String::new(),
         };
+        // An untruncated result is all in memory: write it as shown, without running the
+        // query again.
+        let rows = match &origin {
+            ExportOrigin::Query {
+                truncated: false, ..
+            } => RowsChoice::Loaded,
+            _ => RowsChoice::All,
+        };
         Self {
             origin,
             engine,
             settings,
-            rows: RowsChoice::All,
+            rows,
             sql_table,
         }
     }
@@ -618,5 +626,15 @@ mod tests {
         // No Rows choice was made on an untruncated result: the new one starts at All.
         let r = ExportDialogModel::retry_from(&model(query(false)), query(true));
         assert_eq!(r.rows, RowsChoice::All);
+    }
+    #[test]
+    fn untruncated_query_writes_the_rows_shown() {
+        let m = model(query(false));
+        assert!(m.rows_section().is_none());
+        assert_eq!(m.rows, RowsChoice::Loaded);
+        // Nothing to run again: the file holds exactly what the user saw.
+        assert_eq!(m.source(), None);
+        assert_eq!(model(query(true)).rows, RowsChoice::All);
+        assert_eq!(model(table(None, None, None)).rows, RowsChoice::All);
     }
 }
