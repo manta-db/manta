@@ -1,0 +1,150 @@
+use manta_app::connection_dialog::{
+    FormTab, Picker, ResultTone, TabMarker, TestResult, TestState, first_error_tab, tab_marker,
+    tabs_for, test_result,
+};
+use manta_app::form::{ConnectionForm, Field, FieldError, FormKind};
+use manta_core::MantaError;
+use manta_core::connection::{AccessMode, EngineKind};
+use manta_drivers::manager::TestOutcome;
+
+fn error(field: Field) -> FieldError {
+    FieldError {
+        field,
+        message: "x".into(),
+    }
+}
+
+#[test]
+fn typing_makes_first_match_current() {
+    let mut p = Picker::default();
+    p.set_query("pg");
+    assert_eq!(p.current(), Some(EngineKind::Postgres));
+    p.set_query("zzz");
+    assert_eq!(p.current(), None);
+    p.select(EngineKind::MySql);
+    p.set_query("");
+    assert_eq!(p.current(), Some(EngineKind::MySql));
+}
+
+#[test]
+fn step_clamps_in_list_order() {
+    let mut p = Picker::default();
+    p.step(1);
+    assert_eq!(p.current(), Some(EngineKind::Sqlite));
+    p.step(-1);
+    assert_eq!(p.current(), Some(EngineKind::Sqlite));
+    p.step(1);
+    p.step(1);
+    p.step(1);
+    assert_eq!(p.current(), Some(EngineKind::MariaDb));
+    p.step(1);
+    assert_eq!(p.current(), Some(EngineKind::MariaDb));
+}
+
+#[test]
+fn step_from_nothing_backwards_picks_last() {
+    let mut p = Picker::default();
+    p.step(-1);
+    assert_eq!(p.current(), Some(EngineKind::MariaDb));
+}
+
+#[test]
+fn no_headings_with_one_category() {
+    assert!(!Picker::default().show_headings());
+}
+
+#[test]
+fn tabs_per_kind() {
+    assert_eq!(
+        tabs_for(FormKind::Server),
+        [
+            FormTab::General,
+            FormTab::Ssh,
+            FormTab::Tls,
+            FormTab::Safety
+        ]
+    );
+    assert_eq!(
+        tabs_for(FormKind::File),
+        [FormTab::General, FormTab::Safety]
+    );
+}
+
+#[test]
+fn error_marker_beats_on() {
+    let mut form = ConnectionForm::new(EngineKind::Postgres);
+    form.ssh_enabled = true;
+    assert_eq!(
+        tab_marker(&form, &[error(Field::SshHost)], FormTab::Ssh),
+        TabMarker::Error
+    );
+    assert_eq!(tab_marker(&form, &[], FormTab::Ssh), TabMarker::On);
+    assert_eq!(tab_marker(&form, &[], FormTab::Tls), TabMarker::None);
+    assert_eq!(tab_marker(&form, &[], FormTab::Safety), TabMarker::None);
+    form.access_mode = AccessMode::ReadOnly;
+    assert_eq!(tab_marker(&form, &[], FormTab::Safety), TabMarker::On);
+    assert_eq!(tab_marker(&form, &[], FormTab::General), TabMarker::None);
+}
+
+#[test]
+fn first_error_tab_follows_tab_order() {
+    assert_eq!(
+        first_error_tab(
+            FormKind::Server,
+            &[error(Field::TlsClientKey), error(Field::Name)]
+        ),
+        Some(FormTab::General)
+    );
+    assert_eq!(
+        first_error_tab(FormKind::Server, &[error(Field::TlsClientKey)]),
+        Some(FormTab::Tls)
+    );
+    assert_eq!(first_error_tab(FormKind::Server, &[]), None);
+}
+
+#[test]
+fn stale_test_result_is_dropped() {
+    let mut s = TestState::default();
+    let a = s.start();
+    let b = s.start();
+    assert!(s.running());
+    assert!(!s.finish(a));
+    assert!(s.running());
+    assert!(s.finish(b));
+    assert!(!s.running());
+}
+
+#[test]
+fn edit_invalidates_running_test() {
+    let mut s = TestState::default();
+    let a = s.start();
+    s.invalidate();
+    assert!(!s.finish(a));
+    assert!(!s.running());
+}
+
+#[test]
+fn test_result_texts() {
+    assert_eq!(
+        test_result(&Ok(TestOutcome::Connected { elapsed_ms: 38 })),
+        TestResult::Line(ResultTone::Success, "✓ Connected · 38 ms".into())
+    );
+    assert_eq!(
+        test_result(&Ok(TestOutcome::FileMissing)),
+        TestResult::Line(
+            ResultTone::Warning,
+            "File not found — it will be created when you first connect".into()
+        )
+    );
+    assert_eq!(
+        test_result(&Err(MantaError::Connection("refused\nmore".into()))),
+        TestResult::Line(ResultTone::Danger, "connection error: refused".into())
+    );
+    let host_key = test_result(&Err(MantaError::SshHostKeyUnknown {
+        host: "h".into(),
+        port: 22,
+        fingerprint: "SHA256:x".into(),
+        public_key_openssh: "ssh-ed25519 AAAA".into(),
+    }));
+    assert!(matches!(host_key, TestResult::HostKey { port: 22, .. }));
+}

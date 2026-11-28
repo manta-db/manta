@@ -1,0 +1,231 @@
+//! GPUI-free state of the connection dialog: the engine picker (step 1), the form's tabs
+//! and their markers (step 2), and the Test connection runs.
+
+use manta_core::MantaError;
+use manta_core::connection::{AccessMode, EngineKind};
+use manta_drivers::manager::TestOutcome;
+
+use crate::form::{ConnectionForm, EngineProfile, Field, FieldError, FormKind, filter_profiles};
+
+/// Step 1: the search text and the current tile (typing, arrows and clicks all move it).
+#[derive(Debug, Default)]
+pub struct Picker {
+    query: String,
+    current: Option<EngineKind>,
+}
+
+impl Picker {
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    pub fn current(&self) -> Option<EngineKind> {
+        self.current
+    }
+
+    /// The tiles shown for the current search, in display order.
+    pub fn visible(&self) -> Vec<&'static EngineProfile> {
+        filter_profiles(&self.query)
+    }
+
+    /// A non-blank search makes its first match current (none when nothing matches); a
+    /// blank one keeps the current tile.
+    pub fn set_query(&mut self, query: &str) {
+        self.query = query.to_string();
+        if !query.trim().is_empty() {
+            self.current = self.visible().first().map(|p| p.engine);
+        }
+    }
+
+    pub fn select(&mut self, engine: EngineKind) {
+        self.current = Some(engine);
+    }
+
+    /// Moves the current tile by `delta` in display order, stopping at the ends. With no
+    /// current tile, forward picks the first and backward the last.
+    pub fn step(&mut self, delta: isize) {
+        let visible = self.visible();
+        let Some(last) = visible.len().checked_sub(1) else {
+            return;
+        };
+        let index = match self
+            .current
+            .and_then(|c| visible.iter().position(|p| p.engine == c))
+        {
+            Some(i) => i.saturating_add_signed(delta).min(last),
+            None if delta < 0 => last,
+            None => 0,
+        };
+        self.current = Some(visible[index].engine);
+    }
+
+    /// Category headings are only worth showing when the tiles span several categories.
+    pub fn show_headings(&self) -> bool {
+        let visible = self.visible();
+        visible
+            .first()
+            .is_some_and(|first| visible.iter().any(|p| p.category != first.category))
+    }
+}
+
+/// A tab of the step 2 form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormTab {
+    General,
+    Ssh,
+    Tls,
+    Safety,
+}
+
+impl FormTab {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Ssh => "SSH",
+            Self::Tls => "TLS",
+            Self::Safety => "Safety",
+        }
+    }
+}
+
+/// The tabs of a form kind, in order.
+pub fn tabs_for(kind: FormKind) -> &'static [FormTab] {
+    match kind {
+        FormKind::Server => &[
+            FormTab::General,
+            FormTab::Ssh,
+            FormTab::Tls,
+            FormTab::Safety,
+        ],
+        FormKind::File => &[FormTab::General, FormTab::Safety],
+    }
+}
+
+/// The tab a field lives on.
+pub fn field_tab(field: Field) -> FormTab {
+    match field {
+        Field::Name | Field::Host | Field::Port | Field::FilePath => FormTab::General,
+        Field::SshHost | Field::SshPort | Field::SshUsername | Field::SshKeyPath => FormTab::Ssh,
+        Field::TlsClientCert | Field::TlsClientKey => FormTab::Tls,
+    }
+}
+
+/// The dot on a tab: its feature is on, or one of its fields has an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabMarker {
+    None,
+    On,
+    Error,
+}
+
+pub fn tab_marker(form: &ConnectionForm, errors: &[FieldError], tab: FormTab) -> TabMarker {
+    if errors.iter().any(|e| field_tab(e.field) == tab) {
+        return TabMarker::Error;
+    }
+    let on = match tab {
+        FormTab::General => false,
+        FormTab::Ssh => form.ssh_enabled,
+        FormTab::Tls => form.tls_enabled,
+        FormTab::Safety => {
+            form.access_mode != AccessMode::ApprovalRequired || form.project_repo_path.is_some()
+        }
+    };
+    if on { TabMarker::On } else { TabMarker::None }
+}
+
+/// The first tab (in tab order) holding an error.
+pub fn first_error_tab(kind: FormKind, errors: &[FieldError]) -> Option<FormTab> {
+    tabs_for(kind)
+        .iter()
+        .copied()
+        .find(|&tab| errors.iter().any(|e| field_tab(e.field) == tab))
+}
+
+/// Which Test run may still show its result: starting a run or editing the form makes every
+/// earlier run stale.
+#[derive(Debug, Default)]
+pub struct TestState {
+    seq: u64,
+    running: bool,
+}
+
+impl TestState {
+    /// Starts a run; pass the returned number to [`Self::finish`].
+    pub fn start(&mut self) -> u64 {
+        self.seq += 1;
+        self.running = true;
+        self.seq
+    }
+
+    /// The form changed: a running test's result no longer applies.
+    pub fn invalidate(&mut self) {
+        self.seq += 1;
+        self.running = false;
+    }
+
+    pub fn accepts(&self, seq: u64) -> bool {
+        self.running && seq == self.seq
+    }
+
+    pub fn running(&self) -> bool {
+        self.running
+    }
+
+    /// Run `seq` ended; true when its result should be shown.
+    pub fn finish(&mut self, seq: u64) -> bool {
+        let accepted = self.accepts(seq);
+        if accepted {
+            self.running = false;
+        }
+        accepted
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultTone {
+    Success,
+    Warning,
+    Danger,
+}
+
+/// What the footer shows after a test.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TestResult {
+    Line(ResultTone, String),
+    /// The SSH server's key is not trusted yet: offer Trust & retry.
+    HostKey {
+        host: String,
+        port: u16,
+        fingerprint: String,
+        public_key_openssh: String,
+    },
+}
+
+pub fn test_result(result: &manta_core::Result<TestOutcome>) -> TestResult {
+    match result {
+        Ok(TestOutcome::Connected { elapsed_ms }) => TestResult::Line(
+            ResultTone::Success,
+            format!("✓ Connected · {elapsed_ms} ms"),
+        ),
+        Ok(TestOutcome::FileMissing) => TestResult::Line(
+            ResultTone::Warning,
+            "File not found — it will be created when you first connect".into(),
+        ),
+        Err(MantaError::SshHostKeyUnknown {
+            host,
+            port,
+            fingerprint,
+            public_key_openssh,
+        }) => TestResult::HostKey {
+            host: host.clone(),
+            port: *port,
+            fingerprint: fingerprint.clone(),
+            public_key_openssh: public_key_openssh.clone(),
+        },
+        Err(e) => {
+            let text = e.to_string();
+            let first = text.lines().next().unwrap_or_default().to_string();
+            TestResult::Line(ResultTone::Danger, first)
+        }
+    }
+}
