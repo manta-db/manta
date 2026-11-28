@@ -188,7 +188,8 @@ pub enum ResultTone {
     Danger,
 }
 
-/// What the footer shows after a test.
+/// What the footer shows after a test. A line's text is whole: the footer shows its first
+/// line and the full text on hover.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TestResult {
     Line(ResultTone, String),
@@ -222,10 +223,6 @@ pub fn test_result(result: &manta_core::Result<TestOutcome>) -> TestResult {
             fingerprint: fingerprint.clone(),
             public_key_openssh: public_key_openssh.clone(),
         },
-        Err(e) => {
-            let text = e.to_string();
-            let first = text.lines().next().unwrap_or_default().to_string();
-            TestResult::Line(ResultTone::Danger, first)
-        }
+        Err(e) => TestResult::Line(ResultTone::Danger, e.to_string()),
     }
 }

@@ -138,7 +138,7 @@ fn test_result_texts() {
     );
     assert_eq!(
         test_result(&Err(MantaError::Connection("refused\nmore".into()))),
-        TestResult::Line(ResultTone::Danger, "connection error: refused".into())
+        TestResult::Line(ResultTone::Danger, "connection error: refused\nmore".into())
     );
     let host_key = test_result(&Err(MantaError::SshHostKeyUnknown {
         host: "h".into(),

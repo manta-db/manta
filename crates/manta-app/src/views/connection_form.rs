@@ -485,24 +485,29 @@ impl ConnectionFormView {
             let outcome = match prepare.await {
                 Ok(Ok((cfg, secrets))) => {
                     let run = runtime.spawn(async move { manager.test(cfg, secrets).await });
-                    Ok(run.await.unwrap_or_else(|e| {
+                    Ok(test_result(&run.await.unwrap_or_else(|e| {
                         Err(manta_core::MantaError::Connection(format!(
                             "test task failed: {e}"
                         )))
-                    }))
+                    })))
                 }
                 Ok(Err(Ok(errors))) => Err(errors),
-                Ok(Err(Err(e))) => Ok(Err(e)),
-                Err(e) => Ok(Err(manta_core::MantaError::Connection(format!(
-                    "test task failed: {e}"
-                )))),
+                // Not the error itself: it could quote a stored value.
+                Ok(Err(Err(_))) => Ok(TestResult::Line(
+                    ResultTone::Danger,
+                    "Could not read the stored secrets.".into(),
+                )),
+                Err(e) => Ok(TestResult::Line(
+                    ResultTone::Danger,
+                    format!("test task failed: {e}"),
+                )),
             };
             this.update(cx, |view, cx| {
                 if !view.test.finish(seq) {
                     return;
                 }
                 match outcome {
-                    Ok(result) => view.test_result = Some(test_result(&result)),
+                    Ok(result) => view.test_result = Some(result),
                     Err(errors) => view.show_errors(errors),
                 }
                 cx.notify();
@@ -1244,11 +1249,8 @@ impl ConnectionFormView {
                         .min_w_0()
                         .truncate()
                         .text_color(rgb(color))
-                        .tooltip({
-                            let text = text.clone();
-                            move |window, cx| Tooltip::new(text.clone()).build(window, cx)
-                        })
-                        .child(text),
+                        .child(text.lines().next().unwrap_or_default().to_string())
+                        .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx)),
                 )
             }
             Some(TestResult::HostKey {
