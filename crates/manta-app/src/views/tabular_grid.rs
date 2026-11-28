@@ -194,9 +194,15 @@ impl TableView {
         self.export.running()
     }
 
-    /// Whether the Export button is enabled: Data mode, a page loaded, no export running.
+    /// Whether the Export button is enabled: Data mode, a current page, no export running.
     pub fn can_export(&self) -> bool {
-        self.mode == Mode::Data && self.page.is_some() && !self.exporting()
+        self.mode == Mode::Data && self.page_is_current() && !self.exporting()
+    }
+
+    /// A page is loaded and matches the filter, sort and offset in use: no fetch is in flight
+    /// and the last one did not fail.
+    fn page_is_current(&self) -> bool {
+        self.page.is_some() && !self.loading && self.page_error.is_none()
     }
 
     /// Opens the Export dialog for the shown page's filter and sort.
@@ -208,6 +214,9 @@ impl TableView {
     /// What the Export dialog exports: the applied filter and sort, the shown page, and the
     /// loaded structure (for CREATE TABLE).
     fn export_source(&self) -> Option<ExportSource> {
+        if !self.page_is_current() {
+            return None;
+        }
         let page = self.page.as_ref()?;
         let (_, name) = split_object_ref(self.engine, &self.object);
         let origin = ExportOrigin::Table {
