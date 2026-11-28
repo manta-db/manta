@@ -4,9 +4,16 @@
 use std::fmt;
 
 use manta_core::connection::EngineKind;
-use percent_encoding::percent_decode_str;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
-use crate::form::ConnectionForm;
+use crate::form::{ConnectionForm, FormKind, engine_label, form_kind};
+
+/// What a database name keeps unescaped in a URL path (RFC 3986 unreserved).
+const PATH_KEEP: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 
 /// The parts a URL gave. Deliberately not `Debug`: it can hold a password.
 #[derive(Clone)]
@@ -29,6 +36,8 @@ pub enum UrlError {
     Unsupported(String),
     MissingPath,
     BadPort,
+    /// A URL for another engine than the form's.
+    WrongEngine(EngineKind),
 }
 
 impl fmt::Display for UrlError {
@@ -44,6 +53,12 @@ impl fmt::Display for UrlError {
             ),
             Self::MissingPath => f.write_str("The SQLite URL has no file path"),
             Self::BadPort => f.write_str("Port must be 1-65535"),
+            Self::WrongEngine(engine) => write!(
+                f,
+                "Not a {} URL ({}://…)",
+                engine_label(*engine),
+                url_scheme(*engine).unwrap_or("?")
+            ),
         }
     }
 }
@@ -115,6 +130,60 @@ pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
         file_path: None,
         tls,
     })
+}
+
+/// The scheme a URL for `engine` is written with (servers with a driver only).
+fn url_scheme(engine: EngineKind) -> Option<&'static str> {
+    match engine {
+        EngineKind::Postgres => Some("postgresql"),
+        EngineKind::MySql => Some("mysql"),
+        EngineKind::MariaDb => Some("mariadb"),
+        _ => None,
+    }
+}
+
+/// The URL of the form's server fields (`postgresql://host:port/db`), without username or
+/// password. None for file engines or while Host is blank.
+pub fn connection_url(form: &ConnectionForm) -> Option<String> {
+    if form_kind(form.engine) != FormKind::Server {
+        return None;
+    }
+    let scheme = url_scheme(form.engine)?;
+    let host = form.host.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let mut url = if host.contains(':') {
+        format!("{scheme}://[{host}]")
+    } else {
+        format!("{scheme}://{host}")
+    };
+    let port = form.port.trim();
+    if !port.is_empty() {
+        url.push(':');
+        url.push_str(port);
+    }
+    let database = form.database.trim();
+    if !database.is_empty() {
+        url.push('/');
+        url.extend(utf8_percent_encode(database, PATH_KEEP));
+    }
+    Some(url)
+}
+
+/// Parses `text` as a URL for the form's `engine`. MySQL and MariaDB accept each other's
+/// scheme; the fill then carries `engine`.
+pub fn parse_for_engine(text: &str, engine: EngineKind) -> Result<UrlFill, UrlError> {
+    let mut fill = parse_connection_url(text)?;
+    let family = |e: EngineKind| match e {
+        EngineKind::MariaDb => EngineKind::MySql,
+        e => e,
+    };
+    if family(fill.engine) != family(engine) {
+        return Err(UrlError::WrongEngine(engine));
+    }
+    fill.engine = engine;
+    Ok(fill)
 }
 
 /// `rest` is what follows `sqlite:` / `file:`: `///abs/path`, `//rel.db` or `rel.db`,

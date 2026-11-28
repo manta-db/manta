@@ -146,3 +146,76 @@ fn server_scheme_without_slashes_is_not_a_url() {
     assert_eq!(err("user:pass@host/db"), UrlError::NotAUrl);
     assert_eq!(err("postgres:h"), UrlError::NotAUrl);
 }
+
+mod build {
+    use manta_app::connection_url::{UrlError, connection_url, parse_for_engine};
+    use manta_app::form::ConnectionForm;
+    use manta_core::connection::EngineKind;
+
+    fn form(engine: EngineKind, host: &str, port: &str, db: &str) -> ConnectionForm {
+        let mut f = ConnectionForm::new(engine);
+        f.host = host.into();
+        f.port = port.into();
+        f.database = db.into();
+        f.username = "u".into();
+        f.password = "secret".into();
+        f
+    }
+
+    #[test]
+    fn builds_url_without_credentials() {
+        let f = form(EngineKind::Postgres, "db.internal", "5432", "analytics");
+        assert_eq!(
+            connection_url(&f).as_deref(),
+            Some("postgresql://db.internal:5432/analytics")
+        );
+        let f = form(EngineKind::MariaDb, "h", "", "");
+        assert_eq!(connection_url(&f).as_deref(), Some("mariadb://h"));
+    }
+
+    #[test]
+    fn ipv6_and_odd_database_names() {
+        let f = form(EngineKind::MySql, "::1", "3306", "my db/x");
+        assert_eq!(
+            connection_url(&f).as_deref(),
+            Some("mysql://[::1]:3306/my%20db%2Fx")
+        );
+    }
+
+    #[test]
+    fn no_url_without_host_or_for_files() {
+        assert_eq!(
+            connection_url(&form(EngineKind::Postgres, "  ", "5432", "x")),
+            None
+        );
+        let mut f = ConnectionForm::new(EngineKind::Sqlite);
+        f.file_path = "/x.db".into();
+        assert_eq!(connection_url(&f), None);
+    }
+
+    #[test]
+    fn built_url_parses_back() {
+        let f = form(EngineKind::Postgres, "::1", "6543", "my db");
+        let fill = parse_for_engine(&connection_url(&f).unwrap(), EngineKind::Postgres)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(fill.host.as_deref(), Some("::1"));
+        assert_eq!(fill.port, Some(6543));
+        assert_eq!(fill.database.as_deref(), Some("my db"));
+    }
+
+    #[test]
+    fn url_must_match_the_form_engine() {
+        let wrong = match parse_for_engine("mysql://h", EngineKind::Postgres) {
+            Ok(_) => panic!("accepted"),
+            Err(e) => e,
+        };
+        assert_eq!(wrong, UrlError::WrongEngine(EngineKind::Postgres));
+        assert_eq!(wrong.to_string(), "Not a PostgreSQL URL (postgresql://…)");
+        let fill =
+            parse_for_engine("mysql://h", EngineKind::MariaDb).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(fill.engine, EngineKind::MariaDb);
+        let fill = parse_for_engine("jdbc:mariadb://h", EngineKind::MySql)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(fill.engine, EngineKind::MySql);
+    }
+}

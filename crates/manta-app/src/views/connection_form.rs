@@ -18,9 +18,10 @@ use manta_app::connection_dialog::{
     FormTab, Picker, ResultTone, TabMarker, TestResult, TestState, first_error_tab, tab_marker,
     tabs_for, test_result,
 };
-use manta_app::connection_url::parse_connection_url;
+use manta_app::connection_url::{connection_url, parse_for_engine};
 use manta_app::form::{
-    ConnectionForm, Field, FieldError, FormKind, SshAuth, StoredSecrets, engine_label, form_kind,
+    ConnectionForm, Field, FieldError, FormKind, SshAuth, StoredSecrets, default_port,
+    engine_label, form_kind,
 };
 use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, composite, danger_button, engine_badge, env_dot, ghost_button, icon_button,
@@ -230,11 +231,12 @@ pub struct ConnectionFormView {
     pub(crate) picker: Picker,
     /// The engine picker's search field.
     pub(crate) search: Entity<InputState>,
-    /// "Paste a connection URL…" was clicked: its field shows in the picker footer.
-    pub(crate) url_open: bool,
-    pub(crate) url_input: Entity<InputState>,
-    /// Why the pasted URL was not used.
-    pub(crate) url_error: Option<String>,
+    /// General tab of a server engine: "Connect by URL" (else by Host).
+    connect_by_url: bool,
+    /// The URL field of "Connect by URL".
+    url_input: Entity<InputState>,
+    /// Why the URL field's text could not fill the form.
+    url_error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -375,7 +377,12 @@ impl ConnectionFormView {
             Step::Picker
         };
         // Any typed change makes a shown or running Test result stale.
-        let mut subscriptions = vec![search_sub];
+        let url_sub = cx.subscribe_in(&url_input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.url_changed(window, cx);
+            }
+        });
+        let mut subscriptions = vec![search_sub, url_sub];
         for input in inputs.all() {
             subscriptions.push(cx.subscribe_in(&input, window, |this, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -400,7 +407,7 @@ impl ConnectionFormView {
             tab: FormTab::General,
             picker: Picker::default(),
             search,
-            url_open: false,
+            connect_by_url: false,
             url_input,
             url_error: None,
             _subscriptions: subscriptions,
@@ -439,13 +446,6 @@ impl ConnectionFormView {
             return;
         };
         self.set_engine(engine, window, cx);
-        // A URL typed but not used stays behind no longer: it may hold a password.
-        if self.url_open {
-            self.url_input
-                .update(cx, |state, cx| state.set_value("", window, cx));
-            self.url_open = false;
-            self.url_error = None;
-        }
         self.step = Step::Form;
         self.tab = FormTab::General;
         self.inputs.name.focus_handle(cx).focus(window, cx);
@@ -464,7 +464,7 @@ impl ConnectionFormView {
     /// Test connection: validates like Save, then connects with the current values off the
     /// UI thread (edit mode: stored secrets merged with the edits) and shows the outcome.
     fn test_connection(&mut self, cx: &mut Context<Self>) {
-        if self.saving {
+        if self.saving || self.url_blocks() {
             return;
         }
         let form = self.collect(cx);
@@ -573,66 +573,72 @@ impl ConnectionFormView {
         self.errors = errors;
     }
 
-    /// "Paste a connection URL…": shows the URL field and focuses it.
-    pub(crate) fn open_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.url_open = true;
+    /// Connect by Host or by URL. Switching to URL fills the field from Host/Port/Database.
+    fn set_connect_by_url(&mut self, by_url: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if by_url == self.connect_by_url {
+            return;
+        }
+        self.connect_by_url = by_url;
         self.url_error = None;
-        self.url_input.focus_handle(cx).focus(window, cx);
+        if by_url {
+            let url = connection_url(&self.collect(cx)).unwrap_or_default();
+            self.url_input
+                .update(cx, |state, cx| state.set_value(url, window, cx));
+            self.url_input.focus_handle(cx).focus(window, cx);
+        }
         cx.notify();
     }
 
-    /// Enter in the picker: Use for the URL field when it has focus, else Next.
-    fn confirm_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.url_open && self.url_input.focus_handle(cx).is_focused(window) {
-            self.use_url(window, cx);
-        } else {
-            self.go_to_form(window, cx);
-        }
-    }
-
-    /// Use: fills the form from the pasted URL (keeping what was typed and not in it) and
-    /// goes to step 2. The field is emptied afterwards since it may hold a password.
-    pub(crate) fn use_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.step != Step::Picker {
+    /// The URL field changed (Connect by URL): fills Host/Port/Database, and Username and
+    /// Password when the URL has them, or shows why it cannot.
+    fn url_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.connect_by_url {
             return;
         }
         let text = self.url_input.read(cx).value().to_string();
-        let fill = match parse_connection_url(&text) {
-            Ok(fill) => fill,
+        if text.trim().is_empty() {
+            self.url_error = None;
+            cx.notify();
+            return;
+        }
+        match parse_for_engine(&text, self.model.engine) {
+            Ok(fill) => {
+                self.url_error = None;
+                let mut form = self.collect(cx);
+                form.apply_url(&fill);
+                // The URL is the whole server address: a part it leaves out is the default.
+                form.port = fill
+                    .port
+                    .or(default_port(self.model.engine))
+                    .map(|p| p.to_string())
+                    .unwrap_or_default();
+                form.database = fill.database.clone().unwrap_or_default();
+                self.load_inputs(&form, window, cx);
+                self.model.tls_enabled = form.tls_enabled;
+                self.input_changed(cx);
+            }
             Err(e) => {
                 self.url_error = Some(e.to_string());
                 cx.notify();
-                return;
             }
-        };
-        let mut form = self.collect(cx);
-        form.apply_url(&fill);
-        self.load_inputs(&form, window, cx);
-        self.model.engine = form.engine;
-        self.model.tls_enabled = form.tls_enabled;
-        self.errors.clear();
-        self.picker.select(fill.engine);
-        self.url_input
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.url_open = false;
-        self.url_error = None;
-        self.step = Step::Form;
-        self.tab = FormTab::General;
-        self.inputs.name.focus_handle(cx).focus(window, cx);
-        self.input_changed(cx);
+        }
+    }
+
+    /// Connect by URL with a URL that does not parse: Save and Test wait for it to be fixed
+    /// rather than use the fields' last good values.
+    fn url_blocks(&self) -> bool {
+        self.connect_by_url && self.url_error.is_some()
     }
 
     /// Writes the text fields a URL can fill from `form` into their inputs.
     fn load_inputs(&mut self, form: &ConnectionForm, window: &mut Window, cx: &mut Context<Self>) {
         let i = &self.inputs;
         for (input, value) in [
-            (&i.name, &form.name),
             (&i.host, &form.host),
             (&i.port, &form.port),
             (&i.username, &form.username),
             (&i.password, &form.password),
             (&i.database, &form.database),
-            (&i.file_path, &form.file_path),
         ] {
             if input.read(cx).value().as_ref() != value.as_str() {
                 let value = value.clone();
@@ -721,7 +727,7 @@ impl ConnectionFormView {
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
-        if self.saving {
+        if self.saving || self.url_blocks() {
             return;
         }
         let form = self.collect(cx);
@@ -836,13 +842,25 @@ impl ConnectionFormView {
         input: &Entity<InputState>,
         field: Option<Field>,
     ) -> Div {
+        self.field_with(p, label, input, field, false)
+    }
+
+    /// [`Self::field`], optionally disabled (filled from the URL).
+    fn field_with(
+        &self,
+        p: &Palette,
+        label: &'static str,
+        input: &Entity<InputState>,
+        field: Option<Field>,
+        disabled: bool,
+    ) -> Div {
         let error = field.and_then(|f| self.error(f));
         div()
             .flex()
             .flex_col()
             .gap_1()
             .child(field_label(label, p))
-            .child(Input::new(input).small())
+            .child(Input::new(input).small().disabled(disabled))
             .when_some(error, |d, msg| {
                 d.child(div().text_xs().text_color(rgb(p.danger)).child(msg))
             })
@@ -979,22 +997,79 @@ impl ConnectionFormView {
 
     fn render_server_section(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
+        let by_url = self.connect_by_url;
+        let preview = (!by_url)
+            .then(|| connection_url(&self.collect(cx)))
+            .flatten();
         tab_body()
             .child(self.render_name_row(cx))
             .child(
                 div()
                     .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(field_label("Connect by", p))
+                    .child(segmented(p).children([("Host", false), ("URL", true)].map(
+                        |(label, url)| {
+                            segment(
+                                SharedString::from(format!("connect-by-{label}")),
+                                by_url == url,
+                                p,
+                            )
+                            .text_sm()
+                            .child(label)
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, window, cx| {
+                                    this.set_connect_by_url(url, window, cx)
+                                },
+                            ))
+                        },
+                    ))),
+            )
+            .when(by_url, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(field_label("URL", p))
+                        .child(Input::new(&self.url_input).small())
+                        .when_some(self.url_error.clone(), |d, msg| {
+                            d.child(div().text_xs().text_color(rgb(p.danger)).child(msg))
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .flex()
                     .gap_2()
                     .child(
-                        self.field(p, "Host", &self.inputs.host, Some(Field::Host))
+                        self.field_with(p, "Host", &self.inputs.host, Some(Field::Host), by_url)
                             .flex_1()
                             .min_w_0(),
                     )
                     .child(
-                        self.field(p, "Port", &self.inputs.port, Some(Field::Port))
+                        self.field_with(p, "Port", &self.inputs.port, Some(Field::Port), by_url)
                             .w(px(96.)),
                     ),
             )
+            .child(self.field_with(p, "Database", &self.inputs.database, None, by_url))
+            .when_some(preview, |d, url| {
+                d.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .text_xs()
+                        .child(div().text_color(rgb(p.muted)).child("URL"))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(rgb(p.muted))
+                                .child(url),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -1010,7 +1085,6 @@ impl ConnectionFormView {
                             .min_w_0(),
                     ),
             )
-            .child(self.field(p, "Database", &self.inputs.database, None))
     }
 
     fn render_ssh_section(&self, cx: &mut Context<Self>) -> Div {
@@ -1462,7 +1536,7 @@ impl Render for ConnectionFormView {
                         cx.notify();
                     }))
                     .on_action(cx.listener(|this, _: &ConfirmSelection, window, cx| {
-                        this.confirm_picker(window, cx)
+                        this.go_to_form(window, cx)
                     }))
             })
             .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| this.cancel(cx)))
