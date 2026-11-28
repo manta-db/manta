@@ -8,14 +8,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_app::export::dialog::{ExportDialogModel, progress_label, size_label};
+use manta_app::export::dialog::{
+    ExportDialogModel, failure_text, progress_label, rows_word, size_label,
+};
 use manta_app::export::run::{ExportProgress, ExportSummary};
 use manta_app::ui::components::{ghost_button, icon_button};
 use manta_app::ui::theme_runtime::{mono_font, palette};
 
 const BAR_WIDTH: f32 = 180.;
+/// What the bar and the file name keep in a narrow pane.
+const MIN_BAR_WIDTH: f32 = 60.;
+const MIN_NAME_WIDTH: f32 = 48.;
 
 pub enum ExportState {
     Idle,
@@ -59,11 +65,12 @@ pub fn render_strip(
     };
     let p = palette(cx);
     let rows = progress.rows.load(Ordering::Relaxed);
+    // Shares of the bar, which narrows in a narrow pane.
     let fill = match total {
         // Determinate: the share written so far.
         Some(total) if *total > 0 => {
             let share = (rows as f32 / *total as f32).min(1.0);
-            div().h_full().w(px(BAR_WIDTH * share))
+            div().h_full().w(relative(share))
         }
         Some(_) => div().h_full().w_full(),
         // Indeterminate: a quarter-width segment sweeping across every 1.5 s.
@@ -72,13 +79,10 @@ pub fn render_strip(
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis());
             let phase = (ms % 1500) as f32 / 1500.;
-            let width = BAR_WIDTH / 4.;
-            div()
-                .h_full()
-                .w(px(width))
-                .ml(px((BAR_WIDTH - width) * phase))
+            div().h_full().w(relative(0.25)).ml(relative(0.75 * phase))
         }
     };
+    let name = file_name.clone();
     Some(
         div()
             .flex()
@@ -100,17 +104,25 @@ pub fn render_strip(
                     .child(Icon::new(IconName::Download).size_3p5())
                     .child(div().flex_none().child("Exporting"))
                     .child(
+                        // A long name keeps its start and extension; hover shows it whole.
                         div()
-                            .min_w_0()
-                            .truncate()
+                            .id("export-strip-file")
+                            .min_w(px(MIN_NAME_WIDTH))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_middle()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(file_name.clone()),
+                            .child(file_name.clone())
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(name.clone()).build(window, cx)
+                            }),
                     ),
             )
             .child(
                 div()
-                    .flex_none()
+                    .flex_shrink(1.)
                     .w(px(BAR_WIDTH))
+                    .min_w(px(MIN_BAR_WIDTH))
                     .h(px(5.))
                     .rounded(px(9.))
                     .overflow_hidden()
@@ -152,28 +164,33 @@ pub fn render_toast(state: &ExportState, actions: ToastActions, cx: &App) -> Opt
             IconName::CircleCheck,
             p.success,
             format!("Exported {}", rows_word(summary.rows)),
-            // A long path truncates; size and time stay visible.
-            Some(
+            // The path has a line of its own: a long one keeps its end (the file name), and
+            // hover shows it whole.
+            Some({
+                let path = tilde(&summary.path);
+                let tip = path.clone();
                 detail()
                     .flex()
+                    .flex_col()
                     .font_family(mono_font(cx))
-                    .child(div().min_w_0().truncate().child(tilde(&summary.path)))
-                    .child(div().flex_none().child(format!(
-                        " · {} · {:.1} s",
+                    .child(
+                        div()
+                            .id("export-toast-path")
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_start()
+                            .child(path)
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
+                    )
+                    .child(format!(
+                        "{} · {:.1} s",
                         size_label(summary.bytes),
                         summary.elapsed.as_secs_f64()
-                    ))),
-            ),
+                    ))
+            }),
         ),
         ExportState::Failed { rows, reason, .. } => {
-            let reason = reason.trim_end_matches('.');
-            let (title, text) = match rows {
-                Some(rows) => (
-                    format!("Export failed after {}", rows_word(*rows)),
-                    format!("{reason}. The partial file was removed."),
-                ),
-                None => ("Export failed".to_string(), format!("{reason}.")),
-            };
+            let (title, text) = failure_text(*rows, reason);
             (
                 IconName::CircleAlert,
                 p.danger,
@@ -254,15 +271,6 @@ pub fn render_toast(state: &ExportState, actions: ToastActions, cx: &App) -> Opt
                 )
             }),
     )
-}
-
-/// `1 row`, `48,213 rows`.
-fn rows_word(n: u64) -> String {
-    if n == 1 {
-        "1 row".into()
-    } else {
-        progress_label(n, None)
-    }
 }
 
 /// The path with the home folder shown as `~`.

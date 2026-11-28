@@ -56,6 +56,24 @@ fn text_pairs_meet_aa() {
 }
 
 #[test]
+fn export_choice_marks_meet_non_text_contrast() {
+    // The Export dialog's check boxes and radios sit on `popover`: their edge (`muted`
+    // off, `accent` / `accent_fill` on) needs 3:1 there (the kit's `border` edge has 1.2:1).
+    for (name, p) in [("dark", DARK), ("light", LIGHT)] {
+        for (mark, c) in [
+            ("muted", p.muted),
+            ("accent", p.accent),
+            ("accent_fill", p.accent_fill),
+        ] {
+            let r = contrast(c, p.popover);
+            assert!(r >= 3.0, "{name} {mark} mark on popover: {r}");
+        }
+        let r = contrast(p.on_accent, p.accent_fill);
+        assert!(r >= 3.0, "{name} check on accent_fill: {r}");
+    }
+}
+
+#[test]
 fn hover_differs_from_the_surfaces_it_lights() {
     // Connection rows sit on `sidebar` and inactive tabs on `tabbar`: hover must show there.
     for (name, p) in [("dark", DARK), ("light", LIGHT)] {

@@ -4,16 +4,20 @@
 //! acts on [`ExportDialogEvent`].
 //!
 //! Keyboard: focus starts on the Format control, Tab follows the visual order and stays in
-//! the dialog, Enter exports (except in the table-name field), Esc cancels.
+//! the dialog, Enter exports (except in the table-name field, and on Cancel it cancels), Esc
+//! cancels.
+
+use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::FocusTrapElement as _;
+use gpui_kit::base::{Checkbox, CheckboxState, FocusTrapElement as _, Radio};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
-use gpui_kit::component::radio::Radio;
-use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
-use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{
+    Disableable as _, Icon, Selectable as _, Sizable as _, ThemeStyled as _,
+};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use manta_app::export::dialog::{ExportDialogModel, ExportOrigin, RowsChoice, thousands};
 use manta_app::export::writer::preview;
@@ -50,6 +54,8 @@ pub struct ExportDialog {
     focus: FocusHandle,
     /// One per format button; the selected one takes focus when the dialog opens.
     format_focus: [FocusHandle; 3],
+    /// The Cancel button, where Enter cancels instead of exporting.
+    cancel_focus: FocusHandle,
     table_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
@@ -92,6 +98,7 @@ impl ExportDialog {
             structure,
             focus: cx.focus_handle(),
             format_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
+            cancel_focus: cx.focus_handle(),
             table_input,
             _subscriptions: subscriptions,
         }
@@ -161,14 +168,20 @@ impl ExportDialog {
             .border_color(rgb(p.border))
             .overflow_hidden()
             .children(choices.iter().enumerate().map(|(i, &(value, label))| {
+                let handle = focus.map(|f| f[i].clone());
                 Button::new((id, i))
                     .label(label)
                     .small()
                     .ghost()
                     .selected(value == current)
-                    .when_some(focus.map(|f| &f[i]), |b, handle| b.track_focus(handle))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.set_settings(|s| set(s, value), cx)
+                    .when_some(handle.clone(), |b, handle| b.track_focus(&handle))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.set_settings(|s| set(s, value), cx);
+                        // A format click takes focus, so it never stays on an option the
+                        // new format hides (where Enter and Esc would reach nothing).
+                        if let Some(handle) = &handle {
+                            handle.focus(window, cx);
+                        }
                     }))
             }))
     }
@@ -180,14 +193,13 @@ impl ExportDialog {
         checked: bool,
         set: fn(&mut ExportSettings, bool),
         cx: &mut Context<Self>,
-    ) -> Checkbox {
-        Checkbox::new(id)
-            .label(label)
-            .checked(checked)
-            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+    ) -> Choice {
+        Choice::new(id, false, checked, label).on_change(cx.listener(
+            move |this, checked: &bool, _, cx| {
                 let checked = *checked;
                 this.set_settings(|s| set(s, checked), cx)
-            }))
+            },
+        ))
     }
 
     fn render_rows(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
@@ -206,13 +218,18 @@ impl ExportDialog {
                                 .flex()
                                 .flex_col()
                                 .child(
-                                    Radio::new(("export-rows", i))
-                                        .label(label)
-                                        .checked(self.model.rows == choice)
-                                        .on_click(cx.listener(move |this, _: &bool, _, cx| {
+                                    Choice::new(
+                                        ("export-rows", i),
+                                        true,
+                                        self.model.rows == choice,
+                                        label,
+                                    )
+                                    .on_change(cx.listener(
+                                        move |this, _: &bool, _, cx| {
                                             this.model.rows = choice;
                                             cx.notify();
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .when_some(hint, |d, hint| {
                                     d.child(
@@ -316,6 +333,10 @@ impl ExportDialog {
                         .child(Input::new(&self.table_input).small()),
                     p,
                 ))
+                // Why Export… is off, where the keyboard user is.
+                .when_some(self.model.can_export().err(), |d, reason| {
+                    d.child(div().text_xs().text_color(rgb(p.muted)).child(reason))
+                })
                 .child(option_row(
                     "Rows per INSERT",
                     self.segmented(
@@ -444,6 +465,8 @@ impl Render for ExportDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         let can_export = self.model.can_export();
+        let title = SharedString::from(self.model.title());
+        let subtitle = SharedString::from(self.subtitle.clone());
         let format = self.segmented(
             "export-format",
             &FORMATS,
@@ -473,14 +496,18 @@ impl Render for ExportDialog {
         swallow_app_shortcuts(div().id("export-dialog"))
             .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| this.cancel(cx)))
             .on_action(cx.listener(|this, _: &Escape, _, cx| this.cancel(cx)))
-            // Enter exports from any control but the table-name field, before a focused
-            // button or checkbox would take it.
+            // Enter exports from any control but the table-name field (which keeps it) and
+            // Cancel (where it cancels), before a focused button or checkbox would take it.
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let ks = &event.keystroke;
                 let in_table_input = this.table_input.focus_handle(cx).is_focused(window);
                 if ks.key == "enter" && !ks.modifiers.modified() && !in_table_input {
                     cx.stop_propagation();
-                    this.confirm(cx);
+                    if this.cancel_focus.is_focused(window) {
+                        this.cancel(cx);
+                    } else {
+                        this.confirm(cx);
+                    }
                 }
             }))
             .w(px(WIDTH))
@@ -501,19 +528,28 @@ impl Render for ExportDialog {
                     .pb(px(10.))
                     .border_b_1()
                     .border_color(rgb(p.border))
+                    // A long name truncates; hover shows it whole.
                     .child(
                         div()
+                            .id("export-dialog-title")
                             .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
                             .truncate()
-                            .child(self.model.title()),
+                            .child(title.clone())
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(title.clone()).build(window, cx)
+                            }),
                     )
                     .child(
                         div()
+                            .id("export-dialog-subtitle")
                             .text_xs()
                             .text_color(rgb(p.muted))
                             .truncate()
-                            .child(self.subtitle.clone()),
+                            .child(subtitle.clone())
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(subtitle.clone()).build(window, cx)
+                            }),
                     ),
             )
             .child(
@@ -555,6 +591,7 @@ impl Render for ExportDialog {
                     )
                     .child(
                         ghost_button("export-dialog-cancel", "Cancel", None)
+                            .track_focus(&self.cancel_focus)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
                     )
                     .child(
@@ -565,6 +602,131 @@ impl Render for ExportDialog {
                     ),
             )
             .focus_trap("export-dialog-trap", &self.focus)
+    }
+}
+
+type ChangeHandler = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
+
+/// A check box or radio choice as the mockup draws it: a 14 px mark with a muted edge, the
+/// accent when on. (The kit's Checkbox and Radio edge theirs in the theme's `input` colour,
+/// `border`, about 1.2:1 on the popover.) Keyboard, focus and accessibility come from the
+/// kit's unstyled primitives.
+#[derive(IntoElement)]
+struct Choice {
+    id: ElementId,
+    radio: bool,
+    on: bool,
+    disabled: bool,
+    label: SharedString,
+    on_change: Option<ChangeHandler>,
+}
+
+impl Choice {
+    fn new(
+        id: impl Into<ElementId>,
+        radio: bool,
+        on: bool,
+        label: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            radio,
+            on,
+            disabled: false,
+            label: label.into(),
+            on_change: None,
+        }
+    }
+
+    fn on_change(mut self, handler: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self {
+        self.on_change = Some(Rc::new(handler));
+        self
+    }
+
+    fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// The mark, the label and the focus ring, on either primitive.
+    fn dress<E: Styled + ParentElement + InteractiveElement + FluentBuilder>(
+        &self,
+        element: E,
+        focused: bool,
+        window: &Window,
+        cx: &App,
+    ) -> E {
+        let p = palette(cx);
+        let mark = div()
+            .flex_none()
+            .size(px(14.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .border(px(1.5));
+        let mark = match (self.radio, self.on) {
+            (true, on) => mark
+                .rounded_full()
+                .border_color(rgb(if on { p.accent } else { p.muted }))
+                .when(on, |m| {
+                    m.child(div().size(px(7.)).rounded_full().bg(rgb(p.accent)))
+                }),
+            (false, true) => mark
+                .rounded(px(3.))
+                .border_color(rgb(p.accent_fill))
+                .bg(rgb(p.accent_fill))
+                .child(
+                    Icon::new(IconName::Check)
+                        .size(px(10.))
+                        .text_color(rgb(p.on_accent)),
+                ),
+            (false, false) => mark.rounded(px(3.)).border_color(rgb(p.muted)),
+        };
+        element
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded(px(4.))
+            .when(focused, |e| e.focus_ring_style(window, cx))
+            .when(self.disabled, |e| e.opacity(0.5))
+            .child(mark)
+            .child(self.label.clone())
+            // A press does not move focus, as with the kit's own controls.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+    }
+}
+
+impl RenderOnce for Choice {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focus = window
+            .use_keyed_state(self.id.clone(), cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        let focused = focus.is_focused(window);
+        let on_change = self.on_change.clone();
+        if self.radio {
+            let radio = Radio::new(self.id.clone())
+                .checked(self.on)
+                .disabled(self.disabled)
+                .track_focus(&focus)
+                .accessibility_label(self.label.clone())
+                .when_some(on_change, |r, f| {
+                    r.on_change(move |_, _, window, cx| f(&true, window, cx))
+                });
+            self.dress(radio, focused, window, cx).into_any_element()
+        } else {
+            let check = Checkbox::new(self.id.clone())
+                .checked(self.on)
+                .disabled(self.disabled)
+                .track_focus(&focus)
+                .accessibility_label(self.label.clone())
+                .when_some(on_change, |c, f| {
+                    c.on_change(move |state, _, window, cx| {
+                        f(&(state == CheckboxState::Checked), window, cx)
+                    })
+                });
+            self.dress(check, focused, window, cx).into_any_element()
+        }
     }
 }
 

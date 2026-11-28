@@ -71,10 +71,39 @@ pub fn progress_label(rows: u64, total: Option<u64>) -> String {
 
 /// File size for the toast: `900 B`, `6.2 MB`.
 pub fn size_label(bytes: u64) -> String {
-    const UNITS: [(u64, &str); 3] = [(1_000_000_000, "GB"), (1_000_000, "MB"), (1_000, "KB")];
-    match UNITS.iter().find(|(size, _)| bytes >= *size) {
-        Some((size, unit)) => format!("{:.1} {unit}", bytes as f64 / *size as f64),
-        None => format!("{bytes} B"),
+    if bytes < 1_000 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1_000.;
+    for unit in ["KB", "MB"] {
+        // From 999.95 the label would round to `1000.0`: say it in the next unit.
+        if value < 999.95 {
+            return format!("{value:.1} {unit}");
+        }
+        value /= 1_000.;
+    }
+    format!("{value:.1} GB")
+}
+
+/// `1 row`, `48,213 rows`.
+pub fn rows_word(n: u64) -> String {
+    if n == 1 {
+        "1 row".into()
+    } else {
+        progress_label(n, None)
+    }
+}
+
+/// Title and detail of the Failed toast. With no row written there is no count and no
+/// partial file worth mentioning.
+pub fn failure_text(rows: Option<u64>, reason: &str) -> (String, String) {
+    let reason = reason.trim_end_matches('.');
+    match rows {
+        Some(rows) if rows > 0 => (
+            format!("Export failed after {}", rows_word(rows)),
+            format!("{reason}. The partial file was removed."),
+        ),
+        _ => ("Export failed".to_string(), format!("{reason}.")),
     }
 }
 
@@ -488,6 +517,50 @@ mod tests {
     fn size_labels() {
         assert_eq!(size_label(6_200_000), "6.2 MB");
         assert_eq!(size_label(900), "900 B");
+    }
+
+    #[test]
+    fn size_label_moves_up_a_unit_instead_of_reading_1000() {
+        assert_eq!(size_label(999), "999 B");
+        assert_eq!(size_label(1_000), "1.0 KB");
+        assert_eq!(size_label(999_949), "999.9 KB");
+        assert_eq!(size_label(999_950), "1.0 MB");
+        assert_eq!(size_label(999_950_000), "1.0 GB");
+        assert_eq!(size_label(2_500_000_000), "2.5 GB");
+    }
+
+    #[test]
+    fn failure_copy() {
+        assert_eq!(
+            failure_text(Some(31_500), "No space left on device."),
+            (
+                "Export failed after 31,500 rows".to_string(),
+                "No space left on device. The partial file was removed.".to_string()
+            )
+        );
+        assert_eq!(
+            failure_text(Some(1), "boom").0,
+            "Export failed after 1 row".to_string()
+        );
+        // Nothing written: no row count and no partial file to speak of.
+        let nothing = (
+            "Export failed".to_string(),
+            "Permission denied (os error 13).".to_string(),
+        );
+        assert_eq!(
+            failure_text(Some(0), "Permission denied (os error 13)"),
+            nothing
+        );
+        assert_eq!(
+            failure_text(None, "Permission denied (os error 13)"),
+            nothing
+        );
+    }
+
+    #[test]
+    fn rows_words() {
+        assert_eq!(rows_word(1), "1 row");
+        assert_eq!(rows_word(48_213), "48,213 rows");
     }
 
     #[test]

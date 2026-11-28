@@ -1081,7 +1081,25 @@ impl Render for TableView {
         let p = palette(cx);
         let body = match self.mode {
             Mode::Data => self.render_data(cx).into_any_element(),
-            Mode::Structure => self.render_structure(cx),
+            // A running export's strip and its toast stay in reach here too.
+            Mode::Structure => {
+                let toast = self.export.render_toast(cx);
+                let strip = self.export.render_strip(cx);
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .relative()
+                            .child(self.render_structure(cx))
+                            .children(toast),
+                    )
+                    .children(strip)
+                    .into_any_element()
+            }
         };
         div()
             .size_full()
