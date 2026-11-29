@@ -575,12 +575,14 @@ fn tab_menu(
     }
 }
 
-/// A pane's content area as a drop target: tracks the zone under the pointer and shows its
-/// preview while a tab is dragged over it.
+/// A pane's `content` as a drop target: tracks the zone under the pointer and shows its
+/// preview while a tab is dragged over it. The preview is the last child, so it paints over
+/// the content (grids and terminals have opaque backgrounds).
 fn pane_drop_area(
     shell: &Shell,
     key: &WorktreeKey,
     group: GroupId,
+    content: AnyElement,
     cx: &mut Context<Shell>,
 ) -> Div {
     let zone = match shell.tab_drag.as_ref().and_then(|d| d.target) {
@@ -619,6 +621,7 @@ fn pane_drop_area(
         .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
             this.drop_tab(dragged, group, window, cx);
         }))
+        .child(content)
         .when_some(zone, |d, zone| d.child(drop_overlay(zone, cx)))
 }
 
@@ -637,13 +640,10 @@ fn layout(
             .flex()
             .flex_col()
             .child(tab_strip(shell, key, worktree, group, cx))
-            .child(pane_drop_area(shell, key, group.id, cx).child(pane(
-                shell,
-                key,
-                worktree,
-                group.active,
-                cx,
-            )))
+            .child({
+                let content = pane(shell, key, worktree, group.active, cx);
+                pane_drop_area(shell, key, group.id, content, cx)
+            })
             .into_any_element(),
         SplitNode::Split {
             axis,
