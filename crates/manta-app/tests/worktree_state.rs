@@ -794,3 +794,158 @@ fn repeated_splits_never_shrink_a_pane_below_the_minimum() {
         assert_ne!(sizes_of(&wt.split_root), before, "divider {i} is stuck");
     }
 }
+
+#[test]
+fn open_new_table_and_replace_tab_with_table_preserves_id_group_and_position() {
+    let mut wt = WorktreeState::default();
+    let users = wt.open_tab(table("users"));
+    let new_tbl = wt.open_new_table(Some("public".into()));
+    let logs = wt.open_tab(table("logs"));
+    let orders = wt.open_tab(table("orders"));
+
+    let new_tab = wt.tabs.iter().find(|t| t.id == new_tbl).unwrap();
+    assert_eq!(new_tab.title, "New Table");
+    assert_eq!(
+        new_tab.kind,
+        TabKind::NewTable {
+            schema: Some("public".into()),
+        }
+    );
+
+    let left = wt.group_of(users).unwrap();
+    assert!(wt.split_tab(orders, left, SplitSide::Right));
+    wt.activate_tab(new_tbl);
+    assert_eq!(
+        group_tabs(&wt),
+        vec![vec![users, new_tbl, logs], vec![orders]]
+    );
+
+    assert!(wt.replace_tab_with_table(new_tbl, "public.invoices".into()));
+    let replaced = wt.tabs.iter().find(|t| t.id == new_tbl).unwrap();
+    assert_eq!(replaced.title, "public.invoices");
+    assert_eq!(
+        replaced.kind,
+        TabKind::Table {
+            object: "public.invoices".into(),
+            jump: None,
+        }
+    );
+    assert_eq!(
+        group_tabs(&wt),
+        vec![vec![users, new_tbl, logs], vec![orders]]
+    );
+    assert_eq!(wt.group_of(new_tbl), Some(left));
+    assert_eq!(wt.active_tab, Some(new_tbl));
+    assert_layout_valid(&wt);
+
+    // Non-NewTable and unknown TabIds are untouched.
+    let snapshot = wt.clone();
+    assert!(!wt.replace_tab_with_table(users, "other".into()));
+    assert!(!wt.replace_tab_with_table(TabId(999), "other".into()));
+    assert_eq!(wt, snapshot);
+
+    // Schema None also opens as "New Table".
+    let bare = wt.open_new_table(None);
+    let bare_tab = wt.tabs.iter().find(|t| t.id == bare).unwrap();
+    assert_eq!(bare_tab.title, "New Table");
+    assert_eq!(bare_tab.kind, TabKind::NewTable { schema: None });
+}
+
+/// Review Focus #5: renaming an object updates plain Table, jump Table, and Schema tabs,
+/// leaving unrelated tabs untouched.
+#[test]
+fn rename_object_tabs_updates_matching_table_jump_and_schema_tabs() {
+    let mut wt = WorktreeState::default();
+    let plain = wt.open_object("public.orders".into());
+    let jump = wt.open_jump(
+        "public.orders".into(),
+        "\"id\" = 1".into(),
+        "orders · id = 1".into(),
+    );
+    let schema = wt.open_tab(TabKind::Schema {
+        object: "public.orders".into(),
+    });
+    let other_table = wt.open_object("public.users".into());
+    let other_jump = wt.open_jump(
+        "public.order_items".into(),
+        "\"order_id\" = 1".into(),
+        "order_items · order_id = 1".into(),
+    );
+    let other_schema = wt.open_tab(TabKind::Schema {
+        object: "public.users".into(),
+    });
+    let query = wt.open_tab(TabKind::Query {
+        draft: "SELECT * FROM public.orders".into(),
+        saved: None,
+    });
+
+    let updated = wt.rename_object_tabs("public.orders", "public.invoices");
+    assert_eq!(updated, vec![plain, jump, schema]);
+
+    let tab = |id| wt.tabs.iter().find(|t| t.id == id).unwrap();
+    assert_eq!(tab(plain).title, "public.invoices");
+    assert_eq!(
+        tab(plain).kind,
+        TabKind::Table {
+            object: "public.invoices".into(),
+            jump: None,
+        }
+    );
+    assert_eq!(tab(jump).title, "invoices · id = 1");
+    assert_eq!(
+        tab(jump).kind,
+        TabKind::Table {
+            object: "public.invoices".into(),
+            jump: Some("\"id\" = 1".into()),
+        }
+    );
+    assert_eq!(tab(schema).title, "public.invoices");
+    assert_eq!(
+        tab(schema).kind,
+        TabKind::Schema {
+            object: "public.invoices".into(),
+        }
+    );
+
+    // Unrelated tabs stay untouched.
+    assert_eq!(tab(other_table).title, "public.users");
+    assert_eq!(tab(other_jump).title, "order_items · order_id = 1");
+    assert_eq!(tab(other_schema).title, "public.users");
+    assert_eq!(tab(query).title, "Query");
+
+    // Bare (SQLite/MySQL) object rename also updates jump titles cleanly.
+    let bare_jump = wt.open_jump("items".into(), "\"id\" = 5".into(), "items · id = 5".into());
+    assert_eq!(
+        wt.rename_object_tabs("items", "line_items"),
+        vec![bare_jump]
+    );
+    let tab = |id| wt.tabs.iter().find(|t| t.id == id).unwrap();
+    assert_eq!(tab(bare_jump).title, "line_items · id = 5");
+}
+
+#[test]
+fn close_object_tabs_closes_matching_and_keeps_unrelated_with_valid_active_tab() {
+    let mut wt = WorktreeState::default();
+    let t1 = wt.open_object("public.orders".into());
+    let t2 = wt.open_jump(
+        "public.orders".into(),
+        "\"id\" = 1".into(),
+        "orders · id = 1".into(),
+    );
+    let t3 = wt.open_tab(TabKind::Schema {
+        object: "public.orders".into(),
+    });
+    let users = wt.open_object("public.users".into());
+    let archive = wt.open_object("public.orders_archive".into());
+
+    let left = wt.group_of(t1).unwrap();
+    assert!(wt.split_tab(t2, left, SplitSide::Right));
+    wt.activate_tab(t2);
+
+    let closed = wt.close_object_tabs("public.orders");
+    assert_eq!(closed, vec![t1, t2, t3]);
+    let remaining: Vec<TabId> = wt.tabs.iter().map(|t| t.id).collect();
+    assert_eq!(remaining, vec![users, archive]);
+    assert!(wt.active_tab.is_some());
+    assert_layout_valid(&wt);
+}

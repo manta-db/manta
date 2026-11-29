@@ -8,6 +8,7 @@ use manta_core::agent::AgentKind;
 pub enum PlusAction {
     NewQuery,
     OpenTable,
+    NewTable,
     Approvals,
     /// Opens the agent as a tab of the group whose "+" was used.
     LaunchAgent {
@@ -39,20 +40,29 @@ fn agent_label(kind: AgentKind) -> &'static str {
 }
 
 /// The menu's entries: actions, a separator, then the built-in agents in `detected` order
-/// (`installed == false` → disabled, "not found") and the custom command.
-pub fn plus_menu_entries(detected: &[(AgentKind, bool)]) -> Vec<PlusEntry> {
+/// (`installed == false` → disabled, "not found") and the custom command. When `read_only` is
+/// true, `New Table` is disabled with a `"read-only"` hint.
+pub fn plus_menu_entries(detected: &[(AgentKind, bool)], read_only: bool) -> Vec<PlusEntry> {
     let action = |label, shortcut, action| PlusEntry {
         label,
-        shortcut: Some(shortcut),
+        shortcut,
         action,
         enabled: true,
         disabled_hint: None,
         separator_before: false,
     };
     let mut entries = vec![
-        action("New Query", "Ctrl+N", PlusAction::NewQuery),
-        action("Open Table…", "Ctrl+O", PlusAction::OpenTable),
-        action("Approvals", "Ctrl+Shift+A", PlusAction::Approvals),
+        action("New Query", Some("Ctrl+N"), PlusAction::NewQuery),
+        action("Open Table…", Some("Ctrl+O"), PlusAction::OpenTable),
+        PlusEntry {
+            label: "New Table",
+            shortcut: None,
+            action: PlusAction::NewTable,
+            enabled: !read_only,
+            disabled_hint: read_only.then_some("read-only"),
+            separator_before: false,
+        },
+        action("Approvals", Some("Ctrl+Shift+A"), PlusAction::Approvals),
     ];
     let agents = detected
         .iter()

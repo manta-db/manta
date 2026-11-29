@@ -54,6 +54,9 @@ pub enum TabKind {
     Schema {
         object: String,
     },
+    NewTable {
+        schema: Option<String>,
+    },
     Agent {
         agent_session_id: String,
     },
@@ -66,6 +69,7 @@ impl TabKind {
     fn default_title(&self) -> String {
         match self {
             Self::Table { object, .. } | Self::Schema { object } => object.clone(),
+            Self::NewTable { .. } => "New Table".into(),
             Self::Query { .. } => "Query".into(),
             Self::Agent { .. } => "Agent".into(),
             Self::Result { title } => title.clone(),
@@ -753,6 +757,84 @@ impl WorktreeState {
             tab.title = title;
         }
         id
+    }
+
+    /// Opens a New Table tab (in Create mode) in the active group, optionally pre-selecting `schema`.
+    pub fn open_new_table(&mut self, schema: Option<String>) -> TabId {
+        self.open_tab(TabKind::NewTable { schema })
+    }
+
+    /// Converts a `NewTable` tab in place into a plain `Table` tab for `object`, keeping its
+    /// exact `TabId`, group, and strip position. Returns `false` when `tab` is missing or not
+    /// a `NewTable` tab.
+    pub fn replace_tab_with_table(&mut self, tab: TabId, object: String) -> bool {
+        let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) else {
+            return false;
+        };
+        if !matches!(t.kind, TabKind::NewTable { .. }) {
+            return false;
+        }
+        t.kind = TabKind::Table { object, jump: None };
+        t.title = t.kind.default_title();
+        true
+    }
+
+    /// Updates all `Table` (plain and jump) and `Schema` tabs referencing `old` to `new`,
+    /// updating their titles (including jump titles) and returning the updated tab ids.
+    pub fn rename_object_tabs(&mut self, old: &str, new: &str) -> Vec<TabId> {
+        if old == new {
+            return Vec::new();
+        }
+        let old_bare = old.rsplit('.').next().unwrap_or(old);
+        let new_bare = new.rsplit('.').next().unwrap_or(new);
+        let mut updated = Vec::new();
+        for t in &mut self.tabs {
+            match &mut t.kind {
+                TabKind::Table { object, jump } if object == old => {
+                    *object = new.to_string();
+                    if jump.is_some() {
+                        if let Some(rest) = t.title.strip_prefix(&format!("{old} · ")) {
+                            t.title = format!("{new} · {rest}");
+                        } else if let Some(rest) = t.title.strip_prefix(&format!("{old_bare} · "))
+                        {
+                            t.title = format!("{new_bare} · {rest}");
+                        } else if t.title == old {
+                            t.title = new.to_string();
+                        } else if t.title == old_bare {
+                            t.title = new_bare.to_string();
+                        }
+                    } else {
+                        t.title = t.kind.default_title();
+                    }
+                    updated.push(t.id);
+                }
+                TabKind::Schema { object } if object == old => {
+                    *object = new.to_string();
+                    t.title = t.kind.default_title();
+                    updated.push(t.id);
+                }
+                _ => {}
+            }
+        }
+        updated
+    }
+
+    /// Closes all `Table` and `Schema` tabs referencing `object`, returning the closed tab ids.
+    pub fn close_object_tabs(&mut self, object: &str) -> Vec<TabId> {
+        let ids: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter_map(|t| match &t.kind {
+                TabKind::Table { object: o, .. } | TabKind::Schema { object: o } if o == object => {
+                    Some(t.id)
+                }
+                _ => None,
+            })
+            .collect();
+        for &id in &ids {
+            self.close_tab(id);
+        }
+        ids
     }
 
     /// Every card on screen: undecided and running ones, then finished ones.

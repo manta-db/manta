@@ -25,6 +25,7 @@ pub enum PaletteKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppAction {
     NewQuery,
+    NewTable,
     NewConnection,
     LaunchAgent(AgentKind),
     OpenApprovals,

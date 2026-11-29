@@ -9,12 +9,16 @@ fn labels(entries: &[PlusEntry]) -> Vec<&str> {
 
 #[test]
 fn plus_menu_entries_order_and_shortcuts() {
-    let entries = plus_menu_entries(&[(AgentKind::ClaudeCode, true), (AgentKind::Codex, false)]);
+    let entries = plus_menu_entries(
+        &[(AgentKind::ClaudeCode, true), (AgentKind::Codex, false)],
+        false,
+    );
     assert_eq!(
         labels(&entries),
         [
             "New Query",
             "Open Table…",
+            "New Table",
             "Approvals",
             "Claude Code",
             "Codex",
@@ -27,6 +31,7 @@ fn plus_menu_entries_order_and_shortcuts() {
         [
             Some("Ctrl+N"),
             Some("Ctrl+O"),
+            None,
             Some("Ctrl+Shift+A"),
             None,
             None,
@@ -34,26 +39,27 @@ fn plus_menu_entries_order_and_shortcuts() {
         ]
     );
     let separators: Vec<_> = entries.iter().map(|e| e.separator_before).collect();
-    assert_eq!(separators, [false, false, false, true, false, false]);
+    assert_eq!(separators, [false, false, false, false, true, false, false]);
     assert_eq!(entries[0].action, PlusAction::NewQuery);
-    assert_eq!(entries[2].action, PlusAction::Approvals);
+    assert_eq!(entries[2].action, PlusAction::NewTable);
+    assert_eq!(entries[3].action, PlusAction::Approvals);
     assert_eq!(
-        entries[3].action,
+        entries[4].action,
         PlusAction::LaunchAgent {
             kind: AgentKind::ClaudeCode
         }
     );
-    assert_eq!(entries[5].action, PlusAction::CustomCommand);
+    assert_eq!(entries[6].action, PlusAction::CustomCommand);
     // Detected agent enabled, undetected one disabled; the custom command is always there.
-    assert!(entries[3].enabled);
-    assert!(!entries[4].enabled);
-    assert!(entries[5].enabled);
-    assert!(entries[0].enabled && entries[2].enabled);
+    assert!(entries[4].enabled);
+    assert!(!entries[5].enabled);
+    assert!(entries[6].enabled);
+    assert!(entries[0].enabled && entries[2].enabled && entries[3].enabled);
 }
 
 #[test]
 fn open_table_is_enabled() {
-    let entries = plus_menu_entries(&[]);
+    let entries = plus_menu_entries(&[], false);
     let open_table = entries.iter().find(|e| e.label == "Open Table…").unwrap();
     assert_eq!(open_table.action, PlusAction::OpenTable);
     assert!(open_table.enabled);
@@ -61,20 +67,59 @@ fn open_table_is_enabled() {
 }
 
 #[test]
+fn new_table_entry_is_disabled_with_hint_when_read_only() {
+    let rw = plus_menu_entries(&[], false);
+    let nt_rw = rw
+        .iter()
+        .find(|e| e.action == PlusAction::NewTable)
+        .unwrap();
+    assert_eq!(nt_rw.label, "New Table");
+    assert!(nt_rw.enabled);
+    assert_eq!(nt_rw.disabled_hint, None);
+
+    let ro = plus_menu_entries(&[], true);
+    let nt_ro = ro
+        .iter()
+        .find(|e| e.action == PlusAction::NewTable)
+        .unwrap();
+    assert_eq!(nt_ro.label, "New Table");
+    assert!(!nt_ro.enabled);
+    assert_eq!(nt_ro.disabled_hint, Some("read-only"));
+    // Other non-write menu items stay enabled in read-only mode.
+    assert!(
+        ro.iter()
+            .find(|e| e.action == PlusAction::NewQuery)
+            .unwrap()
+            .enabled
+    );
+    assert!(
+        ro.iter()
+            .find(|e| e.action == PlusAction::OpenTable)
+            .unwrap()
+            .enabled
+    );
+    // Highlight skips the disabled New Table row (index 2).
+    assert_eq!(step_highlight(&ro, 1, 1), Some(3));
+}
+
+#[test]
 fn highlight_steps_over_disabled_entries_and_wraps() {
-    // New Query, Open Table…, Approvals, Claude Code, Codex (not found), Custom command.
-    let entries = plus_menu_entries(&[(AgentKind::ClaudeCode, true), (AgentKind::Codex, false)]);
+    // New Query, Open Table…, New Table, Approvals, Claude Code, Codex (not found), Custom command.
+    let entries = plus_menu_entries(
+        &[(AgentKind::ClaudeCode, true), (AgentKind::Codex, false)],
+        false,
+    );
     assert_eq!(step_highlight(&entries, 0, 1), Some(1));
     assert_eq!(
-        step_highlight(&entries, 3, 1),
-        Some(5),
+        step_highlight(&entries, 4, 1),
+        Some(6),
         "skips the disabled Codex"
     );
-    assert_eq!(step_highlight(&entries, 5, -1), Some(3));
-    assert_eq!(step_highlight(&entries, 5, 1), Some(0), "wraps to the top");
+    assert_eq!(step_highlight(&entries, 6, -1), Some(4));
+    assert_eq!(step_highlight(&entries, 6, 1), Some(0), "wraps to the top");
     assert_eq!(
         step_highlight(&entries, 0, -1),
-        Some(5),
+        Some(6),
         "wraps to the bottom"
     );
     assert_eq!(
@@ -95,7 +140,10 @@ fn highlight_steps_over_disabled_entries_and_wraps() {
 
 #[test]
 fn search_filters_by_label_case_insensitively() {
-    let entries = plus_menu_entries(&[(AgentKind::ClaudeCode, true), (AgentKind::Codex, true)]);
+    let entries = plus_menu_entries(
+        &[(AgentKind::ClaudeCode, true), (AgentKind::Codex, true)],
+        false,
+    );
     assert_eq!(
         labels(&filter_plus_entries(entries.clone(), "co")),
         ["Claude Code", "Codex", "Custom command"]
@@ -113,7 +161,10 @@ fn search_filters_by_label_case_insensitively() {
 
 #[test]
 fn filtered_list_keeps_separator_only_between_groups() {
-    let entries = plus_menu_entries(&[(AgentKind::ClaudeCode, true), (AgentKind::Codex, true)]);
+    let entries = plus_menu_entries(
+        &[(AgentKind::ClaudeCode, true), (AgentKind::Codex, true)],
+        false,
+    );
     // Only agent rows match: no leading separator.
     let agents = filter_plus_entries(entries.clone(), "c");
     assert!(!agents[0].separator_before);

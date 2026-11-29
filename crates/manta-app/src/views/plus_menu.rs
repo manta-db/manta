@@ -130,6 +130,7 @@ fn entry_icon(action: PlusAction) -> IconName {
     match action {
         PlusAction::NewQuery => IconName::SquareCode,
         PlusAction::OpenTable => IconName::Table,
+        PlusAction::NewTable => IconName::TableProperties,
         PlusAction::Approvals => IconName::Shield,
         PlusAction::LaunchAgent { kind, .. } => agent_icon(kind),
         PlusAction::CustomCommand => agent_icon(AgentKind::Custom),

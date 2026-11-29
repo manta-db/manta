@@ -86,12 +86,13 @@ pub fn outcome_text(outcome: &Outcome) -> String {
     }
 }
 
-/// The tag of an Explain run.
+/// The tag of an Explain or Schema run.
 pub fn source_tag(source: Source) -> Option<&'static str> {
     match source {
         Source::Query => None,
         Source::Explain => Some("Explain"),
         Source::ExplainAnalyze => Some("Explain Analyze"),
+        Source::Schema => Some("Schema"),
     }
 }
 
@@ -230,6 +231,7 @@ mod tests {
         assert_eq!(source_tag(Source::Query), None);
         assert_eq!(source_tag(Source::Explain), Some("Explain"));
         assert_eq!(source_tag(Source::ExplainAnalyze), Some("Explain Analyze"));
+        assert_eq!(source_tag(Source::Schema), Some("Schema"));
         let r = run_of(Outcome::Plan);
         let key = WorktreeKey::new("c1", "shop");
         assert_eq!(place(&r, "Prod", &Scope::Database(key)), None);

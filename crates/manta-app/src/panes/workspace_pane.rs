@@ -170,7 +170,7 @@ fn tab_icon(shell: &Shell, tab: &TabState) -> IconName {
             .get(agent_session_id)
             .map_or(IconName::Terminal, |a| agent_icon(a.kind)),
         TabKind::Table { .. } => IconName::Table,
-        TabKind::Schema { .. } => IconName::TableProperties,
+        TabKind::Schema { .. } | TabKind::NewTable { .. } => IconName::TableProperties,
         TabKind::Query { .. } => IconName::SquareCode,
         TabKind::Result { .. } => IconName::Rows3,
     }
@@ -822,6 +822,7 @@ fn pane(
                 None => empty_state(p, "Loading…").into_any_element(),
             }
         }
+        TabKind::NewTable { .. } => empty_state(p, "Loading…").into_any_element(),
         TabKind::Query { .. } => match shell.queries.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
             None => empty_state(p, "Loading…").into_any_element(),

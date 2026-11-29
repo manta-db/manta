@@ -491,6 +491,13 @@ impl Shell {
             .update(cx, |history, cx| history.set_connection_names(names, cx));
     }
 
+    fn active_read_only(&self) -> bool {
+        self.state
+            .active_worktree_key()
+            .and_then(|k| self.connection(&k.connection_id))
+            .is_some_and(|c| c.access_mode == AccessMode::ReadOnly)
+    }
+
     fn connection(&self, id: &str) -> Option<&ConnectionConfig> {
         match &self.connections {
             Loadable::Ready(list) => list.iter().find(|c| c.id == id),
@@ -733,6 +740,7 @@ impl Shell {
         match action {
             PlusAction::NewQuery => self.open_query(cx),
             PlusAction::OpenTable => self.open_palette(Some(PaletteKind::Table), window, cx),
+            PlusAction::NewTable => self.open_new_table(cx),
             PlusAction::Approvals => self.toggle_approvals(cx),
             PlusAction::LaunchAgent { kind } => self.launch_agent(kind, window, cx),
             PlusAction::CustomCommand => self.launch_agent(AgentKind::Custom, window, cx),
@@ -987,6 +995,18 @@ impl Shell {
             draft: String::new(),
             saved: None,
         });
+        cx.notify();
+    }
+
+    /// Opens a New Table tab in the active database when not read-only.
+    fn open_new_table(&mut self, cx: &mut Context<Self>) {
+        if self.active_read_only() {
+            return;
+        }
+        let Some(key) = self.state.active_worktree_key().cloned() else {
+            return;
+        };
+        self.state.worktree_mut(&key).open_new_table(None);
         cx.notify();
     }
 
@@ -1362,7 +1382,10 @@ impl Shell {
     /// The "+" menu's entries for its current search.
     pub(crate) fn plus_entries(&self, cx: &App) -> Vec<PlusEntry> {
         let query = self.plus_menu.search.read(cx).value().to_string();
-        filter_plus_entries(plus_menu_entries(&self.plus_menu.detected), &query)
+        filter_plus_entries(
+            plus_menu_entries(&self.plus_menu.detected, self.active_read_only()),
+            &query,
+        )
     }
 
     /// Moves the "+" menu's keyboard highlight to the next (`delta` 1) or previous (-1)
@@ -1497,6 +1520,7 @@ impl Shell {
     fn run_app_action(&mut self, action: AppAction, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             AppAction::NewQuery => self.open_query(cx),
+            AppAction::NewTable => self.open_new_table(cx),
             AppAction::NewConnection => self.open_form(window, cx),
             AppAction::LaunchAgent(kind) => self.launch_agent(kind, window, cx),
             AppAction::OpenApprovals => self.toggle_approvals(cx),
@@ -1549,6 +1573,13 @@ impl Shell {
                 active_location.clone(),
                 AppAction::NewQuery,
             ));
+            if !self.active_read_only() {
+                items.push(action(
+                    "New Table",
+                    active_location.clone(),
+                    AppAction::NewTable,
+                ));
+            }
         }
         items.push(action("New Connection…", None, AppAction::NewConnection));
         if active.is_some() {

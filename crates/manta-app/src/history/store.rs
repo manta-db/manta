@@ -409,6 +409,7 @@ mod tests {
             (Source::Query, Outcome::Affected(4)),
             (Source::ExplainAnalyze, Outcome::Plan),
             (Source::Explain, Outcome::Error("boom\nline 2".into())),
+            (Source::Schema, Outcome::Affected(0)),
         ];
         for (i, (source, outcome)) in runs.iter().enumerate() {
             let mut r = run("c1", "a", &format!("q{i}"), i as u64, outcome.clone());

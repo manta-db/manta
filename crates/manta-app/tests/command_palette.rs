@@ -108,3 +108,34 @@ fn action_shortcut_labels() {
     assert_eq!(AppAction::ToggleWorktree.shortcut(), Some("Ctrl+Shift+B"));
     assert_eq!(AppAction::ThemeDark.shortcut(), None);
 }
+
+#[test]
+fn new_table_action_is_searchable() {
+    let items = vec![
+        item("users", PaletteKind::Table),
+        PaletteItem {
+            title: "New Query".into(),
+            subtitle: Some("local · app".into()),
+            kind: PaletteKind::Action,
+            target: PaletteTarget::Action(AppAction::NewQuery),
+        },
+        PaletteItem {
+            title: "New Table".into(),
+            subtitle: Some("local · app".into()),
+            kind: PaletteKind::Action,
+            target: PaletteTarget::Action(AppAction::NewTable),
+        },
+    ];
+    let found = search(&items, "new table", None);
+    assert_eq!(found, [2]);
+    assert_eq!(
+        items[found[0]].target,
+        PaletteTarget::Action(AppAction::NewTable)
+    );
+    assert_eq!(
+        search(&items, "ntbl", Some(PaletteKind::Action)),
+        [2],
+        "subsequence match finds New Table"
+    );
+    assert_eq!(AppAction::NewTable.shortcut(), None);
+}

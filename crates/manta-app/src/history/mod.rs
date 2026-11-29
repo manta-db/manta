@@ -34,6 +34,8 @@ pub enum Source {
     Explain,
     /// Explain Analyze.
     ExplainAnalyze,
+    /// Schema Editor DDL commit.
+    Schema,
 }
 
 impl Source {
@@ -42,6 +44,7 @@ impl Source {
             Self::Query => "query",
             Self::Explain => "explain",
             Self::ExplainAnalyze => "explain_analyze",
+            Self::Schema => "schema",
         }
     }
 
@@ -50,6 +53,7 @@ impl Source {
             "query" => Some(Self::Query),
             "explain" => Some(Self::Explain),
             "explain_analyze" => Some(Self::ExplainAnalyze),
+            "schema" => Some(Self::Schema),
             _ => None,
         }
     }
@@ -275,6 +279,7 @@ pub fn rerun_start(source: Source, engine: EngineKind, sql: &str) -> Option<TabS
         Source::Explain => Some(TabStart::Explain),
         Source::Query => read().then_some(TabStart::Run),
         Source::ExplainAnalyze => read().then_some(TabStart::ExplainAnalyze),
+        Source::Schema => None,
     }
 }
 
@@ -472,6 +477,24 @@ mod tests {
             rerun_start(Source::ExplainAnalyze, e, "update t set x = 1"),
             None
         );
+    }
+
+    #[test]
+    fn schema_source_round_trips_and_never_reruns() {
+        assert_eq!(Source::Schema.as_str(), "schema");
+        assert_eq!(Source::parse("schema"), Some(Source::Schema));
+        for engine in [
+            EngineKind::Postgres,
+            EngineKind::MySql,
+            EngineKind::MariaDb,
+            EngineKind::Sqlite,
+        ] {
+            assert_eq!(
+                rerun_start(Source::Schema, engine, "CREATE TABLE t (id INT)"),
+                None
+            );
+            assert_eq!(rerun_start(Source::Schema, engine, "SELECT 1"), None);
+        }
     }
 
     #[test]

@@ -95,6 +95,7 @@ fn item_icon(item: &PaletteItem) -> IconName {
     match (&item.kind, &item.target) {
         (_, PaletteTarget::Action(action)) => match action {
             AppAction::NewQuery => IconName::SquareCode,
+            AppAction::NewTable => IconName::TableProperties,
             AppAction::NewConnection => IconName::Plus,
             AppAction::LaunchAgent(kind) => agent_icon(*kind),
             AppAction::OpenApprovals => IconName::Shield,
