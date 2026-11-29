@@ -5,11 +5,13 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable, SchemaGroup, kind_heading, shows_schema_level};
 use manta_app::grid::object_ref;
+use manta_app::table_ops::TableOpKind;
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::empty_state;
 use manta_app::ui::components::{engine_badge, ghost_button, icon_button, section_label};
@@ -150,14 +152,28 @@ fn row(depth: usize) -> Div {
         .text_size(px(12.))
 }
 
-/// `TABLES n`-style heading at `depth`.
+/// `TABLES n`-style heading at `depth`, with an optional trailing action button.
 fn section(depth: usize, text: &str, count: usize, cx: &App) -> Div {
+    section_with_action(depth, text, count, None, cx)
+}
+
+fn section_with_action(
+    depth: usize,
+    text: &str,
+    count: usize,
+    action: Option<Button>,
+    cx: &App,
+) -> Div {
     div()
+        .flex()
+        .items_center()
         .pl(px(14. + INDENT * depth as f32))
-        .pr_3()
+        .pr_2()
         .pt_2()
         .pb(px(3.))
         .child(section_label(text, Some(count), cx))
+        .child(div().flex_1())
+        .children(action)
 }
 
 fn database_row(
@@ -368,6 +384,8 @@ fn saved_queries(shell: &Shell, key: &WorktreeKey, cx: &Context<Shell>) -> Div {
 
 fn object_tree(shell: &Shell, key: &WorktreeKey, cx: &Context<Shell>) -> Div {
     let p = palette(cx);
+    let read_only = shell.is_read_only(key);
+    let conn = shell.connection(&key.connection_id);
     match shell.objects.get(key) {
         None | Some(Loadable::Loading) => row(1).text_color(rgb(p.muted)).child("Loading objects…"),
         Some(Loadable::Failed(err)) => {
@@ -393,15 +411,34 @@ fn object_tree(shell: &Shell, key: &WorktreeKey, cx: &Context<Shell>) -> Div {
                 ))
         }
         Some(Loadable::Ready(groups)) if groups.is_empty() => {
-            row(1).text_color(rgb(p.muted)).child("No tables or views")
+            let empty = row(1)
+                .text_color(rgb(p.muted))
+                .child(div().flex_1().min_w_0().truncate().child("No tables or views"));
+            if conn.is_some() && !read_only {
+                let target = key.clone();
+                empty.child(
+                    icon_button(
+                        SharedString::from(format!("new-table-empty-{}", key.as_slug())),
+                        IconName::Plus,
+                        "New table",
+                    )
+                    .xsmall()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.focus.focus(window, cx);
+                        this.open_new_table(target.clone(), None, window, cx);
+                    })),
+                )
+            } else {
+                empty
+            }
         }
         Some(Loadable::Ready(groups)) => {
-            let engine = shell.connection(&key.connection_id).map(|c| c.engine);
+            let engine = conn.map(|c| c.engine);
             let with_schema = shows_schema_level(&key.database, groups);
             div().children(
                 groups
                     .iter()
-                    .map(|g| schema_group(key, engine, g, with_schema, cx)),
+                    .map(|g| schema_group(key, engine, read_only, g, with_schema, cx)),
             )
         }
     }
@@ -417,15 +454,18 @@ fn kind_icon(kind: &str) -> IconName {
 }
 
 /// One schema's objects (under a schema row when `with_schema`), each kind under a
-/// `TABLES n` / `VIEWS n` heading; clicking an object opens (or shows) its Table tab.
+/// `TABLES n` / `VIEWS n` heading; clicking an object opens (or shows) its Table tab, and
+/// right-clicking offers `Open Table`, `Open Structure`, and (for tables) lifecycle ops.
 fn schema_group(
     key: &WorktreeKey,
     engine: Option<EngineKind>,
+    read_only: bool,
     group: &SchemaGroup,
     with_schema: bool,
     cx: &Context<Shell>,
 ) -> Div {
     let p = palette(cx);
+    let shell = cx.entity().downgrade();
     let (header, depth) = match &group.schema {
         Some(schema) if with_schema => (
             Some(
@@ -445,11 +485,28 @@ fn schema_group(
         .children(header)
         .children(group.kinds.iter().map(|kind| {
             let icon = kind_icon(&kind.kind);
+            let is_table = kind.kind == "table";
+            let new_table_btn = (is_table && engine.is_some() && !read_only).then(|| {
+                let target = key.clone();
+                let schema = group.schema.clone();
+                let schema_slug = schema.as_deref().unwrap_or("default");
+                icon_button(
+                    SharedString::from(format!("new-table-{}-{schema_slug}", key.as_slug())),
+                    IconName::Plus,
+                    "New table",
+                )
+                .xsmall()
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.focus.focus(window, cx);
+                    this.open_new_table(target.clone(), schema.clone(), window, cx);
+                }))
+            });
             div()
-                .child(section(
+                .child(section_with_action(
                     depth,
                     &kind_heading(&kind.kind),
                     kind.objects.len(),
+                    new_table_btn,
                     cx,
                 ))
                 .children(kind.objects.iter().map(|name| {
@@ -461,6 +518,9 @@ fn schema_group(
                     };
                     let object = object_ref(engine, group.schema.as_deref(), name);
                     let target = key.clone();
+                    let menu_target = key.clone();
+                    let menu_object = object.clone();
+                    let menu_shell = shell.clone();
                     row.id(SharedString::from(format!(
                         "object-{}-{object}",
                         key.as_slug()
@@ -472,9 +532,90 @@ fn schema_group(
                         this.focus.focus(window, cx);
                         this.open_object(&target, object.clone(), cx);
                     }))
+                    .context_menu(object_context_menu(
+                        menu_shell,
+                        menu_target,
+                        menu_object,
+                        icon,
+                        is_table,
+                        read_only,
+                    ))
                     .into_any_element()
                 }))
         }))
+}
+
+fn object_context_menu(
+    shell: WeakEntity<Shell>,
+    key: WorktreeKey,
+    object: String,
+    open_icon: IconName,
+    is_table: bool,
+    read_only: bool,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _, _| {
+        let (shell_open, key_open, obj_open) = (shell.clone(), key.clone(), object.clone());
+        let (shell_struct, key_struct, obj_struct) = (shell.clone(), key.clone(), object.clone());
+        let mut menu = menu
+            .item(
+                PopupMenuItem::new("Open Table")
+                    .icon(open_icon)
+                    .on_click(move |_, window, cx| {
+                        shell_open
+                            .update(cx, |this, cx| {
+                                this.focus.focus(window, cx);
+                                this.open_object(&key_open, obj_open.clone(), cx);
+                            })
+                            .ok();
+                    }),
+            )
+            .item(
+                PopupMenuItem::new("Open Structure")
+                    .icon(IconName::TableProperties)
+                    .on_click(move |_, window, cx| {
+                        shell_struct
+                            .update(cx, |this, cx| {
+                                this.focus.focus(window, cx);
+                                this.open_object_structure(
+                                    key_struct.clone(),
+                                    obj_struct.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .ok();
+                    }),
+            );
+        if is_table {
+            menu = menu.separator();
+            for (label, icon, kind) in [
+                ("Rename table…", IconName::Pencil, TableOpKind::Rename),
+                ("Truncate table…", IconName::Eraser, TableOpKind::Truncate),
+                ("Drop table…", IconName::Trash, TableOpKind::Drop),
+            ] {
+                let (shell_op, key_op, obj_op) = (shell.clone(), key.clone(), object.clone());
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .icon(icon)
+                        .disabled(read_only)
+                        .on_click(move |_, window, cx| {
+                            shell_op
+                                .update(cx, |this, cx| {
+                                    this.open_table_op(
+                                        kind,
+                                        key_op.clone(),
+                                        obj_op.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .ok();
+                        }),
+                );
+            }
+        }
+        menu
+    }
 }
 
 fn retry_button(

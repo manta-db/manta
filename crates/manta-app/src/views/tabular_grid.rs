@@ -293,14 +293,12 @@ impl TableView {
     }
 
     /// Switches the view to Structure mode (used by `Open Structure` in the worktree tree).
-    #[allow(dead_code)] // TODO(Task 8): remove once worktree context menu calls this.
     pub fn set_mode_structure(&mut self, cx: &mut Context<Self>) {
         self.set_mode(Mode::Structure, cx);
     }
 
     /// Updates this view after its table was renamed, clearing staged data and schema edits
     /// and reloading the introspected schema and current data page under `new_object`.
-    #[allow(dead_code)] // TODO(Task 8): remove once table rename sync calls this.
     pub fn rename_object(&mut self, new_object: String, cx: &mut Context<Self>) {
         self.object = new_object;
         self.clear_staged_data_state();
@@ -318,7 +316,6 @@ impl TableView {
 
     /// Clears staged row edits, resets paging to offset 0, and reloads the data grid after a
     /// table truncate.
-    #[allow(dead_code)] // TODO(Task 8): remove once table truncate sync calls this.
     pub fn reload_after_truncate(&mut self, cx: &mut Context<Self>) {
         if self.inspector_only {
             return;
@@ -352,7 +349,6 @@ impl TableView {
         cx.notify();
     }
 
-    #[allow(dead_code)] // TODO(Task 8): remove once rename_object / reload_after_truncate are called.
     fn clear_staged_data_state(&mut self) {
         self.staged.discard();
         self.selection.clear();

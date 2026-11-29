@@ -5,10 +5,10 @@ mod workspace_pane;
 mod worktree_pane;
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::InputEvent;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -22,7 +22,7 @@ use manta_app::connection_edit::{
 use manta_app::explorer::{LoadError, Loadable, SchemaGroup, group_objects, shows_schema_level};
 use manta_app::form::StoredSecrets;
 use manta_app::grid::object_ref;
-use manta_app::history::{HistoryStore, TabStart, migrate_legacy};
+use manta_app::history::{HistoryStore, NewRun, Outcome, Source, TabStart, migrate_legacy};
 use manta_app::plus_menu::{
     PlusAction, PlusEntry, filter_plus_entries, plus_menu_entries, step_highlight,
 };
@@ -32,6 +32,7 @@ use manta_app::state::{
     DropTarget, GroupId, PaneDrop, SplitSide, TabId, TabKind, WorkspaceState, notification_body,
     now_ms,
 };
+use manta_app::table_ops::{TableOpKind, TableOpState};
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::env_label;
 use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, PaletteTarget};
@@ -50,7 +51,7 @@ use manta_terminal::pty::PtySession;
 use manta_terminal::view::TerminalView;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::Services;
 use crate::library::Library;
@@ -99,6 +100,11 @@ pub struct Shell {
     close_export_confirm: Option<CloseExportConfirm>,
     /// The open table lifecycle confirm dialog (`Rename`, `Truncate`, `Drop`).
     table_confirm: Option<TableOpConfirm>,
+    /// Generation counter for table lifecycle DDL jobs, so cancelled/superseded ops cannot
+    /// touch dialog or workspace state on late completion.
+    table_op_generation: u64,
+    /// Abort handle for an in-flight table lifecycle DDL job on the tokio runtime.
+    table_op_abort: Option<AbortHandle>,
     /// Why the last connection delete failed, shown above the connections list.
     delete_error: Option<String>,
     /// Every agent tab, keyed by `agent_session_id` and kept outside the per-worktree views so
@@ -226,6 +232,8 @@ impl Shell {
             delete_confirm: None,
             close_export_confirm: None,
             table_confirm: None,
+            table_op_generation: 0,
+            table_op_abort: None,
             delete_error: None,
             agents: HashMap::new(),
             tables: HashMap::new(),
@@ -1004,7 +1012,6 @@ impl Shell {
     }
 
     /// Opens or activates `object` in `key` and switches its `TableView` to Structure mode.
-    #[allow(dead_code)] // TODO(Task 8): remove once worktree context menu calls this.
     pub(crate) fn open_object_structure(
         &mut self,
         key: WorktreeKey,
@@ -1349,7 +1356,10 @@ impl Shell {
         let slot = (key.clone(), tab);
         if !self.exporting(&slot, cx) {
             self.close_tab(key, tab, cx);
-        } else if self.close_export_confirm.is_none() && self.delete_confirm.is_none() {
+        } else if self.close_export_confirm.is_none()
+            && self.delete_confirm.is_none()
+            && self.table_confirm.is_none()
+        {
             let keep_focus = cx.focus_handle();
             let restore_focus = window.focused(cx);
             keep_focus.focus(window, cx);
@@ -2166,7 +2176,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.delete_confirm.is_some() || self.edit_saving(&id, cx) {
+        if self.delete_confirm.is_some()
+            || self.table_confirm.is_some()
+            || self.edit_saving(&id, cx)
+        {
             return;
         }
         let Some(conn) = self.connection(&id) else {
@@ -2230,8 +2243,109 @@ impl Shell {
         cx.notify();
     }
 
-    /// Cancel or Esc in the table lifecycle confirm dialog: closes it and gives focus back.
+    /// Opens the table lifecycle confirmation dialog (`Rename`, `Truncate`, `Drop`) for
+    /// `object` in `key`.
+    pub(crate) fn open_table_op(
+        &mut self,
+        kind: TableOpKind,
+        key: WorktreeKey,
+        object: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.delete_confirm.is_some()
+            || self.close_export_confirm.is_some()
+            || self.table_confirm.is_some()
+            || self.is_read_only(&key)
+        {
+            return;
+        }
+        let Some(conn) = self.connection(&key.connection_id).cloned() else {
+            return;
+        };
+        let existing_names = self.available_tables(&key);
+        let state = TableOpState::new(
+            kind,
+            conn.engine,
+            conn.env_tag,
+            key,
+            object,
+            existing_names,
+        );
+        let bare_name = state.bare_name().to_string();
+        let cancel_focus = cx.focus_handle();
+        let restore_focus = window.focused(cx);
+
+        let input = match kind {
+            TableOpKind::Rename => {
+                let input = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("New table name")
+                        .default_value(bare_name)
+                });
+                input.update(cx, |input, cx| {
+                    input.focus(window, cx);
+                    input.select_all(window, cx);
+                });
+                input
+            }
+            TableOpKind::Truncate | TableOpKind::Drop => {
+                let input = if state.requires_name_confirm() {
+                    cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .placeholder(format!("Type {bare_name} to confirm"))
+                    })
+                } else {
+                    cx.new(|cx| InputState::new(window, cx))
+                };
+                cancel_focus.focus(window, cx);
+                input
+            }
+        };
+
+        let _input_sub = cx.subscribe_in(
+            &input,
+            window,
+            |shell, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    if let Some(confirm) = shell.table_confirm.as_mut() {
+                        confirm.error = None;
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    let can = shell.table_confirm.as_ref().is_some_and(|c| {
+                        !c.running && c.state.can_confirm(&input.read(cx).value())
+                    });
+                    if can {
+                        shell.confirm_table_op(window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+
+        self.plus_menu.open = false;
+        self.row_menu = None;
+        self.table_confirm = Some(TableOpConfirm {
+            state,
+            input,
+            _input_sub,
+            running: false,
+            error: None,
+            cancel_focus,
+            restore_focus,
+        });
+        cx.notify();
+    }
+
+    /// Cancel or Esc in the table lifecycle confirm dialog: aborts any in-flight DDL job,
+    /// closes the dialog, and gives focus back.
     pub(crate) fn cancel_table_op(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = self.table_op_abort.take() {
+            handle.abort();
+        }
+        self.table_op_generation = self.table_op_generation.wrapping_add(1);
         let Some(confirm) = self.table_confirm.take() else {
             return;
         };
@@ -2242,17 +2356,155 @@ impl Shell {
         cx.notify();
     }
 
-    /// Confirms the open table lifecycle dialog when valid and idle.
-    pub(crate) fn confirm_table_op(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    /// Confirms the open table lifecycle dialog when valid and idle, executing the DDL on
+    /// tokio, recording the run in `RunHistory`, and synchronizing open tabs and object tree.
+    pub(crate) fn confirm_table_op(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(confirm) = self.table_confirm.as_ref() else {
             return;
         };
         if confirm.running {
             return;
         }
-        let input = confirm.input.read(cx).value().to_string();
-        if confirm.state.can_confirm(&input) {
-            // Task 8 wires async DDL execution and tab/worktree synchronization here.
+        let input_val = confirm.input.read(cx).value().to_string();
+        if !confirm.state.can_confirm(&input_val) {
+            return;
+        }
+        let Some(sql) = confirm.state.preview_sql(&input_val) else {
+            return;
+        };
+        let state = confirm.state.clone();
+        if self.is_read_only(&state.key) {
+            if let Some(confirm) = self.table_confirm.as_mut() {
+                confirm.error = Some("Connection is read-only.".into());
+            }
+            cx.notify();
+            return;
+        }
+        let connection_name = self
+            .connection(&state.key.connection_id)
+            .map_or_else(|| state.key.connection_id.clone(), |c| c.name.clone());
+
+        if let Some(confirm) = self.table_confirm.as_mut() {
+            confirm.running = true;
+            confirm.error = None;
+        }
+        self.table_op_generation = self.table_op_generation.wrapping_add(1);
+        let generation = self.table_op_generation;
+        let at_ms = now_ms();
+        let started = Instant::now();
+
+        let manager = self.services.manager.clone();
+        let conn_id = state.key.connection_id.clone();
+        let db = state.key.database.clone();
+        let exec_sql = sql.clone();
+        let job = self.services.runtime.spawn(async move {
+            let driver = manager.driver(&conn_id).await.map_err(|e| e.to_string())?;
+            driver
+                .execute_write(&db, &exec_sql)
+                .await
+                .map_err(|e| e.to_string())
+        });
+        if let Some(prev) = self.table_op_abort.replace(job.abort_handle()) {
+            prev.abort();
+        }
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = match job.await {
+                Ok(r) => r,
+                Err(e) if e.is_cancelled() => return,
+                Err(e) => Err(format!("Background task failed: {e}")),
+            };
+            this.update_in(cx, |shell, window, cx| {
+                if shell.table_op_generation != generation {
+                    return;
+                }
+                shell.table_op_abort = None;
+
+                let (outcome, duration_ms) = match &result {
+                    Ok(qr) => (Outcome::Affected(qr.rows_affected), qr.execution_time_ms),
+                    Err(err) => (
+                        Outcome::Error(err.clone()),
+                        started.elapsed().as_millis() as u64,
+                    ),
+                };
+                let run = NewRun {
+                    connection_id: state.key.connection_id.clone(),
+                    connection_name,
+                    database: state.key.database.clone(),
+                    source: Source::Schema,
+                    sql,
+                    at_ms,
+                    duration_ms,
+                    outcome,
+                };
+                shell
+                    .run_history
+                    .update(cx, |history, cx| history.record(run, cx));
+
+                match result {
+                    Ok(_) => {
+                        let Some(confirm) = shell.table_confirm.take() else {
+                            return;
+                        };
+                        confirm
+                            .restore_focus
+                            .unwrap_or_else(|| shell.focus.clone())
+                            .focus(window, cx);
+                        shell.apply_table_op_success(&state, &input_val, cx);
+                    }
+                    Err(err) => {
+                        if let Some(confirm) = shell.table_confirm.as_mut() {
+                            confirm.running = false;
+                            confirm.error = Some(err);
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Reloads the object tree and synchronizes open tabs after a table op succeeds.
+    fn apply_table_op_success(
+        &mut self,
+        state: &TableOpState,
+        input_val: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_objects(state.key.clone(), cx);
+        match state.kind {
+            TableOpKind::Drop => {
+                let closed = self
+                    .state
+                    .worktree_mut(&state.key)
+                    .close_object_tabs(&state.object);
+                for tab_id in closed {
+                    self.tables.remove(&(state.key.clone(), tab_id));
+                }
+            }
+            TableOpKind::Rename => {
+                let new_ref = state.renamed_object_ref(input_val);
+                let updated = self
+                    .state
+                    .worktree_mut(&state.key)
+                    .rename_object_tabs(&state.object, &new_ref);
+                for tab_id in updated {
+                    if let Some((view, _)) = self.tables.get(&(state.key.clone(), tab_id)) {
+                        let next = new_ref.clone();
+                        view.update(cx, |v, cx| v.rename_object(next, cx));
+                    }
+                }
+            }
+            TableOpKind::Truncate => {
+                for ((k, _), (view, _)) in &self.tables {
+                    if k == &state.key && view.read(cx).object() == state.object {
+                        view.update(cx, |v, cx| v.reload_after_truncate(cx));
+                    }
+                }
+            }
         }
     }
 
@@ -2347,6 +2599,17 @@ impl Shell {
             .is_some_and(|c| c.key.connection_id == id)
         {
             self.close_export_confirm = None;
+        }
+        if self
+            .table_confirm
+            .as_ref()
+            .is_some_and(|c| c.state.key.connection_id == id)
+        {
+            if let Some(handle) = self.table_op_abort.take() {
+                handle.abort();
+            }
+            self.table_op_generation = self.table_op_generation.wrapping_add(1);
+            self.table_confirm = None;
         }
         let sessions: Vec<String> = self
             .agents
