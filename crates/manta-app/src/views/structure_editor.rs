@@ -52,6 +52,9 @@ const COPIED_RESET_DELAY: Duration = Duration::from_secs(2);
 const PREVIEW_MAX_HEIGHT: f32 = 220.;
 const POPOVER_LIST_MAX_HEIGHT: f32 = 220.;
 const ROW_MIN_HEIGHT: f32 = 30.;
+const ADDED_BG_ALPHA: f32 = 0.07;
+const ADDED_HOVER_ALPHA: f32 = 0.09;
+const ERROR_BANNER_BG_ALPHA: f32 = 0.10;
 
 /// Events emitted by [`StructureEditor`] for `TableView` and `Shell` synchronization.
 pub enum StructureEvent {
@@ -1370,7 +1373,9 @@ impl StructureEditor {
                 );
 
                 // Null cell
-                let null_locked_reason = if is_dropped {
+                let null_locked_reason = if self.committing {
+                    Some("Commit in progress")
+                } else if is_dropped {
                     Some("Column marked for drop")
                 } else if let Some(reason) = locked_def_reason {
                     Some(reason)
@@ -1394,6 +1399,9 @@ impl StructureEditor {
                     null_locked_reason,
                     p,
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if this.committing {
+                            return;
+                        }
                         this.commit_active_edit(cx);
                         this.state.toggle_column_nullable(id);
                         this.commit_status = None;
@@ -1424,6 +1432,7 @@ impl StructureEditor {
                 );
 
                 // PK cell
+                let pk_locked_reason = self.committing.then_some("Commit in progress");
                 let pk_cell = grid_cell_shell(
                     ("col-pk", id),
                     col_state.pk_changed,
@@ -1437,9 +1446,12 @@ impl StructureEditor {
                     render_checkbox(
                         ("col-pk-chk", id),
                         col.is_primary_key,
-                        None,
+                        pk_locked_reason,
                         p,
                         cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if this.committing {
+                                return;
+                            }
                             this.commit_active_edit(cx);
                             this.state.toggle_column_pk(id);
                             this.commit_status = None;
@@ -1460,7 +1472,9 @@ impl StructureEditor {
                 });
 
                 // Auto cell
-                let auto_locked_reason = if is_dropped {
+                let auto_locked_reason = if self.committing {
+                    Some("Commit in progress")
+                } else if is_dropped {
                     Some("Column marked for drop")
                 } else if read_only {
                     self.read_only_reason()
@@ -1484,6 +1498,9 @@ impl StructureEditor {
                     auto_locked_reason,
                     p,
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if this.committing {
+                            return;
+                        }
                         this.commit_active_edit(cx);
                         this.state.toggle_column_auto(id);
                         this.commit_status = None;
@@ -1724,8 +1741,7 @@ impl StructureEditor {
                 }))
         })
         .when_some(locked_reason, |d, reason| {
-            d.opacity(0.75)
-                .tooltip(move |window, cx| Tooltip::new(reason).build(window, cx))
+            d.tooltip(move |window, cx| Tooltip::new(reason).build(window, cx))
         })
         .when_some(prefix, |d, (sym, color)| {
             d.child(
@@ -1749,11 +1765,15 @@ impl StructureEditor {
         )
         .when(locked_reason.is_some() && !dropped, |d| {
             d.child(
-                Icon::new(IconName::Lock)
-                    .size(px(10.))
+                div()
                     .flex_none()
                     .ml_1()
-                    .text_color(rgb(p.muted)),
+                    .opacity(0.65)
+                    .child(
+                        Icon::new(IconName::Lock)
+                            .size(px(10.))
+                            .text_color(rgb(p.muted)),
+                    ),
             )
         })
         .into_any_element()
@@ -1872,7 +1892,9 @@ impl StructureEditor {
                 );
 
                 // Unique cell
-                let uniq_locked = if is_dropped {
+                let uniq_locked = if self.committing {
+                    Some("Commit in progress")
+                } else if is_dropped {
                     Some("Index marked for drop")
                 } else if !is_draft {
                     Some("Existing index uniqueness cannot be altered")
@@ -1891,6 +1913,9 @@ impl StructureEditor {
                         uniq_locked,
                         p,
                         cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if this.committing {
+                                return;
+                            }
                             this.commit_active_edit(cx);
                             this.state.toggle_index_unique(id);
                             this.commit_status = None;
@@ -2911,7 +2936,7 @@ impl StructureEditor {
                         .overflow_y_scroll()
                         .px(px(14.))
                         .py_2()
-                        .bg(rgb(composite(p.danger, 0.10, p.tabbar)))
+                        .bg(rgb(composite(p.danger, ERROR_BANNER_BG_ALPHA, p.panel)))
                         .border_t_1()
                         .border_color(with_alpha(p.danger, 0.4))
                         .flex()
@@ -3138,8 +3163,8 @@ fn row_container(
 
     row = match state {
         RowState::Added => row
-            .bg(rgb(composite(p.success, 0.10, p.panel)))
-            .hover(|s| s.bg(rgb(composite(p.success, 0.14, p.panel))))
+            .bg(rgb(composite(p.success, ADDED_BG_ALPHA, p.panel)))
+            .hover(|s| s.bg(rgb(composite(p.success, ADDED_HOVER_ALPHA, p.panel))))
             .child(
                 div()
                     .absolute()
@@ -3886,9 +3911,10 @@ fn committed_object_schema(state: &SchemaEditorState) -> Option<ObjectSchema> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ColField, EditTarget, adjacent_column_target, auto_lock_reason, committed_object_schema,
-        editable_column_fields, filter_type_presets, format_change_breakdown, normalize_schemas,
-        staged_cell_text_color, staged_pill_colors,
+        ADDED_BG_ALPHA, ADDED_HOVER_ALPHA, ColField, ERROR_BANNER_BG_ALPHA, EditTarget,
+        adjacent_column_target, auto_lock_reason, committed_object_schema, editable_column_fields,
+        filter_type_presets, format_change_breakdown, normalize_schemas, staged_cell_text_color,
+        staged_pill_colors,
     };
     use manta_app::schema_edit::{ChangeSummary, SchemaEditorState, type_presets};
     use manta_app::ui::components::composite;
@@ -3907,15 +3933,44 @@ mod tests {
                     ratio >= 4.5,
                     "{name} staged cell contrast on {bg_base:06x}: {ratio}"
                 );
+                // Locked cells render p.muted text at 1.0 opacity over panel, zebra, and hover.
+                let locked_ratio = contrast(p.muted, bg_base);
+                assert!(
+                    locked_ratio >= 4.5,
+                    "{name} locked cell muted contrast on {bg_base:06x}: {locked_ratio}"
+                );
             }
 
             let (pill_fg, pill_bg, _) = staged_pill_colors(&p, p.tabbar);
             let pill_ratio = contrast(pill_fg, pill_bg);
             assert!(pill_ratio >= 4.5, "{name} staged pill contrast: {pill_ratio}");
 
-            let added_bg = composite(p.success, 0.10, p.panel);
-            assert!(contrast(p.text, added_bg) >= 4.5);
-            assert!(contrast(p.success, added_bg) >= 4.5);
+            let error_bg = composite(p.danger, ERROR_BANNER_BG_ALPHA, p.panel);
+            let error_ratio = contrast(p.danger, error_bg);
+            assert!(
+                error_ratio >= 4.5,
+                "{name} error_banner danger contrast on {error_bg:06x}: {error_ratio}"
+            );
+
+            for (label, alpha) in [
+                ("added_rest", ADDED_BG_ALPHA),
+                ("added_hover", ADDED_HOVER_ALPHA),
+            ] {
+                let added_bg = composite(p.success, alpha, p.panel);
+                assert!(
+                    contrast(p.text, added_bg) >= 4.5,
+                    "{name} {label} text contrast"
+                );
+                assert!(
+                    contrast(p.success, added_bg) >= 4.5,
+                    "{name} {label} success contrast"
+                );
+                let muted_ratio = contrast(p.muted, added_bg);
+                assert!(
+                    muted_ratio >= 4.5,
+                    "{name} {label} muted contrast on {added_bg:06x}: {muted_ratio}"
+                );
+            }
 
             let dropped_bg = composite(p.danger, 0.10, p.panel);
             assert!(contrast(p.muted, dropped_bg) >= 4.5);
