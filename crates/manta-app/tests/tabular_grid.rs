@@ -18,6 +18,8 @@ fn col(name: &str, data_type: &str, pk: bool) -> ColumnInfo {
         default_value: None,
         is_auto_generated: false,
         origin: None,
+        is_generated: false,
+        on_update_expr: None,
     }
 }
 
@@ -40,12 +42,16 @@ fn events() -> ObjectSchema {
                 columns: vec!["user_id".into()],
                 is_unique: false,
                 is_primary: false,
+                constraint_name: None,
+                is_immutable: false,
             },
             IndexInfo {
                 name: "sqlite_autoindex_events_1".into(),
                 columns: vec!["kind".into()],
                 is_unique: true,
                 is_primary: false,
+                constraint_name: None,
+                is_immutable: false,
             },
         ],
         foreign_keys: vec![ForeignKeyInfo {
@@ -54,6 +60,8 @@ fn events() -> ObjectSchema {
             referenced_table: "users".into(),
             referenced_columns: vec!["id".into()],
             referenced_database: None,
+            on_delete: None,
+            on_update: None,
         }],
     }
 }

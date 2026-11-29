@@ -571,6 +571,8 @@ fn describe(stmt: &tokio_postgres::Statement) -> (Vec<Type>, Vec<ColumnInfo>) {
             default_value: None,
             is_auto_generated: false,
             origin: None,
+            is_generated: false,
+            on_update_expr: None,
         })
         .collect();
     (types, columns)
@@ -667,6 +669,17 @@ fn kind_label(relkind: &str) -> &'static str {
     }
 }
 
+fn pg_fk_action(code: &str) -> Option<String> {
+    match code {
+        "a" => Some("NO ACTION".into()),
+        "r" => Some("RESTRICT".into()),
+        "c" => Some("CASCADE".into()),
+        "n" => Some("SET NULL".into()),
+        "d" => Some("SET DEFAULT".into()),
+        _ => None,
+    }
+}
+
 async fn object_schema(
     client: &Client,
     oid: i64,
@@ -689,7 +702,7 @@ async fn object_schema(
     let columns = client
         .query(
             "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, \
-                    pg_get_expr(d.adbin, d.adrelid), a.attidentity::text \
+                    pg_get_expr(d.adbin, d.adrelid), a.attidentity::text, a.attgenerated::text \
              FROM pg_attribute a \
              LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
              WHERE a.attrelid = $1::int8::oid AND a.attnum > 0 AND NOT a.attisdropped \
@@ -702,6 +715,7 @@ async fn object_schema(
         .map(|r| {
             let col: String = r.get(0);
             let identity: String = r.get(4);
+            let generated: String = r.get(5);
             ColumnInfo {
                 is_primary_key: pk.contains(&col),
                 name: col,
@@ -710,6 +724,8 @@ async fn object_schema(
                 default_value: r.get(3),
                 is_auto_generated: matches!(identity.as_str(), "a" | "d"),
                 origin: None,
+                is_generated: !generated.is_empty(),
+                on_update_expr: None,
             }
         })
         .collect();
@@ -719,19 +735,30 @@ async fn object_schema(
                     ARRAY(SELECT a.attname::text \
                           FROM unnest(i.indkey::int2[]) WITH ORDINALITY k(attnum, ord) \
                           JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum \
-                          ORDER BY k.ord) \
+                          ORDER BY k.ord), \
+                    con.conname::text, con.contype::text \
              FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid \
+             LEFT JOIN pg_constraint con ON con.conindid = i.indexrelid AND con.contype IN ('u', 'x') \
              WHERE i.indrelid = $1::int8::oid ORDER BY ic.relname",
             &[&oid],
         )
         .await
         .map_err(pg_err)?
         .iter()
-        .map(|r| IndexInfo {
-            name: r.get(0),
-            is_unique: r.get(1),
-            is_primary: r.get(2),
-            columns: r.get(3),
+        .map(|r| {
+            let conname: Option<String> = r.get(4);
+            let contype: Option<String> = r.get(5);
+            IndexInfo {
+                name: r.get(0),
+                is_unique: r.get(1),
+                is_primary: r.get(2),
+                columns: r.get(3),
+                constraint_name: match contype.as_deref() {
+                    Some("u") => conname,
+                    _ => None,
+                },
+                is_immutable: contype.as_deref() == Some("x"),
+            }
         })
         .collect();
     let foreign_keys = client
@@ -745,7 +772,8 @@ async fn object_schema(
                     ARRAY(SELECT a.attname::text \
                           FROM unnest(con.confkey) WITH ORDINALITY k(attnum, ord) \
                           JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum \
-                          ORDER BY k.ord) \
+                          ORDER BY k.ord), \
+                    con.confdeltype::text, con.confupdtype::text \
              FROM pg_constraint con \
              JOIN pg_class fc ON fc.oid = con.confrelid \
              JOIN pg_namespace fn ON fn.oid = fc.relnamespace \
@@ -761,6 +789,8 @@ async fn object_schema(
             referenced_table: r.get(2),
             referenced_columns: r.get(3),
             referenced_database: None,
+            on_delete: r.get::<_, Option<String>>(4).and_then(|c| pg_fk_action(&c)),
+            on_update: r.get::<_, Option<String>>(5).and_then(|c| pg_fk_action(&c)),
         })
         .collect();
     Ok(ObjectSchema {

@@ -445,6 +445,8 @@ mod tests {
             default_value: None,
             is_auto_generated: false,
             origin: None,
+            is_generated: false,
+            on_update_expr: None,
         }];
         preview(m.writer(None), &cols, &[vec![Value::Int(1)]])
     }
@@ -467,6 +469,8 @@ mod tests {
             default_value: None,
             is_auto_generated: false,
             origin: None,
+            is_generated: false,
+            on_update_expr: None,
         }];
         let rows = [vec![Value::Int(1)]];
         let ddl = || Some("CREATE TABLE t (id int4);".to_string());
@@ -511,6 +515,8 @@ mod tests {
                 default_value: None,
                 is_auto_generated: false,
                 origin: None,
+                is_generated: false,
+                on_update_expr: None,
             }],
             indexes: vec![],
             foreign_keys: vec![],

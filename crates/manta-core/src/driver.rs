@@ -106,6 +106,12 @@ pub struct ColumnInfo {
     pub is_auto_generated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<ColumnOrigin>,
+    /// True for GENERATED ALWAYS AS / virtual / stored computed columns (locked from alter).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_generated: bool,
+    /// MySQL/MariaDB `ON UPDATE CURRENT_TIMESTAMP` (preserved on MODIFY/CHANGE COLUMN).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_update_expr: Option<String>,
 }
 
 /// Metadata describing an index on a database object.
@@ -115,6 +121,13 @@ pub struct IndexInfo {
     pub columns: Vec<String>,
     pub is_unique: bool,
     pub is_primary: bool,
+    /// Constraint owning this index on PostgreSQL (e.g. UNIQUE constraint), so dropping
+    /// emits `ALTER TABLE ... DROP CONSTRAINT` instead of failing with `ERROR 2BP01`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constraint_name: Option<String>,
+    /// True for non-droppable engine-managed / EXCLUDE-backed indexes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_immutable: bool,
 }
 
 /// Metadata describing a foreign key constraint on a database object.
@@ -126,6 +139,10 @@ pub struct ForeignKeyInfo {
     pub referenced_columns: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub referenced_database: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_delete: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_update: Option<String>,
 }
 
 /// A foreign key on another table that points at the inspected table.
@@ -399,6 +416,8 @@ mod tests {
                 default_value: None,
                 is_auto_generated: false,
                 origin: None,
+                is_generated: false,
+                on_update_expr: None,
             };
             Ok(QueryResult {
                 columns: vec![col("a"), col("b")],
@@ -474,16 +493,45 @@ mod tests {
             default_value: None,
             is_auto_generated: false,
             origin: None,
+            is_generated: false,
+            on_update_expr: None,
         };
         let v = serde_json::to_value(&col).unwrap();
-        assert!(v.as_object().unwrap().get("origin").is_none());
-        assert!(v.as_object().unwrap().get("is_auto_generated").is_none());
+        let obj = v.as_object().unwrap();
+        assert!(obj.get("origin").is_none());
+        assert!(obj.get("is_auto_generated").is_none());
+        assert!(obj.get("is_generated").is_none());
+        assert!(obj.get("on_update_expr").is_none());
         let decoded: ColumnInfo = serde_json::from_str(
             r#"{"name":"a","data_type":"int","nullable":true,"is_primary_key":false,"default_value":null}"#,
         )
         .unwrap();
         assert_eq!(decoded.origin, None);
         assert!(!decoded.is_auto_generated);
+        assert!(!decoded.is_generated);
+        assert_eq!(decoded.on_update_expr, None);
+    }
+
+    #[test]
+    fn index_info_without_constraint_metadata_serializes_unchanged() {
+        let idx = IndexInfo {
+            name: "idx_a".into(),
+            columns: vec!["a".into()],
+            is_unique: true,
+            is_primary: false,
+            constraint_name: None,
+            is_immutable: false,
+        };
+        let v = serde_json::to_value(&idx).unwrap();
+        let obj = v.as_object().unwrap();
+        assert!(obj.get("constraint_name").is_none());
+        assert!(obj.get("is_immutable").is_none());
+        let decoded: IndexInfo = serde_json::from_str(
+            r#"{"name":"idx_a","columns":["a"],"is_unique":true,"is_primary":false}"#,
+        )
+        .unwrap();
+        assert_eq!(decoded.constraint_name, None);
+        assert!(!decoded.is_immutable);
     }
 
     #[test]
@@ -494,14 +542,21 @@ mod tests {
             referenced_table: "b".into(),
             referenced_columns: vec!["id".into()],
             referenced_database: None,
+            on_delete: None,
+            on_update: None,
         };
         let v = serde_json::to_value(&fk).unwrap();
-        assert!(v.as_object().unwrap().get("referenced_database").is_none());
+        let obj = v.as_object().unwrap();
+        assert!(obj.get("referenced_database").is_none());
+        assert!(obj.get("on_delete").is_none());
+        assert!(obj.get("on_update").is_none());
         let decoded: ForeignKeyInfo = serde_json::from_str(
             r#"{"name":"fk_a","columns":["a"],"referenced_table":"b","referenced_columns":["id"]}"#,
         )
         .unwrap();
         assert_eq!(decoded.referenced_database, None);
+        assert_eq!(decoded.on_delete, None);
+        assert_eq!(decoded.on_update, None);
     }
 
     #[tokio::test]

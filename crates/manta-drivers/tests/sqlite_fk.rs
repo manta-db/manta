@@ -158,3 +158,24 @@ async fn get_schema_matches_sqlite_table_case_insensitively() {
     assert_eq!(target.objects.len(), 1);
     assert_eq!(target.objects[0].name, "parent");
 }
+
+#[tokio::test]
+async fn fk_actions_are_introspected() {
+    let d = driver().await;
+    d.execute_write(
+        "main",
+        "CREATE TABLE users (id INTEGER PRIMARY KEY);
+         CREATE TABLE items (
+             id INTEGER PRIMARY KEY,
+             u INTEGER,
+             FOREIGN KEY (u) REFERENCES users(id) ON DELETE CASCADE ON UPDATE SET NULL
+         );",
+    )
+    .await
+    .unwrap();
+
+    let s = d.get_schema("main", Some("items")).await.unwrap();
+    let fk = &s.objects[0].foreign_keys[0];
+    assert_eq!(fk.on_delete.as_deref(), Some("CASCADE"));
+    assert_eq!(fk.on_update.as_deref(), Some("SET NULL"));
+}

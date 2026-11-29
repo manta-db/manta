@@ -1206,6 +1206,8 @@ impl QueryView {
                                                     default_value: None,
                                                     is_auto_generated: false,
                                                     origin: None,
+                                                    is_generated: false,
+                                                    on_update_expr: None,
                                                 })
                                                 .collect();
                                             let fk_vals: Vec<Value> = indices

@@ -50,6 +50,8 @@ impl DriverAdapter for Mock {
                 default_value: None,
                 is_auto_generated: false,
                 origin: None,
+                is_generated: false,
+                on_update_expr: None,
             }],
             rows: vec![vec![Value::Int(1)]],
             ..Default::default()

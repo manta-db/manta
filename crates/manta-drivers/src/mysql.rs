@@ -153,6 +153,8 @@ fn column_info(col: &Column) -> ColumnInfo {
         default_value: None,
         is_auto_generated: col.flags().contains(ColumnFlags::AUTO_INCREMENT_FLAG),
         origin,
+        is_generated: false,
+        on_update_expr: None,
     }
 }
 
@@ -535,6 +537,113 @@ fn text(row: &Row, i: usize) -> String {
         .unwrap_or_default()
 }
 
+fn is_current_timestamp_keyword(s: &str) -> bool {
+    let t = s.trim();
+    if t.eq_ignore_ascii_case("CURRENT_TIMESTAMP") {
+        return true;
+    }
+    let prefix_len = "current_timestamp(".len();
+    if !t
+        .get(..prefix_len)
+        .is_some_and(|p| p.eq_ignore_ascii_case("current_timestamp("))
+    {
+        return false;
+    }
+    let Some(inner) = t[prefix_len..].strip_suffix(')') else {
+        return false;
+    };
+    inner.is_empty() || inner.chars().all(|c| c.is_ascii_digit())
+}
+
+fn is_mysql_numeric_type(data_type: &str) -> bool {
+    let base = data_type
+        .split('(')
+        .next()
+        .unwrap_or(data_type)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "tinyint"
+            | "smallint"
+            | "mediumint"
+            | "int"
+            | "integer"
+            | "bigint"
+            | "decimal"
+            | "dec"
+            | "numeric"
+            | "fixed"
+            | "float"
+            | "double"
+            | "real"
+            | "bool"
+            | "boolean"
+            | "year"
+            | "bit"
+    )
+}
+
+/// Normalizes `information_schema.COLUMNS.COLUMN_DEFAULT` into a valid SQL default expression.
+pub(crate) fn normalize_mysql_default(
+    engine: EngineKind,
+    raw: Option<&str>,
+    data_type: &str,
+    extra: &str,
+) -> Option<String> {
+    let raw = raw?;
+    if engine == EngineKind::MariaDb {
+        return if raw.eq_ignore_ascii_case("NULL") {
+            None
+        } else {
+            Some(raw.to_string())
+        };
+    }
+
+    let has_default_generated = extra
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .any(|w| w.eq_ignore_ascii_case("DEFAULT_GENERATED"));
+    if has_default_generated {
+        let trimmed = raw.trim();
+        if is_current_timestamp_keyword(trimmed) {
+            return Some(trimmed.to_string());
+        }
+        if trimmed.starts_with('(') && trimmed.ends_with(')') {
+            return Some(trimmed.to_string());
+        }
+        return Some(format!("({trimmed})"));
+    }
+
+    if is_current_timestamp_keyword(raw) || is_mysql_numeric_type(data_type) {
+        return Some(raw.to_string());
+    }
+
+    let escaped = raw.replace('\\', "\\\\").replace('\'', "''");
+    Some(format!("'{escaped}'"))
+}
+
+/// Extracts an `ON UPDATE CURRENT_TIMESTAMP[(n)]` clause from `information_schema.COLUMNS.EXTRA`.
+pub(crate) fn extract_on_update_expr(extra: &str) -> Option<String> {
+    let lower = extra.to_ascii_lowercase();
+    let needle = "on update ";
+    let mut search_from = 0;
+    while let Some(rel) = lower[search_from..].find(needle) {
+        let idx = search_from + rel;
+        let at_boundary = idx == 0 || lower.as_bytes()[idx - 1].is_ascii_whitespace();
+        if at_boundary {
+            let after = lower[idx + needle.len()..].trim_start();
+            let token = after.split_whitespace().next()?;
+            if !token.is_empty() {
+                return Some(token.to_ascii_uppercase());
+            }
+        }
+        search_from = idx + needle.len();
+    }
+    None
+}
+
 #[async_trait]
 impl DriverAdapter for MySqlDriver {
     fn engine(&self) -> EngineKind {
@@ -591,7 +700,7 @@ impl DriverAdapter for MySqlDriver {
             };
             let cols: Vec<Row> = conn
                 .exec(
-                    "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, EXTRA \
+                    "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, EXTRA, DATA_TYPE \
                      FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
                      ORDER BY ORDINAL_POSITION",
                     (db.as_str(), name.as_str()),
@@ -600,14 +709,29 @@ impl DriverAdapter for MySqlDriver {
                 .map_err(my_err)?;
             let columns = cols
                 .iter()
-                .map(|r| ColumnInfo {
-                    name: text(r, 0),
-                    data_type: text(r, 1),
-                    nullable: text(r, 2) == "YES",
-                    is_primary_key: text(r, 3) == "PRI",
-                    default_value: r.get::<Option<String>, _>(4).flatten(),
-                    is_auto_generated: text(r, 5).to_ascii_lowercase().contains("auto_increment"),
-                    origin: None,
+                .map(|r| {
+                    let raw_default = r.get::<Option<String>, _>(4).flatten();
+                    let extra = text(r, 5);
+                    let extra_lower = extra.to_ascii_lowercase();
+                    let bare_type = text(r, 6);
+                    ColumnInfo {
+                        name: text(r, 0),
+                        data_type: text(r, 1),
+                        nullable: text(r, 2) == "YES",
+                        is_primary_key: text(r, 3) == "PRI",
+                        default_value: normalize_mysql_default(
+                            self.engine,
+                            raw_default.as_deref(),
+                            &bare_type,
+                            &extra,
+                        ),
+                        is_auto_generated: extra_lower.contains("auto_increment"),
+                        origin: None,
+                        is_generated: extra_lower
+                            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                            .any(|w| w == "generated"),
+                        on_update_expr: extract_on_update_expr(&extra),
+                    }
                 })
                 .collect();
             let idx: Vec<Row> = conn
@@ -627,17 +751,23 @@ impl DriverAdapter for MySqlDriver {
                         is_primary: iname == "PRIMARY",
                         name: iname,
                         columns: Vec::new(),
+                        constraint_name: None,
+                        is_immutable: false,
                     });
                 }
                 indexes.last_mut().expect("pushed").columns.push(text(r, 2));
             }
             let fks: Vec<Row> = conn
                 .exec(
-                    "SELECT CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, \
-                            REFERENCED_COLUMN_NAME, REFERENCED_TABLE_SCHEMA \
-                     FROM information_schema.KEY_COLUMN_USAGE \
-                     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL \
-                     ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION",
+                    "SELECT kcu.CONSTRAINT_NAME, kcu.COLUMN_NAME, kcu.REFERENCED_TABLE_NAME, \
+                            kcu.REFERENCED_COLUMN_NAME, kcu.REFERENCED_TABLE_SCHEMA, \
+                            rc.DELETE_RULE, rc.UPDATE_RULE \
+                     FROM information_schema.KEY_COLUMN_USAGE kcu \
+                     LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc \
+                       ON rc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA \
+                      AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME \
+                     WHERE kcu.TABLE_SCHEMA = ? AND kcu.TABLE_NAME = ? AND kcu.REFERENCED_TABLE_NAME IS NOT NULL \
+                     ORDER BY kcu.CONSTRAINT_NAME, kcu.ORDINAL_POSITION",
                     (db.as_str(), name.as_str()),
                 )
                 .await
@@ -655,6 +785,8 @@ impl DriverAdapter for MySqlDriver {
                         referenced_table: text(r, 2),
                         referenced_columns: Vec::new(),
                         referenced_database: Some(text(r, 4)),
+                        on_delete: r.get::<Option<String>, _>(5).flatten().filter(|s| !s.is_empty()),
+                        on_update: r.get::<Option<String>, _>(6).flatten().filter(|s| !s.is_empty()),
                     });
                 }
                 let fk = foreign_keys.last_mut().expect("pushed");
@@ -908,5 +1040,65 @@ impl DriverAdapter for MySqlDriver {
         self.execs.clear();
         drop(self.tunnel.lock().unwrap_or_else(|e| e.into_inner()).take());
         self.pool.clone().disconnect().await.map_err(my_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_mysql_default_handles_mysql8_and_mariadb_cases() {
+        assert_eq!(
+            normalize_mysql_default(EngineKind::MySql, Some("O'Brien"), "varchar(64)", ""),
+            Some("'O''Brien'".to_string())
+        );
+        assert_eq!(
+            normalize_mysql_default(EngineKind::MySql, Some(""), "varchar(64)", ""),
+            Some("''".to_string())
+        );
+        assert_eq!(
+            normalize_mysql_default(EngineKind::MySql, Some("42"), "int", ""),
+            Some("42".to_string())
+        );
+        assert_eq!(
+            normalize_mysql_default(
+                EngineKind::MySql,
+                Some("uuid()"),
+                "varchar(36)",
+                "DEFAULT_GENERATED"
+            ),
+            Some("(uuid())".to_string())
+        );
+        assert_eq!(
+            normalize_mysql_default(
+                EngineKind::MySql,
+                Some("CURRENT_TIMESTAMP"),
+                "timestamp",
+                "DEFAULT_GENERATED"
+            ),
+            Some("CURRENT_TIMESTAMP".to_string())
+        );
+        assert_eq!(
+            normalize_mysql_default(EngineKind::MariaDb, Some("'anon'"), "varchar(64)", ""),
+            Some("'anon'".to_string())
+        );
+        assert_eq!(
+            normalize_mysql_default(EngineKind::MariaDb, Some("NULL"), "varchar(64)", ""),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_on_update_expr_captures_current_timestamp_variants() {
+        assert_eq!(
+            extract_on_update_expr("DEFAULT_GENERATED on update CURRENT_TIMESTAMP"),
+            Some("CURRENT_TIMESTAMP".to_string())
+        );
+        assert_eq!(
+            extract_on_update_expr("on update current_timestamp(6)"),
+            Some("CURRENT_TIMESTAMP(6)".to_string())
+        );
+        assert_eq!(extract_on_update_expr("DEFAULT_GENERATED"), None);
     }
 }

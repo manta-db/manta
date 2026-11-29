@@ -610,6 +610,8 @@ mod tests {
             default_value: None,
             is_auto_generated: false,
             origin: None,
+            is_generated: false,
+            on_update_expr: None,
         };
         let cols = vec![col("a"), col("b")];
         let rows: Vec<Vec<Value>> = (1..=3)
@@ -732,6 +734,8 @@ mod tests {
             default_value: None,
             is_auto_generated: false,
             origin: None,
+            is_generated: false,
+            on_update_expr: None,
         }];
         let cancel = AtomicBool::new(true);
         let res = write_loaded(&cols, &[vec![Value::Int(1)]], csv(), &path, &cancel);

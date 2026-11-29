@@ -407,6 +407,8 @@ mod tests {
             default_value: default.map(String::from),
             is_auto_generated: false,
             origin: None,
+            is_generated: false,
+            on_update_expr: None,
         }
     }
 

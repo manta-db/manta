@@ -255,6 +255,8 @@ mod tests {
             default_value: None,
             is_auto_generated: false,
             origin: None,
+            is_generated: false,
+            on_update_expr: None,
         }
     }
 
@@ -265,6 +267,8 @@ mod tests {
             referenced_table: ref_table.into(),
             referenced_columns: ref_cols.iter().map(|s| (*s).into()).collect(),
             referenced_database: None,
+            on_delete: None,
+            on_update: None,
         }
     }
 

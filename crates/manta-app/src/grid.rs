@@ -342,11 +342,26 @@ pub fn reconstruct_ddl(engine: EngineKind, object: &ObjectSchema) -> String {
             .as_deref()
             .map(|n| format!("CONSTRAINT {} ", q(n)))
             .unwrap_or_default();
-        lines.push(format!(
+        let mut clause = format!(
             "{constraint}FOREIGN KEY ({}) REFERENCES {referenced} ({})",
             list(&fk.columns),
             list(&fk.referenced_columns)
-        ));
+        );
+        if let Some(on_delete) = fk
+            .on_delete
+            .as_deref()
+            .filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("NO ACTION"))
+        {
+            clause.push_str(&format!(" ON DELETE {on_delete}"));
+        }
+        if let Some(on_update) = fk
+            .on_update
+            .as_deref()
+            .filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("NO ACTION"))
+        {
+            clause.push_str(&format!(" ON UPDATE {on_update}"));
+        }
+        lines.push(clause);
     }
 
     let mut ddl = format!("CREATE TABLE {table} (\n  {}\n);", lines.join(",\n  "));
@@ -386,6 +401,8 @@ mod tests {
                 default_value: None,
                 is_auto_generated: false,
                 origin: None,
+                is_generated: false,
+                on_update_expr: None,
             }],
             indexes: vec![],
             foreign_keys: vec![ForeignKeyInfo {
@@ -394,6 +411,8 @@ mod tests {
                 referenced_table: "sales.Customers".into(),
                 referenced_columns: vec!["id".into()],
                 referenced_database: None,
+                on_delete: None,
+                on_update: None,
             }],
         };
         let ddl = reconstruct_ddl(EngineKind::Postgres, &obj);
@@ -401,5 +420,38 @@ mod tests {
             ddl.contains("REFERENCES \"sales\".\"Customers\" (\"id\")"),
             "{ddl}"
         );
+    }
+
+    #[test]
+    fn reconstruct_ddl_emits_non_default_fk_actions() {
+        let obj = ObjectSchema {
+            name: "orders".into(),
+            schema: Some("public".into()),
+            kind: "table".into(),
+            columns: vec![ColumnInfo {
+                name: "customer_id".into(),
+                data_type: "integer".into(),
+                nullable: false,
+                is_primary_key: false,
+                default_value: None,
+                is_auto_generated: false,
+                origin: None,
+                is_generated: false,
+                on_update_expr: None,
+            }],
+            indexes: vec![],
+            foreign_keys: vec![ForeignKeyInfo {
+                name: Some("orders_customer_fk".into()),
+                columns: vec!["customer_id".into()],
+                referenced_table: "public.customers".into(),
+                referenced_columns: vec!["id".into()],
+                referenced_database: None,
+                on_delete: Some("CASCADE".into()),
+                on_update: Some("NO ACTION".into()),
+            }],
+        };
+        let ddl = reconstruct_ddl(EngineKind::Postgres, &obj);
+        assert!(ddl.contains("ON DELETE CASCADE"), "{ddl}");
+        assert!(!ddl.contains("ON UPDATE NO ACTION"), "{ddl}");
     }
 }

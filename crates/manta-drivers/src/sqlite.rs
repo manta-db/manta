@@ -78,6 +78,8 @@ fn column_infos(stmt: &rusqlite::Statement<'_>) -> Vec<ColumnInfo> {
                 default_value: None,
                 is_auto_generated: false,
                 origin,
+                is_generated: false,
+                on_update_expr: None,
             }
         })
         .collect()
@@ -306,12 +308,14 @@ fn table_foreign_keys(
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
             ))
         },
     )?;
     let mut foreign_keys: Vec<ForeignKeyInfo> = Vec::new();
     let mut last_id = None;
-    for (id, ref_table, from, to) in fk_rows {
+    for (id, ref_table, from, to, on_update, on_delete) in fk_rows {
         if last_id != Some(id) {
             foreign_keys.push(ForeignKeyInfo {
                 name: None,
@@ -319,6 +323,8 @@ fn table_foreign_keys(
                 referenced_table: ref_table,
                 referenced_columns: Vec::new(),
                 referenced_database: None,
+                on_delete: (!on_delete.is_empty()).then_some(on_delete),
+                on_update: (!on_update.is_empty()).then_some(on_update),
             });
             last_id = Some(id);
         }
@@ -352,6 +358,8 @@ fn object_schema(
             default_value: r.get(4)?,
             is_auto_generated: false,
             origin: None,
+            is_generated: false,
+            on_update_expr: None,
         })
     })?;
 
@@ -374,6 +382,8 @@ fn object_schema(
             columns: cols.into_iter().map(Option::unwrap_or_default).collect(),
             is_unique,
             is_primary,
+            constraint_name: None,
+            is_immutable: false,
         });
     }
 
