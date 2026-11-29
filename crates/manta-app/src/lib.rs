@@ -19,4 +19,5 @@ pub mod query_params;
 pub mod row_ops;
 pub mod schema_edit;
 pub mod state;
+pub mod table_ops;
 pub mod ui;

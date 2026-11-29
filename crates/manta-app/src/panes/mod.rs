@@ -58,7 +58,7 @@ use crate::run_history::RunHistory;
 use crate::views::agent_tab::{AgentStatus, AgentTab, style_terminal};
 use crate::views::approval_drawer::{ApprovalCard, CardMeta, DismissCard};
 use crate::views::command_palette::{self, PaletteState};
-use crate::views::confirm_dialog::{self, CloseExportConfirm, DeleteConfirm};
+use crate::views::confirm_dialog::{self, CloseExportConfirm, DeleteConfirm, TableOpConfirm};
 use crate::views::connection_form::{ConnectionFormView, FormEvent, FormServices};
 use crate::views::plus_menu::PlusMenuState;
 use crate::views::query_editor::{
@@ -94,6 +94,8 @@ pub struct Shell {
     delete_confirm: Option<DeleteConfirm>,
     /// The open "close tab while exporting" confirm dialog.
     close_export_confirm: Option<CloseExportConfirm>,
+    /// The open table lifecycle confirm dialog (`Rename`, `Truncate`, `Drop`).
+    table_confirm: Option<TableOpConfirm>,
     /// Why the last connection delete failed, shown above the connections list.
     delete_error: Option<String>,
     /// Every agent tab, keyed by `agent_session_id` and kept outside the per-worktree views so
@@ -187,10 +189,15 @@ impl Shell {
             // A closed tab or another worktree's hidden terminal leaves nothing focused. An
             // open confirm dialog keeps the focus.
             cx.on_focus_lost(window, |shell, window, cx| {
-                match (&shell.delete_confirm, &shell.close_export_confirm) {
-                    (Some(confirm), _) => confirm.cancel_focus.focus(window, cx),
-                    (None, Some(confirm)) => confirm.keep_focus.focus(window, cx),
-                    (None, None) => shell.focus.focus(window, cx),
+                match (
+                    &shell.delete_confirm,
+                    &shell.close_export_confirm,
+                    &shell.table_confirm,
+                ) {
+                    (Some(confirm), _, _) => confirm.cancel_focus.focus(window, cx),
+                    (None, Some(confirm), _) => confirm.keep_focus.focus(window, cx),
+                    (None, None, Some(confirm)) => confirm.cancel_focus.focus(window, cx),
+                    (None, None, None) => shell.focus.focus(window, cx),
                 }
             }),
         ];
@@ -212,6 +219,7 @@ impl Shell {
             row_menu: None,
             delete_confirm: None,
             close_export_confirm: None,
+            table_confirm: None,
             delete_error: None,
             agents: HashMap::new(),
             tables: HashMap::new(),
@@ -850,6 +858,7 @@ impl Shell {
         if self.state.active_worktree_key() == Some(&key)
             && self.delete_confirm.is_none()
             && self.close_export_confirm.is_none()
+            && self.table_confirm.is_none()
         {
             terminal.focus_handle(cx).focus(window, cx);
         }
@@ -2018,6 +2027,32 @@ impl Shell {
         cx.notify();
     }
 
+    /// Cancel or Esc in the table lifecycle confirm dialog: closes it and gives focus back.
+    pub(crate) fn cancel_table_op(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(confirm) = self.table_confirm.take() else {
+            return;
+        };
+        confirm
+            .restore_focus
+            .unwrap_or_else(|| self.focus.clone())
+            .focus(window, cx);
+        cx.notify();
+    }
+
+    /// Confirms the open table lifecycle dialog when valid and idle.
+    pub(crate) fn confirm_table_op(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(confirm) = self.table_confirm.as_ref() else {
+            return;
+        };
+        if confirm.running {
+            return;
+        }
+        let input = confirm.input.read(cx).value().to_string();
+        if confirm.state.can_confirm(&input) {
+            // Task 8 wires async DDL execution and tab/worktree synchronization here.
+        }
+    }
+
     /// Delete in the confirm dialog: closes it (and the connection's edit form) and deletes.
     /// Focus goes to the shell, never back to a terminal the delete is about to stop.
     pub(crate) fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2389,6 +2424,9 @@ impl Render for Shell {
             })
             .when_some(self.close_export_confirm.as_ref(), |d, confirm| {
                 d.child(confirm_dialog::render_close_export(confirm, cx))
+            })
+            .when_some(self.table_confirm.as_ref(), |d, confirm| {
+                d.child(confirm_dialog::render_table_op(confirm, cx))
             })
     }
 }
