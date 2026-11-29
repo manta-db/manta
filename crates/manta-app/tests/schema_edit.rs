@@ -336,6 +336,22 @@ fn locked_fields_and_immutable_indexes_ignore_mutations() {
     let auto_idx_id = sq_state.indexes[2].id;
     sq_state.toggle_drop_index(auto_idx_id);
     assert!(!sq_state.indexes[2].dropped);
+
+    // Multi-byte UTF-8 index name spanning byte 17 must not panic and remains droppable.
+    let mut sq_utf8 = sample_orders_schema();
+    sq_utf8.indexes.push(IndexInfo {
+        name: "ααααααααα".to_string(),
+        columns: vec!["status".to_string()],
+        is_unique: false,
+        is_primary: false,
+        constraint_name: None,
+        is_immutable: false,
+    });
+    let mut sq_utf8_state = SchemaEditorState::new_alter(EngineKind::Sqlite, sq_utf8);
+    let utf8_idx_id = sq_utf8_state.indexes[2].id;
+    assert!(!sq_utf8_state.indexes[2].is_immutable);
+    sq_utf8_state.toggle_drop_index(utf8_idx_id);
+    assert!(sq_utf8_state.indexes[2].dropped);
 }
 
 #[test]

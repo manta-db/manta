@@ -1114,8 +1114,11 @@ fn is_index_immutable(engine: EngineKind, idx: &IndexInfo) -> bool {
     idx.is_primary
         || idx.is_immutable
         || (engine == EngineKind::Sqlite
-            && idx.name.len() >= 17
-            && idx.name[..17].eq_ignore_ascii_case("sqlite_autoindex_"))
+            && idx
+                .name
+                .as_bytes()
+                .get(..17)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"sqlite_autoindex_")))
 }
 
 fn auto_name(prefix: &str, table: &str, columns: &[String]) -> String {
