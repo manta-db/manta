@@ -17,7 +17,6 @@ pub mod plus_menu;
 pub mod query_editor;
 pub mod result_grid;
 pub mod schema_inspector;
-#[allow(dead_code)] // TODO(Task 7): remove once StructureEditor is wired into TableView and Shell.
 pub mod structure_editor;
 pub mod tabular_grid;
 pub mod title_bar;

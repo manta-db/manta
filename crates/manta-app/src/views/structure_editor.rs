@@ -35,7 +35,7 @@ use manta_app::ui::components::{
 };
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_app::ui::tokens::{Palette, contrast};
-use manta_core::connection::{AccessMode, EngineKind, WorktreeKey};
+use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{
     ColumnInfo, DriverProvider as _, ForeignKeyInfo, IndexInfo, ObjectSchema,
 };
@@ -206,7 +206,8 @@ impl StructureEditor {
             state,
             schemas,
             available_tables,
-            services,
+            services.runtime.clone(),
+            services.manager.clone(),
             history,
             window,
             cx,
@@ -224,7 +225,8 @@ impl StructureEditor {
         access: AccessMode,
         schema: ObjectSchema,
         available_tables: Vec<String>,
-        services: &Services,
+        runtime: Handle,
+        manager: Arc<ConnectionManager>,
         history: Entity<RunHistory>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -237,11 +239,23 @@ impl StructureEditor {
             state,
             Vec::new(),
             available_tables,
-            services,
+            runtime,
+            manager,
             history,
             window,
             cx,
         )
+    }
+
+    /// Updates the connection's display name and access mode after a connection edit.
+    pub fn set_connection(&mut self, connection: &ConnectionConfig, cx: &mut Context<Self>) {
+        self.connection_name = connection.name.clone();
+        self.access = connection.access_mode;
+        if self.is_read_only() {
+            self.editing = None;
+            self.active_popover = None;
+        }
+        cx.notify();
     }
 
     /// Refreshes the Alter baseline after an external reload when there are no uncommitted edits.
@@ -286,7 +300,8 @@ impl StructureEditor {
         state: SchemaEditorState,
         available_schemas: Vec<String>,
         available_tables: Vec<String>,
-        services: &Services,
+        runtime: Handle,
+        manager: Arc<ConnectionManager>,
         history: Entity<RunHistory>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -371,8 +386,8 @@ impl StructureEditor {
             copied_seq: 0,
             last_dirty,
             history,
-            runtime: services.runtime.clone(),
-            manager: services.manager.clone(),
+            runtime,
+            manager,
             _subscriptions: subscriptions,
         }
     }

@@ -1,7 +1,8 @@
 //! Center pane: the active worktree's panes laid out by the split tree, each a tab group with
-//! its own tab strip and "+" menu (new query, approvals, agents). Agent tabs host a terminal, Table and
-//! Schema tabs a [`TableView`](crate::views::tabular_grid::TableView), Query tabs a
-//! [`QueryView`](crate::views::query_editor::QueryView), Result tabs a
+//! its own tab strip and "+" menu (new query, new table, approvals, agents). Agent tabs host a
+//! terminal, Table and Schema tabs a [`TableView`](crate::views::tabular_grid::TableView), New
+//! Table tabs a [`StructureEditor`](crate::views::structure_editor::StructureEditor), Query tabs
+//! a [`QueryView`](crate::views::query_editor::QueryView), Result tabs a
 //! [`ResultGrid`](crate::views::result_grid::ResultGrid).
 //!
 //! Approval cards dock under their agent's pane while it is visible; the others open the
@@ -187,6 +188,22 @@ fn agent_running(shell: &Shell, tab: &TabState) -> bool {
     }
 }
 
+/// Table, Schema, and New Table tabs with uncommitted schema edits get an `accent` dirty dot.
+fn schema_dirty(shell: &Shell, key: &WorktreeKey, tab: &TabState, cx: &App) -> bool {
+    let slot = (key.clone(), tab.id);
+    match &tab.kind {
+        TabKind::Table { .. } | TabKind::Schema { .. } => shell
+            .tables
+            .get(&slot)
+            .is_some_and(|(view, _)| view.read(cx).has_dirty_schema(cx)),
+        TabKind::NewTable { .. } => shell
+            .new_tables
+            .get(&slot)
+            .is_some_and(|(editor, _)| editor.read(cx).has_changes()),
+        _ => false,
+    }
+}
+
 /// The strip's background row (34px tall, like a tab).
 fn strip_frame(cx: &mut Context<Shell>) -> Div {
     let p = palette(cx);
@@ -339,6 +356,15 @@ fn tab_strip(
                                 .size(px(6.))
                                 .rounded_full()
                                 .bg(rgb(p.success)),
+                        )
+                    })
+                    .when(schema_dirty(shell, key, tab, cx), |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(rgb(p.accent)),
                         )
                     })
                     .child(
@@ -822,7 +848,10 @@ fn pane(
                 None => empty_state(p, "Loading…").into_any_element(),
             }
         }
-        TabKind::NewTable { .. } => empty_state(p, "Loading…").into_any_element(),
+        TabKind::NewTable { .. } => match shell.new_tables.get(&(key.clone(), id)) {
+            Some((view, _)) => view.clone().into_any_element(),
+            None => empty_state(p, "Loading…").into_any_element(),
+        },
         TabKind::Query { .. } => match shell.queries.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
             None => empty_state(p, "Loading…").into_any_element(),

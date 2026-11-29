@@ -65,7 +65,10 @@ use crate::views::query_editor::{
     DraftChanged, LinkedSaved, OpenQueryTab, QuerySeed, QueryStores, QueryView,
 };
 use crate::views::result_grid::ResultGrid;
-use crate::views::tabular_grid::{OpenJump, TableView};
+use crate::views::structure_editor::{StructureEditor, StructureEvent};
+use crate::views::tabular_grid::{
+    OpenJump, OpenQueryFromStructure, SchemaDirtyChanged, TableSchemaChanged, TableView,
+};
 use crate::views::title_bar;
 use workspace_pane::{DraggedTab, TabDrag};
 
@@ -101,9 +104,12 @@ pub struct Shell {
     /// Every agent tab, keyed by `agent_session_id` and kept outside the per-worktree views so
     /// switching databases never drops a PTY.
     agents: HashMap<String, AgentTab>,
-    /// Views of Table and Schema tabs, with the subscription that opens FK jump tabs.
+    /// Views of Table and Schema tabs, with subscriptions for FK jumps, schema changes,
+    /// SQLite `Open Query` requests, and tab dirty indicators.
     /// Tab ids are only unique per worktree.
-    tables: HashMap<(WorktreeKey, TabId), (Entity<TableView>, Subscription)>,
+    tables: HashMap<(WorktreeKey, TabId), (Entity<TableView>, [Subscription; 4])>,
+    /// Views of New Table tabs (`TabKind::NewTable`), with their `StructureEvent` subscription.
+    new_tables: HashMap<(WorktreeKey, TabId), (Entity<StructureEditor>, Subscription)>,
     /// Views of Query tabs, with subscriptions for drafts, links, opens, and FK jumps.
     queries: HashMap<(WorktreeKey, TabId), (Entity<QueryView>, [Subscription; 4])>,
     /// What a Query tab opened from the History drawer starts with, until its view exists.
@@ -223,6 +229,7 @@ impl Shell {
             delete_error: None,
             agents: HashMap::new(),
             tables: HashMap::new(),
+            new_tables: HashMap::new(),
             queries: HashMap::new(),
             pending_starts: HashMap::new(),
             library,
@@ -499,11 +506,15 @@ impl Shell {
             .update(cx, |history, cx| history.set_connection_names(names, cx));
     }
 
+    fn is_read_only(&self, key: &WorktreeKey) -> bool {
+        self.connection(&key.connection_id)
+            .is_some_and(|c| c.access_mode == AccessMode::ReadOnly)
+    }
+
     fn active_read_only(&self) -> bool {
         self.state
             .active_worktree_key()
-            .and_then(|k| self.connection(&k.connection_id))
-            .is_some_and(|c| c.access_mode == AccessMode::ReadOnly)
+            .is_some_and(|k| self.is_read_only(k))
     }
 
     fn connection(&self, id: &str) -> Option<&ConnectionConfig> {
@@ -653,8 +664,73 @@ impl Shell {
                 shell.set_completion_names(&key, names, cx);
                 groups
             });
-            shell.objects.insert(key, result.into());
+            let ok = result.is_ok();
+            shell.objects.insert(key.clone(), result.into());
+            if ok {
+                shell.sync_available_tables(&key, cx);
+            }
         });
+    }
+
+    /// Returns schema names loaded for `key` (used by PostgreSQL New Table schema pickers).
+    fn available_schemas(&self, key: &WorktreeKey) -> Vec<String> {
+        let Some(Loadable::Ready(groups)) = self.objects.get(key) else {
+            return Vec::new();
+        };
+        groups.iter().filter_map(|g| g.schema.clone()).collect()
+    }
+
+    /// Returns driver object references for all loaded tables in `key`.
+    fn available_tables(&self, key: &WorktreeKey) -> Vec<String> {
+        let Some(engine) = self.connection(&key.connection_id).map(|c| c.engine) else {
+            return Vec::new();
+        };
+        let Some(Loadable::Ready(groups)) = self.objects.get(key) else {
+            return Vec::new();
+        };
+        let mut tables = Vec::new();
+        for group in groups {
+            for kind_group in &group.kinds {
+                if kind_group.kind == "table" {
+                    for name in &kind_group.objects {
+                        tables.push(object_ref(engine, group.schema.as_deref(), name));
+                    }
+                }
+            }
+        }
+        tables
+    }
+
+    /// Pushes `key`'s loaded table list to all open `TableView` and `NewTable` editors in `key`.
+    fn sync_available_tables(&mut self, key: &WorktreeKey, cx: &mut App) {
+        let tables = self.available_tables(key);
+        for ((k, _), (view, _)) in &self.tables {
+            if k == key {
+                let tables = tables.clone();
+                view.update(cx, |view, cx| view.set_available_tables(tables, cx));
+            }
+        }
+        for ((k, _), (editor, _)) in &self.new_tables {
+            if k == key {
+                let tables = tables.clone();
+                editor.update(cx, |editor, cx| editor.set_available_tables(tables, cx));
+            }
+        }
+    }
+
+    /// Reloads schema and data on any other open `TableView` in `key` targeting `object`.
+    fn reload_sibling_table_views(
+        &mut self,
+        key: &WorktreeKey,
+        source_tab: TabId,
+        object: &str,
+        cx: &mut Context<Self>,
+    ) {
+        for ((k, tab_id), (view, _)) in &self.tables {
+            if k == key && *tab_id != source_tab && view.read(cx).object() == object {
+                view.update(cx, |view, cx| view.refresh_after_external_schema_change(cx));
+            }
+        }
     }
 
     /// Caches `key`'s table and column names and hands them to its open Query tabs.
@@ -748,7 +824,7 @@ impl Shell {
         match action {
             PlusAction::NewQuery => self.open_query(cx),
             PlusAction::OpenTable => self.open_palette(Some(PaletteKind::Table), window, cx),
-            PlusAction::NewTable => self.open_new_table(cx),
+            PlusAction::NewTable => self.open_new_table_in_active(window, cx),
             PlusAction::Approvals => self.toggle_approvals(cx),
             PlusAction::LaunchAgent { kind } => self.launch_agent(kind, window, cx),
             PlusAction::CustomCommand => self.launch_agent(AgentKind::Custom, window, cx),
@@ -927,6 +1003,25 @@ impl Shell {
         cx.notify();
     }
 
+    /// Opens or activates `object` in `key` and switches its `TableView` to Structure mode.
+    #[allow(dead_code)] // TODO(Task 8): remove once worktree context menu calls this.
+    pub(crate) fn open_object_structure(
+        &mut self,
+        key: WorktreeKey,
+        object: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_id = self.state.worktree_mut(&key).open_object(object);
+        if self.state.active_worktree_key() == Some(&key) {
+            self.ensure_table_views(window, cx);
+        }
+        if let Some((view, _)) = self.tables.get(&(key, tab_id)) {
+            view.update(cx, |v, cx| v.set_mode_structure(cx));
+        }
+        cx.notify();
+    }
+
     /// Creates the views of the active worktree's Table and Schema tabs that have none yet.
     fn ensure_table_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = self.state.active_worktree_key().cloned() else {
@@ -950,6 +1045,10 @@ impl Shell {
             })
             .filter(|(id, ..)| !self.tables.contains_key(&(key.clone(), *id)))
             .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let available_tables = self.available_tables(&key);
         for (id, object, inspector_only, initial_filter) in missing {
             let view = cx.new(|cx| {
                 TableView::new(
@@ -958,13 +1057,15 @@ impl Shell {
                     object,
                     inspector_only,
                     initial_filter,
+                    available_tables.clone(),
+                    self.run_history.clone(),
                     &self.services,
                     window,
                     cx,
                 )
             });
             let wk = key.clone();
-            let sub = cx.subscribe(&view, move |this, _, event: &OpenJump, cx| {
+            let jump_sub = cx.subscribe(&view, move |this, _, event: &OpenJump, cx| {
                 let t = &event.0;
                 this.state.worktree_mut(&wk).open_jump(
                     t.object.clone(),
@@ -973,7 +1074,94 @@ impl Shell {
                 );
                 cx.notify();
             });
-            self.tables.insert((key.clone(), id), (view, sub));
+            let wk = key.clone();
+            let schema_sub = cx.subscribe(&view, move |this, _, event: &TableSchemaChanged, cx| {
+                this.load_objects(wk.clone(), cx);
+                this.reload_sibling_table_views(&wk, id, &event.object, cx);
+                cx.notify();
+            });
+            let wk = key.clone();
+            let query_sub =
+                cx.subscribe(&view, move |this, _, event: &OpenQueryFromStructure, cx| {
+                    this.open_query_with(&wk, event.sql.clone(), None, cx);
+                });
+            let dirty_sub = cx.subscribe(&view, move |_, _, _: &SchemaDirtyChanged, cx| {
+                cx.notify();
+            });
+            self.tables.insert(
+                (key.clone(), id),
+                (view, [jump_sub, schema_sub, query_sub, dirty_sub]),
+            );
+        }
+    }
+
+    /// Creates the views of the active worktree's `NewTable` tabs that have none yet.
+    fn ensure_new_table_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.state.active_worktree_key().cloned() else {
+            return;
+        };
+        let (Some(conn), Some(worktree)) = (
+            self.connection(&key.connection_id).cloned(),
+            self.state.worktree(&key),
+        ) else {
+            return;
+        };
+        let missing: Vec<(TabId, Option<String>)> = worktree
+            .tabs
+            .iter()
+            .filter_map(|t| match &t.kind {
+                TabKind::NewTable { schema } => Some((t.id, schema.clone())),
+                _ => None,
+            })
+            .filter(|(id, _)| !self.new_tables.contains_key(&(key.clone(), *id)))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let available_schemas = self.available_schemas(&key);
+        let available_tables = self.available_tables(&key);
+        for (id, schema) in missing {
+            let editor = cx.new(|cx| {
+                StructureEditor::new_create(
+                    key.clone(),
+                    conn.name.clone(),
+                    conn.engine,
+                    conn.access_mode,
+                    schema,
+                    available_schemas.clone(),
+                    available_tables.clone(),
+                    &self.services,
+                    self.run_history.clone(),
+                    window,
+                    cx,
+                )
+            });
+            let wk = key.clone();
+            let sub = cx.subscribe_in(
+                &editor,
+                window,
+                move |this, _, event: &StructureEvent, window, cx| match event {
+                    StructureEvent::TableCreated { object } => {
+                        this.new_tables.remove(&(wk.clone(), id));
+                        this.state
+                            .worktree_mut(&wk)
+                            .replace_tab_with_table(id, object.clone());
+                        this.load_objects(wk.clone(), cx);
+                        if this.state.active_worktree_key() == Some(&wk) {
+                            this.ensure_table_views(window, cx);
+                        }
+                        cx.notify();
+                    }
+                    StructureEvent::OpenQueryRequested { sql } => {
+                        this.open_query_with(&wk, sql.clone(), None, cx);
+                    }
+                    StructureEvent::DirtyChanged(_) => {
+                        cx.notify();
+                    }
+                    StructureEvent::SchemaCommitted { .. } => {}
+                },
+            );
+            self.new_tables.insert((key.clone(), id), (editor, sub));
         }
     }
 
@@ -1007,16 +1195,30 @@ impl Shell {
         cx.notify();
     }
 
-    /// Opens a New Table tab in the active database when not read-only.
-    fn open_new_table(&mut self, cx: &mut Context<Self>) {
-        if self.active_read_only() {
+    /// Opens a New Table tab in `key` (optionally pre-selecting `schema`) when the connection
+    /// is not read-only.
+    pub(crate) fn open_new_table(
+        &mut self,
+        key: WorktreeKey,
+        schema: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_read_only(&key) {
             return;
         }
-        let Some(key) = self.state.active_worktree_key().cloned() else {
-            return;
-        };
-        self.state.worktree_mut(&key).open_new_table(None);
+        self.state.worktree_mut(&key).open_new_table(schema);
+        if self.state.active_worktree_key() == Some(&key) {
+            self.ensure_new_table_views(window, cx);
+        }
         cx.notify();
+    }
+
+    /// Opens a New Table tab in the active database when not read-only.
+    fn open_new_table_in_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(key) = self.state.active_worktree_key().cloned() {
+            self.open_new_table(key, None, window, cx);
+        }
     }
 
     /// Creates the views of the active worktree's Query tabs that have none yet, seeded with
@@ -1326,8 +1528,9 @@ impl Shell {
 
     /// Closes a tab of `key`. For an agent tab, revokes its token, then drops the PTY.
     fn close_tab(&mut self, key: &WorktreeKey, tab: TabId, cx: &mut Context<Self>) {
-        // Dropping a table or query view cancels its running fetch or query.
+        // Dropping a table, structure editor, or query view cancels its running task.
         self.tables.remove(&(key.clone(), tab));
+        self.new_tables.remove(&(key.clone(), tab));
         self.queries.remove(&(key.clone(), tab));
         self.results.remove(&(key.clone(), tab));
         if let Some(session_id) = self.state.worktree_mut(key).close_tab(tab)
@@ -1529,7 +1732,7 @@ impl Shell {
     fn run_app_action(&mut self, action: AppAction, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             AppAction::NewQuery => self.open_query(cx),
-            AppAction::NewTable => self.open_new_table(cx),
+            AppAction::NewTable => self.open_new_table_in_active(window, cx),
             AppAction::NewConnection => self.open_form(window, cx),
             AppAction::LaunchAgent(kind) => self.launch_agent(kind, window, cx),
             AppAction::OpenApprovals => self.toggle_approvals(cx),
@@ -2235,6 +2438,11 @@ impl Shell {
                 view.update(cx, |view, cx| view.set_connection(new, cx));
             }
         }
+        for ((key, _), (editor, _)) in &self.new_tables {
+            if key.connection_id == id {
+                editor.update(cx, |editor, cx| editor.set_connection(new, cx));
+            }
+        }
         for ((key, _), (view, _)) in &self.queries {
             if key.connection_id == id {
                 view.update(cx, |view, cx| view.set_connection(new, cx));
@@ -2294,6 +2502,7 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         self.ensure_table_views(window, cx);
+        self.ensure_new_table_views(window, cx);
         self.ensure_query_views(window, cx);
         self.ensure_result_views(cx);
         self.ensure_cards(window, cx);

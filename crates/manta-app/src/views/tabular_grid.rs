@@ -1,6 +1,6 @@
 //! A Table tab: the paged, virtualized data grid (sortable headers, WHERE bar, row detail,
-//! inline edits staged until committed) and a Structure view with the schema inspector.
-//! A Schema tab shows the inspector alone. All driver calls run on the tokio runtime.
+//! inline edits staged until committed) and a Structure view powered by [`StructureEditor`].
+//! A Schema tab hosts [`StructureEditor`] alone. All driver calls run on the tokio runtime.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -48,10 +48,11 @@ use tokio::runtime::Handle;
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::Services;
+use crate::run_history::RunHistory;
 use crate::views::data_grid::{self, column_widths};
 use crate::views::export_controller::{ExportController, ExportSource};
 use crate::views::fk_peek;
-use crate::views::schema_inspector;
+use crate::views::structure_editor::{StructureEditor, StructureEvent};
 
 /// Reserved `PeekSet` slot for the cell-anchored peek popover (one at a time).
 const POPOVER_SLOT: usize = usize::MAX;
@@ -133,6 +134,11 @@ pub struct TableView {
     peeks: PeekSet,
     peek_tasks: HashMap<usize, AbortHandle>,
     referencing: Loadable<Vec<ReferencingKey>>,
+    schema_tasks: Vec<AbortHandle>,
+    structure: Option<(Entity<StructureEditor>, Subscription)>,
+    schema_dirty: bool,
+    available_tables: Vec<String>,
+    history: Entity<RunHistory>,
     export: ExportController<Self>,
     runtime: Handle,
     manager: Arc<ConnectionManager>,
@@ -144,9 +150,31 @@ pub struct OpenJump(pub FkTarget);
 
 impl EventEmitter<OpenJump> for TableView {}
 
+/// Emitted when a schema change is committed in this table's [`StructureEditor`].
+pub struct TableSchemaChanged {
+    pub object: String,
+}
+
+impl EventEmitter<TableSchemaChanged> for TableView {}
+
+/// Emitted when the SQLite native-guard banner requests opening a Query tab.
+pub struct OpenQueryFromStructure {
+    pub sql: String,
+}
+
+impl EventEmitter<OpenQueryFromStructure> for TableView {}
+
+/// Emitted when the embedded [`StructureEditor`]'s uncommitted dirty state changes.
+pub struct SchemaDirtyChanged;
+
+impl EventEmitter<SchemaDirtyChanged> for TableView {}
+
 impl Drop for TableView {
     fn drop(&mut self) {
         if let Some(job) = self.in_flight.take() {
+            job.abort();
+        }
+        for job in self.schema_tasks.drain(..) {
             job.abort();
         }
         for (_, job) in self.peek_tasks.drain() {
@@ -163,6 +191,8 @@ impl TableView {
         object: String,
         inspector_only: bool,
         initial_filter: Option<String>,
+        available_tables: Vec<String>,
+        history: Entity<RunHistory>,
         services: &Services,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -229,6 +259,11 @@ impl TableView {
             peeks: PeekSet::default(),
             peek_tasks: HashMap::new(),
             referencing: Loadable::Loading,
+            schema_tasks: Vec::new(),
+            structure: None,
+            schema_dirty: false,
+            available_tables,
+            history,
             export: ExportController::new(|view: &mut Self| &mut view.export, Self::export_source),
             runtime: services.runtime.clone(),
             manager: services.manager.clone(),
@@ -246,7 +281,89 @@ impl TableView {
     pub fn set_connection(&mut self, connection: &ConnectionConfig, cx: &mut Context<Self>) {
         self.access = connection.access_mode;
         self.connection_name = connection.name.clone();
+        if let Some((editor, _)) = &self.structure {
+            editor.update(cx, |e, cx| e.set_connection(connection, cx));
+        }
         cx.notify();
+    }
+
+    /// Returns this view's driver object reference.
+    pub fn object(&self) -> &str {
+        &self.object
+    }
+
+    /// Switches the view to Structure mode (used by `Open Structure` in the worktree tree).
+    #[allow(dead_code)] // TODO(Task 8): remove once worktree context menu calls this.
+    pub fn set_mode_structure(&mut self, cx: &mut Context<Self>) {
+        self.set_mode(Mode::Structure, cx);
+    }
+
+    /// Updates this view after its table was renamed, clearing staged data and schema edits
+    /// and reloading the introspected schema and current data page under `new_object`.
+    #[allow(dead_code)] // TODO(Task 8): remove once table rename sync calls this.
+    pub fn rename_object(&mut self, new_object: String, cx: &mut Context<Self>) {
+        self.object = new_object;
+        self.clear_staged_data_state();
+        self.filter_error = None;
+        self.page_error = None;
+        self.structure = None;
+        self.schema_dirty = false;
+        self.load_schema(cx);
+        if !self.inspector_only {
+            self.load_page(cx);
+        }
+        cx.emit(SchemaDirtyChanged);
+        cx.notify();
+    }
+
+    /// Clears staged row edits, resets paging to offset 0, and reloads the data grid after a
+    /// table truncate.
+    #[allow(dead_code)] // TODO(Task 8): remove once table truncate sync calls this.
+    pub fn reload_after_truncate(&mut self, cx: &mut Context<Self>) {
+        if self.inspector_only {
+            return;
+        }
+        self.clear_staged_data_state();
+        self.offset = 0;
+        self.load_page(cx);
+    }
+
+    /// Reloads schema and data when another tab for the same object committed DDL changes.
+    pub fn refresh_after_external_schema_change(&mut self, cx: &mut Context<Self>) {
+        self.load_schema(cx);
+        if !self.inspector_only {
+            self.load_page(cx);
+        }
+    }
+
+    /// Returns `true` when the embedded [`StructureEditor`] has uncommitted schema changes.
+    pub fn has_dirty_schema(&self, cx: &App) -> bool {
+        self.structure
+            .as_ref()
+            .is_some_and(|(editor, _)| editor.read(cx).has_changes())
+    }
+
+    /// Updates the selectable target tables forwarded to the embedded [`StructureEditor`].
+    pub fn set_available_tables(&mut self, tables: Vec<String>, cx: &mut Context<Self>) {
+        self.available_tables = tables.clone();
+        if let Some((editor, _)) = &self.structure {
+            editor.update(cx, |e, cx| e.set_available_tables(tables, cx));
+        }
+        cx.notify();
+    }
+
+    #[allow(dead_code)] // TODO(Task 8): remove once rename_object / reload_after_truncate are called.
+    fn clear_staged_data_state(&mut self) {
+        self.staged.discard();
+        self.selection.clear();
+        self.selected_draft = None;
+        self.selected_cell = None;
+        self.editing = None;
+        self.edit_error = None;
+        self.edit_hint = None;
+        self.show_preview = false;
+        self.commit_status = None;
+        self.clear_peeks();
     }
 
     /// Whether an export is running in this tab.
@@ -334,6 +451,9 @@ impl TableView {
     }
 
     fn load_schema(&mut self, cx: &mut Context<Self>) {
+        for job in self.schema_tasks.drain(..) {
+            job.abort();
+        }
         self.schema = Loadable::Loading;
         self.referencing = Loadable::Loading;
         let manager = self.manager.clone();
@@ -351,7 +471,16 @@ impl TableView {
                 .next()
                 .ok_or_else(|| LoadError::Other(format!("object not found: {object}")))
         });
-        Self::on_done(cx, job, |view, result, _| view.schema = result.into());
+        self.schema_tasks.push(job.abort_handle());
+        Self::on_done(cx, job, |view, result, cx| {
+            view.schema = result.into();
+            if let Loadable::Ready(object) = &view.schema
+                && let Some((editor, _)) = &view.structure
+            {
+                let object = object.clone();
+                editor.update(cx, |e, cx| e.reload_schema(object, cx));
+            }
+        });
 
         let manager = self.manager.clone();
         let (conn, db, object) = (
@@ -363,6 +492,7 @@ impl TableView {
             let driver = manager.driver(&conn).await?;
             Ok::<_, LoadError>(driver.referencing_keys(&db, &object).await?)
         });
+        self.schema_tasks.push(ref_job.abort_handle());
         Self::on_done(cx, ref_job, |view, result, _| {
             view.referencing = result.into();
         });
@@ -2740,20 +2870,79 @@ impl TableView {
             .child(self.render_bottom_bar(cx))
     }
 
+    fn ensure_structure_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.structure.is_some() {
+            return;
+        }
+        let Loadable::Ready(object) = &self.schema else {
+            return;
+        };
+        let schema = object.clone();
+        let key = self.key.clone();
+        let connection_name = self.connection_name.clone();
+        let engine = self.engine;
+        let access = self.access;
+        let available_tables = self.available_tables.clone();
+        let runtime = self.runtime.clone();
+        let manager = self.manager.clone();
+        let history = self.history.clone();
+        let editor = cx.new(|cx| {
+            StructureEditor::new_alter(
+                key,
+                connection_name,
+                engine,
+                access,
+                schema,
+                available_tables,
+                runtime,
+                manager,
+                history,
+                window,
+                cx,
+            )
+        });
+        let sub = cx.subscribe(&editor, |this, _, event: &StructureEvent, cx| match event {
+            StructureEvent::SchemaCommitted { object } => {
+                this.load_schema(cx);
+                if !this.inspector_only {
+                    this.load_page(cx);
+                }
+                cx.emit(TableSchemaChanged {
+                    object: object.clone(),
+                });
+            }
+            StructureEvent::OpenQueryRequested { sql } => {
+                cx.emit(OpenQueryFromStructure { sql: sql.clone() });
+            }
+            StructureEvent::DirtyChanged(dirty) => {
+                if *dirty != this.schema_dirty {
+                    this.schema_dirty = *dirty;
+                    cx.emit(SchemaDirtyChanged);
+                }
+                cx.notify();
+            }
+            StructureEvent::TableCreated { .. } => {}
+        });
+        self.structure = Some((editor, sub));
+    }
+
     fn render_structure(&self, cx: &App) -> AnyElement {
         let p = palette(cx);
+        if let Some((editor, _)) = &self.structure {
+            return editor.clone().into_any_element();
+        }
         match &self.schema {
-            Loadable::Loading => empty_state(p, "Loading structure…").into_any_element(),
-            Loadable::Failed(err) => error_line(p, err.to_string()).into_any_element(),
-            Loadable::Ready(object) => {
-                schema_inspector::render(cx, self.engine, object).into_any_element()
+            Loadable::Loading | Loadable::Ready(_) => {
+                empty_state(p, "Loading structure…").into_any_element()
             }
+            Loadable::Failed(err) => error_line(p, err.to_string()).into_any_element(),
         }
     }
 }
 
 impl Render for TableView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_structure_editor(window, cx);
         if self.popover.is_some() && self.popover_scroll != Some(self.scroll_offsets()) {
             self.popover = None;
             self.popover_scroll = None;
