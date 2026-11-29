@@ -1,5 +1,6 @@
 //! GPUI-free schema editor state model, dialect capability rules, and validation.
 
+pub mod ddl;
 pub mod validate;
 
 use std::fmt;
@@ -7,7 +8,11 @@ use std::fmt;
 use manta_core::connection::{AccessMode, EngineKind};
 use manta_core::driver::{ColumnInfo, ForeignKeyInfo, IndexInfo, ObjectSchema};
 
-pub use validate::{validate, ValidationIssue, ValidationTarget};
+pub use ddl::{
+    CompiledDdl, build_ddl, build_drop_table_sql, build_live_create_ddl, build_rename_table_sql,
+    build_truncate_table_sql,
+};
+pub use validate::{ValidationIssue, ValidationTarget, validate};
 
 /// Active mode of a schema editor session.
 #[derive(Debug, Clone, PartialEq, Eq)]
