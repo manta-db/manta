@@ -20,6 +20,7 @@ pub mod query_params;
 pub mod row_ops;
 pub mod schema_edit;
 pub mod sql_complete;
+pub mod sql_format;
 pub mod sql_spans;
 pub mod state;
 pub mod table_ops;
