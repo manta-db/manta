@@ -9,7 +9,9 @@ use std::sync::Arc;
 use manta_core::MantaError;
 use manta_core::connection::{ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets};
 use manta_core::driver::{
-    CellEdit, DriverAdapter, DriverRegistry, PageRequest, RowDelete, RowInsert, RowMutation, Value,
+    CellEdit, DriverAdapter, DriverRegistry, ImportBatchMsg, ImportedRow, PageRequest, RowDelete,
+    RowErrorPolicy, RowImportPlan, RowImportProgress, RowInsert, RowMutation, SqlChunk,
+    SqlImportProgress, SqlStreamMsg, Value,
 };
 use manta_drivers::register_builtin_drivers;
 use manta_drivers::sql_util::{
@@ -2334,4 +2336,153 @@ async fn live_mysql_apply_mutations_and_rollback() {
             &Value::Text("anon".into()),
         ]
     );
+}
+
+#[tokio::test]
+#[ignore = "requires MANTA_TEST_PG_URL"]
+async fn pg_import_rows_rollback_and_skip_with_savepoint() {
+    let d = pg().await;
+    let t = uniq("manta_imp_pg");
+    d.execute_write(
+        "postgres",
+        &format!(
+            "CREATE TABLE public.\"{t}\" (id INT PRIMARY KEY, amount NUMERIC(10,2) NOT NULL, meta JSONB)"
+        ),
+    )
+    .await
+    .unwrap();
+
+    // 1. Rollback on duplicate PK reports exact row_number and leaves 0 rows.
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let (ptx, mut prx) = tokio::sync::mpsc::channel::<RowImportProgress>(8);
+    let plan = RowImportPlan {
+        create_table_sql: None,
+        target_table: format!("public.{t}"),
+        columns: vec!["id".into(), "amount".into(), "meta".into()],
+        single_transaction: true,
+        on_error: RowErrorPolicy::Rollback,
+    };
+    tokio::spawn(async move {
+        tx.send(ImportBatchMsg::Batch(vec![
+            ImportedRow {
+                row_number: 1,
+                values: vec![
+                    Value::Int(1),
+                    Value::Text("12.50".into()),
+                    Value::Json(serde_json::json!({"ok": true})),
+                ],
+            },
+            ImportedRow {
+                row_number: 2,
+                values: vec![Value::Int(1), Value::Text("9.99".into()), Value::Null],
+            },
+        ]))
+        .await
+        .unwrap();
+        let _ = tx.send(ImportBatchMsg::Finish).await;
+    });
+    tokio::spawn(async move { while prx.recv().await.is_some() {} });
+    let out = d.import_rows("postgres", plan, rx, ptx).await.unwrap();
+    assert!(out.rolled_back);
+    assert_eq!(out.fatal_error.unwrap().row_number, 2);
+
+    // 2. Skip recovers via SAVEPOINT inside one transaction.
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let (ptx, mut prx) = tokio::sync::mpsc::channel::<RowImportProgress>(8);
+    let plan_skip = RowImportPlan {
+        create_table_sql: None,
+        target_table: format!("public.{t}"),
+        columns: vec!["id".into(), "amount".into(), "meta".into()],
+        single_transaction: true,
+        on_error: RowErrorPolicy::Skip,
+    };
+    tokio::spawn(async move {
+        tx.send(ImportBatchMsg::Batch(vec![
+            ImportedRow {
+                row_number: 1,
+                values: vec![Value::Int(1), Value::Text("12.50".into()), Value::Null],
+            },
+            ImportedRow {
+                row_number: 2,
+                values: vec![Value::Int(1), Value::Text("0.00".into()), Value::Null],
+            },
+            ImportedRow {
+                row_number: 3,
+                values: vec![Value::Int(2), Value::Text("25.00".into()), Value::Null],
+            },
+        ]))
+        .await
+        .unwrap();
+        tx.send(ImportBatchMsg::Finish).await.unwrap();
+    });
+    tokio::spawn(async move { while prx.recv().await.is_some() {} });
+    let out = d.import_rows("postgres", plan_skip, rx, ptx).await.unwrap();
+    assert_eq!(out.inserted, 2);
+    assert_eq!(out.failed_count, 1);
+
+    let _ = d
+        .execute_write("postgres", &format!("DROP TABLE IF EXISTS public.\"{t}\""))
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "requires MANTA_TEST_PG_URL"]
+async fn pg_import_sql_session_isolation_discards_connection() {
+    let d = pg().await;
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let (ptx, mut prx) = tokio::sync::mpsc::channel::<SqlImportProgress>(8);
+    tokio::spawn(async move {
+        tx.send(SqlStreamMsg::Statement(SqlChunk {
+            index: 1,
+            line: 1,
+            sql: "SET work_mem = '1234kB'".into(),
+        }))
+        .await
+        .unwrap();
+        tx.send(SqlStreamMsg::Finish).await.unwrap();
+    });
+    tokio::spawn(async move { while prx.recv().await.is_some() {} });
+    let out = d.import_sql("postgres", false, false, rx, ptx).await.unwrap();
+    assert_eq!(out.executed, 1);
+    let check = d.execute_read("postgres", "SHOW work_mem", None).await.unwrap();
+    assert_ne!(cell(&check, 0, 0), &Value::Text("1234kB".into()));
+}
+
+#[tokio::test]
+#[ignore = "requires MANTA_TEST_MYSQL_URL"]
+async fn mysql_import_rows_new_table_rollback_drops_created_table() {
+    let d = mysql().await;
+    let db = "test";
+    let t = uniq("manta_imp_my");
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let (ptx, mut prx) = tokio::sync::mpsc::channel::<RowImportProgress>(8);
+    let plan = RowImportPlan {
+        create_table_sql: Some(format!(
+            "CREATE TABLE `{t}` (`id` INT PRIMARY KEY, `v` VARCHAR(32) NOT NULL)"
+        )),
+        target_table: t.clone(),
+        columns: vec!["id".into(), "v".into()],
+        single_transaction: true,
+        on_error: RowErrorPolicy::Rollback,
+    };
+    tokio::spawn(async move {
+        tx.send(ImportBatchMsg::Batch(vec![
+            ImportedRow {
+                row_number: 1,
+                values: vec![Value::Int(1), Value::Text("a".into())],
+            },
+            ImportedRow {
+                row_number: 2,
+                values: vec![Value::Int(1), Value::Text("dup".into())],
+            },
+        ]))
+        .await
+        .unwrap();
+        let _ = tx.send(ImportBatchMsg::Finish).await;
+    });
+    tokio::spawn(async move { while prx.recv().await.is_some() {} });
+    let out = d.import_rows(db, plan, rx, ptx).await.unwrap();
+    assert!(out.rolled_back);
+    let schema = d.get_schema(db, None).await.unwrap();
+    assert!(!schema.objects.iter().any(|o| o.name == t));
 }

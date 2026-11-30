@@ -16,9 +16,11 @@ use bytes::{BufMut, BytesMut};
 use deadpool_postgres::{ManagerConfig, Object, Pool, RecyclingMethod, Runtime};
 use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{
-    CellEdit, ColumnInfo, ColumnOrigin, DataModel, DriverAdapter, DriverCapabilities,
-    ForeignKeyInfo, IndexInfo, ObjectSchema, PageRequest, QueryResult, ReadBatch, ReadSource,
-    ReferencingKey, RowMutation, SchemaSummary, Value,
+    CellEdit, ColumnInfo, ColumnOrigin, DataModel, DriverAdapter, DriverCapabilities, FailedRow,
+    FailedStatement, ForeignKeyInfo, ImportBatchMsg, ImportedRow, IndexInfo, ObjectSchema,
+    PageRequest, QueryResult, ReadBatch, ReadSource, ReferencingKey, RowErrorPolicy,
+    RowImportOutcome, RowImportPlan, RowImportProgress, RowMutation, SchemaSummary, SqlChunk,
+    SqlImportOutcome, SqlImportProgress, SqlStreamMsg, Value,
 };
 use manta_core::{MantaError, Result};
 use tokio_postgres::tls::MakeTlsConnect;
@@ -28,8 +30,8 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::cancel::{ExecGuard, Executions};
 use crate::sql_util::{
-    build_delete_sql_in, build_edit_sql_in, build_insert_sql_in, build_page_sql_in,
-    build_select_sql_in, quote_qualified,
+    batch_row_cap, build_batch_insert_sql_in, build_delete_sql_in, build_edit_sql_in,
+    build_insert_sql_in, build_page_sql_in, build_select_sql_in, quote_qualified,
 };
 use crate::ssh::{SshTunnel, SshTunnelManager};
 use crate::tls::build_rustls_config;
@@ -1119,6 +1121,371 @@ impl DriverAdapter for PostgresDriver {
         out
     }
 
+    async fn import_rows(
+        &self,
+        database: &str,
+        plan: RowImportPlan,
+        mut rx: tokio::sync::mpsc::Receiver<ImportBatchMsg>,
+        progress_tx: tokio::sync::mpsc::Sender<RowImportProgress>,
+    ) -> Result<RowImportOutcome> {
+        if plan.columns.is_empty() {
+            return Err(MantaError::QueryRejected(
+                "import requires at least one column".into(),
+            ));
+        }
+        let (schema, table) = split_object(&plan.target_table);
+        let cap = batch_row_cap(ENGINE, plan.columns.len(), 500);
+        let single_sql = build_batch_insert_sql_in(ENGINE, schema, table, &plan.columns, 1)?;
+
+        let mut conn = self.acquire(database).await?;
+        conn.dirty = true;
+        let mut exec = self.track(&conn, None).await?;
+        let client = conn.client();
+
+        let result: Result<RowImportOutcome> = async {
+            if plan.single_transaction {
+                client.batch_execute("BEGIN").await.map_err(pg_err)?;
+            }
+            if let Some(ddl) = &plan.create_table_sql
+                && let Err(e) = client.batch_execute(ddl).await
+            {
+                if plan.single_transaction {
+                    let _ = client.batch_execute("ROLLBACK").await;
+                }
+                return Err(pg_err(e));
+            }
+
+            let single_stmt = match client.prepare(&single_sql).await {
+                Ok(s) => s,
+                Err(e) => {
+                    if plan.single_transaction {
+                        let _ = client.batch_execute("ROLLBACK").await;
+                    }
+                    return Err(pg_err(e));
+                }
+            };
+
+            let mut total_inserted = 0u64;
+            let mut total_failed = 0u64;
+            let mut cached_batch: Option<(usize, tokio_postgres::Statement)> = None;
+
+            loop {
+                match rx.recv().await {
+                    None => {
+                        if plan.single_transaction {
+                            let _ = client.batch_execute("ROLLBACK").await;
+                        }
+                        return Err(MantaError::Cancelled);
+                    }
+                    Some(ImportBatchMsg::Finish) => {
+                        if plan.single_transaction {
+                            client.batch_execute("COMMIT").await.map_err(pg_err)?;
+                        }
+                        return Ok(RowImportOutcome {
+                            inserted: total_inserted,
+                            failed_count: total_failed,
+                            rolled_back: false,
+                            fatal_error: None,
+                        });
+                    }
+                    Some(ImportBatchMsg::Batch(batch)) => {
+                        for slice in batch.chunks(cap) {
+                            if slice.is_empty() {
+                                continue;
+                            }
+                            let use_sp = plan.single_transaction;
+                            if use_sp {
+                                client
+                                    .batch_execute("SAVEPOINT manta_imp_batch")
+                                    .await
+                                    .map_err(pg_err)?;
+                            }
+                            let batch_res = pg_exec_batch(
+                                client,
+                                schema,
+                                table,
+                                &plan.columns,
+                                slice,
+                                &mut cached_batch,
+                            )
+                            .await;
+                            match batch_res {
+                                Ok(()) => {
+                                    if use_sp {
+                                        client
+                                            .batch_execute("RELEASE SAVEPOINT manta_imp_batch")
+                                            .await
+                                            .map_err(pg_err)?;
+                                    }
+                                    let n = slice.len() as u64;
+                                    total_inserted += n;
+                                    if progress_tx
+                                        .send(RowImportProgress {
+                                            inserted: n,
+                                            failed: Vec::new(),
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        if plan.single_transaction {
+                                            let _ = client.batch_execute("ROLLBACK").await;
+                                        }
+                                        return Err(MantaError::Cancelled);
+                                    }
+                                }
+                                Err(batch_err) => {
+                                    if use_sp {
+                                        let _ = client
+                                            .batch_execute(
+                                                "ROLLBACK TO SAVEPOINT manta_imp_batch; RELEASE SAVEPOINT manta_imp_batch;",
+                                            )
+                                            .await;
+                                    }
+                                    match plan.on_error {
+                                        RowErrorPolicy::Rollback => {
+                                            let mut fatal = FailedRow {
+                                                row_number: slice[0].row_number,
+                                                error: batch_err.to_string(),
+                                            };
+                                            if client
+                                                .batch_execute("SAVEPOINT manta_imp_probe")
+                                                .await
+                                                .is_ok()
+                                            {
+                                                for row in slice {
+                                                    if let Err(e) =
+                                                        pg_exec_one(client, &single_stmt, row).await
+                                                    {
+                                                        fatal = FailedRow {
+                                                            row_number: row.row_number,
+                                                            error: e.to_string(),
+                                                        };
+                                                        break;
+                                                    }
+                                                }
+                                                let _ = client
+                                                    .batch_execute(
+                                                        "ROLLBACK TO SAVEPOINT manta_imp_probe; RELEASE SAVEPOINT manta_imp_probe;",
+                                                    )
+                                                    .await;
+                                            }
+                                            if plan.single_transaction {
+                                                let _ = client.batch_execute("ROLLBACK").await;
+                                            }
+                                            return Ok(RowImportOutcome {
+                                                inserted: 0,
+                                                failed_count: 1,
+                                                rolled_back: true,
+                                                fatal_error: Some(fatal),
+                                            });
+                                        }
+                                        RowErrorPolicy::StopKeep => {
+                                            let mut batch_ok = 0u64;
+                                            for row in slice {
+                                                match pg_exec_one(client, &single_stmt, row).await {
+                                                    Ok(()) => {
+                                                        batch_ok += 1;
+                                                        total_inserted += 1;
+                                                    }
+                                                    Err(e) => {
+                                                        if batch_ok > 0 {
+                                                            let _ = progress_tx
+                                                                .send(RowImportProgress {
+                                                                    inserted: batch_ok,
+                                                                    failed: Vec::new(),
+                                                                })
+                                                                .await;
+                                                        }
+                                                        return Ok(RowImportOutcome {
+                                                            inserted: total_inserted,
+                                                            failed_count: total_failed + 1,
+                                                            rolled_back: false,
+                                                            fatal_error: Some(FailedRow {
+                                                                row_number: row.row_number,
+                                                                error: e.to_string(),
+                                                            }),
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                            if batch_ok > 0
+                                                && progress_tx
+                                                    .send(RowImportProgress {
+                                                        inserted: batch_ok,
+                                                        failed: Vec::new(),
+                                                    })
+                                                    .await
+                                                    .is_err()
+                                            {
+                                                return Err(MantaError::Cancelled);
+                                            }
+                                        }
+                                        RowErrorPolicy::Skip => {
+                                            let mut batch_ok = 0u64;
+                                            let mut failed_rows = Vec::new();
+                                            for row in slice {
+                                                if use_sp {
+                                                    client
+                                                        .batch_execute("SAVEPOINT manta_imp_row")
+                                                        .await
+                                                        .map_err(pg_err)?;
+                                                }
+                                                match pg_exec_one(client, &single_stmt, row).await {
+                                                    Ok(()) => {
+                                                        if use_sp {
+                                                            client
+                                                                .batch_execute(
+                                                                    "RELEASE SAVEPOINT manta_imp_row",
+                                                                )
+                                                                .await
+                                                                .map_err(pg_err)?;
+                                                        }
+                                                        batch_ok += 1;
+                                                        total_inserted += 1;
+                                                    }
+                                                    Err(e) => {
+                                                        if use_sp {
+                                                            let _ = client
+                                                                .batch_execute(
+                                                                    "ROLLBACK TO SAVEPOINT manta_imp_row; RELEASE SAVEPOINT manta_imp_row;",
+                                                                )
+                                                                .await;
+                                                        }
+                                                        total_failed += 1;
+                                                        failed_rows.push(FailedRow {
+                                                            row_number: row.row_number,
+                                                            error: e.to_string(),
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                            if progress_tx
+                                                .send(RowImportProgress {
+                                                    inserted: batch_ok,
+                                                    failed: failed_rows,
+                                                })
+                                                .await
+                                                .is_err()
+                                            {
+                                                if plan.single_transaction {
+                                                    let _ = client.batch_execute("ROLLBACK").await;
+                                                }
+                                                return Err(MantaError::Cancelled);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .await;
+
+        exec.finish();
+        if matches!(result, Ok(ref o) if o.fatal_error.is_none() || o.rolled_back) {
+            conn.dirty = false;
+        }
+        result
+    }
+
+    async fn import_sql(
+        &self,
+        database: &str,
+        single_transaction: bool,
+        continue_on_error: bool,
+        mut rx: tokio::sync::mpsc::Receiver<SqlStreamMsg>,
+        progress_tx: tokio::sync::mpsc::Sender<SqlImportProgress>,
+    ) -> Result<SqlImportOutcome> {
+        let mut conn = self.acquire(database).await?;
+        // Always discard this connection on drop so session directives inside SQL dumps
+        // (`SET search_path`, `SET work_mem`, etc.) never leak back into the pool.
+        conn.dirty = true;
+        let mut exec = self.track(&conn, None).await?;
+        let client = conn.client();
+
+        let result: Result<SqlImportOutcome> = async {
+            if single_transaction {
+                client.batch_execute("BEGIN").await.map_err(pg_err)?;
+            }
+            let mut executed = 0u64;
+            let mut failed_count = 0u64;
+
+            loop {
+                match rx.recv().await {
+                    None => {
+                        let _ = client.batch_execute("ROLLBACK").await;
+                        return Err(MantaError::Cancelled);
+                    }
+                    Some(SqlStreamMsg::Finish) => {
+                        if single_transaction {
+                            client.batch_execute("COMMIT").await.map_err(pg_err)?;
+                        }
+                        return Ok(SqlImportOutcome {
+                            executed,
+                            failed_count,
+                            rolled_back: false,
+                            fatal_error: None,
+                        });
+                    }
+                    Some(SqlStreamMsg::Statement(SqlChunk { index, line, sql })) => {
+                        match client.simple_query(&sql).await {
+                            Ok(_) => {
+                                executed += 1;
+                                if progress_tx
+                                    .send(SqlImportProgress {
+                                        executed: 1,
+                                        failed: None,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    let _ = client.batch_execute("ROLLBACK").await;
+                                    return Err(MantaError::Cancelled);
+                                }
+                            }
+                            Err(e) => {
+                                let failed = FailedStatement {
+                                    index,
+                                    line,
+                                    snippet: pg_sql_snippet(&sql),
+                                    error: pg_err(e).to_string(),
+                                };
+                                if continue_on_error && !single_transaction {
+                                    failed_count += 1;
+                                    if progress_tx
+                                        .send(SqlImportProgress {
+                                            executed: 0,
+                                            failed: Some(failed),
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        let _ = client.batch_execute("ROLLBACK").await;
+                                        return Err(MantaError::Cancelled);
+                                    }
+                                } else {
+                                    let _ = client.batch_execute("ROLLBACK").await;
+                                    return Ok(SqlImportOutcome {
+                                        executed: if single_transaction { 0 } else { executed },
+                                        failed_count: failed_count + 1,
+                                        rolled_back: single_transaction,
+                                        fatal_error: Some(failed),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .await;
+
+        exec.finish();
+        result
+    }
+
     async fn close(&self) -> Result<()> {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
         let pools: Vec<Pool> = self
@@ -1135,6 +1502,56 @@ impl DriverAdapter for PostgresDriver {
         drop(self.tunnel.lock().unwrap_or_else(|e| e.into_inner()).take());
         Ok(())
     }
+}
+
+fn pg_sql_snippet(sql: &str) -> String {
+    let trimmed = sql.trim();
+    let mut out: String = trimmed
+        .chars()
+        .take(120)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if trimmed.chars().count() > 120 {
+        out.push('…');
+    }
+    out
+}
+
+async fn pg_exec_batch(
+    client: &Client,
+    schema: Option<&str>,
+    table: &str,
+    columns: &[String],
+    rows: &[ImportedRow],
+    cached: &mut Option<(usize, tokio_postgres::Statement)>,
+) -> Result<()> {
+    let stmt = match cached {
+        Some((n, s)) if *n == rows.len() => s,
+        _ => {
+            let sql = build_batch_insert_sql_in(ENGINE, schema, table, columns, rows.len())?;
+            let prepared = client.prepare(&sql).await.map_err(pg_err)?;
+            *cached = Some((rows.len(), prepared));
+            &cached.as_ref().expect("just set").1
+        }
+    };
+    let params: Vec<PgText<'_>> = rows
+        .iter()
+        .flat_map(|r| r.values.iter().map(PgText))
+        .collect();
+    let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+    client.execute(stmt, &refs).await.map_err(pg_err)?;
+    Ok(())
+}
+
+async fn pg_exec_one(
+    client: &Client,
+    stmt: &tokio_postgres::Statement,
+    row: &ImportedRow,
+) -> Result<()> {
+    let params: Vec<PgText<'_>> = row.values.iter().map(PgText).collect();
+    let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+    client.execute(stmt, &refs).await.map_err(pg_err)?;
+    Ok(())
 }
 
 #[cfg(test)]

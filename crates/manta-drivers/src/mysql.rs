@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{
-    CellEdit, ColumnInfo, ColumnOrigin, DataModel, DriverAdapter, DriverCapabilities,
-    ForeignKeyInfo, IndexInfo, ObjectSchema, PageRequest, QueryResult, ReadBatch, ReadSource,
-    ReferencingKey, RowMutation, SchemaSummary, Value,
+    CellEdit, ColumnInfo, ColumnOrigin, DataModel, DriverAdapter, DriverCapabilities, FailedRow,
+    FailedStatement, ForeignKeyInfo, ImportBatchMsg, IndexInfo, ObjectSchema, PageRequest, QueryResult, ReadBatch, ReadSource, ReferencingKey, RowErrorPolicy,
+    RowImportOutcome, RowImportPlan, RowImportProgress, RowMutation, SchemaSummary, SqlChunk,
+    SqlImportOutcome, SqlImportProgress, SqlStreamMsg, Value,
 };
 use manta_core::{MantaError, Result};
 use mysql_async::consts::{ColumnFlags, ColumnType};
@@ -25,8 +26,8 @@ use mysql_async::{
 
 use crate::cancel::{ExecGuard, Executions};
 use crate::sql_util::{
-    build_delete_sql_in, build_edit_sql_in, build_insert_sql_in, build_page_sql_in,
-    build_select_sql_in, quote_ident,
+    batch_row_cap, build_batch_insert_sql_in, build_delete_sql_in, build_edit_sql_in,
+    build_insert_sql_in, build_page_sql_in, build_select_sql_in, quote_ident, quote_qualified,
 };
 use crate::ssh::{SshTunnel, SshTunnelManager};
 
@@ -1036,6 +1037,401 @@ impl DriverAdapter for MySqlDriver {
         out
     }
 
+    async fn import_rows(
+        &self,
+        database: &str,
+        plan: RowImportPlan,
+        mut rx: tokio::sync::mpsc::Receiver<ImportBatchMsg>,
+        progress_tx: tokio::sync::mpsc::Sender<RowImportProgress>,
+    ) -> Result<RowImportOutcome> {
+        if plan.columns.is_empty() {
+            return Err(MantaError::QueryRejected(
+                "import requires at least one column".into(),
+            ));
+        }
+        let (mut conn, mut exec) = self.acquire(database).await?;
+        let schema = self.effective_db(database).map(str::to_string);
+        let cap = batch_row_cap(self.engine, plan.columns.len(), 500);
+        let single_sql = build_batch_insert_sql_in(
+            self.engine,
+            schema.as_deref(),
+            &plan.target_table,
+            &plan.columns,
+            1,
+        )?;
+        let drop_sql = drop_table_if_exists_sql(self.engine, schema.as_deref(), &plan.target_table);
+        let mut created_table = false;
+
+        let out: Result<RowImportOutcome> = async {
+            if let Some(ddl) = &plan.create_table_sql {
+                conn.query_drop(ddl).await.map_err(my_err)?;
+                created_table = true;
+            }
+            if plan.single_transaction {
+                conn.query_drop("START TRANSACTION").await.map_err(my_err)?;
+            }
+
+            let mut total_inserted = 0u64;
+            let mut total_failed = 0u64;
+
+            loop {
+                match rx.recv().await {
+                    None => {
+                        if plan.single_transaction {
+                            let _ = conn.query_drop("ROLLBACK").await;
+                        }
+                        if created_table {
+                            let _ = conn.query_drop(&drop_sql).await;
+                        }
+                        return Err(MantaError::Cancelled);
+                    }
+                    Some(ImportBatchMsg::Finish) => {
+                        if plan.single_transaction {
+                            conn.query_drop("COMMIT").await.map_err(my_err)?;
+                        }
+                        return Ok(RowImportOutcome {
+                            inserted: total_inserted,
+                            failed_count: total_failed,
+                            rolled_back: false,
+                            fatal_error: None,
+                        });
+                    }
+                    Some(ImportBatchMsg::Batch(batch)) => {
+                        for slice in batch.chunks(cap) {
+                            if slice.is_empty() {
+                                continue;
+                            }
+                            let use_sp = plan.single_transaction;
+                            if use_sp {
+                                conn.query_drop("SAVEPOINT manta_imp_batch")
+                                    .await
+                                    .map_err(my_err)?;
+                            }
+                            let batch_sql = build_batch_insert_sql_in(
+                                self.engine,
+                                schema.as_deref(),
+                                &plan.target_table,
+                                &plan.columns,
+                                slice.len(),
+                            )?;
+                            let params: Vec<MyValue> = slice
+                                .iter()
+                                .flat_map(|r| r.values.iter().map(to_my))
+                                .collect();
+                            match conn.exec_drop(&batch_sql, Params::Positional(params)).await {
+                                Ok(()) => {
+                                    if use_sp {
+                                        conn.query_drop("RELEASE SAVEPOINT manta_imp_batch")
+                                            .await
+                                            .map_err(my_err)?;
+                                    }
+                                    let n = slice.len() as u64;
+                                    total_inserted += n;
+                                    if progress_tx
+                                        .send(RowImportProgress {
+                                            inserted: n,
+                                            failed: Vec::new(),
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        if plan.single_transaction {
+                                            let _ = conn.query_drop("ROLLBACK").await;
+                                        }
+                                        if created_table {
+                                            let _ = conn.query_drop(&drop_sql).await;
+                                        }
+                                        return Err(MantaError::Cancelled);
+                                    }
+                                }
+                                Err(batch_err) => {
+                                    if use_sp {
+                                        let _ = conn
+                                            .query_drop("ROLLBACK TO SAVEPOINT manta_imp_batch")
+                                            .await;
+                                        let _ = conn
+                                            .query_drop("RELEASE SAVEPOINT manta_imp_batch")
+                                            .await;
+                                    }
+                                    match plan.on_error {
+                                        RowErrorPolicy::Rollback => {
+                                            let mut fatal = FailedRow {
+                                                row_number: slice[0].row_number,
+                                                error: my_err(batch_err).to_string(),
+                                            };
+                                            if conn
+                                                .query_drop("SAVEPOINT manta_imp_probe")
+                                                .await
+                                                .is_ok()
+                                            {
+                                                for row in slice {
+                                                    let p: Vec<MyValue> =
+                                                        row.values.iter().map(to_my).collect();
+                                                    if let Err(e) = conn
+                                                        .exec_drop(
+                                                            &single_sql,
+                                                            Params::Positional(p),
+                                                        )
+                                                        .await
+                                                    {
+                                                        fatal = FailedRow {
+                                                            row_number: row.row_number,
+                                                            error: my_err(e).to_string(),
+                                                        };
+                                                        break;
+                                                    }
+                                                }
+                                                let _ = conn
+                                                    .query_drop(
+                                                        "ROLLBACK TO SAVEPOINT manta_imp_probe",
+                                                    )
+                                                    .await;
+                                                let _ = conn
+                                                    .query_drop("RELEASE SAVEPOINT manta_imp_probe")
+                                                    .await;
+                                            }
+                                            if plan.single_transaction {
+                                                let _ = conn.query_drop("ROLLBACK").await;
+                                            }
+                                            if created_table {
+                                                let _ = conn.query_drop(&drop_sql).await;
+                                            }
+                                            return Ok(RowImportOutcome {
+                                                inserted: 0,
+                                                failed_count: 1,
+                                                rolled_back: true,
+                                                fatal_error: Some(fatal),
+                                            });
+                                        }
+                                        RowErrorPolicy::StopKeep => {
+                                            let mut batch_ok = 0u64;
+                                            for row in slice {
+                                                let p: Vec<MyValue> =
+                                                    row.values.iter().map(to_my).collect();
+                                                match conn
+                                                    .exec_drop(&single_sql, Params::Positional(p))
+                                                    .await
+                                                {
+                                                    Ok(()) => {
+                                                        batch_ok += 1;
+                                                        total_inserted += 1;
+                                                    }
+                                                    Err(e) => {
+                                                        if batch_ok > 0 {
+                                                            let _ = progress_tx
+                                                                .send(RowImportProgress {
+                                                                    inserted: batch_ok,
+                                                                    failed: Vec::new(),
+                                                                })
+                                                                .await;
+                                                        }
+                                                        return Ok(RowImportOutcome {
+                                                            inserted: total_inserted,
+                                                            failed_count: total_failed + 1,
+                                                            rolled_back: false,
+                                                            fatal_error: Some(FailedRow {
+                                                                row_number: row.row_number,
+                                                                error: my_err(e).to_string(),
+                                                            }),
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                            if batch_ok > 0
+                                                && progress_tx
+                                                    .send(RowImportProgress {
+                                                        inserted: batch_ok,
+                                                        failed: Vec::new(),
+                                                    })
+                                                    .await
+                                                    .is_err()
+                                            {
+                                                return Err(MantaError::Cancelled);
+                                            }
+                                        }
+                                        RowErrorPolicy::Skip => {
+                                            let mut batch_ok = 0u64;
+                                            let mut failed_rows = Vec::new();
+                                            for row in slice {
+                                                if use_sp {
+                                                    conn.query_drop("SAVEPOINT manta_imp_row")
+                                                        .await
+                                                        .map_err(my_err)?;
+                                                }
+                                                let p: Vec<MyValue> =
+                                                    row.values.iter().map(to_my).collect();
+                                                match conn
+                                                    .exec_drop(&single_sql, Params::Positional(p))
+                                                    .await
+                                                {
+                                                    Ok(()) => {
+                                                        if use_sp {
+                                                            conn.query_drop(
+                                                                "RELEASE SAVEPOINT manta_imp_row",
+                                                            )
+                                                            .await
+                                                            .map_err(my_err)?;
+                                                        }
+                                                        batch_ok += 1;
+                                                        total_inserted += 1;
+                                                    }
+                                                    Err(e) => {
+                                                        if use_sp {
+                                                            let _ = conn
+                                                                .query_drop(
+                                                                    "ROLLBACK TO SAVEPOINT manta_imp_row",
+                                                                )
+                                                                .await;
+                                                            let _ = conn
+                                                                .query_drop(
+                                                                    "RELEASE SAVEPOINT manta_imp_row",
+                                                                )
+                                                                .await;
+                                                        }
+                                                        total_failed += 1;
+                                                        failed_rows.push(FailedRow {
+                                                            row_number: row.row_number,
+                                                            error: my_err(e).to_string(),
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                            if progress_tx
+                                                .send(RowImportProgress {
+                                                    inserted: batch_ok,
+                                                    failed: failed_rows,
+                                                })
+                                                .await
+                                                .is_err()
+                                            {
+                                                if plan.single_transaction {
+                                                    let _ = conn.query_drop("ROLLBACK").await;
+                                                }
+                                                if created_table {
+                                                    let _ = conn.query_drop(&drop_sql).await;
+                                                }
+                                                return Err(MantaError::Cancelled);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .await;
+
+        exec.finish();
+        if out.is_err() {
+            let _ = conn.disconnect().await;
+        }
+        out
+    }
+
+    async fn import_sql(
+        &self,
+        database: &str,
+        single_transaction: bool,
+        continue_on_error: bool,
+        mut rx: tokio::sync::mpsc::Receiver<SqlStreamMsg>,
+        progress_tx: tokio::sync::mpsc::Sender<SqlImportProgress>,
+    ) -> Result<SqlImportOutcome> {
+        let (mut conn, mut exec) = self.acquire(database).await?;
+
+        let out: Result<SqlImportOutcome> = async {
+            if single_transaction {
+                conn.query_drop("START TRANSACTION").await.map_err(my_err)?;
+            }
+            let mut executed = 0u64;
+            let mut failed_count = 0u64;
+
+            loop {
+                match rx.recv().await {
+                    None => {
+                        let _ = conn.query_drop("ROLLBACK").await;
+                        return Err(MantaError::Cancelled);
+                    }
+                    Some(SqlStreamMsg::Finish) => {
+                        if single_transaction {
+                            conn.query_drop("COMMIT").await.map_err(my_err)?;
+                        }
+                        return Ok(SqlImportOutcome {
+                            executed,
+                            failed_count,
+                            rolled_back: false,
+                            fatal_error: None,
+                        });
+                    }
+                    Some(SqlStreamMsg::Statement(SqlChunk { index, line, sql })) => {
+                        let ran: Result<()> = async {
+                            let mut res = conn.query_iter(&sql).await.map_err(my_err)?;
+                            while !res.is_empty() {
+                                res.collect::<Row>().await.map_err(my_err)?;
+                            }
+                            Ok(())
+                        }
+                        .await;
+                        match ran {
+                            Ok(()) => {
+                                executed += 1;
+                                if progress_tx
+                                    .send(SqlImportProgress {
+                                        executed: 1,
+                                        failed: None,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    let _ = conn.query_drop("ROLLBACK").await;
+                                    return Err(MantaError::Cancelled);
+                                }
+                            }
+                            Err(e) => {
+                                let failed = FailedStatement {
+                                    index,
+                                    line,
+                                    snippet: my_sql_snippet(&sql),
+                                    error: e.to_string(),
+                                };
+                                if continue_on_error && !single_transaction {
+                                    failed_count += 1;
+                                    if progress_tx
+                                        .send(SqlImportProgress {
+                                            executed: 0,
+                                            failed: Some(failed),
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        let _ = conn.query_drop("ROLLBACK").await;
+                                        return Err(MantaError::Cancelled);
+                                    }
+                                } else {
+                                    let _ = conn.query_drop("ROLLBACK").await;
+                                    return Ok(SqlImportOutcome {
+                                        executed: if single_transaction { 0 } else { executed },
+                                        failed_count: failed_count + 1,
+                                        rolled_back: single_transaction,
+                                        fatal_error: Some(failed),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .await;
+
+        exec.finish();
+        // Always disconnect rather than returning to pool so dump session variables
+        // (`SET FOREIGN_KEY_CHECKS=0`, etc.) never leak.
+        let _ = conn.disconnect().await;
+        out
+    }
+
     async fn close(&self) -> Result<()> {
         self.execs.clear();
         drop(self.tunnel.lock().unwrap_or_else(|e| e.into_inner()).take());
@@ -1043,9 +1439,41 @@ impl DriverAdapter for MySqlDriver {
     }
 }
 
+fn drop_table_if_exists_sql(engine: EngineKind, schema: Option<&str>, table: &str) -> String {
+    format!(
+        "DROP TABLE IF EXISTS {}",
+        quote_qualified(engine, schema, table)
+    )
+}
+
+fn my_sql_snippet(sql: &str) -> String {
+    let trimmed = sql.trim();
+    let mut out: String = trimmed
+        .chars()
+        .take(120)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if trimmed.chars().count() > 120 {
+        out.push('…');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_table_if_exists_quotes_schema_and_table() {
+        assert_eq!(
+            drop_table_if_exists_sql(EngineKind::MySql, Some("shop"), "bad`tbl"),
+            "DROP TABLE IF EXISTS `shop`.`bad``tbl`"
+        );
+        assert_eq!(
+            drop_table_if_exists_sql(EngineKind::MariaDb, None, "items"),
+            "DROP TABLE IF EXISTS `items`"
+        );
+    }
 
     #[test]
     fn normalize_mysql_default_handles_mysql8_and_mariadb_cases() {
