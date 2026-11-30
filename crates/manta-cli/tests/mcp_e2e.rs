@@ -221,6 +221,7 @@ async fn mcp_workspace_protocol_tools_resources_and_jsonrpc_errors() {
         json!({"jsonrpc":"2.0","id":9,"method":"resources/templates/list"}).to_string(),
         json!({"jsonrpc":"2.0","id":10,"method":"resources/read","params":{"uri":"manta://connection/conn-1/sales%2F2026/schema"}}).to_string(),
         json!({"jsonrpc":"2.0","id":11,"method":"resources/read","params":{"uri":"manta://unknown"}}).to_string(),
+        json!({"jsonrpc":"2.0","id":12,"method":"resources/read","params":{"uri":"manta://connection/conn-1//schema"}}).to_string(),
     ]
     .join("\n")
         + "\n";
@@ -232,7 +233,7 @@ async fn mcp_workspace_protocol_tools_resources_and_jsonrpc_errors() {
     // Parse error (-32700) and id:null (-32600) both emitted; notification emitted NOTHING.
     assert!(responses.iter().any(|r| r["error"]["code"] == -32700));
     assert!(responses.iter().any(|r| r["error"]["code"] == -32600));
-    assert_eq!(responses.len(), 13, "{responses:?}");
+    assert_eq!(responses.len(), 14, "{responses:?}");
 
     // Initialize negotiated 2025-03-26.
     let init = by_id(&responses, &json!(1));
@@ -279,8 +280,9 @@ async fn mcp_workspace_protocol_tools_resources_and_jsonrpc_errors() {
     assert_eq!(schema_res["mimeType"], "application/json");
     assert!(schema_res["text"].as_str().unwrap().contains("users"));
 
-    // Unknown resource returns -32002.
+    // Unknown resource or empty database segment returns -32002.
     assert_eq!(by_id(&responses, &json!(11))["error"]["code"], -32002);
+    assert_eq!(by_id(&responses, &json!(12))["error"]["code"], -32002);
 
     handle.shutdown().await;
 }

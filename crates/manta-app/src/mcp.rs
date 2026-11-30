@@ -30,8 +30,9 @@ impl McpSettings {
 
     /// Toggles `id`'s exposure. Returns `true` if `id` is now enabled, `false` if now disabled.
     pub fn toggle_connection(&mut self, id: &str) -> bool {
-        if let Some(pos) = self.disabled_connections.iter().position(|d| d == id) {
-            self.disabled_connections.remove(pos);
+        let before = self.disabled_connections.len();
+        self.disabled_connections.retain(|d| d != id);
+        if self.disabled_connections.len() < before {
             true
         } else {
             self.disabled_connections.push(id.to_string());
@@ -185,6 +186,7 @@ fn toml_basic_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
             c => out.push(c),
         }
     }

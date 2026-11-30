@@ -252,6 +252,10 @@ impl Shell {
             // A closed tab or another worktree's hidden terminal leaves nothing focused. An
             // open confirm dialog keeps the focus.
             cx.on_focus_lost(window, |shell, window, cx| {
+                if let Some((dialog, _)) = &shell.mcp_dialog {
+                    dialog.update(cx, |d, cx| d.focus_initial(window, cx));
+                    return;
+                }
                 match (
                     &shell.delete_confirm,
                     &shell.close_export_confirm,
@@ -2097,7 +2101,9 @@ impl Shell {
 
     /// Esc outside the palette: closes the "+" menu; otherwise lets the key go on.
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.open {
+        if self.mcp_dialog.is_some() {
+            self.close_mcp_dialog(window, cx);
+        } else if self.palette.open {
             self.close_palette(window, cx);
         } else if self.plus_menu.open {
             self.set_plus_menu_open(self.plus_menu.group, false, window, cx);
@@ -2790,6 +2796,8 @@ impl Shell {
             DeleteOutcome::Failed(message) => {
                 log::warn!("{message}");
                 self.delete_error = Some(message);
+                // Restore the connection in the workspace MCP catalog since deletion failed.
+                self.sync_mcp_workspace_connections(cx);
             }
         }
         cx.notify();
@@ -3608,6 +3616,7 @@ impl Shell {
                 Ok(tok) => {
                     self.mcp_token = Some(tok);
                     self.mcp_token_error = None;
+                    self.sync_mcp_config();
                 }
                 Err(err) => self.mcp_token_error = Some(err),
             }
@@ -3672,16 +3681,18 @@ impl Shell {
             }
         } else {
             self.ui_prefs.mcp.enabled = false;
-            if let Ok(bridge) = &self.services.bridge {
-                let handle = bridge.handle.clone();
-                self.services.runtime.spawn(async move {
-                    handle.revoke_mcp_session().await;
-                });
-            }
         }
         let persisted = self.ui_prefs.mcp.enabled;
         save_ui_prefs(cx, move |prefs| prefs.mcp.enabled = persisted);
+        // Disable in WorkspaceCatalog BEFORE revoking pending approvals so no concurrent
+        // mutate can sneak in between revocation and config sync.
         self.sync_mcp_config();
+        if !persisted && let Ok(bridge) = &self.services.bridge {
+            let handle = bridge.handle.clone();
+            self.services.runtime.spawn(async move {
+                handle.revoke_mcp_session().await;
+            });
+        }
         self.sync_mcp_dialog_view(cx);
         cx.notify();
     }
@@ -3770,7 +3781,10 @@ impl Render for Shell {
             ..
         } = self.ui_prefs;
         let pending = self.pending_approvals();
-        let mcp_active = cfg!(unix) && self.ui_prefs.mcp.enabled && self.services.bridge.is_ok();
+        let mcp_active = cfg!(unix)
+            && self.ui_prefs.mcp.enabled
+            && self.mcp_token.is_some()
+            && self.services.bridge.is_ok();
         let chrome = title_bar::chrome(window);
         let corners = chrome.corners;
         // Surfaces that touch a window corner follow the frame's rounding (GPUI clips to

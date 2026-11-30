@@ -757,6 +757,13 @@ fn handle_resources_read(
         let Ok(database) = percent_decode_segment(parts[1]) else {
             return rpc_err(id, -32002, format!("invalid database segment in URI: {uri}"));
         };
+        if connection.trim().is_empty() || database.trim().is_empty() {
+            return rpc_err(
+                id,
+                -32002,
+                format!("empty connection or database segment in URI: {uri}"),
+            );
+        }
         BridgeMethod::Schema {
             object: None,
             connection: Some(connection),

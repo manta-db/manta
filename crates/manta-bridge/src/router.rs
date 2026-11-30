@@ -361,25 +361,28 @@ async fn mutate(
         &statement,
     )?;
     let driver = shared.drivers.driver(&scope.connection_id).await?;
+    // Re-verify immediately after `driver().await` so a revoked token or disabled MCP
+    // connection cannot even execute the optional `preview` read query.
+    let live = reverify_live_scope(shared, is_workspace, token, scope)?;
 
     let preview = match preview {
         Some(query) => {
             check_execution(
-                scope.engine,
+                live.engine,
                 AccessMode::ReadOnly,
                 ExecutionIntent::Read,
                 &query,
             )?;
             let result = driver
-                .execute_read(&scope.database, &query, Some(PREVIEW_LIMIT))
+                .execute_read(&live.database, &query, Some(PREVIEW_LIMIT))
                 .await?;
             Some(ApprovalPreview::new(query, result))
         }
         None => None,
     };
 
-    // The connection or MCP config may have been edited while we awaited the driver / preview.
-    let live = reverify_live_scope(shared, is_workspace, token, scope)?;
+    // The connection or MCP config may have been edited again while we awaited `preview`.
+    let live = reverify_live_scope(shared, is_workspace, token, &live)?;
     let scope = &live;
     let decision = check_execution(
         scope.engine,
@@ -433,7 +436,7 @@ async fn mutate(
             // so this fresh record cannot outlive its authorization.
             if let Err(err) = reverify_live_scope(shared, is_workspace, token, scope) {
                 if is_workspace {
-                    let _ = shared
+                    if shared
                         .approvals
                         .decide(
                             &id,
@@ -441,7 +444,13 @@ async fn mutate(
                                 note: Some(err.to_string()),
                             },
                         )
-                        .await;
+                        .await
+                        .is_err()
+                    {
+                        // Human approved in the microsecond after submit: fail cleanly so the
+                        // record never stalls in `Executing`.
+                        let _ = shared.approvals.complete(&id, Err(err.to_string())).await;
+                    }
                 } else {
                     shared
                         .approvals

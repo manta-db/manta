@@ -126,7 +126,7 @@ impl Render for McpDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         let mono = mono_font(cx);
-        let active = self.enabled && self.bridge_error.is_none();
+        let active = self.enabled && self.bridge_error.is_none() && self.token.is_some();
 
         let status_pill = if active {
             pill(
@@ -398,9 +398,10 @@ impl Render for McpDialog {
                                                         None,
                                                     )
                                                     .on_click(cx.listener(
-                                                        |this, _: &ClickEvent, _, cx| {
+                                                        |this, _: &ClickEvent, window, cx| {
                                                             this.copied = false;
                                                             this.confirm_regen = false;
+                                                            this.focus.focus(window, cx);
                                                             cx.emit(McpDialogEvent::RegenerateToken);
                                                         },
                                                     )),
@@ -408,8 +409,9 @@ impl Render for McpDialog {
                                                 .child(
                                                     ghost_button("mcp-regen-cancel", "Cancel", None)
                                                         .on_click(cx.listener(
-                                                            |this, _: &ClickEvent, _, cx| {
+                                                            |this, _: &ClickEvent, window, cx| {
                                                                 this.confirm_regen = false;
+                                                                this.focus.focus(window, cx);
                                                                 cx.notify();
                                                             },
                                                         )),
@@ -423,8 +425,9 @@ impl Render for McpDialog {
                                             )
                                             .disabled(self.token.is_none())
                                             .on_click(cx.listener(
-                                                |this, _: &ClickEvent, _, cx| {
+                                                |this, _: &ClickEvent, window, cx| {
                                                     this.confirm_regen = true;
+                                                    this.focus.focus(window, cx);
                                                     cx.notify();
                                                 },
                                             ))

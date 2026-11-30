@@ -1195,3 +1195,53 @@ async fn workspace_mcp_approval_client_name_targeted_reject_and_live_toctou_guar
     }
     assert_eq!(h.mock.writes.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn workspace_mcp_revoked_during_driver_await_blocks_preview_query() {
+    let mock = Arc::new(Mock::default());
+    let provider = Arc::new(GatedProvider {
+        mock: mock.clone(),
+        entered: tokio::sync::Notify::new(),
+        gate: tokio::sync::Notify::new(),
+    });
+    let h = harness_provider(mock, provider.clone(), Duration::from_secs(30)).await;
+    let ws_token = generate_token();
+    h.handle.set_workspace_connections(vec![ws_conn(
+        "c1",
+        "Prod",
+        EngineKind::Postgres,
+        AccessMode::ApprovalRequired,
+        Some("db"),
+    )]);
+    h.handle
+        .set_mcp_config(true, Some(ws_token.clone()), Default::default());
+
+    let mut c = Client::connect(&h.path).await;
+    c.send_named(
+        &ws_token,
+        Some("Cursor".into()),
+        BridgeMethod::Mutate {
+            statement: "DELETE FROM x".into(),
+            reason: "test".into(),
+            preview: Some("SELECT 1".into()),
+            wait_secs: Some(5),
+            connection: Some("c1".into()),
+            database: Some("db".into()),
+        },
+    )
+    .await;
+
+    // Wait until mutate is awaiting `drivers.driver("c1")`, then disable MCP.
+    provider.entered.notified().await;
+    h.handle
+        .set_mcp_config(false, Some(ws_token), Default::default());
+    provider.gate.notify_one();
+
+    let r = tokio::time::timeout(Duration::from_secs(5), c.recv())
+        .await
+        .unwrap();
+    assert_eq!(code(&r), "auth");
+    // Preview SELECT must NOT have executed after MCP was disabled!
+    assert_eq!(h.mock.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(h.mock.writes.load(Ordering::SeqCst), 0);
+}
