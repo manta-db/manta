@@ -17,12 +17,9 @@ pub struct SqlSplitError {
 fn strip_leading_comments(engine: EngineKind, mut s: &str) -> &str {
     loop {
         s = s.trim_start();
-        if s.starts_with("--") {
-            s = match s.find('\n') {
-                Some(i) => &s[i + 1..],
-                None => return "",
-            };
-        } else if matches!(engine, EngineKind::MySql | EngineKind::MariaDb) && s.starts_with('#') {
+        if s.starts_with("--")
+            || (matches!(engine, EngineKind::MySql | EngineKind::MariaDb) && s.starts_with('#'))
+        {
             s = match s.find('\n') {
                 Some(i) => &s[i + 1..],
                 None => return "",

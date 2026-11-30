@@ -35,7 +35,6 @@ pub enum FailedArtifact {
 }
 
 pub enum ImportWorktreeState {
-    Idle,
     Running {
         file_name: String,
         is_sql: bool,
@@ -206,7 +205,7 @@ pub fn render_toast(
     let detail_el = || div().text_size(px(11.)).text_color(rgb(p.muted));
 
     let (icon, color, title, detail, primary_btn, persistent) = match state {
-        ImportWorktreeState::Idle | ImportWorktreeState::Running { .. } => return None,
+        ImportWorktreeState::Running { .. } => return None,
         ImportWorktreeState::Done(summary) => match &summary.kind {
             ImportSuccessKind::Rows {
                 table,

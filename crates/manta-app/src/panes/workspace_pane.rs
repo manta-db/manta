@@ -25,6 +25,7 @@ use manta_core::connection::WorktreeKey;
 
 use super::Shell;
 use crate::views::approval_drawer::{self, ApprovalCard};
+use crate::views::import_status::{self, ImportToastActions};
 use crate::views::plus_menu::plus_menu;
 
 /// Agent sessions whose tab is visible in the worktree's layout.
@@ -125,6 +126,38 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
             toggle_history,
         )
     });
+    let import_state = shell.import_state(key);
+    let cancel_key = key.clone();
+    let import_strip = import_state.and_then(|st| {
+        import_status::render_strip(
+            st,
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.cancel_import(&cancel_key, cx);
+            }),
+            cx,
+        )
+    });
+    let save_key = key.clone();
+    let retry_key = key.clone();
+    let dismiss_key = key.clone();
+    let import_toast = import_state.and_then(|st| {
+        import_status::render_toast(
+            st,
+            ImportToastActions {
+                on_save_failed: Box::new(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.save_failed_import_artifact(save_key.clone(), window, cx);
+                })),
+                on_retry: Box::new(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.retry_failed_import(retry_key.clone(), window, cx);
+                })),
+                on_dismiss: Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.dismiss_import_toast(&dismiss_key, cx);
+                })),
+            },
+            cx,
+        )
+    });
+
     // A worktree without tabs has no pane; a bare strip keeps its "+" menu reachable.
     pane.when(worktree.tabs.is_empty(), |d| {
         d.child(
@@ -147,12 +180,15 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     })
     .child(
         div()
+            .relative()
             .flex_1()
             .min_h_0()
             .flex()
             .child(div().flex_1().min_w_0().h_full().child(body))
-            .children(drawer),
+            .children(drawer)
+            .children(import_toast),
     )
+    .children(import_strip)
 }
 
 fn tab_label(shell: &Shell, tab: &TabState) -> String {

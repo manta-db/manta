@@ -397,9 +397,7 @@ pub async fn run_data_import(
     })?;
     let _ = collector.await;
 
-    if let Err(prod_err) = prod_res {
-        return Err(prod_err);
-    }
+    prod_res?;
 
     match drv_res {
         Err(MantaError::Cancelled) => Err(ImportFailure {
@@ -573,9 +571,7 @@ pub async fn run_sql_import(
     })?;
     let _ = collector.await;
 
-    if let Err(prod_err) = prod_res {
-        return Err(prod_err);
-    }
+    prod_res?;
 
     match drv_res {
         Err(MantaError::Cancelled) => Err(ImportFailure {

@@ -5,6 +5,9 @@ mod workspace_pane;
 mod worktree_pane;
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
@@ -20,9 +23,17 @@ use manta_app::connection_edit::{
     classify_change, delete_outcome,
 };
 use manta_app::explorer::{LoadError, Loadable, SchemaGroup, group_objects, shows_schema_level};
-use manta_app::form::StoredSecrets;
+use manta_app::form::{StoredSecrets, engine_label};
 use manta_app::grid::object_ref;
 use manta_app::history::{HistoryStore, NewRun, Outcome, Source, TabStart, migrate_legacy};
+use manta_app::import::ImportFileKind;
+use manta_app::import::detect::{probe_file, read_sql_preview};
+use manta_app::import::dialog::{ImportDataModel, ImportSqlModel};
+use manta_app::import::run::{
+    DataImportRequest, ImportFailure, ImportProgress, ImportSuccessKind, SqlImportRequest,
+    run_data_import, run_sql_import,
+};
+use manta_app::import::tabular::sample_file;
 use manta_app::plus_menu::{
     PlusAction, PlusEntry, filter_plus_entries, plus_menu_entries, step_highlight,
 };
@@ -38,7 +49,7 @@ use manta_app::ui::chrome::env_label;
 use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, PaletteTarget};
 use manta_app::ui::prefs::{ThemePref, UiPrefs};
 use manta_app::ui::shortcuts::{
-    self, CloseOverlay, ExportData, NewQuery, OpenApprovals, OpenPalette, OpenTable,
+    self, CloseOverlay, ExportData, ImportFile, NewQuery, OpenApprovals, OpenPalette, OpenTable,
     ToggleConnections, ToggleWorktree,
 };
 use manta_app::ui::theme_runtime::{ActiveTheme, palette, save_ui_prefs, set_theme_pref};
@@ -61,6 +72,9 @@ use crate::views::approval_drawer::{ApprovalCard, CardMeta, DismissCard};
 use crate::views::command_palette::{self, PaletteState};
 use crate::views::confirm_dialog::{self, CloseExportConfirm, DeleteConfirm, TableOpConfirm};
 use crate::views::connection_form::{ConnectionFormView, FormEvent, FormServices};
+use crate::views::import_dialog::{ImportDialog, ImportDialogEvent};
+use crate::views::import_sql_dialog::{ImportSqlDialog, ImportSqlDialogEvent};
+use crate::views::import_status::{FailedArtifact, ImportRetry, ImportWorktreeState};
 use crate::views::plus_menu::PlusMenuState;
 use crate::views::query_editor::{
     DraftChanged, LinkedSaved, OpenQueryTab, QuerySeed, QueryStores, QueryView,
@@ -68,13 +82,35 @@ use crate::views::query_editor::{
 use crate::views::result_grid::ResultGrid;
 use crate::views::structure_editor::{StructureEditor, StructureEvent};
 use crate::views::tabular_grid::{
-    OpenJump, OpenQueryFromStructure, SchemaDirtyChanged, TableSchemaChanged, TableView,
+    OpenImportData, OpenJump, OpenQueryFromStructure, SchemaDirtyChanged, TableSchemaChanged,
+    TableView,
 };
 use crate::views::title_bar;
 use workspace_pane::{DraggedTab, TabDrag};
 
 /// Size of a new agent PTY until the terminal view lays out and resizes it.
 const INITIAL_GRID: (u16, u16) = (80, 24);
+const IMPORT_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const IMPORT_TOAST_AUTOHIDE: Duration = Duration::from_secs(6);
+
+enum ImportModal {
+    Data {
+        view: Entity<ImportDialog>,
+        _sub: Subscription,
+    },
+    Sql {
+        view: Entity<ImportSqlDialog>,
+        _sub: Subscription,
+    },
+}
+
+struct ActiveImport {
+    state: ImportWorktreeState,
+    cancel: Arc<AtomicBool>,
+    abort: Option<AbortHandle>,
+    _poll: Option<Task<()>>,
+    _hide: Option<Task<()>>,
+}
 
 pub struct Shell {
     state: WorkspaceState,
@@ -111,9 +147,13 @@ pub struct Shell {
     /// switching databases never drops a PTY.
     agents: HashMap<String, AgentTab>,
     /// Views of Table and Schema tabs, with subscriptions for FK jumps, schema changes,
-    /// SQLite `Open Query` requests, and tab dirty indicators.
+    /// SQLite `Open Query` requests, tab dirty indicators, and table import requests.
     /// Tab ids are only unique per worktree.
-    tables: HashMap<(WorktreeKey, TabId), (Entity<TableView>, [Subscription; 4])>,
+    tables: HashMap<(WorktreeKey, TabId), (Entity<TableView>, [Subscription; 5])>,
+    /// Per-worktree active or recently completed import state.
+    imports: HashMap<WorktreeKey, ActiveImport>,
+    /// Currently open Import Data or Import SQL modal, if any.
+    import_modal: Option<ImportModal>,
     /// Views of New Table tabs (`TabKind::NewTable`), with their `StructureEvent` subscription.
     new_tables: HashMap<(WorktreeKey, TabId), (Entity<StructureEditor>, Subscription)>,
     /// Views of Query tabs, with subscriptions for drafts, links, opens, and FK jumps.
@@ -237,6 +277,8 @@ impl Shell {
             delete_error: None,
             agents: HashMap::new(),
             tables: HashMap::new(),
+            imports: HashMap::new(),
+            import_modal: None,
             new_tables: HashMap::new(),
             queries: HashMap::new(),
             pending_starts: HashMap::new(),
@@ -1095,9 +1137,20 @@ impl Shell {
             let dirty_sub = cx.subscribe(&view, move |_, _, _: &SchemaDirtyChanged, cx| {
                 cx.notify();
             });
+            let wk = key.clone();
+            let import_sub =
+                cx.subscribe_in(&view, window, move |this, _, event: &OpenImportData, window, cx| {
+                    this.start_import_picker(
+                        wk.clone(),
+                        Some(event.0.clone()),
+                        false,
+                        window,
+                        cx,
+                    );
+                });
             self.tables.insert(
                 (key.clone(), id),
-                (view, [jump_sub, schema_sub, query_sub, dirty_sub]),
+                (view, [jump_sub, schema_sub, query_sub, dirty_sub, import_sub]),
             );
         }
     }
@@ -1762,7 +1815,7 @@ impl Shell {
             AppAction::ToggleConnections => self.toggle_connections(cx),
             AppAction::ToggleWorktree => self.toggle_worktree(cx),
             AppAction::Export => self.export_active(window, cx),
-            AppAction::Import => {}
+            AppAction::Import => self.import_active(window, cx),
         }
         cx.notify();
     }
@@ -1825,6 +1878,16 @@ impl Shell {
                 "Export…",
                 active_location.clone(),
                 AppAction::Export,
+            ));
+        }
+        if let Some(wk) = active.as_ref()
+            && !self.active_read_only()
+            && !self.is_import_running(wk)
+        {
+            items.push(action(
+                "Import file…",
+                active_location.clone(),
+                AppAction::Import,
             ));
         }
         if let Some(conn) = self
@@ -2761,6 +2824,698 @@ impl Shell {
             self.services.runtime.spawn(apply);
         }
     }
+
+    pub(crate) fn import_state(&self, key: &WorktreeKey) -> Option<&ImportWorktreeState> {
+        self.imports.get(key).map(|a| &a.state)
+    }
+
+    pub(crate) fn is_import_running(&self, key: &WorktreeKey) -> bool {
+        self.imports.get(key).is_some_and(|a| a.state.running())
+    }
+
+    fn import_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.state.active_worktree_key().cloned() else {
+            return;
+        };
+        self.start_import_picker(key, None, true, window, cx);
+    }
+
+    pub(crate) fn start_import_picker(
+        &mut self,
+        key: WorktreeKey,
+        initial_table: Option<String>,
+        allow_sql: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conn) = self.connection(&key.connection_id).cloned() else {
+            return;
+        };
+        if conn.access_mode == AccessMode::ReadOnly {
+            self.set_import_error(
+                key,
+                ImportFailure {
+                    cancelled: false,
+                    at_label: "Import blocked".into(),
+                    reason: "Connection is read-only".into(),
+                    rolled_back: false,
+                },
+                None,
+                cx,
+            );
+            return;
+        }
+        if self.is_import_running(&key) {
+            return;
+        }
+
+        let prompt = if allow_sql {
+            "Select CSV, TSV, JSON, JSONL, or SQL file to import"
+        } else {
+            "Select CSV, TSV, JSON, or JSONL file to import"
+        };
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        let csv_defaults = self.ui_prefs.import_csv;
+        let manager = self.services.manager.clone();
+        let runtime = self.services.runtime.clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+
+            let probe_res = runtime
+                .spawn_blocking(move || probe_file(&path, allow_sql))
+                .await
+                .unwrap_or_else(|e| Err(format!("File inspection failed: {e}")));
+            let probe = match probe_res {
+                Ok(p) => p,
+                Err(reason) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.set_import_error(
+                            key.clone(),
+                            ImportFailure {
+                                cancelled: false,
+                                at_label: "Unsupported file".into(),
+                                reason,
+                                rolled_back: false,
+                            },
+                            None,
+                            cx,
+                        );
+                    });
+                    return;
+                }
+            };
+
+            match probe.kind {
+                ImportFileKind::Data(fmt) => {
+                    let opts = csv_defaults.with_delimiter(probe.detected_delimiter);
+                    let sample_path = probe.path.clone();
+                    let sample_fut = runtime
+                        .spawn_blocking(move || sample_file(&sample_path, fmt, opts, 200));
+                    let db_name = key.database.clone();
+                    let conn_id = key.connection_id.clone();
+                    let schema_fut = runtime.spawn(async move {
+                        let drv = manager.driver(&conn_id).await?;
+                        drv.get_schema(&db_name, None).await
+                    });
+
+                    let sample = match sample_fut
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Sampling failed: {e}")))
+                    {
+                        Ok(s) => s,
+                        Err(reason) => {
+                            let _ = this.update(cx, |shell, cx| {
+                                shell.set_import_error(
+                                    key.clone(),
+                                    ImportFailure {
+                                        cancelled: false,
+                                        at_label: "Could not read file".into(),
+                                        reason,
+                                        rolled_back: false,
+                                    },
+                                    None,
+                                    cx,
+                                );
+                            });
+                            return;
+                        }
+                    };
+                    let tables = match schema_fut.await {
+                        Ok(Ok(summary)) => summary.objects,
+                        Ok(Err(e)) => {
+                            let _ = this.update(cx, |shell, cx| {
+                                shell.set_import_error(
+                                    key.clone(),
+                                    ImportFailure {
+                                        cancelled: false,
+                                        at_label: "Could not read database schema".into(),
+                                        reason: e.to_string(),
+                                        rolled_back: false,
+                                    },
+                                    None,
+                                    cx,
+                                );
+                            });
+                            return;
+                        }
+                        Err(e) => {
+                            let _ = this.update(cx, |shell, cx| {
+                                shell.set_import_error(
+                                    key.clone(),
+                                    ImportFailure {
+                                        cancelled: false,
+                                        at_label: "Could not read database schema".into(),
+                                        reason: e.to_string(),
+                                        rolled_back: false,
+                                    },
+                                    None,
+                                    cx,
+                                );
+                            });
+                            return;
+                        }
+                    };
+                    let model = ImportDataModel::new(
+                        conn.engine,
+                        conn.env_tag,
+                        key.database.clone(),
+                        probe,
+                        opts,
+                        sample,
+                        tables,
+                        initial_table.clone(),
+                    );
+                    let _ = this.update_in(cx, |shell, window, cx| {
+                        shell.open_import_data_modal(key, model, initial_table, allow_sql, window, cx);
+                    });
+                }
+                ImportFileKind::Sql { gzip } => {
+                    let sql_path = probe.path.clone();
+                    let preview = match runtime
+                        .spawn_blocking(move || read_sql_preview(&sql_path, gzip, 30))
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Preview failed: {e}")))
+                    {
+                        Ok(text) => text,
+                        Err(reason) => {
+                            let _ = this.update(cx, |shell, cx| {
+                                shell.set_import_error(
+                                    key.clone(),
+                                    ImportFailure {
+                                        cancelled: false,
+                                        at_label: "Could not read SQL file".into(),
+                                        reason,
+                                        rolled_back: false,
+                                    },
+                                    None,
+                                    cx,
+                                );
+                            });
+                            return;
+                        }
+                    };
+                    let model = ImportSqlModel::new(
+                        conn.engine,
+                        conn.env_tag,
+                        key.database.clone(),
+                        probe,
+                        preview,
+                    );
+                    let _ = this.update_in(cx, |shell, window, cx| {
+                        shell.open_import_sql_modal(key, model, window, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn open_import_data_modal(
+        &mut self,
+        key: WorktreeKey,
+        model: ImportDataModel,
+        initial_table: Option<String>,
+        allow_sql: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let subtitle = self.import_subtitle(&key);
+        let view = cx.new(|cx| ImportDialog::new(model, subtitle, window, cx));
+        view.update(cx, |d, cx| d.focus_initial(window, cx));
+        let wk = key.clone();
+        let init_tbl = initial_table.clone();
+        let sub = cx.subscribe_in(&view, window, move |this, _, ev: &ImportDialogEvent, window, cx| {
+            match ev {
+                ImportDialogEvent::Confirmed(req, snapshot) => {
+                    this.import_modal = None;
+                    this.launch_data_import(
+                        wk.clone(),
+                        req.clone(),
+                        ImportRetry::Data(snapshot.clone()),
+                        window,
+                        cx,
+                    );
+                }
+                ImportDialogEvent::ChangeFile => {
+                    this.import_modal = None;
+                    this.start_import_picker(wk.clone(), init_tbl.clone(), allow_sql, window, cx);
+                }
+                ImportDialogEvent::Cancelled => {
+                    this.import_modal = None;
+                    this.focus.focus(window, cx);
+                }
+            }
+            cx.notify();
+        });
+        self.import_modal = Some(ImportModal::Data { view, _sub: sub });
+        cx.notify();
+    }
+
+    fn open_import_sql_modal(
+        &mut self,
+        key: WorktreeKey,
+        model: ImportSqlModel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let subtitle = self.import_subtitle(&key);
+        let view = cx.new(|cx| ImportSqlDialog::new(model, subtitle, window, cx));
+        view.update(cx, |d, cx| d.focus_initial(window, cx));
+        let wk = key.clone();
+        let sub = cx.subscribe_in(&view, window, move |this, _, ev: &ImportSqlDialogEvent, window, cx| {
+            match ev {
+                ImportSqlDialogEvent::Confirmed(req, snapshot) => {
+                    this.import_modal = None;
+                    this.launch_sql_import(
+                        wk.clone(),
+                        req.clone(),
+                        ImportRetry::Sql(snapshot.clone()),
+                        window,
+                        cx,
+                    );
+                }
+                ImportSqlDialogEvent::ChangeFile => {
+                    this.import_modal = None;
+                    this.start_import_picker(wk.clone(), None, true, window, cx);
+                }
+                ImportSqlDialogEvent::Cancelled => {
+                    this.import_modal = None;
+                    this.focus.focus(window, cx);
+                }
+            }
+            cx.notify();
+        });
+        self.import_modal = Some(ImportModal::Sql { view, _sub: sub });
+        cx.notify();
+    }
+
+    fn import_subtitle(&self, key: &WorktreeKey) -> String {
+        match self.connection(&key.connection_id) {
+            Some(c) => format!("{} · {} ({})", key.database, c.name, engine_label(c.engine)),
+            None => format!("{} · {}", key.database, key.connection_id),
+        }
+    }
+
+    fn launch_data_import(
+        &mut self,
+        key: WorktreeKey,
+        req: DataImportRequest,
+        retry: ImportRetry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conn) = self.connection(&key.connection_id).cloned() else {
+            return;
+        };
+        let total_bytes = std::fs::metadata(&req.path).map_or(0, |m| m.len());
+        let progress = ImportProgress::new(total_bytes);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let file_name = req.file_name.clone();
+
+        let manager = self.services.manager.clone();
+        let conn_id = key.connection_id.clone();
+        let db = key.database.clone();
+        let access = conn.access_mode;
+        let run_progress = progress.clone();
+        let run_cancel = cancel.clone();
+
+        let join = self.services.runtime.spawn(async move {
+            let drv = manager.driver(&conn_id).await.map_err(|e| ImportFailure {
+                cancelled: false,
+                at_label: "Could not connect".into(),
+                reason: e.to_string(),
+                rolled_back: false,
+            })?;
+            run_data_import(drv, access, db, req, run_progress, run_cancel).await
+        });
+        let abort = join.abort_handle();
+        let poll = self.spawn_import_poll(window, cx);
+
+        self.imports.insert(
+            key.clone(),
+            ActiveImport {
+                state: ImportWorktreeState::Running {
+                    file_name,
+                    is_sql: false,
+                    progress,
+                },
+                cancel,
+                abort: Some(abort),
+                _poll: Some(poll),
+                _hide: None,
+            },
+        );
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = match join.await {
+                Ok(res) => res,
+                Err(e) if e.is_cancelled() => Err(ImportFailure {
+                    cancelled: true,
+                    at_label: "Import cancelled".into(),
+                    reason: "Cancelled".into(),
+                    rolled_back: true,
+                }),
+                Err(e) => Err(ImportFailure {
+                    cancelled: false,
+                    at_label: "Import failed".into(),
+                    reason: e.to_string(),
+                    rolled_back: false,
+                }),
+            };
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.finish_import(key, outcome, retry, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn launch_sql_import(
+        &mut self,
+        key: WorktreeKey,
+        req: SqlImportRequest,
+        retry: ImportRetry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conn) = self.connection(&key.connection_id).cloned() else {
+            return;
+        };
+        let total_bytes = std::fs::metadata(&req.path).map_or(0, |m| m.len());
+        let progress = ImportProgress::new(total_bytes);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let file_name = req.file_name.clone();
+
+        let manager = self.services.manager.clone();
+        let conn_id = key.connection_id.clone();
+        let db = key.database.clone();
+        let access = conn.access_mode;
+        let run_progress = progress.clone();
+        let run_cancel = cancel.clone();
+
+        let join = self.services.runtime.spawn(async move {
+            let drv = manager.driver(&conn_id).await.map_err(|e| ImportFailure {
+                cancelled: false,
+                at_label: "Could not connect".into(),
+                reason: e.to_string(),
+                rolled_back: false,
+            })?;
+            run_sql_import(drv, access, db, req, run_progress, run_cancel).await
+        });
+        let abort = join.abort_handle();
+        let poll = self.spawn_import_poll(window, cx);
+
+        self.imports.insert(
+            key.clone(),
+            ActiveImport {
+                state: ImportWorktreeState::Running {
+                    file_name,
+                    is_sql: true,
+                    progress,
+                },
+                cancel,
+                abort: Some(abort),
+                _poll: Some(poll),
+                _hide: None,
+            },
+        );
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = match join.await {
+                Ok(res) => res,
+                Err(e) if e.is_cancelled() => Err(ImportFailure {
+                    cancelled: true,
+                    at_label: "SQL import cancelled".into(),
+                    reason: "Cancelled".into(),
+                    rolled_back: false,
+                }),
+                Err(e) => Err(ImportFailure {
+                    cancelled: false,
+                    at_label: "SQL import failed".into(),
+                    reason: e.to_string(),
+                    rolled_back: false,
+                }),
+            };
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.finish_import(key, outcome, retry, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn spawn_import_poll(&self, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(IMPORT_POLL_INTERVAL).await;
+                let keep_going = this
+                    .update(cx, |shell, cx| {
+                        let any = shell.imports.values().any(|a| a.state.running());
+                        if any {
+                            cx.notify();
+                        }
+                        any
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+    }
+
+    fn finish_import(
+        &mut self,
+        key: WorktreeKey,
+        outcome: Result<manta_app::import::run::ImportSuccess, ImportFailure>,
+        retry: ImportRetry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match outcome {
+            Ok(success) => {
+                let auto_hide = match &success.kind {
+                    ImportSuccessKind::Rows {
+                        table,
+                        failed,
+                        created_table,
+                        ..
+                    } => {
+                        if *created_table {
+                            self.load_objects(key.clone(), cx);
+                        }
+                        self.refresh_tables_after_import(&key, Some(table), cx);
+                        *failed == 0
+                    }
+                    ImportSuccessKind::Sql { failed, .. } => {
+                        self.load_objects(key.clone(), cx);
+                        self.refresh_tables_after_import(&key, None, cx);
+                        *failed == 0
+                    }
+                };
+                let hide = auto_hide.then(|| self.spawn_import_autohide(key.clone(), window, cx));
+                self.imports.insert(
+                    key,
+                    ActiveImport {
+                        state: ImportWorktreeState::Done(success),
+                        cancel: Arc::new(AtomicBool::new(false)),
+                        abort: None,
+                        _poll: None,
+                        _hide: hide,
+                    },
+                );
+            }
+            Err(failure) if failure.cancelled => {
+                let hide = Some(self.spawn_import_autohide(key.clone(), window, cx));
+                self.imports.insert(
+                    key,
+                    ActiveImport {
+                        state: ImportWorktreeState::Cancelled,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                        abort: None,
+                        _poll: None,
+                        _hide: hide,
+                    },
+                );
+            }
+            Err(failure) => {
+                self.set_import_error(key, failure, Some(retry), cx);
+                return;
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_import_error(
+        &mut self,
+        key: WorktreeKey,
+        failure: ImportFailure,
+        retry: Option<ImportRetry>,
+        cx: &mut Context<Self>,
+    ) {
+        self.imports.insert(
+            key,
+            ActiveImport {
+                state: ImportWorktreeState::Failed { failure, retry },
+                cancel: Arc::new(AtomicBool::new(false)),
+                abort: None,
+                _poll: None,
+                _hide: None,
+            },
+        );
+        cx.notify();
+    }
+
+    fn spawn_import_autohide(
+        &self,
+        key: WorktreeKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(IMPORT_TOAST_AUTOHIDE).await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell
+                    .imports
+                    .get(&key)
+                    .is_some_and(|a| !a.state.running() && a.state.failed_artifact().is_none())
+                {
+                    shell.imports.remove(&key);
+                    cx.notify();
+                }
+            });
+        })
+    }
+
+    pub(crate) fn cancel_import(&mut self, key: &WorktreeKey, cx: &mut Context<Self>) {
+        if let Some(active) = self.imports.get_mut(key) {
+            active.cancel.store(true, Ordering::Relaxed);
+            if let Some(abort) = active.abort.take() {
+                abort.abort();
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn dismiss_import_toast(&mut self, key: &WorktreeKey, cx: &mut Context<Self>) {
+        if self.imports.get(key).is_some_and(|a| !a.state.running()) {
+            self.imports.remove(key);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn retry_failed_import(
+        &mut self,
+        key: WorktreeKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let retry = match self.imports.get(&key) {
+            Some(ActiveImport {
+                state: ImportWorktreeState::Failed { retry: Some(r), .. },
+                ..
+            }) => r.clone(),
+            _ => return,
+        };
+        self.imports.remove(&key);
+        match retry {
+            ImportRetry::Data(model) => {
+                let init = model.existing_table.clone();
+                self.open_import_data_modal(key, *model, init, true, window, cx);
+            }
+            ImportRetry::Sql(model) => {
+                self.open_import_sql_modal(key, *model, window, cx);
+            }
+        }
+    }
+
+    pub(crate) fn save_failed_import_artifact(
+        &mut self,
+        key: WorktreeKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((suggested, artifact)) = self
+            .imports
+            .get(&key)
+            .and_then(|a| a.state.failed_artifact())
+        else {
+            return;
+        };
+        let dir = self
+            .ui_prefs
+            .import_save_dir
+            .clone()
+            .or_else(|| self.ui_prefs.export_dir.clone())
+            .or_else(dirs::download_dir)
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+        let runtime = self.services.runtime.clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(dest))) = rx.await else {
+                return;
+            };
+            let save_dest = dest.clone();
+            let saved = runtime
+                .spawn_blocking(move || match artifact {
+                    FailedArtifact::RowsCsv(f) => f.save_to(&save_dest),
+                    FailedArtifact::SqlLog(l) => l.save_to(&save_dest),
+                })
+                .await;
+            if let Ok(Ok(())) = saved {
+                let parent = dest.parent().map(PathBuf::from);
+                let _ = this.update(cx, |shell, cx| {
+                    if let Some(p) = parent {
+                        shell.ui_prefs.import_save_dir = Some(p.clone());
+                        save_ui_prefs(cx, move |prefs| prefs.import_save_dir = Some(p));
+                    }
+                    cx.reveal_path(&dest);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn refresh_tables_after_import(
+        &mut self,
+        key: &WorktreeKey,
+        target_object: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(wt) = self.state.worktree(key) else {
+            return;
+        };
+        let tab_ids: Vec<TabId> = wt
+            .tabs
+            .iter()
+            .filter_map(|t| match &t.kind {
+                TabKind::Table { object, .. }
+                    if target_object.is_none_or(|o| o.eq_ignore_ascii_case(object)) =>
+                {
+                    Some(t.id)
+                }
+                _ => None,
+            })
+            .collect();
+        for tid in tab_ids {
+            if let Some((view, _)) = self.tables.get(&(key.clone(), tid)) {
+                view.update(cx, |tv, cx| tv.reload_after_import(cx));
+            }
+        }
+    }
 }
 
 impl Render for Shell {
@@ -2821,6 +3576,9 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &OpenApprovals, _, cx| this.toggle_approvals(cx)))
             .on_action(
                 cx.listener(|this, _: &ExportData, window, cx| this.export_active(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ImportFile, window, cx| this.import_active(window, cx)),
             )
             .on_action(
                 cx.listener(|this, _: &ToggleConnections, _, cx| this.toggle_connections(cx)),
@@ -2901,6 +3659,10 @@ impl Render for Shell {
             })
             .when_some(self.table_confirm.as_ref(), |d, confirm| {
                 d.child(confirm_dialog::render_table_op(confirm, cx))
+            })
+            .when_some(self.import_modal.as_ref(), |d, modal| match modal {
+                ImportModal::Data { view, .. } => d.child(view.clone()),
+                ImportModal::Sql { view, .. } => d.child(view.clone()),
             })
     }
 }

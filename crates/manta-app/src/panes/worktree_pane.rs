@@ -6,7 +6,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable, SchemaGroup, kind_heading, shows_schema_level};
@@ -67,7 +67,15 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                     let expanded = selected && !shell.collapsed.contains(&key);
                     let badge = shell.state.badge_count(&key);
                     div()
-                        .child(database_row(&key, selected, expanded, badge, cx))
+                        .child(database_row(
+                            shell,
+                            &key,
+                            selected,
+                            expanded,
+                            badge,
+                            conn.access_mode == manta_core::connection::AccessMode::ReadOnly,
+                            cx,
+                        ))
                         .when(expanded, |d| {
                             d.child(saved_queries(shell, &key, cx))
                                 .child(object_tree(shell, &key, cx))
@@ -114,7 +122,30 @@ fn header(shell: &Shell, conn: &ConnectionConfig, cx: &Context<Shell>) -> Div {
                 .child(conn.name.clone()),
         )
         .when_some(active, |d, key| {
+            let import_key = key.clone();
+            let import_disabled =
+                conn.access_mode == manta_core::connection::AccessMode::ReadOnly
+                    || shell.is_import_running(&key);
+            let import_tip = if conn.access_mode == manta_core::connection::AccessMode::ReadOnly {
+                "Connection is read-only"
+            } else if shell.is_import_running(&key) {
+                "An import is already running"
+            } else {
+                "Import file… (CSV, TSV, JSON, JSONL, SQL)"
+            };
             d.child(
+                icon_button(
+                    "import-file-header",
+                    IconName::Upload,
+                    import_tip,
+                )
+                .xsmall()
+                .disabled(import_disabled)
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.start_import_picker(import_key.clone(), None, true, window, cx);
+                })),
+            )
+            .child(
                 icon_button(
                     "refresh-objects",
                     IconName::RefreshCw,
@@ -177,14 +208,19 @@ fn section_with_action(
 }
 
 fn database_row(
+    shell: &Shell,
     key: &WorktreeKey,
     selected: bool,
     expanded: bool,
     pending_approvals: usize,
+    read_only: bool,
     cx: &Context<Shell>,
-) -> Stateful<Div> {
+) -> impl IntoElement {
     let p = palette(cx);
     let target = key.clone();
+    let weak_shell = cx.entity().downgrade();
+    let import_key = key.clone();
+    let import_disabled = read_only || shell.is_import_running(key);
     row(0)
         .id(SharedString::from(format!("worktree-{}", key.as_slug())))
         .mt_1()
@@ -197,6 +233,21 @@ fn database_row(
             this.focus.focus(window, cx);
             this.select_worktree(target.clone(), cx);
         }))
+        .context_menu(move |menu, _, _| {
+            let weak = weak_shell.clone();
+            let wk = import_key.clone();
+            menu.item(
+                PopupMenuItem::new("Import file…")
+                    .icon(IconName::Upload)
+                    .disabled(import_disabled)
+                    .on_click(move |_, window, cx| {
+                        weak.update(cx, |this, cx| {
+                            this.start_import_picker(wk.clone(), None, true, window, cx);
+                        })
+                        .ok();
+                    }),
+            )
+        })
         .child(
             Icon::new(if expanded {
                 IconName::ChevronDown
@@ -587,7 +638,28 @@ fn object_context_menu(
                     }),
             );
         if is_table {
-            menu = menu.separator();
+            let (shell_imp, key_imp, obj_imp) = (shell.clone(), key.clone(), object.clone());
+            menu = menu
+                .separator()
+                .item(
+                    PopupMenuItem::new("Import data…")
+                        .icon(IconName::Upload)
+                        .disabled(read_only)
+                        .on_click(move |_, window, cx| {
+                            shell_imp
+                                .update(cx, |this, cx| {
+                                    this.start_import_picker(
+                                        key_imp.clone(),
+                                        Some(obj_imp.clone()),
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .ok();
+                        }),
+                )
+                .separator();
             for (label, icon, kind) in [
                 ("Rename table…", IconName::Pencil, TableOpKind::Rename),
                 ("Truncate table…", IconName::Eraser, TableOpKind::Truncate),

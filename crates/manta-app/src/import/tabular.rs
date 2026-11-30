@@ -644,18 +644,16 @@ impl Iterator for TabularStream {
                 opts,
                 expected_len,
                 row_number,
-            } => loop {
+            } => {
                 let rec_res = records.next()?;
                 *row_number += 1;
                 let rn = *row_number;
                 match rec_res {
-                    Err(e) => {
-                        return Some(Err(RowParseError {
-                            row_number: rn,
-                            raw_fields: Vec::new(),
-                            error: format!("Row {rn}: {e}"),
-                        }));
-                    }
+                    Err(e) => Some(Err(RowParseError {
+                        row_number: rn,
+                        raw_fields: Vec::new(),
+                        error: format!("Row {rn}: {e}"),
+                    })),
                     Ok(rec) => {
                         let raw_fields: Vec<String> = rec.iter().map(str::to_string).collect();
                         if rec.len() != *expected_len {
@@ -681,14 +679,14 @@ impl Iterator for TabularStream {
                                 }
                             })
                             .collect();
-                        return Some(Ok(ParsedRow {
+                        Some(Ok(ParsedRow {
                             row_number: rn,
                             cells,
                             raw_fields,
-                        }));
+                        }))
                     }
                 }
-            },
+            }
             StreamKind::JsonArray { iter, columns } => iter
                 .next()
                 .map(|res| res.map(|(rn, map)| map_json_row(rn, map, columns))),

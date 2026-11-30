@@ -164,6 +164,11 @@ pub struct OpenQueryFromStructure {
 
 impl EventEmitter<OpenQueryFromStructure> for TableView {}
 
+/// Emitted when the user clicks "Import" in the Table tab toolbar.
+pub struct OpenImportData(pub String);
+
+impl EventEmitter<OpenImportData> for TableView {}
+
 /// Emitted when the embedded [`StructureEditor`]'s uncommitted dirty state changes.
 pub struct SchemaDirtyChanged;
 
@@ -1302,6 +1307,26 @@ impl TableView {
         cx.notify();
     }
 
+    /// Reloads the current page after an external import commits into this table.
+    pub fn reload_after_import(&mut self, cx: &mut Context<Self>) {
+        self.load_page(cx);
+    }
+
+    fn can_import(&self) -> bool {
+        let is_view = matches!(&self.schema, Loadable::Ready(s) if s.kind.contains("view"));
+        self.access != AccessMode::ReadOnly && !is_view && !self.committing
+    }
+
+    fn import_tooltip(&self) -> &'static str {
+        if self.access == AccessMode::ReadOnly {
+            "Connection is read-only"
+        } else if matches!(&self.schema, Loadable::Ready(s) if s.kind.contains("view")) {
+            "Views are read-only"
+        } else {
+            "Import CSV, TSV, JSON, or JSONL into this table"
+        }
+    }
+
     fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let toggle = |id: &'static str, label: &'static str, mode: Mode| {
@@ -1387,6 +1412,15 @@ impl TableView {
                         .flex_none()
                         .disabled(self.committing)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.load_page(cx))),
+                )
+                .child(
+                    ghost_button("table-import", "Import", Some(IconName::Upload))
+                        .flex_none()
+                        .disabled(!self.can_import())
+                        .tooltip(self.import_tooltip())
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            cx.emit(OpenImportData(this.object.clone()));
+                        })),
                 )
                 .child(
                     ghost_button("table-export", "Export", Some(IconName::Download))
