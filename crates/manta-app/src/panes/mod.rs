@@ -1762,6 +1762,7 @@ impl Shell {
             AppAction::ToggleConnections => self.toggle_connections(cx),
             AppAction::ToggleWorktree => self.toggle_worktree(cx),
             AppAction::Export => self.export_active(window, cx),
+            AppAction::Import => {}
         }
         cx.notify();
     }

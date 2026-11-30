@@ -24,6 +24,8 @@ gpui_kit::actions!(
         OpenApprovals,
         /// Opens the Export dialog for the active Table or Query tab (Ctrl+Shift+X, Cmd+Shift+X on macOS).
         ExportData,
+        /// Opens the Import file picker for the active database (Ctrl+Shift+I, Cmd+Shift+I on macOS).
+        ImportFile,
         /// Collapses or reopens the Connections column (Ctrl+B).
         ToggleConnections,
         /// Collapses or reopens the worktree column (Ctrl+Shift+B).
@@ -102,6 +104,11 @@ const EXPORT_KEYS: &str = if cfg!(target_os = "macos") {
 } else {
     "ctrl-shift-x"
 };
+const IMPORT_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-i"
+} else {
+    "ctrl-shift-i"
+};
 /// Key context of the History drawer (search field and list).
 pub const HISTORY_DRAWER: &str = "HistoryDrawer";
 /// Key context of the History list.
@@ -173,6 +180,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         app_binding("ctrl-b", ToggleConnections),
         app_binding("ctrl-shift-b", ToggleWorktree),
         app_binding(EXPORT_KEYS, ExportData),
+        app_binding(IMPORT_KEYS, ImportFile),
         app_binding("escape", CloseOverlay),
         KeyBinding::new("up", SelectPrev, Some(COMMAND_PALETTE)),
         KeyBinding::new("down", SelectNext, Some(COMMAND_PALETTE)),
@@ -213,6 +221,7 @@ pub fn swallow_app_shortcuts<E: InteractiveElement>(el: E) -> E {
         .on_action(|_: &ToggleConnections, _, _| {})
         .on_action(|_: &ToggleWorktree, _, _| {})
         .on_action(|_: &ExportData, _, _| {})
+        .on_action(|_: &ImportFile, _, _| {})
 }
 
 /// Registers [`key_bindings`]; call once at startup.

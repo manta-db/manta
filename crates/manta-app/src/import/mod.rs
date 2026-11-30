@@ -4,7 +4,11 @@
 
 pub mod coerce;
 pub mod detect;
+pub mod dialog;
+pub mod failed_writer;
 pub mod infer;
+pub mod run;
+pub mod sql_split;
 pub mod tabular;
 
 use std::path::PathBuf;

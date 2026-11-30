@@ -38,6 +38,8 @@ pub enum AppAction {
     ToggleWorktree,
     /// Opens the Export dialog of the active Table or Query tab.
     Export,
+    /// Opens the Import file picker for the active database.
+    Import,
 }
 
 impl AppAction {
@@ -49,6 +51,7 @@ impl AppAction {
             Self::ToggleConnections => Some("Ctrl+B"),
             Self::ToggleWorktree => Some("Ctrl+Shift+B"),
             Self::Export => Some("Ctrl+Shift+X"),
+            Self::Import => Some("Ctrl+Shift+I"),
             _ => None,
         }
     }

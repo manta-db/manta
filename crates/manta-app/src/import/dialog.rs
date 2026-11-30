@@ -1,0 +1,621 @@
+//! GPUI-free models for the Import Data and Import SQL dialogs.
+
+use manta_core::connection::{EngineKind, EnvTag};
+use manta_core::driver::{ColumnInfo, ObjectSchema, RowErrorPolicy};
+
+use crate::grid::{object_ref, split_object_ref};
+
+use super::infer::{build_create_table_sql, infer_columns, sanitize_table_name};
+use super::run::{DataImportRequest, SqlImportRequest};
+use super::{CsvImportOptions, FileProbe, InferredColumn, SampledData};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetMode {
+    Existing,
+    New,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnMapping {
+    pub source_index: usize,
+    pub source_name: String,
+    pub sample: String,
+    /// `None` means Skip.
+    pub target_column: Option<String>,
+}
+
+fn normalize_name(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn sample_preview_for(sample: &SampledData, col_idx: usize, null_empty: bool) -> String {
+    let vals: Vec<String> = sample
+        .rows
+        .iter()
+        .take(3)
+        .filter_map(|r| r.get(col_idx))
+        .map(|c| {
+            let t = c.display_preview(null_empty);
+            if t.chars().count() > 24 {
+                format!("{}…", t.chars().take(23).collect::<String>())
+            } else {
+                t
+            }
+        })
+        .collect();
+    if vals.is_empty() {
+        "—".into()
+    } else {
+        vals.join(", ")
+    }
+}
+
+fn auto_match_mappings(
+    sample: &SampledData,
+    target_cols: &[&ColumnInfo],
+    null_empty: bool,
+) -> Vec<ColumnMapping> {
+    let mut used: Vec<String> = Vec::new();
+    sample
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(idx, src)| {
+            let matched = target_cols
+                .iter()
+                .find(|c| {
+                    c.name.eq_ignore_ascii_case(src)
+                        && !used.iter().any(|u| u.eq_ignore_ascii_case(&c.name))
+                })
+                .or_else(|| {
+                    let norm_src = normalize_name(src);
+                    if norm_src.is_empty() {
+                        return None;
+                    }
+                    target_cols.iter().find(|c| {
+                        normalize_name(&c.name) == norm_src
+                            && !used.iter().any(|u| u.eq_ignore_ascii_case(&c.name))
+                    })
+                })
+                .map(|c| {
+                    used.push(c.name.clone());
+                    c.name.clone()
+                });
+            ColumnMapping {
+                source_index: idx,
+                source_name: src.clone(),
+                sample: sample_preview_for(sample, idx, null_empty),
+                target_column: matched,
+            }
+        })
+        .collect()
+}
+
+/// State model for the Import Data dialog.
+#[derive(Debug, Clone)]
+pub struct ImportDataModel {
+    pub engine: EngineKind,
+    pub env_tag: EnvTag,
+    pub database: String,
+    pub probe: FileProbe,
+    pub csv_opts: CsvImportOptions,
+    pub sample: SampledData,
+    pub tables: Vec<ObjectSchema>,
+    pub target_mode: TargetMode,
+    pub existing_table: Option<String>,
+    pub new_schema: Option<String>,
+    pub new_table_name: String,
+    pub mappings: Vec<ColumnMapping>,
+    pub inferred_cols: Vec<InferredColumn>,
+    pub single_transaction: bool,
+    pub on_error: RowErrorPolicy,
+    pub prod_confirm: String,
+}
+
+impl ImportDataModel {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        engine: EngineKind,
+        env_tag: EnvTag,
+        database: String,
+        probe: FileProbe,
+        csv_opts: CsvImportOptions,
+        sample: SampledData,
+        tables: Vec<ObjectSchema>,
+        initial_table: Option<String>,
+    ) -> Self {
+        let only_tables: Vec<ObjectSchema> = tables
+            .into_iter()
+            .filter(|o| !o.kind.to_ascii_lowercase().contains("view"))
+            .collect();
+
+        let default_schema = if engine == EngineKind::Postgres {
+            only_tables
+                .iter()
+                .filter_map(|o| o.schema.as_deref())
+                .find(|&s| s == "public")
+                .or_else(|| only_tables.first().and_then(|o| o.schema.as_deref()))
+                .unwrap_or("public")
+                .to_string()
+                .into()
+        } else {
+            None
+        };
+
+        let stem = probe
+            .path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "imported_table".into());
+        let new_table_name = sanitize_table_name(&stem);
+
+        let (target_mode, existing_table) = match initial_table {
+            Some(t) => (TargetMode::Existing, Some(t)),
+            None => {
+                let first = only_tables
+                    .first()
+                    .map(|o| object_ref(engine, o.schema.as_deref(), &o.name));
+                (TargetMode::New, first)
+            }
+        };
+
+        let inferred_cols = infer_columns(engine, &sample);
+        let mut model = Self {
+            engine,
+            env_tag,
+            database,
+            probe,
+            csv_opts,
+            sample,
+            tables: only_tables,
+            target_mode,
+            existing_table,
+            new_schema: default_schema,
+            new_table_name,
+            mappings: Vec::new(),
+            inferred_cols,
+            single_transaction: true,
+            on_error: RowErrorPolicy::Rollback,
+            prod_confirm: String::new(),
+        };
+        model.rebuild_mappings();
+        model
+    }
+
+    pub fn available_schemas(&self) -> Vec<String> {
+        if self.engine != EngineKind::Postgres {
+            return Vec::new();
+        }
+        let mut schemas: Vec<String> = self
+            .tables
+            .iter()
+            .filter_map(|t| t.schema.clone())
+            .collect();
+        if !schemas.iter().any(|s| s == "public") {
+            schemas.push("public".into());
+        }
+        schemas.sort();
+        schemas.dedup();
+        schemas
+    }
+
+    pub fn set_single_transaction(&mut self, on: bool) {
+        self.single_transaction = on;
+        if on && self.on_error == RowErrorPolicy::StopKeep {
+            self.on_error = RowErrorPolicy::Rollback;
+        } else if !on && self.on_error == RowErrorPolicy::Rollback {
+            self.on_error = RowErrorPolicy::StopKeep;
+        }
+    }
+
+    pub fn select_existing_table(&mut self, obj_ref: String) {
+        self.existing_table = Some(obj_ref);
+        self.prod_confirm.clear();
+        self.rebuild_mappings();
+    }
+
+    pub fn update_sample(&mut self, sample: SampledData) {
+        self.inferred_cols = infer_columns(self.engine, &sample);
+        self.sample = sample;
+        self.rebuild_mappings();
+    }
+
+    fn rebuild_mappings(&mut self) {
+        let cols: Vec<ColumnInfo> = self
+            .writable_target_columns()
+            .into_iter()
+            .cloned()
+            .collect();
+        let refs: Vec<&ColumnInfo> = cols.iter().collect();
+        self.mappings = auto_match_mappings(&self.sample, &refs, self.csv_opts.null_empty);
+    }
+
+    pub fn selected_table_schema(&self) -> Option<&ObjectSchema> {
+        let target = self.existing_table.as_deref()?;
+        self.tables
+            .iter()
+            .find(|o| object_ref(self.engine, o.schema.as_deref(), &o.name) == target)
+    }
+
+    pub fn writable_target_columns(&self) -> Vec<&ColumnInfo> {
+        let Some(schema) = self.selected_table_schema() else {
+            return Vec::new();
+        };
+        schema
+            .columns
+            .iter()
+            .filter(|c| !c.is_generated)
+            .collect()
+    }
+
+    pub fn mapped_count(&self) -> usize {
+        match self.target_mode {
+            TargetMode::Existing => self
+                .mappings
+                .iter()
+                .filter(|m| m.target_column.is_some())
+                .count(),
+            TargetMode::New => self
+                .inferred_cols
+                .iter()
+                .filter(|c| !c.name.trim().is_empty())
+                .count(),
+        }
+    }
+
+    pub fn unmapped_not_null_warnings(&self) -> Vec<String> {
+        if self.target_mode != TargetMode::Existing {
+            return Vec::new();
+        }
+        let Some(schema) = self.selected_table_schema() else {
+            return Vec::new();
+        };
+        schema
+            .columns
+            .iter()
+            .filter(|c| {
+                !c.nullable
+                    && !c.is_generated
+                    && !c.is_auto_generated
+                    && c.default_value.is_none()
+                    && !self
+                        .mappings
+                        .iter()
+                        .any(|m| m.target_column.as_deref() == Some(c.name.as_str()))
+            })
+            .map(|c| c.name.clone())
+            .collect()
+    }
+
+    pub fn target_display_name(&self) -> String {
+        match self.target_mode {
+            TargetMode::Existing => self
+                .existing_table
+                .clone()
+                .unwrap_or_else(|| "table".into()),
+            TargetMode::New => {
+                let name = self.new_table_name.trim();
+                match (self.engine, self.new_schema.as_deref()) {
+                    (EngineKind::Postgres, Some(s)) if !s.is_empty() => format!("{s}.{name}"),
+                    _ => name.to_string(),
+                }
+            }
+        }
+    }
+
+    /// Plain table name (without schema prefix) required for Prod confirmation input.
+    pub fn prod_confirm_target(&self) -> String {
+        match self.target_mode {
+            TargetMode::Existing => {
+                let obj = self.existing_table.as_deref().unwrap_or("");
+                split_object_ref(self.engine, obj).1.to_string()
+            }
+            TargetMode::New => self.new_table_name.trim().to_string(),
+        }
+    }
+
+    pub fn ddl_preview(&self) -> String {
+        build_create_table_sql(
+            self.engine,
+            self.new_schema.as_deref(),
+            self.new_table_name.trim(),
+            &self.inferred_cols,
+        )
+    }
+
+    pub fn validation_error(&self) -> Option<String> {
+        match self.target_mode {
+            TargetMode::Existing => {
+                if self.selected_table_schema().is_none() {
+                    return Some("Select a target table".into());
+                }
+                if self.mapped_count() == 0 {
+                    return Some("Map at least one source column".into());
+                }
+                let mut seen: Vec<&str> = Vec::new();
+                for m in &self.mappings {
+                    if let Some(target) = m.target_column.as_deref() {
+                        if seen.iter().any(|s| s.eq_ignore_ascii_case(target)) {
+                            return Some(format!(
+                                "Column \"{target}\" is mapped more than once"
+                            ));
+                        }
+                        seen.push(target);
+                    }
+                }
+            }
+            TargetMode::New => {
+                let name = self.new_table_name.trim();
+                if name.is_empty() {
+                    return Some("Enter a table name".into());
+                }
+                let target_ref = object_ref(self.engine, self.new_schema.as_deref(), name);
+                if self.tables.iter().any(|t| {
+                    object_ref(self.engine, t.schema.as_deref(), &t.name)
+                        .eq_ignore_ascii_case(&target_ref)
+                }) {
+                    return Some(format!("Table \"{target_ref}\" already exists"));
+                }
+                if self.inferred_cols.is_empty() {
+                    return Some("At least one column is required".into());
+                }
+                let mut seen: Vec<&str> = Vec::new();
+                for c in &self.inferred_cols {
+                    let cn = c.name.trim();
+                    if cn.is_empty() {
+                        return Some("Column names cannot be empty".into());
+                    }
+                    if c.data_type.trim().is_empty() {
+                        return Some(format!("Column \"{cn}\" needs a type"));
+                    }
+                    if seen.iter().any(|s| s.eq_ignore_ascii_case(cn)) {
+                        return Some(format!("Duplicate column name \"{cn}\""));
+                    }
+                    seen.push(cn);
+                }
+            }
+        }
+        if self.env_tag == EnvTag::Prod {
+            let expected = self.prod_confirm_target();
+            if self.prod_confirm.trim() != expected {
+                return Some(format!("Type \"{expected}\" to confirm Prod import"));
+            }
+        }
+        None
+    }
+
+    pub fn can_submit(&self) -> bool {
+        self.validation_error().is_none()
+    }
+
+    pub fn build_request(&self) -> Result<DataImportRequest, String> {
+        if let Some(err) = self.validation_error() {
+            return Err(err);
+        }
+        let format = match self.probe.kind {
+            super::ImportFileKind::Data(fmt) => fmt,
+            super::ImportFileKind::Sql { .. } => {
+                return Err("File is a SQL script, not a data file".into());
+            }
+        };
+        let (create_table_sql, target_table, mapped_columns) = match self.target_mode {
+            TargetMode::Existing => {
+                let schema = self
+                    .selected_table_schema()
+                    .ok_or_else(|| "Select a target table".to_string())?;
+                let target = object_ref(self.engine, schema.schema.as_deref(), &schema.name);
+                let mut mapped = Vec::new();
+                for m in &self.mappings {
+                    if let Some(col_name) = &m.target_column
+                        && let Some(ci) = schema.columns.iter().find(|c| &c.name == col_name)
+                    {
+                        mapped.push((m.source_index, ci.clone()));
+                    }
+                }
+                (None, target, mapped)
+            }
+            TargetMode::New => {
+                let name = self.new_table_name.trim();
+                let target = object_ref(self.engine, self.new_schema.as_deref(), name);
+                let ddl = self.ddl_preview();
+                let mapped: Vec<(usize, ColumnInfo)> = self
+                    .inferred_cols
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        (
+                            i,
+                            ColumnInfo {
+                                name: c.name.trim().to_string(),
+                                data_type: c.data_type.trim().to_string(),
+                                nullable: c.nullable,
+                                is_primary_key: false,
+                                default_value: None,
+                                is_auto_generated: false,
+                                origin: None,
+                                is_generated: false,
+                                on_update_expr: None,
+                            },
+                        )
+                    })
+                    .collect();
+                (Some(ddl), target, mapped)
+            }
+        };
+
+        Ok(DataImportRequest {
+            path: self.probe.path.clone(),
+            file_name: self.probe.file_name.clone(),
+            format,
+            csv_opts: self.csv_opts,
+            source_columns: self.sample.columns.clone(),
+            create_table_sql,
+            target_table,
+            mapped_columns,
+            single_transaction: self.single_transaction,
+            on_error: self.on_error,
+        })
+    }
+}
+
+/// State model for the Import SQL dialog.
+#[derive(Debug, Clone)]
+pub struct ImportSqlModel {
+    pub engine: EngineKind,
+    pub env_tag: EnvTag,
+    pub database: String,
+    pub probe: FileProbe,
+    pub preview_text: String,
+    pub single_transaction: bool,
+    pub continue_on_error: bool,
+    pub prod_confirm: String,
+}
+
+impl ImportSqlModel {
+    pub fn new(
+        engine: EngineKind,
+        env_tag: EnvTag,
+        database: String,
+        probe: FileProbe,
+        preview_text: String,
+    ) -> Self {
+        Self {
+            engine,
+            env_tag,
+            database,
+            probe,
+            preview_text,
+            single_transaction: false,
+            continue_on_error: false,
+            prod_confirm: String::new(),
+        }
+    }
+
+    pub fn set_single_transaction(&mut self, on: bool) {
+        self.single_transaction = on;
+        if on {
+            self.continue_on_error = false;
+        }
+    }
+
+    pub fn can_submit(&self) -> bool {
+        if self.env_tag == EnvTag::Prod {
+            self.prod_confirm.trim() == self.database
+        } else {
+            true
+        }
+    }
+
+    pub fn build_request(&self) -> Result<SqlImportRequest, String> {
+        if !self.can_submit() {
+            return Err(format!(
+                "Type \"{}\" to confirm Prod SQL import",
+                self.database
+            ));
+        }
+        let gzip = match self.probe.kind {
+            super::ImportFileKind::Sql { gzip } => gzip,
+            _ => return Err("Selected file is not a SQL script".into()),
+        };
+        Ok(SqlImportRequest {
+            path: self.probe.path.clone(),
+            file_name: self.probe.file_name.clone(),
+            gzip,
+            engine: self.engine,
+            single_transaction: self.single_transaction,
+            continue_on_error: self.continue_on_error,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::export::Delimiter;
+    use crate::import::{DataFormat, ImportFileKind, RawCell};
+
+    fn col(
+        name: &str,
+        ty: &str,
+        nullable: bool,
+        default: Option<&str>,
+        generated: bool,
+    ) -> ColumnInfo {
+        ColumnInfo {
+            name: name.into(),
+            data_type: ty.into(),
+            nullable,
+            is_primary_key: false,
+            default_value: default.map(str::to_string),
+            is_auto_generated: false,
+            origin: None,
+            is_generated: generated,
+            on_update_expr: None,
+        }
+    }
+
+    #[test]
+    fn auto_matches_columns_warns_not_null_and_enforces_prod_guard() {
+        let table = ObjectSchema {
+            schema: Some("public".into()),
+            name: "orders".into(),
+            kind: "table".into(),
+            columns: vec![
+                col("id", "bigint", false, Some("nextval('seq')"), false),
+                col("customer_id", "bigint", false, None, false),
+                col("status", "text", false, None, false),
+                col("computed_col", "text", true, None, true),
+            ],
+            indexes: vec![],
+            foreign_keys: vec![],
+        };
+        let probe = FileProbe {
+            path: PathBuf::from("/tmp/orders_batch.csv"),
+            file_name: "orders_batch.csv".into(),
+            file_size: 120,
+            kind: ImportFileKind::Data(DataFormat::Csv),
+            detected_delimiter: Delimiter::Comma,
+        };
+        let sample = SampledData {
+            columns: vec!["Customer-ID".into(), "extra".into()],
+            rows: vec![vec![RawCell::Text("42".into()), RawCell::Text("x".into())]],
+            malformed_in_sample: vec![],
+        };
+
+        let mut model = ImportDataModel::new(
+            EngineKind::Postgres,
+            EnvTag::Prod,
+            "app_db".into(),
+            probe,
+            CsvImportOptions::default(),
+            sample,
+            vec![table],
+            Some("public.orders".into()),
+        );
+        assert_eq!(
+            model.mappings[0].target_column.as_deref(),
+            Some("customer_id")
+        );
+        assert_eq!(model.mappings[1].target_column, None);
+        assert_eq!(model.unmapped_not_null_warnings(), vec!["status"]);
+        assert!(
+            !model
+                .writable_target_columns()
+                .iter()
+                .any(|c| c.name == "computed_col")
+        );
+        assert!(!model.can_submit());
+        model.prod_confirm = "orders".into();
+        assert!(model.can_submit());
+
+        model.set_single_transaction(false);
+        assert_eq!(model.on_error, RowErrorPolicy::StopKeep);
+        model.set_single_transaction(true);
+        assert_eq!(model.on_error, RowErrorPolicy::Rollback);
+    }
+}

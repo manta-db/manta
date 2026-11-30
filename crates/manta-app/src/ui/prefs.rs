@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::export::{ExportSettings, SqlOptions};
 use crate::history::DEFAULT_SHARE;
+use crate::import::CsvImportDefaults;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -34,6 +35,11 @@ pub struct UiPrefs {
     /// Folder of the last export, offered again by the next save dialog.
     #[serde(serialize_with = "serialize_dir")]
     pub export_dir: Option<PathBuf>,
+    /// CSV option defaults remembered from the last data import.
+    pub import_csv: CsvImportDefaults,
+    /// Folder of the last "Save failed rows…" / "Save error log…" dialog.
+    #[serde(serialize_with = "serialize_dir")]
+    pub import_save_dir: Option<PathBuf>,
 }
 
 impl Default for UiPrefs {
@@ -47,6 +53,8 @@ impl Default for UiPrefs {
             history_paused: false,
             export: ExportSettings::default(),
             export_dir: None,
+            import_csv: CsvImportDefaults::default(),
+            import_save_dir: None,
         }
     }
 }
@@ -110,6 +118,24 @@ impl UiPrefs {
             .filter(|d| !d.is_empty())
         {
             prefs.export_dir = Some(PathBuf::from(dir));
+        }
+        if let Some(csv_val) = value.get("import_csv") {
+            if let Some(b) = csv_val.get("has_header").and_then(|v| v.as_bool()) {
+                prefs.import_csv.has_header = b;
+            }
+            if let Some(b) = csv_val.get("null_empty").and_then(|v| v.as_bool()) {
+                prefs.import_csv.null_empty = b;
+            }
+            if let Some(b) = csv_val.get("trim").and_then(|v| v.as_bool()) {
+                prefs.import_csv.trim = b;
+            }
+        }
+        if let Some(dir) = value
+            .get("import_save_dir")
+            .and_then(|v| v.as_str())
+            .filter(|d| !d.is_empty())
+        {
+            prefs.import_save_dir = Some(PathBuf::from(dir));
         }
         prefs
     }
