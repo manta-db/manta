@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "1"
+  CARGO_PROFILE_TEST_DEBUG: "1"
+
+jobs:
+  check:
+    name: build & test (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux
+            os: ubuntu-latest
+          - label: macos
+            os: macos-latest
+          - label: windows
+            os: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libxkbcommon-x11-dev libx11-xcb-dev libvulkan-dev libdbus-1-dev \
+            libfontconfig-dev libfreetype-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-${{ matrix.label }}
+          save-if: ${{ github.event_name == 'push' }}
+
+      - name: Build app and CLI
+        run: cargo build --locked -p manta-app -p manta-cli
+
+      - name: Run tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p manta-core
+          cargo test --locked -p manta-bridge
+          cargo test --locked -p manta-cli
+          cargo test --locked -p manta-drivers
+          cargo test --locked -p manta-terminal
+          cargo test --locked -p manta-app
+          cargo test --locked -p manta-e2e
+
+      - name: Clippy
+        if: runner.os == 'Linux'
+        run: |
+          cargo clippy --locked \
+            -p manta-core \
+            -p manta-bridge \
+            -p manta-cli \
+            -p manta-drivers \
+            -p manta-terminal \
+            -p manta-app \
+            --all-targets
