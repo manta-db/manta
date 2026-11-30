@@ -6,6 +6,8 @@
 mod client;
 #[cfg(unix)]
 mod format;
+#[cfg(unix)]
+pub mod mcp;
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -34,6 +36,9 @@ pub fn run(
 }
 
 #[cfg(unix)]
+pub(crate) use imp::error_message;
+
+#[cfg(unix)]
 mod imp {
     use std::collections::HashMap;
     use std::io::Write;
@@ -54,6 +59,7 @@ mod imp {
         \x20 mutate <statement> --reason <why> [--preview <read query>]\n\
         \x20 wait <approval-id>\n\
         \x20 open <object>\n\
+        \x20 mcp [--socket <path>] [--token <token>]\n\
         \n\
         All commands accept --json. Env: MANTA_SOCKET, MANTA_TOKEN, MANTA_WAIT_SECS.\n";
 
@@ -135,6 +141,12 @@ mod imp {
             let _ = write!(out, "{USAGE}");
             return Ok(0);
         }
+        if cmd == "mcp" {
+            let cfg = crate::mcp::parse_mcp_args(&args[2..], env)?;
+            let stdin = std::io::stdin();
+            crate::mcp::serve_mcp(stdin.lock(), std::io::stdout(), cfg)?;
+            return Ok(0);
+        }
         let opts = parse_opts(&args[2..])?;
         let max_positional = match cmd.as_str() {
             "status" => 0,
@@ -156,17 +168,23 @@ mod imp {
             "status" => BridgeMethod::Status,
             "schema" => BridgeMethod::Schema {
                 object: opts.positional.first().cloned(),
+                connection: None,
+                database: None,
             },
             "query" => BridgeMethod::Query {
                 query: arg(0, "sql")?,
                 limit: opts.limit,
                 open_tab: opts.open_tab,
+                connection: None,
+                database: None,
             },
             "mutate" => BridgeMethod::Mutate {
                 statement: arg(0, "statement")?,
                 reason: opts.reason.clone().ok_or("mutate: --reason is required")?,
                 preview: opts.preview.clone(),
                 wait_secs: wait_secs(env)?,
+                connection: None,
+                database: None,
             },
             "wait" => BridgeMethod::Wait {
                 approval_id: arg(0, "approval-id")?,
@@ -174,6 +192,8 @@ mod imp {
             },
             "open" => BridgeMethod::Open {
                 target: arg(0, "object")?,
+                connection: None,
+                database: None,
             },
             other => return Err(format!("unknown command: {other}\n{USAGE}")),
         };
@@ -206,7 +226,7 @@ mod imp {
     }
 
     /// The bridge's error message, plus what to do about it when the agent cannot fix it alone.
-    fn error_message(code: &str, message: String) -> String {
+    pub(crate) fn error_message(code: &str, message: String) -> String {
         let hint = match code {
             "ssh_host_key_unknown" => "open Manta and trust the host key for this connection",
             "ssh_host_key_mismatch" => {

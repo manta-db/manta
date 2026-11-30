@@ -7,11 +7,23 @@ use manta_core::ipc::{BridgeMethod, BridgeRequest, BridgeResponse};
 
 /// Sends one request and reads one response line.
 pub fn call(socket: &str, token: &str, method: BridgeMethod) -> Result<BridgeResponse, String> {
+    call_with_client(socket, token, None, method)
+}
+
+/// Sends one request with an optional `client_name` (e.g. MCP `clientInfo.name`) and reads one
+/// response line.
+pub fn call_with_client(
+    socket: &str,
+    token: &str,
+    client_name: Option<&str>,
+    method: BridgeMethod,
+) -> Result<BridgeResponse, String> {
     let mut stream =
         UnixStream::connect(socket).map_err(|e| format!("cannot connect to {socket}: {e}"))?;
     let req = BridgeRequest {
         id: "1".into(),
         token: token.into(),
+        client_name: client_name.map(str::to_string),
         method,
     };
     let mut line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
