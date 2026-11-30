@@ -366,3 +366,32 @@ async fn reject_pending_for_connection() {
     expected.sort();
     assert_eq!(published, expected);
 }
+
+#[tokio::test(start_paused = true)]
+async fn reject_pending_for_connection_session_leaves_other_sessions_untouched() {
+    let m = mgr();
+    let on = |conn: &str, session: &str, stmt: &str| {
+        let mut r = req(session, stmt);
+        r.worktree = WorktreeKey::new(conn, "db1");
+        r
+    };
+    let mcp_a = m.submit(on("A", "mcp-workspace", "DELETE FROM a")).await;
+    let inapp_a = m.submit(on("A", "claude-tab-1", "DELETE FROM b")).await;
+    let mcp_b = m.submit(on("B", "mcp-workspace", "DELETE FROM c")).await;
+
+    let note = "Connection disabled for MCP";
+    assert_eq!(
+        m.reject_pending_for_connection_session("A", "mcp-workspace", note)
+            .await,
+        1
+    );
+
+    assert_eq!(
+        m.get(&mcp_a).await.unwrap().state,
+        ApprovalState::Rejected {
+            note: Some(note.into())
+        }
+    );
+    assert_eq!(m.get(&inapp_a).await.unwrap().state, ApprovalState::Pending);
+    assert_eq!(m.get(&mcp_b).await.unwrap().state, ApprovalState::Pending);
+}

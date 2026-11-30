@@ -399,6 +399,30 @@ impl ApprovalManager {
         rejected
     }
 
+    /// Rejects every pending approval on `connection_id` belonging to `agent_session_id`, leaving
+    /// other agent sessions (such as in-app agent tabs) and executing/finished records untouched.
+    pub async fn reject_pending_for_connection_session(
+        &self,
+        connection_id: &str,
+        agent_session_id: &str,
+        note: &str,
+    ) -> usize {
+        let mut map = self.inner.lock();
+        let mut rejected = 0;
+        for entry in map.values_mut().filter(|e| {
+            e.record.state == ApprovalState::Pending
+                && e.record.request.worktree.connection_id == connection_id
+                && e.record.request.agent_session_id == agent_session_id
+        }) {
+            entry.record.state = ApprovalState::Rejected {
+                note: Some(note.to_string()),
+            };
+            self.inner.publish(entry);
+            rejected += 1;
+        }
+        rejected
+    }
+
     fn collect(&self, keep: impl Fn(&ApprovalRecord) -> bool) -> Vec<ApprovalRecord> {
         let mut items: Vec<ApprovalRecord> = self
             .inner

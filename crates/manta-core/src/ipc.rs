@@ -6,23 +6,35 @@ use crate::approval::ApprovalState;
 use crate::connection::{AccessMode, EngineKind, EnvTag, WorktreeKey};
 use crate::driver::QueryResult;
 
-/// One request per line. `token` is the per-agent session token.
+/// One request per line. `token` is the per-agent session token or workspace MCP token.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BridgeRequest {
     pub id: String,
     pub token: String,
+    /// Optional client display name (e.g. from MCP `initialize.params.clientInfo.name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
     #[serde(flatten)]
     pub method: BridgeMethod,
 }
 
-/// Operation requested by the CLI.
+/// Operation requested by the CLI or MCP server.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 pub enum BridgeMethod {
+    Capabilities,
     Status,
+    ListConnections,
+    ListDatabases {
+        connection: String,
+    },
     Schema {
         #[serde(default)]
         object: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connection: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        database: Option<String>,
     },
     Query {
         query: String,
@@ -30,6 +42,10 @@ pub enum BridgeMethod {
         limit: Option<usize>,
         #[serde(default)]
         open_tab: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connection: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        database: Option<String>,
     },
     Mutate {
         statement: String,
@@ -38,6 +54,10 @@ pub enum BridgeMethod {
         preview: Option<String>,
         #[serde(default)]
         wait_secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connection: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        database: Option<String>,
     },
     Wait {
         approval_id: String,
@@ -46,6 +66,10 @@ pub enum BridgeMethod {
     },
     Open {
         target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connection: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        database: Option<String>,
     },
 }
 
@@ -104,6 +128,27 @@ pub struct StatusPayload {
     pub env_tag: EnvTag,
 }
 
+/// Public, secret-free metadata of one connection exposed to workspace MCP clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceConnectionInfo {
+    pub id: String,
+    pub name: String,
+    pub engine: EngineKind,
+    pub env_tag: EnvTag,
+    pub access_mode: AccessMode,
+    pub default_database: Option<String>,
+}
+
+/// Payload of a `capabilities` response describing the authenticated token's scope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum BridgeCapabilities {
+    Worktree(StatusPayload),
+    Workspace {
+        connections: Vec<WorkspaceConnectionInfo>,
+    },
+}
+
 /// Payload of a `mutate` / `wait` response. `approval_id` is `None` for auto-approved writes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MutateOutcome {
@@ -129,4 +174,44 @@ pub enum UiEvent {
         statement: String,
         outcome: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_bridge_request_deserializes_without_new_optional_fields() {
+        let legacy = r#"{"id":"1","token":"tok","method":"query","params":{"query":"SELECT 1"}}"#;
+        let req: BridgeRequest = serde_json::from_str(legacy).unwrap();
+        assert_eq!(req.client_name, None);
+        assert_eq!(
+            req.method,
+            BridgeMethod::Query {
+                query: "SELECT 1".into(),
+                limit: None,
+                open_tab: false,
+                connection: None,
+                database: None,
+            }
+        );
+    }
+
+    #[test]
+    fn workspace_capabilities_and_list_connections_round_trip() {
+        let caps = BridgeCapabilities::Workspace {
+            connections: vec![WorkspaceConnectionInfo {
+                id: "c1".into(),
+                name: "Local PG".into(),
+                engine: EngineKind::Postgres,
+                env_tag: EnvTag::Local,
+                access_mode: AccessMode::ApprovalRequired,
+                default_database: Some("app".into()),
+            }],
+        };
+        let raw = serde_json::to_string(&caps).unwrap();
+        assert!(raw.contains("\"mode\":\"workspace\""), "{raw}");
+        let back: BridgeCapabilities = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back, caps);
+    }
 }
