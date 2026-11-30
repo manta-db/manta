@@ -174,10 +174,11 @@ impl ColumnDraft {
                 ..Default::default()
             };
         };
-        let name_changed = self.name != orig.name;
-        let type_changed = self.data_type != orig.data_type;
+        let name_changed = self.name.trim() != orig.name.trim();
+        let type_changed = self.data_type.trim() != orig.data_type.trim();
         let nullable_changed = self.nullable != orig.nullable;
-        let default_changed = self.default_value != orig.default_value;
+        let default_changed = trimmed_non_empty(self.default_value.as_deref())
+            != trimmed_non_empty(orig.default_value.as_deref());
         let pk_changed = self.is_primary_key != orig.is_primary_key;
         let auto_changed = self.is_auto_generated != orig.is_auto_generated;
         let modified = name_changed
@@ -1060,6 +1061,10 @@ pub fn type_presets(engine: EngineKind) -> &'static [&'static str] {
         EngineKind::Sqlite => &["INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC"],
         _ => &[],
     }
+}
+
+pub(crate) fn trimmed_non_empty(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|v| !v.is_empty())
 }
 
 pub(crate) fn names_equal(engine: EngineKind, a: &str, b: &str) -> bool {

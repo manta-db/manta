@@ -2329,6 +2329,7 @@ impl Shell {
         self.row_menu = None;
         self.table_confirm = Some(TableOpConfirm {
             state,
+            focus: cx.focus_handle(),
             input,
             _input_sub,
             running: false,

@@ -498,31 +498,34 @@ impl StructureEditor {
         match target {
             EditTarget::Column { id, field } => match field {
                 ColField::Name => {
+                    let trimmed = value.trim().to_string();
                     let prev_name = self
                         .state
                         .columns
                         .iter()
                         .find(|c| c.id == id)
                         .map(|c| c.name.clone());
-                    if prev_name.as_deref() != Some(value.as_str()) {
-                        self.state.update_column_name(id, value);
+                    if prev_name.as_deref() != Some(trimmed.as_str()) {
+                        self.state.update_column_name(id, trimmed);
                         self.commit_status = None;
                     }
                 }
                 ColField::Type => {
+                    let trimmed = value.trim().to_string();
                     let prev_type = self
                         .state
                         .columns
                         .iter()
                         .find(|c| c.id == id)
                         .map(|c| c.data_type.clone());
-                    if prev_type.as_deref() != Some(value.as_str()) {
-                        self.state.update_column_type(id, value);
+                    if prev_type.as_deref() != Some(trimmed.as_str()) {
+                        self.state.update_column_type(id, trimmed);
                         self.commit_status = None;
                     }
                 }
                 ColField::Default => {
-                    let normalized = (!value.trim().is_empty()).then_some(value);
+                    let trimmed = value.trim();
+                    let normalized = (!trimmed.is_empty()).then(|| trimmed.to_string());
                     let prev_def = self
                         .state
                         .columns
@@ -3867,7 +3870,12 @@ fn committed_object_schema(state: &SchemaEditorState) -> Option<ObjectSchema> {
             name: c.name.trim().to_string(),
             data_type: c.data_type.trim().to_string(),
             nullable: c.nullable,
-            default_value: c.default_value.clone(),
+            default_value: c
+                .default_value
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             is_primary_key: c.is_primary_key,
             is_auto_generated: c.is_auto_generated,
             origin: c.original.as_ref().and_then(|o| o.origin.clone()),

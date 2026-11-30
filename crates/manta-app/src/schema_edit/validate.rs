@@ -99,7 +99,9 @@ fn validate_columns(
             ));
         }
 
-        if col.data_type.trim().is_empty() {
+        if (col.original.is_none() || state.capabilities().can_alter_column_def)
+            && col.data_type.trim().is_empty()
+        {
             issues.push(ValidationIssue::new(
                 ValidationTarget::Column(col.id),
                 "Column data type cannot be empty.",

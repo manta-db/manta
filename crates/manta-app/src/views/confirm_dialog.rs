@@ -3,6 +3,7 @@
 //! button has keyboard focus when a dialog opens; Esc takes it. While one is open the app
 //! shortcuts do nothing and a click outside the panel only keeps focus in it.
 
+use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::input::{Escape, Input, InputState};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -184,6 +185,8 @@ pub fn render_close_export(state: &CloseExportConfirm, cx: &mut Context<Shell>) 
 /// The open table lifecycle dialog (`Rename`, `Truncate`, or `Drop`); owned by the shell.
 pub struct TableOpConfirm {
     pub state: TableOpState,
+    /// The dialog panel; it traps Tab.
+    pub focus: FocusHandle,
     /// Input for the new table name (`Rename`) or `Prod` confirmation (`Drop`/`Truncate`).
     pub input: Entity<InputState>,
     /// Subscription keeping the dialog synced with `input` edits and Enter presses.
@@ -280,10 +283,11 @@ pub fn render_table_op(state: &TableOpConfirm, cx: &mut Context<Shell>) -> State
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(env_dot(state.state.env_tag, cx))
+                .child(env_dot(state.state.env_tag, cx).flex_none())
                 .when(state.state.object != bare_name, |d| {
                     d.child(
                         div()
+                            .min_w_0()
                             .font_family(mono_font(cx))
                             .text_xs()
                             .text_color(rgb(p.muted))
@@ -370,7 +374,8 @@ pub fn render_table_op(state: &TableOpConfirm, cx: &mut Context<Shell>) -> State
                         })),
                 )
                 .child(confirm_btn),
-        );
+        )
+        .focus_trap("table-op-dialog-trap", &state.focus);
 
     div()
         .id("table-op-backdrop")

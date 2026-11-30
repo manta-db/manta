@@ -10,7 +10,7 @@ use manta_drivers::sql_util::{quote_ident, quote_qualified};
 use crate::grid::split_object_ref;
 use crate::schema_edit::{
     ChangeSummary, ColumnDraft, EditorMode, FkAction, ForeignKeyDraft, IndexDraft,
-    SchemaEditorState, ValidationIssue, names_equal, validate,
+    SchemaEditorState, ValidationIssue, names_equal, trimmed_non_empty, validate,
 };
 
 const NOTE_TRANSACTIONAL: &str = "Runs atomically in one transaction";
@@ -165,10 +165,6 @@ fn join_idents(engine: EngineKind, cols: &[String]) -> String {
         .map(|c| quote_ident(engine, c.trim()))
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-fn trimmed_non_empty(s: Option<&str>) -> Option<&str> {
-    s.map(str::trim).filter(|v| !v.is_empty())
 }
 
 fn is_pg_serial_type(data_type: &str) -> bool {

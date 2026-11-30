@@ -1,6 +1,6 @@
 use manta_app::schema_edit::{
-    type_presets, ColumnState, EditorMode, FkAction, RowState, SchemaEditorState, SubTab,
-    ValidationTarget,
+    build_ddl, type_presets, ColumnState, EditorMode, FkAction, RowState, SchemaEditorState,
+    SubTab, ValidationTarget,
 };
 use manta_core::connection::{AccessMode, EngineKind};
 use manta_core::driver::{ColumnInfo, ForeignKeyInfo, IndexInfo, ObjectSchema};
@@ -549,4 +549,113 @@ fn type_presets_match_dialect_specs() {
         type_presets(EngineKind::Sqlite),
         &["INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC"]
     );
+}
+
+#[test]
+fn sqlite_alter_with_existing_typeless_column_passes_validation() {
+    let notes_schema = ObjectSchema {
+        name: "notes".to_string(),
+        schema: Some("main".to_string()),
+        kind: "table".to_string(),
+        columns: vec![
+            ColumnInfo {
+                is_primary_key: true,
+                is_auto_generated: true,
+                nullable: false,
+                ..sample_column("id", "INTEGER")
+            },
+            sample_column("body", ""),
+            sample_column("legacy", "TEXT"),
+        ],
+        indexes: vec![],
+        foreign_keys: vec![],
+    };
+
+    let mut state = SchemaEditorState::new_alter(EngineKind::Sqlite, notes_schema.clone());
+    assert!(
+        state.validate().is_empty(),
+        "existing typeless SQLite column should pass initial validation"
+    );
+
+    // Newly added column with empty data_type still fails validation.
+    let new_col = state.add_column();
+    state.update_column_name(new_col, "title");
+    let issues = state.validate();
+    assert!(
+        issues.iter().any(|i| {
+            i.target == ValidationTarget::Column(new_col)
+                && i.message == "Column data type cannot be empty."
+        }),
+        "expected empty data_type error on newly added column, got {issues:?}"
+    );
+
+    // Completing the new column plus renaming/dropping other columns succeeds despite typeless `body`.
+    state.update_column_type(new_col, "TEXT");
+    let body_id = state.columns[1].id;
+    let legacy_id = state.columns[2].id;
+    state.update_column_name(body_id, "content");
+    state.toggle_drop_column(legacy_id);
+
+    let issues = state.validate();
+    assert!(
+        issues.is_empty(),
+        "SQLite ALTER with typeless existing column should validate cleanly, got {issues:?}"
+    );
+    let ddl = build_ddl(&state).expect("valid SQLite ALTER DDL");
+    assert_eq!(ddl.statements.len(), 3);
+
+    // Engines where column definitions are editable (e.g. Postgres) still reject empty types.
+    let pg = SchemaEditorState::new_alter(EngineKind::Postgres, notes_schema);
+    let pg_issues = pg.validate();
+    assert!(
+        pg_issues
+            .iter()
+            .any(|i| i.message == "Column data type cannot be empty."),
+        "expected Postgres to reject empty existing column data_type, got {pg_issues:?}"
+    );
+}
+
+#[test]
+fn whitespace_only_column_edits_report_unchanged_and_clean() {
+    let mut state = SchemaEditorState::new_alter(EngineKind::Postgres, sample_orders_schema());
+    let status_id = state.columns[1].id;
+    let ref_id = state.columns[2].id;
+
+    state.update_column_name(status_id, "  status  ");
+    state.update_column_type(status_id, "\ttext\n");
+    state.update_column_default(status_id, Some("  'pending'  ".into()));
+    state.update_column_default(ref_id, Some("   ".into()));
+
+    assert_eq!(
+        state.columns[1].state(),
+        ColumnState {
+            row: RowState::Unchanged,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        state.columns[2].state(),
+        ColumnState {
+            row: RowState::Unchanged,
+            ..Default::default()
+        }
+    );
+    assert!(!state.has_changes());
+    assert!(state.summary().is_empty());
+    assert!(!state.dirty_tabs().any());
+    assert!(
+        build_ddl(&state)
+            .expect("valid unchanged state")
+            .statements
+            .is_empty()
+    );
+
+    // A non-trivial default change surrounded by whitespace still stages as Modified.
+    state.update_column_default(status_id, Some("  'active'  ".into()));
+    assert_eq!(state.columns[1].row_state(), RowState::Modified);
+    assert!(state.columns[1].state().default_changed);
+    assert!(state.has_changes());
+    let ddl = build_ddl(&state).expect("valid modified state");
+    assert_eq!(ddl.statements.len(), 1);
+    assert!(ddl.sql.contains("SET DEFAULT 'active'"), "{}", ddl.sql);
 }
