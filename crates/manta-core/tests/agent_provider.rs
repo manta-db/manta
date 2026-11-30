@@ -61,7 +61,11 @@ fn repo_bound_launch_never_touches_repo() {
             ]
         );
         let path = &spec.env.iter().find(|(k, _)| k == "PATH").unwrap().1;
-        assert!(path.starts_with("/opt/manta/bin:"), "{path}");
+        assert_eq!(
+            std::env::split_paths(path).next(),
+            Some(PathBuf::from("/opt/manta/bin")),
+            "{path}"
+        );
         assert!(spec.env.iter().all(|(_, v)| !v.contains(PASSWORD)));
     }
 
