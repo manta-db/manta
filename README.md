@@ -5,13 +5,14 @@
 </p>
 
 <p align="center">
-  <a href="#agent-cli">agent cli</a> · <a href="#build">build</a> · <a href="#development">development</a> · <a href="#license">license</a>
+  <a href="#install">install</a> · <a href="#agent-cli">agent cli</a> · <a href="#build">build</a> · <a href="#development">development</a> · <a href="#license">license</a>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-666666?labelColor=333333" alt="AGPL-3.0-or-later license" /></a>
-  <img src="https://img.shields.io/badge/platform-linux-666666?labelColor=333333" alt="Platform: Linux" />
-  <img src="https://img.shields.io/badge/built%20with-rust%20%2B%20gpui-666666?labelColor=333333" alt="Built with Rust and GPUI" />
+  <a href="https://github.com/manta-db/manta/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/manta-db/manta/ci.yml?branch=main&label=ci&labelColor=333333" alt="CI status" /></a>
+  <a href="https://github.com/manta-db/manta/releases"><img src="https://img.shields.io/github/v/release/manta-db/manta?label=release&labelColor=333333&color=666666" alt="Latest release" /></a>
+  <img src="https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows-666666?labelColor=333333" alt="Platforms: Linux, macOS, Windows" />
   <a href="https://github.com/manta-db/manta/stargazers"><img src="https://img.shields.io/github/stars/manta-db/manta?labelColor=333333&color=666666&logo=github" alt="GitHub stars" /></a>
 </p>
 
@@ -27,6 +28,23 @@
 - **native rust + gpui, no electron** — gpu-rendered desktop app with a command palette and keyboard shortcuts throughout.
 
 ---
+
+## install
+
+download installers and portable builds from [GitHub Releases](https://github.com/manta-db/manta/releases):
+
+| platform | package | install |
+|---|---|---|
+| Debian / Ubuntu | `.deb` | `sudo apt install ./manta-*-linux-amd64.deb` |
+| Fedora / RHEL / openSUSE | `.rpm` | `sudo dnf install ./manta-*-linux-x86_64.rpm` |
+| Arch Linux / Manjaro | `.pkg.tar.zst` | `sudo pacman -U manta-*-linux-x86_64.pkg.tar.zst` |
+| Linux (universal) | `.AppImage` · `.tar.gz` | `chmod +x manta-*-linux-x86_64.AppImage && ./manta-*-linux-x86_64.AppImage` |
+| macOS (Apple Silicon / Intel) | `.dmg` | open `Manta-*-macos-*.dmg` and drag `Manta.app` to `Applications` |
+| Windows (x86_64) | `setup.exe` · `portable.zip` | run `manta-*-setup.exe`, or unzip `manta-*-portable.zip` |
+
+every package bundles `manta-app` and the `manta` cli side by side, with `SHA256SUMS.txt` attached to each release.
+
+> **note:** on Windows, the desktop database client builds and runs, while the `manta` agent bridge/cli currently requires Unix domain sockets (Linux and macOS). macOS and Windows release binaries are not yet notarized / Authenticode-signed.
 
 ## agent cli
 
@@ -45,15 +63,15 @@ manta open <object>
 
 ## build
 
-no packaged release yet. builds and runs on linux (tested on ubuntu).
-
-install system libraries:
+on Linux (Ubuntu/Debian), install the system libraries first:
 
 ```bash
 sudo apt install build-essential pkg-config \
   libxkbcommon-x11-dev libx11-xcb-dev libvulkan-dev libdbus-1-dev \
   libfontconfig-dev libfreetype-dev
 ```
+
+on macOS install Xcode Command Line Tools (`xcode-select --install`); on Windows install the Visual Studio C++ Build Tools.
 
 build the app and cli together so `manta` sits next to `manta-app`:
 
@@ -71,7 +89,7 @@ agents launched from the app look for the `manta` binary beside `manta-app`; wit
 
 ### desktop entry
 
-the window sets its own X11 icon; launchers, docks, and Wayland read it from a desktop entry matching the app id `manta`:
+packaged Linux builds (`.deb`, `.rpm`, `.pkg.tar.zst`) install the desktop entry and icons automatically. for source builds, install them manually so launchers, docks, and Wayland match the app id `manta`:
 
 ```bash
 for s in 16 24 32 48 64 128 256 512; do

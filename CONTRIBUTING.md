@@ -11,6 +11,7 @@ Bug reports, documentation fixes, and pull requests are welcome. Open an issue b
 - [`crates/manta-terminal`](crates/manta-terminal/README.md) — embedded PTY terminal view.
 - [`crates/manta-app`](crates/manta-app/README.md) — GPUI desktop application.
 - `crates/manta-e2e` — SQLite end-to-end agent flow tests.
+- `packaging/` — Linux (`nFPM`), macOS (`Info.plist`), and Windows (Inno Setup + `.ico` generator) release packaging configs.
 
 ## Building and testing
 
@@ -27,6 +28,13 @@ cargo test -p manta-core
 cargo test -p manta-cli
 cargo test -p manta-app
 ```
+
+## CI and releases
+
+- **CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds `manta-app` + `manta-cli` and runs per-crate tests on Linux, macOS, and Windows on every push to `main` and every pull request.
+- **Releases** ([`.github/workflows/release.yml`](.github/workflows/release.yml)) package `.deb`, `.rpm`, `.pkg.tar.zst`, `.AppImage`, `.tar.gz` (Linux), `.dmg` (macOS Apple Silicon & Intel), and `setup.exe` + `portable.zip` (Windows) with `SHA256SUMS.txt`.
+  - Dry-run packaging without publishing: trigger **Actions → Release → Run workflow** (`workflow_dispatch`).
+  - Publish a GitHub Release: bump crate versions if needed, then push a `v*` tag (`git tag v0.1.0 && git push origin v0.1.0`). Tags containing `-` (e.g. `v0.1.0-alpha.1`) are automatically marked as prereleases.
 
 ## Pull requests
 

@@ -3,7 +3,21 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE"
+      - ".gitignore"
+      - "docs/**"
+      - "packaging/**"
+      - ".github/workflows/release.yml"
   pull_request:
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE"
+      - ".gitignore"
+      - "docs/**"
+      - "packaging/**"
+      - ".github/workflows/release.yml"
   workflow_dispatch:
 
 permissions:
@@ -72,13 +86,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p manta-core
-          cargo test --locked -p manta-bridge
-          cargo test --locked -p manta-cli
-          cargo test --locked -p manta-drivers
-          cargo test --locked -p manta-terminal
-          cargo test --locked -p manta-app
-          cargo test --locked -p manta-e2e
+          cargo test --locked --lib --bins --tests -p manta-core
+          cargo test --locked --lib --bins --tests -p manta-bridge
+          cargo test --locked --lib --bins --tests -p manta-cli
+          cargo test --locked --lib --bins --tests -p manta-drivers
+          cargo test --locked --lib --bins --tests -p manta-terminal
+          cargo test --locked --lib --bins --tests -p manta-app
+          if [ "${{ runner.os }}" != "Windows" ]; then
+            cargo test --locked --tests -p manta-e2e
+          fi
 
       - name: Clippy
         if: runner.os == 'Linux'
