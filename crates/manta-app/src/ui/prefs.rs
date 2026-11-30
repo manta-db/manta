@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::export::{ExportSettings, SqlOptions};
 use crate::history::DEFAULT_SHARE;
 use crate::import::CsvImportDefaults;
+use crate::mcp::McpSettings;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -40,6 +41,8 @@ pub struct UiPrefs {
     /// Folder of the last "Save failed rows…" / "Save error log…" dialog.
     #[serde(serialize_with = "serialize_dir")]
     pub import_save_dir: Option<PathBuf>,
+    /// Built-in MCP Server preferences (enabled state and excluded connection IDs).
+    pub mcp: McpSettings,
 }
 
 impl Default for UiPrefs {
@@ -55,6 +58,7 @@ impl Default for UiPrefs {
             export_dir: None,
             import_csv: CsvImportDefaults::default(),
             import_save_dir: None,
+            mcp: McpSettings::default(),
         }
     }
 }
@@ -136,6 +140,20 @@ impl UiPrefs {
             .filter(|d| !d.is_empty())
         {
             prefs.import_save_dir = Some(PathBuf::from(dir));
+        }
+        if let Some(mcp_val) = value.get("mcp") {
+            if let Some(b) = mcp_val.get("enabled").and_then(|v| v.as_bool()) {
+                prefs.mcp.enabled = b;
+            }
+            if let Some(arr) = mcp_val
+                .get("disabled_connections")
+                .and_then(|v| v.as_array())
+            {
+                prefs.mcp.disabled_connections = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+            }
         }
         prefs
     }

@@ -13,6 +13,7 @@ pub mod grid;
 pub mod grid_copy;
 pub mod history;
 pub mod import;
+pub mod mcp;
 pub mod plus_menu;
 pub mod query;
 pub mod query_library;

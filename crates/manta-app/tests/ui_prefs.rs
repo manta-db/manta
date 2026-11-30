@@ -144,6 +144,30 @@ fn prefs_writer_update_does_not_wait_for_a_running_save() {
 }
 
 #[test]
+fn mcp_prefs_round_trip_and_fall_back() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("ui.json");
+    let mut prefs = UiPrefs::default();
+    prefs.mcp.enabled = true;
+    prefs.mcp.disabled_connections = vec!["conn-prod".into()];
+    prefs.save(&p).unwrap();
+
+    let back = UiPrefs::load(&p);
+    assert!(back.mcp.enabled);
+    assert_eq!(back.mcp.disabled_connections, vec!["conn-prod".to_string()]);
+
+    // Malformed mcp field falls back gracefully without losing other fields.
+    let bad = write(
+        &d,
+        r#"{"theme":"dark","mcp":{"enabled":"yes","disabled_connections":123}}"#,
+    );
+    let got = UiPrefs::load(&bad);
+    assert_eq!(got.theme, ThemePref::Dark);
+    assert!(!got.mcp.enabled);
+    assert!(got.mcp.disabled_connections.is_empty());
+}
+
+#[test]
 fn history_prefs_round_trip_and_fall_back() {
     let d = tempfile::tempdir().unwrap();
     let defaults = UiPrefs::default();
