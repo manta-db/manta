@@ -745,12 +745,11 @@ pub fn format_sql(engine: EngineKind, input: &str) -> String {
 
         // Left paren `(`
         if tok.kind == TokKind::LParen {
-            let need_space = if at_line_start {
-                false
-            } else if matches!(
-                prev_non_comment_kind,
-                Some(TokKind::LParen | TokKind::Dot | TokKind::Cast)
-            ) {
+            let need_space = if at_line_start
+                || matches!(
+                    prev_non_comment_kind,
+                    Some(TokKind::LParen | TokKind::Dot | TokKind::Cast)
+                ) {
                 false
             } else if prev_non_comment_kind == Some(TokKind::Word) {
                 prev_non_comment_upper
@@ -964,14 +963,13 @@ pub fn format_sql(engine: EngineKind, input: &str) -> String {
         }
 
         // All other tokens: QuotedIdent, StringLit, DollarString, Param, Number, Operator
-        let need_space = if at_line_start {
-            false
-        } else if matches!(
-            prev_non_comment_kind,
-            Some(TokKind::LParen | TokKind::Dot | TokKind::Cast)
-        ) {
-            false
-        } else if prev_non_comment_kind == Some(TokKind::Comma) && out.ends_with(' ') {
+        let need_space = if at_line_start
+            || matches!(
+                prev_non_comment_kind,
+                Some(TokKind::LParen | TokKind::Dot | TokKind::Cast)
+            )
+            || (prev_non_comment_kind == Some(TokKind::Comma) && out.ends_with(' '))
+        {
             false
         } else if tok.kind == TokKind::Number
             && prev_non_comment_kind == Some(TokKind::Operator)

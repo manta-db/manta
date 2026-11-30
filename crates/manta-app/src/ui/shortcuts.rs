@@ -40,6 +40,12 @@ gpui_kit::actions!(
         ConfirmSelection,
         /// Saves the Query tab's text as a saved query (Ctrl+S, Cmd+S on macOS).
         SaveQuery,
+        /// Runs the selection or statement at cursor in the Query tab (Ctrl+Enter, Cmd+Enter on macOS).
+        RunQuery,
+        /// Runs every statement in the Query tab as a script (Ctrl+Shift+Enter, Cmd+Shift+Enter on macOS).
+        RunAllQueries,
+        /// Formats the selection or entire SQL editor (Ctrl+Shift+L, Cmd+Shift+L on macOS).
+        FormatQuery,
         /// Explains the Query tab's statement (Ctrl+E, Cmd+E on macOS).
         ExplainQuery,
         /// Explains it with ANALYZE, running it read-only (Ctrl+Shift+E, Cmd+Shift+E on macOS).
@@ -142,6 +148,18 @@ const SAVE_QUERY_KEYS: &str = if cfg!(target_os = "macos") {
 } else {
     "ctrl-s"
 };
+/// Run-all chord of a Query tab.
+const RUN_ALL_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-enter"
+} else {
+    "ctrl-shift-enter"
+};
+/// Format chord of a Query tab.
+const FORMAT_QUERY_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-l"
+} else {
+    "ctrl-shift-l"
+};
 
 /// Whether an app chord stays active while a terminal has focus: only Ctrl+Shift+A
 /// (approvals), Ctrl+Shift+B (worktree column) and Ctrl+Shift+P (palette).
@@ -193,6 +211,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("down", SelectNext, Some(ENGINE_PICKER)),
         KeyBinding::new("enter", ConfirmSelection, Some(ENGINE_PICKER)),
         KeyBinding::new(SAVE_QUERY_KEYS, SaveQuery, Some(QUERY_VIEW)),
+        KeyBinding::new(RUN_ALL_KEYS, RunAllQueries, Some(QUERY_VIEW)),
+        KeyBinding::new(FORMAT_QUERY_KEYS, FormatQuery, Some(QUERY_VIEW)),
         KeyBinding::new(EXPLAIN_KEYS, ExplainQuery, Some(QUERY_VIEW)),
         KeyBinding::new(EXPLAIN_ANALYZE_KEYS, ExplainAnalyzeQuery, Some(QUERY_VIEW)),
         KeyBinding::new(HISTORY_KEYS, ToggleHistory, Some(QUERY_VIEW)),

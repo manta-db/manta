@@ -24,13 +24,17 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::DropdownButton;
 use gpui_kit::component::input::{
     CompletionProvider, Editor, EditorState, Escape, Input, InputEvent, InputState, Rope,
+    RopeExt as _,
 };
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use lsp_types::{CompletionContext, CompletionItem, CompletionResponse};
+use lsp_types::{
+    CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
+    TextEdit,
+};
 use manta_app::explain::{Plan, parse_plan, run_explain, strip_explain, supports_analyze};
 use manta_app::export::dialog::ExportOrigin;
 use manta_app::fk_nav::{FkTarget, PeekSet, PeekState, fk_target, origin_key};
@@ -39,13 +43,19 @@ use manta_app::grid_copy::{CopyFormat, format_cell, format_rows};
 use manta_app::history::{
     DRAWER_MIN_PX, EDITOR_MIN_PX, NewRun, Outcome, Source, TabStart, explain_source, share_at,
 };
-use manta_app::query::{QueryRun, completions, exportable, run_query, run_text};
+use manta_app::query::{
+    QueryRun, ScriptRun, exportable, run_query, run_script, run_target_text,
+};
 use manta_app::query_params::{bind_params, param_names};
+use manta_app::sql_complete::{CompletionSchema, SuggestionKind, complete_sql};
+use manta_app::sql_format::format_sql;
+use manta_app::sql_spans::split_statements_with_spans;
 use manta_app::state::now_ms;
 use manta_app::ui::chrome::empty_state;
 use manta_app::ui::components::{focus_on_press, ghost_button, primary_button};
 use manta_app::ui::shortcuts::{
-    CloseOverlay, ExplainAnalyzeQuery, ExplainQuery, QUERY_VIEW, SaveQuery, ToggleHistory,
+    CloseOverlay, ExplainAnalyzeQuery, ExplainQuery, FormatQuery, QUERY_VIEW, RunAllQueries,
+    RunQuery, SaveQuery, ToggleHistory,
 };
 use manta_app::ui::theme_runtime::{mono_font, palette};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
@@ -72,6 +82,18 @@ const RUN_SHORTCUT: &str = if cfg!(target_os = "macos") {
     "Ctrl+Enter"
 };
 
+const RUN_ALL_SHORTCUT: &str = if cfg!(target_os = "macos") {
+    "⌘⇧↩"
+} else {
+    "Ctrl+Shift+Enter"
+};
+
+const FORMAT_SHORTCUT: &str = if cfg!(target_os = "macos") {
+    "⌘⇧L"
+} else {
+    "Ctrl+Shift+L"
+};
+
 /// The editor text changed; the shell stores it as the tab's draft.
 pub struct DraftChanged(pub String);
 
@@ -95,24 +117,35 @@ pub struct QueryStores {
 }
 
 /// What a Query tab view starts from: the tab's draft, the saved query it edits and the
-/// database's table and column names for completion.
+/// database's structured schema for context-aware completion.
 pub struct QuerySeed {
     pub draft: String,
     pub saved: Option<String>,
-    pub names: Vec<String>,
+    pub schema: CompletionSchema,
     /// What the tab does once it opens (a run reused from the History drawer).
     pub start: Option<TabStart>,
 }
 
-/// Table and column names of the worktree, shared with the completion provider.
-type Names = Rc<RefCell<Vec<String>>>;
+/// Structured schema of the worktree, shared with the completion provider.
+type SharedSchema = Rc<RefCell<CompletionSchema>>;
 
 struct SqlCompletion {
-    names: Names,
+    schema: SharedSchema,
 }
 
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+fn lsp_kind(kind: SuggestionKind) -> CompletionItemKind {
+    match kind {
+        SuggestionKind::Column => CompletionItemKind::FIELD,
+        SuggestionKind::Table => CompletionItemKind::CLASS,
+        SuggestionKind::View | SuggestionKind::Cte => CompletionItemKind::INTERFACE,
+        SuggestionKind::Schema => CompletionItemKind::MODULE,
+        SuggestionKind::Keyword => CompletionItemKind::KEYWORD,
+        SuggestionKind::Function => CompletionItemKind::FUNCTION,
+    }
 }
 
 impl CompletionProvider for SqlCompletion {
@@ -124,17 +157,28 @@ impl CompletionProvider for SqlCompletion {
         _: &mut Window,
         _: &mut App,
     ) -> Task<Result<CompletionResponse>> {
-        let mut prefix: Vec<char> = text
+        let full_sql = text.to_string();
+        let prefix_len: usize = text
             .chars_at(offset)
             .reversed()
             .take_while(|c| is_word(*c))
-            .collect();
-        prefix.reverse();
-        let prefix: String = prefix.into_iter().collect();
-        let items = completions(&prefix, &self.names.borrow())
+            .map(char::len_utf8)
+            .sum();
+        let replace_start = offset.saturating_sub(prefix_len);
+        let edit_range = lsp_types::Range::new(
+            text.offset_to_position(replace_start),
+            text.offset_to_position(offset),
+        );
+        let items = complete_sql(&self.schema.borrow(), &full_sql, offset)
             .into_iter()
-            .map(|label| CompletionItem {
-                label,
+            .map(|s| CompletionItem {
+                label: s.label.clone(),
+                kind: Some(lsp_kind(s.kind)),
+                detail: s.detail,
+                text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                    range: edit_range,
+                    new_text: s.label,
+                })),
                 ..Default::default()
             })
             .collect();
@@ -142,7 +186,7 @@ impl CompletionProvider for SqlCompletion {
     }
 
     fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
-        !new_text.is_empty() && new_text.chars().all(is_word)
+        new_text == "." || (!new_text.is_empty() && new_text.chars().all(is_word))
     }
 }
 
@@ -162,7 +206,7 @@ pub struct QueryView {
     engine: EngineKind,
     access: AccessMode,
     editor: Entity<EditorState>,
-    names: Names,
+    schema: SharedSchema,
     /// The running query; aborting it drops the driver future, which cancels the query.
     running: Option<AbortHandle>,
     /// Bumped by every run and cancel, so a stale result never replaces a newer one.
@@ -242,13 +286,13 @@ impl QueryView {
         cx: &mut Context<Self>,
     ) -> Self {
         let QueryStores { library, history } = stores;
-        let names: Names = Rc::new(RefCell::new(seed.names));
+        let schema: SharedSchema = Rc::new(RefCell::new(seed.schema));
         let editor = cx.new(|cx| {
             let mut editor = EditorState::new(window, cx)
                 .language("sql")
                 .default_value(seed.draft);
             editor.lsp_mut().completion_provider = Some(Rc::new(SqlCompletion {
-                names: names.clone(),
+                schema: schema.clone(),
             }));
             editor
         });
@@ -278,8 +322,13 @@ impl QueryView {
                     this.sync_params(window, cx);
                 }
                 InputEvent::PressEnter {
-                    secondary: true, ..
+                    secondary: true,
+                    shift: false,
                 } => this.run(cx),
+                InputEvent::PressEnter {
+                    secondary: true,
+                    shift: true,
+                } => this.run_all(cx),
                 _ => {}
             },
         )];
@@ -289,7 +338,7 @@ impl QueryView {
             engine: connection.engine,
             access: connection.access_mode,
             editor,
-            names,
+            schema,
             running: None,
             generation: 0,
             status: None,
@@ -429,22 +478,31 @@ impl QueryView {
         })
     }
 
-    /// Replaces the table and column names offered by completion.
-    pub fn set_names(&mut self, names: Vec<String>) {
-        *self.names.borrow_mut() = names;
+    /// Replaces the structured schema offered by context-aware completion.
+    pub fn set_schema(&mut self, schema: CompletionSchema) {
+        *self.schema.borrow_mut() = schema;
     }
 
-    /// Runs the selection, or the whole text when nothing is selected.
-    /// The text to run (selection or everything) and that text with its parameters bound.
-    /// `None` when there is nothing to run, or after showing why the parameters do not bind.
+    /// Collects current parameter values from the Parameters strip.
+    fn param_values(&self, cx: &Context<Self>) -> HashMap<String, String> {
+        self.param_inputs
+            .iter()
+            .map(|(name, (input, _))| (name.clone(), input.read(cx).value().to_string()))
+            .collect()
+    }
+
+    /// The text to run (selection, or the single statement at cursor) and that text with its
+    /// parameters bound. `None` when there is nothing to run, or after showing why parameters
+    /// failed to bind.
     fn bound_text(&mut self, cx: &mut Context<Self>) -> Option<(String, String)> {
         let editor = self.editor.read(cx);
-        let text = run_text(&editor.value(), &editor.selected_value())?;
-        let values: HashMap<&str, String> = self
-            .param_inputs
-            .iter()
-            .map(|(name, (input, _))| (name.as_str(), input.read(cx).value().to_string()))
-            .collect();
+        let text = run_target_text(
+            self.engine,
+            &editor.value(),
+            &editor.selected_value(),
+            editor.cursor(),
+        )?;
+        let values = self.param_values(cx);
         match bind_params(self.engine, &text, |name| {
             values.get(name).map(String::as_str)
         }) {
@@ -633,6 +691,129 @@ impl QueryView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Runs every statement in the editor sequentially through `run_script`.
+    fn run_all(&mut self, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            return;
+        }
+        let full_text = self.editor.read(cx).value().to_string();
+        let spans = split_statements_with_spans(self.engine, &full_text);
+        if spans.is_empty() {
+            return;
+        }
+        let values = self.param_values(cx);
+        let mut bound_stmts = Vec::with_capacity(spans.len());
+        for span in &spans {
+            match bind_params(self.engine, &span.sql, |name| {
+                values.get(name).map(String::as_str)
+            }) {
+                Ok(sql) => bound_stmts.push(sql),
+                Err(err) => {
+                    self.status = None;
+                    self.error = Some(err);
+                    self.hide_drawer_for_result(cx);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        let generation = self.start(cx);
+        self.pending_record = Some(PendingRecord {
+            sql: full_text,
+            source: Source::Query,
+            at_ms: now_ms(),
+            started: Instant::now(),
+        });
+        let manager = self.manager.clone();
+        let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
+        let (engine, access) = (self.engine, self.access);
+        let job = self.runtime.spawn(async move {
+            let driver = manager.driver(&conn).await?;
+            run_script(&*driver, engine, access, &db, &bound_stmts).await
+        });
+        self.running = Some(job.abort_handle());
+        cx.spawn(async move |this, cx| {
+            let result = match job.await {
+                Ok(result) => result.map_err(|e| e.to_string()),
+                Err(e) if e.is_cancelled() => return,
+                Err(e) => Err(format!("background task failed: {e}")),
+            };
+            this.update(cx, |view, cx| {
+                if view.generation != generation {
+                    return;
+                }
+                view.running = None;
+                view.finish_script(result, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_script(&mut self, result: Result<ScriptRun, String>, cx: &mut Context<Self>) {
+        let (outcome, duration_ms) = match &result {
+            Ok(run) if !run.write => (
+                Outcome::Rows(run.last_result.as_ref().map_or(0, |r| r.rows.len() as u64)),
+                Some(run.execution_time_ms),
+            ),
+            Ok(run) => (
+                Outcome::Affected(run.total_rows_affected),
+                Some(run.execution_time_ms),
+            ),
+            Err(err) => (Outcome::Error(err.clone()), None),
+        };
+        self.record(outcome, duration_ms, cx);
+        match result {
+            Ok(run) => {
+                self.status = Some(run.summary());
+                if let Some(last) = run.last_result {
+                    let widths = column_widths(&last);
+                    let generation = self.generation;
+                    self.load_origin_schemas(&last.columns, generation, cx);
+                    self.rows = Some((last, widths));
+                    self.shown_sql = run.export_sql;
+                    self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                }
+            }
+            Err(err) => self.error = Some(err),
+        }
+    }
+
+    /// Formats the selected SQL range (if non-empty) or the entire editor buffer in place.
+    fn format_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            return;
+        }
+        let (selected, full) = {
+            let ed = self.editor.read(cx);
+            (ed.selected_value().to_string(), ed.value().to_string())
+        };
+        if !selected.trim().is_empty() {
+            let formatted = format_sql(self.engine, &selected);
+            if formatted != selected {
+                self.editor.update(cx, |editor, cx| {
+                    editor.replace(formatted, window, cx);
+                });
+                let updated = self.editor.read(cx).value().to_string();
+                self.sync_params(window, cx);
+                cx.emit(DraftChanged(updated));
+                cx.notify();
+            }
+        } else if !full.trim().is_empty() {
+            let formatted = format_sql(self.engine, &full);
+            if formatted != full {
+                self.editor.update(cx, |editor, cx| {
+                    editor.replace_all(formatted.clone(), window, cx);
+                });
+                self.sync_params(window, cx);
+                cx.emit(DraftChanged(formatted));
+                cx.notify();
+            }
+        }
     }
 
     /// Shows the plan of the text to run; `analyze` measures it where the engine can (see
@@ -1004,22 +1185,39 @@ impl QueryView {
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
-        let button = if self.running.is_some() {
+        // The menus' actions go to the editor, inside this tab's key context.
+        let run_menu_target = self.editor.focus_handle(cx);
+        let button: AnyElement = if self.running.is_some() {
             ghost_button("query-cancel", "Cancel", Some(IconName::Square))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx)))
+                .into_any_element()
         } else {
-            primary_button("query-run", "Run", Some(IconName::Play)).on_click(cx.listener(
-                |this, _: &ClickEvent, window, cx| {
-                    this.reclaim_focus(window, cx);
-                    this.run(cx)
-                },
-            ))
+            DropdownButton::new("query-run-split")
+                .button(
+                    primary_button("query-run", "Run", Some(IconName::Play))
+                        .tooltip(format!(
+                            "Run selection or statement at cursor ({RUN_SHORTCUT})"
+                        ))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.reclaim_focus(window, cx);
+                            this.run(cx)
+                        })),
+                )
+                .menu_accessibility_label("Run options")
+                .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                    menu.action_context(run_menu_target.clone())
+                        .menu(
+                            format!("Run statement ({RUN_SHORTCUT})"),
+                            Box::new(RunQuery),
+                        )
+                        .menu("Run all", Box::new(RunAllQueries))
+                })
+                .into_any_element()
         };
         let status = match (&self.running, &self.status) {
             (Some(_), _) => Some("Running…".to_string()),
             (None, status) => status.clone(),
         };
-        // The menu's actions go to the editor, inside this tab's key context.
         let menu_target = self.editor.focus_handle(cx);
         let can_analyze = supports_analyze(self.engine);
         let explain = DropdownButton::new("query-explain")
@@ -1045,6 +1243,12 @@ impl QueryView {
                     .separator()
                     .label("Analyze runs the query (read-only) to measure it")
             });
+        let format_btn = ghost_button("query-format", "Format", Some(IconName::BroomSparkles))
+            .tooltip(format!("Format SQL ({FORMAT_SHORTCUT})"))
+            .disabled(self.running.is_some())
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.format_editor(window, cx)
+            }));
         let save = ghost_button("query-save", "Save", Some(IconName::Save))
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.save(window, cx)));
         let readable = self.export_sql().is_some();
@@ -1099,7 +1303,9 @@ impl QueryView {
                 .min_w_0()
                 .truncate()
                 .text_color(rgb(p.muted))
-                .child(format!("{RUN_SHORTCUT} runs the selection, or everything")),
+                .child(format!(
+                    "{RUN_SHORTCUT} runs selection or statement at cursor · {RUN_ALL_SHORTCUT} runs all"
+                )),
         };
         div()
             .flex()
@@ -1114,6 +1320,7 @@ impl QueryView {
             .text_xs()
             .child(button)
             .child(explain)
+            .child(format_btn)
             .child(save)
             .child(export)
             .child(middle)
@@ -1480,6 +1687,17 @@ impl Render for QueryView {
         div()
             .key_context(QUERY_VIEW)
             .on_action(cx.listener(|this, _: &SaveQuery, window, cx| this.save(window, cx)))
+            .on_action(cx.listener(|this, _: &RunQuery, window, cx| {
+                this.reclaim_focus(window, cx);
+                this.run(cx)
+            }))
+            .on_action(cx.listener(|this, _: &RunAllQueries, window, cx| {
+                this.reclaim_focus(window, cx);
+                this.run_all(cx)
+            }))
+            .on_action(cx.listener(|this, _: &FormatQuery, window, cx| {
+                this.format_editor(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &ExplainQuery, window, cx| {
                 this.reclaim_focus(window, cx);
                 this.explain(false, cx)

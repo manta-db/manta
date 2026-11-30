@@ -661,10 +661,7 @@ fn extract_ctes(tokens: &[Tok]) -> Vec<VirtualRelation> {
         if tokens.get(i).is_some_and(|t| t.is_kw("RECURSIVE")) {
             i += 1;
         }
-        loop {
-            let Some(cte_name) = tokens.get(i).and_then(Tok::as_name) else {
-                break;
-            };
+        while let Some(cte_name) = tokens.get(i).and_then(Tok::as_name) {
             if is_clause_stop_keyword(cte_name) {
                 break;
             }

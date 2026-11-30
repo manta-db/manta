@@ -37,7 +37,7 @@ use manta_app::import::tabular::sample_file;
 use manta_app::plus_menu::{
     PlusAction, PlusEntry, filter_plus_entries, plus_menu_entries, step_highlight,
 };
-use manta_app::query::completion_names;
+use manta_app::sql_complete::CompletionSchema;
 use manta_app::query_library::QueryLibrary;
 use manta_app::state::{
     DropTarget, GroupId, PaneDrop, SplitSide, TabId, TabKind, WorkspaceState, notification_body,
@@ -123,7 +123,7 @@ pub struct Shell {
     /// Object tree per database, loaded when the database is selected.
     objects: HashMap<WorktreeKey, Loadable<Vec<SchemaGroup>>>,
     /// Table and column names per database, from the same load, for Query-tab completion.
-    completion_names: HashMap<WorktreeKey, Vec<String>>,
+    completion_schemas: HashMap<WorktreeKey, CompletionSchema>,
     /// Databases whose object tree the user folded.
     collapsed: HashSet<WorktreeKey>,
     /// The open "new connection" or "edit connection" form, shown in place of the workspace.
@@ -266,7 +266,7 @@ impl Shell {
             connections: Loadable::Loading,
             databases: HashMap::new(),
             objects: HashMap::new(),
-            completion_names: HashMap::new(),
+            completion_schemas: HashMap::new(),
             collapsed: HashSet::new(),
             form: None,
             form_restore_focus: None,
@@ -708,12 +708,12 @@ impl Shell {
             let summary = driver.get_schema(&db, None).await?;
             Ok::<_, LoadError>((
                 group_objects(&summary.objects),
-                completion_names(&summary.objects),
+                CompletionSchema::from_objects(driver.engine(), &summary.objects),
             ))
         });
         Self::on_done(cx, job, move |shell, result, cx| {
-            let result = result.map(|(groups, names)| {
-                shell.set_completion_names(&key, names, cx);
+            let result = result.map(|(groups, schema)| {
+                shell.set_completion_schema(&key, schema, cx);
                 groups
             });
             let ok = result.is_ok();
@@ -785,15 +785,20 @@ impl Shell {
         }
     }
 
-    /// Caches `key`'s table and column names and hands them to its open Query tabs.
-    fn set_completion_names(&mut self, key: &WorktreeKey, names: Vec<String>, cx: &mut App) {
+    /// Caches `key`'s structured completion schema and hands it to its open Query tabs.
+    fn set_completion_schema(
+        &mut self,
+        key: &WorktreeKey,
+        schema: CompletionSchema,
+        cx: &mut App,
+    ) {
         for ((k, _), (view, _)) in &self.queries {
             if k == key {
-                let names = names.clone();
-                view.update(cx, |view, _| view.set_names(names));
+                let schema = schema.clone();
+                view.update(cx, |view, _| view.set_schema(schema));
             }
         }
-        self.completion_names.insert(key.clone(), names);
+        self.completion_schemas.insert(key.clone(), schema);
     }
 
     /// Records the presented SSH host key in Manta's trust store, then reconnects.
@@ -1305,7 +1310,14 @@ impl Shell {
             .filter(|(id, ..)| !self.queries.contains_key(&(key.clone(), *id)))
             .collect();
         for (id, draft, saved) in missing {
-            let names = self.completion_names.get(&key).cloned().unwrap_or_default();
+            let schema = self
+                .completion_schemas
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| CompletionSchema {
+                    engine: conn.engine,
+                    objects: Vec::new(),
+                });
             let view = cx.new(|cx| {
                 QueryView::new(
                     key.clone(),
@@ -1313,7 +1325,7 @@ impl Shell {
                     QuerySeed {
                         draft,
                         saved,
-                        names,
+                        schema,
                         start: self.pending_starts.remove(&(key.clone(), id)),
                     },
                     QueryStores {
@@ -2711,7 +2723,7 @@ impl Shell {
             DeleteOutcome::Removed => {
                 self.databases.remove(&id);
                 self.objects.retain(|key, _| key.connection_id != id);
-                self.completion_names
+                self.completion_schemas
                     .retain(|key, _| key.connection_id != id);
                 self.library.update(cx, |library, cx| {
                     library.change(cx, |l| l.forget_connection(&id))
