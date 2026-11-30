@@ -4606,6 +4606,7 @@ dependencies = [
  "chrono",
  "dirs 6.0.0",
  "gpui-kit",
+ "image",
  "log",
  "lsp-types",
  "manta-bridge",

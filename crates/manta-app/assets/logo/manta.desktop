@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Manta
+GenericName=Database Manager
+Comment=Database workspaces for SQLite, PostgreSQL, MySQL and MariaDB with agent terminals
+Exec=manta-app
+Icon=manta
+Terminal=false
+Categories=Development;Database;
+StartupWMClass=manta

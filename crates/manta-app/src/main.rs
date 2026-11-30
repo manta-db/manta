@@ -107,7 +107,24 @@ fn window_options() -> WindowOptions {
         }),
         window_decorations: Some(WindowDecorations::Client),
         app_owns_titlebar_drag: true,
+        app_id: Some(APP_ID.into()),
+        icon: app_icon(),
         ..WindowOptions::default()
+    }
+}
+
+/// Matches `assets/logo/manta.desktop` (Wayland app_id, X11 WM_CLASS).
+const APP_ID: &str = "manta";
+
+/// The X11 window icon (`_NET_WM_ICON`); Wayland docks take the icon from `manta.desktop`.
+fn app_icon() -> Option<Arc<image::RgbaImage>> {
+    let png = include_bytes!("../assets/logo/desktop/manta-256.png");
+    match image::load_from_memory_with_format(png, image::ImageFormat::Png) {
+        Ok(img) => Some(Arc::new(img.into_rgba8())),
+        Err(err) => {
+            eprintln!("manta: window icon unavailable: {err}");
+            None
+        }
     }
 }
 
@@ -176,7 +193,16 @@ fn main() {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{ensure_private_dir, socket_dir};
+    use super::{app_icon, ensure_private_dir, socket_dir, window_options};
+
+    #[test]
+    fn window_uses_the_manta_app_id_and_embedded_icon() {
+        let icon = app_icon().expect("embedded icon decodes");
+        assert_eq!((icon.width(), icon.height()), (256, 256));
+        let options = window_options();
+        assert_eq!(options.app_id.as_deref(), Some("manta"));
+        assert!(options.icon.is_some());
+    }
 
     #[test]
     fn socket_dir_prefers_xdg_runtime_dir_and_falls_back_to_data_dir() {
