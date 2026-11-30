@@ -167,6 +167,251 @@ pub fn run_text(text: &str, selection: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The text `Run` executes: the selection when it holds more than whitespace, otherwise the
+/// single statement covering `cursor_byte`. `None` when there is nothing executable to run.
+pub fn run_target_text(
+    engine: EngineKind,
+    full_text: &str,
+    selection: &str,
+    cursor_byte: usize,
+) -> Option<String> {
+    if !selection.trim().is_empty() {
+        return Some(selection.to_string());
+    }
+    crate::sql_spans::statement_at_cursor(engine, full_text, cursor_byte).map(|s| s.sql)
+}
+
+/// Outcome of executing a multi-statement script (`Run all`).
+#[derive(Debug, Clone)]
+pub struct ScriptRun {
+    pub statements_executed: u64,
+    pub total_rows_affected: u64,
+    pub execution_time_ms: u64,
+    /// True if the script contained any non-read statement (ran through `execute_script`).
+    pub write: bool,
+    /// Result of the last statement that returned columns/rows, if any.
+    pub last_result: Option<QueryResult>,
+    /// SQL eligible for Export (populated only when every statement in the script was a read
+    /// and the last statement returned rows).
+    pub export_sql: Option<String>,
+}
+
+impl ScriptRun {
+    pub fn summary(&self) -> String {
+        let stmts = plural(self.statements_executed, "statement");
+        if let Some(r) = &self.last_result {
+            let mut line = format!(
+                "{stmts} · {} · {} ms",
+                plural(r.rows.len() as u64, "row"),
+                self.execution_time_ms
+            );
+            if r.truncated {
+                line.push_str(&format!(" · truncated at {QUERY_ROW_LIMIT}"));
+            }
+            line
+        } else {
+            format!(
+                "{stmts} · {} affected · {} ms",
+                plural(self.total_rows_affected, "row"),
+                self.execution_time_ms
+            )
+        }
+    }
+}
+
+/// Extracts uppercase ASCII identifier words from `sql`, skipping string literals, quoted
+/// identifiers, and SQL comments.
+fn unquoted_keywords(engine: EngineKind, sql: &str) -> Vec<String> {
+    let is_mysql = matches!(engine, EngineKind::MySql | EngineKind::MariaDb);
+    let nested_pg = engine == EngineKind::Postgres;
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut words = Vec::new();
+
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"--") || (is_mysql && bytes[i] == b'#') {
+            i = bytes[i..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(bytes.len(), |off| i + off + 1);
+        } else if bytes[i..].starts_with(b"/*") {
+            let mut depth = 1usize;
+            i += 2;
+            while i < bytes.len() && depth > 0 {
+                if nested_pg && bytes[i..].starts_with(b"/*") {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i..].starts_with(b"*/") {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        } else if bytes[i] == b'\'' {
+            let esc = is_mysql
+                || (engine == EngineKind::Postgres
+                    && i > 0
+                    && matches!(bytes[i - 1], b'E' | b'e'));
+            i += 1;
+            while i < bytes.len() {
+                if esc && bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if bytes[i] == b'"' || (is_mysql && bytes[i] == b'`') {
+            let q = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == q {
+                    if bytes.get(i + 1) == Some(&q) {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            words.push(sql[start..i].to_ascii_uppercase());
+        } else {
+            i += 1;
+        }
+    }
+    words
+}
+
+/// Returns true if any statement in `stmts` starts with explicit transaction control (`BEGIN`,
+/// `START TRANSACTION`, `COMMIT`, `ROLLBACK`, `END`, `SAVEPOINT`, `RELEASE`).
+pub fn script_has_explicit_tx(stmts: &[String]) -> bool {
+    stmts.iter().any(|stmt| {
+        let words = unquoted_keywords(EngineKind::Postgres, stmt);
+        match words.first().map(String::as_str) {
+            Some("BEGIN" | "COMMIT" | "ROLLBACK" | "END" | "SAVEPOINT" | "RELEASE") => true,
+            Some("START") => words.get(1).map(String::as_str) == Some("TRANSACTION"),
+            _ => false,
+        }
+    })
+}
+
+/// Returns true if any statement in `stmts` cannot run inside a transaction block on `engine`
+/// (`VACUUM`, `CREATE/DROP/ALTER DATABASE`, `ALTER SYSTEM`, `CREATE/DROP TABLESPACE`,
+/// `DISCARD`, or PostgreSQL `CONCURRENTLY` / `CLUSTER` / `REINDEX DATABASE|SYSTEM`).
+pub fn script_has_non_tx_statement(engine: EngineKind, stmts: &[String]) -> bool {
+    stmts.iter().any(|stmt| {
+        let words = unquoted_keywords(engine, stmt);
+        let first = words.first().map(String::as_str);
+        let second = words.get(1).map(String::as_str);
+        match (first, second) {
+            (Some("VACUUM" | "DISCARD"), _) => true,
+            (Some("CREATE" | "DROP" | "ALTER"), Some("DATABASE" | "TABLESPACE")) => true,
+            (Some("ALTER"), Some("SYSTEM")) => true,
+            (Some("CLUSTER"), _) if engine == EngineKind::Postgres => true,
+            (Some("REINDEX"), Some("DATABASE" | "SYSTEM")) if engine == EngineKind::Postgres => {
+                true
+            }
+            _ => {
+                engine == EngineKind::Postgres
+                    && words.iter().any(|w| w == "CONCURRENTLY")
+            }
+        }
+    })
+}
+
+/// Executes a pre-split multi-statement script through the shared policy.
+///
+/// Every statement is policy-checked before any statement executes. All-read scripts run each
+/// statement via `execute_read` (preserving strict read-only transaction isolation); scripts
+/// with any write run via `execute_script` on one connection.
+pub async fn run_script(
+    driver: &dyn DriverAdapter,
+    engine: EngineKind,
+    access: AccessMode,
+    database: &str,
+    statements: &[String],
+) -> Result<ScriptRun> {
+    let non_empty: Vec<String> = statements
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return Ok(ScriptRun {
+            statements_executed: 0,
+            total_rows_affected: 0,
+            execution_time_ms: 0,
+            write: false,
+            last_result: None,
+            export_sql: None,
+        });
+    }
+
+    // Pre-check EVERY statement before executing anything so a trailing write or `USE`
+    // cannot sneak in after earlier statements have already run.
+    let mut any_write = false;
+    for stmt in &non_empty {
+        match check_execution(engine, access, ExecutionIntent::Read, stmt) {
+            Ok(_) => {}
+            Err(err @ MantaError::SessionSwitchBlocked(_)) => return Err(err),
+            Err(_) => {
+                check_execution(engine, access, ExecutionIntent::Mutate, stmt)?;
+                any_write = true;
+            }
+        }
+    }
+
+    if !any_write {
+        let mut total_ms = 0u64;
+        let mut last_result = None;
+        let mut last_sql = None;
+        for stmt in &non_empty {
+            let res = driver
+                .execute_read(database, stmt, Some(QUERY_ROW_LIMIT))
+                .await?;
+            total_ms += res.execution_time_ms;
+            last_result = Some(res);
+            last_sql = Some(stmt.clone());
+        }
+        return Ok(ScriptRun {
+            statements_executed: non_empty.len() as u64,
+            total_rows_affected: 0,
+            execution_time_ms: total_ms,
+            write: false,
+            last_result,
+            export_sql: last_sql,
+        });
+    }
+
+    let wrap_tx = !script_has_explicit_tx(&non_empty)
+        && !script_has_non_tx_statement(engine, &non_empty);
+    let res = driver
+        .execute_script(database, &non_empty, wrap_tx, Some(QUERY_ROW_LIMIT))
+        .await?;
+    Ok(ScriptRun {
+        statements_executed: res.statements_executed,
+        total_rows_affected: res.total_rows_affected,
+        execution_time_ms: res.execution_time_ms,
+        write: true,
+        last_result: res.last_result,
+        export_sql: None,
+    })
+}
+
 /// Table and column names of `objects`, sorted and without duplicates.
 pub fn completion_names(objects: &[ObjectSchema]) -> Vec<String> {
     let mut names: Vec<String> = objects

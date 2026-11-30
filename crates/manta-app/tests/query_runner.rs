@@ -208,3 +208,139 @@ async fn typed_explain_reads_as_a_plan() {
     .unwrap();
     assert!(plan.rows().iter().any(|r| r.node.op == "SCAN"));
 }
+
+#[tokio::test]
+async fn run_script_policy_atomicity_and_read_vs_write_paths() {
+    use manta_app::query::{
+        run_script, run_target_text, script_has_explicit_tx, script_has_non_tx_statement,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = driver(&dir).await;
+
+    // 1. ReadOnly blocks mixed script BEFORE executing statement #1.
+    let mixed = vec![
+        "SELECT 1".to_string(),
+        "DELETE FROM users WHERE id = 1".to_string(),
+    ];
+    let err = run_script(&d, EngineKind::Sqlite, AccessMode::ReadOnly, "main", &mixed)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MantaError::ReadOnlyBlocked(_)), "{err:?}");
+    assert_eq!(name_of(&d, 1).await, Value::Text("u1".into()));
+
+    // 2. SessionSwitch in statement #2 blocks BEFORE executing statement #1.
+    let switch = vec![
+        "UPDATE users SET name = 'changed' WHERE id = 1".to_string(),
+        "USE other_db".to_string(),
+    ];
+    let err = run_script(
+        &d,
+        EngineKind::Sqlite,
+        AccessMode::AutoApprove,
+        "main",
+        &switch,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, MantaError::SessionSwitchBlocked(_)), "{err:?}");
+    assert_eq!(name_of(&d, 1).await, Value::Text("u1".into()));
+
+    // 3. All-read script runs via execute_read, returns last SELECT, keeps export_sql.
+    let reads = vec![
+        "SELECT id FROM users WHERE id = 1".to_string(),
+        "SELECT id, name FROM users WHERE id <= 2 ORDER BY id".to_string(),
+    ];
+    let out = run_script(&d, EngineKind::Sqlite, AccessMode::ReadOnly, "main", &reads)
+        .await
+        .unwrap();
+    assert!(!out.write);
+    assert_eq!(out.statements_executed, 2);
+    assert_eq!(out.last_result.as_ref().unwrap().rows.len(), 2);
+    assert_eq!(out.export_sql.as_deref(), Some(reads[1].as_str()));
+
+    // 4. Write + trailing SELECT runs via execute_script atomically and disables export_sql.
+    let write_then_read = vec![
+        "UPDATE users SET name = 'alice' WHERE id = 1".to_string(),
+        "SELECT name FROM users WHERE id = 1".to_string(),
+    ];
+    let out = run_script(
+        &d,
+        EngineKind::Sqlite,
+        AccessMode::ApprovalRequired,
+        "main",
+        &write_then_read,
+    )
+    .await
+    .unwrap();
+    assert!(out.write);
+    assert_eq!(out.statements_executed, 2);
+    assert_eq!(out.total_rows_affected, 1);
+    assert!(out.export_sql.is_none());
+    assert_eq!(
+        out.last_result.unwrap().rows[0][0],
+        Value::Text("alice".into())
+    );
+
+    // 5. Failing statement #2 rolls back statement #1.
+    let failing = vec![
+        "UPDATE users SET name = 'temp' WHERE id = 2".to_string(),
+        "INSERT INTO nonexistent_table VALUES (1)".to_string(),
+    ];
+    let err = run_script(
+        &d,
+        EngineKind::Sqlite,
+        AccessMode::AutoApprove,
+        "main",
+        &failing,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("#2"), "{err}");
+    assert_eq!(name_of(&d, 2).await, Value::Text("u2".into()));
+
+    // 6. Explicit tx & non-tx helpers.
+    assert!(script_has_explicit_tx(&[
+        "BEGIN".into(),
+        "SELECT 1".into(),
+        "COMMIT".into(),
+    ]));
+    assert!(script_has_explicit_tx(&["START TRANSACTION".into()]));
+    assert!(!script_has_explicit_tx(&["SELECT 1".into()]));
+
+    assert!(script_has_non_tx_statement(
+        EngineKind::Sqlite,
+        &["VACUUM".into()]
+    ));
+    assert!(script_has_non_tx_statement(
+        EngineKind::Postgres,
+        &["CREATE INDEX CONCURRENTLY idx ON users(name)".into()]
+    ));
+    assert!(script_has_non_tx_statement(
+        EngineKind::Postgres,
+        &["CREATE DATABASE foo".into()]
+    ));
+    assert!(!script_has_non_tx_statement(
+        EngineKind::Postgres,
+        &["CREATE TABLE foo (id int)".into()]
+    ));
+
+    // 7. run_target_text prefers non-whitespace selection, else statement at cursor.
+    let script = "SELECT 1;\nSELECT 2;";
+    assert_eq!(
+        run_target_text(EngineKind::Sqlite, script, "SELECT 99", 0),
+        Some("SELECT 99".into())
+    );
+    assert_eq!(
+        run_target_text(EngineKind::Sqlite, script, "", 2),
+        Some("SELECT 1".into())
+    );
+    assert_eq!(
+        run_target_text(EngineKind::Sqlite, script, "  ", 12),
+        Some("SELECT 2".into())
+    );
+    assert_eq!(
+        run_target_text(EngineKind::Sqlite, "  -- only comment", "", 3),
+        None
+    );
+}
