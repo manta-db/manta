@@ -275,8 +275,21 @@ fn tokenize(engine: EngineKind, input: &str) -> Vec<Tok> {
             continue;
         }
 
-        // PostgreSQL dollar-quoted string (`$tag$...$tag$`)
+        // PostgreSQL dollar-quoted string (`$tag$...$tag$`) or positional param (`$1`, `$2`)
         if engine == EngineKind::Postgres && bytes[i] == b'$' {
+            if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                let start = i;
+                i += 2;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                tokens.push(Tok {
+                    kind: TokKind::Param,
+                    text: input[start..i].to_string(),
+                    preceded_by_newline,
+                });
+                continue;
+            }
             let mut j = i + 1;
             if j < bytes.len() && is_word_start(bytes[j]) {
                 j += 1;
@@ -298,6 +311,28 @@ fn tokenize(engine: EngineKind, input: &str) -> Vec<Tok> {
                 };
                 tokens.push(Tok {
                     kind: TokKind::DollarString,
+                    text: input[start..i].to_string(),
+                    preceded_by_newline,
+                });
+                continue;
+            }
+        }
+
+        // MySQL / MariaDB user & system variables (`@var`, `@@var`)
+        if is_mysql && bytes[i] == b'@' {
+            let start = i;
+            let next_after_at = if bytes.get(i + 1) == Some(&b'@') {
+                i + 2
+            } else {
+                i + 1
+            };
+            if bytes.get(next_after_at).is_some_and(|&b| is_word_start(b)) {
+                i = next_after_at + 1;
+                while i < bytes.len() && is_word_cont(bytes[i]) {
+                    i += 1;
+                }
+                tokens.push(Tok {
+                    kind: TokKind::Param,
                     text: input[start..i].to_string(),
                     preceded_by_newline,
                 });
@@ -607,6 +642,8 @@ pub fn format_sql(engine: EngineKind, input: &str) -> String {
 
     let mut prev_non_comment_kind: Option<TokKind> = None;
     let mut prev_non_comment_upper: Option<String> = None;
+    let mut prev_was_value = false;
+    let mut last_op_was_unary_sign = false;
     let mut at_line_start = true;
     let mut pending_stmt_gap = false;
 
@@ -630,6 +667,8 @@ pub fn format_sql(engine: EngineKind, input: &str) -> String {
             pending_stmt_gap = false;
             prev_non_comment_kind = None;
             prev_non_comment_upper = None;
+            prev_was_value = false;
+            last_op_was_unary_sign = false;
             let top = stack.last_mut().unwrap();
             top.clause = Clause::None;
             top.in_between = false;
@@ -695,6 +734,8 @@ pub fn format_sql(engine: EngineKind, input: &str) -> String {
             at_line_start = false;
             prev_non_comment_kind = Some(TokKind::Semicolon);
             prev_non_comment_upper = None;
+            prev_was_value = false;
+            last_op_was_unary_sign = false;
             // Reset any unclosed parens back to root.
             stack.truncate(1);
             if i + 1 < tokens.len() {
@@ -710,6 +751,8 @@ pub fn format_sql(engine: EngineKind, input: &str) -> String {
             at_line_start = false;
             prev_non_comment_kind = Some(TokKind::Dot);
             prev_non_comment_upper = None;
+            prev_was_value = false;
+            last_op_was_unary_sign = false;
             i += 1;
             continue;
         }
@@ -720,6 +763,8 @@ pub fn format_sql(engine: EngineKind, input: &str) -> String {
             at_line_start = false;
             prev_non_comment_kind = Some(TokKind::Cast);
             prev_non_comment_upper = None;
+            prev_was_value = false;
+            last_op_was_unary_sign = false;
             i += 1;
             continue;
         }
@@ -739,6 +784,8 @@ pub fn format_sql(engine: EngineKind, input: &str) -> String {
             }
             prev_non_comment_kind = Some(TokKind::Comma);
             prev_non_comment_upper = None;
+            prev_was_value = false;
+            last_op_was_unary_sign = false;
             i += 1;
             continue;
         }
@@ -759,7 +806,15 @@ pub fn format_sql(engine: EngineKind, input: &str) -> String {
                 true
             };
             if at_line_start {
-                push_indent(&mut out, level.base_indent);
+                let ind = if is_top_like
+                    && level.stmt_started
+                    && matches!(level.clause, Clause::Select | Clause::Where | Clause::Set)
+                {
+                    level.base_indent + 2
+                } else {
+                    level.base_indent
+                };
+                push_indent(&mut out, ind);
             } else if need_space {
                 out.push(' ');
             }
@@ -790,6 +845,8 @@ pub fn format_sql(engine: EngineKind, input: &str) -> String {
             }
             prev_non_comment_kind = Some(TokKind::LParen);
             prev_non_comment_upper = None;
+            prev_was_value = false;
+            last_op_was_unary_sign = false;
             i += 1;
             continue;
         }
@@ -815,6 +872,8 @@ pub fn format_sql(engine: EngineKind, input: &str) -> String {
             }
             prev_non_comment_kind = Some(TokKind::RParen);
             prev_non_comment_upper = None;
+            prev_was_value = true;
+            last_op_was_unary_sign = false;
             i += 1;
             continue;
         }
@@ -886,6 +945,8 @@ pub fn format_sql(engine: EngineKind, input: &str) -> String {
                     };
                     prev_non_comment_kind = Some(TokKind::Word);
                     prev_non_comment_upper = Some(upper);
+                    prev_was_value = false;
+                    last_op_was_unary_sign = false;
                     i += 1;
                     continue;
                 }
@@ -903,6 +964,8 @@ pub fn format_sql(engine: EngineKind, input: &str) -> String {
                     top.in_between = false;
                     prev_non_comment_kind = Some(TokKind::Word);
                     prev_non_comment_upper = Some(upper);
+                    prev_was_value = false;
+                    last_op_was_unary_sign = false;
                     i += 1;
                     continue;
                 }
@@ -920,6 +983,8 @@ pub fn format_sql(engine: EngineKind, input: &str) -> String {
                         at_line_start = false;
                         prev_non_comment_kind = Some(TokKind::Word);
                         prev_non_comment_upper = Some(upper);
+                        prev_was_value = false;
+                        last_op_was_unary_sign = false;
                         i += 1;
                         continue;
                     }
@@ -927,7 +992,8 @@ pub fn format_sql(engine: EngineKind, input: &str) -> String {
             }
 
             // Regular word / keyword
-            let emit = if !after_dot_or_cast && is_sql_keyword(&tok.text) {
+            let is_kw = !after_dot_or_cast && is_sql_keyword(&tok.text);
+            let emit = if is_kw {
                 upper.as_str()
             } else {
                 tok.text.as_str()
@@ -956,6 +1022,9 @@ pub fn format_sql(engine: EngineKind, input: &str) -> String {
             if !after_dot_or_cast && upper == "BETWEEN" {
                 top.in_between = true;
             }
+            prev_was_value =
+                !is_kw || matches!(upper.as_str(), "TRUE" | "FALSE" | "NULL" | "END");
+            last_op_was_unary_sign = false;
             prev_non_comment_kind = Some(TokKind::Word);
             prev_non_comment_upper = Some(upper);
             i += 1;
@@ -963,27 +1032,13 @@ pub fn format_sql(engine: EngineKind, input: &str) -> String {
         }
 
         // All other tokens: QuotedIdent, StringLit, DollarString, Param, Number, Operator
-        let need_space = if at_line_start
+        let need_space = !(at_line_start
             || matches!(
                 prev_non_comment_kind,
                 Some(TokKind::LParen | TokKind::Dot | TokKind::Cast)
             )
             || (prev_non_comment_kind == Some(TokKind::Comma) && out.ends_with(' '))
-        {
-            false
-        } else if tok.kind == TokKind::Number
-            && prev_non_comment_kind == Some(TokKind::Operator)
-            && out.ends_with(['-', '+'])
-        {
-            // Keep unary sign attached to number (e.g. `-1`, `+5`) when preceded by non-value.
-            let bytes_out = out.as_bytes();
-            let before_sign = bytes_out.len().checked_sub(2).map(|k| bytes_out[k]);
-            !matches!(before_sign, Some(b'(' | b',' | b'=' | b'<' | b'>' | b' '))
-                || before_sign == Some(b' ')
-                    && prev_non_comment_upper.as_deref().is_some()
-        } else {
-            true
-        };
+            || (tok.kind == TokKind::Number && last_op_was_unary_sign));
 
         if at_line_start {
             let ind = if is_top_like
@@ -1001,6 +1056,18 @@ pub fn format_sql(engine: EngineKind, input: &str) -> String {
         out.push_str(&tok.text);
         at_line_start = false;
         stack.last_mut().unwrap().stmt_started = true;
+        let is_unary_sign = tok.kind == TokKind::Operator
+            && matches!(tok.text.as_str(), "-" | "+")
+            && !prev_was_value;
+        prev_was_value = matches!(
+            tok.kind,
+            TokKind::QuotedIdent
+                | TokKind::StringLit
+                | TokKind::DollarString
+                | TokKind::Param
+                | TokKind::Number
+        );
+        last_op_was_unary_sign = is_unary_sign;
         prev_non_comment_kind = Some(tok.kind.clone());
         prev_non_comment_upper = None;
         i += 1;
@@ -1116,5 +1183,22 @@ mod tests {
             "{out}"
         );
         assert_eq!(format_sql(EngineKind::Postgres, &out), out);
+    }
+
+    #[test]
+    fn preserves_binary_plus_minus_unary_signs_pg_positional_and_mysql_vars() {
+        let pg = "select $1 + 2, -5, (a + b) - 1 from t where x = a - 1 and y = -3 and z between -1 and +1";
+        let out = format_sql(EngineKind::Postgres, pg);
+        assert!(out.contains("SELECT $1 + 2,\n  -5,\n  (a + b) - 1"), "{out}");
+        assert!(out.contains("WHERE x = a - 1\n  AND y = -3\n  AND z BETWEEN -1 AND +1"), "{out}");
+        assert_eq!(format_sql(EngineKind::Postgres, &out), out);
+
+        let my = "select @id + 1, @@version, @@global.max_connections from t";
+        let my_out = format_sql(EngineKind::MySql, my);
+        assert!(
+            my_out.contains("SELECT @id + 1,\n  @@version,\n  @@global.max_connections"),
+            "{my_out}"
+        );
+        assert_eq!(format_sql(EngineKind::MySql, &my_out), my_out);
     }
 }

@@ -167,6 +167,39 @@ pub fn run_text(text: &str, selection: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// What `Run` (`Ctrl+Enter`) should execute: either one statement or a multi-statement script
+/// when the user highlighted multiple statements.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunTarget {
+    Single(String),
+    Script { raw: String, statements: Vec<String> },
+}
+
+/// Resolves what `Run` executes:
+/// - If `selection` is non-whitespace: splits it into statements; `0` statements -> `None`,
+///   `1` statement -> `RunTarget::Single`, `>1` statements -> `RunTarget::Script`.
+/// - Otherwise: returns the single statement at `cursor_byte`.
+pub fn resolve_run_target(
+    engine: EngineKind,
+    full_text: &str,
+    selection: &str,
+    cursor_byte: usize,
+) -> Option<RunTarget> {
+    if !selection.trim().is_empty() {
+        let spans = crate::sql_spans::split_statements_with_spans(engine, selection);
+        return match spans.len() {
+            0 => None,
+            1 => Some(RunTarget::Single(spans.into_iter().next().unwrap().sql)),
+            _ => Some(RunTarget::Script {
+                raw: selection.to_string(),
+                statements: spans.into_iter().map(|s| s.sql).collect(),
+            }),
+        };
+    }
+    crate::sql_spans::statement_at_cursor(engine, full_text, cursor_byte)
+        .map(|s| RunTarget::Single(s.sql))
+}
+
 /// The text `Run` executes: the selection when it holds more than whitespace, otherwise the
 /// single statement covering `cursor_byte`. `None` when there is nothing executable to run.
 pub fn run_target_text(
@@ -248,6 +281,28 @@ fn unquoted_keywords(engine: EngineKind, sql: &str) -> Vec<String> {
                     i += 1;
                 }
             }
+        } else if engine == EngineKind::Postgres && bytes[i] == b'$' {
+            let mut j = i + 1;
+            if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                j += 1;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+            }
+            if bytes.get(j) == Some(&b'$') {
+                let tag = &bytes[i..=j];
+                let mut k = j + 1;
+                while k < bytes.len() && !bytes[k..].starts_with(tag) {
+                    k += 1;
+                }
+                i = if k < bytes.len() {
+                    k + tag.len()
+                } else {
+                    bytes.len()
+                };
+            } else {
+                i += 1;
+            }
         } else if bytes[i] == b'\'' {
             let esc = is_mysql
                 || (engine == EngineKind::Postgres
@@ -255,8 +310,9 @@ fn unquoted_keywords(engine: EngineKind, sql: &str) -> Vec<String> {
                     && matches!(bytes[i - 1], b'E' | b'e'));
             i += 1;
             while i < bytes.len() {
-                if esc && bytes[i] == b'\\' {
-                    i = (i + 2).min(bytes.len());
+                if esc && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    let ch = sql[i + 1..].chars().next().unwrap();
+                    i += 1 + ch.len_utf8();
                 } else if bytes[i] == b'\'' {
                     if bytes.get(i + 1) == Some(&b'\'') {
                         i += 2;
@@ -265,7 +321,8 @@ fn unquoted_keywords(engine: EngineKind, sql: &str) -> Vec<String> {
                         break;
                     }
                 } else {
-                    i += 1;
+                    let ch = sql[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
                 }
             }
         } else if bytes[i] == b'"' || (is_mysql && bytes[i] == b'`') {
@@ -280,7 +337,8 @@ fn unquoted_keywords(engine: EngineKind, sql: &str) -> Vec<String> {
                         break;
                     }
                 } else {
-                    i += 1;
+                    let ch = sql[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
                 }
             }
         } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
@@ -290,7 +348,8 @@ fn unquoted_keywords(engine: EngineKind, sql: &str) -> Vec<String> {
             }
             words.push(sql[start..i].to_ascii_uppercase());
         } else {
-            i += 1;
+            let ch = sql[i..].chars().next().unwrap();
+            i += ch.len_utf8();
         }
     }
     words
@@ -298,9 +357,9 @@ fn unquoted_keywords(engine: EngineKind, sql: &str) -> Vec<String> {
 
 /// Returns true if any statement in `stmts` starts with explicit transaction control (`BEGIN`,
 /// `START TRANSACTION`, `COMMIT`, `ROLLBACK`, `END`, `SAVEPOINT`, `RELEASE`).
-pub fn script_has_explicit_tx(stmts: &[String]) -> bool {
+pub fn script_has_explicit_tx(engine: EngineKind, stmts: &[String]) -> bool {
     stmts.iter().any(|stmt| {
-        let words = unquoted_keywords(EngineKind::Postgres, stmt);
+        let words = unquoted_keywords(engine, stmt);
         match words.first().map(String::as_str) {
             Some("BEGIN" | "COMMIT" | "ROLLBACK" | "END" | "SAVEPOINT" | "RELEASE") => true,
             Some("START") => words.get(1).map(String::as_str) == Some("TRANSACTION"),
@@ -327,6 +386,7 @@ pub fn script_has_non_tx_statement(engine: EngineKind, stmts: &[String]) -> bool
             }
             _ => {
                 engine == EngineKind::Postgres
+                    && matches!(first, Some("CREATE" | "DROP" | "REINDEX" | "REFRESH"))
                     && words.iter().any(|w| w == "CONCURRENTLY")
             }
         }
@@ -379,10 +439,14 @@ pub async fn run_script(
         let mut total_ms = 0u64;
         let mut last_result = None;
         let mut last_sql = None;
-        for stmt in &non_empty {
+        for (idx, stmt) in non_empty.iter().enumerate() {
             let res = driver
                 .execute_read(database, stmt, Some(QUERY_ROW_LIMIT))
-                .await?;
+                .await
+                .map_err(|e| match e {
+                    MantaError::Cancelled => MantaError::Cancelled,
+                    other => MantaError::Driver(format!("Statement #{} failed: {other}", idx + 1)),
+                })?;
             total_ms += res.execution_time_ms;
             last_result = Some(res);
             last_sql = Some(stmt.clone());
@@ -397,7 +461,7 @@ pub async fn run_script(
         });
     }
 
-    let wrap_tx = !script_has_explicit_tx(&non_empty)
+    let wrap_tx = !script_has_explicit_tx(engine, &non_empty)
         && !script_has_non_tx_statement(engine, &non_empty);
     let res = driver
         .execute_script(database, &non_empty, wrap_tx, Some(QUERY_ROW_LIMIT))

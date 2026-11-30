@@ -56,9 +56,8 @@ fn probe_says_open(cell: Option<&str>) -> Result<bool> {
     }
 }
 
-/// Returns true if the first SQL keyword (skipping leading whitespace and comments) is a DML
-/// command whose `CommandComplete` count represents rows modified even when `RETURNING` emits rows.
-fn starts_with_dml_keyword(sql: &str) -> bool {
+/// Returns the first ASCII keyword of `sql` (uppercased), skipping leading whitespace and comments.
+fn leading_keyword(sql: &str) -> String {
     let mut s = sql.trim_start();
     loop {
         if let Some(rest) = s.strip_prefix("--") {
@@ -83,14 +82,25 @@ fn starts_with_dml_keyword(sql: &str) -> bool {
             break;
         }
     }
-    let word: String = s
-        .chars()
+    s.chars()
         .take_while(|c| c.is_ascii_alphabetic())
-        .collect();
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
+/// Returns true if the first SQL keyword is a DML command whose `CommandComplete` count
+/// represents rows modified even when `RETURNING` emits rows.
+fn starts_with_dml_keyword(sql: &str) -> bool {
     matches!(
-        word.to_ascii_uppercase().as_str(),
+        leading_keyword(sql).as_str(),
         "INSERT" | "UPDATE" | "DELETE" | "MERGE"
     )
+}
+
+/// Returns true if the statement starts with a query keyword eligible for server-side
+/// cursor-bounded fetching (`DECLARE CURSOR` + `FETCH FORWARD`).
+fn starts_with_query_keyword(sql: &str) -> bool {
+    matches!(leading_keyword(sql).as_str(), "SELECT" | "VALUES" | "TABLE")
 }
 
 fn pg_err(e: tokio_postgres::Error) -> MantaError {
@@ -1111,14 +1121,42 @@ impl DriverAdapter for PostgresDriver {
                 }
                 let stmt_num = idx + 1;
                 let stmt_start = Instant::now();
-                let msgs = match client.simple_query(sql).await {
-                    Ok(m) => m,
-                    Err(e) => {
-                        let _ = client.batch_execute("ROLLBACK").await;
-                        return Err(MantaError::Driver(format!(
-                            "Statement #{stmt_num} failed: {}",
-                            pg_err(e)
-                        )));
+                // Bound memory for large SELECTs inside wrapped transactions using a cursor,
+                // falling back cleanly to `simple_query` if a cursor cannot be declared.
+                let msgs = if wrap_tx
+                    && let Some(limit) = row_limit
+                    && starts_with_query_keyword(sql)
+                    && declare_cursor(client, sql).await.unwrap_or(false)
+                {
+                    let fetch = format!("FETCH FORWARD {} FROM {CURSOR}", limit.saturating_add(1));
+                    let fetched = client.simple_query(&fetch).await;
+                    let closed = close_cursor(client).await;
+                    match (fetched, closed) {
+                        (Ok(m), Ok(())) => m,
+                        (Err(e), _) => {
+                            let _ = client.batch_execute("ROLLBACK").await;
+                            return Err(MantaError::Driver(format!(
+                                "Statement #{stmt_num} failed: {}",
+                                pg_err(e)
+                            )));
+                        }
+                        (_, Err(e)) => {
+                            let _ = client.batch_execute("ROLLBACK").await;
+                            return Err(MantaError::Driver(format!(
+                                "Statement #{stmt_num} failed: {e}"
+                            )));
+                        }
+                    }
+                } else {
+                    match client.simple_query(sql).await {
+                        Ok(m) => m,
+                        Err(e) => {
+                            let _ = client.batch_execute("ROLLBACK").await;
+                            return Err(MantaError::Driver(format!(
+                                "Statement #{stmt_num} failed: {}",
+                                pg_err(e)
+                            )));
+                        }
                     }
                 };
                 let mut columns: Vec<ColumnInfo> = Vec::new();

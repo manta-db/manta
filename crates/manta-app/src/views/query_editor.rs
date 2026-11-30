@@ -44,7 +44,8 @@ use manta_app::history::{
     DRAWER_MIN_PX, EDITOR_MIN_PX, NewRun, Outcome, Source, TabStart, explain_source, share_at,
 };
 use manta_app::query::{
-    QueryRun, ScriptRun, exportable, run_query, run_script, run_target_text,
+    QueryRun, RunTarget, ScriptRun, exportable, resolve_run_target, run_query, run_script,
+    run_target_text,
 };
 use manta_app::query_params::{bind_params, param_names};
 use manta_app::sql_complete::{CompletionSchema, SuggestionKind, complete_sql};
@@ -325,10 +326,6 @@ impl QueryView {
                     secondary: true,
                     shift: false,
                 } => this.run(cx),
-                InputEvent::PressEnter {
-                    secondary: true,
-                    shift: true,
-                } => this.run_all(cx),
                 _ => {}
             },
         )];
@@ -653,44 +650,73 @@ impl QueryView {
         if self.running.is_some() {
             return;
         }
-        let Some((text, sql)) = self.bound_text(cx) else {
+        let target = {
+            let editor = self.editor.read(cx);
+            resolve_run_target(
+                self.engine,
+                &editor.value(),
+                &editor.selected_value(),
+                editor.cursor(),
+            )
+        };
+        let Some(target) = target else {
             return;
         };
-        let generation = self.start(cx);
-        // The history keeps the text as written, placeholders included.
-        self.pending_record = Some(PendingRecord {
-            sql: text,
-            source: Source::Query,
-            at_ms: now_ms(),
-            started: Instant::now(),
-        });
-        let manager = self.manager.clone();
-        let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
-        let (engine, access) = (self.engine, self.access);
-        let shown_sql = sql.clone();
-        let job = self.runtime.spawn(async move {
-            let driver = manager.driver(&conn).await?;
-            run_query(&*driver, engine, access, &db, &sql).await
-        });
-        self.running = Some(job.abort_handle());
-        cx.spawn(async move |this, cx| {
-            let result = match job.await {
-                Ok(result) => result.map_err(|e| e.to_string()),
-                Err(e) if e.is_cancelled() => return,
-                Err(e) => Err(format!("background task failed: {e}")),
-            };
-            this.update(cx, |view, cx| {
-                if view.generation != generation {
-                    return;
-                }
-                view.running = None;
-                view.finish(result, shown_sql, cx);
+        match target {
+            RunTarget::Script { raw, statements } => {
+                self.execute_script_statements(raw, statements, cx);
+            }
+            RunTarget::Single(text) => {
+                let values = self.param_values(cx);
+                let sql = match bind_params(self.engine, &text, |name| {
+                    values.get(name).map(String::as_str)
+                }) {
+                    Ok(sql) => sql,
+                    Err(err) => {
+                        self.status = None;
+                        self.error = Some(err);
+                        self.hide_drawer_for_result(cx);
+                        cx.notify();
+                        return;
+                    }
+                };
+                let generation = self.start(cx);
+                // The history keeps the text as written, placeholders included.
+                self.pending_record = Some(PendingRecord {
+                    sql: text,
+                    source: Source::Query,
+                    at_ms: now_ms(),
+                    started: Instant::now(),
+                });
+                let manager = self.manager.clone();
+                let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
+                let (engine, access) = (self.engine, self.access);
+                let shown_sql = sql.clone();
+                let job = self.runtime.spawn(async move {
+                    let driver = manager.driver(&conn).await?;
+                    run_query(&*driver, engine, access, &db, &sql).await
+                });
+                self.running = Some(job.abort_handle());
+                cx.spawn(async move |this, cx| {
+                    let result = match job.await {
+                        Ok(result) => result.map_err(|e| e.to_string()),
+                        Err(e) if e.is_cancelled() => return,
+                        Err(e) => Err(format!("background task failed: {e}")),
+                    };
+                    this.update(cx, |view, cx| {
+                        if view.generation != generation {
+                            return;
+                        }
+                        view.running = None;
+                        view.finish(result, shown_sql, cx);
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
                 cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-        cx.notify();
+            }
+        }
     }
 
     /// Runs every statement in the editor sequentially through `run_script`.
@@ -703,10 +729,20 @@ impl QueryView {
         if spans.is_empty() {
             return;
         }
+        let statements: Vec<String> = spans.into_iter().map(|s| s.sql).collect();
+        self.execute_script_statements(full_text, statements, cx);
+    }
+
+    fn execute_script_statements(
+        &mut self,
+        raw_sql: String,
+        statements: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         let values = self.param_values(cx);
-        let mut bound_stmts = Vec::with_capacity(spans.len());
-        for span in &spans {
-            match bind_params(self.engine, &span.sql, |name| {
+        let mut bound_stmts = Vec::with_capacity(statements.len());
+        for stmt in &statements {
+            match bind_params(self.engine, stmt, |name| {
                 values.get(name).map(String::as_str)
             }) {
                 Ok(sql) => bound_stmts.push(sql),
@@ -721,7 +757,7 @@ impl QueryView {
         }
         let generation = self.start(cx);
         self.pending_record = Some(PendingRecord {
-            sql: full_text,
+            sql: raw_sql,
             source: Source::Query,
             at_ms: now_ms(),
             started: Instant::now(),

@@ -555,7 +555,132 @@ fn find_matching_rparen(tokens: &[Tok], lparen_idx: usize) -> usize {
             _ => {}
         }
     }
-    tokens.len().saturating_sub(1)
+    tokens.len()
+}
+
+/// Returns true if `cursor` lies inside a string literal, dollar-quoted string, line comment,
+/// or block comment in `sql`.
+fn cursor_in_literal_or_comment(engine: EngineKind, sql: &str, cursor: usize) -> bool {
+    let is_mysql = matches!(engine, EngineKind::MySql | EngineKind::MariaDb);
+    let nested_pg = engine == EngineKind::Postgres;
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+
+    while i < cursor && i < bytes.len() {
+        // Line comment (`--` or MySQL `#`)
+        if bytes[i..].starts_with(b"--") || (is_mysql && bytes[i] == b'#') {
+            let end = bytes[i..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(bytes.len(), |off| i + off);
+            if cursor <= end {
+                return true;
+            }
+            i = (end + 1).min(bytes.len());
+            continue;
+        }
+        // Block comment (`/* ... */`, nested on PG)
+        if bytes[i..].starts_with(b"/*") {
+            let start = i;
+            let mut depth = 1usize;
+            i += 2;
+            while i < bytes.len() && depth > 0 {
+                if nested_pg && bytes[i..].starts_with(b"/*") {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i..].starts_with(b"*/") {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            // Cursor strictly inside `/* ... */` (or inside an unclosed block comment)
+            if cursor > start && (depth > 0 || cursor < i) {
+                return true;
+            }
+            continue;
+        }
+        // PostgreSQL dollar-quoted string (`$tag$...$tag$`)
+        if engine == EngineKind::Postgres && bytes[i] == b'$' {
+            let mut j = i + 1;
+            if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                j += 1;
+                while j < bytes.len() && is_word_byte(bytes[j]) {
+                    j += 1;
+                }
+            }
+            if bytes.get(j) == Some(&b'$') {
+                let tag = &bytes[i..=j];
+                let body_start = j + 1;
+                let mut k = body_start;
+                while k < bytes.len() && !bytes[k..].starts_with(tag) {
+                    k += 1;
+                }
+                let closed = k < bytes.len();
+                let end = if closed { k + tag.len() } else { bytes.len() };
+                if cursor >= body_start && (!closed || cursor <= k) {
+                    return true;
+                }
+                i = end;
+                continue;
+            }
+        }
+        // Single-quoted string literal
+        if bytes[i] == b'\'' {
+            let start = i;
+            let esc = is_mysql
+                || (engine == EngineKind::Postgres
+                    && i > 0
+                    && matches!(bytes[i - 1], b'E' | b'e')
+                    && !(i > 1 && is_word_byte(bytes[i - 2])));
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if esc && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    let ch = sql[i + 1..].chars().next().unwrap();
+                    i += 1 + ch.len_utf8();
+                } else if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    let ch = sql[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
+                }
+            }
+            if cursor > start && (!closed || cursor < i) {
+                return true;
+            }
+            continue;
+        }
+        // Skip quoted identifiers so `'` inside `"a'b"` doesn't start a string
+        if bytes[i] == b'"' || (is_mysql && bytes[i] == b'`') {
+            let q = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == q {
+                    if bytes.get(i + 1) == Some(&q) {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    let ch = sql[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
+                }
+            }
+            continue;
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    false
 }
 
 /// Infers top-level output column names from a `SELECT ... [FROM ...]` token slice.
@@ -675,8 +800,9 @@ fn extract_ctes(tokens: &[Tok]) -> Vec<VirtualRelation> {
                 .is_some_and(|t| matches!(t.kind, TokKind::LParen))
             {
                 let close = find_matching_rparen(tokens, i);
+                let inner_start = (i + 1).min(close);
                 let mut cols = Vec::new();
-                for tok in &tokens[i + 1..close] {
+                for tok in &tokens[inner_start..close] {
                     if let Some(col_name) = tok.as_name() {
                         cols.push(CompletionColumn {
                             name: col_name.to_string(),
@@ -686,7 +812,7 @@ fn extract_ctes(tokens: &[Tok]) -> Vec<VirtualRelation> {
                     }
                 }
                 explicit_cols = Some(cols);
-                i = close + 1;
+                i = close.saturating_add(1).min(tokens.len());
             }
 
             // Expect `AS [NOT] [MATERIALIZED] (...)`
@@ -708,12 +834,14 @@ fn extract_ctes(tokens: &[Tok]) -> Vec<VirtualRelation> {
                 break;
             }
             let close = find_matching_rparen(tokens, i);
-            let cols = explicit_cols.unwrap_or_else(|| infer_select_columns(&tokens[i + 1..close]));
+            let inner_start = (i + 1).min(close);
+            let cols = explicit_cols
+                .unwrap_or_else(|| infer_select_columns(&tokens[inner_start..close]));
             ctes.push(VirtualRelation {
                 name: cte_name,
                 columns: cols,
             });
-            i = close + 1;
+            i = close.saturating_add(1).min(tokens.len());
 
             if tokens
                 .get(i)
@@ -806,13 +934,14 @@ fn parse_table_ref(
     // Subquery: `(SELECT ...)` or `(WITH ...)` followed by `[AS] alias`
     if matches!(tok.kind, TokKind::LParen) {
         let close = find_matching_rparen(tokens, idx);
-        let inner = &tokens[idx + 1..close];
+        let inner_start = (idx + 1).min(close);
+        let inner = &tokens[inner_start..close];
         if inner
             .first()
             .is_some_and(|t| t.is_kw("SELECT") || t.is_kw("WITH"))
         {
             let cols = infer_select_columns(inner);
-            let (alias, next_idx) = parse_optional_alias(tokens, close + 1);
+            let (alias, next_idx) = parse_optional_alias(tokens, close.saturating_add(1));
             if let Some(alias) = alias {
                 return Some((
                     TableBinding {
@@ -979,6 +1108,17 @@ fn object_kind(obj: &CompletionObject) -> SuggestionKind {
     }
 }
 
+fn unqualified_object_label(engine: EngineKind, obj: &CompletionObject) -> String {
+    if engine == EngineKind::Postgres
+        && let Some(s) = &obj.schema
+        && !s.is_empty()
+        && !s.eq_ignore_ascii_case("public")
+    {
+        return format!("{s}.{}", obj.name);
+    }
+    obj.name.clone()
+}
+
 fn match_score(label: &str, prefix_lower: &str, allow_exact: bool) -> Option<u8> {
     if prefix_lower.is_empty() {
         return Some(0);
@@ -988,8 +1128,19 @@ fn match_score(label: &str, prefix_lower: &str, allow_exact: bool) -> Option<u8>
         return allow_exact.then_some(0);
     }
     if lower.starts_with(prefix_lower) {
-        Some(0)
-    } else if lower.contains(prefix_lower) {
+        return Some(0);
+    }
+    // For schema-qualified labels (`analytics.daily_revenue`), also treat a prefix match on the
+    // bare object name (`daily`) as a tier-0 prefix match.
+    if let Some((_, bare)) = lower.split_once('.') {
+        if bare == prefix_lower && !allow_exact {
+            return None;
+        }
+        if bare.starts_with(prefix_lower) {
+            return Some(0);
+        }
+    }
+    if lower.contains(prefix_lower) {
         Some(1)
     } else {
         None
@@ -1022,8 +1173,15 @@ pub fn complete_sql(
             None => (&full_sql[..cursor], cursor),
         };
 
+    if cursor_in_literal_or_comment(schema.engine, stmt_sql, rel_cursor) {
+        return Vec::new();
+    }
+
     let expr = extract_cursor_expr(stmt_sql, rel_cursor);
-    if expr.qualifiers.is_empty() && expr.prefix.is_empty() {
+    if expr.qualifiers.is_empty()
+        && (expr.prefix.is_empty()
+            || expr.prefix.bytes().next().is_some_and(|b| b.is_ascii_digit()))
+    {
         return Vec::new();
     }
 
@@ -1145,13 +1303,14 @@ pub fn complete_sql(
                     }
                     for obj in &schema.objects {
                         let kind = object_kind(obj);
+                        let label = unqualified_object_label(schema.engine, obj);
                         let detail = match &obj.schema {
                             Some(s) if !s.is_empty() && s != "public" && s != "main" => {
                                 format!("{s} · {}", obj.kind)
                             }
                             _ => obj.kind.clone(),
                         };
-                        push(1, obj.name.clone(), kind, Some(detail));
+                        push(1, label, kind, Some(detail));
                     }
                     for s in &schemas {
                         push(2, s.clone(), SuggestionKind::Schema, Some("schema".into()));
@@ -1214,7 +1373,7 @@ pub fn complete_sql(
                             }
                             push(
                                 5,
-                                obj.name.clone(),
+                                unqualified_object_label(schema.engine, obj),
                                 object_kind(obj),
                                 Some(obj.kind.clone()),
                             );
@@ -1236,7 +1395,7 @@ pub fn complete_sql(
                     for obj in &schema.objects {
                         push(
                             2,
-                            obj.name.clone(),
+                            unqualified_object_label(schema.engine, obj),
                             object_kind(obj),
                             Some(obj.kind.clone()),
                         );
@@ -1462,5 +1621,70 @@ mod tests {
         let cursor2 = sql2.rfind("o.").unwrap() + 2;
         let items2 = complete_sql(&schema, sql2, cursor2);
         assert_eq!(labels(&items2), vec!["id", "user_id", "total", "status"]);
+    }
+
+    #[test]
+    fn trailing_unclosed_lparen_never_panics() {
+        let schema = sample_schema();
+        for (sql, needle) in [
+            ("SELECT u. FROM users u JOIN (", "u."),
+            ("SELECT u. FROM users u WHERE EXISTS (WITH a (", "u."),
+            ("SELECT u. FROM users u WHERE EXISTS (WITH a AS (", "u."),
+        ] {
+            let cursor = sql.find(needle).unwrap() + needle.len();
+            let items = complete_sql(&schema, sql, cursor);
+            assert_eq!(labels(&items), vec!["id", "email", "created_at"], "{sql}");
+        }
+    }
+
+    #[test]
+    fn suppresses_completion_inside_strings_comments_and_numbers() {
+        let mut schema = sample_schema();
+        schema.objects[0].columns.push(CompletionColumn {
+            name: "address_1".into(),
+            data_type: "text".into(),
+            is_primary_key: false,
+        });
+
+        let in_str = "SELECT 'users.' FROM users";
+        let c_str = in_str.find("users.").unwrap() + "users.".len();
+        assert!(complete_sql(&schema, in_str, c_str).is_empty());
+
+        let in_line_comment = "SELECT * FROM users u -- u.";
+        assert!(complete_sql(&schema, in_line_comment, in_line_comment.len()).is_empty());
+
+        let in_block_comment = "SELECT /* u. */ * FROM users u";
+        let c_blk = in_block_comment.find("u.").unwrap() + 2;
+        assert!(complete_sql(&schema, in_block_comment, c_blk).is_empty());
+
+        let num = "SELECT * FROM users WHERE id = 1";
+        assert!(complete_sql(&schema, num, num.len()).is_empty());
+    }
+
+    #[test]
+    fn pg_non_default_schema_tables_are_qualified_without_colliding() {
+        let mut schema = sample_schema();
+        schema.objects.push(CompletionObject {
+            schema: Some("public".into()),
+            name: "events".into(),
+            kind: "table".into(),
+            columns: vec![],
+        });
+        schema.objects.push(CompletionObject {
+            schema: Some("analytics".into()),
+            name: "events".into(),
+            kind: "table".into(),
+            columns: vec![],
+        });
+
+        let sql = "SELECT * FROM daily";
+        let items = complete_sql(&schema, sql, sql.len());
+        assert_eq!(items[0].label, "analytics.daily_revenue");
+
+        let sql2 = "SELECT * FROM ev";
+        let items2 = complete_sql(&schema, sql2, sql2.len());
+        let got = labels(&items2);
+        assert!(got.contains(&"events"), "{got:?}");
+        assert!(got.contains(&"analytics.events"), "{got:?}");
     }
 }

@@ -137,11 +137,12 @@ fn split_with_windows(engine: EngineKind, sql: &str) -> Vec<SpanWindow> {
     let bytes = sql.as_bytes();
     let mut delimiter = ";".to_string();
     let mut state = LexState::Normal;
-    let mut i = if sql.starts_with('\u{feff}') {
+    let content_start = if sql.starts_with('\u{feff}') {
         '\u{feff}'.len_utf8()
     } else {
         0
     };
+    let mut i = content_start;
     let mut stmt_raw_start = i;
     let mut win_start = 0usize;
     let mut out = Vec::new();
@@ -173,7 +174,7 @@ fn split_with_windows(engine: EngineKind, sql: &str) -> Vec<SpanWindow> {
             LexState::Normal => {
                 // MySQL `DELIMITER <tok>` directive at start of a line when outside quotes/comments
                 // and current chunk has at most whitespace/comments.
-                let at_line_start = i == 0 || bytes[i - 1] == b'\n';
+                let at_line_start = i == content_start || (i > 0 && bytes[i - 1] == b'\n');
                 if at_line_start
                     && is_mysql
                     && strip_leading_comments(engine, &sql[stmt_raw_start..i]).is_empty()
@@ -509,5 +510,14 @@ mod tests {
         let sql = "-- just a comment\n/* block */\n   ";
         assert!(split_statements_with_spans(EngineKind::Postgres, sql).is_empty());
         assert!(statement_at_cursor(EngineKind::Postgres, sql, 5).is_none());
+    }
+
+    #[test]
+    fn bom_before_mysql_delimiter_is_handled() {
+        let sql = "\u{feff}DELIMITER ;;\nCREATE PROCEDURE p() BEGIN SELECT 1; END;;\nDELIMITER ;\nSELECT 2;";
+        let spans = split_statements_with_spans(EngineKind::MySql, sql);
+        assert_eq!(spans.len(), 2, "{spans:?}");
+        assert!(spans[0].sql.contains("CREATE PROCEDURE"));
+        assert_eq!(spans[1].sql, "SELECT 2");
     }
 }

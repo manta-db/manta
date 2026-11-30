@@ -300,13 +300,22 @@ async fn run_script_policy_atomicity_and_read_vs_write_paths() {
     assert_eq!(name_of(&d, 2).await, Value::Text("u2".into()));
 
     // 6. Explicit tx & non-tx helpers.
-    assert!(script_has_explicit_tx(&[
-        "BEGIN".into(),
-        "SELECT 1".into(),
-        "COMMIT".into(),
-    ]));
-    assert!(script_has_explicit_tx(&["START TRANSACTION".into()]));
-    assert!(!script_has_explicit_tx(&["SELECT 1".into()]));
+    assert!(script_has_explicit_tx(
+        EngineKind::Sqlite,
+        &["BEGIN".into(), "SELECT 1".into(), "COMMIT".into()]
+    ));
+    assert!(script_has_explicit_tx(
+        EngineKind::MySql,
+        &["# leading comment\nBEGIN".into(), "INSERT INTO t VALUES (1)".into()]
+    ));
+    assert!(script_has_explicit_tx(
+        EngineKind::MySql,
+        &["START TRANSACTION".into()]
+    ));
+    assert!(!script_has_explicit_tx(
+        EngineKind::Postgres,
+        &["SELECT 1".into()]
+    ));
 
     assert!(script_has_non_tx_statement(
         EngineKind::Sqlite,
@@ -324,12 +333,37 @@ async fn run_script_policy_atomicity_and_read_vs_write_paths() {
         EngineKind::Postgres,
         &["CREATE TABLE foo (id int)".into()]
     ));
+    // Column named `concurrently` or dollar-quoted text containing CONCURRENTLY must NOT disable tx wrap.
+    assert!(!script_has_non_tx_statement(
+        EngineKind::Postgres,
+        &["INSERT INTO jobs (concurrently) VALUES (true)".into()]
+    ));
+    assert!(!script_has_non_tx_statement(
+        EngineKind::Postgres,
+        &["SELECT $$CONCURRENTLY$$".into()]
+    ));
 
-    // 7. run_target_text prefers non-whitespace selection, else statement at cursor.
+    // 7. run_target_text & resolve_run_target (multi-statement selection routes to Script).
+    use manta_app::query::{RunTarget, resolve_run_target};
     let script = "SELECT 1;\nSELECT 2;";
     assert_eq!(
         run_target_text(EngineKind::Sqlite, script, "SELECT 99", 0),
         Some("SELECT 99".into())
+    );
+    assert_eq!(
+        resolve_run_target(EngineKind::Sqlite, script, "SELECT 1; SELECT 2;", 0),
+        Some(RunTarget::Script {
+            raw: "SELECT 1; SELECT 2;".into(),
+            statements: vec!["SELECT 1".into(), "SELECT 2".into()],
+        })
+    );
+    assert_eq!(
+        resolve_run_target(EngineKind::Sqlite, script, "SELECT 99;", 0),
+        Some(RunTarget::Single("SELECT 99".into()))
+    );
+    assert_eq!(
+        resolve_run_target(EngineKind::Sqlite, script, "-- comment only", 0),
+        None
     );
     assert_eq!(
         run_target_text(EngineKind::Sqlite, script, "", 2),
