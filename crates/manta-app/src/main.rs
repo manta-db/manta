@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::*;
+use manta_app::mcp::{load_or_create_mcp_token, workspace_connection_info};
 use manta_app::ui::assets::{MantaAssets, register_fonts};
-use manta_app::ui::prefs::default_ui_prefs_path;
+use manta_app::ui::prefs::{UiPrefs, default_ui_prefs_path};
 use manta_app::ui::shortcuts::bind_keys;
 use manta_app::ui::theme_runtime::init_theme;
 use manta_bridge::{BridgeConfig, BridgeHandle, BridgeServer};
@@ -153,8 +154,34 @@ fn main() {
     let manager = Arc::new(ConnectionManager::new(registry, store.clone()));
     let approvals = ApprovalManager::new(APPROVAL_TTL);
     let bridge = runtime.block_on(start_bridge(&data_dir, manager.clone(), approvals.clone()));
-    if let Err(err) = &bridge {
-        eprintln!("manta: agent bridge unavailable: {err}");
+    let app_data_dir = data_dir.join("manta");
+    match &bridge {
+        Ok(b) => {
+            // Seed workspace MCP config & connections before opening the window so early
+            // external MCP requests never race with Shell's async connection reload.
+            let initial_conns = store.list().unwrap_or_default();
+            b.handle.set_workspace_connections(
+                initial_conns.iter().map(workspace_connection_info).collect(),
+            );
+            let initial_prefs = default_ui_prefs_path()
+                .map(|p| UiPrefs::load(&p))
+                .unwrap_or_default();
+            if initial_prefs.mcp.enabled {
+                match load_or_create_mcp_token(&app_data_dir) {
+                    Ok(tok) => {
+                        b.handle.set_mcp_config(
+                            true,
+                            Some(tok),
+                            initial_prefs.mcp.disabled_set(),
+                        );
+                    }
+                    Err(err) => eprintln!("manta: cannot load MCP token: {err}"),
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("manta: agent bridge unavailable: {err}");
+        }
     }
 
     let services = Services {
@@ -165,7 +192,7 @@ fn main() {
         approvals,
         bridge,
         agents: Arc::new(AgentRegistry::new()),
-        data_dir: data_dir.join("manta"),
+        data_dir: app_data_dir,
         cli_bin_dir,
     };
     gpui_kit::application()

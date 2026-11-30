@@ -37,10 +37,12 @@ pub fn chrome(window: &Window) -> ChromeLayout {
 struct DragArmed(bool);
 
 /// `pending`: approvals waiting for a decision in any worktree (shown as a count badge).
+/// `mcp_active`: true when Built-in MCP Server is enabled and the local bridge is running.
 pub fn render(
     connections_collapsed: bool,
     worktree_collapsed: bool,
     pending: usize,
+    mcp_active: bool,
     chrome: ChromeLayout,
     window: &mut Window,
     cx: &mut Context<Shell>,
@@ -118,6 +120,40 @@ pub fn render(
                 .child("Search tables, queries, agents…"),
         )
         .child(kbd("Ctrl+K", cx));
+    #[cfg(unix)]
+    let mcp_button = div()
+        .relative()
+        .child(
+            icon_button(
+                "title-mcp",
+                IconName::Plug,
+                if mcp_active {
+                    "MCP Server (Active)"
+                } else {
+                    "MCP Server"
+                },
+            )
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.open_mcp_dialog(window, cx)
+            })),
+        )
+        .when(mcp_active, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(1.))
+                    .right(px(1.))
+                    .size(px(7.))
+                    .rounded_full()
+                    .bg(rgb(p.success))
+                    .border_1()
+                    .border_color(rgb(p.bg))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default()),
+            )
+        });
+    #[cfg(not(unix))]
+    let _ = mcp_active;
+
     let approvals = div()
         .relative()
         .child(
@@ -220,6 +256,16 @@ pub fn render(
                 .items_center()
                 .justify_end()
                 .gap_2()
+                .when(cfg!(unix), |d| {
+                    #[cfg(unix)]
+                    {
+                        d.child(mcp_button)
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        d
+                    }
+                })
                 .child(approvals)
                 .when(chrome.show_controls, |d| {
                     d.child(window_controls(chrome, window, cx))

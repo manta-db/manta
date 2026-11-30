@@ -108,6 +108,7 @@ fn item_icon(item: &PaletteItem) -> IconName {
             AppAction::ToggleWorktree => IconName::PanelRightClose,
             AppAction::Export => IconName::Download,
             AppAction::Import => IconName::Upload,
+            AppAction::OpenMcpServer => IconName::Plug,
         },
         (PaletteKind::Connection, _) => IconName::Server,
         (PaletteKind::Database, _) => IconName::Database,

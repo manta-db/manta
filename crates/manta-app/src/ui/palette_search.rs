@@ -40,6 +40,8 @@ pub enum AppAction {
     Export,
     /// Opens the Import file picker for the active database.
     Import,
+    /// Opens the Built-in MCP Server configuration dialog (Unix).
+    OpenMcpServer,
 }
 
 impl AppAction {

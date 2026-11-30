@@ -37,6 +37,9 @@ use manta_app::import::tabular::sample_file;
 use manta_app::plus_menu::{
     PlusAction, PlusEntry, filter_plus_entries, plus_menu_entries, step_highlight,
 };
+use manta_app::mcp::{
+    load_or_create_mcp_token, regenerate_mcp_token, workspace_connection_info,
+};
 use manta_app::sql_complete::CompletionSchema;
 use manta_app::query_library::QueryLibrary;
 use manta_app::state::{
@@ -77,6 +80,7 @@ use crate::views::connection_form::{ConnectionFormView, FormEvent, FormServices}
 use crate::views::import_dialog::{ImportDialog, ImportDialogEvent};
 use crate::views::import_sql_dialog::{ImportSqlDialog, ImportSqlDialogEvent};
 use crate::views::import_status::{FailedArtifact, ImportRetry, ImportWorktreeState};
+use crate::views::mcp_dialog::{McpDialog, McpDialogEvent, McpDialogProps};
 use crate::views::plus_menu::PlusMenuState;
 use crate::views::query_editor::{
     DraftChanged, LinkedSaved, OpenQueryTab, QuerySeed, QueryStores, QueryView,
@@ -187,6 +191,11 @@ pub struct Shell {
     focus: FocusHandle,
     /// Why the last agent launch failed, shown above the workspace.
     agent_error: Option<String>,
+    /// Active MCP Server configuration modal, when open.
+    mcp_dialog: Option<(Entity<McpDialog>, Subscription)>,
+    /// Loaded workspace MCP token (kept in memory once MCP is enabled or dialog is opened).
+    mcp_token: Option<String>,
+    mcp_token_error: Option<String>,
     /// Column collapse flags as loaded at startup and toggled since (the theme lives in
     /// `ActiveTheme`). Never part of the workspace state: collapsing a column only hides it.
     ui_prefs: UiPrefs,
@@ -261,6 +270,14 @@ impl Shell {
             .as_mut()
             .ok()
             .and_then(|bridge| bridge.ui_events.take());
+        let (mcp_token, mcp_token_error) = if ui_prefs.mcp.enabled {
+            match load_or_create_mcp_token(&services.data_dir) {
+                Ok(tok) => (Some(tok), None),
+                Err(err) => (None, Some(err)),
+            }
+        } else {
+            (None, None)
+        };
         let mut shell = Self {
             state: WorkspaceState::default(),
             connections: Loadable::Loading,
@@ -296,6 +313,9 @@ impl Shell {
             palette,
             focus,
             agent_error: None,
+            mcp_dialog: None,
+            mcp_token,
+            mcp_token_error,
             ui_prefs,
             services,
             _tasks: Vec::new(),
@@ -604,6 +624,7 @@ impl Shell {
         Self::on_done(cx, job, |shell, result, cx| {
             shell.connections = result.into();
             shell.sync_history_names(cx);
+            shell.sync_mcp_workspace_connections(cx);
         });
     }
 
@@ -1830,6 +1851,7 @@ impl Shell {
             AppAction::ToggleWorktree => self.toggle_worktree(cx),
             AppAction::Export => self.export_active(window, cx),
             AppAction::Import => self.import_active(window, cx),
+            AppAction::OpenMcpServer => self.open_mcp_dialog(window, cx),
         }
         cx.notify();
     }
@@ -1887,6 +1909,8 @@ impl Shell {
             }
         }
         items.push(action("Open Approvals", None, AppAction::OpenApprovals));
+        #[cfg(unix)]
+        items.push(action("MCP Server…", None, AppAction::OpenMcpServer));
         if self.active_export_slot(cx).is_some() {
             items.push(action(
                 "Export…",
@@ -2620,6 +2644,11 @@ impl Shell {
     /// done. A store failure keeps the row and shows the error; the teardown already done
     /// stays done.
     pub(crate) fn delete_connection(&mut self, id: String, cx: &mut Context<Self>) {
+        // Strip from the workspace MCP catalog immediately so no mid-delete MCP mutate can
+        // submit an orphan approval while async deletion runs.
+        if let Ok(bridge) = &self.services.bridge {
+            bridge.handle.remove_workspace_connection(&id);
+        }
         let approvals = self.services.approvals.clone();
         let conn = id.clone();
         // First: stopping an agent revokes its token, which would cancel its approvals
@@ -3518,6 +3547,185 @@ impl Shell {
         .detach();
     }
 
+    fn sync_mcp_workspace_connections(&mut self, cx: &mut Context<Self>) {
+        let conns: Vec<ConnectionConfig> = match &self.connections {
+            Loadable::Ready(list) => list.clone(),
+            _ => Vec::new(),
+        };
+        if let Ok(bridge) = &self.services.bridge {
+            bridge.handle.set_workspace_connections(
+                conns.iter().map(workspace_connection_info).collect(),
+            );
+        }
+        self.sync_mcp_dialog_view(cx);
+    }
+
+    fn sync_mcp_config(&self) {
+        if let Ok(bridge) = &self.services.bridge {
+            bridge.handle.set_mcp_config(
+                self.ui_prefs.mcp.enabled,
+                self.mcp_token.clone(),
+                self.ui_prefs.mcp.disabled_set(),
+            );
+        }
+    }
+
+    fn sync_mcp_dialog_view(&mut self, cx: &mut Context<Self>) {
+        let Some((dialog, _)) = &self.mcp_dialog else {
+            return;
+        };
+        let conns = match &self.connections {
+            Loadable::Ready(list) => list.clone(),
+            _ => Vec::new(),
+        };
+        let enabled = self.ui_prefs.mcp.enabled;
+        let token = self.mcp_token.clone();
+        let token_error = self.mcp_token_error.clone();
+        let disabled = self.ui_prefs.mcp.disabled_connections.clone();
+        dialog.update(cx, |d, cx| {
+            d.sync_state(enabled, token, token_error, conns, disabled, cx);
+        });
+    }
+
+    pub(crate) fn open_mcp_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mcp_dialog.is_some()
+            || self.form.is_some()
+            || self.delete_confirm.is_some()
+            || self.close_export_confirm.is_some()
+            || self.table_confirm.is_some()
+            || self.import_modal.is_some()
+        {
+            return;
+        }
+        if self.palette.open {
+            self.close_palette(window, cx);
+        }
+        if self.plus_menu.open {
+            self.set_plus_menu_open(self.plus_menu.group, false, window, cx);
+        }
+        if self.ui_prefs.mcp.enabled && self.mcp_token.is_none() {
+            match load_or_create_mcp_token(&self.services.data_dir) {
+                Ok(tok) => {
+                    self.mcp_token = Some(tok);
+                    self.mcp_token_error = None;
+                }
+                Err(err) => self.mcp_token_error = Some(err),
+            }
+        }
+        let conns = match &self.connections {
+            Loadable::Ready(list) => list.clone(),
+            _ => Vec::new(),
+        };
+        let cli_path = self
+            .services
+            .cli_bin_dir
+            .join(format!("manta{}", std::env::consts::EXE_SUFFIX));
+        let props = McpDialogProps {
+            enabled: self.ui_prefs.mcp.enabled,
+            bridge_error: self.services.bridge.as_ref().err().cloned(),
+            socket_path: self
+                .services
+                .bridge
+                .as_ref()
+                .ok()
+                .map(|b| b.handle.socket_path().to_string_lossy().into_owned()),
+            cli_present: manta_cli_present(&self.services.cli_bin_dir),
+            cli_path,
+            token: self.mcp_token.clone(),
+            token_error: self.mcp_token_error.clone(),
+            connections: conns,
+            disabled_connections: self.ui_prefs.mcp.disabled_connections.clone(),
+        };
+        let dialog = cx.new(|cx| McpDialog::new(props, cx));
+        dialog.update(cx, |d, cx| d.focus_initial(window, cx));
+        let sub = cx.subscribe_in(&dialog, window, |shell, _, ev: &McpDialogEvent, window, cx| {
+            match ev {
+                McpDialogEvent::ToggleEnabled(on) => shell.set_mcp_enabled(*on, cx),
+                McpDialogEvent::ToggleConnection(id) => shell.toggle_mcp_connection(id.clone(), cx),
+                McpDialogEvent::RegenerateToken => shell.regenerate_mcp_token_now(cx),
+                McpDialogEvent::Closed => shell.close_mcp_dialog(window, cx),
+            }
+        });
+        self.mcp_dialog = Some((dialog, sub));
+        cx.notify();
+    }
+
+    fn close_mcp_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mcp_dialog.take().is_some() {
+            self.focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn set_mcp_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if enabled {
+            match load_or_create_mcp_token(&self.services.data_dir) {
+                Ok(tok) => {
+                    self.mcp_token = Some(tok);
+                    self.mcp_token_error = None;
+                    self.ui_prefs.mcp.enabled = true;
+                }
+                Err(err) => {
+                    self.mcp_token_error = Some(err);
+                    self.ui_prefs.mcp.enabled = false;
+                }
+            }
+        } else {
+            self.ui_prefs.mcp.enabled = false;
+            if let Ok(bridge) = &self.services.bridge {
+                let handle = bridge.handle.clone();
+                self.services.runtime.spawn(async move {
+                    handle.revoke_mcp_session().await;
+                });
+            }
+        }
+        let persisted = self.ui_prefs.mcp.enabled;
+        save_ui_prefs(cx, move |prefs| prefs.mcp.enabled = persisted);
+        self.sync_mcp_config();
+        self.sync_mcp_dialog_view(cx);
+        cx.notify();
+    }
+
+    fn toggle_mcp_connection(&mut self, id: String, cx: &mut Context<Self>) {
+        let now_enabled = self.ui_prefs.mcp.toggle_connection(&id);
+        let disabled = self.ui_prefs.mcp.disabled_connections.clone();
+        save_ui_prefs(cx, move |prefs| prefs.mcp.disabled_connections = disabled);
+        self.sync_mcp_config();
+        if !now_enabled
+            && let Ok(bridge) = &self.services.bridge
+        {
+            let handle = bridge.handle.clone();
+            self.services.runtime.spawn(async move {
+                handle
+                    .reject_mcp_connection(&id, "Connection disabled for MCP")
+                    .await;
+            });
+        }
+        self.sync_mcp_dialog_view(cx);
+        cx.notify();
+    }
+
+    fn regenerate_mcp_token_now(&mut self, cx: &mut Context<Self>) {
+        match regenerate_mcp_token(&self.services.data_dir) {
+            Ok(tok) => {
+                self.mcp_token = Some(tok);
+                self.mcp_token_error = None;
+                self.sync_mcp_config();
+                if let Ok(bridge) = &self.services.bridge {
+                    let handle = bridge.handle.clone();
+                    self.services.runtime.spawn(async move {
+                        handle.revoke_mcp_session().await;
+                    });
+                }
+            }
+            Err(err) => {
+                self.mcp_token_error = Some(err);
+            }
+        }
+        self.sync_mcp_dialog_view(cx);
+        cx.notify();
+    }
+
     fn refresh_tables_after_import(
         &mut self,
         key: &WorktreeKey,
@@ -3562,6 +3770,7 @@ impl Render for Shell {
             ..
         } = self.ui_prefs;
         let pending = self.pending_approvals();
+        let mcp_active = cfg!(unix) && self.ui_prefs.mcp.enabled && self.services.bridge.is_ok();
         let chrome = title_bar::chrome(window);
         let corners = chrome.corners;
         // Surfaces that touch a window corner follow the frame's rounding (GPUI clips to
@@ -3630,6 +3839,7 @@ impl Render for Shell {
                 connections_collapsed,
                 worktree_collapsed,
                 pending,
+                mcp_active,
                 chrome,
                 window,
                 cx,
@@ -3692,6 +3902,9 @@ impl Render for Shell {
             .when_some(self.import_modal.as_ref(), |d, modal| match modal {
                 ImportModal::Data { view, .. } => d.child(view.clone()),
                 ImportModal::Sql { view, .. } => d.child(view.clone()),
+            })
+            .when_some(self.mcp_dialog.as_ref(), |d, (dialog, _)| {
+                d.child(dialog.clone())
             })
     }
 }

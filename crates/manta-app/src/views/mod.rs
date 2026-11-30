@@ -15,6 +15,7 @@ pub mod history_drawer;
 pub mod import_dialog;
 pub mod import_sql_dialog;
 pub mod import_status;
+pub mod mcp_dialog;
 pub mod plan_panel;
 pub mod plus_menu;
 pub mod query_editor;

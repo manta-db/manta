@@ -53,6 +53,7 @@ async fn call(socket: &Path, token: &str, method: BridgeMethod) -> BridgeRespons
     let request = BridgeRequest {
         id: "1".into(),
         token: token.into(),
+        client_name: None,
         method,
     };
     let mut line = serde_json::to_string(&request).unwrap();
