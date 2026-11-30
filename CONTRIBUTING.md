@@ -1,0 +1,52 @@
+# Contributing to Manta
+
+Bug reports, documentation fixes, and pull requests are welcome. Open an issue before starting a large change so we can align on design and scope.
+
+## Workspace layout
+
+- `crates/manta-core` — shared domain types, SQL classification, approval state, and agent launch providers.
+- `crates/manta-drivers` — database engine drivers (SQLite / SQLCipher, PostgreSQL, MySQL, MariaDB).
+- `crates/manta-bridge` — local Unix socket bridge authenticating and routing agent CLI requests.
+- `crates/manta-cli` — the `manta` CLI binary used by coding agents.
+- `crates/manta-terminal` — embedded PTY terminal view.
+- `crates/manta-app` — GPUI desktop application.
+- `crates/manta-e2e` — end-to-end tests.
+
+## Building and testing
+
+Install the Linux system dependencies listed in [`README.md`](README.md#build), then build the desktop app and agent CLI together:
+
+```bash
+cargo build -p manta-app -p manta-cli
+```
+
+Run tests one crate at a time (a workspace-wide `cargo test` requires a large amount of disk space):
+
+```bash
+cargo test -p manta-core
+cargo test -p manta-cli
+cargo test -p manta-app
+```
+
+## Pull requests
+
+- Keep each PR focused on one logical change.
+- Run the tests for every crate you touch before opening a PR.
+- If you are an AI agent working in this repository, read [`CLAUDE.md`](CLAUDE.md) before making changes.
+
+## Reporting bugs
+
+Open a [GitHub issue](https://github.com/manta-db/manta/issues) with:
+
+- Your OS / Linux distribution and desktop environment (X11 or Wayland).
+- The database engine and version (when relevant).
+- Clear steps to reproduce and any error output.
+
+## License and contributor grant
+
+By submitting a contribution to Manta, you agree that:
+
+1. Your contribution is licensed under the [GNU Affero General Public License v3.0 or later](LICENSE) (`AGPL-3.0-or-later`).
+2. You grant the Manta maintainers a perpetual, worldwide, non-exclusive, royalty-free, irrevocable license to also distribute and sublicense your contribution under other license terms, including commercial licenses.
+
+The Manta name and logo are governed separately by [`TRADEMARKS.md`](TRADEMARKS.md).
