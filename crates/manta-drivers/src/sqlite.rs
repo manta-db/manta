@@ -7,17 +7,19 @@ use std::time::Instant;
 use async_trait::async_trait;
 use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{
-    CellEdit, ColumnInfo, ColumnOrigin, DataModel, DriverAdapter, DriverCapabilities,
-    ForeignKeyInfo, IndexInfo, ObjectSchema, PageRequest, QueryResult, ReadBatch, ReadSource,
-    ReferencingKey, RowMutation, SchemaSummary, Value,
+    CellEdit, ColumnInfo, ColumnOrigin, DataModel, DriverAdapter, DriverCapabilities, FailedRow,
+    FailedStatement, ForeignKeyInfo, ImportBatchMsg, ImportedRow, IndexInfo, ObjectSchema,
+    PageRequest, QueryResult, ReadBatch, ReadSource, ReferencingKey, RowErrorPolicy,
+    RowImportOutcome, RowImportPlan, RowImportProgress, RowMutation, SchemaSummary, SqlChunk,
+    SqlImportOutcome, SqlImportProgress, SqlStreamMsg, Value,
 };
 use manta_core::{MantaError, Result};
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, params_from_iter};
 
 use crate::sql_util::{
-    build_delete_sql_in, build_edit_sql_in, build_insert_sql_in, build_page_sql_in,
-    build_select_sql_in, quote_ident,
+    batch_row_cap, build_batch_insert_sql_in, build_delete_sql_in, build_edit_sql_in,
+    build_insert_sql_in, build_page_sql_in, build_select_sql_in, quote_ident,
 };
 
 const ENGINE: EngineKind = EngineKind::Sqlite;
@@ -658,6 +660,46 @@ impl DriverAdapter for SqliteDriver {
         .await
     }
 
+    async fn import_rows(
+        &self,
+        database: &str,
+        plan: RowImportPlan,
+        mut rx: tokio::sync::mpsc::Receiver<ImportBatchMsg>,
+        progress_tx: tokio::sync::mpsc::Sender<RowImportProgress>,
+    ) -> Result<RowImportOutcome> {
+        if plan.columns.is_empty() {
+            return Err(MantaError::QueryRejected(
+                "import requires at least one column".into(),
+            ));
+        }
+        let database = database.to_string();
+        self.with_conn(move |conn| {
+            sqlite_import_rows(conn, &database, &plan, &mut rx, &progress_tx)
+        })
+        .await
+    }
+
+    async fn import_sql(
+        &self,
+        database: &str,
+        single_transaction: bool,
+        continue_on_error: bool,
+        mut rx: tokio::sync::mpsc::Receiver<SqlStreamMsg>,
+        progress_tx: tokio::sync::mpsc::Sender<SqlImportProgress>,
+    ) -> Result<SqlImportOutcome> {
+        let _ = database;
+        self.with_conn(move |conn| {
+            sqlite_import_sql(
+                conn,
+                single_transaction,
+                continue_on_error,
+                &mut rx,
+                &progress_tx,
+            )
+        })
+        .await
+    }
+
     async fn close(&self) -> Result<()> {
         let slot = self.conn.clone();
         tokio::task::spawn_blocking(move || {
@@ -669,5 +711,359 @@ impl DriverAdapter for SqliteDriver {
         })
         .await
         .map_err(|e| MantaError::Driver(format!("close task failed: {e}")))?
+    }
+}
+
+fn sql_snippet(sql: &str) -> String {
+    let trimmed = sql.trim();
+    let mut out: String = trimmed
+        .chars()
+        .take(120)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if trimmed.chars().count() > 120 {
+        out.push('…');
+    }
+    out
+}
+
+fn rollback_if_in_tx(conn: &Connection) {
+    if !conn.is_autocommit() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+}
+
+fn exec_sqlite_batch(
+    conn: &Connection,
+    schema: Option<&str>,
+    table: &str,
+    columns: &[String],
+    rows: &[ImportedRow],
+) -> std::result::Result<(), rusqlite::Error> {
+    let sql = build_batch_insert_sql_in(ENGINE, schema, table, columns, rows.len())
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let params: Vec<SqlValue> = rows
+        .iter()
+        .flat_map(|r| r.values.iter().map(to_sql))
+        .collect();
+    stmt.execute(params_from_iter(params))?;
+    Ok(())
+}
+
+fn exec_sqlite_one(
+    conn: &Connection,
+    single_sql: &str,
+    row: &ImportedRow,
+) -> std::result::Result<(), rusqlite::Error> {
+    let mut stmt = conn.prepare_cached(single_sql)?;
+    let params = row.values.iter().map(to_sql);
+    stmt.execute(params_from_iter(params))?;
+    Ok(())
+}
+
+fn sqlite_import_rows(
+    conn: &Connection,
+    database: &str,
+    plan: &RowImportPlan,
+    rx: &mut tokio::sync::mpsc::Receiver<ImportBatchMsg>,
+    progress_tx: &tokio::sync::mpsc::Sender<RowImportProgress>,
+) -> Result<RowImportOutcome> {
+    let schema = schema_of(database);
+    let cap = batch_row_cap(ENGINE, plan.columns.len(), 500);
+    let single_sql = build_batch_insert_sql_in(ENGINE, schema, &plan.target_table, &plan.columns, 1)?;
+
+    if plan.single_transaction {
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(db_err)?;
+    }
+
+    if let Some(ddl) = &plan.create_table_sql
+        && let Err(e) = conn.execute_batch(ddl)
+    {
+        rollback_if_in_tx(conn);
+        return Err(db_err(e));
+    }
+
+    let mut total_inserted = 0u64;
+    let mut total_failed = 0u64;
+
+    loop {
+        match rx.blocking_recv() {
+            None => {
+                rollback_if_in_tx(conn);
+                return Err(MantaError::Cancelled);
+            }
+            Some(ImportBatchMsg::Finish) => {
+                if plan.single_transaction {
+                    conn.execute_batch("COMMIT").map_err(|e| {
+                        rollback_if_in_tx(conn);
+                        db_err(e)
+                    })?;
+                }
+                return Ok(RowImportOutcome {
+                    inserted: total_inserted,
+                    failed_count: total_failed,
+                    rolled_back: false,
+                    fatal_error: None,
+                });
+            }
+            Some(ImportBatchMsg::Batch(batch)) => {
+                for slice in batch.chunks(cap) {
+                    if slice.is_empty() {
+                        continue;
+                    }
+                    let use_sp = plan.single_transaction;
+                    if use_sp {
+                        conn.execute_batch("SAVEPOINT manta_imp_batch")
+                            .map_err(|e| {
+                                rollback_if_in_tx(conn);
+                                db_err(e)
+                            })?;
+                    }
+                    match exec_sqlite_batch(conn, schema, &plan.target_table, &plan.columns, slice)
+                    {
+                        Ok(()) => {
+                            if use_sp {
+                                conn.execute_batch("RELEASE SAVEPOINT manta_imp_batch")
+                                    .map_err(|e| {
+                                        rollback_if_in_tx(conn);
+                                        db_err(e)
+                                    })?;
+                            }
+                            let n = slice.len() as u64;
+                            total_inserted += n;
+                            if progress_tx
+                                .blocking_send(RowImportProgress {
+                                    inserted: n,
+                                    failed: Vec::new(),
+                                })
+                                .is_err()
+                            {
+                                rollback_if_in_tx(conn);
+                                return Err(MantaError::Cancelled);
+                            }
+                        }
+                        Err(batch_err) => {
+                            if use_sp {
+                                let _ = conn.execute_batch(
+                                    "ROLLBACK TO SAVEPOINT manta_imp_batch; RELEASE SAVEPOINT manta_imp_batch;",
+                                );
+                            }
+                            match plan.on_error {
+                                RowErrorPolicy::Rollback => {
+                                    let mut fatal = FailedRow {
+                                        row_number: slice[0].row_number,
+                                        error: batch_err.to_string(),
+                                    };
+                                    // Probe inside a savepoint to identify the exact failing row.
+                                    if conn.execute_batch("SAVEPOINT manta_imp_probe").is_ok() {
+                                        for row in slice {
+                                            if let Err(e) = exec_sqlite_one(conn, &single_sql, row)
+                                            {
+                                                fatal = FailedRow {
+                                                    row_number: row.row_number,
+                                                    error: e.to_string(),
+                                                };
+                                                break;
+                                            }
+                                        }
+                                        let _ = conn.execute_batch(
+                                            "ROLLBACK TO SAVEPOINT manta_imp_probe; RELEASE SAVEPOINT manta_imp_probe;",
+                                        );
+                                    }
+                                    rollback_if_in_tx(conn);
+                                    return Ok(RowImportOutcome {
+                                        inserted: 0,
+                                        failed_count: 1,
+                                        rolled_back: true,
+                                        fatal_error: Some(fatal),
+                                    });
+                                }
+                                RowErrorPolicy::StopKeep => {
+                                    let mut batch_ok = 0u64;
+                                    for row in slice {
+                                        match exec_sqlite_one(conn, &single_sql, row) {
+                                            Ok(()) => {
+                                                batch_ok += 1;
+                                                total_inserted += 1;
+                                            }
+                                            Err(e) => {
+                                                if batch_ok > 0 {
+                                                    let _ = progress_tx.blocking_send(
+                                                        RowImportProgress {
+                                                            inserted: batch_ok,
+                                                            failed: Vec::new(),
+                                                        },
+                                                    );
+                                                }
+                                                return Ok(RowImportOutcome {
+                                                    inserted: total_inserted,
+                                                    failed_count: total_failed + 1,
+                                                    rolled_back: false,
+                                                    fatal_error: Some(FailedRow {
+                                                        row_number: row.row_number,
+                                                        error: e.to_string(),
+                                                    }),
+                                                });
+                                            }
+                                        }
+                                    }
+                                    if batch_ok > 0
+                                        && progress_tx
+                                            .blocking_send(RowImportProgress {
+                                                inserted: batch_ok,
+                                                failed: Vec::new(),
+                                            })
+                                            .is_err()
+                                    {
+                                        return Err(MantaError::Cancelled);
+                                    }
+                                }
+                                RowErrorPolicy::Skip => {
+                                    let mut batch_ok = 0u64;
+                                    let mut failed_rows = Vec::new();
+                                    for row in slice {
+                                        if use_sp
+                                            && let Err(e) =
+                                                conn.execute_batch("SAVEPOINT manta_imp_row")
+                                        {
+                                            rollback_if_in_tx(conn);
+                                            return Err(db_err(e));
+                                        }
+                                        match exec_sqlite_one(conn, &single_sql, row) {
+                                            Ok(()) => {
+                                                if use_sp
+                                                    && let Err(e) = conn.execute_batch(
+                                                        "RELEASE SAVEPOINT manta_imp_row",
+                                                    )
+                                                {
+                                                    rollback_if_in_tx(conn);
+                                                    return Err(db_err(e));
+                                                }
+                                                batch_ok += 1;
+                                                total_inserted += 1;
+                                            }
+                                            Err(e) => {
+                                                if use_sp {
+                                                    let _ = conn.execute_batch(
+                                                        "ROLLBACK TO SAVEPOINT manta_imp_row; RELEASE SAVEPOINT manta_imp_row;",
+                                                    );
+                                                }
+                                                total_failed += 1;
+                                                failed_rows.push(FailedRow {
+                                                    row_number: row.row_number,
+                                                    error: e.to_string(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                    if progress_tx
+                                        .blocking_send(RowImportProgress {
+                                            inserted: batch_ok,
+                                            failed: failed_rows,
+                                        })
+                                        .is_err()
+                                    {
+                                        rollback_if_in_tx(conn);
+                                        return Err(MantaError::Cancelled);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn sqlite_import_sql(
+    conn: &Connection,
+    single_transaction: bool,
+    continue_on_error: bool,
+    rx: &mut tokio::sync::mpsc::Receiver<SqlStreamMsg>,
+    progress_tx: &tokio::sync::mpsc::Sender<SqlImportProgress>,
+) -> Result<SqlImportOutcome> {
+    if single_transaction {
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(db_err)?;
+    }
+
+    let mut executed = 0u64;
+    let mut failed_count = 0u64;
+
+    loop {
+        match rx.blocking_recv() {
+            None => {
+                rollback_if_in_tx(conn);
+                return Err(MantaError::Cancelled);
+            }
+            Some(SqlStreamMsg::Finish) => {
+                if single_transaction {
+                    conn.execute_batch("COMMIT").map_err(|e| {
+                        rollback_if_in_tx(conn);
+                        db_err(e)
+                    })?;
+                }
+                if !conn.is_autocommit() {
+                    rollback_if_in_tx(conn);
+                    return Err(MantaError::QueryRejected(
+                        "SQL script left a transaction open".into(),
+                    ));
+                }
+                return Ok(SqlImportOutcome {
+                    executed,
+                    failed_count,
+                    rolled_back: false,
+                    fatal_error: None,
+                });
+            }
+            Some(SqlStreamMsg::Statement(SqlChunk { index, line, sql })) => {
+                match conn.execute_batch(&sql) {
+                    Ok(()) => {
+                        executed += 1;
+                        if progress_tx
+                            .blocking_send(SqlImportProgress {
+                                executed: 1,
+                                failed: None,
+                            })
+                            .is_err()
+                        {
+                            rollback_if_in_tx(conn);
+                            return Err(MantaError::Cancelled);
+                        }
+                    }
+                    Err(e) => {
+                        let failed = FailedStatement {
+                            index,
+                            line,
+                            snippet: sql_snippet(&sql),
+                            error: e.to_string(),
+                        };
+                        if continue_on_error && !single_transaction {
+                            failed_count += 1;
+                            if progress_tx
+                                .blocking_send(SqlImportProgress {
+                                    executed: 0,
+                                    failed: Some(failed),
+                                })
+                                .is_err()
+                            {
+                                rollback_if_in_tx(conn);
+                                return Err(MantaError::Cancelled);
+                            }
+                        } else {
+                            let rolled_back = single_transaction || !conn.is_autocommit();
+                            rollback_if_in_tx(conn);
+                            return Ok(SqlImportOutcome {
+                                executed: if rolled_back { 0 } else { executed },
+                                failed_count: failed_count + 1,
+                                rolled_back,
+                                fatal_error: Some(failed),
+                            });
+                        }
+                    }
+                }
+            }
+        }
     }
 }
