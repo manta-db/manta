@@ -1,30 +1,66 @@
-//! Request dispatch: auth, policy, driver calls and approval flow.
+//! Request dispatch: worktree & workspace MCP auth, policy, driver calls and approval flow.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use manta_core::approval::{ApprovalPreview, ApprovalRequest, ApprovalState};
-use manta_core::connection::{AccessMode, WorktreeKey};
+use manta_core::approval::{ApprovalDecision, ApprovalPreview, ApprovalRequest, ApprovalState};
+use manta_core::connection::{AccessMode, EngineKind, WorktreeKey};
 use manta_core::ipc::{
-    BridgeMethod, BridgeRequest, BridgeResponse, MutateOutcome, StatusPayload, UiEvent,
+    BridgeCapabilities, BridgeMethod, BridgeRequest, BridgeResponse, MutateOutcome, StatusPayload,
+    UiEvent, WorkspaceConnectionInfo,
 };
 use manta_core::policy::{ExecutionIntent, PolicyDecision, check_execution};
 use manta_core::{MantaError, Result};
 use serde_json::Value;
 
-use crate::{SessionScope, Shared};
+use crate::{MCP_WORKSPACE_SESSION_ID, SessionScope, Shared};
 
 const DEFAULT_QUERY_LIMIT: usize = 1000;
 const PREVIEW_LIMIT: usize = 50;
 const NOT_FOUND_MESSAGE: &str = "approval not found";
 /// Suffix of the audit outcome when the agent session closed while its approved write ran.
 const SESSION_CLOSED: &str = "session closed";
+const MAX_CLIENT_NAME_CHARS: usize = 64;
+
+#[derive(Debug, Clone)]
+enum AuthContext {
+    Worktree(SessionScope),
+    Workspace { client_name: String },
+}
+
+fn sanitize_client_name(raw: Option<&str>) -> String {
+    let Some(s) = raw else {
+        return "MCP Client".to_string();
+    };
+    let cleaned: String = s
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_CLIENT_NAME_CHARS)
+        .collect();
+    if cleaned.is_empty() {
+        "MCP Client".to_string()
+    } else {
+        cleaned
+    }
+}
 
 pub(crate) async fn handle(shared: &Arc<Shared>, req: BridgeRequest) -> BridgeResponse {
-    let Some(scope) = shared.tokens.lookup(&req.token) else {
-        return BridgeResponse::failure(req.id, "auth", "invalid or missing session token");
+    let auth = if let Some(scope) = shared.tokens.lookup(&req.token) {
+        AuthContext::Worktree(scope)
+    } else if shared.workspace.authenticate(&req.token) {
+        AuthContext::Workspace {
+            client_name: sanitize_client_name(req.client_name.as_deref()),
+        }
+    } else {
+        return BridgeResponse::failure(
+            req.id,
+            "auth",
+            "invalid or missing session token (or MCP server disabled)",
+        );
     };
-    match dispatch(shared, &scope, &req.token, req.method).await {
+
+    match dispatch(shared, &auth, &req.token, req.method).await {
         Ok(data) => BridgeResponse::success(req.id, data),
         Err(e) => {
             let (code, message) = map_error(&e);
@@ -67,33 +103,157 @@ fn clamp_wait(shared: &Shared, wait_secs: Option<u64>) -> Duration {
         .min(cfg.max_wait)
 }
 
+fn scope_from_workspace(
+    conn: &WorkspaceConnectionInfo,
+    database: String,
+    client_name: &str,
+) -> SessionScope {
+    SessionScope {
+        connection_id: conn.id.clone(),
+        connection_name: conn.name.clone(),
+        engine: conn.engine,
+        env_tag: conn.env_tag,
+        database,
+        access_mode: conn.access_mode,
+        agent_session_id: MCP_WORKSPACE_SESSION_ID.to_string(),
+        agent_name: client_name.to_string(),
+    }
+}
+
+fn resolve_target_scope(
+    shared: &Shared,
+    auth: &AuthContext,
+    token: &str,
+    connection: Option<String>,
+    database: Option<String>,
+) -> Result<(SessionScope, bool)> {
+    match auth {
+        AuthContext::Worktree(scope) => {
+            if connection.is_some() || database.is_some() {
+                return Err(MantaError::Unsupported(
+                    "worktree-scoped token cannot override connection or database".into(),
+                ));
+            }
+            Ok((scope.clone(), false))
+        }
+        AuthContext::Workspace { client_name } => {
+            let selector = connection.ok_or_else(|| {
+                MantaError::Unsupported(
+                    "connection is required in workspace MCP mode".into(),
+                )
+            })?;
+            let conn = shared.workspace.resolve_connection(token, &selector)?;
+            let db = database
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty())
+                .or_else(|| {
+                    conn.default_database
+                        .clone()
+                        .filter(|d| !d.trim().is_empty())
+                })
+                .or_else(|| (conn.engine == EngineKind::Sqlite).then(|| "main".to_string()))
+                .ok_or_else(|| {
+                    MantaError::Unsupported(format!(
+                        "database is required for connection {:?}",
+                        conn.name
+                    ))
+                })?;
+            Ok((scope_from_workspace(&conn, db, client_name), true))
+        }
+    }
+}
+
+fn reverify_live_scope(
+    shared: &Shared,
+    is_workspace: bool,
+    token: &str,
+    prev: &SessionScope,
+) -> Result<SessionScope> {
+    if is_workspace {
+        let conn = shared
+            .workspace
+            .resolve_live_connection(token, &prev.connection_id)?;
+        Ok(scope_from_workspace(
+            &conn,
+            prev.database.clone(),
+            &prev.agent_name,
+        ))
+    } else {
+        shared
+            .tokens
+            .lookup(token)
+            .ok_or_else(|| MantaError::Auth("session token revoked".into()))
+    }
+}
+
 async fn dispatch(
     shared: &Arc<Shared>,
-    scope: &SessionScope,
+    auth: &AuthContext,
     token: &str,
     method: BridgeMethod,
 ) -> Result<Value> {
     match method {
-        BridgeMethod::Status => json(&StatusPayload {
-            connection_name: scope.connection_name.clone(),
-            engine: scope.engine,
-            database: scope.database.clone(),
-            access_mode: scope.access_mode,
-            env_tag: scope.env_tag,
-        }),
-        BridgeMethod::Schema { object } => {
+        BridgeMethod::Capabilities => match auth {
+            AuthContext::Worktree(scope) => json(&BridgeCapabilities::Worktree(StatusPayload {
+                connection_name: scope.connection_name.clone(),
+                engine: scope.engine,
+                database: scope.database.clone(),
+                access_mode: scope.access_mode,
+                env_tag: scope.env_tag,
+            })),
+            AuthContext::Workspace { .. } => json(&BridgeCapabilities::Workspace {
+                connections: shared.workspace.enabled_connections(),
+            }),
+        },
+        BridgeMethod::Status => match auth {
+            AuthContext::Worktree(scope) => json(&StatusPayload {
+                connection_name: scope.connection_name.clone(),
+                engine: scope.engine,
+                database: scope.database.clone(),
+                access_mode: scope.access_mode,
+                env_tag: scope.env_tag,
+            }),
+            AuthContext::Workspace { .. } => Err(MantaError::Unsupported(
+                "status is only available for worktree-scoped tokens; use list_connections or capabilities".into(),
+            )),
+        },
+        BridgeMethod::ListConnections => match auth {
+            AuthContext::Workspace { .. } => json(&shared.workspace.enabled_connections()),
+            AuthContext::Worktree(_) => Err(MantaError::Unsupported(
+                "list_connections is not available for worktree-scoped tokens".into(),
+            )),
+        },
+        BridgeMethod::ListDatabases { connection } => match auth {
+            AuthContext::Workspace { .. } => {
+                let conn = shared.workspace.resolve_connection(token, &connection)?;
+                let driver = shared.drivers.driver(&conn.id).await?;
+                shared.workspace.resolve_live_connection(token, &conn.id)?;
+                json(&driver.list_databases().await?)
+            }
+            AuthContext::Worktree(_) => Err(MantaError::Unsupported(
+                "list_databases is not available for worktree-scoped tokens".into(),
+            )),
+        },
+        BridgeMethod::Schema {
+            object,
+            connection,
+            database,
+        } => {
+            let (scope, is_workspace) =
+                resolve_target_scope(shared, auth, token, connection, database)?;
             let driver = shared.drivers.driver(&scope.connection_id).await?;
-            json(
-                &driver
-                    .get_schema(&scope.database, object.as_deref())
-                    .await?,
-            )
+            let live = reverify_live_scope(shared, is_workspace, token, &scope)?;
+            json(&driver.get_schema(&live.database, object.as_deref()).await?)
         }
         BridgeMethod::Query {
             query,
             limit,
             open_tab,
+            connection,
+            database,
         } => {
+            let (scope, is_workspace) =
+                resolve_target_scope(shared, auth, token, connection, database)?;
             check_execution(
                 scope.engine,
                 scope.access_mode,
@@ -101,21 +261,28 @@ async fn dispatch(
                 &query,
             )?;
             let driver = shared.drivers.driver(&scope.connection_id).await?;
+            let live = reverify_live_scope(shared, is_workspace, token, &scope)?;
+            check_execution(live.engine, live.access_mode, ExecutionIntent::Read, &query)?;
             let result = driver
-                .execute_read(&scope.database, &query, limit.or(Some(DEFAULT_QUERY_LIMIT)))
+                .execute_read(&live.database, &query, limit.or(Some(DEFAULT_QUERY_LIMIT)))
                 .await?;
             if open_tab {
                 let _ = shared.events.send(UiEvent::OpenQueryResultTab {
-                    worktree: worktree(scope),
+                    worktree: worktree(&live),
                     title: query.chars().take(60).collect(),
                     result: result.clone(),
                 });
             }
             json(&result)
         }
-        BridgeMethod::Open { target } => {
+        BridgeMethod::Open {
+            target,
+            connection,
+            database,
+        } => {
+            let (scope, _) = resolve_target_scope(shared, auth, token, connection, database)?;
             let _ = shared.events.send(UiEvent::OpenObjectTab {
-                worktree: worktree(scope),
+                worktree: worktree(&scope),
                 object: target,
             });
             Ok(Value::Null)
@@ -125,13 +292,33 @@ async fn dispatch(
             reason,
             preview,
             wait_secs,
-        } => mutate(shared, scope, token, statement, reason, preview, wait_secs).await,
+            connection,
+            database,
+        } => {
+            let (scope, is_workspace) =
+                resolve_target_scope(shared, auth, token, connection, database)?;
+            mutate(
+                shared,
+                &scope,
+                is_workspace,
+                token,
+                statement,
+                reason,
+                preview,
+                wait_secs,
+            )
+            .await
+        }
         BridgeMethod::Wait {
             approval_id,
             wait_secs,
         } => {
+            let session_id = match auth {
+                AuthContext::Worktree(scope) => scope.agent_session_id.as_str(),
+                AuthContext::Workspace { .. } => MCP_WORKSPACE_SESSION_ID,
+            };
             match shared.approvals.get(&approval_id).await {
-                Some(r) if r.request.agent_session_id == scope.agent_session_id => {}
+                Some(r) if r.request.agent_session_id == session_id => {}
                 _ => return Err(MantaError::ApprovalNotFound(approval_id)),
             }
             let record = shared
@@ -155,9 +342,11 @@ fn audit(shared: &Shared, scope: &SessionScope, statement: &str, outcome: String
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn mutate(
     shared: &Arc<Shared>,
     scope: &SessionScope,
+    is_workspace: bool,
     token: &str,
     statement: String,
     reason: String,
@@ -189,11 +378,8 @@ async fn mutate(
         None => None,
     };
 
-    // The connection may have been edited while we awaited the driver / preview.
-    let live = shared
-        .tokens
-        .lookup(token)
-        .ok_or_else(|| MantaError::Auth("session token revoked".into()))?;
+    // The connection or MCP config may have been edited while we awaited the driver / preview.
+    let live = reverify_live_scope(shared, is_workspace, token, scope)?;
     let scope = &live;
     let decision = check_execution(
         scope.engine,
@@ -243,18 +429,31 @@ async fn mutate(
                 request = request.with_preview(p);
             }
             let id = shared.approvals.submit(request).await;
-            // The token may have been revoked while we awaited the driver / preview; in that case
-            // `close_session` already ran and this fresh record would outlive its session.
-            if shared.tokens.lookup(token).is_none() {
-                shared
-                    .approvals
-                    .close_session(&scope.agent_session_id)
-                    .await;
-                return Err(MantaError::Auth("session token revoked".into()));
+            // Re-check after submit: if the token/connection was revoked concurrently, clean up
+            // so this fresh record cannot outlive its authorization.
+            if let Err(err) = reverify_live_scope(shared, is_workspace, token, scope) {
+                if is_workspace {
+                    let _ = shared
+                        .approvals
+                        .decide(
+                            &id,
+                            ApprovalDecision::Reject {
+                                note: Some(err.to_string()),
+                            },
+                        )
+                        .await;
+                } else {
+                    shared
+                        .approvals
+                        .close_session(&scope.agent_session_id)
+                        .await;
+                }
+                return Err(err);
             }
             tokio::spawn(execute_when_approved(
                 shared.clone(),
                 scope.clone(),
+                is_workspace,
                 token.to_string(),
                 id.clone(),
             ));
@@ -276,6 +475,7 @@ async fn mutate(
 async fn execute_when_approved(
     shared: Arc<Shared>,
     scope: SessionScope,
+    is_workspace: bool,
     token: String,
     id: String,
 ) {
@@ -287,10 +487,18 @@ async fn execute_when_approved(
     let outcome = async {
         let driver = shared.drivers.driver(&scope.connection_id).await?;
         // Re-check right before the write: a human-edited statement bypassed the submit-time
-        // check, and the access mode may have been downgraded since. A stopped agent's session
-        // is gone; its approved write still runs under the scope it was submitted with.
-        let live = shared.tokens.lookup(&token);
-        let access_mode = live.as_ref().unwrap_or(&scope).access_mode;
+        // check, and the access mode (or MCP workspace exposure) may have changed since.
+        let access_mode = if is_workspace {
+            shared
+                .workspace
+                .resolve_live_connection(&token, &scope.connection_id)?
+                .access_mode
+        } else {
+            // A stopped in-app agent's session is gone; its approved write still runs under the
+            // scope it was submitted with unless the connection was edited while live.
+            let live = shared.tokens.lookup(&token);
+            live.as_ref().unwrap_or(&scope).access_mode
+        };
         check_execution(
             scope.engine,
             access_mode,

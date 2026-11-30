@@ -1,4 +1,5 @@
-//! Unix-socket bridge between the `manta` CLI and the app: token auth, policy, approvals.
+//! Unix-socket bridge between the `manta` CLI / MCP server and the app: token auth, policy,
+//! and live approvals.
 #![cfg_attr(not(unix), allow(dead_code))]
 
 mod auth;
@@ -7,6 +8,7 @@ mod router;
 #[cfg(unix)]
 mod transport;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,10 +19,14 @@ use manta_core::Result;
 use manta_core::approval::ApprovalManager;
 use manta_core::connection::{AccessMode, EngineKind, EnvTag};
 use manta_core::driver::DriverProvider;
-use manta_core::ipc::UiEvent;
+use manta_core::ipc::{UiEvent, WorkspaceConnectionInfo};
 use tokio::sync::{mpsc, watch};
 
-use auth::SessionTokenStore;
+pub use auth::generate_token;
+use auth::{SessionTokenStore, WorkspaceCatalogStore};
+
+/// Shared `agent_session_id` assigned to external workspace MCP sessions.
+pub const MCP_WORKSPACE_SESSION_ID: &str = "mcp-workspace";
 
 /// What a session token grants access to.
 #[derive(Debug, Clone)]
@@ -58,6 +64,7 @@ impl BridgeConfig {
 pub(crate) struct Shared {
     pub config: BridgeConfig,
     pub tokens: SessionTokenStore,
+    pub workspace: WorkspaceCatalogStore,
     pub drivers: Arc<dyn DriverProvider>,
     pub approvals: ApprovalManager,
     pub events: mpsc::UnboundedSender<UiEvent>,
@@ -80,6 +87,7 @@ impl BridgeServer {
             let shared = Arc::new(Shared {
                 config,
                 tokens: SessionTokenStore::default(),
+                workspace: WorkspaceCatalogStore::default(),
                 drivers,
                 approvals,
                 events,
@@ -130,9 +138,9 @@ impl BridgeHandle {
         }
     }
 
-    /// Applies an edited connection's name, env tag and access mode to every live session on
-    /// it; the next bridge request (and any write not yet executed) is checked against them.
-    /// Returns the number of sessions updated.
+    /// Applies an edited connection's name, env tag and access mode to every live worktree
+    /// session AND the workspace MCP catalog; the next bridge request (and any write not yet
+    /// executed) is checked against them. Returns the number of worktree sessions updated.
     pub fn update_connection(
         &self,
         connection_id: &str,
@@ -141,8 +149,53 @@ impl BridgeHandle {
         access_mode: AccessMode,
     ) -> usize {
         self.shared
+            .workspace
+            .update_connection(connection_id, name, env_tag, access_mode);
+        self.shared
             .tokens
             .update_connection(connection_id, name, env_tag, access_mode)
+    }
+
+    /// Updates workspace MCP enablement, active token, and disabled connection IDs.
+    pub fn set_mcp_config(
+        &self,
+        enabled: bool,
+        token: Option<String>,
+        disabled_ids: HashSet<String>,
+    ) {
+        self.shared
+            .workspace
+            .set_config(enabled, token, disabled_ids);
+    }
+
+    /// Replaces the live snapshot of workspace connections exposed to MCP (filtered by
+    /// `disabled_ids` at request time).
+    pub fn set_workspace_connections(&self, connections: Vec<WorkspaceConnectionInfo>) {
+        self.shared.workspace.set_connections(connections);
+    }
+
+    /// Removes `connection_id` synchronously from the workspace MCP catalog (call before
+    /// asynchronous connection deletion so no mid-delete MCP mutate can sneak in).
+    pub fn remove_workspace_connection(&self, connection_id: &str) {
+        self.shared.workspace.remove_connection(connection_id);
+    }
+
+    /// Cancels and clears all approvals belonging to the external workspace MCP session (called
+    /// when disabling MCP or regenerating the workspace token).
+    pub async fn revoke_mcp_session(&self) -> usize {
+        self.shared
+            .approvals
+            .close_session(MCP_WORKSPACE_SESSION_ID)
+            .await
+    }
+
+    /// Rejects pending external workspace MCP approvals for `connection_id` without touching
+    /// in-app agent approvals.
+    pub async fn reject_mcp_connection(&self, connection_id: &str, note: &str) -> usize {
+        self.shared
+            .approvals
+            .reject_pending_for_connection_session(connection_id, MCP_WORKSPACE_SESSION_ID, note)
+            .await
     }
 
     pub fn socket_path(&self) -> &Path {

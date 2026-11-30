@@ -7,14 +7,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use manta_bridge::{BridgeConfig, BridgeHandle, BridgeServer, SessionScope};
+use manta_bridge::{BridgeConfig, BridgeHandle, BridgeServer, SessionScope, generate_token};
 use manta_core::approval::{ApprovalDecision, ApprovalManager, ApprovalState};
 use manta_core::connection::{AccessMode, EngineKind, EnvTag, WorktreeKey};
 use manta_core::driver::{
     CellEdit, DriverAdapter, DriverCapabilities, DriverProvider, PageRequest, QueryResult,
     SchemaSummary,
 };
-use manta_core::ipc::{BridgeMethod, BridgeRequest, BridgeResponse, MutateOutcome, UiEvent};
+use manta_core::ipc::{
+    BridgeCapabilities, BridgeMethod, BridgeRequest, BridgeResponse, MutateOutcome, UiEvent,
+    WorkspaceConnectionInfo,
+};
 use manta_core::{MantaError, Result};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -45,7 +48,7 @@ impl DriverAdapter for Mock {
         DriverCapabilities::default()
     }
     async fn list_databases(&self) -> Result<Vec<String>> {
-        Ok(vec![])
+        Ok(vec!["app".into(), "analytics".into()])
     }
     async fn get_schema(&self, database: &str, _object: Option<&str>) -> Result<SchemaSummary> {
         Ok(SchemaSummary {
@@ -185,9 +188,18 @@ impl Client {
         }
     }
     async fn send(&mut self, token: &str, method: BridgeMethod) {
+        self.send_named(token, None, method).await;
+    }
+    async fn send_named(
+        &mut self,
+        token: &str,
+        client_name: Option<String>,
+        method: BridgeMethod,
+    ) {
         let req = BridgeRequest {
             id: "r1".into(),
             token: token.into(),
+            client_name,
             method,
         };
         let mut line = serde_json::to_string(&req).unwrap();
@@ -227,6 +239,8 @@ fn mutate(stmt: &str, preview: Option<&str>, wait: Option<u64>) -> BridgeMethod 
         reason: "because".into(),
         preview: preview.map(String::from),
         wait_secs: wait,
+        connection: None,
+        database: None,
     }
 }
 
@@ -283,6 +297,8 @@ async fn rejects_missing_forged_and_revoked_token() {
         query: "SELECT 1".into(),
         limit: None,
         open_tab: false,
+        connection: None,
+        database: None,
     };
     assert_eq!(code(&call(&h, "", q()).await), "auth");
     assert_eq!(code(&call(&h, "forged", q()).await), "auth");
@@ -363,6 +379,8 @@ async fn query_read_returns_rows_and_emits_open_tab() {
             query: "SELECT 1".into(),
             limit: Some(10),
             open_tab: true,
+            connection: None,
+            database: None,
         },
     )
     .await;
@@ -386,6 +404,8 @@ async fn query_rejects_write_and_session_switch() {
         query: s.into(),
         limit: None,
         open_tab: false,
+        connection: None,
+        database: None,
     };
     assert_eq!(
         code(&call(&h, &t, q("DELETE FROM users")).await),
@@ -725,7 +745,14 @@ async fn ssh_host_key_errors_have_distinct_codes() {
         let token = handle.issue_token(scope("s1", AccessMode::ApprovalRequired));
         let resp = Client::connect(&path)
             .await
-            .call(&token, BridgeMethod::Schema { object: None })
+            .call(
+                &token,
+                BridgeMethod::Schema {
+                    object: None,
+                    connection: None,
+                    database: None,
+                },
+            )
             .await;
         assert_eq!(code(&resp), expected);
         handle.shutdown().await;
@@ -879,6 +906,292 @@ async fn approved_execution_uses_live_mode() {
     match h.approvals.get(&id).await.unwrap().state {
         ApprovalState::Failed { .. } => {}
         s => panic!("unexpected {s:?}"),
+    }
+    assert_eq!(h.mock.writes.load(Ordering::SeqCst), 0);
+}
+
+fn ws_conn(
+    id: &str,
+    name: &str,
+    engine: EngineKind,
+    access: AccessMode,
+    default_db: Option<&str>,
+) -> WorkspaceConnectionInfo {
+    WorkspaceConnectionInfo {
+        id: id.into(),
+        name: name.into(),
+        engine,
+        env_tag: EnvTag::Local,
+        access_mode: access,
+        default_database: default_db.map(String::from),
+    }
+}
+
+#[tokio::test]
+async fn workspace_mcp_auth_filtering_ambiguity_and_worktree_isolation() {
+    let h = harness().await;
+    let ws_token = generate_token();
+    let wt_token = h.handle.issue_token(scope("s1", AccessMode::AutoApprove));
+
+    h.handle.set_workspace_connections(vec![
+        ws_conn(
+            "c1",
+            "Main DB",
+            EngineKind::Postgres,
+            AccessMode::ApprovalRequired,
+            Some("app"),
+        ),
+        ws_conn(
+            "c2",
+            "Hidden DB",
+            EngineKind::Postgres,
+            AccessMode::AutoApprove,
+            Some("secret"),
+        ),
+        ws_conn("c3", "Main DB", EngineKind::Sqlite, AccessMode::ReadOnly, None),
+    ]);
+
+    // 1. Disabled MCP rejects even the right token.
+    h.handle.set_mcp_config(
+        false,
+        Some(ws_token.clone()),
+        ["c2".into()].into_iter().collect(),
+    );
+    assert_eq!(
+        code(&call(&h, &ws_token, BridgeMethod::ListConnections).await),
+        "auth"
+    );
+
+    // 2. Enable MCP with c2 & c3 disabled so "Main DB" has no collision.
+    h.handle.set_mcp_config(
+        true,
+        Some(ws_token.clone()),
+        ["c2".into(), "c3".into()].into_iter().collect(),
+    );
+
+    let caps_resp = call(&h, &ws_token, BridgeMethod::Capabilities).await;
+    assert!(caps_resp.ok, "{caps_resp:?}");
+    let caps: BridgeCapabilities = serde_json::from_value(caps_resp.data.unwrap()).unwrap();
+    match caps {
+        BridgeCapabilities::Workspace { connections } => {
+            assert_eq!(connections.len(), 1);
+            assert_eq!(connections[0].id, "c1");
+        }
+        other => panic!("expected Workspace capabilities, got {other:?}"),
+    }
+
+    // Disabled connection `c2` cannot be queried or listed.
+    assert_eq!(
+        code(
+            &call(
+                &h,
+                &ws_token,
+                BridgeMethod::ListDatabases {
+                    connection: "c2".into(),
+                }
+            )
+            .await
+        ),
+        "bad_request"
+    );
+
+    // Disabled duplicate `c3` does NOT cause ambiguity for "Main DB".
+    let dbs = call(
+        &h,
+        &ws_token,
+        BridgeMethod::ListDatabases {
+            connection: "Main DB".into(),
+        },
+    )
+    .await;
+    assert!(dbs.ok, "{dbs:?}");
+    let list: Vec<String> = serde_json::from_value(dbs.data.unwrap()).unwrap();
+    assert_eq!(list, vec!["app", "analytics"]);
+
+    // Enable `c3` too -> duplicate "Main DB" requires explicit connection id.
+    h.handle.set_mcp_config(
+        true,
+        Some(ws_token.clone()),
+        ["c2".into()].into_iter().collect(),
+    );
+    assert_eq!(
+        code(
+            &call(
+                &h,
+                &ws_token,
+                BridgeMethod::ListDatabases {
+                    connection: "Main DB".into(),
+                }
+            )
+            .await
+        ),
+        "bad_request"
+    );
+
+    // Workspace Status and missing connection are rejected.
+    assert_eq!(
+        code(&call(&h, &ws_token, BridgeMethod::Status).await),
+        "bad_request"
+    );
+    assert_eq!(
+        code(
+            &call(
+                &h,
+                &ws_token,
+                BridgeMethod::Query {
+                    query: "SELECT 1".into(),
+                    limit: None,
+                    open_tab: false,
+                    connection: None,
+                    database: None,
+                }
+            )
+            .await
+        ),
+        "bad_request"
+    );
+
+    // 3. Worktree token cannot call ListConnections, ListDatabases, or override connection/database.
+    assert_eq!(
+        code(&call(&h, &wt_token, BridgeMethod::ListConnections).await),
+        "bad_request"
+    );
+    assert_eq!(
+        code(
+            &call(
+                &h,
+                &wt_token,
+                BridgeMethod::ListDatabases {
+                    connection: "c1".into()
+                }
+            )
+            .await
+        ),
+        "bad_request"
+    );
+    assert_eq!(
+        code(
+            &call(
+                &h,
+                &wt_token,
+                BridgeMethod::Query {
+                    query: "SELECT 1".into(),
+                    limit: None,
+                    open_tab: false,
+                    connection: Some("c1".into()),
+                    database: None,
+                }
+            )
+            .await
+        ),
+        "bad_request"
+    );
+}
+
+#[tokio::test]
+async fn workspace_mcp_approval_client_name_targeted_reject_and_live_toctou_guard() {
+    let h = harness().await;
+    let ws_token = generate_token();
+    let wt_token = h
+        .handle
+        .issue_token(scope("inapp-tab", AccessMode::ApprovalRequired));
+
+    h.handle.set_workspace_connections(vec![ws_conn(
+        "c1",
+        "Prod",
+        EngineKind::Postgres,
+        AccessMode::ApprovalRequired,
+        Some("db"),
+    )]);
+    h.handle
+        .set_mcp_config(true, Some(ws_token.clone()), Default::default());
+
+    let mut c_inapp = Client::connect(&h.path).await;
+    c_inapp
+        .send(&wt_token, mutate("DELETE FROM inapp", None, Some(5)))
+        .await;
+    let inapp_id = wait_pending(&h.approvals).await;
+
+    let mut c_mcp = Client::connect(&h.path).await;
+    c_mcp
+        .send_named(
+            &ws_token,
+            Some("Cursor".into()),
+            BridgeMethod::Mutate {
+                statement: "DELETE FROM mcp_item".into(),
+                reason: "cleanup".into(),
+                preview: None,
+                wait_secs: Some(5),
+                connection: Some("Prod".into()),
+                database: None,
+            },
+        )
+        .await;
+    eventually(|| async { h.approvals.all_pending().await.len() == 2 }).await;
+
+    let mcp_rec = h
+        .approvals
+        .all_pending()
+        .await
+        .into_iter()
+        .find(|r| r.request.id != inapp_id)
+        .unwrap();
+    assert_eq!(mcp_rec.request.agent_name, "Cursor");
+
+    // Rejecting MCP approvals on c1 leaves the in-app agent's pending approval untouched!
+    assert_eq!(
+        h.handle
+            .reject_mcp_connection("c1", "Disabled for MCP")
+            .await,
+        1
+    );
+    let r_mcp = tokio::time::timeout(Duration::from_secs(5), c_mcp.recv())
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome(&r_mcp).state,
+        ApprovalState::Rejected { .. }
+    ));
+    assert_eq!(
+        h.approvals.get(&inapp_id).await.unwrap().state,
+        ApprovalState::Pending
+    );
+
+    h.approvals
+        .decide(&inapp_id, ApprovalDecision::Reject { note: None })
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), c_inapp.recv()).await;
+
+    // TOCTOU guard in execute_when_approved: downgrading c1 to ReadOnly fails the write!
+    let mut c_mcp2 = Client::connect(&h.path).await;
+    c_mcp2
+        .send_named(
+            &ws_token,
+            Some("Claude Desktop".into()),
+            BridgeMethod::Mutate {
+                statement: "DELETE FROM x".into(),
+                reason: "test".into(),
+                preview: None,
+                wait_secs: Some(5),
+                connection: Some("c1".into()),
+                database: Some("db".into()),
+            },
+        )
+        .await;
+    let id2 = wait_pending(&h.approvals).await;
+    h.handle
+        .update_connection("c1", "Prod", EnvTag::Local, AccessMode::ReadOnly);
+    h.approvals
+        .decide(&id2, ApprovalDecision::Approve)
+        .await
+        .unwrap();
+    let r2 = tokio::time::timeout(Duration::from_secs(5), c_mcp2.recv())
+        .await
+        .unwrap();
+    match outcome(&r2).state {
+        ApprovalState::Failed { error } => assert!(error.contains("read-only"), "{error}"),
+        other => panic!("expected Failed on ReadOnly downgrade, got {other:?}"),
     }
     assert_eq!(h.mock.writes.load(Ordering::SeqCst), 0);
 }
