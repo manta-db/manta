@@ -12,8 +12,9 @@ use async_trait::async_trait;
 use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{
     CellEdit, ColumnInfo, ColumnOrigin, DataModel, DriverAdapter, DriverCapabilities, FailedRow,
-    FailedStatement, ForeignKeyInfo, ImportBatchMsg, IndexInfo, ObjectSchema, PageRequest, QueryResult, ReadBatch, ReadSource, ReferencingKey, RowErrorPolicy,
-    RowImportOutcome, RowImportPlan, RowImportProgress, RowMutation, SchemaSummary, SqlChunk,
+    FailedStatement, ForeignKeyInfo, ImportBatchMsg, IndexInfo, ObjectSchema, PageRequest,
+    QueryResult, ReadBatch, ReadSource, ReferencingKey, RowErrorPolicy, RowImportOutcome,
+    RowImportPlan, RowImportProgress, RowMutation, SchemaSummary, ScriptRunResult, SqlChunk,
     SqlImportOutcome, SqlImportProgress, SqlStreamMsg, Value,
 };
 use manta_core::{MantaError, Result};
@@ -961,6 +962,144 @@ impl DriverAdapter for MySqlDriver {
                 Err(my_err(e))
             }
         }
+    }
+
+    async fn execute_script(
+        &self,
+        database: &str,
+        statements: &[String],
+        wrap_tx: bool,
+        row_limit: Option<usize>,
+    ) -> Result<ScriptRunResult> {
+        if statements.is_empty() {
+            return Ok(ScriptRunResult::default());
+        }
+        let (mut conn, mut exec) = self.acquire(database).await?;
+        let start = Instant::now();
+
+        let out: Result<ScriptRunResult> = async {
+            if wrap_tx {
+                conn.query_drop("START TRANSACTION").await.map_err(my_err)?;
+            }
+            let mut executed = 0u64;
+            let mut total_rows_affected = 0u64;
+            let mut last_result: Option<QueryResult> = None;
+
+            for (idx, raw_sql) in statements.iter().enumerate() {
+                let sql = raw_sql.trim();
+                if sql.is_empty() {
+                    continue;
+                }
+                let stmt_num = idx + 1;
+                let stmt_start = Instant::now();
+                let conn_id = conn.id();
+                let mut result = match conn.query_iter(sql).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = conn.query_drop("ROLLBACK").await;
+                        return Err(MantaError::Driver(format!(
+                            "Statement #{stmt_num} failed: {}",
+                            my_err(e)
+                        )));
+                    }
+                };
+                let cols = result.columns();
+                let columns: Vec<ColumnInfo> = cols
+                    .as_deref()
+                    .map(|c| c.iter().map(column_info).collect())
+                    .unwrap_or_default();
+                if !columns.is_empty() {
+                    let mut rows = Vec::new();
+                    let mut truncated = false;
+                    loop {
+                        match result.next().await {
+                            Ok(Some(row)) => {
+                                if row_limit.is_some_and(|l| rows.len() >= l) {
+                                    truncated = true;
+                                    break;
+                                }
+                                rows.push(convert_row(&row));
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                let _ = result.drop_result().await;
+                                let _ = conn.query_drop("ROLLBACK").await;
+                                return Err(MantaError::Driver(format!(
+                                    "Statement #{stmt_num} failed: {}",
+                                    my_err(e)
+                                )));
+                            }
+                        }
+                    }
+                    if truncated {
+                        kill_and_drain(&self.opts, conn_id, result).await;
+                    } else if let Err(e) = result.drop_result().await {
+                        let _ = conn.query_drop("ROLLBACK").await;
+                        return Err(MantaError::Driver(format!(
+                            "Statement #{stmt_num} failed: {}",
+                            my_err(e)
+                        )));
+                    }
+                    last_result = Some(QueryResult {
+                        columns,
+                        rows,
+                        rows_affected: 0,
+                        execution_time_ms: stmt_start.elapsed().as_millis() as u64,
+                        truncated,
+                        total_count: None,
+                    });
+                } else {
+                    loop {
+                        total_rows_affected += result.affected_rows();
+                        if result.is_empty() {
+                            break;
+                        }
+                        if let Err(e) = result.collect::<Row>().await {
+                            let _ = conn.query_drop("ROLLBACK").await;
+                            return Err(MantaError::Driver(format!(
+                                "Statement #{stmt_num} failed: {}",
+                                my_err(e)
+                            )));
+                        }
+                    }
+                }
+                executed += 1;
+            }
+
+            if wrap_tx {
+                if let Err(e) = conn.query_drop("COMMIT").await {
+                    let _ = conn.query_drop("ROLLBACK").await;
+                    return Err(my_err(e));
+                }
+            } else {
+                match conn.query_drop("SET TRANSACTION READ WRITE").await {
+                    Ok(()) => {}
+                    Err(e) if server_code(&e) == Some(ER_CANT_CHANGE_TX_CHARACTERISTICS) => {
+                        let _ = conn.query_drop("ROLLBACK").await;
+                        return Err(MantaError::QueryRejected(
+                            "script left a transaction open".into(),
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = conn.query_drop("ROLLBACK").await;
+                        return Err(my_err(e));
+                    }
+                }
+            }
+
+            Ok(ScriptRunResult {
+                statements_executed: executed,
+                total_rows_affected,
+                execution_time_ms: start.elapsed().as_millis() as u64,
+                last_result,
+            })
+        }
+        .await;
+
+        exec.finish();
+        // Always disconnect so script-level session variables never leak back into the pool.
+        let _ = conn.disconnect().await;
+        out
     }
 
     async fn apply_edits(&self, database: &str, table: &str, edits: &[CellEdit]) -> Result<u64> {

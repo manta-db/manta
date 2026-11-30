@@ -350,6 +350,16 @@ pub struct SqlImportOutcome {
     pub fatal_error: Option<FailedStatement>,
 }
 
+/// Summary returned by [`DriverAdapter::execute_script`] for a multi-statement Query tab run.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ScriptRunResult {
+    pub statements_executed: u64,
+    pub total_rows_affected: u64,
+    pub execution_time_ms: u64,
+    /// Result of the last statement in the script that returned columns/rows, if any.
+    pub last_result: Option<QueryResult>,
+}
+
 /// Async database driver interface implemented per engine.
 ///
 /// Cancellation is by dropping the future: dropping an unfinished `execute_read`,
@@ -470,6 +480,20 @@ pub trait DriverAdapter: Send + Sync {
             progress_tx,
         );
         Err(MantaError::Unsupported("streaming SQL import".into()))
+    }
+
+    /// Executes a multi-statement script sequentially on one connection, optionally wrapped in
+    /// one transaction (`wrap_tx`), capturing the last row-bearing result (capped at `row_limit`).
+    /// When `wrap_tx == false`, rejects and rolls back if the script leaves a transaction open.
+    async fn execute_script(
+        &self,
+        database: &str,
+        statements: &[String],
+        wrap_tx: bool,
+        row_limit: Option<usize>,
+    ) -> Result<ScriptRunResult> {
+        let _ = (database, statements, wrap_tx, row_limit);
+        Err(MantaError::Unsupported("multi-statement script execution".into()))
     }
 
     /// Closes the underlying connection/pool cleanly.

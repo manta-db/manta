@@ -10,8 +10,8 @@ use manta_core::driver::{
     CellEdit, ColumnInfo, ColumnOrigin, DataModel, DriverAdapter, DriverCapabilities, FailedRow,
     FailedStatement, ForeignKeyInfo, ImportBatchMsg, ImportedRow, IndexInfo, ObjectSchema,
     PageRequest, QueryResult, ReadBatch, ReadSource, ReferencingKey, RowErrorPolicy,
-    RowImportOutcome, RowImportPlan, RowImportProgress, RowMutation, SchemaSummary, SqlChunk,
-    SqlImportOutcome, SqlImportProgress, SqlStreamMsg, Value,
+    RowImportOutcome, RowImportPlan, RowImportProgress, RowMutation, SchemaSummary,
+    ScriptRunResult, SqlChunk, SqlImportOutcome, SqlImportProgress, SqlStreamMsg, Value,
 };
 use manta_core::{MantaError, Result};
 use rusqlite::types::{Value as SqlValue, ValueRef};
@@ -606,6 +606,122 @@ impl DriverAdapter for SqliteDriver {
                 rows_affected: conn.total_changes() - before,
                 execution_time_ms: start.elapsed().as_millis() as u64,
                 ..Default::default()
+            })
+        })
+        .await
+    }
+
+    async fn execute_script(
+        &self,
+        _database: &str,
+        statements: &[String],
+        wrap_tx: bool,
+        row_limit: Option<usize>,
+    ) -> Result<ScriptRunResult> {
+        let statements = statements.to_vec();
+        self.with_conn(move |conn| {
+            let start = Instant::now();
+            if statements.is_empty() {
+                return Ok(ScriptRunResult::default());
+            }
+            if wrap_tx {
+                conn.execute_batch("BEGIN IMMEDIATE").map_err(db_err)?;
+            }
+            let mut executed = 0u64;
+            let mut total_rows_affected = 0u64;
+            let mut last_result: Option<QueryResult> = None;
+
+            for (idx, raw_sql) in statements.iter().enumerate() {
+                let sql = raw_sql.trim();
+                if sql.is_empty() {
+                    continue;
+                }
+                let stmt_num = idx + 1;
+                let stmt_start = Instant::now();
+                let before = conn.total_changes();
+                let mut stmt = match conn.prepare(sql) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        rollback_if_in_tx(conn);
+                        return Err(if is_interrupted(&e) {
+                            MantaError::Cancelled
+                        } else {
+                            MantaError::Driver(format!("Statement #{stmt_num} failed: {e}"))
+                        });
+                    }
+                };
+                if stmt.column_count() > 0 {
+                    let columns = column_infos(&stmt);
+                    let width = columns.len();
+                    let mut rows = Vec::new();
+                    let mut truncated = false;
+                    let query_res: std::result::Result<(), rusqlite::Error> = (|| {
+                        let mut cursor = stmt.query([])?;
+                        while let Some(row) = cursor.next()? {
+                            if row_limit.is_some_and(|l| rows.len() >= l) {
+                                truncated = true;
+                                break;
+                            }
+                            let mut out = Vec::with_capacity(width);
+                            for i in 0..width {
+                                out.push(from_sql(row.get_ref(i)?));
+                            }
+                            rows.push(out);
+                        }
+                        Ok(())
+                    })();
+                    drop(stmt);
+                    if let Err(e) = query_res {
+                        rollback_if_in_tx(conn);
+                        return Err(if is_interrupted(&e) {
+                            MantaError::Cancelled
+                        } else {
+                            MantaError::Driver(format!("Statement #{stmt_num} failed: {e}"))
+                        });
+                    }
+                    let delta = conn.total_changes().saturating_sub(before);
+                    total_rows_affected += delta;
+                    last_result = Some(QueryResult {
+                        columns,
+                        rows,
+                        rows_affected: delta,
+                        execution_time_ms: stmt_start.elapsed().as_millis() as u64,
+                        truncated,
+                        total_count: None,
+                    });
+                } else {
+                    let exec_res = stmt.execute([]);
+                    drop(stmt);
+                    if let Err(e) = exec_res {
+                        rollback_if_in_tx(conn);
+                        return Err(if is_interrupted(&e) {
+                            MantaError::Cancelled
+                        } else {
+                            MantaError::Driver(format!("Statement #{stmt_num} failed: {e}"))
+                        });
+                    }
+                    total_rows_affected += conn.total_changes().saturating_sub(before);
+                }
+                executed += 1;
+            }
+
+            if wrap_tx {
+                conn.execute_batch("COMMIT").map_err(|e| {
+                    rollback_if_in_tx(conn);
+                    db_err(e)
+                })?;
+            } else if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(MantaError::QueryRejected(
+                    "script left a transaction open".into(),
+                ));
+            }
+
+            Ok(ScriptRunResult {
+                statements_executed: executed,
+                total_rows_affected,
+                execution_time_ms: start.elapsed().as_millis() as u64,
+                last_result,
             })
         })
         .await

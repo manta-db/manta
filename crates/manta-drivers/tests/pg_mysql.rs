@@ -2486,3 +2486,136 @@ async fn mysql_import_rows_new_table_rollback_drops_created_table() {
     let schema = d.get_schema(db, None).await.unwrap();
     assert!(!schema.objects.iter().any(|o| o.name == t));
 }
+
+#[tokio::test]
+#[ignore = "requires MANTA_TEST_PG_URL"]
+async fn pg_execute_script_atomicity_and_open_tx_guard() {
+    let d = pg().await;
+    let t = uniq("manta_scr_pg");
+    d.execute_write(
+        "postgres",
+        &format!("CREATE TABLE public.\"{t}\" (id INT PRIMARY KEY, name TEXT)"),
+    )
+    .await
+    .unwrap();
+
+    // Mixed write + SELECT succeeds and returns trailing rows.
+    let res = d
+        .execute_script(
+            "postgres",
+            &[
+                format!("INSERT INTO public.\"{t}\" VALUES (1, 'a')"),
+                format!("INSERT INTO public.\"{t}\" VALUES (2, 'b')"),
+                format!("SELECT id, name FROM public.\"{t}\" ORDER BY id"),
+            ],
+            true,
+            Some(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.statements_executed, 3);
+    assert_eq!(res.total_rows_affected, 2);
+    assert_eq!(res.last_result.unwrap().rows.len(), 2);
+
+    // Failure on statement #2 rolls back statement #1.
+    let err = d
+        .execute_script(
+            "postgres",
+            &[
+                format!("INSERT INTO public.\"{t}\" VALUES (3, 'c')"),
+                format!("INSERT INTO public.\"{t}\" VALUES (1, 'dup')"),
+            ],
+            true,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("#2"), "{err}");
+    let count = d
+        .execute_read("postgres", &format!("SELECT count(*) FROM public.\"{t}\""), None)
+        .await
+        .unwrap();
+    assert_eq!(cell(&count, 0, 0), &Value::Int(2));
+
+    // Unclosed explicit BEGIN under !wrap_tx is rejected and rolled back.
+    let err = d
+        .execute_script(
+            "postgres",
+            &[
+                "BEGIN".into(),
+                format!("INSERT INTO public.\"{t}\" VALUES (9, 'open')"),
+            ],
+            false,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MantaError::QueryRejected(_)), "{err:?}");
+
+    let _ = d
+        .execute_write("postgres", &format!("DROP TABLE IF EXISTS public.\"{t}\""))
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "requires MANTA_TEST_MYSQL_URL"]
+async fn mysql_execute_script_atomicity_and_open_tx_guard() {
+    let d = mysql().await;
+    let db = "test";
+    let t = uniq("manta_scr_my");
+    d.execute_write(
+        db,
+        &format!("CREATE TABLE `{t}` (`id` INT PRIMARY KEY, `name` VARCHAR(32))"),
+    )
+    .await
+    .unwrap();
+
+    let res = d
+        .execute_script(
+            db,
+            &[
+                format!("INSERT INTO `{t}` VALUES (1, 'a')"),
+                format!("INSERT INTO `{t}` VALUES (2, 'b')"),
+                format!("SELECT id, name FROM `{t}` ORDER BY id"),
+            ],
+            true,
+            Some(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.statements_executed, 3);
+    assert_eq!(res.total_rows_affected, 2);
+    assert_eq!(res.last_result.unwrap().rows.len(), 2);
+
+    let err = d
+        .execute_script(
+            db,
+            &[
+                format!("INSERT INTO `{t}` VALUES (3, 'c')"),
+                format!("INSERT INTO `{t}` VALUES (1, 'dup')"),
+            ],
+            true,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("#2"), "{err}");
+
+    let err = d
+        .execute_script(
+            db,
+            &[
+                "START TRANSACTION".into(),
+                format!("INSERT INTO `{t}` VALUES (9, 'open')"),
+            ],
+            false,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MantaError::QueryRejected(_)), "{err:?}");
+
+    let _ = d
+        .execute_write(db, &format!("DROP TABLE IF EXISTS `{t}`"))
+        .await;
+}

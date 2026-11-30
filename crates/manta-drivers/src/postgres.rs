@@ -19,8 +19,8 @@ use manta_core::driver::{
     CellEdit, ColumnInfo, ColumnOrigin, DataModel, DriverAdapter, DriverCapabilities, FailedRow,
     FailedStatement, ForeignKeyInfo, ImportBatchMsg, ImportedRow, IndexInfo, ObjectSchema,
     PageRequest, QueryResult, ReadBatch, ReadSource, ReferencingKey, RowErrorPolicy,
-    RowImportOutcome, RowImportPlan, RowImportProgress, RowMutation, SchemaSummary, SqlChunk,
-    SqlImportOutcome, SqlImportProgress, SqlStreamMsg, Value,
+    RowImportOutcome, RowImportPlan, RowImportProgress, RowMutation, SchemaSummary,
+    ScriptRunResult, SqlChunk, SqlImportOutcome, SqlImportProgress, SqlStreamMsg, Value,
 };
 use manta_core::{MantaError, Result};
 use tokio_postgres::tls::MakeTlsConnect;
@@ -54,6 +54,43 @@ fn probe_says_open(cell: Option<&str>) -> Result<bool> {
             "unexpected transaction probe result: {other:?}"
         ))),
     }
+}
+
+/// Returns true if the first SQL keyword (skipping leading whitespace and comments) is a DML
+/// command whose `CommandComplete` count represents rows modified even when `RETURNING` emits rows.
+fn starts_with_dml_keyword(sql: &str) -> bool {
+    let mut s = sql.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix("--") {
+            s = rest.split_once('\n').map_or("", |(_, tail)| tail).trim_start();
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            let mut depth = 1usize;
+            let bytes = rest.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            s = rest[i..].trim_start();
+        } else {
+            break;
+        }
+    }
+    let word: String = s
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect();
+    matches!(
+        word.to_ascii_uppercase().as_str(),
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE"
+    )
 }
 
 fn pg_err(e: tokio_postgres::Error) -> MantaError {
@@ -1039,6 +1076,174 @@ impl DriverAdapter for PostgresDriver {
                 Err(e)
             }
         }
+    }
+
+    async fn execute_script(
+        &self,
+        database: &str,
+        statements: &[String],
+        wrap_tx: bool,
+        row_limit: Option<usize>,
+    ) -> Result<ScriptRunResult> {
+        if statements.is_empty() {
+            return Ok(ScriptRunResult::default());
+        }
+        let mut conn = self.acquire(database).await?;
+        // Always discard this connection on drop so script-level session directives
+        // (`SET`, `CREATE TEMP TABLE`, `PREPARE`) never leak into the pool.
+        conn.dirty = true;
+        let mut exec = self.track(&conn, None).await?;
+        let client = conn.client();
+        let start = Instant::now();
+
+        let out: Result<ScriptRunResult> = async {
+            if wrap_tx {
+                client.batch_execute("BEGIN").await.map_err(pg_err)?;
+            }
+            let mut executed = 0u64;
+            let mut total_rows_affected = 0u64;
+            let mut last_result: Option<QueryResult> = None;
+
+            for (idx, raw_sql) in statements.iter().enumerate() {
+                let sql = raw_sql.trim();
+                if sql.is_empty() {
+                    continue;
+                }
+                let stmt_num = idx + 1;
+                let stmt_start = Instant::now();
+                let msgs = match client.simple_query(sql).await {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = client.batch_execute("ROLLBACK").await;
+                        return Err(MantaError::Driver(format!(
+                            "Statement #{stmt_num} failed: {}",
+                            pg_err(e)
+                        )));
+                    }
+                };
+                let mut columns: Vec<ColumnInfo> = Vec::new();
+                let mut has_row_desc = false;
+                let mut rows: Vec<Vec<Value>> = Vec::new();
+                let mut truncated = false;
+                let mut cmd_count = 0u64;
+
+                for msg in &msgs {
+                    match msg {
+                        SimpleQueryMessage::RowDescription(cols) => {
+                            has_row_desc = true;
+                            columns = cols
+                                .iter()
+                                .map(|c| ColumnInfo {
+                                    name: c.name().to_string(),
+                                    data_type: String::new(),
+                                    nullable: true,
+                                    is_primary_key: false,
+                                    default_value: None,
+                                    is_auto_generated: false,
+                                    origin: None,
+                                    is_generated: false,
+                                    on_update_expr: None,
+                                })
+                                .collect();
+                        }
+                        SimpleQueryMessage::Row(r) => {
+                            if !has_row_desc {
+                                has_row_desc = true;
+                                columns = r
+                                    .columns()
+                                    .iter()
+                                    .map(|c| ColumnInfo {
+                                        name: c.name().to_string(),
+                                        data_type: String::new(),
+                                        nullable: true,
+                                        is_primary_key: false,
+                                        default_value: None,
+                                        is_auto_generated: false,
+                                        origin: None,
+                                        is_generated: false,
+                                        on_update_expr: None,
+                                    })
+                                    .collect();
+                            }
+                            if row_limit.is_some_and(|l| rows.len() >= l) {
+                                truncated = true;
+                            } else {
+                                let vals = (0..columns.len())
+                                    .map(|i| {
+                                        r.get(i)
+                                            .map_or(Value::Null, |s| Value::Text(s.to_string()))
+                                    })
+                                    .collect();
+                                rows.push(vals);
+                            }
+                        }
+                        SimpleQueryMessage::CommandComplete(n) => {
+                            cmd_count += *n;
+                        }
+                        _ => {}
+                    }
+                }
+
+                if has_row_desc {
+                    let dml_returning = starts_with_dml_keyword(sql);
+                    let stmt_affected = if dml_returning { cmd_count } else { 0 };
+                    total_rows_affected += stmt_affected;
+                    last_result = Some(QueryResult {
+                        columns,
+                        rows,
+                        rows_affected: stmt_affected,
+                        execution_time_ms: stmt_start.elapsed().as_millis() as u64,
+                        truncated,
+                        total_count: None,
+                    });
+                } else {
+                    total_rows_affected += cmd_count;
+                }
+                executed += 1;
+            }
+
+            if wrap_tx {
+                if let Err(e) = client.batch_execute("COMMIT").await {
+                    let _ = client.batch_execute("ROLLBACK").await;
+                    return Err(pg_err(e));
+                }
+            } else {
+                let probe = client
+                    .simple_query(OPEN_TRANSACTION_PROBE)
+                    .await
+                    .map_err(pg_err)
+                    .and_then(|msgs| {
+                        probe_says_open(msgs.iter().find_map(|m| match m {
+                            SimpleQueryMessage::Row(row) => row.get(0),
+                            _ => None,
+                        }))
+                    });
+                match probe {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        let _ = client.batch_execute("ROLLBACK").await;
+                        return Err(MantaError::QueryRejected(
+                            "script left a transaction open".into(),
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = client.batch_execute("ROLLBACK").await;
+                        return Err(e);
+                    }
+                }
+            }
+
+            Ok(ScriptRunResult {
+                statements_executed: executed,
+                total_rows_affected,
+                execution_time_ms: start.elapsed().as_millis() as u64,
+                last_result,
+            })
+        }
+        .await;
+
+        exec.finish();
+        out
     }
 
     async fn apply_edits(&self, database: &str, table: &str, edits: &[CellEdit]) -> Result<u64> {
