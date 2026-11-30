@@ -80,6 +80,10 @@ pub enum MantaError {
     /// Filesystem or transport I/O error.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+
+    /// Operation was cancelled before completion.
+    #[error("operation cancelled")]
+    Cancelled,
 }
 
 impl fmt::Debug for MantaError {
@@ -121,6 +125,7 @@ impl fmt::Debug for MantaError {
             Self::Unsupported(m) => tuple(f, "Unsupported", m),
             Self::Driver(m) => tuple(f, "Driver", m),
             Self::Io(e) => tuple(f, "Io", e),
+            Self::Cancelled => f.write_str("Cancelled"),
         }
     }
 }

@@ -197,3 +197,101 @@ pub fn build_delete_sql_in(
         wheres.join(" AND ")
     ))
 }
+
+/// Conservative bind-parameter limit per statement for `engine`.
+pub fn max_bind_params(engine: EngineKind) -> usize {
+    match engine {
+        EngineKind::Sqlite => 32_000,
+        _ => 60_000,
+    }
+}
+
+/// Clamps `desired` rows per multi-row `INSERT` so `rows * col_count <= max_bind_params(engine)`.
+pub fn batch_row_cap(engine: EngineKind, col_count: usize, desired: usize) -> usize {
+    if col_count == 0 {
+        return 1;
+    }
+    let by_limit = max_bind_params(engine) / col_count;
+    desired.min(by_limit).max(1)
+}
+
+/// Builds a parameterised multi-row `INSERT` for `row_count` rows over `columns`.
+///
+/// Parameters, in order: each row's values left-to-right. Fails with `QueryRejected` when
+/// `columns` is empty or `row_count == 0`.
+pub fn build_batch_insert_sql_in(
+    engine: EngineKind,
+    schema: Option<&str>,
+    table: &str,
+    columns: &[String],
+    row_count: usize,
+) -> Result<String> {
+    if columns.is_empty() {
+        return Err(MantaError::QueryRejected(
+            "batch insert requires at least one column".into(),
+        ));
+    }
+    if row_count == 0 {
+        return Err(MantaError::QueryRejected(
+            "batch insert requires at least one row".into(),
+        ));
+    }
+    let target = quote_qualified(engine, schema, table);
+    let cols: Vec<String> = columns.iter().map(|c| quote_ident(engine, c)).collect();
+    let mut sql = format!("INSERT INTO {target} ({}) VALUES ", cols.join(", "));
+    let mut param_idx = 1usize;
+    for r in 0..row_count {
+        if r > 0 {
+            sql.push_str(", ");
+        }
+        sql.push('(');
+        for c in 0..columns.len() {
+            if c > 0 {
+                sql.push_str(", ");
+            }
+            match engine {
+                EngineKind::Postgres => {
+                    sql.push('$');
+                    sql.push_str(&param_idx.to_string());
+                }
+                _ => sql.push('?'),
+            }
+            param_idx += 1;
+        }
+        sql.push(')');
+    }
+    Ok(sql)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_insert_sql_quotes_and_numbers_placeholders_per_engine() {
+        let cols = vec!["id".into(), "name".into()];
+        assert_eq!(
+            build_batch_insert_sql_in(EngineKind::Postgres, Some("public"), "users", &cols, 2)
+                .unwrap(),
+            r#"INSERT INTO "public"."users" ("id", "name") VALUES ($1, $2), ($3, $4)"#
+        );
+        assert_eq!(
+            build_batch_insert_sql_in(EngineKind::MySql, None, "users", &cols, 2).unwrap(),
+            "INSERT INTO `users` (`id`, `name`) VALUES (?, ?), (?, ?)"
+        );
+        assert_eq!(
+            build_batch_insert_sql_in(EngineKind::Sqlite, None, "users", &cols, 1).unwrap(),
+            r#"INSERT INTO "users" ("id", "name") VALUES (?, ?)"#
+        );
+        assert!(build_batch_insert_sql_in(EngineKind::Sqlite, None, "users", &[], 1).is_err());
+        assert!(build_batch_insert_sql_in(EngineKind::Sqlite, None, "users", &cols, 0).is_err());
+    }
+
+    #[test]
+    fn batch_row_cap_clamps_wide_tables_under_engine_limit() {
+        assert_eq!(batch_row_cap(EngineKind::Sqlite, 200, 500), 160);
+        assert_eq!(batch_row_cap(EngineKind::Postgres, 200, 500), 300);
+        assert_eq!(batch_row_cap(EngineKind::Sqlite, 5, 500), 500);
+        assert_eq!(batch_row_cap(EngineKind::Sqlite, 50_000, 500), 1);
+    }
+}

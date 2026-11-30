@@ -236,6 +236,118 @@ pub enum RowMutation {
     Delete(RowDelete),
 }
 
+/// How [`DriverAdapter::import_rows`] reacts when a row fails to insert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowErrorPolicy {
+    /// Roll back the entire transaction on the first failing row.
+    #[default]
+    Rollback,
+    /// Stop at the first failing row while keeping previously committed rows (`!single_transaction`).
+    StopKeep,
+    /// Record each failing row and continue importing the remaining rows.
+    Skip,
+}
+
+/// One row sent over the streaming import channel, tagged with its 1-based data row index.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportedRow {
+    pub row_number: u64,
+    pub values: Vec<Value>,
+}
+
+/// Message sent over [`DriverAdapter::import_rows`]'s input channel.
+///
+/// Closing the channel without sending [`Self::Finish`] signals cancellation and rolls back.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImportBatchMsg {
+    Batch(Vec<ImportedRow>),
+    Finish,
+}
+
+/// Target and transaction configuration for [`DriverAdapter::import_rows`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowImportPlan {
+    /// Optional `CREATE TABLE` DDL executed before inserting rows (New Table mode).
+    pub create_table_sql: Option<String>,
+    /// Driver object reference (`schema.table` on PostgreSQL, `table` elsewhere).
+    pub target_table: String,
+    /// Ordered target column names matching each row's `values`.
+    pub columns: Vec<String>,
+    /// Wrap all inserts in a single transaction.
+    pub single_transaction: bool,
+    /// Behavior when a row fails to insert.
+    pub on_error: RowErrorPolicy,
+}
+
+/// One row that failed during [`DriverAdapter::import_rows`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedRow {
+    /// 1-based data row number in the source file.
+    pub row_number: u64,
+    pub error: String,
+}
+
+/// Incremental progress emitted by [`DriverAdapter::import_rows`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowImportProgress {
+    pub inserted: u64,
+    pub failed: Vec<FailedRow>,
+}
+
+/// Final summary returned by [`DriverAdapter::import_rows`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowImportOutcome {
+    pub inserted: u64,
+    pub failed_count: u64,
+    pub rolled_back: bool,
+    pub fatal_error: Option<FailedRow>,
+}
+
+/// One statement sent over [`DriverAdapter::import_sql`]'s input channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlChunk {
+    /// 1-based statement index.
+    pub index: u64,
+    /// 1-based starting line number in the SQL file.
+    pub line: u64,
+    pub sql: String,
+}
+
+/// Message sent over [`DriverAdapter::import_sql`]'s input channel.
+///
+/// Closing the channel without sending [`Self::Finish`] signals cancellation and rolls back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SqlStreamMsg {
+    Statement(SqlChunk),
+    Finish,
+}
+
+/// One statement that failed during [`DriverAdapter::import_sql`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedStatement {
+    pub index: u64,
+    pub line: u64,
+    pub snippet: String,
+    pub error: String,
+}
+
+/// Incremental progress emitted by [`DriverAdapter::import_sql`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlImportProgress {
+    pub executed: u64,
+    pub failed: Option<FailedStatement>,
+}
+
+/// Final summary returned by [`DriverAdapter::import_sql`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlImportOutcome {
+    pub executed: u64,
+    pub failed_count: u64,
+    pub rolled_back: bool,
+    pub fatal_error: Option<FailedStatement>,
+}
+
 /// Async database driver interface implemented per engine.
 ///
 /// Cancellation is by dropping the future: dropping an unfinished `execute_read`,
@@ -322,6 +434,40 @@ pub trait DriverAdapter: Send + Sync {
     ) -> Result<u64> {
         let _ = (database, table, mutations);
         Err(MantaError::Unsupported("row mutations".into()))
+    }
+
+    /// Streams rows from `rx` into `plan.target_table` on one dedicated connection, reporting
+    /// progress and per-row failures to `progress_tx`. Closing `rx` without [`ImportBatchMsg::Finish`]
+    /// cancels the import and rolls back any open transaction.
+    async fn import_rows(
+        &self,
+        database: &str,
+        plan: RowImportPlan,
+        rx: tokio::sync::mpsc::Receiver<ImportBatchMsg>,
+        progress_tx: tokio::sync::mpsc::Sender<RowImportProgress>,
+    ) -> Result<RowImportOutcome> {
+        let _ = (database, plan, rx, progress_tx);
+        Err(MantaError::Unsupported("streaming row import".into()))
+    }
+
+    /// Streams SQL statements from `rx` on one dedicated connection (discarded from the pool on
+    /// exit for pooled engines). Closing `rx` without [`SqlStreamMsg::Finish`] cancels and rolls back.
+    async fn import_sql(
+        &self,
+        database: &str,
+        single_transaction: bool,
+        continue_on_error: bool,
+        rx: tokio::sync::mpsc::Receiver<SqlStreamMsg>,
+        progress_tx: tokio::sync::mpsc::Sender<SqlImportProgress>,
+    ) -> Result<SqlImportOutcome> {
+        let _ = (
+            database,
+            single_transaction,
+            continue_on_error,
+            rx,
+            progress_tx,
+        );
+        Err(MantaError::Unsupported("streaming SQL import".into()))
     }
 
     /// Closes the underlying connection/pool cleanly.
