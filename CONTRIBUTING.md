@@ -4,13 +4,13 @@ Bug reports, documentation fixes, and pull requests are welcome. Open an issue b
 
 ## Workspace layout
 
-- `crates/manta-core` — shared domain types, SQL classification, approval state, and agent launch providers.
-- `crates/manta-drivers` — database engine drivers (SQLite / SQLCipher, PostgreSQL, MySQL, MariaDB).
-- `crates/manta-bridge` — local Unix socket bridge authenticating and routing agent CLI requests.
-- `crates/manta-cli` — the `manta` CLI binary used by coding agents.
-- `crates/manta-terminal` — embedded PTY terminal view.
-- `crates/manta-app` — GPUI desktop application.
-- `crates/manta-e2e` — end-to-end tests.
+- [`crates/manta-core`](crates/manta-core/README.md) — shared domain types, SQL classification, approval state, and agent launch providers.
+- [`crates/manta-drivers`](crates/manta-drivers/README.md) — database engine drivers (SQLite / SQLCipher, PostgreSQL, MySQL, MariaDB).
+- [`crates/manta-bridge`](crates/manta-bridge/README.md) — local Unix socket bridge authenticating and routing agent CLI requests.
+- [`crates/manta-cli`](crates/manta-cli/README.md) — the `manta` CLI binary used by coding agents.
+- [`crates/manta-terminal`](crates/manta-terminal/README.md) — embedded PTY terminal view.
+- [`crates/manta-app`](crates/manta-app/README.md) — GPUI desktop application.
+- `crates/manta-e2e` — SQLite end-to-end agent flow tests.
 
 ## Building and testing
 
