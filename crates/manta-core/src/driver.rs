@@ -293,6 +293,8 @@ pub struct FailedRow {
 pub struct RowImportProgress {
     pub inserted: u64,
     pub failed: Vec<FailedRow>,
+    /// Highest 1-based `row_number` completed by the driver in this progress step.
+    pub last_row_number: u64,
 }
 
 /// Final summary returned by [`DriverAdapter::import_rows`].

@@ -560,6 +560,7 @@ enum StreamKind {
         opts: CsvImportOptions,
         expected_len: usize,
         row_number: u64,
+        seen_data: bool,
     },
     JsonArray {
         iter: JsonArrayObjectIter<BufReader<CountingBomReader<File>>>,
@@ -602,6 +603,7 @@ impl TabularStream {
                     opts: csv_opts,
                     expected_len: expected_columns.len(),
                     row_number: 0,
+                    seen_data: csv_opts.has_header,
                 }
             }
             DataFormat::JsonArray => StreamKind::JsonArray {
@@ -644,11 +646,19 @@ impl Iterator for TabularStream {
                 opts,
                 expected_len,
                 row_number,
-            } => {
+                seen_data,
+            } => loop {
                 let rec_res = records.next()?;
+                if let Ok(rec) = &rec_res
+                    && !*seen_data
+                    && (rec.is_empty() || (rec.len() == 1 && rec[0].trim().is_empty()))
+                {
+                    continue;
+                }
+                *seen_data = true;
                 *row_number += 1;
                 let rn = *row_number;
-                match rec_res {
+                return match rec_res {
                     Err(e) => Some(Err(RowParseError {
                         row_number: rn,
                         raw_fields: Vec::new(),
@@ -685,8 +695,8 @@ impl Iterator for TabularStream {
                             raw_fields,
                         }))
                     }
-                }
-            }
+                };
+            },
             StreamKind::JsonArray { iter, columns } => iter
                 .next()
                 .map(|res| res.map(|(rn, map)| map_json_row(rn, map, columns))),
@@ -812,5 +822,26 @@ mod tests {
         assert!(items[0].is_ok());
         assert!(items[1].is_err());
         assert!(items[2].is_ok());
+    }
+
+    #[test]
+    fn headerless_csv_leading_whitespace_lines_match_between_sample_and_stream() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("leading_ws.csv");
+        std::fs::write(&path, "   \n10,alice\n20,bob\n").unwrap();
+        let opts = CsvImportOptions {
+            delimiter: Delimiter::Comma,
+            has_header: false,
+            null_empty: true,
+            trim: false,
+        };
+        let sample = sample_file(&path, DataFormat::Csv, opts, 200).unwrap();
+        assert_eq!(sample.columns, vec!["col_1", "col_2"]);
+        let bytes = Arc::new(AtomicU64::new(0));
+        let rows: Vec<_> = TabularStream::open(&path, DataFormat::Csv, opts, sample.columns, bytes)
+            .unwrap()
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.is_ok()), "got {rows:?}");
     }
 }

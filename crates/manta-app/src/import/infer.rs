@@ -50,7 +50,8 @@ fn classify_cell(cell: &RawCell) -> Kind {
             {
                 return Kind::Timestamp;
             }
-            if (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']'))
+            if ((t.starts_with('{') && t.ends_with('}'))
+                || (t.starts_with('[') && t.ends_with(']')))
                 && serde_json::from_str::<serde_json::Value>(t).is_ok()
             {
                 return Kind::Json;
@@ -259,5 +260,20 @@ mod tests {
             sanitize_table_name("2026 Orders (Export)!"),
             "t_2026_orders_export"
         );
+    }
+
+    #[test]
+    fn non_json_braced_strings_infer_as_text_not_json() {
+        let sample = SampledData {
+            columns: vec!["pg_arr".into(), "braced".into()],
+            rows: vec![vec![
+                RawCell::Text("{1,2,3}".into()),
+                RawCell::Text("{not json}".into()),
+            ]],
+            malformed_in_sample: Vec::new(),
+        };
+        let pg = infer_columns(EngineKind::Postgres, &sample);
+        assert_eq!(pg[0].data_type, "TEXT");
+        assert_eq!(pg[1].data_type, "TEXT");
     }
 }

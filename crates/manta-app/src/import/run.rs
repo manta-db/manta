@@ -380,10 +380,10 @@ pub async fn run_data_import(
                     );
                 }
             }
-            // Keep inflight map bounded once a batch has been processed.
-            let mut map = col_inflight.lock().unwrap_or_else(|e| e.into_inner());
-            if map.len() > SEND_BATCH_ROWS * 6 {
-                map.clear();
+            // Evict only rows already completed by the driver; never wipe still-queued batches.
+            if ev.last_row_number > 0 {
+                let mut map = col_inflight.lock().unwrap_or_else(|e| e.into_inner());
+                map.retain(|&rn, _| rn > ev.last_row_number);
             }
         }
     });

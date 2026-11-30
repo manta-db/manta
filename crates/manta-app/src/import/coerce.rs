@@ -16,23 +16,45 @@ enum TargetKind {
 }
 
 fn target_kind(data_type: &str) -> TargetKind {
-    let base = data_type
+    let full = data_type.trim().to_ascii_lowercase();
+    if full.ends_with("[]") || full.starts_with('_') {
+        return TargetKind::Text;
+    }
+    if full == "tinyint(1)" || full.starts_with("tinyint(1) ") {
+        return TargetKind::Bool;
+    }
+    let base = full
         .split('(')
         .next()
-        .unwrap_or(data_type)
-        .trim()
-        .to_ascii_lowercase();
-    if matches!(base.as_str(), "bool" | "boolean" | "tinyint(1)") {
+        .unwrap_or(&full)
+        .trim();
+    // Strip trailing UNSIGNED/SIGNED modifiers (MySQL) for integer matching.
+    let word = base.split_whitespace().next().unwrap_or(base);
+    if matches!(word, "bool" | "boolean") {
         TargetKind::Bool
-    } else if base.contains("decimal") || base.contains("numeric") || base == "money" {
+    } else if base.contains("decimal") || base.contains("numeric") || word == "money" {
         TargetKind::ExactNumeric
-    } else if base.contains("int") || base.contains("serial") {
+    } else if matches!(
+        word,
+        "int"
+            | "int2"
+            | "int4"
+            | "int8"
+            | "integer"
+            | "bigint"
+            | "smallint"
+            | "tinyint"
+            | "mediumint"
+            | "serial"
+            | "bigserial"
+            | "smallserial"
+    ) {
         TargetKind::Int
     } else if base.contains("float")
         || base.contains("double")
         || base.contains("real")
-        || base == "float4"
-        || base == "float8"
+        || word == "float4"
+        || word == "float8"
     {
         TargetKind::Float
     } else if base.contains("json") {
@@ -237,6 +259,30 @@ mod tests {
         assert_eq!(
             coerce_cell(&RawCell::Text("0xdeadbeef".into()), &bin_col, true, false).unwrap(),
             Value::Bytes(vec![0xde, 0xad, 0xbe, 0xef])
+        );
+    }
+
+    #[test]
+    fn tinyint1_is_bool_and_pg_interval_point_arrays_stay_text() {
+        let my_bool = col("flag", "tinyint(1)");
+        assert_eq!(
+            coerce_cell(&RawCell::Text("true".into()), &my_bool, true, false).unwrap(),
+            Value::Bool(true)
+        );
+        let interval = col("dur", "interval");
+        assert_eq!(
+            coerce_cell(&RawCell::Text("1 day".into()), &interval, true, false).unwrap(),
+            Value::Text("1 day".into())
+        );
+        let point = col("pt", "point");
+        assert_eq!(
+            coerce_cell(&RawCell::Text("(1,2)".into()), &point, true, false).unwrap(),
+            Value::Text("(1,2)".into())
+        );
+        let arr = col("ids", "integer[]");
+        assert_eq!(
+            coerce_cell(&RawCell::Text("{1,2}".into()), &arr, true, false).unwrap(),
+            Value::Text("{1,2}".into())
         );
     }
 }

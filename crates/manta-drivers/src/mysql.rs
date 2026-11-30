@@ -1126,11 +1126,13 @@ impl DriverAdapter for MySqlDriver {
                                             .map_err(my_err)?;
                                     }
                                     let n = slice.len() as u64;
+                                    let last_rn = slice.last().map_or(0, |r| r.row_number);
                                     total_inserted += n;
                                     if progress_tx
                                         .send(RowImportProgress {
                                             inserted: n,
                                             failed: Vec::new(),
+                                            last_row_number: last_rn,
                                         })
                                         .await
                                         .is_err()
@@ -1205,6 +1207,7 @@ impl DriverAdapter for MySqlDriver {
                                         }
                                         RowErrorPolicy::StopKeep => {
                                             let mut batch_ok = 0u64;
+                                            let mut last_rn = 0u64;
                                             for row in slice {
                                                 let p: Vec<MyValue> =
                                                     row.values.iter().map(to_my).collect();
@@ -1214,6 +1217,7 @@ impl DriverAdapter for MySqlDriver {
                                                 {
                                                     Ok(()) => {
                                                         batch_ok += 1;
+                                                        last_rn = row.row_number;
                                                         total_inserted += 1;
                                                     }
                                                     Err(e) => {
@@ -1222,6 +1226,7 @@ impl DriverAdapter for MySqlDriver {
                                                                 .send(RowImportProgress {
                                                                     inserted: batch_ok,
                                                                     failed: Vec::new(),
+                                                                    last_row_number: last_rn,
                                                                 })
                                                                 .await;
                                                         }
@@ -1242,6 +1247,7 @@ impl DriverAdapter for MySqlDriver {
                                                     .send(RowImportProgress {
                                                         inserted: batch_ok,
                                                         failed: Vec::new(),
+                                                        last_row_number: last_rn,
                                                     })
                                                     .await
                                                     .is_err()
@@ -1252,6 +1258,7 @@ impl DriverAdapter for MySqlDriver {
                                         RowErrorPolicy::Skip => {
                                             let mut batch_ok = 0u64;
                                             let mut failed_rows = Vec::new();
+                                            let last_rn = slice.last().map_or(0, |r| r.row_number);
                                             for row in slice {
                                                 if use_sp {
                                                     conn.query_drop("SAVEPOINT manta_imp_row")
@@ -1300,6 +1307,7 @@ impl DriverAdapter for MySqlDriver {
                                                 .send(RowImportProgress {
                                                     inserted: batch_ok,
                                                     failed: failed_rows,
+                                                    last_row_number: last_rn,
                                                 })
                                                 .await
                                                 .is_err()

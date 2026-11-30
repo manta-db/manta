@@ -299,3 +299,72 @@ async fn e2e_import_blocked_on_readonly() {
     .unwrap_err();
     assert!(err.reason.to_ascii_lowercase().contains("read-only"));
 }
+
+#[tokio::test]
+async fn e2e_skip_past_4000_rows_preserves_original_raw_fields_in_failed_csv() {
+    let dir = TempDir::new().unwrap();
+    let drv = open_sqlite(dir.path()).await;
+    drv.execute_write(
+        "main",
+        "CREATE TABLE big_skip (id INTEGER PRIMARY KEY, label TEXT NOT NULL)",
+    )
+    .await
+    .unwrap();
+
+    let csv_path = dir.path().join("big_skip.csv");
+    {
+        let mut f = std::fs::File::create(&csv_path).unwrap();
+        writeln!(f, "id,label").unwrap();
+        for i in 1..=4_500 {
+            if i == 4_200 {
+                // Duplicate PK=1 well past 3,000 rows so inflight eviction is exercised.
+                writeln!(f, "1,late_dup_sentinel").unwrap();
+            } else {
+                writeln!(f, "{i},ok_{i}").unwrap();
+            }
+        }
+    }
+    let size = std::fs::metadata(&csv_path).unwrap().len();
+    let out = run_data_import(
+        drv.clone(),
+        AccessMode::AutoApprove,
+        "main".into(),
+        DataImportRequest {
+            path: csv_path,
+            file_name: "big_skip.csv".into(),
+            format: DataFormat::Csv,
+            csv_opts: CsvImportOptions::default(),
+            source_columns: vec!["id".into(), "label".into()],
+            create_table_sql: None,
+            target_table: "big_skip".into(),
+            mapped_columns: vec![(0, col("id", "INTEGER")), (1, col("label", "TEXT"))],
+            single_transaction: true,
+            on_error: RowErrorPolicy::Skip,
+        },
+        ImportProgress::new(size),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+    .unwrap();
+
+    let failed_file = match out.kind {
+        ImportSuccessKind::Rows {
+            inserted,
+            failed,
+            failed_file,
+            ..
+        } => {
+            assert_eq!(inserted, 4_499);
+            assert_eq!(failed, 1);
+            failed_file.expect("failed csv")
+        }
+        other => panic!("unexpected: {other:?}"),
+    };
+    let saved = dir.path().join("late_failed.csv");
+    failed_file.save_to(&saved).unwrap();
+    let content = std::fs::read_to_string(&saved).unwrap();
+    assert!(
+        content.contains("late_dup_sentinel"),
+        "expected raw fields preserved after 4000 rows, got:\n{content}"
+    );
+}

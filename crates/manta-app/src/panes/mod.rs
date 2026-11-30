@@ -52,7 +52,9 @@ use manta_app::ui::shortcuts::{
     self, CloseOverlay, ExportData, ImportFile, NewQuery, OpenApprovals, OpenPalette, OpenTable,
     ToggleConnections, ToggleWorktree,
 };
-use manta_app::ui::theme_runtime::{ActiveTheme, palette, save_ui_prefs, set_theme_pref};
+use manta_app::ui::theme_runtime::{
+    ActiveTheme, current_ui_prefs, palette, save_ui_prefs, set_theme_pref,
+};
 use manta_core::agent::{AgentKind, AgentLaunchSpec};
 use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalState};
 use manta_core::connection::{AccessMode, ConnectionConfig, WorktreeKey};
@@ -2728,6 +2730,17 @@ impl Shell {
                 if self.row_menu.as_deref() == Some(id.as_str()) {
                     self.row_menu = None;
                 }
+                // Cancel & drop any per-worktree imports / modals belonging to the deleted connection.
+                for (k, active) in &mut self.imports {
+                    if k.connection_id == id {
+                        active.cancel.store(true, Ordering::Relaxed);
+                        if let Some(abort) = active.abort.take() {
+                            abort.abort();
+                        }
+                    }
+                }
+                self.imports.retain(|k, _| k.connection_id != id);
+                self.import_modal = None;
                 // Again: rejection events that landed after the teardown recreate worktrees.
                 self.state.forget_connection(&id);
                 self.drop_stale_cards();
@@ -2880,7 +2893,7 @@ impl Shell {
             multiple: false,
             prompt: Some(prompt.into()),
         });
-        let csv_defaults = self.ui_prefs.import_csv;
+        let csv_defaults = current_ui_prefs(cx).import_csv;
         let manager = self.services.manager.clone();
         let runtime = self.services.runtime.clone();
 
@@ -3350,6 +3363,11 @@ impl Shell {
                 );
             }
             Err(failure) => {
+                if !failure.rolled_back {
+                    // Partial commit (StopKeep or non-transactional SQL) — refresh UI state.
+                    self.load_objects(key.clone(), cx);
+                    self.refresh_tables_after_import(&key, None, cx);
+                }
                 self.set_import_error(key, failure, Some(retry), cx);
                 return;
             }
@@ -3400,10 +3418,9 @@ impl Shell {
 
     pub(crate) fn cancel_import(&mut self, key: &WorktreeKey, cx: &mut Context<Self>) {
         if let Some(active) = self.imports.get_mut(key) {
+            // Cooperative cancellation: producer sees the flag and closes the stream without
+            // `Finish`, letting the driver cleanly roll back (and drop MySQL new tables).
             active.cancel.store(true, Ordering::Relaxed);
-            if let Some(abort) = active.abort.take() {
-                abort.abort();
-            }
             cx.notify();
         }
     }

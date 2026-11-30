@@ -1142,6 +1142,7 @@ impl DriverAdapter for PostgresDriver {
         let mut exec = self.track(&conn, None).await?;
         let client = conn.client();
 
+        let mut clean_for_pool = false;
         let result: Result<RowImportOutcome> = async {
             if plan.single_transaction {
                 client.batch_execute("BEGIN").await.map_err(pg_err)?;
@@ -1181,6 +1182,7 @@ impl DriverAdapter for PostgresDriver {
                         if plan.single_transaction {
                             client.batch_execute("COMMIT").await.map_err(pg_err)?;
                         }
+                        clean_for_pool = true;
                         return Ok(RowImportOutcome {
                             inserted: total_inserted,
                             failed_count: total_failed,
@@ -1218,11 +1220,13 @@ impl DriverAdapter for PostgresDriver {
                                             .map_err(pg_err)?;
                                     }
                                     let n = slice.len() as u64;
+                                    let last_rn = slice.last().map_or(0, |r| r.row_number);
                                     total_inserted += n;
                                     if progress_tx
                                         .send(RowImportProgress {
                                             inserted: n,
                                             failed: Vec::new(),
+                                            last_row_number: last_rn,
                                         })
                                         .await
                                         .is_err()
@@ -1269,22 +1273,27 @@ impl DriverAdapter for PostgresDriver {
                                                     )
                                                     .await;
                                             }
-                                            if plan.single_transaction {
-                                                let _ = client.batch_execute("ROLLBACK").await;
-                                            }
+                                            let rb_ok = if plan.single_transaction {
+                                                client.batch_execute("ROLLBACK").await.is_ok()
+                                            } else {
+                                                true
+                                            };
+                                            clean_for_pool = rb_ok;
                                             return Ok(RowImportOutcome {
                                                 inserted: 0,
                                                 failed_count: 1,
-                                                rolled_back: true,
+                                                rolled_back: rb_ok && plan.single_transaction,
                                                 fatal_error: Some(fatal),
                                             });
                                         }
                                         RowErrorPolicy::StopKeep => {
                                             let mut batch_ok = 0u64;
+                                            let mut last_rn = 0u64;
                                             for row in slice {
                                                 match pg_exec_one(client, &single_stmt, row).await {
                                                     Ok(()) => {
                                                         batch_ok += 1;
+                                                        last_rn = row.row_number;
                                                         total_inserted += 1;
                                                     }
                                                     Err(e) => {
@@ -1293,9 +1302,11 @@ impl DriverAdapter for PostgresDriver {
                                                                 .send(RowImportProgress {
                                                                     inserted: batch_ok,
                                                                     failed: Vec::new(),
+                                                                    last_row_number: last_rn,
                                                                 })
                                                                 .await;
                                                         }
+                                                        clean_for_pool = !plan.single_transaction;
                                                         return Ok(RowImportOutcome {
                                                             inserted: total_inserted,
                                                             failed_count: total_failed + 1,
@@ -1313,6 +1324,7 @@ impl DriverAdapter for PostgresDriver {
                                                     .send(RowImportProgress {
                                                         inserted: batch_ok,
                                                         failed: Vec::new(),
+                                                        last_row_number: last_rn,
                                                     })
                                                     .await
                                                     .is_err()
@@ -1323,6 +1335,7 @@ impl DriverAdapter for PostgresDriver {
                                         RowErrorPolicy::Skip => {
                                             let mut batch_ok = 0u64;
                                             let mut failed_rows = Vec::new();
+                                            let last_rn = slice.last().map_or(0, |r| r.row_number);
                                             for row in slice {
                                                 if use_sp {
                                                     client
@@ -1363,6 +1376,7 @@ impl DriverAdapter for PostgresDriver {
                                                 .send(RowImportProgress {
                                                     inserted: batch_ok,
                                                     failed: failed_rows,
+                                                    last_row_number: last_rn,
                                                 })
                                                 .await
                                                 .is_err()
@@ -1384,7 +1398,7 @@ impl DriverAdapter for PostgresDriver {
         .await;
 
         exec.finish();
-        if matches!(result, Ok(ref o) if o.fatal_error.is_none() || o.rolled_back) {
+        if clean_for_pool {
             conn.dirty = false;
         }
         result

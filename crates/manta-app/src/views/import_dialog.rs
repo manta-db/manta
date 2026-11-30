@@ -77,11 +77,13 @@ impl ImportDialog {
         });
 
         let subscriptions = vec![
-            cx.subscribe(
+            cx.subscribe_in(
                 &new_table_input,
-                |this: &mut Self, input, ev: &InputEvent, cx| {
+                window,
+                |this: &mut Self, input, ev: &InputEvent, window, cx| {
                     if matches!(ev, InputEvent::Change) {
                         this.model.new_table_name = input.read(cx).value().to_string();
+                        this.sync_prod_input(window, cx);
                         cx.notify();
                     }
                 },
@@ -114,6 +116,15 @@ impl ImportDialog {
 
     pub fn focus_initial(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
+    }
+
+    fn sync_prod_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.prod_confirm.clear();
+        let placeholder = self.model.prod_confirm_target();
+        self.prod_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.set_placeholder(placeholder, window, cx);
+        });
     }
 
     fn rebuild_inferred_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -313,9 +324,10 @@ impl ImportDialog {
                                     .cursor_pointer()
                                     .when(selected, |d| d.bg(rgb(p.selected)))
                                     .hover(|d| d.bg(rgb(p.hover)))
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                         this.model.select_existing_table(val.clone());
                                         this.active_popover = None;
+                                        this.sync_prod_input(window, cx);
                                         cx.notify();
                                     }))
                                     .child(tbl)
@@ -415,9 +427,10 @@ impl ImportDialog {
                             .ghost()
                             .selected(mode == TargetMode::Existing)
                             .disabled(self.model.tables.is_empty())
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.model.target_mode = TargetMode::Existing;
                                 this.active_popover = None;
+                                this.sync_prod_input(window, cx);
                                 cx.notify();
                             })),
                     )
@@ -427,9 +440,10 @@ impl ImportDialog {
                             .small()
                             .ghost()
                             .selected(mode == TargetMode::New)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.model.target_mode = TargetMode::New;
                                 this.active_popover = None;
+                                this.sync_prod_input(window, cx);
                                 cx.notify();
                             })),
                     ),

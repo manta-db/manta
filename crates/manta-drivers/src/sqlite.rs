@@ -727,6 +727,13 @@ fn sql_snippet(sql: &str) -> String {
     out
 }
 
+fn is_interrupted(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::OperationInterrupted
+    )
+}
+
 fn rollback_if_in_tx(conn: &Connection) {
     if !conn.is_autocommit() {
         let _ = conn.execute_batch("ROLLBACK");
@@ -831,11 +838,13 @@ fn sqlite_import_rows(
                                     })?;
                             }
                             let n = slice.len() as u64;
+                            let last_rn = slice.last().map_or(0, |r| r.row_number);
                             total_inserted += n;
                             if progress_tx
                                 .blocking_send(RowImportProgress {
                                     inserted: n,
                                     failed: Vec::new(),
+                                    last_row_number: last_rn,
                                 })
                                 .is_err()
                             {
@@ -844,6 +853,10 @@ fn sqlite_import_rows(
                             }
                         }
                         Err(batch_err) => {
+                            if is_interrupted(&batch_err) {
+                                rollback_if_in_tx(conn);
+                                return Err(MantaError::Cancelled);
+                            }
                             if use_sp {
                                 let _ = conn.execute_batch(
                                     "ROLLBACK TO SAVEPOINT manta_imp_batch; RELEASE SAVEPOINT manta_imp_batch;",
@@ -860,6 +873,10 @@ fn sqlite_import_rows(
                                         for row in slice {
                                             if let Err(e) = exec_sqlite_one(conn, &single_sql, row)
                                             {
+                                                if is_interrupted(&e) {
+                                                    rollback_if_in_tx(conn);
+                                                    return Err(MantaError::Cancelled);
+                                                }
                                                 fatal = FailedRow {
                                                     row_number: row.row_number,
                                                     error: e.to_string(),
@@ -881,18 +898,24 @@ fn sqlite_import_rows(
                                 }
                                 RowErrorPolicy::StopKeep => {
                                     let mut batch_ok = 0u64;
+                                    let mut last_rn = 0u64;
                                     for row in slice {
                                         match exec_sqlite_one(conn, &single_sql, row) {
                                             Ok(()) => {
                                                 batch_ok += 1;
+                                                last_rn = row.row_number;
                                                 total_inserted += 1;
                                             }
                                             Err(e) => {
+                                                if is_interrupted(&e) {
+                                                    return Err(MantaError::Cancelled);
+                                                }
                                                 if batch_ok > 0 {
                                                     let _ = progress_tx.blocking_send(
                                                         RowImportProgress {
                                                             inserted: batch_ok,
                                                             failed: Vec::new(),
+                                                            last_row_number: last_rn,
                                                         },
                                                     );
                                                 }
@@ -913,6 +936,7 @@ fn sqlite_import_rows(
                                             .blocking_send(RowImportProgress {
                                                 inserted: batch_ok,
                                                 failed: Vec::new(),
+                                                last_row_number: last_rn,
                                             })
                                             .is_err()
                                     {
@@ -922,6 +946,7 @@ fn sqlite_import_rows(
                                 RowErrorPolicy::Skip => {
                                     let mut batch_ok = 0u64;
                                     let mut failed_rows = Vec::new();
+                                    let last_rn = slice.last().map_or(0, |r| r.row_number);
                                     for row in slice {
                                         if use_sp
                                             && let Err(e) =
@@ -944,6 +969,10 @@ fn sqlite_import_rows(
                                                 total_inserted += 1;
                                             }
                                             Err(e) => {
+                                                if is_interrupted(&e) {
+                                                    rollback_if_in_tx(conn);
+                                                    return Err(MantaError::Cancelled);
+                                                }
                                                 if use_sp {
                                                     let _ = conn.execute_batch(
                                                         "ROLLBACK TO SAVEPOINT manta_imp_row; RELEASE SAVEPOINT manta_imp_row;",
@@ -961,6 +990,7 @@ fn sqlite_import_rows(
                                         .blocking_send(RowImportProgress {
                                             inserted: batch_ok,
                                             failed: failed_rows,
+                                            last_row_number: last_rn,
                                         })
                                         .is_err()
                                     {
@@ -1033,6 +1063,10 @@ fn sqlite_import_sql(
                         }
                     }
                     Err(e) => {
+                        if is_interrupted(&e) {
+                            rollback_if_in_tx(conn);
+                            return Err(MantaError::Cancelled);
+                        }
                         let failed = FailedStatement {
                             index,
                             line,

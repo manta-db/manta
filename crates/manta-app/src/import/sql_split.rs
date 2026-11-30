@@ -12,28 +12,62 @@ pub struct SqlSplitError {
     pub message: String,
 }
 
-/// Strips leading whitespace and SQL comments (`--`, `#` on MySQL, `/* ... */`) so scope checks
-/// inspect the actual leading command token.
+/// Strips leading whitespace and non-executable SQL comments (`--`, `#` on MySQL, `/* ... */`
+/// with nested tracking on PostgreSQL). Preserves MySQL conditional comments (`/*!...*/`).
 fn strip_leading_comments(engine: EngineKind, mut s: &str) -> &str {
+    let is_mysql = matches!(engine, EngineKind::MySql | EngineKind::MariaDb);
+    let nested_pg = engine == EngineKind::Postgres;
     loop {
         s = s.trim_start();
-        if s.starts_with("--")
-            || (matches!(engine, EngineKind::MySql | EngineKind::MariaDb) && s.starts_with('#'))
-        {
+        if s.starts_with("--") || (is_mysql && s.starts_with('#')) {
             s = match s.find('\n') {
                 Some(i) => &s[i + 1..],
                 None => return "",
             };
         } else if s.starts_with("/*") {
-            // Preserve MySQL conditional comments `/*!...*/`? They still start with `/*`,
-            // which is fine to inspect or skip for leading scope detection.
-            s = match s.find("*/") {
-                Some(i) => &s[i + 2..],
-                None => return "",
-            };
+            // MySQL executable conditional comment `/*!...*/` is executable SQL, NOT a comment!
+            if is_mysql && s.starts_with("/*!") {
+                return s;
+            }
+            let bytes = s.as_bytes();
+            let mut i = 2usize;
+            let mut depth = 1usize;
+            while i + 1 < bytes.len() && depth > 0 {
+                if nested_pg && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth > 0 {
+                return "";
+            }
+            s = &s[i..];
         } else {
             return s;
         }
+    }
+}
+
+/// If `body` is a MySQL conditional comment (`/*!40101 ... */`), unwraps the `/*![digits]` prefix
+/// and trailing `*/` so scope checks inspect the inner executable SQL.
+fn unwrap_mysql_conditional(engine: EngineKind, body: &str) -> &str {
+    if !matches!(engine, EngineKind::MySql | EngineKind::MariaDb) {
+        return body;
+    }
+    let Some(rest) = body.strip_prefix("/*!") else {
+        return body;
+    };
+    let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    let rest = rest.trim_start();
+    if let Some(end) = rest.find("*/") {
+        rest[..end].trim()
+    } else {
+        rest.trim()
     }
 }
 
@@ -44,6 +78,21 @@ fn unquote_ident(tok: &str) -> &str {
         .or_else(|| t.strip_prefix('"').and_then(|x| x.strip_suffix('"')))
         .or_else(|| t.strip_prefix('[').and_then(|x| x.strip_suffix(']')))
         .unwrap_or(t)
+}
+
+/// Extracts the leading keyword (ASCII letters or `\connect`/`\c`) and the remainder of `s`,
+/// supporting forms like `USE\`other_db\`` where no space separates `USE` from the backtick.
+fn split_leading_command(s: &str) -> (&str, &str) {
+    if s.starts_with('\\') {
+        let end = s
+            .find(|c: char| c.is_whitespace())
+            .unwrap_or(s.len());
+        return (&s[..end], s[end..].trim_start());
+    }
+    let end = s
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(s.len());
+    (&s[..end], s[end..].trim_start())
 }
 
 /// Checks whether a single SQL statement attempts to switch databases (`USE <other_db>`,
@@ -57,7 +106,12 @@ pub fn check_statement_scope(
     if body.is_empty() {
         return Ok(());
     }
-    let first_tok = body.split_whitespace().next().unwrap_or("");
+    let body = unwrap_mysql_conditional(engine, body);
+    let body = strip_leading_comments(engine, body);
+    if body.is_empty() {
+        return Ok(());
+    }
+    let (first_tok, rest) = split_leading_command(body);
     let upper = first_tok.to_ascii_uppercase();
 
     if first_tok.eq_ignore_ascii_case("\\c") || first_tok.eq_ignore_ascii_case("\\connect") {
@@ -73,7 +127,6 @@ pub fn check_statement_scope(
     }
 
     if upper == "USE" {
-        let rest = body[first_tok.len()..].trim();
         let db_tok = rest.split_whitespace().next().unwrap_or("");
         let db = unquote_ident(db_tok);
         if db.is_empty() || !db.eq_ignore_ascii_case(target_db) {
@@ -84,8 +137,14 @@ pub fn check_statement_scope(
     }
 
     if upper == "COPY" {
-        let upper_all = body.to_ascii_uppercase();
-        if upper_all.contains(" FROM STDIN") || upper_all.ends_with(" FROM STDIN;") {
+        let tokens: Vec<String> = body
+            .split_whitespace()
+            .map(|t| t.trim_end_matches(';').to_ascii_uppercase())
+            .collect();
+        if tokens
+            .windows(2)
+            .any(|w| w[0] == "FROM" && w[1] == "STDIN")
+        {
             return Err(
                 "PostgreSQL COPY ... FROM stdin dumps are not yet supported; use Backup & Restore / psql or INSERT-based dumps".into(),
             );
@@ -98,7 +157,7 @@ pub fn check_statement_scope(
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LexState {
     Normal,
-    SingleQuote,
+    SingleQuote { escape_backslash: bool },
     DoubleQuote,
     BacktickQuote,
     BlockComment { depth: usize },
@@ -186,17 +245,19 @@ impl<R: BufRead> SqlStatementStream<R> {
             line
         };
 
-        // MySQL `DELIMITER <tok>` directive when outside quotes/comments and buffer is empty/whitespace.
+        // MySQL `DELIMITER <tok>` directive when outside quotes/comments and buffer holds at
+        // most whitespace/comments (e.g. `-- Dumping routines` right before `DELIMITER ;;`).
         if self.state == LexState::Normal
             && matches!(self.engine, EngineKind::MySql | EngineKind::MariaDb)
-            && self.buf.trim().is_empty()
+            && strip_leading_comments(self.engine, &self.buf).is_empty()
         {
             let trimmed = line.trim();
-            if trimmed.len() >= 10
-                && trimmed[..9].eq_ignore_ascii_case("DELIMITER")
-                && trimmed.as_bytes()[9].is_ascii_whitespace()
+            if let Some(prefix) = trimmed.get(..9)
+                && prefix.eq_ignore_ascii_case("DELIMITER")
+                && let Some(rest) = trimmed.get(9..)
+                && rest.starts_with(char::is_whitespace)
             {
-                let new_delim = trimmed[10..].trim();
+                let new_delim = rest.trim();
                 if !new_delim.is_empty() {
                     self.delimiter = new_delim.to_string();
                     self.buf.clear();
@@ -208,7 +269,7 @@ impl<R: BufRead> SqlStatementStream<R> {
         // psql meta-command line (`\connect ...`, `\c ...`) when outside quotes/comments.
         if self.state == LexState::Normal
             && self.engine == EngineKind::Postgres
-            && self.buf.trim().is_empty()
+            && strip_leading_comments(self.engine, &self.buf).is_empty()
         {
             let trimmed = line.trim();
             if trimmed.starts_with("\\c ")
@@ -217,6 +278,7 @@ impl<R: BufRead> SqlStatementStream<R> {
                 || trimmed == "\\connect"
             {
                 self.stmt_start_line = self.current_line;
+                self.buf.clear();
                 self.buf.push_str(trimmed);
                 self.flush_statement();
                 return;
@@ -266,8 +328,14 @@ impl<R: BufRead> SqlStatementStream<R> {
                     }
                     match bytes[i] {
                         b'\'' => {
+                            let pg_e_escape = self.engine == EngineKind::Postgres
+                                && i > 0
+                                && matches!(bytes[i - 1], b'E' | b'e')
+                                && !(i > 1 && is_ident_cont(bytes[i - 2]));
                             self.buf.push('\'');
-                            self.state = LexState::SingleQuote;
+                            self.state = LexState::SingleQuote {
+                                escape_backslash: backslash_escape || pg_e_escape,
+                            };
                             i += 1;
                         }
                         b'"' => {
@@ -287,8 +355,8 @@ impl<R: BufRead> SqlStatementStream<R> {
                         }
                     }
                 }
-                LexState::SingleQuote => {
-                    if backslash_escape && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                LexState::SingleQuote { escape_backslash } => {
+                    if *escape_backslash && bytes[i] == b'\\' && i + 1 < bytes.len() {
                         let c2 = line[i + 1..].chars().next().unwrap();
                         self.buf.push('\\');
                         self.buf.push(c2);
@@ -474,6 +542,61 @@ mod tests {
                 EngineKind::Postgres,
                 "app",
                 "COPY public.users (id) FROM stdin"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn mysql_conditional_comments_are_emitted_and_scope_checked() {
+        let dump = "/*!40014 SET FOREIGN_KEY_CHECKS=0 */;\nINSERT INTO t VALUES (1);\n";
+        let stmts: Vec<SqlChunk> = SqlStatementStream::new(Cursor::new(dump), EngineKind::MySql)
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(stmts.len(), 2, "conditional comment must not be dropped");
+        assert!(stmts[0].sql.contains("FOREIGN_KEY_CHECKS=0"));
+        assert!(
+            check_statement_scope(EngineKind::MySql, "shop", "/*! USE other_db */").is_err(),
+            "conditional USE other_db must be blocked"
+        );
+        assert!(
+            check_statement_scope(EngineKind::MySql, "shop", "/*!40014 SET FOREIGN_KEY_CHECKS=0 */")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn mysql_delimiter_after_comments_and_utf8_lines_never_panic() {
+        let dump = "-- Dumping routines\nDELIMITER ;;\nCREATE PROCEDURE p() BEGIN SELECT 1; END;;\nDELIMITER ;\n-- tiếng Việt có dấu\nSELECT 'tiếng Việt';\n";
+        let stmts: Vec<SqlChunk> = SqlStatementStream::new(Cursor::new(dump), EngineKind::MySql)
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(stmts.len(), 2, "got {stmts:?}");
+        assert!(stmts[0].sql.contains("SELECT 1;"));
+        assert!(stmts[1].sql.contains("tiếng Việt"));
+    }
+
+    #[test]
+    fn postgres_escape_strings_do_not_split_on_escaped_quote() {
+        let sql = "INSERT INTO t VALUES (E'it\\'s; still one', e'also\\'s;ok');\nSELECT 2;\n";
+        let stmts: Vec<SqlChunk> = SqlStatementStream::new(Cursor::new(sql), EngineKind::Postgres)
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(stmts.len(), 2, "got {stmts:?}");
+        assert!(stmts[0].sql.contains("still one"));
+    }
+
+    #[test]
+    fn scope_guard_catches_no_space_use_multiline_copy_and_nested_pg_comments() {
+        assert!(check_statement_scope(EngineKind::MySql, "shop", "USE`other_db`").is_err());
+        assert!(
+            check_statement_scope(EngineKind::Postgres, "app", "COPY t (a)\nFROM\nstdin").is_err()
+        );
+        assert!(
+            check_statement_scope(
+                EngineKind::Postgres,
+                "app",
+                "/* outer /* inner */ still comment */ COPY t FROM stdin"
             )
             .is_err()
         );
