@@ -69,12 +69,14 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<ScanReport, String> {
         let provider = json_str(entry, "provider").unwrap_or_default();
 
         let conf = entry.get("configuration").unwrap_or(&Value::Null);
-        let url_str = json_str(conf, "url").unwrap_or_default();
+        let url_str = json_str(conf, "url").unwrap_or_default().trim();
         let parsed_url = if !url_str.is_empty() {
             parse_connection_url(url_str).ok()
         } else {
             None
         };
+        let is_url_config = json_str(conf, "configurationType")
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("url"));
 
         let engine = map_supported_engine(driver)
             .or_else(|| map_supported_engine(provider))
@@ -102,15 +104,24 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<ScanReport, String> {
         cfg.group = group;
 
         if engine == EngineKind::Sqlite {
-            let raw_path = json_str(conf, "database")
-                .and_then(non_empty_trimmed)
-                .or_else(|| {
-                    parsed_url
-                        .as_ref()
-                        .and_then(|u| u.file_path.clone())
-                        .map(|p| p.strip_prefix("file:").unwrap_or(&p).to_string())
-                })
-                .unwrap_or_default();
+            let url_path = parsed_url
+                .as_ref()
+                .and_then(|u| u.file_path.clone())
+                .map(|p| p.strip_prefix("file:").unwrap_or(&p).to_string());
+            if is_url_config && !url_str.is_empty() && url_path.is_none() {
+                report.skipped.push(SkippedEntry {
+                    name,
+                    reason: "Could not parse connection URL".into(),
+                });
+                continue;
+            }
+            let conf_db = json_str(conf, "database").and_then(non_empty_trimmed);
+            let raw_path = if is_url_config && !url_str.is_empty() {
+                url_path
+            } else {
+                conf_db.or(url_path)
+            }
+            .unwrap_or_default();
             if is_sqlite_memory(&raw_path) {
                 report.skipped.push(SkippedEntry {
                     name,
@@ -129,32 +140,82 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<ScanReport, String> {
             continue;
         }
 
-        let host = json_str(conf, "host")
-            .and_then(non_empty_trimmed)
-            .or_else(|| parsed_url.as_ref().and_then(|u| u.host.clone()));
-        let Some(host) = host else {
-            report.skipped.push(SkippedEntry {
-                name,
-                reason: "Missing server host".into(),
-            });
-            continue;
+        // In DBeaver "URL" mode (`configurationType: "URL"`), DBeaver leaves stale/default
+        // `host` (often `"localhost"`), `port`, and `database` values in `configuration` while
+        // connecting exclusively via `configuration.url`.
+        let use_url_primary = is_url_config && !url_str.is_empty();
+        let url_host = parsed_url
+            .as_ref()
+            .and_then(|u| u.host.as_deref())
+            .and_then(non_empty_trimmed);
+
+        let host = if use_url_primary {
+            let Some(h) = url_host else {
+                report.skipped.push(SkippedEntry {
+                    name,
+                    reason: "Could not parse connection URL".into(),
+                });
+                continue;
+            };
+            h
+        } else {
+            let Some(h) = json_str(conf, "host")
+                .and_then(non_empty_trimmed)
+                .or(url_host)
+            else {
+                report.skipped.push(SkippedEntry {
+                    name,
+                    reason: "Missing server host".into(),
+                });
+                continue;
+            };
+            h
         };
 
         cfg.host = Some(host);
-        cfg.port = json_port(conf, "port")
-            .or_else(|| parsed_url.as_ref().and_then(|u| u.port))
-            .or_else(|| default_port(engine));
-        cfg.username = json_str(conf, "user")
-            .and_then(non_empty_trimmed)
-            .or_else(|| parsed_url.as_ref().and_then(|u| u.username.clone()));
-        cfg.default_database = json_str(conf, "database")
-            .and_then(non_empty_trimmed)
-            .or_else(|| parsed_url.as_ref().and_then(|u| u.database.clone()));
+        cfg.port = if use_url_primary {
+            parsed_url
+                .as_ref()
+                .and_then(|u| u.port)
+                .or_else(|| default_port(engine))
+        } else {
+            json_port(conf, "port")
+                .or_else(|| parsed_url.as_ref().and_then(|u| u.port))
+                .or_else(|| default_port(engine))
+        };
+        cfg.username = if use_url_primary {
+            parsed_url
+                .as_ref()
+                .and_then(|u| u.username.clone())
+                .or_else(|| json_str(conf, "user").and_then(non_empty_trimmed))
+        } else {
+            json_str(conf, "user")
+                .and_then(non_empty_trimmed)
+                .or_else(|| parsed_url.as_ref().and_then(|u| u.username.clone()))
+        };
+        cfg.default_database = if use_url_primary {
+            parsed_url.as_ref().and_then(|u| u.database.clone())
+        } else {
+            json_str(conf, "database")
+                .and_then(non_empty_trimmed)
+                .or_else(|| parsed_url.as_ref().and_then(|u| u.database.clone()))
+        };
 
-        let plaintext_pw = json_str(conf, "password")
-            .filter(|p| !p.is_empty())
-            .map(str::to_string)
-            .or_else(|| parsed_url.as_ref().and_then(|u| u.password.clone()));
+        let plaintext_pw = if use_url_primary {
+            parsed_url
+                .as_ref()
+                .and_then(|u| u.password.clone())
+                .or_else(|| {
+                    json_str(conf, "password")
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_string)
+                })
+        } else {
+            json_str(conf, "password")
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .or_else(|| parsed_url.as_ref().and_then(|u| u.password.clone()))
+        };
 
         let mut tls_enabled = parsed_url.as_ref().is_some_and(|u| u.tls);
         if let Some(handlers) = conf.get("handlers").and_then(Value::as_object) {
@@ -284,5 +345,119 @@ mod tests {
         assert_eq!(sq.config.engine, EngineKind::Sqlite);
         assert_eq!(sq.config.file_path, Some(PathBuf::from("/tmp/cache.db")));
         assert!(!sq.needs_password);
+    }
+
+    #[test]
+    fn url_configuration_type_prefers_url_over_stale_host_port_and_database() {
+        let json = br#"{
+            "connections": {
+                "mysql-url": {
+                    "provider": "mysql",
+                    "driver": "mysql8",
+                    "name": "Remote MySQL URL",
+                    "configuration": {
+                        "host": "localhost",
+                        "port": "3306",
+                        "url": "jdbc:mysql://report:s3cr3t@203.0.113.10:3307/example_db",
+                        "configurationType": "URL",
+                        "type": "dev"
+                    }
+                },
+                "pg-url": {
+                    "provider": "postgresql",
+                    "driver": "postgres-jdbc",
+                    "name": "Staging PG URL",
+                    "configuration": {
+                        "host": "old.rds.internal",
+                        "port": "5433",
+                        "database": "postgres",
+                        "url": "postgres://app:pw@new.rds.internal/ebdb",
+                        "configurationType": "URL",
+                        "type": "staging"
+                    }
+                },
+                "mysql-url-auth-fallback": {
+                    "provider": "mysql",
+                    "driver": "mysql8",
+                    "name": "MySQL URL Auth Fallback",
+                    "configuration": {
+                        "host": "localhost",
+                        "port": "3306",
+                        "user": "auth_user",
+                        "database": "stale_db",
+                        "url": "jdbc:mysql://10.0.0.5:3306/",
+                        "configurationType": "URL"
+                    }
+                },
+                "sq-url": {
+                    "provider": "sqlite",
+                    "driver": "sqlite_jdbc",
+                    "name": "SQLite URL",
+                    "configuration": {
+                        "database": "/stale/old.db",
+                        "url": "jdbc:sqlite:/real/app.db",
+                        "configurationType": "URL"
+                    }
+                },
+                "bad-url": {
+                    "provider": "mysql",
+                    "driver": "mysql8",
+                    "name": "Broken URL Mode",
+                    "configuration": {
+                        "host": "localhost",
+                        "port": "3306",
+                        "url": "jdbc:mysql:loadbalance://a,b/db",
+                        "configurationType": "URL"
+                    }
+                }
+            }
+        }"#;
+
+        let report = parse_bytes(json).unwrap();
+        assert_eq!(report.candidates.len(), 4);
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(report.skipped[0].name, "Broken URL Mode");
+
+        let mysql = report
+            .candidates
+            .iter()
+            .find(|c| c.config.name == "Remote MySQL URL")
+            .unwrap();
+        assert_eq!(mysql.config.host.as_deref(), Some("203.0.113.10"));
+        assert_eq!(mysql.config.port, Some(3307));
+        assert_eq!(mysql.config.username.as_deref(), Some("report"));
+        assert_eq!(mysql.config.default_database.as_deref(), Some("example_db"));
+        assert_eq!(mysql.secrets.password.as_deref(), Some("s3cr3t"));
+        assert!(!mysql.needs_password);
+
+        let pg = report
+            .candidates
+            .iter()
+            .find(|c| c.config.name == "Staging PG URL")
+            .unwrap();
+        assert_eq!(pg.config.host.as_deref(), Some("new.rds.internal"));
+        assert_eq!(pg.config.port, Some(5432));
+        assert_eq!(pg.config.username.as_deref(), Some("app"));
+        assert_eq!(pg.config.default_database.as_deref(), Some("ebdb"));
+        assert_eq!(pg.secrets.password.as_deref(), Some("pw"));
+        assert!(!pg.needs_password);
+
+        let fallback = report
+            .candidates
+            .iter()
+            .find(|c| c.config.name == "MySQL URL Auth Fallback")
+            .unwrap();
+        assert_eq!(fallback.config.host.as_deref(), Some("10.0.0.5"));
+        assert_eq!(fallback.config.port, Some(3306));
+        assert_eq!(fallback.config.username.as_deref(), Some("auth_user"));
+        assert_eq!(fallback.config.default_database, None);
+        assert!(fallback.needs_password);
+
+        let sq = report
+            .candidates
+            .iter()
+            .find(|c| c.config.name == "SQLite URL")
+            .unwrap();
+        assert_eq!(sq.config.file_path, Some(PathBuf::from("/real/app.db")));
     }
 }
