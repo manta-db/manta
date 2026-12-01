@@ -234,3 +234,15 @@ fn delete_failure_keeps_row() {
 fn delete_note_copy() {
     assert_eq!(DELETED_NOTE, "Connection deleted");
 }
+
+#[test]
+fn org_metadata_changes_do_not_trigger_reconnect_or_scope_updates() {
+    let old = cfg();
+    let mut new = old.clone();
+    new.group = Some("Work".into());
+    new.tags = vec!["billing".into()];
+    new.favorite = true;
+    let change = classify_change(&old, &new, false);
+    assert_eq!(change, ConnectionChange::default());
+    assert!(apply_steps(change).is_empty());
+}

@@ -917,3 +917,186 @@ async fn test_missing_directory_errors() {
     assert!(mgr.test(cfg, ResolvedSecrets::default()).await.is_err());
     assert!(!dir.path().join("nope").exists());
 }
+
+mod metadata_and_batch_store {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PanicSecretStore;
+    impl SecretStore for PanicSecretStore {
+        fn get(&self, _key: &str) -> manta_core::Result<Option<String>> {
+            panic!("SecretStore::get must not be called")
+        }
+        fn set(&self, _key: &str, _value: &str) -> manta_core::Result<()> {
+            panic!("SecretStore::set must not be called")
+        }
+        fn delete(&self, _key: &str) -> manta_core::Result<()> {
+            panic!("SecretStore::delete must not be called")
+        }
+    }
+
+    struct FailAfterNSecretStore {
+        inner: InMemorySecretStore,
+        fail_on_set: usize,
+        sets: AtomicUsize,
+    }
+
+    impl FailAfterNSecretStore {
+        fn new(fail_on_set: usize) -> Self {
+            Self {
+                inner: InMemorySecretStore::default(),
+                fail_on_set,
+                sets: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl SecretStore for FailAfterNSecretStore {
+        fn get(&self, key: &str) -> manta_core::Result<Option<String>> {
+            self.inner.get(key)
+        }
+        fn set(&self, key: &str, value: &str) -> manta_core::Result<()> {
+            let n = self.sets.fetch_add(1, Ordering::SeqCst);
+            if n == self.fail_on_set {
+                return Err(manta_core::MantaError::Auth(
+                    "injected secret store failure".into(),
+                ));
+            }
+            self.inner.set(key, value)
+        }
+        fn delete(&self, key: &str) -> manta_core::Result<()> {
+            self.inner.delete(key)
+        }
+    }
+
+    #[test]
+    fn update_metadata_never_touches_secret_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.json");
+        let seed_secrets = Arc::new(InMemorySecretStore::default());
+        let seed_store = ConnectionStore::new(path.clone(), seed_secrets);
+        let mut cfg = ConnectionConfig::new("pg", EngineKind::Postgres, EnvTag::Local);
+        cfg.host = Some("127.0.0.1".into());
+        let saved = seed_store
+            .save(
+                cfg,
+                ResolvedSecrets {
+                    password: Some("s3cr3t".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let store = ConnectionStore::new(path, Arc::new(PanicSecretStore));
+        let updated = store
+            .update_metadata(&saved.id, |c| {
+                c.favorite = true;
+                c.group = Some("Work".into());
+                c.tags = vec!["billing".into()];
+            })
+            .unwrap()
+            .unwrap();
+        assert!(updated.favorite);
+        assert_eq!(updated.group.as_deref(), Some("Work"));
+        assert_eq!(updated.tags, vec!["billing".to_string()]);
+        assert_eq!(updated.secret_ref, saved.secret_ref);
+        assert!(store.update_metadata("missing", |_| {}).unwrap().is_none());
+    }
+
+    #[test]
+    fn save_batch_writes_all_and_rolls_back_only_new_secrets_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.json");
+        let secrets = Arc::new(FailAfterNSecretStore::new(2)); // 0=seed, 1=item1 ok, 2=item2 fails
+        let store = ConnectionStore::new(path.clone(), secrets.clone());
+
+        let mut existing = ConnectionConfig::new("existing", EngineKind::Postgres, EnvTag::Local);
+        existing.host = Some("db0".into());
+        let existing = store
+            .save(
+                existing,
+                ResolvedSecrets {
+                    password: Some("keep-me".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let existing_ref = existing.secret_ref.clone().unwrap();
+
+        // Batch overwrites existing + adds a second item that fails secret write.
+        let mut replacement = existing.clone();
+        replacement.name = "replaced".into();
+        let mut second = ConnectionConfig::new("second", EngineKind::Postgres, EnvTag::Prod);
+        second.host = Some("db2".into());
+        let err = store.save_batch(vec![
+            (
+                replacement,
+                ResolvedSecrets {
+                    password: Some("new-pw".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                second,
+                ResolvedSecrets {
+                    password: Some("pw2".into()),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        assert!(err.is_err());
+
+        // Pre-existing config and its secret must remain completely intact!
+        let list = store.list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "existing");
+        assert_eq!(list[0].secret_ref.as_deref(), Some(existing_ref.as_str()));
+        assert_eq!(
+            store.resolve_secrets(&existing.id).unwrap().password.as_deref(),
+            Some("keep-me")
+        );
+
+        // Now a successful batch with empty + non-empty secrets.
+        let ok_secrets = Arc::new(InMemorySecretStore::default());
+        let ok_store = ConnectionStore::new(dir.path().join("batch.json"), ok_secrets);
+        let mut c1 = ConnectionConfig::new("no-pw", EngineKind::Postgres, EnvTag::Local);
+        c1.host = Some("h1".into());
+        let mut c2 = ConnectionConfig::new("with-pw", EngineKind::Postgres, EnvTag::Staging);
+        c2.host = Some("h2".into());
+        let saved = ok_store
+            .save_batch(vec![
+                (c1, ResolvedSecrets::default()),
+                (
+                    c2,
+                    ResolvedSecrets {
+                        password: Some("secret-2".into()),
+                        ..Default::default()
+                    },
+                ),
+            ])
+            .unwrap();
+        assert_eq!(saved.len(), 2);
+        assert!(saved[0].secret_ref.is_none());
+        assert!(saved[1].secret_ref.is_some());
+        assert_eq!(
+            ok_store.resolve_secrets(&saved[1].id).unwrap().password.as_deref(),
+            Some("secret-2")
+        );
+    }
+
+    #[test]
+    fn save_batch_skips_keyring_when_all_secrets_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConnectionStore::new(
+            dir.path().join("empty-secrets.json"),
+            Arc::new(PanicSecretStore),
+        );
+        let mut c = ConnectionConfig::new("sq", EngineKind::Sqlite, EnvTag::Local);
+        c.file_path = Some(dir.path().join("a.db"));
+        let saved = store
+            .save_batch(vec![(c, ResolvedSecrets::default())])
+            .unwrap();
+        assert_eq!(saved.len(), 1);
+        assert!(store.save_batch(Vec::new()).unwrap().is_empty());
+    }
+}

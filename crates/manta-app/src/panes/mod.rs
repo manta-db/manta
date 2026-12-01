@@ -22,6 +22,7 @@ use manta_app::connection_edit::{
     ApplyStep, ConnectionChange, DELETED_NOTE, DeleteImpact, DeleteOutcome, apply_steps,
     classify_change, delete_outcome,
 };
+use manta_app::connection_org::ConnectionFilter;
 use manta_app::explorer::{LoadError, Loadable, SchemaGroup, group_objects, shows_schema_level};
 use manta_app::form::{StoredSecrets, engine_label};
 use manta_app::grid::object_ref;
@@ -77,6 +78,9 @@ use crate::views::approval_drawer::{ApprovalCard, CardMeta, DismissCard};
 use crate::views::command_palette::{self, PaletteState};
 use crate::views::confirm_dialog::{self, CloseExportConfirm, DeleteConfirm, TableOpConfirm};
 use crate::views::connection_form::{ConnectionFormView, FormEvent, FormServices};
+use crate::views::connection_import_dialog::{
+    ConnectionImportEvent, ImportConnectionsDialog, ImportTab,
+};
 use crate::views::import_dialog::{ImportDialog, ImportDialogEvent};
 use crate::views::import_sql_dialog::{ImportSqlDialog, ImportSqlDialogEvent};
 use crate::views::import_status::{FailedArtifact, ImportRetry, ImportWorktreeState};
@@ -118,10 +122,26 @@ struct ActiveImport {
     _hide: Option<Task<()>>,
 }
 
+/// Identifies which rendered instance of a connection row owns an open `⋯` popover
+/// (a favorited connection appears in both Favorites and its group).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RowMenuKey {
+    pub in_favorites: bool,
+    pub id: String,
+}
+
 pub struct Shell {
     state: WorkspaceState,
     /// Saved connections, read from the store off the UI thread.
     connections: Loadable<Vec<ConnectionConfig>>,
+    /// Sidebar search input for filtering saved connections.
+    pub(crate) conn_filter: Entity<InputState>,
+    /// Show only favorited connections in the sidebar.
+    pub(crate) conn_filter_favorites: bool,
+    /// Active sidebar tag filter (set by clicking a tag pill on a connection row).
+    pub(crate) conn_filter_tag: Option<String>,
+    /// Connection IDs whose favorite toggle is currently writing to disk.
+    favorite_in_flight: HashSet<String>,
     /// Databases (worktrees) per connection id, loaded when the connection is selected.
     databases: HashMap<String, Loadable<Vec<String>>>,
     /// Object tree per database, loaded when the database is selected.
@@ -134,8 +154,12 @@ pub struct Shell {
     form: Option<(Entity<ConnectionFormView>, Subscription)>,
     /// Where keyboard focus goes back to when the connection dialog closes.
     form_restore_focus: Option<FocusHandle>,
-    /// Connection id whose row menu (Edit…, Delete…) is open.
-    row_menu: Option<String>,
+    /// Active Import & Detect Connections modal, when open.
+    connection_import_dialog: Option<(Entity<ImportConnectionsDialog>, Subscription)>,
+    /// Where keyboard focus returns when `connection_import_dialog` closes.
+    connection_import_restore_focus: Option<FocusHandle>,
+    /// Connection row whose menu (Favorite, Edit…, Delete…) is open.
+    row_menu: Option<RowMenuKey>,
     /// The open "delete connection" confirm dialog.
     delete_confirm: Option<DeleteConfirm>,
     /// The open "close tab while exporting" confirm dialog.
@@ -215,6 +239,11 @@ impl Shell {
     ) -> Self {
         let plus_menu = PlusMenuState::new(window, cx);
         let palette = PaletteState::new(window, cx);
+        let conn_filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter…")
+                .clean_on_escape()
+        });
         let focus = cx.focus_handle();
         let queries_path = services.data_dir.join("queries.json");
         let mut queries = QueryLibrary::load(&queries_path, now_ms());
@@ -249,9 +278,18 @@ impl Shell {
                     cx.notify();
                 }
             }),
+            cx.subscribe(&conn_filter, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
             // A closed tab or another worktree's hidden terminal leaves nothing focused. An
             // open confirm dialog keeps the focus.
             cx.on_focus_lost(window, |shell, window, cx| {
+                if let Some((dialog, _)) = &shell.connection_import_dialog {
+                    dialog.update(cx, |d, cx| d.focus_initial(window, cx));
+                    return;
+                }
                 if let Some((dialog, _)) = &shell.mcp_dialog {
                     dialog.update(cx, |d, cx| d.focus_initial(window, cx));
                     return;
@@ -285,12 +323,18 @@ impl Shell {
         let mut shell = Self {
             state: WorkspaceState::default(),
             connections: Loadable::Loading,
+            conn_filter,
+            conn_filter_favorites: false,
+            conn_filter_tag: None,
+            favorite_in_flight: HashSet::new(),
             databases: HashMap::new(),
             objects: HashMap::new(),
             completion_schemas: HashMap::new(),
             collapsed: HashSet::new(),
             form: None,
             form_restore_focus: None,
+            connection_import_dialog: None,
+            connection_import_restore_focus: None,
             row_menu: None,
             delete_confirm: None,
             close_export_confirm: None,
@@ -1856,6 +1900,12 @@ impl Shell {
             AppAction::Export => self.export_active(window, cx),
             AppAction::Import => self.import_active(window, cx),
             AppAction::OpenMcpServer => self.open_mcp_dialog(window, cx),
+            AppAction::ImportConnections => {
+                self.open_import_connections_dialog(ImportTab::Client, window, cx)
+            }
+            AppAction::DetectProjectConnections => {
+                self.open_import_connections_dialog(ImportTab::Project, window, cx)
+            }
         }
         cx.notify();
     }
@@ -1898,6 +1948,16 @@ impl Shell {
             }
         }
         items.push(action("New Connection…", None, AppAction::NewConnection));
+        items.push(action(
+            "Import Connections from Client…",
+            None,
+            AppAction::ImportConnections,
+        ));
+        items.push(action(
+            "Detect Connections from Project Folder…",
+            None,
+            AppAction::DetectProjectConnections,
+        ));
         if active.is_some() {
             for provider in self
                 .services
@@ -2101,7 +2161,9 @@ impl Shell {
 
     /// Esc outside the palette: closes the "+" menu; otherwise lets the key go on.
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mcp_dialog.is_some() {
+        if self.connection_import_dialog.is_some() {
+            self.close_import_connections_dialog(window, cx);
+        } else if self.mcp_dialog.is_some() {
             self.close_mcp_dialog(window, cx);
         } else if self.palette.open {
             self.close_palette(window, cx);
@@ -2136,7 +2198,7 @@ impl Shell {
     }
 
     fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.form.is_some() {
+        if self.form.is_some() || self.connection_import_dialog.is_some() {
             return;
         }
         let services = self.form_services();
@@ -2153,7 +2215,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.form.is_some() {
+        if self.form.is_some() || self.connection_import_dialog.is_some() {
             return;
         }
         let store = self.services.store.clone();
@@ -2265,12 +2327,178 @@ impl Shell {
         cx.notify();
     }
 
-    /// Opens (`open`) or closes the menu of connection row `id`. Closing only affects that
+    /// Current sidebar connection filter snapshot.
+    pub(crate) fn connection_filter(&self, cx: &App) -> ConnectionFilter {
+        ConnectionFilter {
+            query: self.conn_filter.read(cx).value().to_string(),
+            favorites_only: self.conn_filter_favorites,
+            tag: self.conn_filter_tag.clone(),
+        }
+    }
+
+    pub(crate) fn toggle_favorites_filter(&mut self, cx: &mut Context<Self>) {
+        self.conn_filter_favorites = !self.conn_filter_favorites;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_tag_filter(&mut self, tag: String, cx: &mut Context<Self>) {
+        if self
+            .conn_filter_tag
+            .as_deref()
+            .is_some_and(|cur| cur.eq_ignore_ascii_case(&tag))
+        {
+            self.conn_filter_tag = None;
+        } else {
+            self.conn_filter_tag = Some(tag);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn clear_connection_filters(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.conn_filter
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.conn_filter_favorites = false;
+        self.conn_filter_tag = None;
+        cx.notify();
+    }
+
+    pub(crate) fn is_connection_group_collapsed(&self, key: &str) -> bool {
+        self.ui_prefs
+            .collapsed_connection_groups
+            .iter()
+            .any(|k| k == key)
+    }
+
+    pub(crate) fn toggle_connection_group(&mut self, key: String, cx: &mut Context<Self>) {
+        if let Some(pos) = self
+            .ui_prefs
+            .collapsed_connection_groups
+            .iter()
+            .position(|k| k == &key)
+        {
+            self.ui_prefs.collapsed_connection_groups.remove(pos);
+        } else {
+            self.ui_prefs.collapsed_connection_groups.push(key);
+        }
+        let next = self.ui_prefs.collapsed_connection_groups.clone();
+        save_ui_prefs(cx, |prefs| prefs.collapsed_connection_groups = next);
+        cx.notify();
+    }
+
+    /// Toggles the `favorite` flag on connection `id` without touching the OS keyring.
+    pub(crate) fn toggle_favorite(&mut self, id: String, cx: &mut Context<Self>) {
+        if !self.favorite_in_flight.insert(id.clone()) {
+            return;
+        }
+        let store = self.services.store.clone();
+        let target_id = id.clone();
+        let job = self.services.runtime.spawn_blocking(move || {
+            store.update_metadata(&target_id, |cfg| {
+                cfg.favorite = !cfg.favorite;
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = job.await;
+            this.update(cx, |shell, cx| {
+                shell.favorite_in_flight.remove(&id);
+                if let Ok(Ok(Some(updated))) = outcome
+                    && let Loadable::Ready(list) = &mut shell.connections
+                    && let Some(slot) = list.iter_mut().find(|c| c.id == updated.id)
+                {
+                    *slot = updated;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Opens the unified Import & Detect Connections modal on `tab`.
+    pub(crate) fn open_import_connections_dialog(
+        &mut self,
+        tab: ImportTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connection_import_dialog.is_some()
+            || self.mcp_dialog.is_some()
+            || self.form.is_some()
+            || self.delete_confirm.is_some()
+            || self.close_export_confirm.is_some()
+            || self.table_confirm.is_some()
+            || self.import_modal.is_some()
+        {
+            return;
+        }
+        if self.palette.open {
+            self.close_palette(window, cx);
+        }
+        if self.plus_menu.open {
+            self.set_plus_menu_open(self.plus_menu.group, false, window, cx);
+        }
+        self.row_menu = None;
+        let existing = match &self.connections {
+            Loadable::Ready(list) => list.clone(),
+            _ => Vec::new(),
+        };
+        let store = self.services.store.clone();
+        let runtime = self.services.runtime.clone();
+        let dialog = cx.new(|cx| {
+            ImportConnectionsDialog::new(tab, existing, store, runtime, window, cx)
+        });
+        let sub = cx.subscribe_in(
+            &dialog,
+            window,
+            |shell, _, event: &ConnectionImportEvent, window, cx| match event {
+                ConnectionImportEvent::Imported(saved) => {
+                    shell.close_import_connections_dialog(window, cx);
+                    let first_id = saved.first().map(|c| c.id.clone());
+                    if let Loadable::Ready(list) = &mut shell.connections {
+                        for cfg in saved {
+                            match list.iter_mut().find(|c| c.id == cfg.id) {
+                                Some(slot) => *slot = cfg.clone(),
+                                None => list.push(cfg.clone()),
+                            }
+                        }
+                    }
+                    if let Some(id) = first_id {
+                        shell.select_connection(id, cx);
+                    }
+                    shell.reload_connections(cx);
+                }
+                ConnectionImportEvent::Cancelled => {
+                    shell.close_import_connections_dialog(window, cx);
+                }
+            },
+        );
+        self.connection_import_restore_focus = window.focused(cx);
+        dialog.update(cx, |d, cx| d.focus_initial(window, cx));
+        self.connection_import_dialog = Some((dialog, sub));
+        cx.notify();
+    }
+
+    fn close_import_connections_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connection_import_dialog.take().is_some() {
+            let restore = self
+                .connection_import_restore_focus
+                .take()
+                .unwrap_or_else(|| self.focus.clone());
+            restore.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Opens (`open`) or closes the menu of a rendered connection row. Closing only affects that
     /// row's menu, so another row's menu opened meanwhile stays open.
-    pub(crate) fn set_row_menu(&mut self, id: String, open: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_row_menu(&mut self, key: RowMenuKey, open: bool, cx: &mut Context<Self>) {
         if open {
-            self.row_menu = Some(id);
-        } else if self.row_menu.as_deref() == Some(id.as_str()) {
+            self.row_menu = Some(key);
+        } else if self.row_menu.as_ref() == Some(&key) {
             self.row_menu = None;
         }
         cx.notify();
@@ -2286,6 +2514,7 @@ impl Shell {
     ) {
         if self.delete_confirm.is_some()
             || self.table_confirm.is_some()
+            || self.connection_import_dialog.is_some()
             || self.edit_saving(&id, cx)
         {
             return;
@@ -2364,6 +2593,7 @@ impl Shell {
         if self.delete_confirm.is_some()
             || self.close_export_confirm.is_some()
             || self.table_confirm.is_some()
+            || self.connection_import_dialog.is_some()
             || self.is_read_only(&key)
         {
             return;
@@ -2774,7 +3004,7 @@ impl Shell {
                     self.saved_delete = None;
                 }
                 self.collapsed.retain(|key| key.connection_id != id);
-                if self.row_menu.as_deref() == Some(id.as_str()) {
+                if self.row_menu.as_ref().is_some_and(|k| k.id == id) {
                     self.row_menu = None;
                 }
                 // Cancel & drop any per-worktree imports / modals belonging to the deleted connection.
@@ -3597,6 +3827,7 @@ impl Shell {
 
     pub(crate) fn open_mcp_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.mcp_dialog.is_some()
+            || self.connection_import_dialog.is_some()
             || self.form.is_some()
             || self.delete_confirm.is_some()
             || self.close_export_confirm.is_some()
@@ -3918,6 +4149,9 @@ impl Render for Shell {
                 ImportModal::Sql { view, .. } => d.child(view.clone()),
             })
             .when_some(self.mcp_dialog.as_ref(), |d, (dialog, _)| {
+                d.child(dialog.clone())
+            })
+            .when_some(self.connection_import_dialog.as_ref(), |d, (dialog, _)| {
                 d.child(dialog.clone())
             })
     }

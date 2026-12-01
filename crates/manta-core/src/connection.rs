@@ -109,6 +109,64 @@ pub struct ConnectionConfig {
     pub ssh: Option<SshConfig>,
     pub project_repo_path: Option<PathBuf>,
     pub access_mode: AccessMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub favorite: bool,
+}
+
+/// Maximum number of tags stored on a single connection.
+pub const MAX_CONNECTION_TAGS: usize = 16;
+/// Maximum length (in Unicode scalar values) of a single tag.
+pub const MAX_TAG_CHARS: usize = 48;
+
+/// Trims a connection group name; empty or whitespace-only strings become `None`.
+pub fn normalize_group(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Normalizes a sequence of raw tag strings: splits embedded commas, trims whitespace,
+/// truncates to [`MAX_TAG_CHARS`] Unicode scalar values, re-trims, drops empties,
+/// deduplicates case-insensitively (preserving first-seen casing and order), and caps at
+/// [`MAX_CONNECTION_TAGS`].
+pub fn normalize_tags<I, S>(raw: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for item in raw {
+        for piece in item.as_ref().split(',') {
+            let trimmed = piece.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let truncated: String = trimmed.chars().take(MAX_TAG_CHARS).collect();
+            let clean = truncated.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            let lower = clean.to_lowercase();
+            if seen.iter().any(|s| s == &lower) {
+                continue;
+            }
+            seen.push(lower);
+            out.push(clean.to_string());
+            if out.len() >= MAX_CONNECTION_TAGS {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+/// Parses a comma-separated list of tags using [`normalize_tags`].
+pub fn parse_tags_csv(input: &str) -> Vec<String> {
+    normalize_tags(input.split(','))
 }
 
 impl ConnectionConfig {
@@ -129,6 +187,9 @@ impl ConnectionConfig {
             ssh: None,
             project_repo_path: None,
             access_mode: AccessMode::ApprovalRequired,
+            group: None,
+            tags: Vec::new(),
+            favorite: false,
         }
     }
 
@@ -226,5 +287,61 @@ mod tests {
         for engine in engines {
             assert!(!engine.short_badge().is_empty());
         }
+    }
+
+    #[test]
+    fn connection_config_deserializes_legacy_json_without_org_fields() {
+        let legacy = r#"{
+            "id": "c1",
+            "name": "Local PG",
+            "engine": "Postgres",
+            "env_tag": "Local",
+            "host": "127.0.0.1",
+            "port": 5432,
+            "username": "postgres",
+            "default_database": "app",
+            "file_path": null,
+            "secret_ref": null,
+            "tls": {
+                "enabled": false,
+                "ca_cert_path": null,
+                "client_cert_path": null,
+                "client_key_secret_ref": null,
+                "danger_accept_invalid_certs": false
+            },
+            "ssh": null,
+            "project_repo_path": null,
+            "access_mode": "ApprovalRequired"
+        }"#;
+        let cfg: ConnectionConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(cfg.group, None);
+        assert!(cfg.tags.is_empty());
+        assert!(!cfg.favorite);
+        let serialized = serde_json::to_string(&cfg).unwrap();
+        assert!(!serialized.contains("\"group\""));
+        assert!(!serialized.contains("\"tags\""));
+        assert!(!serialized.contains("\"favorite\""));
+    }
+
+    #[test]
+    fn normalize_group_trims_and_drops_empty() {
+        assert_eq!(normalize_group("  "), None);
+        assert_eq!(normalize_group("  Payments  "), Some("Payments".into()));
+    }
+
+    #[test]
+    fn normalize_tags_splits_commas_truncates_utf8_and_dedups_case_insensitively() {
+        let long_utf8 = format!("{}   extra", "é".repeat(50));
+        let tags = parse_tags_csv(&format!(
+            " Billing , prod, billing, , PROD, {long_utf8}, {}",
+            "é".repeat(48)
+        ));
+        assert_eq!(tags.len(), 3);
+        assert_eq!(tags[0], "Billing");
+        assert_eq!(tags[1], "prod");
+        assert_eq!(tags[2], "é".repeat(48));
+
+        let many = normalize_tags((0..25).map(|i| format!("t{i}")));
+        assert_eq!(many.len(), MAX_CONNECTION_TAGS);
     }
 }

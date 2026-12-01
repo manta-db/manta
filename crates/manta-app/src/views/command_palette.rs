@@ -109,6 +109,8 @@ fn item_icon(item: &PaletteItem) -> IconName {
             AppAction::Export => IconName::Download,
             AppAction::Import => IconName::Upload,
             AppAction::OpenMcpServer => IconName::Plug,
+            AppAction::ImportConnections => IconName::Import,
+            AppAction::DetectProjectConnections => IconName::FolderSearch,
         },
         (PaletteKind::Connection, _) => IconName::Server,
         (PaletteKind::Database, _) => IconName::Database,

@@ -43,6 +43,8 @@ pub struct UiPrefs {
     pub import_save_dir: Option<PathBuf>,
     /// Built-in MCP Server preferences (enabled state and excluded connection IDs).
     pub mcp: McpSettings,
+    /// Collapsed section keys in the Connections sidebar (`"__favorites__"`, `"__ungrouped__"`, `"group:<name>"`).
+    pub collapsed_connection_groups: Vec<String>,
 }
 
 impl Default for UiPrefs {
@@ -59,6 +61,7 @@ impl Default for UiPrefs {
             import_csv: CsvImportDefaults::default(),
             import_save_dir: None,
             mcp: McpSettings::default(),
+            collapsed_connection_groups: Vec::new(),
         }
     }
 }
@@ -154,6 +157,19 @@ impl UiPrefs {
                     .filter_map(|v| v.as_str().map(str::to_string))
                     .collect();
             }
+        }
+        if let Some(arr) = value
+            .get("collapsed_connection_groups")
+            .and_then(|v| v.as_array())
+        {
+            let mut dedup = Vec::new();
+            for item in arr.iter().filter_map(|v| v.as_str()) {
+                let clean = item.trim();
+                if !clean.is_empty() && !dedup.iter().any(|s| s == clean) {
+                    dedup.push(clean.to_string());
+                }
+            }
+            prefs.collapsed_connection_groups = dedup;
         }
         prefs
     }
@@ -373,5 +389,33 @@ mod tests {
         let got = UiPrefs::load(&p);
         assert_eq!(got.theme, ThemePref::Dark);
         assert_eq!(got.export_dir, None);
+    }
+
+    #[test]
+    fn collapsed_connection_groups_round_trip_and_tolerant_load() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("ui.json");
+        let prefs = UiPrefs {
+            collapsed_connection_groups: vec!["__favorites__".into(), "group:Work".into()],
+            ..UiPrefs::default()
+        };
+        prefs.save(&p).unwrap();
+        assert_eq!(
+            UiPrefs::load(&p).collapsed_connection_groups,
+            vec!["__favorites__".to_string(), "group:Work".to_string()]
+        );
+
+        let tolerant = load_text(
+            r#"{"collapsed_connection_groups": ["  group:Work  ", "", 42, "group:Work", "__ungrouped__"]}"#,
+        );
+        assert_eq!(
+            tolerant.collapsed_connection_groups,
+            vec!["group:Work".to_string(), "__ungrouped__".to_string()]
+        );
+        assert!(
+            load_text(r#"{"collapsed_connection_groups": "invalid"}"#)
+                .collapsed_connection_groups
+                .is_empty()
+        );
     }
 }

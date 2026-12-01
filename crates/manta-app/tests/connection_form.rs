@@ -326,4 +326,33 @@ mod edit_mode {
             .unwrap_err();
         assert_eq!(errs[0].field, manta_app::form::Field::TlsClientKey);
     }
+
+    #[test]
+    fn org_fields_round_trip_for_server_and_sqlite() {
+        let mut server = ConnectionForm::new(EngineKind::Postgres);
+        server.name = "Billing".into();
+        server.host = "127.0.0.1".into();
+        server.group = "  Payments  ".into();
+        server.tags = "core, billing, CORE".into();
+        server.favorite = true;
+        let (cfg, _) = server.to_config_and_secrets().unwrap();
+        assert_eq!(cfg.group.as_deref(), Some("Payments"));
+        assert_eq!(cfg.tags, vec!["core".to_string(), "billing".to_string()]);
+        assert!(cfg.favorite);
+        let back_form = ConnectionForm::from_config(&cfg);
+        assert_eq!(back_form.group, "Payments");
+        assert_eq!(back_form.tags, "core, billing");
+        assert!(back_form.favorite);
+
+        let mut sqlite = ConnectionForm::new(EngineKind::Sqlite);
+        sqlite.name = "Local App".into();
+        sqlite.file_path = "/tmp/app.db".into();
+        sqlite.group = "Local".into();
+        sqlite.tags = "dev, scratch".into();
+        sqlite.favorite = true;
+        let (sq_cfg, _) = sqlite.to_config_and_secrets().unwrap();
+        assert_eq!(sq_cfg.group.as_deref(), Some("Local"));
+        assert_eq!(sq_cfg.tags, vec!["dev".to_string(), "scratch".to_string()]);
+        assert!(sq_cfg.favorite);
+    }
 }

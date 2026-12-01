@@ -297,6 +297,101 @@ impl ConnectionStore {
         self.save(cfg, secrets)
     }
 
+    /// Updates connection metadata in place without touching the [`SecretStore`].
+    ///
+    /// Returns `Ok(None)` when `id` is not found.
+    pub fn update_metadata(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&mut ConnectionConfig),
+    ) -> Result<Option<ConnectionConfig>> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = self.list()?;
+        let Some(slot) = all.iter_mut().find(|c| c.id == id) else {
+            return Ok(None);
+        };
+        edit(slot);
+        let updated = slot.clone();
+        self.write_all(&all)?;
+        Ok(Some(updated))
+    }
+
+    /// Saves a batch of connections atomically into `connections.json` under a single lock.
+    ///
+    /// Loads the existing config list before touching the [`SecretStore`], writes fresh
+    /// secret keys only for connections with non-empty applicable secrets, rolls back only
+    /// newly created secret keys on failure (never deleting pre-existing secrets), and
+    /// cleans up replaced secret keys only after `connections.json` is durably written.
+    pub fn save_batch(
+        &self,
+        items: Vec<(ConnectionConfig, ResolvedSecrets)>,
+    ) -> Result<Vec<ConnectionConfig>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = self.list()?;
+        let mut newly_written_refs: Vec<String> = Vec::new();
+        let mut old_refs_to_cleanup: Vec<String> = Vec::new();
+        let mut saved: Vec<ConnectionConfig> = Vec::with_capacity(items.len());
+
+        let rollback = |refs: &[String]| {
+            for key in refs {
+                let _ = self.secrets.delete(key);
+            }
+        };
+
+        for (mut cfg, raw_secrets) in items {
+            let secrets = applicable_secrets(&cfg, raw_secrets);
+            if let Some(existing_ref) = all
+                .iter()
+                .find(|c| c.id == cfg.id)
+                .and_then(|c| c.secret_ref.clone())
+            {
+                old_refs_to_cleanup.push(existing_ref);
+            }
+            if let Some(incoming_ref) = cfg.secret_ref.take() {
+                old_refs_to_cleanup.push(incoming_ref);
+            }
+
+            if !is_empty(&secrets) {
+                let new_ref = uuid::Uuid::new_v4().to_string();
+                let blob = match serde_json::to_string(&SecretBlob::from(secrets)) {
+                    Ok(blob) => blob,
+                    Err(e) => {
+                        rollback(&newly_written_refs);
+                        return Err(MantaError::Auth(format!("encode secrets: {e}")));
+                    }
+                };
+                if let Err(e) = self.secrets.set(&new_ref, &blob) {
+                    rollback(&newly_written_refs);
+                    return Err(e);
+                }
+                newly_written_refs.push(new_ref.clone());
+                cfg.secret_ref = Some(new_ref);
+            }
+
+            match all.iter_mut().find(|c| c.id == cfg.id) {
+                Some(slot) => *slot = cfg.clone(),
+                None => all.push(cfg.clone()),
+            }
+            saved.push(cfg);
+        }
+
+        if let Err(e) = self.write_all(&all) {
+            rollback(&newly_written_refs);
+            return Err(e);
+        }
+
+        for old_ref in old_refs_to_cleanup {
+            let still_used = all.iter().any(|c| c.secret_ref.as_deref() == Some(&old_ref));
+            if !still_used {
+                let _ = self.secrets.delete(&old_ref);
+            }
+        }
+        Ok(saved)
+    }
+
     /// Removes a connection and its stored secrets. Unknown ids are a no-op. The secrets go
     /// first: if the secret store fails, the connection stays listed and a retry works; if
     /// the config write then fails, the connection stays without secrets and a retry still

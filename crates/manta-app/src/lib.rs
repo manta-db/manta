@@ -3,6 +3,8 @@
 pub mod agent;
 pub mod connection_dialog;
 pub mod connection_edit;
+pub mod connection_import;
+pub mod connection_org;
 pub mod connection_url;
 pub mod explain;
 pub mod explorer;
@@ -15,6 +17,7 @@ pub mod history;
 pub mod import;
 pub mod mcp;
 pub mod plus_menu;
+pub mod project_detect;
 pub mod query;
 pub mod query_library;
 pub mod query_params;

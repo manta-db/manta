@@ -5,6 +5,7 @@ pub mod approval_drawer;
 pub mod command_palette;
 pub mod confirm_dialog;
 pub mod connection_form;
+pub mod connection_import_dialog;
 pub mod data_grid;
 pub mod engine_picker;
 pub mod export_controller;

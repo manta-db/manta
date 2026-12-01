@@ -156,6 +156,8 @@ struct Inputs {
     tls_client_key: Entity<InputState>,
     /// Typed fallback for the repo picker (the GTK picker hides dot-directories).
     repo_path: Entity<InputState>,
+    group: Entity<InputState>,
+    tags: Entity<InputState>,
 }
 
 /// What the dialog saves and tests through.
@@ -168,7 +170,7 @@ pub struct FormServices {
 
 impl Inputs {
     /// Every input of the form.
-    fn all(&self) -> [Entity<InputState>; 18] {
+    fn all(&self) -> [Entity<InputState>; 20] {
         [
             self.name.clone(),
             self.host.clone(),
@@ -188,6 +190,8 @@ impl Inputs {
             self.tls_client_cert.clone(),
             self.tls_client_key.clone(),
             self.repo_path.clone(),
+            self.group.clone(),
+            self.tags.clone(),
         ]
     }
 }
@@ -354,6 +358,14 @@ impl ConnectionFormView {
             ),
             tls_client_key,
             repo_path: text_input(window, cx, "/path/to/project (optional)", false, &repo),
+            group: text_input(window, cx, "e.g. Work, Client A", false, &model.group),
+            tags: text_input(
+                window,
+                cx,
+                "comma-separated, e.g. billing, replica",
+                false,
+                &model.tags,
+            ),
         };
         let search = text_input(window, cx, "Search engines…", false, "");
         let search_sub = cx.subscribe_in(&search, window, |this, search, event, _, cx| {
@@ -706,6 +718,8 @@ impl ConnectionFormView {
         form.tls_client_key_path = v(&i.tls_client_key);
         let repo = v(&i.repo_path);
         form.project_repo_path = (!repo.trim().is_empty()).then(|| PathBuf::from(repo.trim()));
+        form.group = v(&i.group);
+        form.tags = v(&i.tags);
         form
     }
 
@@ -955,6 +969,42 @@ impl ConnectionFormView {
             )
     }
 
+    /// Group, Tags, and Pin to Favorites controls shared by Server and File General tabs.
+    fn render_org_section(&self, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .pt_2()
+            .border_t_1()
+            .border_color(rgb(p.border))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        self.field(p, "Group", &self.inputs.group, None)
+                            .flex_1()
+                            .min_w_0(),
+                    )
+                    .child(
+                        self.field(p, "Tags", &self.inputs.tags, None)
+                            .flex_1()
+                            .min_w_0(),
+                    ),
+            )
+            .child(
+                Switch::new("pin-favorite")
+                    .checked(self.model.favorite)
+                    .label("Pin to Favorites")
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.model.favorite = *checked;
+                        this.input_changed(cx);
+                    })),
+            )
+    }
+
     fn render_file_section(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         tab_body()
@@ -992,6 +1042,7 @@ impl ConnectionFormView {
                     ),
             )
             .child(self.secret_field(p, "SQLCipher key", Secret::SqlcipherKey, None, cx))
+            .child(self.render_org_section(cx))
     }
 
     fn render_server_section(&self, cx: &mut Context<Self>) -> Div {
@@ -1084,6 +1135,7 @@ impl ConnectionFormView {
                             .min_w_0(),
                     ),
             )
+            .child(self.render_org_section(cx))
     }
 
     fn render_ssh_section(&self, cx: &mut Context<Self>) -> Div {

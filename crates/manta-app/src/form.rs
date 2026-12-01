@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use manta_core::connection::{
     AccessMode, ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets, SshConfig, TlsConfig,
+    normalize_group, parse_tags_csv,
 };
 use manta_drivers::store::{SecretEdit, SecretEdits};
 
@@ -220,6 +221,9 @@ pub struct ConnectionForm {
     pub tls_client_key_path: String,
     pub tls_accept_invalid_certs: bool,
     pub project_repo_path: Option<PathBuf>,
+    pub group: String,
+    pub tags: String,
+    pub favorite: bool,
 }
 
 fn trimmed(s: &str) -> Option<String> {
@@ -284,6 +288,9 @@ impl ConnectionForm {
             tls_client_key_path: String::new(),
             tls_accept_invalid_certs: false,
             project_repo_path: None,
+            group: String::new(),
+            tags: String::new(),
+            favorite: false,
         }
     }
 
@@ -407,6 +414,9 @@ impl ConnectionForm {
         f.tls_client_cert_path = path_text(cfg.tls.client_cert_path.as_deref());
         f.tls_accept_invalid_certs = cfg.tls.danger_accept_invalid_certs;
         f.project_repo_path = cfg.project_repo_path.clone();
+        f.group = cfg.group.clone().unwrap_or_default();
+        f.tags = cfg.tags.join(", ");
+        f.favorite = cfg.favorite;
         f
     }
 
@@ -468,6 +478,9 @@ impl ConnectionForm {
         let mut cfg = ConnectionConfig::new(name, self.engine, self.env_tag);
         cfg.access_mode = self.access_mode;
         cfg.project_repo_path = self.project_repo_path.clone();
+        cfg.group = normalize_group(&self.group);
+        cfg.tags = parse_tags_csv(&self.tags);
+        cfg.favorite = self.favorite;
         let mut secrets = ResolvedSecrets::default();
 
         if self.is_file_engine() {

@@ -42,6 +42,10 @@ pub enum AppAction {
     Import,
     /// Opens the Built-in MCP Server configuration dialog (Unix).
     OpenMcpServer,
+    /// Opens the Import Connections modal on the Database Client tab.
+    ImportConnections,
+    /// Opens the Import Connections modal on the Detect from Project tab.
+    DetectProjectConnections,
 }
 
 impl AppAction {
