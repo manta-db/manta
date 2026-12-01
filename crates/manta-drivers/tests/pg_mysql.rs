@@ -2619,3 +2619,91 @@ async fn mysql_execute_script_atomicity_and_open_tx_guard() {
         .execute_write(db, &format!("DROP TABLE IF EXISTS `{t}`"))
         .await;
 }
+
+/// Whole-database introspection gathers every table's metadata in shared queries; each
+/// column, index and foreign key must still land on the table that owns it.
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_PG_URL"]
+async fn live_pg_whole_database_schema_attributes_metadata_to_owning_table() {
+    let d = pg().await;
+    let (a, b) = (uniq("ga"), uniq("gb"));
+    d.execute_write(
+        "postgres",
+        &format!(
+            "CREATE TABLE {a} (id int PRIMARY KEY, x text UNIQUE); \
+             CREATE TABLE {b} (k int, j int, a_id int REFERENCES {a}(id), PRIMARY KEY (j, k)); \
+             CREATE INDEX {b}_aid ON {b}(a_id);"
+        ),
+    )
+    .await
+    .unwrap();
+    let all = d.get_schema("postgres", None).await.unwrap();
+    let get = |n: &str| all.objects.iter().find(|o| o.name == n).unwrap();
+    let names = |cols: &[manta_core::driver::ColumnInfo]| {
+        cols.iter().map(|c| c.name.clone()).collect::<Vec<_>>()
+    };
+    let (oa, ob) = (get(&a), get(&b));
+    assert_eq!(names(&oa.columns), ["id", "x"]);
+    assert_eq!(names(&ob.columns), ["k", "j", "a_id"]);
+    let pks = |o: &manta_core::driver::ObjectSchema| {
+        o.columns
+            .iter()
+            .filter(|c| c.is_primary_key)
+            .map(|c| c.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pks(oa), ["id"]);
+    assert_eq!(pks(ob), ["k", "j"]);
+    assert_eq!(oa.indexes.len(), 2, "{:?}", oa.indexes);
+    assert!(oa.foreign_keys.is_empty());
+    assert_eq!(ob.indexes.len(), 2, "{:?}", ob.indexes);
+    assert!(
+        ob.indexes
+            .iter()
+            .any(|i| i.is_primary && i.columns == ["j", "k"])
+    );
+    assert_eq!(ob.foreign_keys.len(), 1);
+    assert_eq!(ob.foreign_keys[0].columns, ["a_id"]);
+    assert_eq!(ob.foreign_keys[0].referenced_table, format!("public.{a}"));
+    // The single-object path returns the same thing as the whole-database path.
+    assert_eq!(
+        &d.get_schema("postgres", Some(&b)).await.unwrap().objects[0],
+        ob
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_MYSQL_URL"]
+async fn live_mysql_whole_database_schema_attributes_metadata_to_owning_table() {
+    let d = mysql().await;
+    let db = "test";
+    let (a, b) = (uniq("ga"), uniq("gb"));
+    for stmt in [
+        format!("CREATE TABLE {a} (id int PRIMARY KEY, x varchar(10) UNIQUE)"),
+        format!(
+            "CREATE TABLE {b} (k int, j int, a_id int, PRIMARY KEY (j, k), \
+             FOREIGN KEY (a_id) REFERENCES {a}(id))"
+        ),
+    ] {
+        d.execute_write(db, &stmt).await.unwrap();
+    }
+    let all = d.get_schema(db, None).await.unwrap();
+    let get = |n: &str| all.objects.iter().find(|o| o.name == n).unwrap();
+    let names = |cols: &[manta_core::driver::ColumnInfo]| {
+        cols.iter().map(|c| c.name.clone()).collect::<Vec<_>>()
+    };
+    let (oa, ob) = (get(&a), get(&b));
+    assert_eq!(names(&oa.columns), ["id", "x"]);
+    assert_eq!(names(&ob.columns), ["k", "j", "a_id"]);
+    assert_eq!(oa.indexes.len(), 2, "{:?}", oa.indexes);
+    assert!(oa.foreign_keys.is_empty());
+    assert!(
+        ob.indexes
+            .iter()
+            .any(|i| i.is_primary && i.columns == ["j", "k"])
+    );
+    assert_eq!(ob.foreign_keys.len(), 1);
+    assert_eq!(ob.foreign_keys[0].columns, ["a_id"]);
+    assert_eq!(ob.foreign_keys[0].referenced_table, a);
+    assert_eq!(&d.get_schema(db, Some(&b)).await.unwrap().objects[0], ob);
+}

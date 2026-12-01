@@ -729,58 +729,30 @@ fn pg_fk_action(code: &str) -> Option<String> {
     }
 }
 
-async fn object_schema(
+/// Introspects every relation in `rels` (`oid, schema, name, kind`) with a fixed number of
+/// catalog queries, pipelined on one connection, instead of several round trips per relation.
+async fn objects_schema(
     client: &Client,
-    oid: i64,
-    schema: String,
-    name: String,
-    kind: String,
-) -> Result<ObjectSchema> {
-    let pk: Vec<String> = client
-        .query(
-            "SELECT a.attname::text FROM pg_index i \
-             JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) \
-             WHERE i.indrelid = $1::int8::oid AND i.indisprimary",
-            &[&oid],
-        )
-        .await
-        .map_err(pg_err)?
-        .iter()
-        .map(|r| r.get(0))
-        .collect();
-    let columns = client
-        .query(
-            "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, \
-                    pg_get_expr(d.adbin, d.adrelid), a.attidentity::text, a.attgenerated::text \
+    rels: Vec<(i64, String, String, String)>,
+) -> Result<Vec<ObjectSchema>> {
+    let oids: Vec<i64> = rels.iter().map(|r| r.0).collect();
+    let params: &[&(dyn ToSql + Sync)] = &[&oids];
+    let (columns, indexes, foreign_keys) = tokio::try_join!(
+        client.query(
+            "SELECT a.attrelid::int8, a.attname::text, format_type(a.atttypid, a.atttypmod), \
+                    NOT a.attnotnull, pg_get_expr(d.adbin, d.adrelid), a.attidentity::text, \
+                    a.attgenerated::text, \
+                    EXISTS (SELECT 1 FROM pg_index i \
+                            WHERE i.indrelid = a.attrelid AND i.indisprimary \
+                              AND a.attnum = ANY(i.indkey)) \
              FROM pg_attribute a \
              LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
-             WHERE a.attrelid = $1::int8::oid AND a.attnum > 0 AND NOT a.attisdropped \
-             ORDER BY a.attnum",
-            &[&oid],
-        )
-        .await
-        .map_err(pg_err)?
-        .iter()
-        .map(|r| {
-            let col: String = r.get(0);
-            let identity: String = r.get(4);
-            let generated: String = r.get(5);
-            ColumnInfo {
-                is_primary_key: pk.contains(&col),
-                name: col,
-                data_type: r.get(1),
-                nullable: r.get(2),
-                default_value: r.get(3),
-                is_auto_generated: matches!(identity.as_str(), "a" | "d"),
-                origin: None,
-                is_generated: !generated.is_empty(),
-                on_update_expr: None,
-            }
-        })
-        .collect();
-    let indexes = client
-        .query(
-            "SELECT ic.relname::text, i.indisunique, i.indisprimary, \
+             WHERE a.attrelid = ANY($1::int8[]::oid[]) AND a.attnum > 0 AND NOT a.attisdropped \
+             ORDER BY a.attrelid, a.attnum",
+            params,
+        ),
+        client.query(
+            "SELECT i.indrelid::int8, ic.relname::text, i.indisunique, i.indisprimary, \
                     ARRAY(SELECT a.attname::text \
                           FROM unnest(i.indkey::int2[]) WITH ORDINALITY k(attnum, ord) \
                           JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum \
@@ -788,31 +760,11 @@ async fn object_schema(
                     con.conname::text, con.contype::text \
              FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid \
              LEFT JOIN pg_constraint con ON con.conindid = i.indexrelid AND con.contype IN ('u', 'x') \
-             WHERE i.indrelid = $1::int8::oid ORDER BY ic.relname",
-            &[&oid],
-        )
-        .await
-        .map_err(pg_err)?
-        .iter()
-        .map(|r| {
-            let conname: Option<String> = r.get(4);
-            let contype: Option<String> = r.get(5);
-            IndexInfo {
-                name: r.get(0),
-                is_unique: r.get(1),
-                is_primary: r.get(2),
-                columns: r.get(3),
-                constraint_name: match contype.as_deref() {
-                    Some("u") => conname,
-                    _ => None,
-                },
-                is_immutable: contype.as_deref() == Some("x"),
-            }
-        })
-        .collect();
-    let foreign_keys = client
-        .query(
-            "SELECT con.conname::text, \
+             WHERE i.indrelid = ANY($1::int8[]::oid[]) ORDER BY i.indrelid, ic.relname",
+            params,
+        ),
+        client.query(
+            "SELECT con.conrelid::int8, con.conname::text, \
                     ARRAY(SELECT a.attname::text \
                           FROM unnest(con.conkey) WITH ORDINALITY k(attnum, ord) \
                           JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum \
@@ -826,30 +778,77 @@ async fn object_schema(
              FROM pg_constraint con \
              JOIN pg_class fc ON fc.oid = con.confrelid \
              JOIN pg_namespace fn ON fn.oid = fc.relnamespace \
-             WHERE con.conrelid = $1::int8::oid AND con.contype = 'f' ORDER BY con.conname",
-            &[&oid],
-        )
-        .await
-        .map_err(pg_err)?
-        .iter()
-        .map(|r| ForeignKeyInfo {
-            name: Some(r.get(0)),
-            columns: r.get(1),
-            referenced_table: r.get(2),
-            referenced_columns: r.get(3),
+             WHERE con.conrelid = ANY($1::int8[]::oid[]) AND con.contype = 'f' \
+             ORDER BY con.conrelid, con.conname",
+            params,
+        ),
+    )
+    .map_err(pg_err)?;
+    let mut by_oid: HashMap<i64, ObjectSchema> = HashMap::with_capacity(rels.len());
+    for (oid, schema, name, kind) in &rels {
+        by_oid.insert(
+            *oid,
+            ObjectSchema {
+                name: name.clone(),
+                schema: Some(schema.clone()),
+                kind: kind.clone(),
+                columns: Vec::new(),
+                indexes: Vec::new(),
+                foreign_keys: Vec::new(),
+            },
+        );
+    }
+    for r in &columns {
+        let Some(o) = by_oid.get_mut(&r.get::<_, i64>(0)) else {
+            continue;
+        };
+        let identity: String = r.get(5);
+        let generated: String = r.get(6);
+        o.columns.push(ColumnInfo {
+            name: r.get(1),
+            data_type: r.get(2),
+            nullable: r.get(3),
+            is_primary_key: r.get(7),
+            default_value: r.get(4),
+            is_auto_generated: matches!(identity.as_str(), "a" | "d"),
+            origin: None,
+            is_generated: !generated.is_empty(),
+            on_update_expr: None,
+        });
+    }
+    for r in &indexes {
+        let Some(o) = by_oid.get_mut(&r.get::<_, i64>(0)) else {
+            continue;
+        };
+        let conname: Option<String> = r.get(5);
+        let contype: Option<String> = r.get(6);
+        o.indexes.push(IndexInfo {
+            name: r.get(1),
+            is_unique: r.get(2),
+            is_primary: r.get(3),
+            columns: r.get(4),
+            constraint_name: match contype.as_deref() {
+                Some("u") => conname,
+                _ => None,
+            },
+            is_immutable: contype.as_deref() == Some("x"),
+        });
+    }
+    for r in &foreign_keys {
+        let Some(o) = by_oid.get_mut(&r.get::<_, i64>(0)) else {
+            continue;
+        };
+        o.foreign_keys.push(ForeignKeyInfo {
+            name: Some(r.get(1)),
+            columns: r.get(2),
+            referenced_table: r.get(3),
+            referenced_columns: r.get(4),
             referenced_database: None,
-            on_delete: r.get::<_, Option<String>>(4).and_then(|c| pg_fk_action(&c)),
-            on_update: r.get::<_, Option<String>>(5).and_then(|c| pg_fk_action(&c)),
-        })
-        .collect();
-    Ok(ObjectSchema {
-        name,
-        schema: Some(schema),
-        kind,
-        columns,
-        indexes,
-        foreign_keys,
-    })
+            on_delete: r.get::<_, Option<String>>(5).and_then(|c| pg_fk_action(&c)),
+            on_update: r.get::<_, Option<String>>(6).and_then(|c| pg_fk_action(&c)),
+        });
+    }
+    Ok(rels.iter().filter_map(|r| by_oid.remove(&r.0)).collect())
 }
 
 #[async_trait]
@@ -906,20 +905,14 @@ impl DriverAdapter for PostgresDriver {
         {
             return Err(MantaError::Driver(format!("object not found: {o}")));
         }
-        let mut objects = Vec::new();
-        for r in &found {
-            let kind: String = r.get(3);
-            objects.push(
-                object_schema(
-                    client,
-                    r.get(0),
-                    r.get(1),
-                    r.get(2),
-                    kind_label(&kind).to_string(),
-                )
-                .await?,
-            );
-        }
+        let rels = found
+            .iter()
+            .map(|r| {
+                let kind: String = r.get(3);
+                (r.get(0), r.get(1), r.get(2), kind_label(&kind).to_string())
+            })
+            .collect();
+        let objects = objects_schema(client, rels).await?;
         let database = if database.is_empty() {
             self.default_db.clone()
         } else {

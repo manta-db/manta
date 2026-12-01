@@ -692,117 +692,148 @@ impl DriverAdapter for MySqlDriver {
         {
             return Err(MantaError::Driver(format!("object not found: {o}")));
         }
-        let mut objects = Vec::new();
-        for t in &tables {
-            let name = text(t, 0);
-            let kind = if text(t, 1).contains("VIEW") {
-                "view"
-            } else {
-                "table"
-            };
-            let cols: Vec<Row> = conn
-                .exec(
-                    "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, EXTRA, DATA_TYPE \
-                     FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
-                     ORDER BY ORDINAL_POSITION",
-                    (db.as_str(), name.as_str()),
-                )
-                .await
-                .map_err(my_err)?;
-            let columns = cols
-                .iter()
-                .map(|r| {
-                    let raw_default = r.get::<Option<String>, _>(4).flatten();
-                    let extra = text(r, 5);
-                    let extra_lower = extra.to_ascii_lowercase();
-                    let bare_type = text(r, 6);
-                    ColumnInfo {
-                        name: text(r, 0),
-                        data_type: text(r, 1),
-                        nullable: text(r, 2) == "YES",
-                        is_primary_key: text(r, 3) == "PRI",
-                        default_value: normalize_mysql_default(
-                            self.engine,
-                            raw_default.as_deref(),
-                            &bare_type,
-                            &extra,
-                        ),
-                        is_auto_generated: extra_lower.contains("auto_increment"),
-                        origin: None,
-                        is_generated: extra_lower
-                            .split(|c: char| c.is_ascii_whitespace() || c == ',')
-                            .any(|w| w == "generated"),
-                        on_update_expr: extract_on_update_expr(&extra),
-                    }
-                })
-                .collect();
-            let idx: Vec<Row> = conn
-                .exec(
-                    "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME FROM information_schema.STATISTICS \
-                     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY INDEX_NAME, SEQ_IN_INDEX",
-                    (db.as_str(), name.as_str()),
-                )
-                .await
-                .map_err(my_err)?;
-            let mut indexes: Vec<IndexInfo> = Vec::new();
-            for r in &idx {
-                let iname = text(r, 0);
-                if indexes.last().is_none_or(|i| i.name != iname) {
-                    indexes.push(IndexInfo {
-                        is_unique: r.get::<i64, _>(1).unwrap_or(1) == 0,
-                        is_primary: iname == "PRIMARY",
-                        name: iname,
-                        columns: Vec::new(),
-                        constraint_name: None,
-                        is_immutable: false,
-                    });
-                }
-                indexes.last_mut().expect("pushed").columns.push(text(r, 2));
-            }
-            let fks: Vec<Row> = conn
-                .exec(
-                    "SELECT kcu.CONSTRAINT_NAME, kcu.COLUMN_NAME, kcu.REFERENCED_TABLE_NAME, \
-                            kcu.REFERENCED_COLUMN_NAME, kcu.REFERENCED_TABLE_SCHEMA, \
-                            rc.DELETE_RULE, rc.UPDATE_RULE \
-                     FROM information_schema.KEY_COLUMN_USAGE kcu \
-                     LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc \
-                       ON rc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA \
-                      AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME \
-                     WHERE kcu.TABLE_SCHEMA = ? AND kcu.TABLE_NAME = ? AND kcu.REFERENCED_TABLE_NAME IS NOT NULL \
-                     ORDER BY kcu.CONSTRAINT_NAME, kcu.ORDINAL_POSITION",
-                    (db.as_str(), name.as_str()),
-                )
-                .await
-                .map_err(my_err)?;
-            let mut foreign_keys: Vec<ForeignKeyInfo> = Vec::new();
-            for r in &fks {
-                let fname = text(r, 0);
-                if foreign_keys
-                    .last()
-                    .is_none_or(|f| f.name.as_deref() != Some(&fname))
-                {
-                    foreign_keys.push(ForeignKeyInfo {
-                        name: Some(fname),
-                        columns: Vec::new(),
-                        referenced_table: text(r, 2),
-                        referenced_columns: Vec::new(),
-                        referenced_database: Some(text(r, 4)),
-                        on_delete: r.get::<Option<String>, _>(5).flatten().filter(|s| !s.is_empty()),
-                        on_update: r.get::<Option<String>, _>(6).flatten().filter(|s| !s.is_empty()),
-                    });
-                }
-                let fk = foreign_keys.last_mut().expect("pushed");
-                fk.columns.push(text(r, 1));
-                fk.referenced_columns.push(text(r, 3));
-            }
-            objects.push(ObjectSchema {
-                name,
+        // One query per metadata kind for the whole database instead of several per table:
+        // each round trip to a remote server costs far more than the rows it returns.
+        let mut objects: Vec<ObjectSchema> = tables
+            .iter()
+            .map(|t| ObjectSchema {
+                name: text(t, 0),
                 schema: Some(db.clone()),
-                kind: kind.to_string(),
-                columns,
-                indexes,
-                foreign_keys,
+                kind: if text(t, 1).contains("VIEW") {
+                    "view"
+                } else {
+                    "table"
+                }
+                .to_string(),
+                columns: Vec::new(),
+                indexes: Vec::new(),
+                foreign_keys: Vec::new(),
+            })
+            .collect();
+        let by_name: std::collections::HashMap<String, usize> = objects
+            .iter()
+            .enumerate()
+            .map(|(i, o)| (o.name.clone(), i))
+            .collect();
+        // Exact name first; a case-insensitive match covers servers whose metadata views
+        // disagree on table-name case (`lower_case_table_names = 2`).
+        let slot = |name: &str| {
+            by_name.get(name).copied().or_else(|| {
+                by_name
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, &i)| i)
+            })
+        };
+        let cols: Vec<Row> = conn
+            .exec(
+                "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, EXTRA, DATA_TYPE \
+                 FROM information_schema.COLUMNS \
+                 WHERE TABLE_SCHEMA = ? AND (? IS NULL OR TABLE_NAME = ?) \
+                 ORDER BY TABLE_NAME, ORDINAL_POSITION",
+                (db.as_str(), object, object),
+            )
+            .await
+            .map_err(my_err)?;
+        for r in &cols {
+            let Some(i) = slot(&text(r, 0)) else {
+                continue;
+            };
+            let raw_default = r.get::<Option<String>, _>(5).flatten();
+            let extra = text(r, 6);
+            let extra_lower = extra.to_ascii_lowercase();
+            let bare_type = text(r, 7);
+            objects[i].columns.push(ColumnInfo {
+                name: text(r, 1),
+                data_type: text(r, 2),
+                nullable: text(r, 3) == "YES",
+                is_primary_key: text(r, 4) == "PRI",
+                default_value: normalize_mysql_default(
+                    self.engine,
+                    raw_default.as_deref(),
+                    &bare_type,
+                    &extra,
+                ),
+                is_auto_generated: extra_lower.contains("auto_increment"),
+                origin: None,
+                is_generated: extra_lower
+                    .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                    .any(|w| w == "generated"),
+                on_update_expr: extract_on_update_expr(&extra),
             });
+        }
+        let idx: Vec<Row> = conn
+            .exec(
+                "SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME FROM information_schema.STATISTICS \
+                 WHERE TABLE_SCHEMA = ? AND (? IS NULL OR TABLE_NAME = ?) \
+                 ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX",
+                (db.as_str(), object, object),
+            )
+            .await
+            .map_err(my_err)?;
+        for r in &idx {
+            let Some(i) = slot(&text(r, 0)) else {
+                continue;
+            };
+            let indexes = &mut objects[i].indexes;
+            let iname = text(r, 1);
+            if indexes.last().is_none_or(|i| i.name != iname) {
+                indexes.push(IndexInfo {
+                    is_unique: r.get::<i64, _>(2).unwrap_or(1) == 0,
+                    is_primary: iname == "PRIMARY",
+                    name: iname,
+                    columns: Vec::new(),
+                    constraint_name: None,
+                    is_immutable: false,
+                });
+            }
+            indexes.last_mut().expect("pushed").columns.push(text(r, 3));
+        }
+        let fks: Vec<Row> = conn
+            .exec(
+                "SELECT kcu.TABLE_NAME, kcu.CONSTRAINT_NAME, kcu.COLUMN_NAME, kcu.REFERENCED_TABLE_NAME, \
+                        kcu.REFERENCED_COLUMN_NAME, kcu.REFERENCED_TABLE_SCHEMA, \
+                        rc.DELETE_RULE, rc.UPDATE_RULE \
+                 FROM information_schema.KEY_COLUMN_USAGE kcu \
+                 LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc \
+                   ON rc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA \
+                  AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME \
+                 WHERE kcu.TABLE_SCHEMA = ? AND (? IS NULL OR kcu.TABLE_NAME = ?) \
+                   AND kcu.REFERENCED_TABLE_NAME IS NOT NULL \
+                 ORDER BY kcu.TABLE_NAME, kcu.CONSTRAINT_NAME, kcu.ORDINAL_POSITION",
+                (db.as_str(), object, object),
+            )
+            .await
+            .map_err(my_err)?;
+        for r in &fks {
+            let Some(i) = slot(&text(r, 0)) else {
+                continue;
+            };
+            let foreign_keys = &mut objects[i].foreign_keys;
+            let fname = text(r, 1);
+            if foreign_keys
+                .last()
+                .is_none_or(|f| f.name.as_deref() != Some(&fname))
+            {
+                foreign_keys.push(ForeignKeyInfo {
+                    name: Some(fname),
+                    columns: Vec::new(),
+                    referenced_table: text(r, 3),
+                    referenced_columns: Vec::new(),
+                    referenced_database: Some(text(r, 5)),
+                    on_delete: r
+                        .get::<Option<String>, _>(6)
+                        .flatten()
+                        .filter(|s| !s.is_empty()),
+                    on_update: r
+                        .get::<Option<String>, _>(7)
+                        .flatten()
+                        .filter(|s| !s.is_empty()),
+                });
+            }
+            let fk = foreign_keys.last_mut().expect("pushed");
+            fk.columns.push(text(r, 2));
+            fk.referenced_columns.push(text(r, 4));
         }
         Ok(SchemaSummary {
             database: db,
