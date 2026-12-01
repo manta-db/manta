@@ -23,6 +23,7 @@ pub mod project_detect;
 pub mod query;
 pub mod query_library;
 pub mod query_params;
+pub mod rich_value;
 pub mod row_ops;
 pub mod schema_edit;
 pub mod sql_complete;
