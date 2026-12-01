@@ -12,6 +12,8 @@ pub mod engine_picker;
 pub mod export_controller;
 pub mod export_dialog;
 pub mod export_status;
+#[allow(dead_code)] // Wired into TableView in Task 9.
+pub mod filter_bar;
 pub mod fk_peek;
 pub mod history_drawer;
 pub mod import_dialog;
