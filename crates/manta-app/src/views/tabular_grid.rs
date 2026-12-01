@@ -23,8 +23,8 @@ use manta_app::fk_nav::{
 use manta_app::form::engine_label;
 use manta_app::grid::{
     PAGE_SIZE, check_filter, column_editable, edit_block_reason, edit_text, has_next_page,
-    insert_block_reason, next_sort, page_label, parse_cell_input, row_pk, split_object_ref,
-    unmatched_edits_warning,
+    insert_block_reason, next_sort, page_label, parse_cell_input, row_pk, scroll_x_to_reveal,
+    split_object_ref, unmatched_edits_warning,
 };
 use manta_app::grid_copy::{CopyFormat, format_cell, format_draft_row, format_rows};
 use manta_app::row_ops::{RowSelection, StagedChanges, parse_new_cell_input};
@@ -34,7 +34,8 @@ use manta_app::ui::components::{
 };
 use manta_app::ui::shortcuts::{
     COPY_SHORTCUT_LABEL, CloseOverlay, CopyGridCell, DELETE_SHORTCUT_LABEL, DeleteGridRows,
-    PEEK_SHORTCUT_LABEL, PeekReference, TABLE_GRID,
+    PEEK_SHORTCUT_LABEL, PeekReference, SelectCellDown, SelectCellLeft, SelectCellRight,
+    SelectCellUp, TABLE_GRID,
 };
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_app::ui::tokens::Palette;
@@ -112,6 +113,9 @@ pub struct TableView {
     /// Selected draft row id (mutually exclusive with loaded-row `selection`).
     selected_draft: Option<u64>,
     selected_cell: Option<(GridRow, usize)>,
+    /// Whether the side panel for the selection is shown. Opened from the cell menu (or when a
+    /// draft row is added), closed with its ×; a plain click only selects.
+    detail_open: bool,
     grid_focus: FocusHandle,
     /// Open cell-anchored peek popover: `((loaded_row, col), target)`.
     popover: Option<((usize, usize), FkTarget)>,
@@ -247,6 +251,7 @@ impl TableView {
             selection: RowSelection::default(),
             selected_draft: None,
             selected_cell: None,
+            detail_open: false,
             grid_focus: cx.focus_handle(),
             popover: None,
             popover_scroll: None,
@@ -767,6 +772,54 @@ impl TableView {
         cx.notify();
     }
 
+    /// Moves the selected cell `rows` down and `cols` right (negative: up/left), clamped to the
+    /// grid, and scrolls it into view on both axes. Does nothing without a selected cell.
+    fn move_selected_cell(
+        &mut self,
+        rows: isize,
+        cols: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(page), Some((row, col))) = (&self.page, self.selected_cell) else {
+            return;
+        };
+        let drafts: Vec<u64> = self.staged.inserts.iter().map(|d| d.id).collect();
+        let total = drafts.len() + page.result.rows.len();
+        let col_count = page.widths.len();
+        if total == 0 || col_count == 0 {
+            return;
+        }
+        let widths: Vec<f32> = page.widths.iter().map(|w| f32::from(*w)).collect();
+        let display = match row {
+            GridRow::Draft(id) => match drafts.iter().position(|&d| d == id) {
+                Some(i) => i,
+                None => return,
+            },
+            GridRow::Loaded(r) => drafts.len() + r,
+        };
+        let display = display.saturating_add_signed(rows).min(total - 1);
+        let col = col.saturating_add_signed(cols).min(col_count - 1);
+        match drafts.get(display) {
+            Some(&id) => self.select_draft_cell(id, col, window, cx),
+            None => self.select_loaded_cell(display - drafts.len(), col, window, cx),
+        }
+        self.list_scroll
+            .scroll_to_item(display, ScrollStrategy::Nearest);
+        let offset = self.h_scroll.offset();
+        let viewport = f32::from(self.h_scroll.bounds().size.width);
+        let scrolled = -f32::from(offset.x);
+        let target = scroll_x_to_reveal(&widths, col, scrolled, viewport);
+        if target != scrolled {
+            self.h_scroll.set_offset(point(px(-target), offset.y));
+        }
+    }
+
+    fn open_detail(&mut self, cx: &mut Context<Self>) {
+        self.detail_open = true;
+        cx.notify();
+    }
+
     fn loaded_cell_clicked(
         &mut self,
         row: usize,
@@ -842,6 +895,7 @@ impl TableView {
         }
         let id = self.staged.add_empty_draft();
         self.commit_status = None;
+        self.detail_open = true;
         self.select_draft_cell(id, 0, window, cx);
         self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
@@ -860,6 +914,7 @@ impl TableView {
             self.staged
                 .add_duplicate_draft(self.engine, schema, &page.result.columns, &shown_row);
         self.commit_status = None;
+        self.detail_open = true;
         self.select_draft_cell(id, 0, window, cx);
         self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
@@ -1534,6 +1589,18 @@ impl TableView {
         .track_focus(&self.grid_focus)
         .on_action(cx.listener(|this, _: &PeekReference, _, cx| this.peek_selected_cell(cx)))
         .on_action(cx.listener(|this, _: &CopyGridCell, _, cx| this.copy_selected_cell(cx)))
+        .on_action(cx.listener(|this, _: &SelectCellUp, window, cx| {
+            this.move_selected_cell(-1, 0, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &SelectCellDown, window, cx| {
+            this.move_selected_cell(1, 0, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &SelectCellLeft, window, cx| {
+            this.move_selected_cell(0, -1, window, cx)
+        }))
+        .on_action(cx.listener(|this, _: &SelectCellRight, window, cx| {
+            this.move_selected_cell(0, 1, window, cx)
+        }))
         .on_action(
             cx.listener(|this, _: &DeleteGridRows, _, cx| this.delete_selected_rows_action(cx)),
         )
@@ -1649,10 +1716,15 @@ impl TableView {
                             }),
                         )
                         .context_menu(move |menu, window, cx| {
+                            let w_detail = weak_menu.clone();
                             let w_cell = weak_menu.clone();
                             let w_sub = weak_menu.clone();
                             let w_rem = weak_menu.clone();
-                            menu.item(
+                            menu.item(PopupMenuItem::new("Row detail").on_click(move |_, _, cx| {
+                                w_detail.update(cx, |this, cx| this.open_detail(cx)).ok();
+                            }))
+                            .separator()
+                            .item(
                                 PopupMenuItem::new(format!("Copy cell  {COPY_SHORTCUT_LABEL}"))
                                     .on_click(move |_, _, cx| {
                                         w_cell
@@ -1903,6 +1975,12 @@ impl TableView {
                             if has_fk {
                                 menu = menu.separator();
                             }
+                            let w_detail = weak_menu.clone();
+                            menu = menu
+                                .item(PopupMenuItem::new("Row detail").on_click(move |_, _, cx| {
+                                    w_detail.update(cx, |this, cx| this.open_detail(cx)).ok();
+                                }))
+                                .separator();
                             let w_cell = weak_menu.clone();
                             menu = menu.item(
                                 PopupMenuItem::new(format!("Copy cell  {COPY_SHORTCUT_LABEL}"))
@@ -2027,6 +2105,9 @@ impl TableView {
     /// Side panel for the current selection: draft row detail, multi-row summary, or single
     /// loaded row detail.
     fn render_detail_panel(&self, page: &Page, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.detail_open {
+            return None;
+        }
         if let Some(draft_id) = self.selected_draft {
             return self.render_draft_detail(page, draft_id, cx);
         }
@@ -2158,8 +2239,7 @@ impl TableView {
                                 .xsmall()
                                 .ghost()
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.selected_draft = None;
-                                    this.selected_cell = None;
+                                    this.detail_open = false;
                                     cx.notify();
                                 })),
                         ),
@@ -2265,8 +2345,7 @@ impl TableView {
                             .xsmall()
                             .ghost()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.selection.clear();
-                                this.selected_cell = None;
+                                this.detail_open = false;
                                 cx.notify();
                             })),
                     ),
@@ -2593,8 +2672,7 @@ impl TableView {
                                 .xsmall()
                                 .ghost()
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.selection.clear();
-                                    this.selected_cell = None;
+                                    this.detail_open = false;
                                     this.clear_peeks();
                                     cx.notify();
                                 })),

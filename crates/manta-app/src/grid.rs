@@ -260,6 +260,23 @@ pub fn header_name_budget(width: f32, pk: bool, sorted: bool, has_type: bool) ->
     (width - taken).max(0.)
 }
 
+/// Horizontal scroll distance (from the left edge) that brings column `col` of `widths` fully
+/// into a `viewport` wide view currently scrolled by `scrolled`, moving as little as possible.
+/// A column wider than the view is aligned to its left edge.
+pub fn scroll_x_to_reveal(widths: &[f32], col: usize, scrolled: f32, viewport: f32) -> f32 {
+    let Some(&width) = widths.get(col) else {
+        return scrolled;
+    };
+    let left: f32 = widths[..col].iter().sum();
+    if left < scrolled || width > viewport {
+        left
+    } else if left + width > scrolled + viewport {
+        left + width - viewport
+    } else {
+        scrolled
+    }
+}
+
 /// How the grid draws a cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellKind {
@@ -453,5 +470,23 @@ mod tests {
         let ddl = reconstruct_ddl(EngineKind::Postgres, &obj);
         assert!(ddl.contains("ON DELETE CASCADE"), "{ddl}");
         assert!(!ddl.contains("ON UPDATE NO ACTION"), "{ddl}");
+    }
+
+    #[test]
+    fn scroll_x_to_reveal_moves_only_as_far_as_needed() {
+        let w = [100., 100., 100., 100., 100.];
+        // Already fully visible: unchanged.
+        assert_eq!(scroll_x_to_reveal(&w, 1, 0., 250.), 0.);
+        // Off to the right: its right edge lands on the view's right edge.
+        assert_eq!(scroll_x_to_reveal(&w, 3, 0., 250.), 150.);
+        // Partly cut on the right.
+        assert_eq!(scroll_x_to_reveal(&w, 2, 0., 250.), 50.);
+        // Off to the left: its left edge lands on the view's left edge.
+        assert_eq!(scroll_x_to_reveal(&w, 0, 150., 250.), 0.);
+        assert_eq!(scroll_x_to_reveal(&w, 1, 150., 250.), 100.);
+        // Wider than the view: left-aligned.
+        assert_eq!(scroll_x_to_reveal(&[50., 400.], 1, 0., 250.), 50.);
+        // Out of range: unchanged.
+        assert_eq!(scroll_x_to_reveal(&w, 9, 70., 250.), 70.);
     }
 }

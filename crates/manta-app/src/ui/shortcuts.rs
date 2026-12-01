@@ -62,6 +62,14 @@ gpui_kit::actions!(
         CopyGridCell,
         /// Stages deletion of selected row(s) or removes selected draft in the Table grid (Delete, Cmd+Backspace on macOS).
         DeleteGridRows,
+        /// Moves the selected cell of the Table grid one row up (Up).
+        SelectCellUp,
+        /// Moves the selected cell of the Table grid one row down (Down).
+        SelectCellDown,
+        /// Moves the selected cell of the Table grid one column left (Left).
+        SelectCellLeft,
+        /// Moves the selected cell of the Table grid one column right (Right).
+        SelectCellRight,
     ]
 );
 
@@ -226,6 +234,10 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(PEEK_KEYS, PeekReference, Some(TABLE_GRID)),
         KeyBinding::new(COPY_KEYS, CopyGridCell, Some(TABLE_GRID)),
         KeyBinding::new("delete", DeleteGridRows, Some(TABLE_GRID)),
+        KeyBinding::new("up", SelectCellUp, Some(TABLE_GRID)),
+        KeyBinding::new("down", SelectCellDown, Some(TABLE_GRID)),
+        KeyBinding::new("left", SelectCellLeft, Some(TABLE_GRID)),
+        KeyBinding::new("right", SelectCellRight, Some(TABLE_GRID)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-backspace", DeleteGridRows, Some(TABLE_GRID)),
     ]

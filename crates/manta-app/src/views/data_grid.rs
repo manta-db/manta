@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
-use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -302,7 +302,9 @@ pub fn read_only_rows_with(
 }
 
 /// `header` above the virtualized `rows`, in the mono font. Both scroll sideways together; a
-/// sideways gesture never scrolls the rows vertically, and the reverse.
+/// sideways gesture never scrolls the rows vertically, and the reverse. The horizontal
+/// scrollbar sits in its own strip below the rows and stays visible whenever the columns
+/// overflow, so wide tables show they can be scrolled.
 pub fn frame(
     cx: &App,
     header: Div,
@@ -318,45 +320,51 @@ pub fn frame(
         list
     });
     div()
-        .relative()
         .size_full()
+        .flex()
+        .flex_col()
         .font_family(mono_font(cx))
         .text_size(px(MONO_SIZE))
         .text_color(rgb(p.text))
         .child(
             div()
-                .id("grid-scroll-x")
-                .size_full()
-                .overflow_x_scroll()
-                .restrict_scroll_to_axis()
-                .track_scroll(h_scroll)
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
                 .child(
                     div()
-                        .h_full()
-                        .min_w_full()
-                        .w(total_width)
-                        .flex()
-                        .flex_col()
-                        .child(header)
-                        .child(rows),
+                        .id("grid-scroll-x")
+                        .size_full()
+                        .overflow_x_scroll()
+                        .restrict_scroll_to_axis()
+                        .track_scroll(h_scroll)
+                        .child(
+                            div()
+                                .h_full()
+                                .min_w_full()
+                                .w(total_width)
+                                .flex()
+                                .flex_col()
+                                .child(header)
+                                .child(rows),
+                        ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(ROW_HEIGHT))
+                        .right_0()
+                        .bottom_0()
+                        .w(Scrollbar::width())
+                        .child(Scrollbar::vertical(list_scroll).viewport_from_layout()),
                 ),
         )
         .child(
-            div()
-                .absolute()
-                .top(px(ROW_HEIGHT))
-                .right_0()
-                .bottom_0()
-                .w(Scrollbar::width())
-                .child(Scrollbar::vertical(list_scroll).viewport_from_layout()),
-        )
-        .child(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .h(Scrollbar::width())
-                .child(Scrollbar::horizontal(h_scroll).viewport_from_layout()),
+            div().flex_none().w_full().h(Scrollbar::width()).child(
+                Scrollbar::horizontal(h_scroll)
+                    .mode(ScrollbarMode::Always)
+                    .viewport_from_layout(),
+            ),
         )
 }
