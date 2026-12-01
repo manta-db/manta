@@ -2581,7 +2581,6 @@ impl Shell {
                         if wk == worktree {
                             view.update(cx, |tv, cx| {
                                 tv.refresh_after_external_schema_change(cx);
-                                tv.reload_after_import(cx);
                             });
                         }
                     }
@@ -3136,6 +3135,7 @@ impl Shell {
                     .is_some_and(|(d, _)| d.read(cx).targets_connection(&id))
                 {
                     self.backup_dialog = None;
+                    self.backup_restore_focus = None;
                 }
                 // Again: rejection events that landed after the teardown recreate worktrees.
                 self.state.forget_connection(&id);

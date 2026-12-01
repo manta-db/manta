@@ -59,6 +59,8 @@ fn secret_redactions(secrets: &ResolvedSecrets) -> Vec<String> {
             out.push(s.clone());
         }
     }
+    // Longest first so a shorter secret never partially redacts a longer one.
+    out.sort_by_key(|s| std::cmp::Reverse(s.len()));
     out
 }
 
@@ -112,8 +114,13 @@ pub async fn run_backup(
         ));
     }
 
-    // Open SSH tunnel if configured on the connection (dropped automatically on return).
-    let _tunnel = if let Some(ssh_cfg) = &cfg.ssh {
+    if ctx.cancel.load(Ordering::Relaxed) {
+        return Err(BackupError::Cancelled);
+    }
+
+    // Open SSH tunnel if configured on the connection (moved into spawn_blocking so aborting the
+    // outer future never tears down the tunnel while the CLI process is still running).
+    let tunnel = if let Some(ssh_cfg) = &cfg.ssh {
         let remote_host = cfg.host.as_deref().unwrap_or("localhost");
         let remote_port = cfg
             .port
@@ -132,7 +139,10 @@ pub async fn run_backup(
     } else {
         None
     };
-    let tunnel_port = _tunnel.as_ref().map(|t| t.local_port());
+    if ctx.cancel.load(Ordering::Relaxed) {
+        return Err(BackupError::Cancelled);
+    }
+    let tunnel_port = tunnel.as_ref().map(|t| t.local_port());
 
     let database = ctx.worktree.database.clone();
     let data_dir = ctx.data_dir.clone();
@@ -140,6 +150,10 @@ pub async fn run_backup(
     let cancel = ctx.cancel.clone();
 
     tokio::task::spawn_blocking(move || {
+        let _tunnel_keepalive = tunnel;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(BackupError::Cancelled);
+        }
         let started = Instant::now();
         let tool_kind = match cfg.engine {
             EngineKind::Postgres => ToolKind::PgDump,
@@ -205,7 +219,7 @@ pub async fn run_restore(
         .map_err(BackupError::UnsupportedFormat)?;
 
     if cfg.engine == EngineKind::Sqlite {
-        let _guard = ctx
+        let guard = ctx
             .manager
             .begin_maintenance(&cfg.id)
             .await
@@ -214,6 +228,7 @@ pub async fn run_restore(
         let cancel = ctx.cancel.clone();
         let format = probe.format;
         return tokio::task::spawn_blocking(move || {
+            let _guard_keepalive = guard;
             restore_sqlite(&cfg, &secrets, &input_path, format, &opts, &progress, &cancel)
         })
         .await
@@ -225,8 +240,11 @@ pub async fn run_restore(
             "Target database name is required".into(),
         ));
     }
+    if ctx.cancel.load(Ordering::Relaxed) {
+        return Err(BackupError::Cancelled);
+    }
 
-    let _tunnel = if let Some(ssh_cfg) = &cfg.ssh {
+    let tunnel = if let Some(ssh_cfg) = &cfg.ssh {
         let remote_host = cfg.host.as_deref().unwrap_or("localhost");
         let remote_port = cfg
             .port
@@ -245,7 +263,10 @@ pub async fn run_restore(
     } else {
         None
     };
-    let tunnel_port = _tunnel.as_ref().map(|t| t.local_port());
+    if ctx.cancel.load(Ordering::Relaxed) {
+        return Err(BackupError::Cancelled);
+    }
+    let tunnel_port = tunnel.as_ref().map(|t| t.local_port());
 
     let database = ctx.worktree.database.clone();
     let data_dir = ctx.data_dir.clone();
@@ -254,6 +275,10 @@ pub async fn run_restore(
     let format = probe.format;
 
     tokio::task::spawn_blocking(move || {
+        let _tunnel_keepalive = tunnel;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(BackupError::Cancelled);
+        }
         let started = Instant::now();
         let tool_kind = match (cfg.engine, format) {
             (EngineKind::Postgres, RestoreFormat::PgArchive) => ToolKind::PgRestore,
@@ -421,7 +446,8 @@ fn execute_backup_process(
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
-            drop(stdout_handle);
+            // Join stdout writer so the temp file handle is closed before deleting `tmp_path`.
+            let _ = stdout_handle.join();
             drop(stderr_handle);
             let _ = std::fs::remove_file(&tmp_path);
             return Err(BackupError::Cancelled);
@@ -449,16 +475,17 @@ fn execute_backup_process(
         let _ = std::fs::remove_file(&tmp_path);
         return Err(BackupError::Cancelled);
     }
+    // Check disk-write errors before `!status.success()` so ENOSPC isn't masked by child SIGPIPE.
+    if let Err(err) = copy_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(BackupError::Io(err));
+    }
     if !status.success() {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(BackupError::ProcessFailed {
             exit_code: status.code(),
             stderr_tail: progress.tail_text(12),
         });
-    }
-    if let Err(err) = copy_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(BackupError::Io(err));
     }
 
     let bytes_written = std::fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);

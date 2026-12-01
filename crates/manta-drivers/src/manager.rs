@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{DriverAdapter, DriverProvider, DriverRegistry};
 use manta_core::{MantaError, Result};
-use tokio::sync::OnceCell;
+use tokio::sync::{Notify, OnceCell};
 
 use crate::store::ConnectionStore;
 
@@ -38,6 +38,13 @@ pub enum TestOutcome {
     FileMissing,
 }
 
+/// Tracks an asynchronous `retire` task so [`ConnectionManager::begin_maintenance`] can wait
+/// for retired drivers to close before touching on-disk files.
+struct RetiringEntry {
+    done: AtomicBool,
+    notify: Notify,
+}
+
 /// Resolves and caches drivers for saved connections; used by both the UI and the bridge.
 pub struct ConnectionManager {
     registry: DriverRegistry,
@@ -45,6 +52,8 @@ pub struct ConnectionManager {
     slots: Mutex<HashMap<String, Slot>>,
     /// Connections currently locked for exclusive maintenance (e.g. SQLite restore).
     maintenance: Arc<Mutex<HashSet<String>>>,
+    /// Active background `retire()` tasks per connection ID.
+    retiring: Arc<Mutex<HashMap<String, Vec<Arc<RetiringEntry>>>>>,
 }
 
 /// RAII guard holding exclusive maintenance mode on a connection ID.
@@ -70,6 +79,7 @@ impl ConnectionManager {
             store,
             slots: Mutex::new(HashMap::new()),
             maintenance: Arc::new(Mutex::new(HashSet::new())),
+            retiring: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -77,24 +87,55 @@ impl ConnectionManager {
         self.slots.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Places `id` in exclusive maintenance mode and disconnects any cached driver.
+    /// Places `id` in exclusive maintenance mode, disconnects any cached driver, and awaits
+    /// completion of any in-flight connect or `retire()` close for `id` so no driver handle
+    /// remains open against the target database.
     ///
     /// Returns an error if `id` is already in maintenance mode. Dropping the returned guard
     /// re-enables driver acquisition.
     pub async fn begin_maintenance(&self, id: &str) -> Result<MaintenanceGuard> {
-        {
+        // Atomically enter maintenance and remove any current slot before releasing locks.
+        let removed_slot = {
             let mut set = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
             if !set.insert(id.to_string()) {
                 return Err(MantaError::Connection(
                     "Connection is already busy with a restore operation".into(),
                 ));
             }
-        }
+            self.slots().remove(id)
+        };
         let guard = MaintenanceGuard {
             id: id.to_string(),
             maintenance: self.maintenance.clone(),
         };
-        let _ = self.disconnect(id).await;
+
+        // Wait for any in-flight `driver()` using `removed_slot` to finish/drop, then close it.
+        if let Some(slot) = removed_slot {
+            while Arc::strong_count(&slot) > 1
+                || slot.cell.get().is_some_and(|d| Arc::strong_count(d) > 1)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if let Some(driver) = slot.cell.get() {
+                let _ = driver.close().await;
+            }
+        }
+
+        // Wait for any previously `retire()`d drivers for `id` to finish closing.
+        let pending: Vec<Arc<RetiringEntry>> = {
+            let map = self.retiring.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(id).cloned().unwrap_or_default()
+        };
+        for entry in pending {
+            while !entry.done.load(Ordering::Acquire) {
+                let notified = entry.notify.notified();
+                if entry.done.load(Ordering::Acquire) {
+                    break;
+                }
+                notified.await;
+            }
+        }
+
         Ok(guard)
     }
 
@@ -153,6 +194,16 @@ impl ConnectionManager {
             slot.retired.store(true, Ordering::Relaxed);
             slot
         };
+        let entry = Arc::new(RetiringEntry {
+            done: AtomicBool::new(false),
+            notify: Notify::new(),
+        });
+        {
+            let mut map = self.retiring.lock().unwrap_or_else(|e| e.into_inner());
+            map.entry(id.to_string()).or_default().push(entry.clone());
+        }
+        let retiring = self.retiring.clone();
+        let conn_id = id.to_string();
         tokio::spawn(async move {
             // Busy while a `driver()` call is still in flight on this slot or a caller holds
             // the driver.
@@ -163,6 +214,15 @@ impl ConnectionManager {
             }
             if let Some(driver) = slot.cell.get() {
                 let _ = driver.close().await;
+            }
+            entry.done.store(true, Ordering::Release);
+            entry.notify.notify_waiters();
+            let mut map = retiring.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(list) = map.get_mut(&conn_id) {
+                list.retain(|e| !Arc::ptr_eq(e, &entry));
+                if list.is_empty() {
+                    map.remove(&conn_id);
+                }
             }
         });
     }
@@ -198,6 +258,17 @@ impl DriverProvider for ConnectionManager {
                 })
                 .await
                 .map_err(|e| MantaError::Connection(format!("config load failed: {e}")))??;
+                // Re-check maintenance before opening the database file / network socket.
+                if self
+                    .maintenance
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(connection_id)
+                {
+                    return Err(MantaError::Connection(
+                        "Connection is temporarily unavailable during restore".into(),
+                    ));
+                }
                 self.registry.connect(cfg, secrets).await
             })
             .await;

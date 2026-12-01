@@ -107,8 +107,10 @@ pub struct BackupRestoreDialog {
     /// Tool detection & optional custom path.
     show_custom_tool: bool,
     custom_tool_input: Entity<InputState>,
+    last_tool_kind: Option<ToolKind>,
     tool_status: ToolStatus,
     tool_gen: u64,
+    probe_gen: u64,
     /// Running state, live progress, cancel flag, and poll task.
     running: bool,
     started_at: Option<Instant>,
@@ -166,9 +168,9 @@ impl BackupRestoreDialog {
             InputState::new(window, cx).placeholder("/path/to/pg_dump or mysqldump (optional)")
         });
 
-        let sub_input = cx.subscribe_in(&input_file, window, |this, _, event, _, cx| {
+        let sub_input = cx.subscribe_in(&input_file, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::Change) {
-                this.reprobe_restore_file(cx);
+                this.reprobe_restore_file(window, cx);
             }
         });
         let sub_prod = cx.subscribe_in(&prod_confirm, window, |_, _, event, _, cx| {
@@ -205,8 +207,10 @@ impl BackupRestoreDialog {
             prod_confirm,
             show_custom_tool: false,
             custom_tool_input,
+            last_tool_kind: None,
             tool_status: ToolStatus::Checking,
             tool_gen: 0,
+            probe_gen: 0,
             running: false,
             started_at: None,
             progress: BackupProgress::new(),
@@ -217,6 +221,7 @@ impl BackupRestoreDialog {
             focus: cx.focus_handle(),
             _subscriptions: vec![sub_input, sub_prod, sub_tool, sub_out],
         };
+        dialog.last_tool_kind = dialog.required_tool_kind();
         dialog.refresh_tool_detection(cx);
         dialog
     }
@@ -240,15 +245,28 @@ impl BackupRestoreDialog {
         cx.emit(BackupRestoreEvent::Closed);
     }
 
-    fn switch_tab(&mut self, tab: BackupRestoreTab, cx: &mut Context<Self>) {
+    fn switch_tab(&mut self, tab: BackupRestoreTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.running || self.tab == tab {
             return;
         }
         self.tab = tab;
         self.outcome = None;
         self.status_error = None;
+        self.sync_custom_tool_for_kind(window, cx);
         self.refresh_tool_detection(cx);
         cx.notify();
+    }
+
+    /// Clears `custom_tool_input` whenever the required CLI tool changes (e.g., `pg_dump` ->
+    /// `psql` or `psql` -> `pg_restore`) so a stale override path never invokes the wrong tool.
+    fn sync_custom_tool_for_kind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.required_tool_kind();
+        if next != self.last_tool_kind {
+            self.last_tool_kind = next;
+            self.show_custom_tool = false;
+            self.custom_tool_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
     }
 
     fn required_tool_kind(&self) -> Option<ToolKind> {
@@ -258,7 +276,8 @@ impl BackupRestoreDialog {
             (EngineKind::Postgres, BackupRestoreTab::Restore) => match &self.restore_probe {
                 Some(Ok(p)) if p.format == RestoreFormat::PgArchive => Some(ToolKind::PgRestore),
                 Some(Ok(_)) => Some(ToolKind::Psql),
-                _ => Some(ToolKind::Psql),
+                // Before a file is probed, detect both psql and pg_restore in refresh_tool_detection.
+                _ => None,
             },
             (EngineKind::MySql | EngineKind::MariaDb, BackupRestoreTab::Backup) => {
                 Some(ToolKind::MysqlDump)
@@ -271,16 +290,72 @@ impl BackupRestoreDialog {
     }
 
     fn refresh_tool_detection(&mut self, cx: &mut Context<Self>) {
-        let Some(kind) = self.required_tool_kind() else {
+        if self.conn.engine == EngineKind::Sqlite {
             self.tool_status = ToolStatus::BuiltIn;
             return;
-        };
+        }
         self.tool_gen += 1;
         let current_gen = self.tool_gen;
         self.tool_status = ToolStatus::Checking;
         let engine = self.conn.engine;
         let custom_raw = self.custom_tool_input.read(cx).value().trim().to_string();
         let custom = (!custom_raw.is_empty()).then(|| PathBuf::from(custom_raw));
+
+        // On PostgreSQL Restore before a file is probed, check both `psql` and `pg_restore`.
+        if engine == EngineKind::Postgres
+            && self.tab == BackupRestoreTab::Restore
+            && self.required_tool_kind().is_none()
+        {
+            let job = self.services.runtime.spawn_blocking(move || {
+                let psql = detect_tool(engine, ToolKind::Psql, None);
+                let pg_restore = detect_tool(engine, ToolKind::PgRestore, None);
+                (psql, pg_restore)
+            });
+            cx.spawn(async move |this, cx| {
+                let (psql, pg_restore) = job.await.unwrap_or((None, None));
+                this.update(cx, |dialog, cx| {
+                    if dialog.tool_gen != current_gen {
+                        return;
+                    }
+                    let summary = match (psql, pg_restore) {
+                        (Some(a), Some(b)) => ToolStatus::Ready(ToolInfo {
+                            path: a.path,
+                            version_line: Some(format!(
+                                "psql & pg_restore ready ({})",
+                                b.version_line
+                                    .or(a.version_line)
+                                    .unwrap_or_else(|| "detected".into())
+                            )),
+                            mysql_flavor: None,
+                        }),
+                        (Some(a), None) => ToolStatus::Ready(ToolInfo {
+                            path: a.path,
+                            version_line: Some("psql ready (pg_restore not found)".into()),
+                            mysql_flavor: None,
+                        }),
+                        (None, Some(b)) => ToolStatus::Ready(ToolInfo {
+                            path: b.path,
+                            version_line: Some("pg_restore ready (psql not found)".into()),
+                            mysql_flavor: None,
+                        }),
+                        (None, None) => ToolStatus::Missing {
+                            tool: "psql / pg_restore".into(),
+                            hint: ToolKind::Psql.install_hint(engine).to_string(),
+                        },
+                    };
+                    dialog.tool_status = summary;
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+            return;
+        }
+
+        let Some(kind) = self.required_tool_kind() else {
+            self.tool_status = ToolStatus::BuiltIn;
+            return;
+        };
         let job = self
             .services
             .runtime
@@ -346,6 +421,9 @@ impl BackupRestoreDialog {
                 return;
             };
             this.update_in(cx, |dialog, window, cx| {
+                if dialog.running {
+                    return;
+                }
                 if let Some(parent) = path.parent().filter(|d| d.is_dir()) {
                     let parent = parent.to_path_buf();
                     save_ui_prefs(cx, |prefs| prefs.backup_dir = Some(parent));
@@ -381,6 +459,9 @@ impl BackupRestoreDialog {
                 return;
             };
             this.update_in(cx, |dialog, window, cx| {
+                if dialog.running {
+                    return;
+                }
                 if let Some(parent) = path.parent().filter(|d| d.is_dir()) {
                     let parent = parent.to_path_buf();
                     save_ui_prefs(cx, |prefs| prefs.backup_dir = Some(parent));
@@ -389,7 +470,7 @@ impl BackupRestoreDialog {
                 dialog
                     .input_file
                     .update(cx, |s, cx| s.set_value(text, window, cx));
-                dialog.reprobe_restore_file(cx);
+                dialog.reprobe_restore_file(window, cx);
             })
             .ok();
         })
@@ -415,6 +496,9 @@ impl BackupRestoreDialog {
                 return;
             };
             this.update_in(cx, |dialog, window, cx| {
+                if dialog.running {
+                    return;
+                }
                 let text = path.display().to_string();
                 dialog
                     .custom_tool_input
@@ -426,19 +510,40 @@ impl BackupRestoreDialog {
         .detach();
     }
 
-    fn reprobe_restore_file(&mut self, cx: &mut Context<Self>) {
+    fn reprobe_restore_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.input_file.read(cx).value().trim().to_string();
+        self.probe_gen += 1;
+        let current_gen = self.probe_gen;
         if raw.is_empty() {
             self.restore_probe = None;
+            self.sync_custom_tool_for_kind(window, cx);
             self.refresh_tool_detection(cx);
             cx.notify();
             return;
         }
-        let probe = probe_restore_file(std::path::Path::new(&raw), self.conn.engine);
-        self.restore_probe = Some(probe);
-        self.status_error = None;
-        self.refresh_tool_detection(cx);
-        cx.notify();
+        let path = PathBuf::from(&raw);
+        let engine = self.conn.engine;
+        let job = self
+            .services
+            .runtime
+            .spawn_blocking(move || probe_restore_file(&path, engine));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(probe) = job.await else {
+                return;
+            };
+            this.update_in(cx, |dialog, window, cx| {
+                if dialog.probe_gen != current_gen || dialog.running {
+                    return;
+                }
+                dialog.restore_probe = Some(probe);
+                dialog.status_error = None;
+                dialog.sync_custom_tool_for_kind(window, cx);
+                dialog.refresh_tool_detection(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn load_tables_on_demand(&mut self, cx: &mut Context<Self>) {
@@ -520,14 +625,19 @@ impl BackupRestoreDialog {
             cx.notify();
             return;
         }
-        if self.table_scope == TableScope::Selected && self.selected_tables.is_empty() {
+        if !matches!(self.backup_opts.format, BackupFormat::SqliteFile)
+            && self.table_scope == TableScope::Selected
+            && self.selected_tables.is_empty()
+        {
             self.status_error = Some("Select at least one table to back up.".into());
             cx.notify();
             return;
         }
 
         let mut opts = self.backup_opts.clone();
-        opts.tables = if self.table_scope == TableScope::Selected {
+        opts.tables = if !matches!(self.backup_opts.format, BackupFormat::SqliteFile)
+            && self.table_scope == TableScope::Selected
+        {
             let mut list: Vec<String> = self.selected_tables.iter().cloned().collect();
             list.sort();
             list
@@ -692,7 +802,10 @@ impl BackupRestoreDialog {
         {
             return false;
         }
-        if self.table_scope == TableScope::Selected && self.selected_tables.is_empty() {
+        if !matches!(self.backup_opts.format, BackupFormat::SqliteFile)
+            && self.table_scope == TableScope::Selected
+            && self.selected_tables.is_empty()
+        {
             return false;
         }
         true
@@ -1068,7 +1181,10 @@ impl Render for BackupRestoreDialog {
                                         .child(
                                             Switch::new("bk-routines")
                                                 .checked(self.backup_opts.include_routines)
-                                                .disabled(!self.backup_opts.include_schema)
+                                                .disabled(
+                                                    !self.backup_opts.include_schema
+                                                        || scope == TableScope::Selected,
+                                                )
                                                 .label("Include routines")
                                                 .on_click(cx.listener(|this, v: &bool, _, cx| {
                                                     this.backup_opts.include_routines = *v;
@@ -1316,7 +1432,11 @@ impl Render for BackupRestoreDialog {
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .child(Input::new(&self.input_file).small()),
+                                                .child(
+                                                    Input::new(&self.input_file)
+                                                        .small()
+                                                        .disabled(read_only),
+                                                ),
                                         )
                                         .child(
                                             ghost_button(
@@ -1633,15 +1753,15 @@ impl Render for BackupRestoreDialog {
                                 .small()
                                 .px_4()
                                 .selected_index(tab_idx)
-                                .child(Tab::new().label("Backup"))
-                                .child(Tab::new().label("Restore"))
-                                .on_click(cx.listener(|this, idx: &usize, _, cx| {
+                                .child(Tab::new().label("Backup").disabled(self.running))
+                                .child(Tab::new().label("Restore").disabled(self.running))
+                                .on_click(cx.listener(|this, idx: &usize, window, cx| {
                                     let next = if *idx == 1 {
                                         BackupRestoreTab::Restore
                                     } else {
                                         BackupRestoreTab::Backup
                                     };
-                                    this.switch_tab(next, cx);
+                                    this.switch_tab(next, window, cx);
                                 })),
                         ),
                 )

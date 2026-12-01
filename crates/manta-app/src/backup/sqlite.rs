@@ -338,7 +338,8 @@ fn write_sqlite_sql_dump<W: Write>(
                 writeln!(out, "DROP TABLE IF EXISTS {qname};").map_err(io_err)?;
             }
             let stmt_sql = create_sql.trim().trim_end_matches(';');
-            writeln!(out, "{stmt_sql};").map_err(io_err)?;
+            // Put `;` on its own line so any trailing `-- comment` in `sqlite_master.sql` never swallows `;`.
+            writeln!(out, "{stmt_sql}\n;").map_err(io_err)?;
         }
         if opts.include_data {
             dump_table_rows(conn, table_name, cancel, out)?;
@@ -430,7 +431,7 @@ fn write_sqlite_sql_dump<W: Write>(
                 .map_err(io_err)?;
             }
             let stmt_sql = sql.trim().trim_end_matches(';');
-            writeln!(out, "{stmt_sql};").map_err(io_err)?;
+            writeln!(out, "{stmt_sql}\n;").map_err(io_err)?;
         }
     }
 
@@ -608,9 +609,25 @@ fn create_pre_restore_snapshot(db_path: &Path, progress: &BackupProgress) -> Opt
         return None;
     }
     let stamp = Utc::now().format("%Y%m%d_%H%M%S");
-    let mut bak_os = db_path.as_os_str().to_os_string();
-    bak_os.push(format!(".pre-restore-{stamp}.bak"));
-    let bak_path = PathBuf::from(bak_os);
+    let bak_path = {
+        let mut candidate = {
+            let mut os = db_path.as_os_str().to_os_string();
+            os.push(format!(".pre-restore-{stamp}.bak"));
+            PathBuf::from(os)
+        };
+        if candidate.exists() {
+            for seq in 1u32..=999 {
+                let mut os = db_path.as_os_str().to_os_string();
+                os.push(format!(".pre-restore-{stamp}-{seq}.bak"));
+                let next = PathBuf::from(os);
+                if !next.exists() {
+                    candidate = next;
+                    break;
+                }
+            }
+        }
+        candidate
+    };
 
     // Attempt WAL checkpoint + VACUUM INTO so WAL changes are captured in the safety snapshot.
     let vacuum_ok = (|| -> Option<()> {
@@ -1264,5 +1281,82 @@ mod tests {
             ),
             Err(BackupError::InMemoryUnsupported)
         ));
+    }
+
+    #[test]
+    fn regression_trailing_line_comment_in_ddl_and_same_second_bak_disambiguation() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("comment.db");
+        {
+            let conn = Connection::open(&src).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY);
+                 CREATE VIEW v AS SELECT id FROM t -- trailing comment in sqlite_master",
+            )
+            .unwrap();
+        }
+        let sql_out = dir.path().join("comment.sql");
+        let mut opts = BackupOptions::default_for(EngineKind::Sqlite);
+        opts.format = BackupFormat::SqlPlain;
+        let cancel = Arc::new(AtomicBool::new(false));
+        backup_sqlite(
+            &sqlite_cfg(&src),
+            &ResolvedSecrets::default(),
+            &sql_out,
+            &opts,
+            &BackupProgress::new(),
+            &cancel,
+        )
+        .unwrap();
+
+        let target = dir.path().join("restored_comment.db");
+        let r1 = restore_sqlite(
+            &sqlite_cfg(&target),
+            &ResolvedSecrets::default(),
+            &sql_out,
+            RestoreFormat::SqlPlain,
+            &RestoreOptions {
+                clean_before_restore: true,
+                stop_on_error: true,
+                custom_tool_path: None,
+            },
+            &BackupProgress::new(),
+            &cancel,
+        )
+        .unwrap();
+        assert!(r1.pre_restore_backup.is_none());
+
+        // Two restores back-to-back within the same second produce distinct `.bak` files.
+        let r2 = restore_sqlite(
+            &sqlite_cfg(&target),
+            &ResolvedSecrets::default(),
+            &sql_out,
+            RestoreFormat::SqlPlain,
+            &RestoreOptions {
+                clean_before_restore: true,
+                stop_on_error: true,
+                custom_tool_path: None,
+            },
+            &BackupProgress::new(),
+            &cancel,
+        )
+        .unwrap();
+        let r3 = restore_sqlite(
+            &sqlite_cfg(&target),
+            &ResolvedSecrets::default(),
+            &sql_out,
+            RestoreFormat::SqlPlain,
+            &RestoreOptions {
+                clean_before_restore: true,
+                stop_on_error: true,
+                custom_tool_path: None,
+            },
+            &BackupProgress::new(),
+            &cancel,
+        )
+        .unwrap();
+        assert_ne!(r2.pre_restore_backup, r3.pre_restore_backup);
+        assert!(r2.pre_restore_backup.unwrap().is_file());
+        assert!(r3.pre_restore_backup.unwrap().is_file());
     }
 }

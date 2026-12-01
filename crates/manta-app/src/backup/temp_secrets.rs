@@ -51,11 +51,12 @@ impl TempSecretDir {
         let mut file = opts
             .open(&path)
             .map_err(|e| format!("cannot create secret temp file: {e}"))?;
+        // Register immediately after creation so even partial writes are zero-wiped on Drop.
+        self.files.push(path.clone());
         file.write_all(contents)
             .map_err(|e| format!("cannot write secret temp file: {e}"))?;
         file.sync_all()
             .map_err(|e| format!("cannot sync secret temp file: {e}"))?;
-        self.files.push(path.clone());
         Ok(path)
     }
 

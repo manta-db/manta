@@ -67,6 +67,27 @@ pub struct ToolInfo {
     pub mysql_flavor: Option<MysqlFlavor>,
 }
 
+/// Environment variables scrubbed before launching database CLIs so ambient host
+/// configuration can never override Manta's TLS, host, or credential settings.
+const AMBIENT_ENV_SCRUB: &[&str] = &[
+    "PGHOST",
+    "PGHOSTADDR",
+    "PGPORT",
+    "PGUSER",
+    "PGDATABASE",
+    "PGPASSWORD",
+    "PGPASSFILE",
+    "PGSERVICE",
+    "PGOPTIONS",
+    "PGSSLMODE",
+    "PGSSLROOTCERT",
+    "PGSSLCERT",
+    "PGSSLKEY",
+    "MYSQL_PWD",
+    "MYSQL_HOST",
+    "MYSQL_TCP_PORT",
+];
+
 /// Pure, testable process specification built before spawning a database CLI.
 ///
 /// Custom `Debug` redacts all environment variable values so `PGPASSWORD` never appears in logs.
@@ -75,6 +96,7 @@ pub struct CommandSpec {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub env_additions: Vec<(String, String)>,
+    pub env_removals: Vec<String>,
 }
 
 impl fmt::Debug for CommandSpec {
@@ -84,6 +106,7 @@ impl fmt::Debug for CommandSpec {
             .field("program", &self.program)
             .field("args", &self.args)
             .field("env_keys", &env_keys)
+            .field("env_removals", &self.env_removals)
             .finish()
     }
 }
@@ -92,11 +115,18 @@ impl CommandSpec {
     pub fn to_std_command(&self) -> Command {
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.args);
+        for k in &self.env_removals {
+            cmd.env_remove(k);
+        }
         for (k, v) in &self.env_additions {
             cmd.env(k, v);
         }
         cmd
     }
+}
+
+fn default_env_removals() -> Vec<String> {
+    AMBIENT_ENV_SCRUB.iter().map(|s| (*s).to_string()).collect()
 }
 
 /// Detects the required CLI tool on `PATH` or standard OS install directories, or probes
@@ -261,17 +291,20 @@ fn probe_tool_info(path: PathBuf, kind: ToolKind) -> ToolInfo {
     let version_line = run_version_probe(&path);
     let mysql_flavor = match kind {
         ToolKind::MysqlDump | ToolKind::MysqlClient => {
-            let is_maria = version_line
-                .as_deref()
-                .is_some_and(|v| v.to_ascii_lowercase().contains("mariadb"))
-                || path
-                    .file_name()
-                    .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("mariadb"));
-            Some(if is_maria {
-                MysqlFlavor::MariaDb
+            let name_is_maria = path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("mariadb"));
+            if name_is_maria {
+                Some(MysqlFlavor::MariaDb)
             } else {
-                MysqlFlavor::OracleMysql
-            })
+                version_line.as_deref().map(|v| {
+                    if v.to_ascii_lowercase().contains("mariadb") {
+                        MysqlFlavor::MariaDb
+                    } else {
+                        MysqlFlavor::OracleMysql
+                    }
+                })
+            }
         }
         _ => None,
     };
@@ -391,6 +424,7 @@ pub fn build_pg_dump_command(
         program: tool.path.clone(),
         args,
         env_additions: env,
+        env_removals: default_env_removals(),
     })
 }
 
@@ -441,6 +475,7 @@ pub fn build_pg_restore_command(
         program: tool.path.clone(),
         args,
         env_additions: env,
+        env_removals: default_env_removals(),
     })
 }
 
@@ -485,14 +520,35 @@ fn append_pg_connection(
         env.push(("PGSSLMODE".to_string(), "require".to_string()));
     }
 
-    if cfg.tls.enabled
-        && let (Some(cert), Some(key_pem)) = (&cfg.tls.client_cert_path, &secrets.tls_client_key_pem)
-    {
-        let key_path = temp_dir.write_secret_file("pg-client.key", key_pem.as_bytes())?;
-        env.push(("PGSSLCERT".to_string(), cert.display().to_string()));
-        env.push(("PGSSLKEY".to_string(), key_path.display().to_string()));
+    if cfg.tls.enabled {
+        match (&cfg.tls.client_cert_path, &secrets.tls_client_key_pem) {
+            (Some(cert), Some(key_pem)) => {
+                let key_path = temp_dir.write_secret_file("pg-client.key", key_pem.as_bytes())?;
+                env.push(("PGSSLCERT".to_string(), cert.display().to_string()));
+                env.push(("PGSSLKEY".to_string(), key_path.display().to_string()));
+            }
+            (Some(_), None) => {
+                return Err(
+                    "TLS client certificate is configured, but no client key is stored".into(),
+                );
+            }
+            (None, Some(_)) => {
+                return Err(
+                    "TLS client key is stored, but no client certificate path is configured".into(),
+                );
+            }
+            (None, None) => {}
+        }
     }
     Ok(())
+}
+
+fn oracle_mysql_supports_column_statistics(tool: &ToolInfo) -> bool {
+    let Some(ver) = tool.version_line.as_deref() else {
+        return true;
+    };
+    // `mysqldump  Ver 8.0.36 ...` vs `Ver 10.13 Distrib 5.7.44`
+    !ver.contains("Distrib 5.")
 }
 
 /// Builds the [`CommandSpec`] for a MySQL / MariaDB backup (`mysqldump` / `mariadb-dump`).
@@ -523,6 +579,10 @@ pub fn build_mysql_dump_command(
         if opts.include_routines && opts.tables.is_empty() {
             args.push("--routines".to_string());
         }
+    } else {
+        // `mysqldump` enables `--triggers` by default; omit them in data-only dumps so restoring
+        // over existing tables does not fail with "Trigger already exists".
+        args.push("--skip-triggers".to_string());
     }
     if opts.include_schema && !opts.include_data {
         args.push("--no-data".to_string());
@@ -537,7 +597,9 @@ pub fn build_mysql_dump_command(
     args.push("--default-character-set=utf8mb4".to_string());
 
     if flavor == MysqlFlavor::OracleMysql {
-        args.push("--column-statistics=0".to_string());
+        if oracle_mysql_supports_column_statistics(tool) {
+            args.push("--column-statistics=0".to_string());
+        }
         args.push("--set-gtid-purged=OFF".to_string());
     }
 
@@ -555,6 +617,7 @@ pub fn build_mysql_dump_command(
         program: tool.path.clone(),
         args,
         env_additions: Vec::new(),
+        env_removals: default_env_removals(),
     })
 }
 
@@ -589,6 +652,7 @@ pub fn build_mysql_restore_command(
         program: tool.path.clone(),
         args,
         env_additions: Vec::new(),
+        env_removals: default_env_removals(),
     })
 }
 
@@ -670,12 +734,25 @@ fn append_mysql_connection(
         }
     }
 
-    if cfg.tls.enabled
-        && let (Some(cert), Some(key_pem)) = (&cfg.tls.client_cert_path, &secrets.tls_client_key_pem)
-    {
-        let key_path = temp_dir.write_secret_file("mysql-client.key", key_pem.as_bytes())?;
-        args.push(format!("--ssl-cert={}", cert.display()));
-        args.push(format!("--ssl-key={}", key_path.display()));
+    if cfg.tls.enabled {
+        match (&cfg.tls.client_cert_path, &secrets.tls_client_key_pem) {
+            (Some(cert), Some(key_pem)) => {
+                let key_path = temp_dir.write_secret_file("mysql-client.key", key_pem.as_bytes())?;
+                args.push(format!("--ssl-cert={}", cert.display()));
+                args.push(format!("--ssl-key={}", key_path.display()));
+            }
+            (Some(_), None) => {
+                return Err(
+                    "TLS client certificate is configured, but no client key is stored".into(),
+                );
+            }
+            (None, Some(_)) => {
+                return Err(
+                    "TLS client key is stored, but no client certificate path is configured".into(),
+                );
+            }
+            (None, None) => {}
+        }
     }
     Ok(())
 }
@@ -837,5 +914,45 @@ mod tests {
             .map(|p| p.parent().unwrap().file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["postgresql@17", "postgresql@16", "postgresql@14", "postgresql@9"]);
+    }
+
+    #[test]
+    fn regression_mysql_data_only_skips_triggers_ambient_env_scrubbed_and_mtls_mismatch_errors() {
+        let base = tempfile::tempdir().unwrap();
+        let mut tmp = TempSecretDir::new(base.path()).unwrap();
+
+        let mut cfg = ConnectionConfig::new("my", EngineKind::MySql, EnvTag::Local);
+        let mut opts = BackupOptions::default_for(EngineKind::MySql);
+        opts.include_schema = false;
+        opts.include_data = true;
+        let spec = build_mysql_dump_command(
+            &dummy_tool("mysqldump", Some(MysqlFlavor::OracleMysql)),
+            &cfg,
+            &ResolvedSecrets::default(),
+            "shop",
+            None,
+            &opts,
+            &mut tmp,
+        )
+        .unwrap();
+        assert!(spec.args.contains(&"--skip-triggers".to_string()));
+        assert!(spec.args.contains(&"--no-create-info".to_string()));
+        assert!(spec.env_removals.contains(&"PGSSLROOTCERT".to_string()));
+        assert!(spec.env_removals.contains(&"MYSQL_PWD".to_string()));
+
+        // mTLS client cert without stored key must error cleanly.
+        cfg.tls.enabled = true;
+        cfg.tls.client_cert_path = Some(PathBuf::from("/certs/c.pem"));
+        let err = build_mysql_dump_command(
+            &dummy_tool("mysqldump", Some(MysqlFlavor::OracleMysql)),
+            &cfg,
+            &ResolvedSecrets::default(),
+            "shop",
+            None,
+            &opts,
+            &mut tmp,
+        )
+        .unwrap_err();
+        assert!(err.contains("client key"), "{err}");
     }
 }
