@@ -438,6 +438,7 @@ impl ImportDataModel {
                                 origin: None,
                                 is_generated: false,
                                 on_update_expr: None,
+                                enum_values: Vec::new(),
                             },
                         )
                     })
@@ -556,6 +557,7 @@ mod tests {
             origin: None,
             is_generated: generated,
             on_update_expr: None,
+            enum_values: Vec::new(),
         }
     }
 

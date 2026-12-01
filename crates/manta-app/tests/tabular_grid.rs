@@ -20,6 +20,7 @@ fn col(name: &str, data_type: &str, pk: bool) -> ColumnInfo {
         origin: None,
         is_generated: false,
         on_update_expr: None,
+        enum_values: Vec::new(),
     }
 }
 

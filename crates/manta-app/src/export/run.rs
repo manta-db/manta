@@ -612,6 +612,7 @@ mod tests {
             origin: None,
             is_generated: false,
             on_update_expr: None,
+            enum_values: Vec::new(),
         };
         let cols = vec![col("a"), col("b")];
         let rows: Vec<Vec<Value>> = (1..=3)
@@ -736,6 +737,7 @@ mod tests {
             origin: None,
             is_generated: false,
             on_update_expr: None,
+            enum_values: Vec::new(),
         }];
         let cancel = AtomicBool::new(true);
         let res = write_loaded(&cols, &[vec![Value::Int(1)]], csv(), &path, &cancel);

@@ -16,6 +16,7 @@ fn sample_column(name: &str, data_type: &str) -> ColumnInfo {
         origin: None,
         is_generated: false,
         on_update_expr: None,
+        enum_values: Vec::new(),
     }
 }
 

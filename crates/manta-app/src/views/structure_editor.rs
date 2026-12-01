@@ -3881,6 +3881,11 @@ fn committed_object_schema(state: &SchemaEditorState) -> Option<ObjectSchema> {
             origin: c.original.as_ref().and_then(|o| o.origin.clone()),
             is_generated: c.is_generated,
             on_update_expr: c.on_update_expr.clone(),
+            enum_values: c
+                .original
+                .as_ref()
+                .map(|o| o.enum_values.clone())
+                .unwrap_or_default(),
         })
         .collect();
 
@@ -4044,6 +4049,7 @@ mod tests {
                 origin: None,
                 is_generated: false,
                 on_update_expr: None,
+                enum_values: Vec::new(),
             }],
             indexes: Vec::new(),
             foreign_keys: Vec::new(),
@@ -4096,6 +4102,7 @@ mod tests {
                 origin: None,
                 is_generated: false,
                 on_update_expr: None,
+                enum_values: Vec::new(),
             }],
             indexes: vec![IndexInfo {
                 name: "idx_cust".into(),

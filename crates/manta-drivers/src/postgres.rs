@@ -622,6 +622,7 @@ fn describe(stmt: &tokio_postgres::Statement) -> (Vec<Type>, Vec<ColumnInfo>) {
             origin: None,
             is_generated: false,
             on_update_expr: None,
+            enum_values: Vec::new(),
         })
         .collect();
     (types, columns)
@@ -744,7 +745,11 @@ async fn objects_schema(
                     a.attgenerated::text, \
                     EXISTS (SELECT 1 FROM pg_index i \
                             WHERE i.indrelid = a.attrelid AND i.indisprimary \
-                              AND a.attnum = ANY(i.indkey)) \
+                              AND a.attnum = ANY(i.indkey)), \
+                    ARRAY(SELECT e.enumlabel::text \
+                          FROM pg_enum e JOIN pg_type t ON t.oid = a.atttypid \
+                          WHERE e.enumtypid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END \
+                          ORDER BY e.enumsortorder) \
              FROM pg_attribute a \
              LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
              WHERE a.attrelid = ANY($1::int8[]::oid[]) AND a.attnum > 0 AND NOT a.attisdropped \
@@ -814,6 +819,7 @@ async fn objects_schema(
             origin: None,
             is_generated: !generated.is_empty(),
             on_update_expr: None,
+            enum_values: r.get(8),
         });
     }
     for r in &indexes {
@@ -1174,6 +1180,7 @@ impl DriverAdapter for PostgresDriver {
                                     origin: None,
                                     is_generated: false,
                                     on_update_expr: None,
+                                    enum_values: Vec::new(),
                                 })
                                 .collect();
                         }
@@ -1193,6 +1200,7 @@ impl DriverAdapter for PostgresDriver {
                                         origin: None,
                                         is_generated: false,
                                         on_update_expr: None,
+                                        enum_values: Vec::new(),
                                     })
                                     .collect();
                             }

@@ -52,6 +52,7 @@ impl DriverAdapter for Mock {
                 origin: None,
                 is_generated: false,
                 on_update_expr: None,
+                enum_values: Vec::new(),
             }],
             rows: vec![vec![Value::Int(1)]],
             ..Default::default()

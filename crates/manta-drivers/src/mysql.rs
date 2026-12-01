@@ -157,6 +157,7 @@ fn column_info(col: &Column) -> ColumnInfo {
         origin,
         is_generated: false,
         on_update_expr: None,
+        enum_values: Vec::new(),
     }
 }
 
@@ -646,6 +647,56 @@ pub(crate) fn extract_on_update_expr(extra: &str) -> Option<String> {
     None
 }
 
+/// Parses enum/set labels from a MySQL `COLUMN_TYPE` string like `enum('a','b')` or `set('x','y')`.
+pub(crate) fn parse_mysql_enum_values(column_type: &str) -> Vec<String> {
+    let Some((prefix, rest)) = column_type.trim().split_once('(') else {
+        return Vec::new();
+    };
+    let prefix = prefix.trim_end();
+    if !prefix.eq_ignore_ascii_case("enum") && !prefix.eq_ignore_ascii_case("set") {
+        return Vec::new();
+    }
+
+    let mut values = Vec::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        match c {
+            ')' => break,
+            '\'' => {
+                chars.next();
+                let mut val = String::new();
+                while let Some(ch) = chars.next() {
+                    if ch == '\\' {
+                        if let Some(escaped) = chars.next() {
+                            val.push(match escaped {
+                                'n' => '\n',
+                                'r' => '\r',
+                                't' => '\t',
+                                '0' => '\0',
+                                other => other,
+                            });
+                        }
+                    } else if ch == '\'' {
+                        if chars.peek() == Some(&'\'') {
+                            chars.next();
+                            val.push('\'');
+                        } else {
+                            break;
+                        }
+                    } else {
+                        val.push(ch);
+                    }
+                }
+                values.push(val);
+            }
+            _ => {
+                chars.next();
+            }
+        }
+    }
+    values
+}
+
 #[async_trait]
 impl DriverAdapter for MySqlDriver {
     fn engine(&self) -> EngineKind {
@@ -743,9 +794,11 @@ impl DriverAdapter for MySqlDriver {
             let extra = text(r, 6);
             let extra_lower = extra.to_ascii_lowercase();
             let bare_type = text(r, 7);
+            let column_type = text(r, 2);
+            let enum_values = parse_mysql_enum_values(&column_type);
             objects[i].columns.push(ColumnInfo {
                 name: text(r, 1),
-                data_type: text(r, 2),
+                data_type: column_type,
                 nullable: text(r, 3) == "YES",
                 is_primary_key: text(r, 4) == "PRI",
                 default_value: normalize_mysql_default(
@@ -760,6 +813,7 @@ impl DriverAdapter for MySqlDriver {
                     .split(|c: char| c.is_ascii_whitespace() || c == ',')
                     .any(|w| w == "generated"),
                 on_update_expr: extract_on_update_expr(&extra),
+                enum_values,
             });
         }
         let idx: Vec<Row> = conn
@@ -1706,5 +1760,18 @@ mod tests {
             Some("CURRENT_TIMESTAMP(6)".to_string())
         );
         assert_eq!(extract_on_update_expr("DEFAULT_GENERATED"), None);
+    }
+
+    #[test]
+    fn parse_mysql_enum_and_set_handles_commas_and_escaped_quotes() {
+        assert_eq!(
+            parse_mysql_enum_values("enum('pending','a,b','it''s','x\\'y')"),
+            vec!["pending", "a,b", "it's", "x'y"]
+        );
+        assert_eq!(
+            parse_mysql_enum_values("set('read','write')"),
+            vec!["read", "write"]
+        );
+        assert!(parse_mysql_enum_values("varchar(255)").is_empty());
     }
 }

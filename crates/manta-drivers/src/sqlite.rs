@@ -1,5 +1,6 @@
 //! SQLite driver (rusqlite on `spawn_blocking`, one connection per driver).
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -14,6 +15,8 @@ use manta_core::driver::{
     ScriptRunResult, SqlChunk, SqlImportOutcome, SqlImportProgress, SqlStreamMsg, Value,
 };
 use manta_core::{MantaError, Result};
+use regex::RegexBuilder;
+use rusqlite::functions::FunctionFlags;
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, params_from_iter};
 
@@ -82,6 +85,7 @@ fn column_infos(stmt: &rusqlite::Statement<'_>) -> Vec<ColumnInfo> {
                 origin,
                 is_generated: false,
                 on_update_expr: None,
+                enum_values: Vec::new(),
             }
         })
         .collect()
@@ -195,6 +199,44 @@ impl Drop for CancelOnDrop {
 /// VM instructions between progress-handler checks of the cancel flag.
 const PROGRESS_STEPS: i32 = 1000;
 
+fn value_ref_to_text(v: ValueRef<'_>) -> Option<Cow<'_, str>> {
+    match v {
+        ValueRef::Null | ValueRef::Blob(_) => None,
+        ValueRef::Text(bytes) => Some(String::from_utf8_lossy(bytes)),
+        ValueRef::Integer(i) => Some(Cow::Owned(i.to_string())),
+        ValueRef::Real(f) => Some(Cow::Owned(f.to_string())),
+    }
+}
+
+/// Registers SQLite's `REGEXP` operator (`regexp(pattern, value)`) as case-insensitive regex.
+fn register_regexp(conn: &Connection) -> std::result::Result<(), rusqlite::Error> {
+    conn.create_scalar_function(
+        "regexp",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let pattern_raw = ctx.get_raw(0);
+            if matches!(pattern_raw, ValueRef::Blob(_)) {
+                return Err(rusqlite::Error::UserFunctionError(
+                    "REGEXP pattern must be text".into(),
+                ));
+            }
+            let Some(pattern) = value_ref_to_text(pattern_raw) else {
+                return Ok(false);
+            };
+            let Some(text) = value_ref_to_text(ctx.get_raw(1)) else {
+                return Ok(false);
+            };
+            let re = RegexBuilder::new(&pattern)
+                .case_insensitive(true)
+                .size_limit(1 << 20)
+                .build()
+                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+            Ok(re.is_match(&text))
+        },
+    )
+}
+
 impl SqliteDriver {
     /// Opens the database at `cfg.file_path` (`:memory:` allowed).
     pub async fn connect(cfg: &ConnectionConfig, secrets: &ResolvedSecrets) -> Result<Self> {
@@ -212,6 +254,7 @@ impl SqliteDriver {
             // Fail now (not on first query) if the file is not a usable database.
             conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
                 .map_err(|e| MantaError::Connection(format!("not a usable database: {e}")))?;
+            register_regexp(&conn).map_err(db_err)?;
             Ok(Self {
                 conn: Arc::new(Mutex::new(Some(conn))),
             })
@@ -362,6 +405,7 @@ fn object_schema(
             origin: None,
             is_generated: false,
             on_update_expr: None,
+            enum_values: Vec::new(),
         })
     })?;
 
@@ -1215,5 +1259,43 @@ fn sqlite_import_sql(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use manta_core::connection::{ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets};
+
+    #[tokio::test]
+    async fn sqlite_regexp_matches_and_handles_invalid_pattern() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("regexp.sqlite");
+        let mut cfg = ConnectionConfig::new("test", EngineKind::Sqlite, EnvTag::Local);
+        cfg.file_path = Some(db_path);
+        let driver = SqliteDriver::connect(&cfg, &ResolvedSecrets::default())
+            .await
+            .unwrap();
+
+        driver
+            .execute_write(
+                "main",
+                "CREATE TABLE t (s TEXT);
+                 INSERT INTO t VALUES ('Alice'), ('bob'), (NULL);",
+            )
+            .await
+            .unwrap();
+
+        let res = driver
+            .execute_read("main", "SELECT s FROM t WHERE s REGEXP '^ali'", None)
+            .await
+            .unwrap();
+        assert_eq!(res.rows, vec![vec![Value::Text("Alice".into())]]);
+
+        let err = driver
+            .execute_read("main", "SELECT s FROM t WHERE s REGEXP '[unclosed'", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MantaError::Driver(_)));
     }
 }

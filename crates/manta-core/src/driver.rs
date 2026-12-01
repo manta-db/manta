@@ -112,6 +112,9 @@ pub struct ColumnInfo {
     /// MySQL/MariaDB `ON UPDATE CURRENT_TIMESTAMP` (preserved on MODIFY/CHANGE COLUMN).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_update_expr: Option<String>,
+    /// Enum/set labels for enum/set columns (empty for non-enum or query-result columns).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enum_values: Vec<String>,
 }
 
 /// Metadata describing an index on a database object.
@@ -590,6 +593,7 @@ mod tests {
                 origin: None,
                 is_generated: false,
                 on_update_expr: None,
+                enum_values: Vec::new(),
             };
             Ok(QueryResult {
                 columns: vec![col("a"), col("b")],
@@ -667,6 +671,7 @@ mod tests {
             origin: None,
             is_generated: false,
             on_update_expr: None,
+            enum_values: Vec::new(),
         };
         let v = serde_json::to_value(&col).unwrap();
         let obj = v.as_object().unwrap();
@@ -674,6 +679,7 @@ mod tests {
         assert!(obj.get("is_auto_generated").is_none());
         assert!(obj.get("is_generated").is_none());
         assert!(obj.get("on_update_expr").is_none());
+        assert!(obj.get("enum_values").is_none());
         let decoded: ColumnInfo = serde_json::from_str(
             r#"{"name":"a","data_type":"int","nullable":true,"is_primary_key":false,"default_value":null}"#,
         )
@@ -682,6 +688,13 @@ mod tests {
         assert!(!decoded.is_auto_generated);
         assert!(!decoded.is_generated);
         assert_eq!(decoded.on_update_expr, None);
+    }
+
+    #[test]
+    fn column_info_deserializes_without_enum_values() {
+        let json = r#"{"name":"id","data_type":"int4","nullable":false,"is_primary_key":true,"default_value":null}"#;
+        let col: ColumnInfo = serde_json::from_str(json).unwrap();
+        assert!(col.enum_values.is_empty());
     }
 
     #[test]

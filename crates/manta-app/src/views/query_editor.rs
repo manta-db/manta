@@ -1453,6 +1453,7 @@ impl QueryView {
                                                     origin: None,
                                                     is_generated: false,
                                                     on_update_expr: None,
+                                                    enum_values: Vec::new(),
                                                 })
                                                 .collect();
                                             let fk_vals: Vec<Value> = indices

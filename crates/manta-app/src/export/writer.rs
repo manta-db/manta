@@ -86,6 +86,7 @@ mod tests {
             origin: None,
             is_generated: false,
             on_update_expr: None,
+            enum_values: Vec::new(),
         }];
         let rows: Vec<Vec<Value>> = (1..=10).map(|i| vec![Value::Int(i)]).collect();
         let opts = CsvOptions {
@@ -108,6 +109,7 @@ mod tests {
                 origin: None,
                 is_generated: false,
                 on_update_expr: None,
+                enum_values: Vec::new(),
             },
             ColumnInfo {
                 name: "blob".into(),
@@ -119,6 +121,7 @@ mod tests {
                 origin: None,
                 is_generated: false,
                 on_update_expr: None,
+                enum_values: Vec::new(),
             },
         ];
         let rows = vec![

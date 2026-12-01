@@ -447,6 +447,7 @@ mod tests {
             origin: None,
             is_generated: false,
             on_update_expr: None,
+            enum_values: Vec::new(),
         }];
         preview(m.writer(None), &cols, &[vec![Value::Int(1)]])
     }
@@ -471,6 +472,7 @@ mod tests {
             origin: None,
             is_generated: false,
             on_update_expr: None,
+            enum_values: Vec::new(),
         }];
         let rows = [vec![Value::Int(1)]];
         let ddl = || Some("CREATE TABLE t (id int4);".to_string());
@@ -517,6 +519,7 @@ mod tests {
                 origin: None,
                 is_generated: false,
                 on_update_expr: None,
+                enum_values: Vec::new(),
             }],
             indexes: vec![],
             foreign_keys: vec![],
