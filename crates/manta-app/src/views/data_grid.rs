@@ -15,8 +15,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::grid::{
-    CellKind, GRID_KEY_ICON_PX, cell_preview, cell_style_kind, column_width, header_name_budget,
-    row_is_zebra,
+    CellKind, ColumnSpan, GRID_KEY_ICON_PX, cell_preview, cell_style_kind, column_width,
+    header_name_budget, row_is_zebra, visible_columns,
 };
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_app::ui::tokens::Palette;
@@ -254,6 +254,29 @@ pub fn cell_value(p: &Palette, value: &Value, staged: bool) -> Div {
         .child(cell_preview(value))
 }
 
+/// Columns worth building for the current sideways scroll of `h_scroll`. Bounded by the window
+/// width rather than the grid's last measured width, so a resize never shows unbuilt columns.
+pub fn columns_in_view(widths: &[Pixels], h_scroll: &ScrollHandle, window: &Window) -> ColumnSpan {
+    let widths: Vec<f32> = widths.iter().map(|w| f32::from(*w)).collect();
+    visible_columns(
+        &widths,
+        f32::from(-h_scroll.offset().x),
+        f32::from(window.viewport_size().width),
+    )
+}
+
+/// `row` holding `cells` (the columns of `span`) between spacers standing in for the columns
+/// it skips, so it keeps the full grid width.
+pub fn spanned_row(
+    row: Div,
+    span: &ColumnSpan,
+    cells: impl IntoIterator<Item = impl IntoElement>,
+) -> Div {
+    row.child(div().flex_none().w(px(span.before)))
+        .children(cells)
+        .child(div().flex_none().w(px(span.after)))
+}
+
 /// Placeholder text for an unset column of a draft row (`DEFAULT`).
 pub fn default_cell_value(p: &Palette) -> Div {
     div()
@@ -264,14 +287,17 @@ pub fn default_cell_value(p: &Palette) -> Div {
         .child("DEFAULT")
 }
 
-/// Rows `range` of `result`, without any interaction.
+/// Rows `range` of `result`, without any interaction; only the columns in view of `h_scroll`
+/// are built.
 pub fn read_only_rows(
     p: &Palette,
     result: &QueryResult,
     widths: &[Pixels],
     range: Range<usize>,
+    h_scroll: &ScrollHandle,
+    window: &Window,
 ) -> Vec<AnyElement> {
-    read_only_rows_with(p, result, widths, range, |_, _, cell| {
+    read_only_rows_with(p, result, widths, range, h_scroll, window, |_, _, cell| {
         cell.into_any_element()
     })
 }
@@ -282,21 +308,26 @@ pub fn read_only_rows_with(
     result: &QueryResult,
     widths: &[Pixels],
     range: Range<usize>,
+    h_scroll: &ScrollHandle,
+    window: &Window,
     mut decorate: impl FnMut(usize, usize, Stateful<Div>) -> AnyElement,
 ) -> Vec<AnyElement> {
     let columns = result.columns.len();
+    let span = columns_in_view(widths, h_scroll, window);
     range
         .filter_map(|r| {
             let row = result.rows.get(r)?;
-            Some(
-                body_row(p, r, false)
-                    .children(row.iter().enumerate().map(|(c, value)| {
-                        let cell = body_cell(p, r * columns + c, widths[c], value, false, false)
-                            .child(cell_value(p, value, false));
-                        decorate(r, c, cell)
-                    }))
-                    .into_any_element(),
-            )
+            let cells = row
+                .iter()
+                .enumerate()
+                .skip(span.range.start)
+                .take(span.range.len())
+                .map(|(c, value)| {
+                    let cell = body_cell(p, r * columns + c, widths[c], value, false, false)
+                        .child(cell_value(p, value, false));
+                    decorate(r, c, cell)
+                });
+            Some(spanned_row(body_row(p, r, false), &span, cells).into_any_element())
         })
         .collect()
 }

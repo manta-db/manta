@@ -1417,7 +1417,7 @@ impl QueryView {
                 let rows = uniform_list(
                     "query-rows",
                     result.rows.len(),
-                    cx.processor(|this, range: Range<usize>, _window, cx| match &this.rows {
+                    cx.processor(|this, range: Range<usize>, window, cx| match &this.rows {
                         Some((result, widths)) => {
                             let mono = mono_font(cx);
                             let weak_self = cx.entity().downgrade();
@@ -1427,6 +1427,8 @@ impl QueryView {
                                 result,
                                 widths,
                                 range,
+                                &this.h_scroll,
+                                window,
                                 |r, c, cell| {
                                     let cell_id = r * col_count + c;
                                     let target = origin_key(

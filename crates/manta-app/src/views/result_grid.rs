@@ -43,8 +43,15 @@ impl Render for ResultGrid {
         let rows = uniform_list(
             "result-rows",
             self.result.rows.len(),
-            cx.processor(|this, range: Range<usize>, _window, _cx| {
-                data_grid::read_only_rows(p, &this.result, &this.widths, range)
+            cx.processor(|this, range: Range<usize>, window, _cx| {
+                data_grid::read_only_rows(
+                    p,
+                    &this.result,
+                    &this.widths,
+                    range,
+                    &this.h_scroll,
+                    window,
+                )
             }),
         );
         data_grid::frame(

@@ -1575,7 +1575,9 @@ impl TableView {
         let rows = uniform_list(
             "grid-rows",
             total_rows,
-            cx.processor(|this, range: Range<usize>, _window, cx| this.render_rows(range, cx)),
+            cx.processor(|this, range: Range<usize>, window, cx| {
+                this.render_rows(range, window, cx)
+            }),
         );
         data_grid::frame(
             cx,
@@ -1637,11 +1639,18 @@ impl TableView {
 
     /// Builds only the rows in `range` (the visible ones): pinned draft rows at
     /// `0..draft_count`, followed by loaded page rows at `draft_count..`.
-    fn render_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// Only the columns in view are built (see [`data_grid::columns_in_view`]).
+    fn render_rows(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let p = palette(cx);
         let Some(page) = &self.page else {
             return Vec::new();
         };
+        let span = data_grid::columns_in_view(&page.widths, &self.h_scroll, window);
         let columns = &page.result.columns;
         let draft_count = self.staged.inserts.len();
         let schema = match &self.schema {
@@ -1655,7 +1664,12 @@ impl TableView {
             .filter_map(|display_index| {
                 if display_index < draft_count {
                     let draft_id = self.staged.inserts[display_index].id;
-                    let cells = columns.iter().enumerate().map(|(c, column)| {
+                    let in_view = columns
+                        .iter()
+                        .enumerate()
+                        .skip(span.range.start)
+                        .take(span.range.len());
+                    let cells = in_view.map(|(c, column)| {
                         let cell_id = display_index * columns.len() + c;
                         let val_opt = self.staged.draft_value(draft_id, &column.name).cloned();
                         let layout_val = val_opt.as_ref().unwrap_or(&Value::Null);
@@ -1766,11 +1780,9 @@ impl TableView {
                         })
                         .into_any_element()
                     });
-                    return Some(
-                        data_grid::body_row_with_tone(p, display_index, data_grid::RowTone::Draft)
-                            .children(cells)
-                            .into_any_element(),
-                    );
+                    let row =
+                        data_grid::body_row_with_tone(p, display_index, data_grid::RowTone::Draft);
+                    return Some(data_grid::spanned_row(row, &span, cells).into_any_element());
                 }
 
                 let r = display_index - draft_count;
@@ -1819,7 +1831,12 @@ impl TableView {
                         .collect(),
                     _ => Vec::new(),
                 };
-                let cells = columns.iter().enumerate().map(|(c, column)| {
+                let in_view = columns
+                    .iter()
+                    .enumerate()
+                    .skip(span.range.start)
+                    .take(span.range.len());
+                let cells = in_view.map(|(c, column)| {
                     let staged = (!is_deleted)
                         .then(|| {
                             pk.as_ref()
@@ -2093,11 +2110,8 @@ impl TableView {
                         cell_el
                     }
                 });
-                Some(
-                    data_grid::body_row_with_tone(p, r, tone)
-                        .children(cells)
-                        .into_any_element(),
-                )
+                let row = data_grid::body_row_with_tone(p, r, tone);
+                Some(data_grid::spanned_row(row, &span, cells).into_any_element())
             })
             .collect()
     }

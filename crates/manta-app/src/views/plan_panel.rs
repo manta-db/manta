@@ -784,10 +784,15 @@ impl PlanPanel {
                 "plan-raw-rows",
                 table.rows.len(),
                 cx.processor(
-                    |this, range: Range<usize>, _window, _cx| match &this.plan.table {
-                        Some(table) => {
-                            data_grid::read_only_rows(p, table, &column_widths(table), range)
-                        }
+                    |this, range: Range<usize>, window, _cx| match &this.plan.table {
+                        Some(table) => data_grid::read_only_rows(
+                            p,
+                            table,
+                            &column_widths(table),
+                            range,
+                            &this.raw_h,
+                            window,
+                        ),
                         None => Vec::new(),
                     },
                 ),

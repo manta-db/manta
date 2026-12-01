@@ -1,6 +1,8 @@
 //! GPUI-free logic behind the data grid and schema inspector: object references, the WHERE-bar
 //! policy check, paging, sorting, cell parsing and the reconstructed DDL.
 
+use std::ops::Range;
+
 use manta_core::connection::{AccessMode, EngineKind};
 use manta_core::driver::{ColumnInfo, ObjectSchema, SortDirection, SortSpec, Value};
 use manta_core::policy::{ExecutionIntent, check_execution};
@@ -277,6 +279,38 @@ pub fn scroll_x_to_reveal(widths: &[f32], col: usize, scrolled: f32, viewport: f
     }
 }
 
+/// The columns a grid row builds, and the widths of the ones it skips on either side.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnSpan {
+    pub range: Range<usize>,
+    /// Total width of the columns before `range`.
+    pub before: f32,
+    /// Total width of the columns after `range`.
+    pub after: f32,
+}
+
+/// Columns of `widths` that show in a `viewport` wide view scrolled by `scrolled` from the
+/// left edge, plus one more on each side so a scroll step never reveals an unbuilt column.
+pub fn visible_columns(widths: &[f32], scrolled: f32, viewport: f32) -> ColumnSpan {
+    let mut start = 0;
+    let mut left = 0.;
+    while start < widths.len() && left + widths[start] <= scrolled {
+        left += widths[start];
+        start += 1;
+    }
+    let mut end = start;
+    while end < widths.len() && left < scrolled + viewport {
+        left += widths[end];
+        end += 1;
+    }
+    let range = start.saturating_sub(1)..(end + 1).min(widths.len());
+    ColumnSpan {
+        before: widths[..range.start].iter().sum(),
+        after: widths[range.end..].iter().sum(),
+        range,
+    }
+}
+
 /// How the grid draws a cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellKind {
@@ -470,6 +504,28 @@ mod tests {
         let ddl = reconstruct_ddl(EngineKind::Postgres, &obj);
         assert!(ddl.contains("ON DELETE CASCADE"), "{ddl}");
         assert!(!ddl.contains("ON UPDATE NO ACTION"), "{ddl}");
+    }
+
+    #[test]
+    fn visible_columns_covers_the_view_plus_one_column_each_side() {
+        let w = [100., 100., 100., 100., 100., 100.];
+        // At the left edge: columns 0..3 are in view, plus column 3 to the right.
+        let span = visible_columns(&w, 0., 250.);
+        assert_eq!(span.range, 0..4);
+        assert_eq!((span.before, span.after), (0., 200.));
+        // Scrolled to 220: columns 2..5 are in view, plus 1 and 5 on either side.
+        let span = visible_columns(&w, 220., 250.);
+        assert_eq!(span.range, 1..6);
+        assert_eq!((span.before, span.after), (100., 0.));
+        // A column ending exactly at the left edge is out of view.
+        assert_eq!(visible_columns(&w, 200., 100.).range, 1..4);
+        // Skipped widths plus built widths always add up to the full width.
+        for scrolled in [0., 37., 150., 333., 600.] {
+            let span = visible_columns(&w, scrolled, 180.);
+            let built: f32 = w[span.range.clone()].iter().sum();
+            assert_eq!(span.before + built + span.after, 600.);
+        }
+        assert_eq!(visible_columns(&[], 0., 250.).range, 0..0);
     }
 
     #[test]
