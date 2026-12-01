@@ -4638,6 +4638,7 @@ dependencies = [
  "manta-terminal",
  "notify-rust",
  "percent-encoding",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

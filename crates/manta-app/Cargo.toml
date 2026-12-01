@@ -18,6 +18,7 @@ manta-drivers = { path = "../manta-drivers" }
 manta-terminal = { path = "../manta-terminal" }
 notify-rust = "4"
 percent-encoding = "2"
+regex = "1"
 rusqlite = "0.37"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
