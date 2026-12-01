@@ -2,6 +2,8 @@
 
 use manta_core::connection::EnvTag;
 
+use crate::grid_filter::HighlightColor;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
     pub bg: u32,
@@ -104,6 +106,30 @@ pub fn env_color(tag: EnvTag) -> u32 {
     }
 }
 
+/// Solid `0xRRGGBB` swatch colour for a conditional highlight [`HighlightColor`].
+pub fn highlight_swatch_rgb(color: HighlightColor) -> u32 {
+    match color {
+        HighlightColor::Red => 0xef4444,
+        HighlightColor::Amber => 0xf59e0b,
+        HighlightColor::Green => 0x22c55e,
+        HighlightColor::Blue => 0x3b82f6,
+        HighlightColor::Purple => 0xa855f7,
+        HighlightColor::Cyan => 0x06b6d4,
+        HighlightColor::Pink => 0xec4899,
+    }
+}
+
+/// Returns `(rgb, alpha)` calibrated so compositing the highlight tint over row surfaces
+/// keeps WCAG AA (`>= 4.5`) text contrast in both dark and light themes.
+pub fn highlight_tint(palette: &Palette, color: HighlightColor) -> (u32, f32) {
+    let alpha = if luminance(palette.bg) < 0.5 {
+        0.15
+    } else {
+        0.11
+    };
+    (highlight_swatch_rgb(color), alpha)
+}
+
 fn luminance(c: u32) -> f32 {
     let lin = |shift: u32| {
         let v = ((c >> shift) & 0xff) as f32 / 255.0;
@@ -121,4 +147,48 @@ pub fn contrast(fg: u32, bg: u32) -> f32 {
     let (a, b) = (luminance(fg), luminance(bg));
     let (hi, lo) = if a > b { (a, b) } else { (b, a) };
     (hi + 0.05) / (lo + 0.05)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::grid_filter::HighlightColor;
+
+    use super::*;
+
+    const ALL_HIGHLIGHT_COLORS: [HighlightColor; 7] = [
+        HighlightColor::Red,
+        HighlightColor::Amber,
+        HighlightColor::Green,
+        HighlightColor::Blue,
+        HighlightColor::Purple,
+        HighlightColor::Cyan,
+        HighlightColor::Pink,
+    ];
+
+    /// `fg` composited at `alpha` over the opaque `bg`.
+    fn blend(fg: u32, bg: u32, alpha: f32) -> u32 {
+        let ch = |shift: u32| {
+            let f = ((fg >> shift) & 0xff) as f32;
+            let b = ((bg >> shift) & 0xff) as f32;
+            ((f * alpha + b * (1.0 - alpha)).round() as u32) << shift
+        };
+        ch(16) | ch(8) | ch(0)
+    }
+
+    #[test]
+    fn highlight_tints_keep_aa_text_contrast_in_dark_and_light() {
+        for (name, p) in [("dark", DARK), ("light", LIGHT)] {
+            for color in ALL_HIGHLIGHT_COLORS {
+                let (rgb, alpha) = highlight_tint(&p, color);
+                for (surface_name, surface) in [("bg", p.bg), ("zebra", p.zebra)] {
+                    let blended = blend(rgb, surface, alpha);
+                    let r = contrast(p.text, blended);
+                    assert!(
+                        r >= 4.5,
+                        "{name} {color:?} over {surface_name} ({blended:06x}): contrast {r:.2} < 4.5"
+                    );
+                }
+            }
+        }
+    }
 }

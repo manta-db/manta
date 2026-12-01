@@ -58,6 +58,10 @@ gpui_kit::actions!(
         CopyHistoryRun,
         /// Peeks at the foreign-key target of the selected cell (Ctrl+Enter, Cmd+Enter on macOS).
         PeekReference,
+        /// Toggles the Cell Inspector drawer for the selected cell (Space).
+        ToggleInspector,
+        /// Commits staged edits in the Table grid or Cell Inspector (Ctrl+S, Cmd+S on macOS).
+        CommitStaged,
         /// Copies the selected cell in the Table grid (Ctrl+C, Cmd+C on macOS).
         CopyGridCell,
         /// Stages deletion of selected row(s) or removes selected draft in the Table grid (Delete, Cmd+Backspace on macOS).
@@ -87,6 +91,8 @@ pub const ENGINE_PICKER: &str = "EnginePicker";
 pub const QUERY_VIEW: &str = "QueryView";
 /// Key context of a Table tab's data grid.
 pub const TABLE_GRID: &str = "TableGrid";
+/// Key context of a Table tab's cell inspector drawer.
+pub const CELL_INSPECTOR: &str = "CellInspector";
 /// Peek-reference chord of a Table grid.
 const PEEK_KEYS: &str = if cfg!(target_os = "macos") {
     "cmd-enter"
@@ -152,6 +158,12 @@ pub const DELETE_SHORTCUT_LABEL: &str = if cfg!(target_os = "macos") {
 };
 /// Save chord of a Query tab.
 const SAVE_QUERY_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-s"
+} else {
+    "ctrl-s"
+};
+/// Commit-staged chord of a Table grid and Cell Inspector.
+const COMMIT_STAGED_KEYS: &str = if cfg!(target_os = "macos") {
     "cmd-s"
 } else {
     "ctrl-s"
@@ -232,6 +244,9 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-backspace", DeleteHistoryRun, Some(HISTORY_LIST)),
         KeyBinding::new(COPY_KEYS, CopyHistoryRun, Some(HISTORY_LIST)),
         KeyBinding::new(PEEK_KEYS, PeekReference, Some(TABLE_GRID)),
+        KeyBinding::new("space", ToggleInspector, Some(TABLE_GRID)),
+        KeyBinding::new(COMMIT_STAGED_KEYS, CommitStaged, Some(TABLE_GRID)),
+        KeyBinding::new(COMMIT_STAGED_KEYS, CommitStaged, Some(CELL_INSPECTOR)),
         KeyBinding::new(COPY_KEYS, CopyGridCell, Some(TABLE_GRID)),
         KeyBinding::new("delete", DeleteGridRows, Some(TABLE_GRID)),
         KeyBinding::new("up", SelectCellUp, Some(TABLE_GRID)),
@@ -263,12 +278,45 @@ pub fn bind_keys(cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any as _;
+
     use super::*;
 
     #[test]
     fn export_chord_is_not_allowed_in_terminal() {
         assert!(!allowed_in_terminal(
             &Keystroke::parse("ctrl-shift-x").unwrap()
+        ));
+    }
+
+    #[test]
+    fn grid_and_inspector_shortcuts_are_bound() {
+        let bindings = key_bindings();
+        let has_binding = |chord: &'static str, context: &str, action_type: std::any::TypeId| {
+            let ks = Keystroke::parse(chord).expect("valid keystroke");
+            bindings.iter().any(|b| {
+                matches!(b.keystrokes(), [k] if *k.inner() == ks)
+                    && b.predicate().is_some_and(|p| p.to_string() == context)
+                    && b.action().type_id() == action_type
+            })
+        };
+
+        assert!(has_binding("space", TABLE_GRID, ToggleInspector.type_id()));
+
+        let commit_chord = if cfg!(target_os = "macos") {
+            "cmd-s"
+        } else {
+            "ctrl-s"
+        };
+        assert!(has_binding(
+            commit_chord,
+            TABLE_GRID,
+            CommitStaged.type_id()
+        ));
+        assert!(has_binding(
+            commit_chord,
+            CELL_INSPECTOR,
+            CommitStaged.type_id()
         ));
     }
 }
