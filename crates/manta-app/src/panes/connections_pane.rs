@@ -470,7 +470,7 @@ fn row(
                     .gap_1()
                     .children(tags.iter().take(visible_tags).enumerate().map(|(i, tag)| {
                         let is_active = active_tag
-                            .is_some_and(|active| active.eq_ignore_ascii_case(tag));
+                            .is_some_and(|active| active.to_lowercase() == tag.to_lowercase());
                         let tag_value = tag.clone();
                         div()
                             .id(SharedString::from(format!(

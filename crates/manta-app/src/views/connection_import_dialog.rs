@@ -107,9 +107,9 @@ impl ImportConnectionsDialog {
         let group_override = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Optional group name for imported connections")
         });
-        let folder_sub = cx.subscribe_in(&folder_input, window, |this, _, event, _, cx| {
+        let folder_sub = cx.subscribe_in(&folder_input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) && this.tab == ImportTab::Project {
-                this.scan_project_folder(cx);
+                this.scan_project_folder(window, cx);
             }
         });
         let mut dialog = Self {
@@ -146,6 +146,10 @@ impl ImportConnectionsDialog {
         }
     }
 
+    pub fn is_saving(&self) -> bool {
+        self.saving
+    }
+
     fn cancel(&mut self, cx: &mut Context<Self>) {
         if self.saving {
             return;
@@ -158,14 +162,20 @@ impl ImportConnectionsDialog {
             return;
         }
         self.tab = tab;
+        self.scan_gen += 1;
+        self.scanning = false;
         self.status = None;
         self.rows.clear();
         self.skipped_summary = None;
         self.warnings.clear();
         self.scanned_paths.clear();
+        // Reset group override when switching tabs so Project folder names never overwrite
+        // Client-imported groups (or vice versa).
+        self.group_override
+            .update(cx, |s, cx| s.set_value("", window, cx));
         match tab {
             ImportTab::Client => {
-                if self.client_reports.is_empty() && !self.scanning {
+                if self.client_reports.is_empty() {
                     self.start_initial_client_scan(cx);
                 } else {
                     self.load_cached_client(self.client);
@@ -197,9 +207,17 @@ impl ImportConnectionsDialog {
             };
             this.update(cx, |dialog, cx| {
                 for (client, report) in results {
-                    dialog
-                        .client_reports
-                        .insert(client, ClientScanCache { report });
+                    // Never clobber a client report that was manually browsed while initial scan ran.
+                    if dialog.scan_gen == current_gen {
+                        dialog
+                            .client_reports
+                            .insert(client, ClientScanCache { report });
+                    } else {
+                        dialog
+                            .client_reports
+                            .entry(client)
+                            .or_insert(ClientScanCache { report });
+                    }
                 }
                 // Only update the visible rows if this scan wasn't superseded by user action.
                 if dialog.scan_gen == current_gen {
@@ -293,6 +311,9 @@ impl ImportConnectionsDialog {
                 return;
             };
             this.update(cx, |dialog, cx| {
+                if dialog.tab != ImportTab::Client || dialog.saving {
+                    return;
+                }
                 dialog.user_interacted = true;
                 dialog.scan_gen += 1;
                 let current_gen = dialog.scan_gen;
@@ -306,7 +327,7 @@ impl ImportConnectionsDialog {
                 cx.spawn(async move |this, cx| {
                     let outcome = job.await;
                     this.update(cx, |dialog, cx| {
-                        if dialog.scan_gen != current_gen {
+                        if dialog.scan_gen != current_gen || dialog.tab != ImportTab::Client {
                             return;
                         }
                         dialog.scanning = false;
@@ -354,6 +375,9 @@ impl ImportConnectionsDialog {
                 return;
             };
             this.update_in(cx, |dialog, window, cx| {
+                if dialog.tab != ImportTab::Project || dialog.saving {
+                    return;
+                }
                 let text = path.display().to_string();
                 dialog
                     .folder_input
@@ -367,14 +391,14 @@ impl ImportConnectionsDialog {
                         .group_override
                         .update(cx, |s, cx| s.set_value(name, window, cx));
                 }
-                dialog.scan_project_folder(cx);
+                dialog.scan_project_folder(window, cx);
             })
             .ok();
         })
         .detach();
     }
 
-    fn scan_project_folder(&mut self, cx: &mut Context<Self>) {
+    fn scan_project_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.saving {
             return;
         }
@@ -385,6 +409,7 @@ impl ImportConnectionsDialog {
             return;
         }
         let root = PathBuf::from(&raw);
+        let group_blank = self.group_override.read(cx).value().trim().is_empty();
         self.scan_gen += 1;
         let current_gen = self.scan_gen;
         self.scanning = true;
@@ -394,15 +419,27 @@ impl ImportConnectionsDialog {
             .runtime
             .spawn_blocking(move || detect_project_connections(&root, &existing));
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let outcome = job.await;
-            this.update(cx, |dialog, cx| {
-                if dialog.scan_gen != current_gen {
+            this.update_in(cx, |dialog, window, cx| {
+                if dialog.scan_gen != current_gen || dialog.tab != ImportTab::Project {
                     return;
                 }
                 dialog.scanning = false;
                 match outcome {
                     Ok(report) => {
+                        if group_blank
+                            && let Some(folder) = report
+                                .scanned_paths
+                                .first()
+                                .and_then(|p| p.file_name())
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .and_then(|s| normalize_group(&s))
+                        {
+                            dialog
+                                .group_override
+                                .update(cx, |s, cx| s.set_value(folder, window, cx));
+                        }
                         dialog.apply_report_clone(&report);
                     }
                     Err(err) => {
@@ -421,6 +458,9 @@ impl ImportConnectionsDialog {
     }
 
     fn set_all_selected(&mut self, selected: bool, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
         for row in &mut self.rows {
             row.selected = selected;
         }
@@ -428,6 +468,9 @@ impl ImportConnectionsDialog {
     }
 
     fn toggle_row(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
         if let Some(row) = self.rows.get_mut(idx) {
             row.selected = !row.selected;
             cx.notify();
@@ -652,8 +695,8 @@ impl Render for ImportConnectionsDialog {
                             primary_button("scan-project-folder", "Scan", Some(IconName::FolderSearch))
                                 .loading(self.scanning)
                                 .disabled(self.saving)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.scan_project_folder(cx)
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.scan_project_folder(window, cx)
                                 })),
                         ),
                 )
@@ -1014,7 +1057,7 @@ impl Render for ImportConnectionsDialog {
                         .child(
                             primary_button("confirm-import-connections", import_label, None)
                                 .loading(self.saving)
-                                .disabled(selected == 0 || self.scanning)
+                                .disabled(selected == 0 || self.scanning || self.saving)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.import_selected(cx)
                                 })),

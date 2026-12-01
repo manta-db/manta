@@ -45,10 +45,11 @@ pub fn matches_filter(conn: &ConnectionConfig, filter: &ConnectionFilter) -> boo
     if filter.favorites_only && !conn.favorite {
         return false;
     }
-    if let Some(tag) = filter.tag.as_deref().map(str::trim).filter(|t| !t.is_empty())
-        && !conn.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
-    {
-        return false;
+    if let Some(tag) = filter.tag.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        let wanted = tag.to_lowercase();
+        if !conn.tags.iter().any(|t| t.to_lowercase() == wanted) {
+            return false;
+        }
     }
     let query = filter.query.trim();
     if query.is_empty() {
@@ -234,20 +235,28 @@ fn normalize_host(raw: Option<&str>) -> String {
 }
 
 /// Lexical `.` / `..` path normalization when `fs::canonicalize` fails (e.g. non-existent file).
+/// Preserves leading `..` segments on relative paths and never strips `RootDir`/`Prefix`.
 pub fn normalize_path_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
+    let mut comps: Vec<Component<'_>> = Vec::new();
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp.as_os_str());
+            Component::ParentDir => match comps.last() {
+                Some(Component::Normal(_)) => {
+                    comps.pop();
                 }
-            }
-            other => out.push(other.as_os_str()),
+                Some(Component::RootDir | Component::Prefix(_)) => {
+                    // `/../x` normalizes to `/x` without popping root.
+                }
+                None | Some(Component::ParentDir) => {
+                    comps.push(Component::ParentDir);
+                }
+                Some(Component::CurDir) => unreachable!(),
+            },
+            other => comps.push(other),
         }
     }
-    out
+    comps.into_iter().collect()
 }
 
 /// Computes the deduplication fingerprint for `cfg`.
@@ -388,5 +397,15 @@ mod tests {
         let mut s2 = ConnectionConfig::new("s2", EngineKind::Sqlite, EnvTag::Local);
         s2.file_path = Some(PathBuf::from("/tmp/dir/a.db"));
         assert_eq!(fingerprint(&s1), fingerprint(&s2));
+
+        // Regression: leading `..` and `/../` must not be corrupted or stripped.
+        assert_eq!(
+            normalize_path_lexical(Path::new("../../app.db")),
+            PathBuf::from("../../app.db")
+        );
+        assert_eq!(
+            normalize_path_lexical(Path::new("/../app.db")),
+            PathBuf::from("/app.db")
+        );
     }
 }

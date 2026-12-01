@@ -288,8 +288,8 @@ pub fn unescape_entities(input: &str) -> String {
         let after = &rest[amp + 1..];
         let Some(semi) = after.find(';') else {
             out.push('&');
-            rest = after;
-            continue;
+            out.push_str(after);
+            return out;
         };
         let entity = &after[..semi];
         let decoded = match entity {

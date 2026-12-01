@@ -1056,12 +1056,8 @@ impl Shell {
             Some(group) => worktree.open_tab_in(group, kind),
             None => worktree.open_tab(kind),
         };
-        // A terminal never takes keys from under the confirm dialog.
-        if self.state.active_worktree_key() == Some(&key)
-            && self.delete_confirm.is_none()
-            && self.close_export_confirm.is_none()
-            && self.table_confirm.is_none()
-        {
+        // A terminal never takes keys from under an open modal dialog.
+        if self.state.active_worktree_key() == Some(&key) && !self.has_modal_open() {
             terminal.focus_handle(cx).focus(window, cx);
         }
         let conn = &request.connection;
@@ -2160,9 +2156,21 @@ impl Shell {
     }
 
     /// Esc outside the palette: closes the "+" menu; otherwise lets the key go on.
+    fn has_modal_open(&self) -> bool {
+        self.form.is_some()
+            || self.connection_import_dialog.is_some()
+            || self.mcp_dialog.is_some()
+            || self.import_modal.is_some()
+            || self.delete_confirm.is_some()
+            || self.close_export_confirm.is_some()
+            || self.table_confirm.is_some()
+    }
+
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.connection_import_dialog.is_some() {
-            self.close_import_connections_dialog(window, cx);
+        if let Some((dialog, _)) = &self.connection_import_dialog {
+            if !dialog.read(cx).is_saving() {
+                self.close_import_connections_dialog(window, cx);
+            }
         } else if self.mcp_dialog.is_some() {
             self.close_mcp_dialog(window, cx);
         } else if self.palette.open {
@@ -2198,7 +2206,7 @@ impl Shell {
     }
 
     fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.form.is_some() || self.connection_import_dialog.is_some() {
+        if self.has_modal_open() {
             return;
         }
         let services = self.form_services();
@@ -2215,7 +2223,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.form.is_some() || self.connection_import_dialog.is_some() {
+        if self.has_modal_open() {
             return;
         }
         let store = self.services.store.clone();
@@ -2248,7 +2256,7 @@ impl Shell {
                 return;
             };
             this.update_in(cx, |shell, window, cx| {
-                if shell.form.is_some() {
+                if shell.has_modal_open() {
                     return;
                 }
                 let services = shell.form_services();
@@ -2345,7 +2353,7 @@ impl Shell {
         if self
             .conn_filter_tag
             .as_deref()
-            .is_some_and(|cur| cur.eq_ignore_ascii_case(&tag))
+            .is_some_and(|cur| cur.to_lowercase() == tag.to_lowercase())
         {
             self.conn_filter_tag = None;
         } else {
@@ -2425,14 +2433,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.connection_import_dialog.is_some()
-            || self.mcp_dialog.is_some()
-            || self.form.is_some()
-            || self.delete_confirm.is_some()
-            || self.close_export_confirm.is_some()
-            || self.table_confirm.is_some()
-            || self.import_modal.is_some()
-        {
+        if self.has_modal_open() {
             return;
         }
         if self.palette.open {

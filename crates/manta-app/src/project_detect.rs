@@ -333,7 +333,8 @@ fn read_bounded_utf8(path: &Path, warnings: &mut Vec<String>) -> Option<String> 
         ));
         return None;
     }
-    String::from_utf8(buf).ok()
+    let text = String::from_utf8(buf).ok()?;
+    Some(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
 }
 
 fn has_sqlite_magic(path: &Path) -> bool {
@@ -473,12 +474,12 @@ fn unescape_double_quoted(s: &str) -> String {
     out
 }
 
-/// Strips an inline `#` comment ONLY when preceded by ASCII whitespace, so passwords like
-/// `foo#bar` remain intact.
+/// Strips an inline `#` comment when at index 0 or preceded by ASCII whitespace, so unquoted
+/// passwords like `foo#bar` remain intact while `PGPASSWORD= # comment` becomes empty.
 fn strip_unquoted_comment(s: &str) -> &str {
     let bytes = s.as_bytes();
-    for i in 1..bytes.len() {
-        if bytes[i] == b'#' && bytes[i - 1].is_ascii_whitespace() {
+    for i in 0..bytes.len() {
+        if bytes[i] == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
             return &s[..i];
         }
     }
@@ -780,6 +781,39 @@ fn scan_dotenv_vars(
 
 // --------------------------------------------------------------------------- Prisma scanner
 
+/// Strips `//` comments outside single/double-quoted strings so literal URLs like
+/// `"postgresql://..."` are preserved.
+fn strip_prisma_comment(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && in_double {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if !in_single && !in_double && b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/'
+        {
+            return &s[..i];
+        }
+        i += 1;
+    }
+    s
+}
+
 fn scan_prisma(
     root: &Path,
     prisma_path: &Path,
@@ -797,7 +831,7 @@ fn scan_prisma(
     let mut url_expr: Option<String> = None;
 
     for raw_line in text.lines() {
-        let line = raw_line.split("//").next().unwrap_or("").trim();
+        let line = strip_prisma_comment(raw_line).trim();
         if line.is_empty() {
             continue;
         }
@@ -864,8 +898,9 @@ fn emit_prisma_datasource(
             else {
                 return;
             };
-            // Prefer `<root>/.env` then `<root>/.env.local`, then any `.env` file containing `var`.
-            let preferred = [root.join(".env"), root.join(".env.local")];
+            // Prefer `<root>/.env.local` over `<root>/.env` (matching build_root_env_map),
+            // then any other `.env*` file defining `var`.
+            let preferred = [root.join(".env.local"), root.join(".env")];
             let found = preferred
                 .iter()
                 .find_map(|p| {
@@ -894,9 +929,21 @@ fn emit_prisma_datasource(
         return;
     };
     if (is_sqlite_provider || fill.engine == EngineKind::Sqlite)
-        && let (Some(ep), Some(var)) = (claimed_env_path, claimed_var)
+        && let Some(var) = claimed_var
     {
-        prisma_claimed.insert((ep, var));
+        if let Some(ep) = claimed_env_path {
+            prisma_claimed.insert((ep, var.clone()));
+        }
+        // Also claim any sibling root `.env` / `.env.local` definitions of the same SQLite var
+        // so neither emits a broken root-relative duplicate alongside Prisma's path.
+        for candidate_env in [root.join(".env"), root.join(".env.local")] {
+            if env_files
+                .iter()
+                .any(|(ep, _, vars)| ep == &candidate_env && vars.contains_key(&var))
+            {
+                prisma_claimed.insert((candidate_env, var.clone()));
+            }
+        }
     }
 
     // Prisma resolves relative SQLite paths relative to `schema.prisma`'s directory!
@@ -1223,7 +1270,12 @@ fn parse_compose_services(text: &str, root_env: &BTreeMap<String, String>) -> Ve
         }
 
         // Service-level property (`image:`, `ports:`, `environment:`).
-        if prop_indent.is_none() || indent == prop_indent.unwrap() {
+        // Valid YAML allows sequence items (`- ...`) aligned at the same indent as `ports:` /
+        // `environment:`, so keep the active subsection when encountering a `-` item.
+        if prop_indent.is_none()
+            || (indent == prop_indent.unwrap()
+                && !(sub != SubSection::None && trimmed.starts_with('-')))
+        {
             flush_long_port(
                 &mut services,
                 &mut long_port_host,
@@ -1343,6 +1395,8 @@ fn scan_rails_database_yml(
     report: &mut ScanReport,
 ) {
     let source = rel_display(root, path);
+    // Resolve relative SQLite paths against the Rails app dir (`<app>/config/database.yml` -> `<app>`).
+    let app_dir = path.parent().and_then(Path::parent).unwrap_or(root);
     let mut anchors: HashMap<String, BTreeMap<String, String>> = HashMap::new();
     let mut sections: Vec<(String, BTreeMap<String, String>)> = Vec::new();
     let mut current_name: Option<String> = None;
@@ -1437,7 +1491,7 @@ fn scan_rails_database_yml(
                 format!("{project_label} ({sec_name})"),
                 env_tag,
                 fill,
-                root,
+                app_dir,
                 source.clone(),
             )
         {
@@ -1467,7 +1521,7 @@ fn scan_rails_database_yml(
             if is_sqlite_memory(db) {
                 continue;
             }
-            cfg.file_path = Some(resolve_rel_path(root, db));
+            cfg.file_path = Some(resolve_rel_path(app_dir, db));
             report.candidates.push(ImportCandidate {
                 config: cfg,
                 secrets: ResolvedSecrets::default(),
@@ -1710,5 +1764,64 @@ production:
                 .unwrap()
                 .ends_with("real.sqlite")
         );
+    }
+
+    #[test]
+    fn regression_prisma_literal_url_compose_aligned_lists_and_bom_empty_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // 1. Prisma literal URL must not be truncated at `://`.
+        std::fs::create_dir_all(root.join("prisma")).unwrap();
+        std::fs::write(
+            root.join("prisma/schema.prisma"),
+            r#"
+datasource db {
+  provider = "postgresql"
+  url      = "postgresql://lituser:litpw@127.0.0.1:5434/litdb" // trailing comment
+}
+"#,
+        )
+        .unwrap();
+
+        // 2. Docker Compose with indent-aligned `-` lists under `ports:` / `environment:`.
+        std::fs::write(
+            root.join("docker-compose.yml"),
+            "\u{feff}services:\n  db:\n    image: postgres:16\n    ports:\n    - \"5433:5432\"\n    environment:\n    - POSTGRES_USER=aligned\n    - POSTGRES_PASSWORD=alignedpw\n    - POSTGRES_DB=aligneddb\n",
+        )
+        .unwrap();
+
+        // 3. UTF-8 BOM + empty password followed by `# comment` must NOT treat `# comment` as password.
+        std::fs::write(
+            root.join(".env"),
+            "\u{feff}PGHOST=10.0.0.9\nPGUSER=bomuser\nPGPASSWORD= # comment only\nPGDATABASE=bomdb\n",
+        )
+        .unwrap();
+
+        let report = detect_project_connections(root, &[]);
+        let prisma = report
+            .candidates
+            .iter()
+            .find(|c| c.config.default_database.as_deref() == Some("litdb"))
+            .expect("Prisma literal URL should be detected");
+        assert_eq!(prisma.config.port, Some(5434));
+        assert_eq!(prisma.secrets.password.as_deref(), Some("litpw"));
+
+        let compose = report
+            .candidates
+            .iter()
+            .find(|c| c.config.default_database.as_deref() == Some("aligneddb"))
+            .expect("Compose indent-aligned lists should be detected");
+        assert_eq!(compose.config.port, Some(5433));
+        assert_eq!(compose.config.username.as_deref(), Some("aligned"));
+        assert_eq!(compose.secrets.password.as_deref(), Some("alignedpw"));
+
+        let bom = report
+            .candidates
+            .iter()
+            .find(|c| c.config.default_database.as_deref() == Some("bomdb"))
+            .expect("BOM-prefixed .env should be detected");
+        assert!(bom.secrets.password.is_none());
+        assert!(bom.needs_password);
     }
 }
