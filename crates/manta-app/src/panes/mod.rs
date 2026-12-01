@@ -1738,8 +1738,20 @@ impl Shell {
         cx.notify();
     }
 
+    /// Whether a saved connection is currently selected and present in the loaded list.
+    pub(crate) fn has_selected_connection(&self) -> bool {
+        self.state
+            .selected_connection()
+            .and_then(|id| self.connection(id))
+            .is_some()
+    }
+
     /// Collapses or reopens the worktree (database tree) column; saved off the UI thread.
+    /// No-op while no connection is selected (the column is auto-hidden in that state).
     pub(crate) fn toggle_worktree(&mut self, cx: &mut Context<Self>) {
+        if !self.has_selected_connection() {
+            return;
+        }
         self.ui_prefs.toggle_worktree();
         let collapsed = self.ui_prefs.worktree_collapsed;
         save_ui_prefs(cx, |prefs| prefs.worktree_collapsed = collapsed);
@@ -2060,15 +2072,17 @@ impl Shell {
             None,
             AppAction::ToggleConnections,
         ));
-        items.push(action(
-            if self.ui_prefs.worktree_collapsed {
-                "Show Database Tree"
-            } else {
-                "Hide Database Tree"
-            },
-            None,
-            AppAction::ToggleWorktree,
-        ));
+        if self.has_selected_connection() {
+            items.push(action(
+                if self.ui_prefs.worktree_collapsed {
+                    "Show Database Tree"
+                } else {
+                    "Hide Database Tree"
+                },
+                None,
+                AppAction::ToggleWorktree,
+            ));
+        }
 
         // Open tabs and agents, active worktree first, then the others by key.
         let mut worktrees: Vec<_> = self.state.worktrees().collect();
@@ -4123,6 +4137,8 @@ impl Render for Shell {
             worktree_collapsed,
             ..
         } = self.ui_prefs;
+        let has_selected_connection = self.has_selected_connection();
+        let worktree_visible = self.ui_prefs.worktree_visible(has_selected_connection);
         let pending = self.pending_approvals();
         let mcp_active = cfg!(unix)
             && self.ui_prefs.mcp.enabled
@@ -4134,7 +4150,7 @@ impl Render for Shell {
         // rectangles, so each one rounds its own corner).
         let first_column = if !connections_collapsed {
             0
-        } else if !worktree_collapsed {
+        } else if worktree_visible {
             1
         } else {
             2
@@ -4195,6 +4211,7 @@ impl Render for Shell {
             .child(title_bar::render(
                 connections_collapsed,
                 worktree_collapsed,
+                has_selected_connection,
                 pending,
                 mcp_active,
                 chrome,
@@ -4233,8 +4250,8 @@ impl Render for Shell {
                                 .size(px(240.))
                                 .size_range(px(160.)..px(420.))
                                 .fixed()
-                                .visible(!worktree_collapsed)
-                                .children((!worktree_collapsed).then(|| {
+                                .visible(worktree_visible)
+                                .children(worktree_visible.then(|| {
                                     worktree_pane::render(self, cx).rounded_bl(bottom_left(1))
                                 })),
                         )

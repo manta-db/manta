@@ -41,6 +41,7 @@ struct DragArmed(bool);
 pub fn render(
     connections_collapsed: bool,
     worktree_collapsed: bool,
+    show_worktree_toggle: bool,
     pending: usize,
     mcp_active: bool,
     chrome: ChromeLayout,
@@ -73,10 +74,12 @@ pub fn render(
             icon_button("toggle-connections", connections_icon, connections_tip)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_connections(cx))),
         )
-        .child(
-            icon_button("toggle-worktree", worktree_icon, worktree_tip)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_worktree(cx))),
-        )
+        .when(show_worktree_toggle, |d| {
+            d.child(
+                icon_button("toggle-worktree", worktree_icon, worktree_tip)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_worktree(cx))),
+            )
+        })
         .child(
             div()
                 .ml_2()

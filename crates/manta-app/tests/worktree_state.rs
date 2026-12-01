@@ -435,6 +435,32 @@ fn collapse_keeps_workspace_state() {
     assert_eq!(ws.active_worktree_key(), Some(&db_a));
 }
 
+/// The worktree (database tree) column stays hidden when no connection is selected, appears
+/// automatically once a connection is selected, and still honours explicit user collapse.
+#[test]
+fn worktree_column_hidden_until_connection_is_selected() {
+    let mut ws = WorkspaceState::default();
+    let mut prefs = UiPrefs::default();
+
+    // Fresh startup: no connection selected -> hidden even though user hasn't collapsed it.
+    assert!(!prefs.worktree_collapsed);
+    assert!(!prefs.worktree_visible(ws.selected_connection().is_some()));
+
+    // Selecting a connection shows the database tree column.
+    ws.select_connection("conn-1");
+    assert!(prefs.worktree_visible(ws.selected_connection().is_some()));
+
+    // Explicit collapse still hides it while a connection is selected.
+    prefs.toggle_worktree();
+    assert!(!prefs.worktree_visible(ws.selected_connection().is_some()));
+
+    // Reopening shows it again; forgetting the connection hides it once more.
+    prefs.toggle_worktree();
+    assert!(prefs.worktree_visible(ws.selected_connection().is_some()));
+    ws.forget_connection("conn-1");
+    assert!(!prefs.worktree_visible(ws.selected_connection().is_some()));
+}
+
 /// Deleting a connection forgets its worktrees and, when it was selected, the selection;
 /// other connections keep theirs.
 #[test]

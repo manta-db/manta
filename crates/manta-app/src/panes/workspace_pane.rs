@@ -62,11 +62,12 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
         shell.state.active_worktree_key(),
         shell.state.active_worktree(),
     ) else {
-        return pane.child(empty_view(
-            IconName::Database,
-            "Select a database to open its workspace",
-            cx,
-        ));
+        let message = if shell.has_selected_connection() {
+            "Select a database to open its workspace"
+        } else {
+            "Select a connection to get started"
+        };
+        return pane.child(empty_view(IconName::Database, message, cx));
     };
     let body = if worktree.tabs.is_empty() {
         let connection = shell

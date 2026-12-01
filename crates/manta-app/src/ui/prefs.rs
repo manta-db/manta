@@ -85,6 +85,12 @@ impl UiPrefs {
         self.worktree_collapsed = !self.worktree_collapsed;
     }
 
+    /// Whether the worktree (database tree) column should be visible on screen.
+    /// Always hidden while no connection is selected to avoid an empty redundant column.
+    pub fn worktree_visible(&self, has_selected_connection: bool) -> bool {
+        has_selected_connection && !self.worktree_collapsed
+    }
+
     /// Never fails: unreadable/invalid input yields defaults, and each field
     /// falls back individually.
     pub fn load(path: &Path) -> UiPrefs {
