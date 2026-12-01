@@ -39,7 +39,7 @@ use manta_app::explain::{Plan, parse_plan, run_explain, strip_explain, supports_
 use manta_app::export::dialog::ExportOrigin;
 use manta_app::fk_nav::{FkTarget, PeekSet, PeekState, fk_target, origin_key};
 use manta_app::form::engine_label;
-use manta_app::grid_copy::{CopyFormat, format_cell, format_rows};
+use manta_app::grid_copy::{CopyFormat, format_cell, format_in_list, format_rows};
 use manta_app::history::{
     DRAWER_MIN_PX, EDITOR_MIN_PX, NewRun, Outcome, Source, TabStart, explain_source, share_at,
 };
@@ -1366,6 +1366,12 @@ impl QueryView {
             .child(history)
     }
 
+    fn finish_copy(&mut self, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.status = Some("Copied".into());
+        cx.notify();
+    }
+
     fn copy_result_cell(&mut self, r: usize, c: usize, cx: &mut Context<Self>) {
         let Some((result, _)) = &self.rows else {
             return;
@@ -1373,9 +1379,7 @@ impl QueryView {
         let Some(val) = result.rows.get(r).and_then(|row| row.get(c)) else {
             return;
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(format_cell(val)));
-        self.status = Some("Copied".into());
-        cx.notify();
+        self.finish_copy(format_cell(val), cx);
     }
 
     fn copy_result_row(&mut self, r: usize, format: CopyFormat, cx: &mut Context<Self>) {
@@ -1393,9 +1397,19 @@ impl QueryView {
             &result.columns,
             std::slice::from_ref(row),
         );
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.status = Some("Copied".into());
-        cx.notify();
+        self.finish_copy(text, cx);
+    }
+
+    fn copy_result_column_in_list(&mut self, c: usize, cx: &mut Context<Self>) {
+        let Some((result, _)) = &self.rows else {
+            return;
+        };
+        let values: Vec<&Value> = result.rows.iter().filter_map(|row| row.get(c)).collect();
+        if values.is_empty() {
+            return;
+        }
+        let text = format_in_list(self.engine, &values);
+        self.finish_copy(text, cx);
     }
 
     fn render_results(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1529,6 +1543,7 @@ impl QueryView {
                                             }
                                             let w_cell = weak_menu.clone();
                                             let w_row = weak_menu.clone();
+                                            let w_col_in = weak_menu.clone();
                                             menu.item(PopupMenuItem::new("Copy cell").on_click(
                                                 move |_, _, cx| {
                                                     w_cell
@@ -1547,7 +1562,9 @@ impl QueryView {
                                                         ("TSV", CopyFormat::Tsv),
                                                         ("CSV", CopyFormat::Csv),
                                                         ("JSON", CopyFormat::Json),
+                                                        ("Markdown", CopyFormat::Markdown),
                                                         ("SQL INSERT", CopyFormat::SqlInsert),
+                                                        ("SQL UPDATE", CopyFormat::SqlUpdate),
                                                     ]
                                                     .into_iter()
                                                     .fold(sub, |sub, (label, fmt)| {
@@ -1566,6 +1583,18 @@ impl QueryView {
                                                         )
                                                     })
                                                 },
+                                            )
+                                            .item(
+                                                PopupMenuItem::new("Copy column as IN (…)")
+                                                    .on_click(move |_, _, cx| {
+                                                        w_col_in
+                                                            .update(cx, |this, cx| {
+                                                                this.copy_result_column_in_list(
+                                                                    c, cx,
+                                                                )
+                                                            })
+                                                            .ok();
+                                                    }),
                                             )
                                         })
                                         .into_any_element();

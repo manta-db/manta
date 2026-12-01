@@ -1,14 +1,15 @@
-//! Clipboard copy formatters (Cell, TSV, CSV, JSON, SQL INSERT) for Table and Query grids.
+//! Clipboard copy formatters (Cell, TSV, CSV, JSON, Markdown, IN list, SQL INSERT/UPDATE)
+//! for Table and Query grids.
 
 use manta_core::connection::EngineKind;
 use manta_core::driver::{ColumnInfo, RowInsert, Value};
-use manta_drivers::sql_util::{build_insert_sql_in, quote_qualified};
+use manta_drivers::sql_util::{build_insert_sql_in, quote_ident, quote_qualified};
 
 use crate::export::csv::CsvWriter;
 use crate::export::json::JsonWriter;
 use crate::export::options::{CsvOptions, JsonOptions, SqlOptions};
 use crate::export::sql::SqlWriter;
-use crate::export::value_text::hex;
+use crate::export::value_text::{hex, is_exact_number_type, sql_literal};
 use crate::grid::split_object_ref;
 use crate::row_ops::DraftRow;
 
@@ -17,7 +18,10 @@ pub enum CopyFormat {
     Tsv,
     Csv,
     Json,
+    Markdown,
+    InList,
     SqlInsert,
+    SqlUpdate,
 }
 
 /// Formats a single cell for `Copy cell`: raw text, `"NULL"` for SQL NULL, `0x…` hex for bytes.
@@ -33,12 +37,18 @@ pub fn format_cell(value: &Value) -> String {
     }
 }
 
-/// Formats one or more rows for clipboard copy:
-/// - `Tsv`: tab-separated; includes a header row when `rows.len() > 1`; tabs/newlines inside
-///   values are normalized to spaces so spreadsheet paste keeps column alignment.
-/// - `Csv`: RFC 4180 via [`CsvWriter`] (`header: rows.len() > 1`).
-/// - `Json`: single object `{...}` when `rows.len() == 1`, JSON array `[{...}, ...]` when `> 1`.
-/// - `SqlInsert`: via [`SqlWriter`] targeting `object` quoted for `engine`.
+/// Formats a slice of values as a parenthesized SQL `IN (...)` literal list, quoting per
+/// `engine` dialect and preserving order.
+pub fn format_in_list(engine: EngineKind, values: &[&Value]) -> String {
+    let parts: Vec<String> = values
+        .iter()
+        .map(|v| sql_literal(engine, v, false))
+        .collect();
+    format!("({})", parts.join(", "))
+}
+
+/// Formats one or more rows for clipboard copy (delegates to [`format_rows_with_col`] with
+/// `focused_col: None`).
 pub fn format_rows(
     format: CopyFormat,
     engine: EngineKind,
@@ -46,19 +56,43 @@ pub fn format_rows(
     columns: &[ColumnInfo],
     rows: &[Vec<Value>],
 ) -> String {
+    let refs: Vec<&[Value]> = rows.iter().map(Vec::as_slice).collect();
+    format_rows_with_col(format, engine, object, columns, &refs, None)
+}
+
+/// Formats one or more rows for clipboard copy:
+/// - `Tsv`: tab-separated; includes a header row when `rows.len() > 1`; tabs/newlines inside
+///   values are normalized to spaces so spreadsheet paste keeps column alignment.
+/// - `Csv`: RFC 4180 via [`CsvWriter`] (`header: rows.len() > 1`).
+/// - `Json`: single object `{...}` when `rows.len() == 1`, JSON array `[{...}, ...]` when `> 1`.
+/// - `Markdown`: GFM table with header, `---` separator, escaped `\|` and `<br>` newlines, and
+///   `NULL` for SQL NULL.
+/// - `InList`: parenthesized SQL `IN (...)` list over `focused_col.unwrap_or(0)`.
+/// - `SqlInsert`: via [`SqlWriter`] targeting `object` quoted for `engine`.
+/// - `SqlUpdate`: one `UPDATE` statement per row using primary-key columns in `WHERE` (or a
+///   placeholder comment when keyless) and skipping generated columns in `SET`.
+pub fn format_rows_with_col(
+    format: CopyFormat,
+    engine: EngineKind,
+    object: &str,
+    columns: &[ColumnInfo],
+    rows: &[&[Value]],
+    focused_col: Option<usize>,
+) -> String {
     if rows.is_empty() {
         return String::new();
     }
     match format {
         CopyFormat::Tsv => format_tsv(columns, rows),
         CopyFormat::Csv => {
+            let owned = owned_rows(rows);
             let mut w = CsvWriter::new(CsvOptions {
                 header: rows.len() > 1,
                 ..Default::default()
             });
             let mut out = Vec::new();
             let _ = w.begin(&mut out, columns);
-            let _ = w.rows(&mut out, rows);
+            let _ = w.rows(&mut out, &owned);
             let _ = w.finish(&mut out);
             String::from_utf8(out)
                 .unwrap_or_default()
@@ -66,6 +100,7 @@ pub fn format_rows(
                 .to_string()
         }
         CopyFormat::Json => {
+            let owned = owned_rows(rows);
             let opts = if rows.len() == 1 {
                 JsonOptions {
                     lines: true,
@@ -80,14 +115,24 @@ pub fn format_rows(
             let mut w = JsonWriter::new(opts);
             let mut out = Vec::new();
             let _ = w.begin(&mut out, columns);
-            let _ = w.rows(&mut out, rows);
+            let _ = w.rows(&mut out, &owned);
             let _ = w.finish(&mut out);
             String::from_utf8(out)
                 .unwrap_or_default()
                 .trim_end_matches('\n')
                 .to_string()
         }
+        CopyFormat::Markdown => format_markdown(columns, rows),
+        CopyFormat::InList => {
+            let col_idx = focused_col.unwrap_or(0);
+            let vals: Vec<&Value> = rows.iter().filter_map(|row| row.get(col_idx)).collect();
+            if vals.is_empty() {
+                return String::new();
+            }
+            format_in_list(engine, &vals)
+        }
         CopyFormat::SqlInsert => {
+            let owned = owned_rows(rows);
             let (schema, name) = split_object_ref(engine, object);
             let qualified = quote_qualified(engine, schema, name);
             let mut w = SqlWriter::new(
@@ -101,22 +146,29 @@ pub fn format_rows(
             );
             let mut out = Vec::new();
             let _ = w.begin(&mut out, columns);
-            let _ = w.rows(&mut out, rows);
+            let _ = w.rows(&mut out, &owned);
             let _ = w.finish(&mut out);
             String::from_utf8(out)
                 .unwrap_or_default()
                 .trim_end_matches('\n')
                 .to_string()
         }
+        CopyFormat::SqlUpdate => format_sql_update(engine, object, columns, rows),
     }
 }
 
+fn owned_rows(rows: &[&[Value]]) -> Vec<Vec<Value>> {
+    rows.iter().map(|r| r.to_vec()).collect()
+}
+
 /// Formats a staged [`DraftRow`] for clipboard copy:
-/// - `Tsv` / `Csv`: keeps every table column in positional order, writing unset `DEFAULT`
-///   cells as empty so pasted columns stay aligned.
+/// - `Tsv` / `Csv` / `Markdown` / `InList`: keeps every table column in positional order,
+///   writing unset `DEFAULT` cells as `Value::Null` (empty in TSV/CSV, `NULL` in Markdown/IN).
 /// - `Json`: emits only explicitly set columns (`"{}"` when all columns are `DEFAULT`).
 /// - `SqlInsert`: emits `INSERT INTO <target> DEFAULT VALUES;` / `() VALUES ();` when all
 ///   columns are `DEFAULT`, otherwise only the explicitly set columns.
+/// - `SqlUpdate`: emits `UPDATE` over explicitly set columns (or a placeholder `SET`/`WHERE`
+///   template when all columns are `DEFAULT`).
 pub fn format_draft_row(
     format: CopyFormat,
     engine: EngineKind,
@@ -132,7 +184,7 @@ pub fn format_draft_row(
             .map(|(_, v)| v)
     };
     match format {
-        CopyFormat::Tsv | CopyFormat::Csv => {
+        CopyFormat::Tsv | CopyFormat::Csv | CopyFormat::Markdown | CopyFormat::InList => {
             let row: Vec<Value> = columns
                 .iter()
                 .map(|c| find_val(&c.name).cloned().unwrap_or(Value::Null))
@@ -173,10 +225,30 @@ pub fn format_draft_row(
                 std::slice::from_ref(&set_vals),
             )
         }
+        CopyFormat::SqlUpdate => {
+            let (set_cols, set_vals): (Vec<ColumnInfo>, Vec<Value>) = columns
+                .iter()
+                .filter_map(|c| Some((c.clone(), find_val(&c.name)?.clone())))
+                .unzip();
+            if set_cols.is_empty() {
+                let (schema, name) = split_object_ref(engine, object);
+                let target = quote_qualified(engine, schema, name);
+                return format!(
+                    "UPDATE {target} SET /* add assignments */ WHERE /* add condition */;"
+                );
+            }
+            format_rows(
+                CopyFormat::SqlUpdate,
+                engine,
+                object,
+                &set_cols,
+                std::slice::from_ref(&set_vals),
+            )
+        }
     }
 }
 
-fn format_tsv(columns: &[ColumnInfo], rows: &[Vec<Value>]) -> String {
+fn format_tsv(columns: &[ColumnInfo], rows: &[&[Value]]) -> String {
     let mut lines = Vec::with_capacity(rows.len() + usize::from(rows.len() > 1));
     if rows.len() > 1 {
         let header: Vec<String> = columns.iter().map(|c| sanitize_tsv(&c.name)).collect();
@@ -187,6 +259,88 @@ fn format_tsv(columns: &[ColumnInfo], rows: &[Vec<Value>]) -> String {
         lines.push(cells.join("\t"));
     }
     lines.join("\n")
+}
+
+fn format_markdown(columns: &[ColumnInfo], rows: &[&[Value]]) -> String {
+    if columns.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::with_capacity(rows.len() + 2);
+    let header: Vec<String> = columns.iter().map(|c| escape_markdown(&c.name)).collect();
+    lines.push(format!("| {} |", header.join(" | ")));
+    let sep: Vec<&str> = vec!["---"; columns.len()];
+    lines.push(format!("| {} |", sep.join(" | ")));
+    for row in rows {
+        let cells: Vec<String> = (0..columns.len())
+            .map(|i| {
+                row.get(i)
+                    .map(|v| escape_markdown(&format_cell(v)))
+                    .unwrap_or_default()
+            })
+            .collect();
+        lines.push(format!("| {} |", cells.join(" | ")));
+    }
+    lines.join("\n")
+}
+
+fn escape_markdown(s: &str) -> String {
+    s.replace('|', "\\|")
+        .replace("\r\n", "<br>")
+        .replace(['\n', '\r'], "<br>")
+}
+
+fn format_sql_update(
+    engine: EngineKind,
+    object: &str,
+    columns: &[ColumnInfo],
+    rows: &[&[Value]],
+) -> String {
+    if columns.is_empty() {
+        return String::new();
+    }
+    let (schema, name) = split_object_ref(engine, object);
+    let target = quote_qualified(engine, schema, name);
+    let exact: Vec<bool> = columns
+        .iter()
+        .map(|c| is_exact_number_type(&c.data_type))
+        .collect();
+    let has_non_pk_set = columns.iter().any(|c| !c.is_primary_key && !c.is_generated);
+
+    let mut stmts = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut set_parts = Vec::new();
+        let mut where_parts = Vec::new();
+        for (i, col) in columns.iter().enumerate() {
+            let Some(val) = row.get(i) else {
+                continue;
+            };
+            let ident = quote_ident(engine, &col.name);
+            let lit = sql_literal(engine, val, exact[i]);
+            if col.is_primary_key {
+                if matches!(val, Value::Null) {
+                    where_parts.push(format!("{ident} IS NULL"));
+                } else {
+                    where_parts.push(format!("{ident} = {lit}"));
+                }
+            }
+            if !col.is_generated && (!col.is_primary_key || !has_non_pk_set) {
+                set_parts.push(format!("{ident} = {lit}"));
+            }
+        }
+        if set_parts.is_empty() {
+            continue;
+        }
+        let where_clause = if where_parts.is_empty() {
+            "/* add condition */".to_string()
+        } else {
+            where_parts.join(" AND ")
+        };
+        stmts.push(format!(
+            "UPDATE {target} SET {} WHERE {where_clause};",
+            set_parts.join(", ")
+        ));
+    }
+    stmts.join("\n")
 }
 
 fn tsv_cell(value: &Value) -> String {
@@ -487,6 +641,146 @@ mod tests {
                 &empty
             ),
             "INSERT INTO `users` () VALUES ();"
+        );
+    }
+
+    #[test]
+    fn format_markdown_escapes_pipes_and_newlines() {
+        let cols = vec![col("id", "int4"), col("note", "text")];
+        let r1 = vec![Value::Int(1), Value::Text("a|b\nc".into())];
+        let r2 = vec![Value::Int(2), Value::Null];
+
+        let md = format_rows(
+            CopyFormat::Markdown,
+            EngineKind::Postgres,
+            "notes",
+            &cols,
+            &[r1, r2],
+        );
+        assert_eq!(
+            md,
+            "| id | note |\n| --- | --- |\n| 1 | a\\|b<br>c |\n| 2 | NULL |"
+        );
+    }
+
+    #[test]
+    fn format_in_list_quotes_per_dialect_and_preserves_order() {
+        assert_eq!(
+            format_in_list(
+                EngineKind::Postgres,
+                &[&Value::Text("a'b".into()), &Value::Null, &Value::Int(7)],
+            ),
+            "('a''b', NULL, 7)"
+        );
+        assert_eq!(
+            format_in_list(
+                EngineKind::MySql,
+                &[&Value::Text("a\\b'c".into()), &Value::Bool(true)],
+            ),
+            "('a\\\\b''c', TRUE)"
+        );
+    }
+
+    #[test]
+    fn format_sql_update_uses_pk_skips_generated_and_falls_back_when_keyless() {
+        let mut id = col("id", "int4");
+        id.is_primary_key = true;
+        let name = col("name", "text");
+        let mut full_name = col("full_name", "text");
+        full_name.is_generated = true;
+
+        let cols = vec![id, name.clone(), full_name];
+        let row = vec![
+            Value::Int(1),
+            Value::Text("Ada".into()),
+            Value::Text("Ada Lovelace".into()),
+        ];
+
+        let keyed = format_rows(
+            CopyFormat::SqlUpdate,
+            EngineKind::Postgres,
+            "public.users",
+            &cols,
+            std::slice::from_ref(&row),
+        );
+        assert_eq!(
+            keyed,
+            "UPDATE \"public\".\"users\" SET \"name\" = 'Ada' WHERE \"id\" = 1;"
+        );
+
+        let keyless_cols = vec![name];
+        let keyless_row = vec![Value::Text("Ada".into())];
+        let keyless = format_rows(
+            CopyFormat::SqlUpdate,
+            EngineKind::Postgres,
+            "results",
+            &keyless_cols,
+            &[keyless_row],
+        );
+        assert_eq!(
+            keyless,
+            "UPDATE \"results\" SET \"name\" = 'Ada' WHERE /* add condition */;"
+        );
+    }
+
+    #[test]
+    fn format_rows_with_col_in_list_uses_focused_col_and_draft_formats_extended() {
+        use crate::row_ops::DraftRow;
+
+        let cols = vec![col("id", "int4"), col("name", "text")];
+        let r1 = vec![Value::Int(1), Value::Text("Ada".into())];
+        let r2 = vec![Value::Int(2), Value::Null];
+        let refs: Vec<&[Value]> = vec![&r1, &r2];
+
+        assert_eq!(
+            format_rows_with_col(
+                CopyFormat::InList,
+                EngineKind::Postgres,
+                "users",
+                &cols,
+                &refs,
+                Some(1),
+            ),
+            "('Ada', NULL)"
+        );
+
+        let partial = DraftRow {
+            id: 1,
+            values: vec![("name".into(), Value::Text("Ada".into()))],
+        };
+        assert_eq!(
+            format_draft_row(
+                CopyFormat::Markdown,
+                EngineKind::Postgres,
+                "users",
+                &cols,
+                &partial,
+            ),
+            "| id | name |\n| --- | --- |\n| NULL | Ada |"
+        );
+        assert_eq!(
+            format_draft_row(
+                CopyFormat::SqlUpdate,
+                EngineKind::Postgres,
+                "public.users",
+                &cols,
+                &partial,
+            ),
+            "UPDATE \"public\".\"users\" SET \"name\" = 'Ada' WHERE /* add condition */;"
+        );
+        let empty = DraftRow {
+            id: 2,
+            values: vec![],
+        };
+        assert_eq!(
+            format_draft_row(
+                CopyFormat::SqlUpdate,
+                EngineKind::MySql,
+                "users",
+                &cols,
+                &empty,
+            ),
+            "UPDATE `users` SET /* add assignments */ WHERE /* add condition */;"
         );
     }
 }
