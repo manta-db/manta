@@ -3153,6 +3153,7 @@ impl Shell {
                 }
                 // Again: rejection events that landed after the teardown recreate worktrees.
                 self.state.forget_connection(&id);
+                self.services.table_prefs.prune_connection(&id);
                 self.drop_stale_cards();
                 self.reload_connections(cx);
             }

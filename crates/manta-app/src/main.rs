@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use gpui_kit::*;
 use manta_app::mcp::{load_or_create_mcp_token, workspace_connection_info};
+use manta_app::table_prefs::{TablePrefsHandle, default_table_prefs_path};
 use manta_app::ui::assets::{MantaAssets, register_fonts};
 use manta_app::ui::prefs::{UiPrefs, default_ui_prefs_path};
 use manta_app::ui::shortcuts::bind_keys;
@@ -44,6 +45,8 @@ pub struct Services {
     pub data_dir: PathBuf,
     /// Directory of the app executable, where the `manta` CLI is expected.
     pub cli_bin_dir: PathBuf,
+    /// Persisted per-table saved filters and conditional highlight rules.
+    pub table_prefs: TablePrefsHandle,
 }
 
 pub struct Bridge {
@@ -194,6 +197,7 @@ fn main() {
         agents: Arc::new(AgentRegistry::new()),
         data_dir: app_data_dir,
         cli_bin_dir,
+        table_prefs: TablePrefsHandle::load(default_table_prefs_path()),
     };
     gpui_kit::application()
         .with_assets(MantaAssets)
