@@ -18,6 +18,7 @@ use manta_app::grid::{
     CellKind, ColumnSpan, GRID_KEY_ICON_PX, cell_preview, cell_style_kind, column_width,
     header_name_budget, row_is_zebra, visible_columns,
 };
+use manta_app::rich_value::{DetectedImage, RichKind, detect_image_format};
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_app::ui::tokens::Palette;
 use manta_core::driver::{ColumnInfo, QueryResult, Value};
@@ -149,6 +150,7 @@ pub fn body_row(p: &Palette, index: usize, selected: bool) -> Div {
 pub fn body_row_with_tone(p: &Palette, index: usize, tone: RowTone) -> Div {
     let row = div()
         .group("grid-row")
+        .relative()
         .flex()
         .h(px(ROW_HEIGHT))
         .border_b_1()
@@ -157,7 +159,15 @@ pub fn body_row_with_tone(p: &Palette, index: usize, tone: RowTone) -> Div {
         RowTone::Normal => row
             .when(row_is_zebra(index), |d| d.bg(rgb(p.zebra)))
             .hover(|s| s.bg(rgb(p.hover))),
-        RowTone::Selected => row.bg(rgb(p.selected)),
+        RowTone::Selected => row.bg(rgb(p.selected)).child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(px(2.))
+                .bg(rgb(p.accent)),
+        ),
         RowTone::Draft => row.bg(with_alpha(p.success, 0.13)),
         RowTone::Deleted => row
             .bg(with_alpha(p.danger, 0.13))
@@ -193,9 +203,10 @@ pub fn fk_arrow(p: &Palette, id: usize, tooltip: String) -> Stateful<Div> {
         .child("→")
 }
 
-/// Body cell holding `value` (numbers right-aligned; a staged edit tinted, with an inset
-/// border). Add the content with [`cell_value`] or an editor; `id` must be unique within the
-/// grid.
+/// Body cell holding `value` (numbers right-aligned; optional conditional highlight tint
+/// beneath staged-edit tint and inset border; 2px focused cell outline on top). Add the
+/// content with [`cell_value`], [`rich_cell_value`], or an editor; `id` must be unique
+/// within the grid.
 pub fn body_cell(
     p: &Palette,
     id: usize,
@@ -203,10 +214,12 @@ pub fn body_cell(
     value: &Value,
     staged: bool,
     selected_cell: bool,
+    highlight_bg: Option<(u32, f32)>,
 ) -> Stateful<Div> {
     let numeric = matches!(value, Value::Int(_) | Value::Float(_));
     div()
         .id(("grid-cell", id))
+        .group("grid-cell")
         .relative()
         .flex()
         .flex_none()
@@ -217,13 +230,17 @@ pub fn body_cell(
         .px_2p5()
         .border_r_1()
         .border_color(rgb(p.grid_line))
+        .when_some(highlight_bg, |d, (color, alpha)| {
+            d.bg(with_alpha(color, alpha))
+        })
         .when(cell_style_kind(value, staged) == CellKind::Staged, |d| {
-            d.bg(with_alpha(p.staged, p.staged_bg_alpha)).child(
+            d.child(
                 div()
                     .absolute()
                     .top_0()
                     .left_0()
                     .size_full()
+                    .bg(with_alpha(p.staged, p.staged_bg_alpha))
                     .border_1()
                     .border_color(with_alpha(p.staged, p.staged_border_alpha)),
             )
@@ -235,7 +252,7 @@ pub fn body_cell(
                     .top_0()
                     .left_0()
                     .size_full()
-                    .border_1()
+                    .border_2()
                     .border_color(rgb(p.accent)),
             )
         })
@@ -252,6 +269,158 @@ pub fn cell_value(p: &Palette, value: &Value, staged: bool) -> Div {
             d.text_color(rgb(p.muted))
         })
         .child(cell_preview(value))
+}
+
+/// Formats a byte count cleanly for binary badges and inspector headers.
+pub fn format_bytes_compact(len: usize) -> String {
+    if len < 1024 {
+        format!("{len} B")
+    } else if len < 1024 * 1024 {
+        format!("{:.1} KiB", len as f64 / 1024.0)
+    } else {
+        format!("{:.1} MiB", len as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Renders type-aware visual cell content (enum/set pill, bool indicator, binary image/byte
+/// badge), falling back to [`cell_value`] for scalar/text/JSON/array cells and `NULL`.
+pub fn rich_cell_value(p: &Palette, kind: RichKind, value: &Value, staged: bool) -> Div {
+    if *value == Value::Null {
+        return cell_value(p, value, staged);
+    }
+    match kind {
+        RichKind::Bool => {
+            let parsed = match value {
+                Value::Bool(b) => Some(*b),
+                Value::Int(i) => Some(*i != 0),
+                Value::Text(s) => match s.trim().to_ascii_lowercase().as_str() {
+                    "true" | "t" | "1" | "yes" => Some(true),
+                    "false" | "f" | "0" | "no" => Some(false),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match parsed {
+                Some(b) => {
+                    let dot_color = if b { p.success } else { p.muted };
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(6.))
+                                .h(px(6.))
+                                .rounded_full()
+                                .when(b, |d| d.bg(rgb(dot_color)))
+                                .when(!b, |d| d.border_1().border_color(rgb(dot_color))),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(rgb(if b { p.text } else { p.muted }))
+                                .child(if b { "true" } else { "false" }),
+                        )
+                }
+                None => cell_value(p, value, staged),
+            }
+        }
+        RichKind::Enum | RichKind::Set => {
+            let text = cell_preview(value);
+            div().min_w_0().flex().items_center().child(
+                div()
+                    .max_w_full()
+                    .truncate()
+                    .px_1p5()
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(with_alpha(p.accent, 0.12))
+                    .border_1()
+                    .border_color(with_alpha(p.accent, 0.25))
+                    .text_size(px(10.5))
+                    .text_color(rgb(p.text))
+                    .child(text),
+            )
+        }
+        RichKind::Binary => {
+            let (icon, label) = match value {
+                Value::Bytes(bytes) => match detect_image_format(bytes) {
+                    Some(fmt) => {
+                        let tag = match fmt {
+                            DetectedImage::Png => "PNG",
+                            DetectedImage::Jpeg => "JPEG",
+                            DetectedImage::Gif => "GIF",
+                            DetectedImage::Webp => "WebP",
+                        };
+                        (
+                            IconName::Image,
+                            format!("{tag} · {}", format_bytes_compact(bytes.len())),
+                        )
+                    }
+                    None => (IconName::Binary, format_bytes_compact(bytes.len())),
+                },
+                other => (IconName::Binary, cell_preview(other)),
+            };
+            div().min_w_0().flex().items_center().child(
+                div()
+                    .max_w_full()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(with_alpha(p.muted, 0.14))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .text_size(px(10.5))
+                    .text_color(rgb(p.muted))
+                    .child(Icon::new(icon).size(px(11.)).flex_none())
+                    .child(div().min_w_0().truncate().child(label)),
+            )
+        }
+        _ => cell_value(p, value, staged),
+    }
+}
+
+/// Subtle cell-level action trigger (inline quick-picker or cell inspector expand) pinned to
+/// the cell's right edge, appearing on cell hover or when the cell has focus.
+pub fn cell_trigger_button(
+    p: &Palette,
+    id: usize,
+    icon: IconName,
+    tooltip: &'static str,
+    selected_cell: bool,
+    has_fk_arrow: bool,
+) -> Stateful<Div> {
+    let accent = p.accent;
+    let right_offset = if has_fk_arrow { px(20.) } else { px(4.) };
+    div()
+        .id(("cell-trigger", id))
+        .absolute()
+        .right(right_offset)
+        .top_0()
+        .bottom_0()
+        .my_auto()
+        .w(px(16.))
+        .h(px(16.))
+        .rounded(px(3.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .bg(with_alpha(p.panel, 0.9))
+        .border_1()
+        .border_color(rgb(p.border))
+        .text_color(rgb(p.muted))
+        .opacity(if selected_cell { 0.85 } else { 0.0 })
+        .group_hover("grid-cell", |s| s.opacity(1.0))
+        .hover(move |s| s.text_color(rgb(accent)).border_color(rgb(accent)))
+        .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+        .child(Icon::new(icon).size(px(10.5)))
 }
 
 /// Columns worth building for the current sideways scroll of `h_scroll`. Bounded by the window
@@ -323,7 +492,7 @@ pub fn read_only_rows_with(
                 .skip(span.range.start)
                 .take(span.range.len())
                 .map(|(c, value)| {
-                    let cell = body_cell(p, r * columns + c, widths[c], value, false, false)
+                    let cell = body_cell(p, r * columns + c, widths[c], value, false, false, None)
                         .child(cell_value(p, value, false));
                     decorate(r, c, cell)
                 });

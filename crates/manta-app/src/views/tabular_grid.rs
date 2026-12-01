@@ -7,12 +7,14 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::{Disableable as _, Selectable as _};
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
@@ -22,27 +24,32 @@ use manta_app::fk_nav::{
 };
 use manta_app::form::engine_label;
 use manta_app::grid::{
-    PAGE_SIZE, check_filter, column_editable, edit_block_reason, edit_text, has_next_page,
-    insert_block_reason, next_sort, page_label, parse_cell_input, row_pk, scroll_x_to_reveal,
-    split_object_ref, unmatched_edits_warning,
+    PAGE_SIZE, column_editable, edit_block_reason, edit_text, has_next_page, insert_block_reason,
+    next_sort, page_label, parse_cell_input, row_pk, scroll_x_to_reveal, split_object_ref,
+    unmatched_edits_warning,
 };
-use manta_app::grid_copy::{CopyFormat, format_cell, format_draft_row, format_rows};
+use manta_app::grid_copy::{
+    CopyFormat, format_cell, format_draft_row, format_in_list, format_rows_with_col,
+};
+use manta_app::grid_filter::CompiledHighlights;
+use manta_app::rich_value::{RichKind, classify_column};
 use manta_app::row_ops::{RowSelection, StagedChanges, parse_new_cell_input};
+use manta_app::table_prefs::table_prefs_key;
 use manta_app::ui::chrome::empty_state;
 use manta_app::ui::components::{
-    access_pill, danger_button, ghost_button, icon_button, primary_button,
+    access_pill, composite, danger_button, ghost_button, icon_button, primary_button,
 };
 use manta_app::ui::shortcuts::{
-    COPY_SHORTCUT_LABEL, CloseOverlay, CopyGridCell, DELETE_SHORTCUT_LABEL, DeleteGridRows,
-    PEEK_SHORTCUT_LABEL, PeekReference, SelectCellDown, SelectCellLeft, SelectCellRight,
-    SelectCellUp, TABLE_GRID,
+    COPY_SHORTCUT_LABEL, CloseOverlay, CommitStaged, CopyGridCell, DELETE_SHORTCUT_LABEL,
+    DeleteGridRows, PEEK_SHORTCUT_LABEL, PeekReference, SelectCellDown, SelectCellLeft,
+    SelectCellRight, SelectCellUp, TABLE_GRID, ToggleInspector, swallow_app_shortcuts,
 };
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::Palette;
+use manta_app::ui::tokens::{Palette, highlight_tint};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{
-    DriverProvider as _, ObjectSchema, PageRequest, QueryResult, ReferencingKey, SortDirection,
-    SortSpec, Value,
+    ColumnInfo, DriverProvider as _, ObjectSchema, PageRequest, QueryResult, ReferencingKey,
+    SortDirection, SortSpec, Value,
 };
 use manta_drivers::manager::ConnectionManager;
 use tokio::runtime::Handle;
@@ -50,9 +57,15 @@ use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::Services;
 use crate::run_history::RunHistory;
+use crate::views::cell_inspector::{
+    CellInspector, CellInspectorEvent, FieldState, InspectorSnapshot, InspectorTab,
+    InspectorTarget, ReferencingSnapshot,
+};
 use crate::views::data_grid::{self, column_widths};
 use crate::views::export_controller::{ExportController, ExportSource};
+use crate::views::filter_bar::{FilterBar, FilterBarEvent};
 use crate::views::fk_peek;
+use crate::views::inline_picker::{InlinePicker, InlinePickerEvent, supports_inline_picker};
 use crate::views::structure_editor::{StructureEditor, StructureEvent};
 
 /// Reserved `PeekSet` slot for the cell-anchored peek popover (one at a time).
@@ -106,29 +119,36 @@ pub struct TableView {
     sort: Option<SortSpec>,
     /// The WHERE filter of the shown page (already accepted by the policy check).
     filter: Option<String>,
-    filter_input: Entity<InputState>,
-    filter_error: Option<String>,
+    filter_bar: Entity<FilterBar>,
+    compiled_highlights: CompiledHighlights,
     /// Multi-row selection of 0-based loaded page rows.
     selection: RowSelection,
     /// Selected draft row id (mutually exclusive with loaded-row `selection`).
     selected_draft: Option<u64>,
     selected_cell: Option<(GridRow, usize)>,
-    /// Whether the side panel for the selection is shown. Opened from the cell menu (or when a
-    /// draft row is added), closed with its ×; a plain click only selects.
+    /// Whether the collapsible right inspector is open.
     detail_open: bool,
+    inspector: Entity<CellInspector>,
+    inspector_dirty: bool,
     grid_focus: FocusHandle,
     /// Open cell-anchored peek popover: `((loaded_row, col), target)`.
     popover: Option<((usize, usize), FkTarget)>,
     /// Grid scroll offsets when `popover` opened; changing either closes it.
     popover_scroll: Option<(Pixels, Pixels)>,
+    /// Open cell-anchored inline quick-picker (`Bool`, `Enum`, `Set`, `Date`, `Time`, `Timestamp`).
+    inline_picker: Option<((GridRow, usize), Entity<InlinePicker>, Subscription)>,
+    inline_picker_scroll: Option<(Pixels, Pixels)>,
     /// Cell (row, column) being edited in `edit_input`.
     editing: Option<(GridRow, usize)>,
     edit_input: Entity<InputState>,
     edit_error: Option<String>,
-    /// Why the last double-clicked cell could not be edited.
+    /// Why the last activated cell could not be edited.
     edit_hint: Option<&'static str>,
     staged: StagedChanges,
     show_preview: bool,
+    confirm_delete_commit: bool,
+    confirm_cancel_focus: FocusHandle,
+    confirm_trap_focus: FocusHandle,
     committing: bool,
     commit_status: Option<CommitStatus>,
     list_scroll: UniformListScrollHandle,
@@ -206,19 +226,46 @@ impl TableView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let filter_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. amount > 10 AND kind = 'x'"));
-        if let Some(ref filter) = initial_filter {
-            filter_input.update(cx, |s, cx| s.set_value(filter.clone(), window, cx));
-        }
+        let prefs_key = table_prefs_key(&key.connection_id, &key.database, &object);
+        let filter_bar = cx.new(|cx| {
+            FilterBar::new(
+                connection.engine,
+                connection.access_mode,
+                object.clone(),
+                prefs_key,
+                services.table_prefs.clone(),
+                initial_filter.clone(),
+                window,
+                cx,
+            )
+        });
+        let compiled_highlights = CompiledHighlights::compile(filter_bar.read(cx).highlights());
+        let inspector = cx.new(|cx| CellInspector::new(window, cx));
         let edit_input = cx.new(|cx| InputState::new(window, cx));
         let subscriptions = vec![
-            cx.subscribe(
-                &filter_input,
-                |this: &mut Self, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. }) {
-                        this.apply_filter(cx);
+            cx.subscribe_in(
+                &filter_bar,
+                window,
+                |this: &mut Self, _, event: &FilterBarEvent, window, cx| match event {
+                    FilterBarEvent::ApplySql(sql) => {
+                        if !this.committing {
+                            this.filter = sql.clone();
+                            this.offset = 0;
+                            this.close_inline_picker(window, cx);
+                            this.load_page(cx);
+                        }
                     }
+                    FilterBarEvent::HighlightsChanged(rules) => {
+                        this.compiled_highlights = CompiledHighlights::compile(rules);
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &inspector,
+                window,
+                |this: &mut Self, _, event: &CellInspectorEvent, window, cx| {
+                    this.handle_inspector_event(event, window, cx);
                 },
             ),
             cx.subscribe(&edit_input, |this: &mut Self, _, event: &InputEvent, cx| {
@@ -246,21 +293,28 @@ impl TableView {
             offset: 0,
             sort: None,
             filter: initial_filter,
-            filter_input,
-            filter_error: None,
+            filter_bar,
+            compiled_highlights,
             selection: RowSelection::default(),
             selected_draft: None,
             selected_cell: None,
             detail_open: false,
+            inspector,
+            inspector_dirty: false,
             grid_focus: cx.focus_handle(),
             popover: None,
             popover_scroll: None,
+            inline_picker: None,
+            inline_picker_scroll: None,
             editing: None,
             edit_input,
             edit_error: None,
             edit_hint: None,
             staged: StagedChanges::default(),
             show_preview: false,
+            confirm_delete_commit: false,
+            confirm_cancel_focus: cx.focus_handle(),
+            confirm_trap_focus: cx.focus_handle(),
             committing: false,
             commit_status: None,
             list_scroll: UniformListScrollHandle::new(),
@@ -291,9 +345,12 @@ impl TableView {
     pub fn set_connection(&mut self, connection: &ConnectionConfig, cx: &mut Context<Self>) {
         self.access = connection.access_mode;
         self.connection_name = connection.name.clone();
+        self.filter_bar
+            .update(cx, |fb, cx| fb.set_access(connection.access_mode, cx));
         if let Some((editor, _)) = &self.structure {
             editor.update(cx, |e, cx| e.set_connection(connection, cx));
         }
+        self.inspector_dirty = true;
         cx.notify();
     }
 
@@ -310,10 +367,14 @@ impl TableView {
     /// Updates this view after its table was renamed, clearing staged data and schema edits
     /// and reloading the introspected schema and current data page under `new_object`.
     pub fn rename_object(&mut self, new_object: String, cx: &mut Context<Self>) {
-        self.object = new_object;
+        self.object = new_object.clone();
+        let prefs_key = table_prefs_key(&self.key.connection_id, &self.key.database, &new_object);
+        self.filter_bar
+            .update(cx, |fb, cx| fb.set_object(new_object, prefs_key, cx));
         self.clear_staged_data_state();
-        self.filter_error = None;
         self.page_error = None;
+        self.filter_bar
+            .update(cx, |fb, cx| fb.set_page_error(None, cx));
         self.structure = None;
         self.schema_dirty = false;
         self.load_schema(cx);
@@ -367,8 +428,12 @@ impl TableView {
         self.editing = None;
         self.edit_error = None;
         self.edit_hint = None;
+        self.inline_picker = None;
+        self.inline_picker_scroll = None;
         self.show_preview = false;
+        self.confirm_delete_commit = false;
         self.commit_status = None;
+        self.inspector_dirty = true;
         self.clear_peeks();
     }
 
@@ -486,6 +551,8 @@ impl TableView {
                 let object = object.clone();
                 editor.update(cx, |e, cx| e.reload_schema(object, cx));
             }
+            view.sync_filter_bar_columns(cx);
+            view.inspector_dirty = true;
         });
 
         let manager = self.manager.clone();
@@ -501,6 +568,7 @@ impl TableView {
         self.schema_tasks.push(ref_job.abort_handle());
         Self::on_done(cx, ref_job, |view, result, _| {
             view.referencing = result.into();
+            view.inspector_dirty = true;
         });
     }
 
@@ -532,13 +600,16 @@ impl TableView {
     }
 
     fn open_popover(&mut self, r: usize, c: usize, target: FkTarget, cx: &mut Context<Self>) {
+        self.inline_picker = None;
+        self.inline_picker_scroll = None;
         self.popover = Some(((r, c), target.clone()));
         self.popover_scroll = Some(self.scroll_offsets());
         self.start_peek(POPOVER_SLOT, target, cx);
     }
 
     fn peek_selected_cell(&mut self, cx: &mut Context<Self>) {
-        if self.editing.is_some() {
+        if self.editing.is_some() || self.inline_picker.is_some() || self.confirm_delete_commit {
+            cx.propagate();
             return;
         }
         let Some((GridRow::Loaded(r), c)) = self.selected_cell else {
@@ -590,7 +661,9 @@ impl TableView {
         Self::on_done(cx, job, move |view, result, _| {
             view.peeks
                 .finish(slot, gen_id, result.map_err(|e| e.to_string()));
+            view.inspector_dirty = true;
         });
+        self.inspector_dirty = true;
         cx.notify();
     }
 
@@ -600,6 +673,7 @@ impl TableView {
             if let Some(job) = self.peek_tasks.remove(&slot) {
                 job.abort();
             }
+            self.inspector_dirty = true;
             cx.notify();
         } else {
             self.start_peek(slot, target, cx);
@@ -613,11 +687,15 @@ impl TableView {
             return;
         }
         self.clear_peeks();
+        self.inline_picker = None;
+        self.inline_picker_scroll = None;
         if let Some(job) = self.in_flight.take() {
             job.abort();
         }
         self.loading = true;
         self.page_error = None;
+        self.filter_bar
+            .update(cx, |fb, cx| fb.set_page_error(None, cx));
         let request = PageRequest {
             object: self.object.clone(),
             limit: PAGE_SIZE,
@@ -632,7 +710,7 @@ impl TableView {
             Ok::<_, LoadError>(driver.fetch_page(&db, request).await?)
         });
         self.in_flight = Some(job.abort_handle());
-        Self::on_done(cx, job, |view, result, _| {
+        Self::on_done(cx, job, |view, result, cx| {
             view.in_flight = None;
             view.loading = false;
             match result {
@@ -651,8 +729,17 @@ impl TableView {
                     view.edit_error = None;
                     view.edit_hint = None;
                     view.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    view.filter_bar
+                        .update(cx, |fb, cx| fb.set_page_error(None, cx));
+                    view.sync_filter_bar_columns(cx);
+                    view.inspector_dirty = true;
                 }
-                Err(err) => view.page_error = Some(err.to_string()),
+                Err(err) => {
+                    let msg = err.to_string();
+                    view.page_error = Some(msg.clone());
+                    view.filter_bar
+                        .update(cx, |fb, cx| fb.set_page_error(Some(msg), cx));
+                }
             }
         });
         cx.notify();
@@ -660,23 +747,6 @@ impl TableView {
 
     fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.mode = mode;
-        cx.notify();
-    }
-
-    fn apply_filter(&mut self, cx: &mut Context<Self>) {
-        if self.committing {
-            return;
-        }
-        let text = self.filter_input.read(cx).value().to_string();
-        match check_filter(self.engine, self.access, &self.object, &text) {
-            Ok(filter) => {
-                self.filter_error = None;
-                self.filter = filter;
-                self.offset = 0;
-                self.load_page(cx);
-            }
-            Err(err) => self.filter_error = Some(err),
-        }
         cx.notify();
     }
 
@@ -730,6 +800,227 @@ impl TableView {
         )
     }
 
+    fn enriched_column(&self, col: &ColumnInfo) -> ColumnInfo {
+        let schema_col = match &self.schema {
+            Loadable::Ready(schema) => schema.columns.iter().find(|s| {
+                if self.engine == EngineKind::Postgres {
+                    s.name == col.name
+                } else {
+                    s.name.eq_ignore_ascii_case(&col.name)
+                }
+            }),
+            _ => None,
+        };
+        let Some(sc) = schema_col else {
+            return col.clone();
+        };
+        ColumnInfo {
+            name: col.name.clone(),
+            data_type: if sc.data_type.is_empty() {
+                col.data_type.clone()
+            } else {
+                sc.data_type.clone()
+            },
+            nullable: sc.nullable,
+            is_primary_key: col.is_primary_key || sc.is_primary_key,
+            default_value: sc
+                .default_value
+                .clone()
+                .or_else(|| col.default_value.clone()),
+            is_auto_generated: col.is_auto_generated || sc.is_auto_generated,
+            origin: col.origin.clone().or_else(|| sc.origin.clone()),
+            is_generated: col.is_generated || sc.is_generated,
+            on_update_expr: sc
+                .on_update_expr
+                .clone()
+                .or_else(|| col.on_update_expr.clone()),
+            enum_values: if col.enum_values.is_empty() {
+                sc.enum_values.clone()
+            } else {
+                col.enum_values.clone()
+            },
+        }
+    }
+
+    fn enriched_columns(&self) -> Vec<ColumnInfo> {
+        if let Some(page) = &self.page {
+            page.result
+                .columns
+                .iter()
+                .map(|c| self.enriched_column(c))
+                .collect()
+        } else if let Loadable::Ready(schema) = &self.schema {
+            schema.columns.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn sync_filter_bar_columns(&mut self, cx: &mut Context<Self>) {
+        let cols = self.enriched_columns();
+        self.filter_bar.update(cx, |fb, cx| fb.set_columns(cols, cx));
+    }
+
+    fn close_inline_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inline_picker.take().is_some() {
+            self.inline_picker_scroll = None;
+            self.grid_focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn sync_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.inspector_dirty = false;
+        if !self.detail_open {
+            return;
+        }
+        let snapshot = self.build_inspector_snapshot();
+        self.inspector
+            .update(cx, |insp, cx| insp.set_snapshot(snapshot, window, cx));
+    }
+
+    fn build_inspector_snapshot(&self) -> Option<InspectorSnapshot> {
+        let page = self.page.as_ref()?;
+        let enriched = self.enriched_columns();
+        let (target_row, active_col) = match self.selected_cell {
+            Some((row, col)) => (row, col),
+            None => match self.selected_draft {
+                Some(id) => (GridRow::Draft(id), 0),
+                None => self
+                    .selection
+                    .rows()
+                    .first()
+                    .map(|&r| (GridRow::Loaded(r), 0))?,
+            },
+        };
+        let active_col = active_col.min(enriched.len().saturating_sub(1));
+        let schema = match &self.schema {
+            Loadable::Ready(s) => Some(s.clone()),
+            _ => None,
+        };
+        let schema_columns = schema
+            .as_ref()
+            .map(|s| s.columns.as_slice())
+            .unwrap_or(&[]);
+
+        match target_row {
+            GridRow::Draft(draft_id) => {
+                let _draft = self.staged.draft(draft_id)?;
+                let fields = enriched
+                    .into_iter()
+                    .map(|col| match self.staged.draft_value(draft_id, &col.name) {
+                        Some(v) => (col, FieldState::Value(v.clone()), true),
+                        None => (col, FieldState::Default, false),
+                    })
+                    .collect();
+                Some(InspectorSnapshot {
+                    target: InspectorTarget::Draft(draft_id),
+                    row_label: format!("Draft #{draft_id}"),
+                    active_col,
+                    engine: self.engine,
+                    access: self.access,
+                    database: self.key.database.clone(),
+                    schema,
+                    fields,
+                    edit_blocked: self.edit_blocked(),
+                    insert_blocked: self.insert_blocked(),
+                    committing: self.committing,
+                    deleted: false,
+                    peek_states: HashMap::new(),
+                    referencing: ReferencingSnapshot::Ready(Vec::new()),
+                })
+            }
+            GridRow::Loaded(r) => {
+                let row = page.result.rows.get(r)?;
+                let shown_row = self.row_values(r)?;
+                let pk_all = row_pk(schema_columns, &page.result.columns, row);
+                let row_label = match &pk_all {
+                    Some(pk) if !pk.is_empty() => {
+                        let vals: Vec<String> = pk.iter().map(|(_, v)| v.to_string()).collect();
+                        format!("#{}", vals.join(", "))
+                    }
+                    _ => format!("Row {}", self.offset + r as u64 + 1),
+                };
+                let editable_pk = self.editable_row_pk(r);
+                let deleted = pk_all
+                    .as_ref()
+                    .is_some_and(|pk| self.staged.is_deleted(pk));
+                let fields = enriched
+                    .iter()
+                    .enumerate()
+                    .map(|(c, col)| {
+                        let staged = (!deleted)
+                            .then(|| {
+                                editable_pk
+                                    .as_ref()
+                                    .and_then(|pk| self.staged.edits.get(pk, &col.name))
+                            })
+                            .flatten();
+                        let val = if deleted {
+                            row.get(c).cloned().unwrap_or(Value::Null)
+                        } else {
+                            staged
+                                .cloned()
+                                .or_else(|| row.get(c).cloned())
+                                .unwrap_or(Value::Null)
+                        };
+                        (col.clone(), FieldState::Value(val), staged.is_some())
+                    })
+                    .collect();
+
+                let mut peek_states = HashMap::new();
+                if let Some(s) = &schema {
+                    for fk_idx in 0..s.foreign_keys.len() {
+                        if let Some(st) = self.peeks.get(fk_idx) {
+                            peek_states.insert(fk_idx, st.clone());
+                        }
+                    }
+                }
+
+                let referencing = match &self.referencing {
+                    Loadable::Loading => ReferencingSnapshot::Loading,
+                    Loadable::Failed(err) => ReferencingSnapshot::Failed(err.to_string()),
+                    Loadable::Ready(keys) => {
+                        let entries = keys
+                            .iter()
+                            .filter_map(|key| {
+                                let target = referencing_target(
+                                    self.engine,
+                                    self.access,
+                                    &self.key.database,
+                                    key,
+                                    &page.result.columns,
+                                    &shown_row,
+                                )?;
+                                let label =
+                                    format!("{}.{}", target.table, key.columns.join(", "));
+                                Some((label, target))
+                            })
+                            .collect();
+                        ReferencingSnapshot::Ready(entries)
+                    }
+                };
+
+                Some(InspectorSnapshot {
+                    target: InspectorTarget::Loaded(r),
+                    row_label,
+                    active_col,
+                    engine: self.engine,
+                    access: self.access,
+                    database: self.key.database.clone(),
+                    schema,
+                    fields,
+                    edit_blocked: self.edit_blocked(),
+                    insert_blocked: self.insert_blocked(),
+                    committing: self.committing,
+                    deleted,
+                    peek_states,
+                    referencing,
+                })
+            }
+        }
+    }
+
     fn select_loaded_cell(
         &mut self,
         row: usize,
@@ -737,10 +1028,12 @@ impl TableView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Clicking elsewhere abandons an unfinished edit.
+        // Clicking elsewhere abandons an unfinished edit or inline picker.
         self.editing = None;
         self.edit_error = None;
         self.edit_hint = None;
+        self.inline_picker = None;
+        self.inline_picker_scroll = None;
         self.selected_draft = None;
         let same_single = self.selection.len() == 1 && self.selection.contains(row);
         if !same_single {
@@ -751,6 +1044,7 @@ impl TableView {
         self.selection.select_only(row);
         self.selected_cell = Some((GridRow::Loaded(row), col));
         self.grid_focus.focus(window, cx);
+        self.sync_inspector(window, cx);
         cx.notify();
     }
 
@@ -764,11 +1058,14 @@ impl TableView {
         self.editing = None;
         self.edit_error = None;
         self.edit_hint = None;
+        self.inline_picker = None;
+        self.inline_picker_scroll = None;
         self.clear_peeks();
         self.selection.clear();
         self.selected_draft = Some(draft_id);
         self.selected_cell = Some((GridRow::Draft(draft_id), col));
         self.grid_focus.focus(window, cx);
+        self.sync_inspector(window, cx);
         cx.notify();
     }
 
@@ -781,6 +1078,10 @@ impl TableView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.editing.is_some() || self.inline_picker.is_some() || self.confirm_delete_commit {
+            cx.propagate();
+            return;
+        }
         let (Some(page), Some((row, col))) = (&self.page, self.selected_cell) else {
             return;
         };
@@ -815,9 +1116,327 @@ impl TableView {
         }
     }
 
-    fn open_detail(&mut self, cx: &mut Context<Self>) {
+    fn open_inspector(
+        &mut self,
+        tab: InspectorTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_cell.is_none()
+            && let Some(page) = &self.page
+            && !page.result.columns.is_empty()
+        {
+            if let Some(first_draft) = self.staged.inserts.first() {
+                self.select_draft_cell(first_draft.id, 0, window, cx);
+            } else if !page.result.rows.is_empty() {
+                self.select_loaded_cell(0, 0, window, cx);
+            }
+        }
         self.detail_open = true;
+        self.inspector.update(cx, |insp, cx| insp.set_tab(tab, window, cx));
+        self.sync_inspector(window, cx);
         cx.notify();
+    }
+
+    fn toggle_inspector_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.is_some() || self.inline_picker.is_some() || self.confirm_delete_commit {
+            cx.propagate();
+            return;
+        }
+        if self.detail_open {
+            self.detail_open = false;
+            self.clear_peeks();
+            self.grid_focus.focus(window, cx);
+            cx.notify();
+        } else {
+            self.open_inspector(InspectorTab::Cell, window, cx);
+        }
+    }
+
+    fn cell_edit_block_reason(&self, row: GridRow, col: usize) -> Option<&'static str> {
+        if self.committing {
+            return Some("Committing staged changes…");
+        }
+        let page = self.page.as_ref()?;
+        let col_info = page.result.columns.get(col)?;
+        let enriched = self.enriched_column(col_info);
+        match row {
+            GridRow::Draft(_) => {
+                if let Some(reason) = self.insert_blocked() {
+                    return Some(reason);
+                }
+                if enriched.is_generated {
+                    return Some("Generated columns are read-only");
+                }
+                None
+            }
+            GridRow::Loaded(r) => {
+                if let Some(reason) = self.edit_blocked() {
+                    return Some(reason);
+                }
+                let pk = self.editable_row_pk(r)?;
+                if self.staged.is_deleted(&pk) {
+                    return Some("Restore row before editing");
+                }
+                if enriched.is_primary_key || !column_editable(
+                    match &self.schema {
+                        Loadable::Ready(s) => s.columns.as_slice(),
+                        _ => &[],
+                    },
+                    &enriched.name,
+                ) {
+                    return Some("Primary key columns are read-only");
+                }
+                if enriched.is_generated {
+                    return Some("Generated columns are read-only");
+                }
+                None
+            }
+        }
+    }
+
+    fn activate_selected_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((row, col)) = self.selected_cell {
+            self.activate_cell(row, col, window, cx);
+        }
+    }
+
+    fn activate_cell(
+        &mut self,
+        row: GridRow,
+        col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.inline_picker = None;
+        self.inline_picker_scroll = None;
+        self.close_popover(cx);
+        let Some(page) = &self.page else {
+            return;
+        };
+        let Some(page_col) = page.result.columns.get(col) else {
+            return;
+        };
+        let enriched = self.enriched_column(page_col);
+        let current_val = match row {
+            GridRow::Draft(draft_id) => self
+                .staged
+                .draft_value(draft_id, &enriched.name)
+                .cloned()
+                .unwrap_or(Value::Null),
+            GridRow::Loaded(r) => self
+                .row_values(r)
+                .and_then(|vals| vals.get(col).cloned())
+                .unwrap_or(Value::Null),
+        };
+        let kind = classify_column(&enriched, &current_val);
+        if matches!(kind, RichKind::Json | RichKind::Array | RichKind::Binary) {
+            match row {
+                GridRow::Draft(id) => self.select_draft_cell(id, col, window, cx),
+                GridRow::Loaded(r) => self.select_loaded_cell(r, col, window, cx),
+            }
+            self.open_inspector(InspectorTab::Cell, window, cx);
+            self.inspector
+                .update(cx, |insp, cx| insp.focus(window, cx));
+            return;
+        }
+        if let Some(reason) = self.cell_edit_block_reason(row, col) {
+            self.edit_hint = Some(reason);
+            cx.notify();
+            return;
+        }
+        if supports_inline_picker(kind) {
+            let nullable = enriched.nullable && !enriched.is_primary_key;
+            let col_name = enriched.name.clone();
+            let picker = cx.new(|cx| {
+                InlinePicker::new(enriched, kind, current_val, nullable, window, cx)
+            });
+            let sub = cx.subscribe_in(
+                &picker,
+                window,
+                move |this: &mut Self, _, event: &InlinePickerEvent, window, cx| match event {
+                    InlinePickerEvent::Commit(val) => {
+                        this.stage_value_for_cell(row, &col_name, val.clone(), window, cx);
+                        this.close_inline_picker(window, cx);
+                    }
+                    InlinePickerEvent::Cancel => {
+                        this.close_inline_picker(window, cx);
+                    }
+                },
+            );
+            self.inline_picker = Some(((row, col), picker, sub));
+            self.inline_picker_scroll = Some(self.scroll_offsets());
+            cx.notify();
+            return;
+        }
+        self.start_edit(row, col, window, cx);
+    }
+
+    fn stage_value_for_cell(
+        &mut self,
+        row: GridRow,
+        col_name: &str,
+        value: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match row {
+            GridRow::Draft(draft_id) => {
+                if self.insert_blocked().is_some() || self.committing {
+                    return;
+                }
+                self.staged
+                    .set_draft_value(draft_id, col_name.to_string(), value);
+                self.commit_status = None;
+                self.clear_peeks();
+                self.sync_inspector(window, cx);
+                cx.notify();
+            }
+            GridRow::Loaded(r) => {
+                let Some(pk) = self.editable_row_pk(r) else {
+                    return;
+                };
+                if self.staged.is_deleted(&pk) {
+                    return;
+                }
+                let Some(page) = &self.page else {
+                    return;
+                };
+                let Some(col_idx) = page.result.columns.iter().position(|c| {
+                    if self.engine == EngineKind::Postgres {
+                        c.name == col_name
+                    } else {
+                        c.name.eq_ignore_ascii_case(col_name)
+                    }
+                }) else {
+                    return;
+                };
+                let original = page.result.rows[r][col_idx].clone();
+                let canonical_name = page.result.columns[col_idx].name.clone();
+                self.staged
+                    .edits
+                    .stage_against_original(pk, canonical_name, value, &original);
+                self.commit_status = None;
+                self.clear_peeks();
+                self.sync_inspector(window, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_inspector_event(
+        &mut self,
+        event: &CellInspectorEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self
+            .inspector
+            .read(cx)
+            .target()
+            .map(|t| match t {
+                InspectorTarget::Loaded(r) => GridRow::Loaded(r),
+                InspectorTarget::Draft(id) => GridRow::Draft(id),
+            })
+            .or_else(|| self.selected_cell.map(|(row, _)| row));
+
+        match event {
+            CellInspectorEvent::StageValue { col, value } => {
+                if let Some(row) = target {
+                    self.stage_value_for_cell(row, col, value.clone(), window, cx);
+                }
+            }
+            CellInspectorEvent::ClearDraftField { col } => {
+                if let Some(GridRow::Draft(draft_id)) = target
+                    && !self.committing
+                    && self.insert_blocked().is_none()
+                {
+                    self.staged.clear_draft_value(draft_id, col);
+                    self.commit_status = None;
+                    self.sync_inspector(window, cx);
+                    cx.notify();
+                }
+            }
+            CellInspectorEvent::RevertCell { col } => {
+                if let Some(GridRow::Loaded(r)) = target
+                    && let Some(pk) = self.editable_row_pk(r)
+                    && let Some(page) = &self.page
+                    && let Some(col_idx) = page.result.columns.iter().position(|c| c.name == *col)
+                {
+                    let original = page.result.rows[r][col_idx].clone();
+                    self.staged.edits.stage_against_original(
+                        pk,
+                        col.clone(),
+                        original.clone(),
+                        &original,
+                    );
+                    self.commit_status = None;
+                    self.clear_peeks();
+                    self.sync_inspector(window, cx);
+                    cx.notify();
+                }
+            }
+            CellInspectorEvent::Close => {
+                self.detail_open = false;
+                self.clear_peeks();
+                self.grid_focus.focus(window, cx);
+                cx.notify();
+            }
+            CellInspectorEvent::SwitchTab(_) => {
+                cx.notify();
+            }
+            CellInspectorEvent::FocusColumn(col) => {
+                if let Some(row) = target {
+                    match row {
+                        GridRow::Draft(id) => self.select_draft_cell(id, *col, window, cx),
+                        GridRow::Loaded(r) => self.select_loaded_cell(r, *col, window, cx),
+                    }
+                    if let Some(page) = &self.page {
+                        let widths: Vec<f32> =
+                            page.widths.iter().map(|w| f32::from(*w)).collect();
+                        let offset = self.h_scroll.offset();
+                        let viewport = f32::from(self.h_scroll.bounds().size.width);
+                        let scrolled = -f32::from(offset.x);
+                        let x_target = scroll_x_to_reveal(&widths, *col, scrolled, viewport);
+                        if x_target != scrolled {
+                            self.h_scroll.set_offset(point(px(-x_target), offset.y));
+                        }
+                    }
+                }
+            }
+            CellInspectorEvent::DuplicateRow => {
+                if let Some(GridRow::Loaded(r)) = target {
+                    self.duplicate_loaded_row(r, window, cx);
+                }
+            }
+            CellInspectorEvent::CopyRow(fmt) => {
+                let col = self.selected_cell.map(|(_, c)| c);
+                match target {
+                    Some(GridRow::Loaded(r)) => self.copy_loaded_rows(&[r], *fmt, col, cx),
+                    Some(GridRow::Draft(id)) => self.copy_draft_row(id, *fmt, col, cx),
+                    None => {}
+                }
+            }
+            CellInspectorEvent::ToggleDeleteRow => {
+                if let Some(GridRow::Loaded(r)) = target {
+                    self.delete_or_toggle_loaded_rows(&[r], cx);
+                    self.sync_inspector(window, cx);
+                }
+            }
+            CellInspectorEvent::RemoveDraft => {
+                if let Some(GridRow::Draft(id)) = target {
+                    self.remove_draft(id, cx);
+                    self.sync_inspector(window, cx);
+                }
+            }
+            CellInspectorEvent::FollowFk(fk_target) => {
+                cx.emit(OpenJump(fk_target.clone()));
+            }
+            CellInspectorEvent::PeekFk { slot, target } => {
+                self.toggle_peek(*slot, target.clone(), cx);
+                self.sync_inspector(window, cx);
+            }
+        }
     }
 
     fn loaded_cell_clicked(
@@ -837,11 +1456,14 @@ impl TableView {
             self.editing = None;
             self.edit_error = None;
             self.edit_hint = None;
+            self.inline_picker = None;
+            self.inline_picker_scroll = None;
             self.selected_draft = None;
             self.clear_peeks();
             self.selection.select_range(row);
             self.selected_cell = Some((GridRow::Loaded(row), col));
             self.grid_focus.focus(window, cx);
+            self.sync_inspector(window, cx);
             cx.notify();
             return;
         }
@@ -849,6 +1471,8 @@ impl TableView {
             self.editing = None;
             self.edit_error = None;
             self.edit_hint = None;
+            self.inline_picker = None;
+            self.inline_picker_scroll = None;
             self.selected_draft = None;
             self.clear_peeks();
             self.selection.toggle(row);
@@ -861,12 +1485,13 @@ impl TableView {
                     .map(|&r| (GridRow::Loaded(r), col))
             };
             self.grid_focus.focus(window, cx);
+            self.sync_inspector(window, cx);
             cx.notify();
             return;
         }
         self.select_loaded_cell(row, col, window, cx);
         if click_count >= 2 {
-            self.start_edit(GridRow::Loaded(row), col, window, cx);
+            self.activate_cell(GridRow::Loaded(row), col, window, cx);
             cx.notify();
         }
     }
@@ -884,7 +1509,7 @@ impl TableView {
         }
         self.select_draft_cell(draft_id, col, window, cx);
         if click_count >= 2 {
-            self.start_edit(GridRow::Draft(draft_id), col, window, cx);
+            self.activate_cell(GridRow::Draft(draft_id), col, window, cx);
             cx.notify();
         }
     }
@@ -896,6 +1521,8 @@ impl TableView {
         let id = self.staged.add_empty_draft();
         self.commit_status = None;
         self.detail_open = true;
+        self.inspector
+            .update(cx, |insp, cx| insp.set_tab(InspectorTab::Row, window, cx));
         self.select_draft_cell(id, 0, window, cx);
         self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
@@ -915,6 +1542,8 @@ impl TableView {
                 .add_duplicate_draft(self.engine, schema, &page.result.columns, &shown_row);
         self.commit_status = None;
         self.detail_open = true;
+        self.inspector
+            .update(cx, |insp, cx| insp.set_tab(InspectorTab::Row, window, cx));
         self.select_draft_cell(id, 0, window, cx);
         self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
@@ -934,10 +1563,16 @@ impl TableView {
             self.editing = None;
             self.edit_error = None;
         }
+        if matches!(self.inline_picker, Some(((GridRow::Draft(id), _), ..)) if id == draft_id) {
+            self.inline_picker = None;
+            self.inline_picker_scroll = None;
+        }
         if self.staged.is_empty() {
             self.show_preview = false;
+            self.confirm_delete_commit = false;
         }
         self.commit_status = None;
+        self.inspector_dirty = true;
         cx.notify();
     }
 
@@ -970,22 +1605,11 @@ impl TableView {
         }
         if self.staged.is_empty() {
             self.show_preview = false;
+            self.confirm_delete_commit = false;
         }
         self.clear_peeks();
         self.commit_status = None;
-        cx.notify();
-    }
-
-    fn restore_loaded_row(&mut self, row: usize, cx: &mut Context<Self>) {
-        let Some(pk) = self.editable_row_pk(row) else {
-            return;
-        };
-        self.staged.unmark_deleted(&pk);
-        if self.staged.is_empty() {
-            self.show_preview = false;
-        }
-        self.clear_peeks();
-        self.commit_status = None;
+        self.inspector_dirty = true;
         cx.notify();
     }
 
@@ -1017,7 +1641,8 @@ impl TableView {
     }
 
     fn copy_selected_cell(&mut self, cx: &mut Context<Self>) {
-        if self.editing.is_some() {
+        if self.editing.is_some() || self.inline_picker.is_some() || self.confirm_delete_commit {
+            cx.propagate();
             return;
         }
         if let Some((row, col)) = self.selected_cell {
@@ -1025,47 +1650,69 @@ impl TableView {
         }
     }
 
-    fn copy_loaded_rows(&mut self, rows: &[usize], format: CopyFormat, cx: &mut Context<Self>) {
+    fn copy_loaded_rows(
+        &mut self,
+        rows: &[usize],
+        format: CopyFormat,
+        focused_col: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(page) = &self.page else {
             return;
         };
+        let cols = self.enriched_columns();
         let shown: Vec<Vec<Value>> = rows.iter().filter_map(|&r| self.row_values(r)).collect();
         if shown.is_empty() {
             return;
         }
-        let text = format_rows(
-            format,
-            self.engine,
-            &self.object,
-            &page.result.columns,
-            &shown,
-        );
+        let refs: Vec<&[Value]> = shown.iter().map(Vec::as_slice).collect();
+        let col_idx = focused_col
+            .or_else(|| self.selected_cell.map(|(_, c)| c))
+            .filter(|&c| c < page.result.columns.len());
+        let text = format_rows_with_col(format, self.engine, &self.object, &cols, &refs, col_idx);
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.commit_status = Some(CommitStatus::Done("Copied".into()));
         cx.notify();
     }
 
-    fn copy_draft_row(&mut self, draft_id: u64, format: CopyFormat, cx: &mut Context<Self>) {
+    fn copy_draft_row(
+        &mut self,
+        draft_id: u64,
+        format: CopyFormat,
+        focused_col: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(page) = &self.page else {
             return;
         };
         let Some(draft) = self.staged.draft(draft_id) else {
             return;
         };
-        let text = format_draft_row(
-            format,
-            self.engine,
-            &self.object,
-            &page.result.columns,
-            draft,
-        );
+        let cols = self.enriched_columns();
+        let text = if format == CopyFormat::InList {
+            let col_idx = focused_col
+                .or_else(|| self.selected_cell.map(|(_, c)| c))
+                .unwrap_or(0);
+            if let Some(col) = page.result.columns.get(col_idx) {
+                let val = self
+                    .staged
+                    .draft_value(draft_id, &col.name)
+                    .unwrap_or(&Value::Null);
+                format_in_list(self.engine, &[val])
+            } else {
+                String::new()
+            }
+        } else {
+            format_draft_row(format, self.engine, &self.object, &cols, draft)
+        };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.commit_status = Some(CommitStatus::Done("Copied".into()));
         cx.notify();
     }
 
     fn delete_selected_rows_action(&mut self, cx: &mut Context<Self>) {
-        if self.editing.is_some() {
+        if self.editing.is_some() || self.inline_picker.is_some() || self.confirm_delete_commit {
+            cx.propagate();
             return;
         }
         if let Some(draft_id) = self.selected_draft {
@@ -1085,6 +1732,8 @@ impl TableView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.inline_picker = None;
+        self.inline_picker_scroll = None;
         if self.selection.contains(row) && self.selection.len() > 1 {
             self.editing = None;
             self.edit_error = None;
@@ -1092,6 +1741,7 @@ impl TableView {
             self.selected_draft = None;
             self.selected_cell = Some((GridRow::Loaded(row), col));
             self.grid_focus.focus(window, cx);
+            self.sync_inspector(window, cx);
             cx.notify();
         } else {
             self.select_loaded_cell(row, col, window, cx);
@@ -1193,6 +1843,7 @@ impl TableView {
                         self.editing = None;
                         self.edit_error = None;
                         self.clear_peeks();
+                        self.inspector_dirty = true;
                     }
                     Err(err) => self.edit_error = Some(err),
                 }
@@ -1214,6 +1865,7 @@ impl TableView {
                         self.editing = None;
                         self.edit_error = None;
                         self.clear_peeks();
+                        self.inspector_dirty = true;
                     }
                     Err(err) => self.edit_error = Some(err),
                 }
@@ -1225,65 +1877,6 @@ impl TableView {
     fn cancel_edit(&mut self, cx: &mut Context<Self>) {
         self.editing = None;
         self.edit_error = None;
-        cx.notify();
-    }
-
-    fn set_null(&mut self, row: usize, col: usize, cx: &mut Context<Self>) {
-        let (Some(pk), Some(page)) = (self.editable_row_pk(row), &self.page) else {
-            return;
-        };
-        if self.staged.is_deleted(&pk) {
-            return;
-        }
-        let column = page.result.columns[col].name.clone();
-        let original = page.result.rows[row][col].clone();
-        self.staged
-            .edits
-            .stage_against_original(pk, column, Value::Null, &original);
-        if self.editing == Some((GridRow::Loaded(row), col)) {
-            self.editing = None;
-        }
-        self.clear_peeks();
-        self.commit_status = None;
-        cx.notify();
-    }
-
-    fn set_draft_null(&mut self, draft_id: u64, col: usize, cx: &mut Context<Self>) {
-        if self.committing || self.insert_blocked().is_some() {
-            return;
-        }
-        let Some(page) = &self.page else {
-            return;
-        };
-        let Some(column) = page.result.columns.get(col) else {
-            return;
-        };
-        self.staged
-            .set_draft_value(draft_id, column.name.clone(), Value::Null);
-        if self.editing == Some((GridRow::Draft(draft_id), col)) {
-            self.editing = None;
-            self.edit_error = None;
-        }
-        self.commit_status = None;
-        cx.notify();
-    }
-
-    fn use_draft_default(&mut self, draft_id: u64, col: usize, cx: &mut Context<Self>) {
-        if self.committing || self.insert_blocked().is_some() {
-            return;
-        }
-        let Some(page) = &self.page else {
-            return;
-        };
-        let Some(column) = page.result.columns.get(col) else {
-            return;
-        };
-        self.staged.clear_draft_value(draft_id, &column.name);
-        if self.editing == Some((GridRow::Draft(draft_id), col)) {
-            self.editing = None;
-            self.edit_error = None;
-        }
-        self.commit_status = None;
         cx.notify();
     }
 
@@ -1300,10 +1893,62 @@ impl TableView {
             self.editing = None;
             self.edit_error = None;
         }
+        if matches!(self.inline_picker, Some(((GridRow::Draft(_), _), ..))) {
+            self.inline_picker = None;
+            self.inline_picker_scroll = None;
+        }
         self.show_preview = false;
+        self.confirm_delete_commit = false;
         self.commit_status = None;
         self.clear_peeks();
+        self.inspector_dirty = true;
         cx.notify();
+    }
+
+    fn handle_commit_staged(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.staged.is_empty() || self.committing {
+            return;
+        }
+        let needs_edit_perm = !self.staged.deletes.is_empty() || !self.staged.edits.is_empty();
+        let needs_insert_perm = !self.staged.inserts.is_empty();
+        if (needs_edit_perm && self.edit_blocked().is_some())
+            || (needs_insert_perm && self.insert_blocked().is_some())
+        {
+            return;
+        }
+        if self.staged.delete_count() > 0 {
+            self.confirm_delete_commit = true;
+            self.confirm_cancel_focus.focus(window, cx);
+            cx.notify();
+        } else {
+            self.commit(cx);
+        }
+    }
+
+    fn cancel_delete_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm_delete_commit {
+            self.confirm_delete_commit = false;
+            self.grid_focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm_delete_commit {
+            self.cancel_delete_commit(window, cx);
+        } else if self.popover.is_some() {
+            self.close_popover(cx);
+            self.grid_focus.focus(window, cx);
+        } else if self.inline_picker.is_some() {
+            self.close_inline_picker(window, cx);
+        } else if self.filter_bar.update(cx, |fb, cx| fb.close_popovers(cx)) {
+            self.grid_focus.focus(window, cx);
+        } else if self.detail_open {
+            self.detail_open = false;
+            self.clear_peeks();
+            self.grid_focus.focus(window, cx);
+            cx.notify();
+        }
     }
 
     /// Applies every staged mutation (deletes, updates, inserts) in one atomic driver
@@ -1321,8 +1966,13 @@ impl TableView {
             return;
         }
         self.committing = true;
+        self.confirm_delete_commit = false;
         self.editing = None;
+        self.inline_picker = None;
+        self.inline_picker_scroll = None;
         self.commit_status = None;
+        self.filter_bar.update(cx, |fb, cx| fb.set_busy(true, cx));
+        self.inspector_dirty = true;
         let mutations = self.staged.mutations();
         let count = mutations.len();
         let manager = self.manager.clone();
@@ -1337,6 +1987,8 @@ impl TableView {
         });
         Self::on_done(cx, job, move |view, result, cx| {
             view.committing = false;
+            view.filter_bar.update(cx, |fb, cx| fb.set_busy(false, cx));
+            view.inspector_dirty = true;
             match result {
                 Ok(affected) => {
                     view.staged.discard();
@@ -1419,6 +2071,63 @@ impl TableView {
                     }))
             })
             .child("+ Row");
+
+        let copy_draft = self.selected_draft;
+        let copy_rows = if copy_draft.is_none() {
+            self.selection.rows()
+        } else {
+            Vec::new()
+        };
+        let has_copy_target =
+            self.page.is_some() && (copy_draft.is_some() || !copy_rows.is_empty());
+        let focused_col = self.selected_cell.map(|(_, c)| c);
+        let in_col = focused_col
+            .or(Some(0))
+            .and_then(|c| self.page.as_ref()?.result.columns.get(c))
+            .map(|c| c.name.clone());
+        let weak_copy = cx.entity().downgrade();
+        let copy_menu = ghost_button("table-copy-menu", "Copy", Some(IconName::Copy))
+            .flex_none()
+            .disabled(!has_copy_target)
+            .tooltip("Copy selected row(s)")
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                full_copy_menu_entries(in_col.as_deref())
+                    .into_iter()
+                    .fold(menu, |menu, (label, fmt)| {
+                        let w = weak_copy.clone();
+                        let rows = copy_rows.clone();
+                        menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                            w.update(cx, |this, cx| {
+                                if let Some(draft_id) = copy_draft {
+                                    this.copy_draft_row(draft_id, fmt, focused_col, cx);
+                                } else if !rows.is_empty() {
+                                    this.copy_loaded_rows(&rows, fmt, focused_col, cx);
+                                }
+                            })
+                            .ok();
+                        }))
+                    })
+            });
+
+        let inspector_toggle = icon_button(
+            "table-toggle-inspector",
+            IconName::PanelRight,
+            "Toggle Inspector (Space)",
+        )
+        .flex_none()
+        .selected(self.detail_open)
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            this.close_inline_picker(window, cx);
+            if this.detail_open {
+                this.detail_open = false;
+                this.clear_peeks();
+                this.grid_focus.focus(window, cx);
+                cx.notify();
+            } else {
+                this.open_inspector(InspectorTab::Cell, window, cx);
+            }
+        }));
+
         div()
             .flex()
             .flex_none()
@@ -1468,6 +2177,7 @@ impl TableView {
                         .disabled(self.committing)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.load_page(cx))),
                 )
+                .child(copy_menu)
                 .child(
                     ghost_button("table-import", "Import", Some(IconName::Upload))
                         .flex_none()
@@ -1486,76 +2196,20 @@ impl TableView {
                         })),
                 )
                 .child(v_sep(p))
+                .child(inspector_toggle)
+                .child(v_sep(p))
             })
             .child(access_pill(self.access, cx))
     }
 
-    /// Dedicated full-width WHERE bar + Apply button. Table actions live in the toolbar above
-    /// and paging lives in the bottom bar so narrow splits keep plenty of room for filters.
-    fn render_filter_bar(&self, cx: &mut Context<Self>) -> Div {
-        let p = palette(cx);
-        div()
-            .flex()
-            .flex_none()
-            .flex_col()
-            .border_b_1()
-            .border_color(rgb(p.border))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .px_3()
-                    .py_1()
-                    .child(
-                        div().flex_1().min_w_0().font_family(mono_font(cx)).child(
-                            Input::new(&self.filter_input).small().prefix(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .text_xs()
-                                    .text_color(rgb(p.muted))
-                                    .child(Icon::new(IconName::Funnel).size_3p5())
-                                    .child("WHERE"),
-                            ),
-                        ),
-                    )
-                    .child(
-                        Button::new("filter-apply")
-                            .label("Apply")
-                            .small()
-                            .outline()
-                            .flex_none()
-                            .disabled(self.committing)
-                            .on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| this.apply_filter(cx)),
-                            ),
-                    ),
-            )
-            .when_some(self.filter_error.clone(), |d, err| {
-                d.child(error_line(p, format!("Filter rejected: {err}")))
-            })
-            .when_some(self.page_error.clone(), |d, err| {
-                d.child(error_line(p, err))
-            })
-    }
-
     fn render_grid(&self, page: &Page, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
-        let schema_columns = match &self.schema {
-            Loadable::Ready(schema) => schema.columns.as_slice(),
-            _ => &[],
-        };
+        let enriched_cols = self.enriched_columns();
         let header = data_grid::header_row(
             p,
-            page.result.columns.iter().enumerate().map(|(c, column)| {
+            enriched_cols.iter().enumerate().map(|(c, column)| {
                 let name = column.name.clone();
-                // Result columns rarely carry the key flag; the table's schema does.
-                let pk = column.is_primary_key
-                    || schema_columns
-                        .iter()
-                        .any(|s| s.is_primary_key && s.name == column.name);
+                let pk = column.is_primary_key;
                 let arrow = match &self.sort {
                     Some(s) if s.column == column.name => Some(match s.direction {
                         SortDirection::Asc => IconName::ArrowUp,
@@ -1590,6 +2244,14 @@ impl TableView {
         .key_context(TABLE_GRID)
         .track_focus(&self.grid_focus)
         .on_action(cx.listener(|this, _: &PeekReference, _, cx| this.peek_selected_cell(cx)))
+        .on_action(
+            cx.listener(|this, _: &ToggleInspector, window, cx| {
+                this.toggle_inspector_action(window, cx)
+            }),
+        )
+        .on_action(cx.listener(|this, _: &CommitStaged, window, cx| {
+            this.handle_commit_staged(window, cx)
+        }))
         .on_action(cx.listener(|this, _: &CopyGridCell, _, cx| this.copy_selected_cell(cx)))
         .on_action(cx.listener(|this, _: &SelectCellUp, window, cx| {
             this.move_selected_cell(-1, 0, window, cx)
@@ -1606,7 +2268,28 @@ impl TableView {
         .on_action(
             cx.listener(|this, _: &DeleteGridRows, _, cx| this.delete_selected_rows_action(cx)),
         )
-        .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| this.close_popover(cx)))
+        .on_action(
+            cx.listener(|this, _: &CloseOverlay, window, cx| this.handle_escape(window, cx)),
+        )
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            if this.editing.is_some()
+                || this.inline_picker.is_some()
+                || this.confirm_delete_commit
+            {
+                return;
+            }
+            let m = &event.keystroke.modifiers;
+            if event.keystroke.key == "enter"
+                && !m.platform
+                && !m.control
+                && !m.alt
+                && !m.shift
+                && this.selected_cell.is_some()
+            {
+                this.activate_selected_cell(window, cx);
+                cx.stop_propagation();
+            }
+        }))
         .when(self.loading, |d| d.opacity(0.6))
         .into_any_element()
     }
@@ -1637,6 +2320,60 @@ impl TableView {
         )
     }
 
+    fn cell_trigger_info(
+        &self,
+        row: GridRow,
+        col: usize,
+        kind: RichKind,
+    ) -> Option<(IconName, &'static str)> {
+        if self.editing == Some((row, col)) {
+            return None;
+        }
+        let picker_open =
+            matches!(&self.inline_picker, Some(((r, c), ..)) if *r == row && *c == col);
+        if picker_open {
+            return None;
+        }
+        if matches!(kind, RichKind::Json | RichKind::Array | RichKind::Binary) {
+            return Some((IconName::Maximize2, "Inspect cell  Space"));
+        }
+        if supports_inline_picker(kind) && self.cell_edit_block_reason(row, col).is_none() {
+            return Some((picker_trigger_icon(kind), "Choose value"));
+        }
+        None
+    }
+
+    fn wrap_inline_picker(
+        &self,
+        cell_el: AnyElement,
+        cell_id: usize,
+        row: GridRow,
+        col: usize,
+        weak_self: &WeakEntity<Self>,
+    ) -> AnyElement {
+        let Some(((pr, pc), ref picker, _)) = self.inline_picker else {
+            return cell_el;
+        };
+        if (pr, pc) != (row, col) {
+            return cell_el;
+        }
+        let w_close = weak_self.clone();
+        Popover::new(("inline-picker-popover", cell_id))
+            .anchor(Anchor::TopLeft)
+            .open(true)
+            .on_open_change(move |open, window, cx| {
+                if !open {
+                    w_close
+                        .update(cx, |this, cx| this.close_inline_picker(window, cx))
+                        .ok();
+                }
+            })
+            .trigger(fk_peek::CellAnchor(cell_el))
+            .p_2()
+            .child(picker.clone())
+            .into_any_element()
+    }
+
     /// Builds only the rows in `range` (the visible ones): pinned draft rows at
     /// `0..draft_count`, followed by loaded page rows at `draft_count..`.
     /// Only the columns in view are built (see [`data_grid::columns_in_view`]).
@@ -1652,6 +2389,7 @@ impl TableView {
         };
         let span = data_grid::columns_in_view(&page.widths, &self.h_scroll, window);
         let columns = &page.result.columns;
+        let enriched_cols = self.enriched_columns();
         let draft_count = self.staged.inserts.len();
         let schema = match &self.schema {
             Loadable::Ready(schema) => Some(schema),
@@ -1669,12 +2407,15 @@ impl TableView {
                         .enumerate()
                         .skip(span.range.start)
                         .take(span.range.len());
-                    let cells = in_view.map(|(c, column)| {
+                    let cells = in_view.map(|(c, raw_col)| {
+                        let column = enriched_cols.get(c).unwrap_or(raw_col);
                         let cell_id = display_index * columns.len() + c;
                         let val_opt = self.staged.draft_value(draft_id, &column.name).cloned();
                         let layout_val = val_opt.as_ref().unwrap_or(&Value::Null);
-                        let is_selected_cell =
-                            self.selected_cell == Some((GridRow::Draft(draft_id), c));
+                        let kind = classify_column(column, layout_val);
+                        let grid_row = GridRow::Draft(draft_id);
+                        let is_selected_cell = self.selected_cell == Some((grid_row, c));
+                        let trigger_info = self.cell_trigger_info(grid_row, c, kind);
                         let cell = data_grid::body_cell(
                             p,
                             cell_id,
@@ -1682,7 +2423,9 @@ impl TableView {
                             layout_val,
                             false,
                             is_selected_cell,
+                            None,
                         )
+                        .when(is_selected_cell && trigger_info.is_some(), |d| d.pr(px(22.)))
                         .on_click(cx.listener(
                             move |this, event: &ClickEvent, window, cx| {
                                 this.draft_cell_clicked(
@@ -1694,7 +2437,7 @@ impl TableView {
                                 )
                             },
                         ));
-                        let cell = if self.editing == Some((GridRow::Draft(draft_id), c)) {
+                        let cell = if self.editing == Some((grid_row, c)) {
                             cell.px(px(2.)).child(
                                 div()
                                     .w_full()
@@ -1705,10 +2448,10 @@ impl TableView {
                             )
                         } else {
                             let content = match &val_opt {
-                                Some(v) => data_grid::cell_value(p, v, false),
+                                Some(v) => data_grid::rich_cell_value(p, kind, v, false),
                                 None => data_grid::default_cell_value(p),
                             };
-                            if c == 0 {
+                            let cell = if c == 0 {
                                 cell.gap_1()
                                     .child(
                                         div()
@@ -1720,65 +2463,106 @@ impl TableView {
                                     .child(content)
                             } else {
                                 cell.child(content)
-                            }
-                        };
-                        let weak_menu = weak_self.clone();
-                        cell.on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, _, window, cx| {
-                                this.select_draft_cell(draft_id, c, window, cx)
-                            }),
-                        )
-                        .context_menu(move |menu, window, cx| {
-                            let w_detail = weak_menu.clone();
-                            let w_cell = weak_menu.clone();
-                            let w_sub = weak_menu.clone();
-                            let w_rem = weak_menu.clone();
-                            menu.item(PopupMenuItem::new("Row detail").on_click(move |_, _, cx| {
-                                w_detail.update(cx, |this, cx| this.open_detail(cx)).ok();
-                            }))
-                            .separator()
-                            .item(
-                                PopupMenuItem::new(format!("Copy cell  {COPY_SHORTCUT_LABEL}"))
-                                    .on_click(move |_, _, cx| {
-                                        w_cell
-                                            .update(cx, |this, cx| {
-                                                this.copy_cell(GridRow::Draft(draft_id), c, cx)
-                                            })
-                                            .ok();
-                                    }),
-                            )
-                            .submenu("Copy row", window, cx, move |sub, _, _| {
-                                [
-                                    ("TSV", CopyFormat::Tsv),
-                                    ("CSV", CopyFormat::Csv),
-                                    ("JSON", CopyFormat::Json),
-                                    ("SQL INSERT", CopyFormat::SqlInsert),
-                                ]
-                                .into_iter()
-                                .fold(sub, |sub, (label, fmt)| {
-                                    let w = w_sub.clone();
-                                    sub.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                                        w.update(cx, |this, cx| {
-                                            this.copy_draft_row(draft_id, fmt, cx)
-                                        })
-                                        .ok();
-                                    }))
-                                })
+                            };
+                            cell.when_some(trigger_info, |d, (icon, tip)| {
+                                d.child(
+                                    data_grid::cell_trigger_button(
+                                        p,
+                                        cell_id,
+                                        icon,
+                                        tip,
+                                        is_selected_cell,
+                                        false,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            this.select_draft_cell(draft_id, c, window, cx);
+                                            this.activate_cell(grid_row, c, window, cx);
+                                        },
+                                    )),
+                                )
                             })
-                            .separator()
-                            .item(
-                                PopupMenuItem::new(format!(
-                                    "Remove draft  {DELETE_SHORTCUT_LABEL}"
-                                ))
-                                .on_click(move |_, _, cx| {
-                                    w_rem
-                                        .update(cx, |this, cx| this.remove_draft(draft_id, cx))
-                                        .ok();
+                        };
+                        let col_name = column.name.clone();
+                        let weak_menu = weak_self.clone();
+                        let cell_el: AnyElement = cell
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.select_draft_cell(draft_id, c, window, cx)
                                 }),
                             )
-                        })
-                        .into_any_element()
+                            .context_menu(move |menu, window, cx| {
+                                let w_inspect = weak_menu.clone();
+                                let w_detail = weak_menu.clone();
+                                let w_cell = weak_menu.clone();
+                                let w_sub = weak_menu.clone();
+                                let w_rem = weak_menu.clone();
+                                let col_for_in = col_name.clone();
+                                menu.item(PopupMenuItem::new("Inspect cell  Space").on_click(
+                                    move |_, window, cx| {
+                                        w_inspect
+                                            .update(cx, |this, cx| {
+                                                this.open_inspector(InspectorTab::Cell, window, cx)
+                                            })
+                                            .ok();
+                                    },
+                                ))
+                                .item(PopupMenuItem::new("Row detail").on_click(
+                                    move |_, window, cx| {
+                                        w_detail
+                                            .update(cx, |this, cx| {
+                                                this.open_inspector(InspectorTab::Row, window, cx)
+                                            })
+                                            .ok();
+                                    },
+                                ))
+                                .separator()
+                                .item(
+                                    PopupMenuItem::new(format!("Copy cell  {COPY_SHORTCUT_LABEL}"))
+                                        .on_click(move |_, _, cx| {
+                                            w_cell
+                                                .update(cx, |this, cx| {
+                                                    this.copy_cell(grid_row, c, cx)
+                                                })
+                                                .ok();
+                                        }),
+                                )
+                                .submenu("Copy row", window, cx, move |sub, _, _| {
+                                    full_copy_menu_entries(Some(&col_for_in))
+                                        .into_iter()
+                                        .fold(sub, |sub, (label, fmt)| {
+                                            let w = w_sub.clone();
+                                            sub.item(PopupMenuItem::new(label).on_click(
+                                                move |_, _, cx| {
+                                                    w.update(cx, |this, cx| {
+                                                        this.copy_draft_row(
+                                                            draft_id,
+                                                            fmt,
+                                                            Some(c),
+                                                            cx,
+                                                        )
+                                                    })
+                                                    .ok();
+                                                },
+                                            ))
+                                        })
+                                })
+                                .separator()
+                                .item(
+                                    PopupMenuItem::new(format!(
+                                        "Remove draft  {DELETE_SHORTCUT_LABEL}"
+                                    ))
+                                    .on_click(move |_, _, cx| {
+                                        w_rem
+                                            .update(cx, |this, cx| this.remove_draft(draft_id, cx))
+                                            .ok();
+                                    }),
+                                )
+                            })
+                            .into_any_element();
+                        self.wrap_inline_picker(cell_el, cell_id, grid_row, c, &weak_self)
                     });
                     let row =
                         data_grid::body_row_with_tone(p, display_index, data_grid::RowTone::Draft);
@@ -1836,7 +2620,8 @@ impl TableView {
                     .enumerate()
                     .skip(span.range.start)
                     .take(span.range.len());
-                let cells = in_view.map(|(c, column)| {
+                let cells = in_view.map(|(c, raw_col)| {
+                    let column = enriched_cols.get(c).unwrap_or(raw_col);
                     let staged = (!is_deleted)
                         .then(|| {
                             pk.as_ref()
@@ -1844,31 +2629,46 @@ impl TableView {
                         })
                         .flatten();
                     let value = if is_deleted { &row[c] } else { &shown_row[c] };
+                    let kind = classify_column(column, value);
                     let cell_id = display_index * columns.len() + c;
-                    let cell_targets: Vec<FkTarget> =
-                        if self.editing == Some((GridRow::Loaded(r), c)) {
-                            Vec::new()
-                        } else {
-                            schema
-                                .map(|s| {
-                                    keys_for_column(s, &column.name)
-                                        .into_iter()
-                                        .filter_map(|fk| {
-                                            fk_target(
-                                                self.engine,
-                                                self.access,
-                                                &self.key.database,
-                                                fk,
-                                                columns,
-                                                &shown_row,
-                                            )
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default()
-                        };
+                    let grid_row = GridRow::Loaded(r);
+                    let cell_targets: Vec<FkTarget> = if self.editing == Some((grid_row, c)) {
+                        Vec::new()
+                    } else {
+                        schema
+                            .map(|s| {
+                                keys_for_column(s, &column.name)
+                                    .into_iter()
+                                    .filter_map(|fk| {
+                                        fk_target(
+                                            self.engine,
+                                            self.access,
+                                            &self.key.database,
+                                            fk,
+                                            columns,
+                                            &shown_row,
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
                     let jump = cell_targets.first().cloned();
-                    let is_selected_cell = self.selected_cell == Some((GridRow::Loaded(r), c));
+                    let is_selected_cell = self.selected_cell == Some((grid_row, c));
+                    let trigger_info = self.cell_trigger_info(grid_row, c, kind);
+                    let highlight_bg = (!is_deleted)
+                        .then(|| {
+                            self.compiled_highlights
+                                .resolve(&enriched_cols, &shown_row, c)
+                                .map(|color| highlight_tint(p, color))
+                        })
+                        .flatten();
+                    let has_fk = jump.is_some();
+                    let right_pad = match (has_fk, trigger_info.is_some() && is_selected_cell) {
+                        (true, true) => Some(px(38.)),
+                        (true, false) | (false, true) => Some(px(22.)),
+                        (false, false) => None,
+                    };
                     let cell = data_grid::body_cell(
                         p,
                         cell_id,
@@ -1876,8 +2676,9 @@ impl TableView {
                         value,
                         staged.is_some(),
                         is_selected_cell,
+                        highlight_bg,
                     )
-                    .when(jump.is_some(), |d| d.pr(px(22.)))
+                    .when_some(right_pad, |d, pr| d.pr(pr))
                     .on_click(cx.listener(
                         move |this, event: &ClickEvent, window, cx| {
                             this.loaded_cell_clicked(
@@ -1890,7 +2691,7 @@ impl TableView {
                             )
                         },
                     ));
-                    let cell = if self.editing == Some((GridRow::Loaded(r), c)) {
+                    let cell = if self.editing == Some((grid_row, c)) {
                         cell.px(px(2.)).child(
                             div()
                                 .w_full()
@@ -1900,7 +2701,26 @@ impl TableView {
                                 .child(Input::new(&self.edit_input).xsmall()),
                         )
                     } else {
-                        cell.child(data_grid::cell_value(p, value, staged.is_some()))
+                        cell.child(data_grid::rich_cell_value(p, kind, value, staged.is_some()))
+                            .when_some(trigger_info, |d, (icon, tip)| {
+                                d.child(
+                                    data_grid::cell_trigger_button(
+                                        p,
+                                        cell_id,
+                                        icon,
+                                        tip,
+                                        is_selected_cell,
+                                        has_fk,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            this.select_loaded_cell(r, c, window, cx);
+                                            this.activate_cell(grid_row, c, window, cx);
+                                        },
+                                    )),
+                                )
+                            })
                             .when_some(jump, |d, target| {
                                 let tip = target.tooltip();
                                 d.child(data_grid::fk_arrow(p, cell_id, tip).on_click(cx.listener(
@@ -1911,6 +2731,7 @@ impl TableView {
                                 )))
                             })
                     };
+                    let col_name = column.name.clone();
                     let menu_targets = cell_targets;
                     let menu_refs = ref_entries.clone();
                     let menu_rows = target_rows.clone();
@@ -1992,11 +2813,27 @@ impl TableView {
                             if has_fk {
                                 menu = menu.separator();
                             }
+                            let w_inspect = weak_menu.clone();
                             let w_detail = weak_menu.clone();
                             menu = menu
-                                .item(PopupMenuItem::new("Row detail").on_click(move |_, _, cx| {
-                                    w_detail.update(cx, |this, cx| this.open_detail(cx)).ok();
-                                }))
+                                .item(PopupMenuItem::new("Inspect cell  Space").on_click(
+                                    move |_, window, cx| {
+                                        w_inspect
+                                            .update(cx, |this, cx| {
+                                                this.open_inspector(InspectorTab::Cell, window, cx)
+                                            })
+                                            .ok();
+                                    },
+                                ))
+                                .item(PopupMenuItem::new("Row detail").on_click(
+                                    move |_, window, cx| {
+                                        w_detail
+                                            .update(cx, |this, cx| {
+                                                this.open_inspector(InspectorTab::Row, window, cx)
+                                            })
+                                            .ok();
+                                    },
+                                ))
                                 .separator();
                             let w_cell = weak_menu.clone();
                             menu = menu.item(
@@ -2004,7 +2841,7 @@ impl TableView {
                                     .on_click(move |_, _, cx| {
                                         w_cell
                                             .update(cx, |this, cx| {
-                                                this.copy_cell(GridRow::Loaded(r), c, cx)
+                                                this.copy_cell(grid_row, c, cx)
                                             })
                                             .ok();
                                     }),
@@ -2016,24 +2853,27 @@ impl TableView {
                             };
                             let rows_for_copy = menu_rows.clone();
                             let w_copy_rows = weak_menu.clone();
+                            let col_for_in = col_name.clone();
                             menu = menu.submenu(copy_rows_label, window, cx, move |sub, _, _| {
-                                [
-                                    ("TSV", CopyFormat::Tsv),
-                                    ("CSV", CopyFormat::Csv),
-                                    ("JSON", CopyFormat::Json),
-                                    ("SQL INSERT", CopyFormat::SqlInsert),
-                                ]
-                                .into_iter()
-                                .fold(sub, |sub, (label, fmt)| {
-                                    let w = w_copy_rows.clone();
-                                    let rows_vec = rows_for_copy.clone();
-                                    sub.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                                        w.update(cx, |this, cx| {
-                                            this.copy_loaded_rows(&rows_vec, fmt, cx)
-                                        })
-                                        .ok();
-                                    }))
-                                })
+                                full_copy_menu_entries(Some(&col_for_in))
+                                    .into_iter()
+                                    .fold(sub, |sub, (label, fmt)| {
+                                        let w = w_copy_rows.clone();
+                                        let rows_vec = rows_for_copy.clone();
+                                        sub.item(PopupMenuItem::new(label).on_click(
+                                            move |_, _, cx| {
+                                                w.update(cx, |this, cx| {
+                                                    this.copy_loaded_rows(
+                                                        &rows_vec,
+                                                        fmt,
+                                                        Some(c),
+                                                        cx,
+                                                    )
+                                                })
+                                                .ok();
+                                            },
+                                        ))
+                                    })
                             });
                             if can_duplicate || can_delete {
                                 menu = menu.separator();
@@ -2107,7 +2947,7 @@ impl TableView {
                             ))
                             .into_any_element()
                     } else {
-                        cell_el
+                        self.wrap_inline_picker(cell_el, cell_id, grid_row, c, &weak_self)
                     }
                 });
                 let row = data_grid::body_row_with_tone(p, r, tone);
@@ -2116,667 +2956,292 @@ impl TableView {
             .collect()
     }
 
-    /// Side panel for the current selection: draft row detail, multi-row summary, or single
-    /// loaded row detail.
-    fn render_detail_panel(&self, page: &Page, cx: &mut Context<Self>) -> Option<Div> {
-        if !self.detail_open {
-            return None;
-        }
-        if let Some(draft_id) = self.selected_draft {
-            return self.render_draft_detail(page, draft_id, cx);
-        }
+    fn render_floating_selection_bar(&self, page: &Page, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
         let rows = self.selection.rows();
-        if rows.len() > 1 {
-            return Some(self.render_multi_row_detail(&rows, cx));
-        }
-        let &r = rows.first()?;
-        self.render_row_detail(page, r, cx)
-    }
-
-    fn render_draft_detail(
-        &self,
-        page: &Page,
-        draft_id: u64,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        let _draft = self.staged.draft(draft_id)?;
-        let p = palette(cx);
-        let schema_columns = match &self.schema {
-            Loadable::Ready(schema) => schema.columns.as_slice(),
-            _ => &[],
-        };
-        let mono = mono_font(cx);
-        let fields = page.result.columns.iter().enumerate().map(|(c, column)| {
-            let val_opt = self.staged.draft_value(draft_id, &column.name);
-            // SQLite reports `INTEGER PRIMARY KEY` as nullable; keys are never offered Set NULL.
-            let nullable = schema_columns
-                .iter()
-                .find(|s| s.name == column.name)
-                .is_some_and(|s| s.nullable && !s.is_primary_key);
-            let can_use_default = val_opt.is_some();
-            let can_set_null = nullable && val_opt != Some(&Value::Null);
-            div()
-                .px_3()
-                .py_1p5()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .border_b_1()
-                .border_color(rgb(p.border))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(rgb(p.muted))
-                                .child(column.name.clone()),
-                        )
-                        .when(can_use_default, |d| {
-                            d.child(
-                                Button::new(("draft-default", c))
-                                    .label("Use DEFAULT")
-                                    .xsmall()
-                                    .ghost()
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.use_draft_default(draft_id, c, cx)
-                                    })),
-                            )
-                        })
-                        .when(can_set_null, |d| {
-                            d.child(
-                                Button::new(("draft-null", c))
-                                    .label("Set NULL")
-                                    .xsmall()
-                                    .ghost()
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.set_draft_null(draft_id, c, cx)
-                                    })),
-                            )
-                        }),
-                )
-                .child(match val_opt {
-                    Some(value) => div()
-                        .px_1()
-                        .rounded(px(4.))
-                        .font_family(mono.clone())
-                        .text_size(px(data_grid::MONO_SIZE))
-                        .bg(with_alpha(p.success, 0.13))
-                        .when(*value == Value::Null, |d| {
-                            d.italic().text_color(rgb(p.muted))
-                        })
-                        .child(value.to_string()),
-                    None => div()
-                        .px_1()
-                        .font_family(mono.clone())
-                        .text_size(px(data_grid::MONO_SIZE))
-                        .italic()
-                        .text_color(rgb(p.muted))
-                        .child("DEFAULT"),
-                })
-        });
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .flex_none()
-                .w(px(300.))
-                .h_full()
-                .border_l_1()
-                .border_color(rgb(p.border))
-                .bg(rgb(p.sidebar))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .px_3()
-                        .py_1()
-                        .border_b_1()
-                        .border_color(rgb(p.border))
-                        .text_xs()
-                        .child(
-                            div()
-                                .flex_1()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(p.success))
-                                .child(format!("NEW ROW #{draft_id}")),
-                        )
-                        .child(
-                            Button::new("draft-detail-close")
-                                .label("×")
-                                .xsmall()
-                                .ghost()
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.detail_open = false;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("draft-detail")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .children(fields),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_1p5()
-                        .px_2p5()
-                        .py_1p5()
-                        .border_t_1()
-                        .border_color(rgb(p.border))
-                        .bg(rgb(p.tabbar))
-                        .child(
-                            Button::new("draft-detail-copy")
-                                .label("Copy")
-                                .icon(Icon::new(IconName::Copy))
-                                .xsmall()
-                                .ghost()
-                                .tooltip("Copy row as TSV")
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.copy_draft_row(draft_id, CopyFormat::Tsv, cx)
-                                })),
-                        )
-                        .child(div().flex_1())
-                        .child({
-                            let danger = p.danger;
-                            let disabled = self.committing;
-                            div()
-                                .id("draft-remove")
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .h(px(22.))
-                                .px_2()
-                                .rounded(px(5.))
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(danger))
-                                .when(disabled, |d| d.opacity(0.4))
-                                .when(!disabled, |d| {
-                                    d.cursor_pointer()
-                                        .hover(move |s| s.bg(with_alpha(danger, 0.14)))
-                                        .on_click(cx.listener(
-                                            move |this, _: &ClickEvent, _, cx| {
-                                                this.remove_draft(draft_id, cx)
-                                            },
-                                        ))
-                                })
-                                .child("Remove draft")
-                        }),
-                ),
-        )
-    }
-
-    fn render_multi_row_detail(&self, rows: &[usize], cx: &mut Context<Self>) -> Div {
-        let p = palette(cx);
         let n = rows.len();
+        let focused_col = self.selected_cell.map(|(_, c)| c);
+        let in_col = focused_col
+            .or(Some(0))
+            .and_then(|c| page.result.columns.get(c))
+            .map(|c| c.name.as_str())
+            .unwrap_or("col");
         let can_delete = self.edit_blocked().is_none() && !self.committing;
-        let all_deleted = rows.iter().all(|&r| {
-            self.editable_row_pk(r)
-                .is_some_and(|pk| self.staged.is_deleted(&pk))
-        });
-        let rows_owned = rows.to_vec();
-        let delete_label = if all_deleted {
-            format!("Restore {n} rows")
-        } else {
-            format!("Delete {n} rows")
-        };
+        let all_deleted = can_delete
+            && rows.iter().all(|&r| {
+                self.editable_row_pk(r)
+                    .is_some_and(|pk| self.staged.is_deleted(&pk))
+            });
+
+        let rows_md = rows.clone();
+        let rows_in = rows.clone();
+        let rows_upd = rows.clone();
+        let rows_more = rows.clone();
+        let rows_del = rows.clone();
+        let weak_more = cx.entity().downgrade();
+
         div()
+            .absolute()
+            .bottom_3()
+            .left_0()
+            .right_0()
             .flex()
-            .flex_col()
-            .flex_none()
-            .w(px(300.))
-            .h_full()
-            .border_l_1()
-            .border_color(rgb(p.border))
-            .bg(rgb(p.sidebar))
+            .justify_center()
+            .px_4()
             .child(
                 div()
+                    .id("floating-selection-bar")
+                    .occlude()
+                    .max_w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
+                    .gap_1p5()
                     .px_3()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(rgb(p.border))
+                    .py_1p5()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(p.popover_border))
+                    .bg(rgb(p.popover))
+                    .shadow_lg()
                     .text_xs()
-                    .text_color(rgb(p.muted))
-                    .child(div().flex_1().child(format!("{n} ROWS SELECTED")))
                     .child(
-                        Button::new("multi-detail-close")
-                            .label("×")
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.text))
+                            .child(format!("{n} rows selected")),
+                    )
+                    .child(v_sep(p))
+                    .child(
+                        ghost_button("sel-copy-md", "Copy Markdown", None)
                             .xsmall()
-                            .ghost()
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.detail_open = false;
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.copy_loaded_rows(
+                                    &rows_md,
+                                    CopyFormat::Markdown,
+                                    focused_col,
+                                    cx,
+                                )
+                            })),
+                    )
+                    .child(
+                        ghost_button("sel-copy-in", format!("Copy IN({in_col})"), None)
+                            .xsmall()
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.copy_loaded_rows(
+                                    &rows_in,
+                                    CopyFormat::InList,
+                                    focused_col,
+                                    cx,
+                                )
+                            })),
+                    )
+                    .child(
+                        ghost_button("sel-copy-update", "Copy UPDATE", None)
+                            .xsmall()
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.copy_loaded_rows(
+                                    &rows_upd,
+                                    CopyFormat::SqlUpdate,
+                                    focused_col,
+                                    cx,
+                                )
+                            })),
+                    )
+                    .child(
+                        ghost_button("sel-copy-more", "More", Some(IconName::ChevronDown))
+                            .xsmall()
+                            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                                [
+                                    ("Copy TSV", CopyFormat::Tsv),
+                                    ("Copy CSV", CopyFormat::Csv),
+                                    ("Copy JSON", CopyFormat::Json),
+                                    ("Copy SQL INSERT", CopyFormat::SqlInsert),
+                                ]
+                                .into_iter()
+                                .fold(menu, |menu, (label, fmt)| {
+                                    let w = weak_more.clone();
+                                    let rows_vec = rows_more.clone();
+                                    menu.item(PopupMenuItem::new(label).on_click(
+                                        move |_, _, cx| {
+                                            w.update(cx, |this, cx| {
+                                                this.copy_loaded_rows(
+                                                    &rows_vec,
+                                                    fmt,
+                                                    focused_col,
+                                                    cx,
+                                                )
+                                            })
+                                            .ok();
+                                        },
+                                    ))
+                                })
+                            }),
+                    )
+                    .when(can_delete, |d| {
+                        let btn = if all_deleted {
+                            ghost_button("sel-restore-rows", "Restore", None).xsmall()
+                        } else {
+                            danger_button("sel-delete-rows", "Delete", Some(IconName::Trash))
+                                .xsmall()
+                        };
+                        d.child(v_sep(p)).child(btn.on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                this.delete_or_toggle_loaded_rows(&rows_del, cx)
+                            },
+                        )))
+                    })
+                    .child(
+                        icon_button("sel-clear", IconName::Close, "Clear selection")
+                            .xsmall()
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.selection.clear();
+                                this.selected_cell = None;
+                                this.clear_peeks();
+                                this.sync_inspector(window, cx);
+                                this.grid_focus.focus(window, cx);
                                 cx.notify();
                             })),
                     ),
             )
+    }
+
+    fn render_delete_commit_dialog(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = palette(cx);
+        let deletes = self.staged.delete_count();
+        let total = self.staged.len();
+        let sql_lines = self.staged.preview_sql(self.engine, &self.object);
+        let title = format!(
+            "Commit {deletes} {}?",
+            if deletes == 1 { "delete" } else { "deletes" }
+        );
+        let confirm_label = format!(
+            "Commit ({deletes} {})",
+            if deletes == 1 { "delete" } else { "deletes" }
+        );
+        let cancel_focus = self.confirm_cancel_focus.clone();
+
+        let panel = swallow_app_shortcuts(div().id("delete-commit-dialog"))
+            .on_action(|_: &CommitStaged, _, _| {})
+            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+                this.cancel_delete_commit(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                this.cancel_delete_commit(window, cx)
+            }))
+            .w(px(520.))
+            .max_w(relative(0.9))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgb(p.popover_border))
+            .bg(rgb(p.popover))
+            .shadow_lg()
+            .text_color(rgb(p.text))
             .child(
                 div()
-                    .p_3()
                     .flex()
-                    .flex_col()
+                    .items_center()
+                    .justify_between()
                     .gap_2()
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(p.muted))
-                            .child(format!("{n} rows selected in this page.")),
-                    )
-                    .when(can_delete, |d| {
-                        let btn = if all_deleted {
-                            ghost_button("multi-restore-rows", delete_label.clone(), None)
-                        } else {
-                            danger_button("multi-delete-rows", delete_label.clone(), None)
-                        };
-                        d.child(
-                            btn.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.delete_or_toggle_loaded_rows(&rows_owned, cx)
-                            })),
-                        )
-                    }),
-            )
-    }
-
-    /// Side panel listing the selected row's columns, with "Set NULL" per nullable column,
-    /// row actions, inline FK peeks and links, and a "Referenced by" section at the bottom.
-    fn render_row_detail(&self, page: &Page, r: usize, cx: &mut Context<Self>) -> Option<Div> {
-        let p = palette(cx);
-        let row = page.result.rows.get(r)?;
-        let shown_row = self.row_values(r)?;
-        let pk = self.editable_row_pk(r);
-        let is_deleted = pk.as_ref().is_some_and(|pk| self.staged.is_deleted(pk));
-        let can_duplicate = self.insert_blocked().is_none() && !self.committing;
-        let schema = match &self.schema {
-            Loadable::Ready(schema) => Some(schema),
-            _ => None,
-        };
-        let schema_columns = schema.map(|s| s.columns.as_slice()).unwrap_or(&[]);
-        let mono = mono_font(cx);
-        let fields = page.result.columns.iter().enumerate().map(|(c, column)| {
-            let staged = (!is_deleted)
-                .then(|| {
-                    pk.as_ref()
-                        .and_then(|pk| self.staged.edits.get(pk, &column.name))
-                })
-                .flatten();
-            let value = staged.unwrap_or(&row[c]);
-            // SQLite reports `INTEGER PRIMARY KEY` as nullable; keys are never offered.
-            let nullable = schema_columns
-                .iter()
-                .find(|s| s.name == column.name)
-                .is_some_and(|s| s.nullable && !s.is_primary_key);
-            let can_set_null = !is_deleted && pk.is_some() && nullable && *value != Value::Null;
-            let fk_links: Vec<(usize, FkTarget)> = schema
-                .map(|s| {
-                    s.foreign_keys
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, fk)| fk.columns.iter().any(|col| col == &column.name))
-                        .filter_map(|(idx, fk)| {
-                            fk_target(
-                                self.engine,
-                                self.access,
-                                &self.key.database,
-                                fk,
-                                &page.result.columns,
-                                &shown_row,
-                            )
-                            .map(|t| (idx, t))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            div()
-                .px_3()
-                .py_1p5()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .border_b_1()
-                .border_color(rgb(p.border))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(rgb(p.muted))
-                                .child(column.name.clone()),
-                        )
-                        .when(can_set_null, |d| {
-                            d.child(
-                                Button::new(("set-null", c))
-                                    .label("Set NULL")
-                                    .xsmall()
-                                    .ghost()
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.set_null(r, c, cx)
-                                    })),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .px_1()
-                        .rounded(px(4.))
-                        .font_family(mono.clone())
-                        .text_size(px(data_grid::MONO_SIZE))
-                        .when(staged.is_some(), |d| {
-                            d.bg(with_alpha(p.staged, p.staged_bg_alpha))
-                                .border_1()
-                                .border_color(with_alpha(p.staged, p.staged_border_alpha))
-                        })
-                        .when(*value == Value::Null, |d| d.italic())
-                        .when(*value == Value::Null && staged.is_none(), |d| {
-                            d.text_color(rgb(p.muted))
-                        })
-                        .child(value.to_string()),
-                )
-                .children(fk_links.into_iter().map(|(fk_idx, target)| {
-                    let open = self.peeks.is_open(fk_idx);
-                    let peek_state = self.peeks.get(fk_idx);
-                    let toggle_target = target.clone();
-                    let jump_target = target.clone();
-                    let table_name = target.table.clone();
-                    let mono_inner = mono.clone();
-                    let accent = p.accent;
-                    div()
-                        .mt_1()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .id(("fk-peek-toggle", c * 1024 + fk_idx))
-                                        .w(px(16.))
-                                        .h(px(16.))
-                                        .rounded(px(3.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .text_color(rgb(p.muted))
-                                        .hover(move |s| {
-                                            s.text_color(rgb(accent)).bg(with_alpha(accent, 0.14))
-                                        })
-                                        .on_click(cx.listener(
-                                            move |this, _: &ClickEvent, _, cx| {
-                                                this.toggle_peek(fk_idx, toggle_target.clone(), cx);
-                                            },
-                                        ))
-                                        .child(if open { "▾" } else { "▸" }),
-                                )
-                                .child(
-                                    div()
-                                        .id(("fk-detail-jump", c * 1024 + fk_idx))
-                                        .text_xs()
-                                        .text_color(rgb(accent))
-                                        .cursor_pointer()
-                                        .hover(|s| s.underline())
-                                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                            cx.emit(OpenJump(jump_target.clone()));
-                                        }))
-                                        .child(format!("→ {table_name}")),
-                                ),
-                        )
-                        .when_some(peek_state, |d, state| {
-                            d.child(
-                                div()
-                                    .ml_3()
-                                    .pl_2()
-                                    .py_1()
-                                    .border_l_2()
-                                    .border_color(rgb(p.border))
-                                    .child(fk_peek::peek_body(p, state, &table_name, mono_inner)),
-                            )
-                        })
-                }))
-        });
-        let referenced_by = match &self.referencing {
-            Loadable::Loading => Some(
-                div()
-                    .px_3()
-                    .py_2()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
+                            .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(p.muted))
-                            .child("Referenced by"),
-                    )
-                    .child(div().text_xs().text_color(rgb(p.muted)).child("Loading…")),
-            ),
-            Loadable::Failed(err) => Some(
-                div()
-                    .px_3()
-                    .py_2()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(p.muted))
-                            .child("Referenced by"),
+                            .child(title),
                     )
                     .child(
                         div()
+                            .font_family(mono_font(cx))
                             .text_xs()
-                            .text_color(rgb(p.danger))
-                            .child(err.to_string()),
+                            .text_color(rgb(p.muted))
+                            .child(format!(
+                                "{} · {total} staged {}",
+                                self.object,
+                                if total == 1 { "change" } else { "changes" }
+                            )),
                     ),
-            ),
-            Loadable::Ready(keys) => {
-                let entries: Vec<(String, FkTarget)> = keys
-                    .iter()
-                    .filter_map(|key| {
-                        let target = referencing_target(
-                            self.engine,
-                            self.access,
-                            &self.key.database,
-                            key,
-                            &page.result.columns,
-                            &shown_row,
-                        )?;
-                        let label = format!("{}.{}", target.table, key.columns.join(", "));
-                        Some((label, target))
-                    })
-                    .collect();
-                (!entries.is_empty()).then(|| {
-                    let accent = p.accent;
-                    div()
-                        .px_3()
-                        .py_2()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(p.muted))
-                                .child("Referenced by"),
-                        )
-                        .children(entries.into_iter().enumerate().map(|(i, (label, target))| {
-                            div()
-                                .id(("ref-by", i))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .py_0p5()
-                                .text_xs()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgb(p.hover)))
-                                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                    cx.emit(OpenJump(target.clone()));
-                                }))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_family(mono.clone())
-                                        .child(label),
-                                )
-                                .child(div().flex_none().text_color(rgb(accent)).child("→ open"))
-                        }))
-                })
-            }
-        };
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .flex_none()
-                .w(px(300.))
-                .h_full()
-                .border_l_1()
-                .border_color(rgb(p.border))
-                .bg(rgb(p.sidebar))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .px_3()
-                        .py_1()
-                        .border_b_1()
-                        .border_color(rgb(p.border))
-                        .text_xs()
-                        .text_color(rgb(p.muted))
-                        .child(
-                            div()
-                                .flex_1()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(format!("ROW {}", self.offset + r as u64 + 1)),
-                        )
-                        .child(
-                            Button::new("row-detail-close")
-                                .label("×")
-                                .xsmall()
-                                .ghost()
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.detail_open = false;
-                                    this.clear_peeks();
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("row-detail")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .children(fields)
-                        .when_some(referenced_by, |d, section| d.child(section)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_1p5()
-                        .px_2p5()
-                        .py_1p5()
-                        .border_t_1()
-                        .border_color(rgb(p.border))
-                        .bg(rgb(p.tabbar))
-                        .when(can_duplicate, |d| {
-                            d.child(
-                                Button::new("row-detail-duplicate")
-                                    .label("Duplicate")
-                                    .xsmall()
-                                    .outline()
-                                    .on_click(cx.listener(
-                                        move |this, _: &ClickEvent, window, cx| {
-                                            this.duplicate_loaded_row(r, window, cx)
-                                        },
-                                    )),
-                            )
-                        })
-                        .child(
-                            Button::new("row-detail-copy")
-                                .label("Copy")
-                                .icon(Icon::new(IconName::Copy))
-                                .xsmall()
-                                .ghost()
-                                .tooltip("Copy row as TSV")
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.copy_loaded_rows(&[r], CopyFormat::Tsv, cx)
-                                })),
-                        )
-                        .child(div().flex_1())
-                        .when(pk.is_some(), |d| {
-                            if is_deleted {
-                                d.child(
-                                    Button::new("row-detail-restore")
-                                        .label("Restore")
-                                        .xsmall()
-                                        .outline()
-                                        .on_click(cx.listener(
-                                            move |this, _: &ClickEvent, _, cx| {
-                                                this.restore_loaded_row(r, cx)
-                                            },
-                                        )),
-                                )
-                            } else {
-                                let danger = p.danger;
-                                d.child(
-                                    div()
-                                        .id("row-detail-delete")
-                                        .flex()
-                                        .flex_none()
-                                        .items_center()
-                                        .h(px(22.))
-                                        .px_2()
-                                        .rounded(px(5.))
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(danger))
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(with_alpha(danger, 0.14)))
-                                        .on_click(cx.listener(
-                                            move |this, _: &ClickEvent, _, cx| {
-                                                this.delete_or_toggle_loaded_rows(&[r], cx)
-                                            },
-                                        ))
-                                        .child("Delete"),
-                                )
-                            }
-                        }),
-                ),
-        )
+            )
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(rgb(composite(p.danger, 0.40, p.popover)))
+                    .bg(rgb(composite(p.danger, 0.10, p.popover)))
+                    .text_xs()
+                    .text_color(rgb(p.danger))
+                    .child(
+                        "This commit permanently deletes row(s) from the table. Review the SQL statements below before committing.",
+                    ),
+            )
+            .child(
+                div()
+                    .id("delete-commit-sql-preview")
+                    .max_h(px(220.))
+                    .overflow_y_scroll()
+                    .overflow_x_scroll()
+                    .p_2p5()
+                    .rounded(px(7.))
+                    .bg(rgb(p.bg))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .font_family(mono_font(cx))
+                    .text_size(px(data_grid::MONO_SIZE))
+                    .text_color(rgb(p.text))
+                    .children(
+                        sql_lines
+                            .into_iter()
+                            .map(|line| div().whitespace_nowrap().child(line)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        ghost_button("delete-commit-cancel", "Cancel", None)
+                            .track_focus(&self.confirm_cancel_focus)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.cancel_delete_commit(window, cx)
+                            })),
+                    )
+                    .child(
+                        danger_button("delete-commit-confirm", confirm_label, None)
+                            .disabled(self.committing)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.confirm_delete_commit = false;
+                                this.commit(cx);
+                            })),
+                    ),
+            )
+            .focus_trap("delete-commit-dialog-trap", &self.confirm_trap_focus);
+
+        div()
+            .id("delete-commit-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                if !window.default_prevented() {
+                    cancel_focus.focus(window, cx);
+                    window.prevent_default();
+                }
+                cx.stop_propagation();
+            })
+            .child(panel)
     }
 
     /// Edit hint and parse error while a cell is being edited, or why a double-clicked
@@ -2963,12 +3428,26 @@ impl TableView {
             Some(page) if page.result.columns.is_empty() => {
                 empty_state(p, "No columns").into_any_element()
             }
-            Some(page) => div()
-                .size_full()
-                .flex()
-                .child(div().flex_1().min_w_0().child(self.render_grid(page, cx)))
-                .children(self.render_detail_panel(page, cx))
-                .into_any_element(),
+            Some(page) => {
+                let grid_area = div()
+                    .size_full()
+                    .relative()
+                    .child(self.render_grid(page, cx))
+                    .when(self.selection.len() >= 2, |d| {
+                        d.child(self.render_floating_selection_bar(page, cx))
+                    });
+                let split = h_resizable("table-grid-split")
+                    .child(resizable_panel().child(grid_area))
+                    .child(
+                        resizable_panel()
+                            .size(px(380.))
+                            .size_range(px(300.)..px(600.))
+                            .fixed()
+                            .visible(self.detail_open)
+                            .children(self.detail_open.then(|| self.inspector.clone())),
+                    );
+                div().size_full().child(split).into_any_element()
+            }
             None if self.loading => empty_state(p, "Loading rows…").into_any_element(),
             None => div().into_any_element(),
         };
@@ -2978,7 +3457,13 @@ impl TableView {
             .size_full()
             .flex()
             .flex_col()
-            .child(self.render_filter_bar(cx))
+            .on_action(cx.listener(|this, _: &CommitStaged, window, cx| {
+                this.handle_commit_staged(window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &CloseOverlay, window, cx| this.handle_escape(window, cx)),
+            )
+            .child(self.filter_bar.clone())
             .child(
                 div()
                     .flex_1()
@@ -3065,7 +3550,8 @@ impl TableView {
 impl Render for TableView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_structure_editor(window, cx);
-        if self.popover.is_some() && self.popover_scroll != Some(self.scroll_offsets()) {
+        let offsets = self.scroll_offsets();
+        if self.popover.is_some() && self.popover_scroll != Some(offsets) {
             self.popover = None;
             self.popover_scroll = None;
             self.peeks.close(POPOVER_SLOT);
@@ -3073,6 +3559,14 @@ impl Render for TableView {
                 job.abort();
             }
             self.grid_focus.focus(window, cx);
+        }
+        if self.inline_picker.is_some() && self.inline_picker_scroll != Some(offsets) {
+            self.inline_picker = None;
+            self.inline_picker_scroll = None;
+            self.grid_focus.focus(window, cx);
+        }
+        if self.detail_open && self.inspector_dirty {
+            self.sync_inspector(window, cx);
         }
         let p = palette(cx);
         let body = match self.mode {
@@ -3106,7 +3600,34 @@ impl Render for TableView {
             .child(self.render_toolbar(cx))
             .child(div().flex_1().min_h_0().child(body))
             .children(self.export.render_dialog())
+            .when(self.confirm_delete_commit, |d| {
+                d.child(self.render_delete_commit_dialog(cx))
+            })
     }
+}
+
+fn picker_trigger_icon(kind: RichKind) -> IconName {
+    match kind {
+        RichKind::Date => IconName::Calendar,
+        RichKind::Time | RichKind::Timestamp => IconName::Clock,
+        _ => IconName::ChevronDown,
+    }
+}
+
+fn full_copy_menu_entries(in_col: Option<&str>) -> [(String, CopyFormat); 7] {
+    let in_label = match in_col {
+        Some(col) => format!("IN ({col})"),
+        None => "IN (… )".to_string(),
+    };
+    [
+        ("TSV".to_string(), CopyFormat::Tsv),
+        ("CSV".to_string(), CopyFormat::Csv),
+        ("JSON".to_string(), CopyFormat::Json),
+        ("Markdown".to_string(), CopyFormat::Markdown),
+        (in_label, CopyFormat::InList),
+        ("SQL INSERT".to_string(), CopyFormat::SqlInsert),
+        ("SQL UPDATE".to_string(), CopyFormat::SqlUpdate),
+    ]
 }
 
 fn v_sep(p: &Palette) -> Div {

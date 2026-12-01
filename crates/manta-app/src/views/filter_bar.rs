@@ -265,6 +265,21 @@ impl FilterBar {
         cx.notify();
     }
 
+    /// Updates the connection's access mode for subsequent SQL filter policy checks.
+    pub fn set_access(&mut self, access: AccessMode, cx: &mut Context<Self>) {
+        if self.access != access {
+            self.access = access;
+            cx.notify();
+        }
+    }
+
+    /// Updates the target object reference and preferences key (e.g. after renaming a table).
+    pub fn set_object(&mut self, object: String, prefs_key: String, cx: &mut Context<Self>) {
+        self.object = object;
+        self.prefs_key = prefs_key;
+        cx.notify();
+    }
+
     /// Marks whether the host grid is busy committing changes (disables filter mutations).
     pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
         if self.busy != busy {

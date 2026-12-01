@@ -23,13 +23,13 @@ use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_app::ui::tokens::Palette;
 use manta_core::driver::{ColumnInfo, Value};
 
-const ENUM_SEARCH_THRESHOLD: usize = 8;
+pub(crate) const ENUM_SEARCH_THRESHOLD: usize = 8;
 const LIST_MAX_HEIGHT: f32 = 220.;
 const BOOL_PICKER_WIDTH: f32 = 188.;
 const OPTION_PICKER_WIDTH: f32 = 236.;
 const DATE_PICKER_WIDTH: f32 = 268.;
 const TIME_PICKER_WIDTH: f32 = 236.;
-const WEEKDAYS: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
+pub(crate) const WEEKDAYS: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
 
 /// Events emitted by [`InlinePicker`] for its host grid view.
 #[derive(Debug, Clone, PartialEq)]
@@ -997,7 +997,7 @@ fn empty_list_note(p: &Palette, message: &'static str) -> AnyElement {
 // Pure Domain Helpers
 // -----------------------------------------------------------------------------
 
-fn value_as_option_string(value: &Value) -> Option<String> {
+pub(crate) fn value_as_option_string(value: &Value) -> Option<String> {
     match value {
         Value::Null => None,
         Value::Text(s) => Some(s.clone()),
@@ -1005,7 +1005,7 @@ fn value_as_option_string(value: &Value) -> Option<String> {
     }
 }
 
-fn parse_bool_value(value: &Value) -> Option<bool> {
+pub(crate) fn parse_bool_value(value: &Value) -> Option<bool> {
     match value {
         Value::Bool(b) => Some(*b),
         Value::Int(i) => Some(*i != 0),
@@ -1018,7 +1018,7 @@ fn parse_bool_value(value: &Value) -> Option<bool> {
     }
 }
 
-fn bool_commit_value(column: &ColumnInfo, original: &Value, chosen: bool) -> Value {
+pub(crate) fn bool_commit_value(column: &ColumnInfo, original: &Value, chosen: bool) -> Value {
     match original {
         Value::Bool(_) => Value::Bool(chosen),
         Value::Int(_) => Value::Int(i64::from(chosen)),
@@ -1033,7 +1033,7 @@ fn bool_commit_value(column: &ColumnInfo, original: &Value, chosen: bool) -> Val
     }
 }
 
-fn filter_enum_values<'a>(values: &'a [String], query: &str) -> Vec<&'a str> {
+pub(crate) fn filter_enum_values<'a>(values: &'a [String], query: &str) -> Vec<&'a str> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return values.iter().map(String::as_str).collect();
@@ -1055,7 +1055,7 @@ fn pick_enum_enter_candidate(filtered: &[&str], query: &str) -> Option<String> {
     filtered.first().map(|v| (*v).to_string())
 }
 
-fn parse_set_values(value: &Value) -> HashSet<String> {
+pub(crate) fn parse_set_values(value: &Value) -> HashSet<String> {
     let Some(text) = value_as_option_string(value) else {
         return HashSet::new();
     };
@@ -1065,7 +1065,7 @@ fn parse_set_values(value: &Value) -> HashSet<String> {
         .collect()
 }
 
-fn format_set_values(enum_values: &[String], selected: &HashSet<String>) -> String {
+pub(crate) fn format_set_values(enum_values: &[String], selected: &HashSet<String>) -> String {
     enum_values
         .iter()
         .filter(|v| selected.contains(v.as_str()))
@@ -1075,12 +1075,12 @@ fn format_set_values(enum_values: &[String], selected: &HashSet<String>) -> Stri
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CalendarDay {
-    date: NaiveDate,
-    in_current_month: bool,
+pub(crate) struct CalendarDay {
+    pub(crate) date: NaiveDate,
+    pub(crate) in_current_month: bool,
 }
 
-fn calendar_month_cells(year: i32, month: u32) -> Vec<CalendarDay> {
+pub(crate) fn calendar_month_cells(year: i32, month: u32) -> Vec<CalendarDay> {
     let first = NaiveDate::from_ymd_opt(year, month, 1)
         .unwrap_or_else(|| NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid epoch"));
     let leading = i64::from(first.weekday().num_days_from_monday());
@@ -1096,7 +1096,7 @@ fn calendar_month_cells(year: i32, month: u32) -> Vec<CalendarDay> {
         .collect()
 }
 
-fn step_month(year: i32, month: u32, delta: i32) -> (i32, u32) {
+pub(crate) fn step_month(year: i32, month: u32, delta: i32) -> (i32, u32) {
     let zero_month = month.clamp(1, 12) as i32 - 1;
     let total = year * 12 + zero_month + delta;
     let next_year = total.div_euclid(12);
@@ -1104,13 +1104,13 @@ fn step_month(year: i32, month: u32, delta: i32) -> (i32, u32) {
     (next_year, next_month)
 }
 
-fn month_year_label(year: i32, month: u32) -> String {
+pub(crate) fn month_year_label(year: i32, month: u32) -> String {
     NaiveDate::from_ymd_opt(year, month, 1)
         .map(|d| d.format("%B %Y").to_string())
         .unwrap_or_else(|| format!("{year:04}-{month:02}"))
 }
 
-fn parse_time_input(raw: &str) -> Result<NaiveTime, String> {
+pub(crate) fn parse_time_input(raw: &str) -> Result<NaiveTime, String> {
     let s = raw.trim();
     if s.is_empty() {
         return Err("Enter time as HH:MM:SS".into());
@@ -1123,7 +1123,7 @@ fn parse_time_input(raw: &str) -> Result<NaiveTime, String> {
     Err("Enter time as HH:MM:SS".into())
 }
 
-fn format_time_input(time: NaiveTime) -> String {
+pub(crate) fn format_time_input(time: NaiveTime) -> String {
     let base = time.format("%H:%M:%S").to_string();
     let ns = chrono::Timelike::nanosecond(&time);
     if ns == 0 {
@@ -1141,14 +1141,14 @@ fn mode_offset(mode: TzMode) -> FixedOffset {
     }
 }
 
-fn today_for_mode(mode: TzMode) -> NaiveDate {
+pub(crate) fn today_for_mode(mode: TzMode) -> NaiveDate {
     match mode {
         TzMode::Utc => Utc::now().date_naive(),
         TzMode::Local => Local::now().date_naive(),
     }
 }
 
-fn resolve_commit_offset(
+pub(crate) fn resolve_commit_offset(
     preserved_offset: Option<FixedOffset>,
     has_tz: bool,
     mode: TzMode,
@@ -1156,7 +1156,7 @@ fn resolve_commit_offset(
     preserved_offset.or_else(|| has_tz.then(|| mode_offset(mode)))
 }
 
-fn apply_temporal_now(
+pub(crate) fn apply_temporal_now(
     kind: RichKind,
     has_tz: bool,
     had_offset: bool,
@@ -1173,7 +1173,7 @@ fn apply_temporal_now(
     }
 }
 
-fn commit_temporal_value(
+pub(crate) fn commit_temporal_value(
     kind: RichKind,
     date: NaiveDate,
     time_text: &str,
