@@ -75,6 +75,9 @@ use crate::library::Library;
 use crate::run_history::RunHistory;
 use crate::views::agent_tab::{AgentStatus, AgentTab, style_terminal};
 use crate::views::approval_drawer::{ApprovalCard, CardMeta, DismissCard};
+use crate::views::backup_restore_dialog::{
+    BackupDialogServices, BackupRestoreDialog, BackupRestoreEvent, BackupRestoreTab,
+};
 use crate::views::command_palette::{self, PaletteState};
 use crate::views::confirm_dialog::{self, CloseExportConfirm, DeleteConfirm, TableOpConfirm};
 use crate::views::connection_form::{ConnectionFormView, FormEvent, FormServices};
@@ -158,6 +161,10 @@ pub struct Shell {
     connection_import_dialog: Option<(Entity<ImportConnectionsDialog>, Subscription)>,
     /// Where keyboard focus returns when `connection_import_dialog` closes.
     connection_import_restore_focus: Option<FocusHandle>,
+    /// Active Backup & Restore modal, when open.
+    backup_dialog: Option<(Entity<BackupRestoreDialog>, Subscription)>,
+    /// Where keyboard focus returns when `backup_dialog` closes.
+    backup_restore_focus: Option<FocusHandle>,
     /// Connection row whose menu (Favorite, Edit…, Delete…) is open.
     row_menu: Option<RowMenuKey>,
     /// The open "delete connection" confirm dialog.
@@ -286,6 +293,10 @@ impl Shell {
             // A closed tab or another worktree's hidden terminal leaves nothing focused. An
             // open confirm dialog keeps the focus.
             cx.on_focus_lost(window, |shell, window, cx| {
+                if let Some((dialog, _)) = &shell.backup_dialog {
+                    dialog.update(cx, |d, cx| d.focus_initial(window, cx));
+                    return;
+                }
                 if let Some((dialog, _)) = &shell.connection_import_dialog {
                     dialog.update(cx, |d, cx| d.focus_initial(window, cx));
                     return;
@@ -335,6 +346,8 @@ impl Shell {
             form_restore_focus: None,
             connection_import_dialog: None,
             connection_import_restore_focus: None,
+            backup_dialog: None,
+            backup_restore_focus: None,
             row_menu: None,
             delete_confirm: None,
             close_export_confirm: None,
@@ -1902,6 +1915,18 @@ impl Shell {
             AppAction::DetectProjectConnections => {
                 self.open_import_connections_dialog(ImportTab::Project, window, cx)
             }
+            AppAction::BackupDatabase => {
+                if let Some(wk) = self.state.active_worktree_key().cloned() {
+                    self.open_backup_restore_dialog(wk, BackupRestoreTab::Backup, window, cx);
+                }
+            }
+            AppAction::RestoreDatabase => {
+                if let Some(wk) = self.state.active_worktree_key().cloned()
+                    && !self.active_read_only()
+                {
+                    self.open_backup_restore_dialog(wk, BackupRestoreTab::Restore, window, cx);
+                }
+            }
         }
         cx.notify();
     }
@@ -1978,15 +2003,26 @@ impl Shell {
                 AppAction::Export,
             ));
         }
-        if let Some(wk) = active.as_ref()
-            && !self.active_read_only()
-            && !self.is_import_running(wk)
-        {
+        if let Some(wk) = active.as_ref() {
             items.push(action(
-                "Import file…",
+                "Backup Database…",
                 active_location.clone(),
-                AppAction::Import,
+                AppAction::BackupDatabase,
             ));
+            if !self.active_read_only() {
+                items.push(action(
+                    "Restore Database…",
+                    active_location.clone(),
+                    AppAction::RestoreDatabase,
+                ));
+            }
+            if !self.active_read_only() && !self.is_import_running(wk) {
+                items.push(action(
+                    "Import file…",
+                    active_location.clone(),
+                    AppAction::Import,
+                ));
+            }
         }
         if let Some(conn) = self
             .state
@@ -2159,6 +2195,7 @@ impl Shell {
     fn has_modal_open(&self) -> bool {
         self.form.is_some()
             || self.connection_import_dialog.is_some()
+            || self.backup_dialog.is_some()
             || self.mcp_dialog.is_some()
             || self.import_modal.is_some()
             || self.delete_confirm.is_some()
@@ -2167,7 +2204,11 @@ impl Shell {
     }
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((dialog, _)) = &self.connection_import_dialog {
+        if let Some((dialog, _)) = &self.backup_dialog {
+            if !dialog.read(cx).is_running() {
+                self.close_backup_restore_dialog(window, cx);
+            }
+        } else if let Some((dialog, _)) = &self.connection_import_dialog {
             if !dialog.read(cx).is_saving() {
                 self.close_import_connections_dialog(window, cx);
             }
@@ -2494,6 +2535,80 @@ impl Shell {
         }
     }
 
+    /// Opens the unified Backup & Restore modal for `worktree` on `tab`.
+    pub(crate) fn open_backup_restore_dialog(
+        &mut self,
+        worktree: WorktreeKey,
+        tab: BackupRestoreTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_modal_open() {
+            return;
+        }
+        let Some(conn) = self.connection(&worktree.connection_id).cloned() else {
+            return;
+        };
+        if self.palette.open {
+            self.close_palette(window, cx);
+        }
+        if self.plus_menu.open {
+            self.set_plus_menu_open(self.plus_menu.group, false, window, cx);
+        }
+        self.row_menu = None;
+
+        let tables = self.available_tables(&worktree);
+        let services = BackupDialogServices {
+            store: self.services.store.clone(),
+            manager: self.services.manager.clone(),
+            ssh: self.services.ssh.clone(),
+            data_dir: self.services.data_dir.clone(),
+            runtime: self.services.runtime.clone(),
+        };
+        let dialog = cx.new(|cx| {
+            BackupRestoreDialog::new(tab, worktree, conn, tables, services, window, cx)
+        });
+        let sub = cx.subscribe_in(
+            &dialog,
+            window,
+            |shell, _, event: &BackupRestoreEvent, window, cx| match event {
+                BackupRestoreEvent::BackupFinished => {
+                    cx.notify();
+                }
+                BackupRestoreEvent::RestoreFinished { worktree } => {
+                    shell.load_objects(worktree.clone(), cx);
+                    for ((wk, _), (view, _)) in &shell.tables {
+                        if wk == worktree {
+                            view.update(cx, |tv, cx| {
+                                tv.refresh_after_external_schema_change(cx);
+                                tv.reload_after_import(cx);
+                            });
+                        }
+                    }
+                    cx.notify();
+                }
+                BackupRestoreEvent::Closed => {
+                    shell.close_backup_restore_dialog(window, cx);
+                }
+            },
+        );
+        self.backup_restore_focus = window.focused(cx);
+        dialog.update(cx, |d, cx| d.focus_initial(window, cx));
+        self.backup_dialog = Some((dialog, sub));
+        cx.notify();
+    }
+
+    fn close_backup_restore_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.backup_dialog.take().is_some() {
+            let restore = self
+                .backup_restore_focus
+                .take()
+                .unwrap_or_else(|| self.focus.clone());
+            restore.focus(window, cx);
+            cx.notify();
+        }
+    }
+
     /// Opens (`open`) or closes the menu of a rendered connection row. Closing only affects that
     /// row's menu, so another row's menu opened meanwhile stays open.
     pub(crate) fn set_row_menu(&mut self, key: RowMenuKey, open: bool, cx: &mut Context<Self>) {
@@ -2516,6 +2631,7 @@ impl Shell {
         if self.delete_confirm.is_some()
             || self.table_confirm.is_some()
             || self.connection_import_dialog.is_some()
+            || self.backup_dialog.is_some()
             || self.edit_saving(&id, cx)
         {
             return;
@@ -2591,12 +2707,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.delete_confirm.is_some()
-            || self.close_export_confirm.is_some()
-            || self.table_confirm.is_some()
-            || self.connection_import_dialog.is_some()
-            || self.is_read_only(&key)
-        {
+        if self.has_modal_open() || self.is_read_only(&key) {
             return;
         }
         let Some(conn) = self.connection(&key.connection_id).cloned() else {
@@ -3019,6 +3130,13 @@ impl Shell {
                 }
                 self.imports.retain(|k, _| k.connection_id != id);
                 self.import_modal = None;
+                if self
+                    .backup_dialog
+                    .as_ref()
+                    .is_some_and(|(d, _)| d.read(cx).targets_connection(&id))
+                {
+                    self.backup_dialog = None;
+                }
                 // Again: rejection events that landed after the teardown recreate worktrees.
                 self.state.forget_connection(&id);
                 self.drop_stale_cards();
@@ -3827,14 +3945,7 @@ impl Shell {
     }
 
     pub(crate) fn open_mcp_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mcp_dialog.is_some()
-            || self.connection_import_dialog.is_some()
-            || self.form.is_some()
-            || self.delete_confirm.is_some()
-            || self.close_export_confirm.is_some()
-            || self.table_confirm.is_some()
-            || self.import_modal.is_some()
-        {
+        if self.has_modal_open() {
             return;
         }
         if self.palette.open {
@@ -4153,6 +4264,9 @@ impl Render for Shell {
                 d.child(dialog.clone())
             })
             .when_some(self.connection_import_dialog.as_ref(), |d, (dialog, _)| {
+                d.child(dialog.clone())
+            })
+            .when_some(self.backup_dialog.as_ref(), |d, (dialog, _)| {
                 d.child(dialog.clone())
             })
     }

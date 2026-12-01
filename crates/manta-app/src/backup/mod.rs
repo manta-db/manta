@@ -1,0 +1,497 @@
+//! GPUI-free database backup & restore engine for PostgreSQL, MySQL, MariaDB, and SQLite.
+
+pub mod run;
+pub mod sqlite;
+pub mod temp_secrets;
+pub mod tools;
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use chrono::Utc;
+use manta_core::connection::EngineKind;
+
+const MAX_LOG_LINES: usize = 100;
+const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+/// Supported output formats for database backups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupFormat {
+    /// Uncompressed plain SQL script (`.sql`).
+    SqlPlain,
+    /// Gzip-compressed plain SQL script (`.sql.gz`).
+    SqlGzip,
+    /// PostgreSQL custom archive (`pg_dump -F c`, `.dump`).
+    PgCustom,
+    /// Native SQLite binary database copy (`VACUUM INTO`, `.db`).
+    SqliteFile,
+}
+
+impl BackupFormat {
+    pub fn formats_for(engine: EngineKind) -> &'static [Self] {
+        match engine {
+            EngineKind::Postgres => &[Self::SqlPlain, Self::SqlGzip, Self::PgCustom],
+            EngineKind::MySql | EngineKind::MariaDb => &[Self::SqlPlain, Self::SqlGzip],
+            EngineKind::Sqlite => &[Self::SqliteFile, Self::SqlPlain, Self::SqlGzip],
+            _ => &[Self::SqlPlain, Self::SqlGzip],
+        }
+    }
+
+    pub fn default_for(engine: EngineKind) -> Self {
+        match engine {
+            EngineKind::Sqlite => Self::SqliteFile,
+            _ => Self::SqlGzip,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SqlPlain => "Plain SQL (.sql)",
+            Self::SqlGzip => "Gzip SQL (.sql.gz)",
+            Self::PgCustom => "Custom archive (.dump)",
+            Self::SqliteFile => "SQLite file (.db)",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::SqlPlain => "sql",
+            Self::SqlGzip => "sql.gz",
+            Self::PgCustom => "dump",
+            Self::SqliteFile => "db",
+        }
+    }
+}
+
+/// Auto-detected format of a restore input file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreFormat {
+    SqlPlain,
+    SqlGzip,
+    PgArchive,
+    SqliteFile,
+}
+
+impl RestoreFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SqlPlain => "Plain SQL script",
+            Self::SqlGzip => "Gzip SQL script",
+            Self::PgArchive => "PostgreSQL archive (pg_restore)",
+            Self::SqliteFile => "SQLite database file",
+        }
+    }
+}
+
+/// Probed metadata of a candidate restore file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreFileProbe {
+    pub path: PathBuf,
+    pub format: RestoreFormat,
+    pub file_size: u64,
+}
+
+/// Options controlling a database backup operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupOptions {
+    pub format: BackupFormat,
+    pub include_schema: bool,
+    pub include_data: bool,
+    pub add_drop: bool,
+    pub single_transaction: bool,
+    pub include_routines: bool,
+    /// Empty means full database; non-empty restricts the backup to these tables.
+    pub tables: Vec<String>,
+    pub custom_tool_path: Option<PathBuf>,
+}
+
+impl BackupOptions {
+    pub fn default_for(engine: EngineKind) -> Self {
+        Self {
+            format: BackupFormat::default_for(engine),
+            include_schema: true,
+            include_data: true,
+            add_drop: false,
+            single_transaction: true,
+            include_routines: false,
+            tables: Vec::new(),
+            custom_tool_path: None,
+        }
+    }
+}
+
+/// Options controlling a database restore operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreOptions {
+    /// `--clean --if-exists` for `pg_restore`, or clean empty staging DB for SQLite `.sql` restore.
+    pub clean_before_restore: bool,
+    pub stop_on_error: bool,
+    pub custom_tool_path: Option<PathBuf>,
+}
+
+impl Default for RestoreOptions {
+    fn default() -> Self {
+        Self {
+            clean_before_restore: false,
+            stop_on_error: true,
+            custom_tool_path: None,
+        }
+    }
+}
+
+/// Live progress and bounded log tail shared between the background worker and the UI.
+#[derive(Clone, Default)]
+pub struct BackupProgress {
+    pub bytes_processed: Arc<AtomicU64>,
+    pub log_lines: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl BackupProgress {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_bytes(&self, n: u64) {
+        self.bytes_processed.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes_processed.load(Ordering::Relaxed)
+    }
+
+    /// Appends a log line after redacting any known secrets of length >= 6.
+    pub fn push_log(&self, line: &str, redact: &[String]) {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            return;
+        }
+        let clean = redact_secrets(trimmed, redact);
+        let mut guard = self.log_lines.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_LOG_LINES {
+            guard.pop_front();
+        }
+        guard.push_back(clean);
+    }
+
+    pub fn snapshot_logs(&self) -> Vec<String> {
+        self.log_lines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn tail_text(&self, max_lines: usize) -> String {
+        let guard = self.log_lines.lock().unwrap_or_else(|e| e.into_inner());
+        let start = guard.len().saturating_sub(max_lines);
+        guard.iter().skip(start).cloned().collect::<Vec<_>>().join("\n")
+    }
+}
+
+pub fn redact_secrets(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_string();
+    for s in secrets {
+        if s.len() >= 6 && out.contains(s.as_str()) {
+            out = out.replace(s.as_str(), "<redacted>");
+        }
+    }
+    out
+}
+
+/// Result summary of a completed backup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupSummary {
+    pub output_path: PathBuf,
+    pub bytes_written: u64,
+    pub elapsed_ms: u64,
+}
+
+/// Result summary of a completed restore.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreSummary {
+    pub input_path: PathBuf,
+    pub bytes_read: u64,
+    pub elapsed_ms: u64,
+    pub pre_restore_backup: Option<PathBuf>,
+}
+
+/// Typed errors returned by backup & restore operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackupError {
+    ReadOnlyConnection,
+    ToolNotFound { tool: String, hint: String },
+    InvalidOptions(String),
+    UnsupportedFormat(String),
+    SqlCipherUnsupported,
+    InMemoryUnsupported,
+    Cancelled,
+    ProcessFailed { exit_code: Option<i32>, stderr_tail: String },
+    Io(String),
+    SshOrAuth(String),
+}
+
+impl fmt::Display for BackupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ReadOnlyConnection => {
+                f.write_str("Cannot restore onto a read-only connection")
+            }
+            Self::ToolNotFound { tool, hint } => {
+                write!(f, "Required CLI tool '{tool}' was not found. {hint}")
+            }
+            Self::InvalidOptions(msg) => f.write_str(msg),
+            Self::UnsupportedFormat(msg) => f.write_str(msg),
+            Self::SqlCipherUnsupported => f.write_str(
+                "Backup & restore is not supported for SQLCipher-encrypted SQLite databases",
+            ),
+            Self::InMemoryUnsupported => {
+                f.write_str("Backup & restore is not supported for in-memory SQLite databases")
+            }
+            Self::Cancelled => f.write_str("Operation cancelled"),
+            Self::ProcessFailed {
+                exit_code,
+                stderr_tail,
+            } => {
+                let code = exit_code
+                    .map(|c| format!("exit code {c}"))
+                    .unwrap_or_else(|| "terminated by signal".to_string());
+                if stderr_tail.trim().is_empty() {
+                    write!(f, "Database tool failed ({code})")
+                } else {
+                    write!(f, "Database tool failed ({code}): {stderr_tail}")
+                }
+            }
+            Self::Io(msg) => f.write_str(msg),
+            Self::SshOrAuth(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for BackupError {}
+
+/// Generates a clean default backup filename `<db>_YYYYMMDD_HHMMSS.<ext>`.
+pub fn default_backup_filename(database: &str, format: BackupFormat) -> String {
+    let mut base: String = database
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let base_trimmed = base.trim_matches('_');
+    if base_trimmed.is_empty() {
+        base = "backup".to_string();
+    } else {
+        base = base_trimmed.to_string();
+    }
+    let stamp = Utc::now().format("%Y%m%d_%H%M%S");
+    format!("{base}_{stamp}.{}", format.extension())
+}
+
+/// Rewrites a chosen backup file path's extension when the user switches [`BackupFormat`].
+pub fn rewrite_extension(path: &Path, format: BackupFormat) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let lower = raw.to_ascii_lowercase();
+    let stripped = [
+        ".sql.gz", ".sql", ".dump", ".backup", ".tar", ".sqlite3", ".sqlite", ".db",
+    ]
+    .iter()
+    .find_map(|ext| {
+        lower
+            .ends_with(ext)
+            .then(|| &raw[..raw.len() - ext.len()])
+    })
+    .unwrap_or(&raw);
+    PathBuf::from(format!("{stripped}.{}", format.extension()))
+}
+
+/// Probes `path` to determine its [`RestoreFormat`] and verify compatibility with `engine`.
+pub fn probe_restore_file(path: &Path, engine: EngineKind) -> Result<RestoreFileProbe, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Cannot read file: {e}"))?;
+    if !meta.is_file() {
+        return Err("Selected path is not a regular file".into());
+    }
+    let file_size = meta.len();
+    if file_size == 0 {
+        return Err("Backup file is empty (0 bytes)".into());
+    }
+
+    let lower_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if lower_name.ends_with(".tar.gz") || lower_name.ends_with(".tgz") {
+        return Err(
+            "Gzipped tarballs (.tar.gz / .tgz) are not supported; extract first or use .sql.gz / .dump"
+                .into(),
+        );
+    }
+
+    let mut f = std::fs::File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
+    let mut header = [0u8; 265];
+    let n = f
+        .read(&mut header)
+        .map_err(|e| format!("Cannot read file header: {e}"))?;
+    let sample = &header[..n];
+
+    // 1. PostgreSQL custom archive (`PGDMP`) or POSIX `ustar` tar archive.
+    let is_pgdmp = sample.len() >= 5 && &sample[..5] == b"PGDMP";
+    let is_tar = sample.len() >= 262 && &sample[257..262] == b"ustar";
+    if is_pgdmp || is_tar {
+        if engine != EngineKind::Postgres {
+            return Err("PostgreSQL archive files can only be restored into PostgreSQL".into());
+        }
+        return Ok(RestoreFileProbe {
+            path: path.to_path_buf(),
+            format: RestoreFormat::PgArchive,
+            file_size,
+        });
+    }
+
+    // 2. SQLite binary database file (`SQLite format 3\0`).
+    if sample.len() >= 16 && &sample[..16] == SQLITE_MAGIC {
+        if engine != EngineKind::Sqlite {
+            return Err("SQLite database files can only be restored into SQLite".into());
+        }
+        return Ok(RestoreFileProbe {
+            path: path.to_path_buf(),
+            format: RestoreFormat::SqliteFile,
+            file_size,
+        });
+    }
+
+    // 3. Gzip-compressed SQL script (`\x1f\x8b`).
+    if sample.len() >= 2 && sample[0] == 0x1f && sample[1] == 0x8b {
+        return Ok(RestoreFileProbe {
+            path: path.to_path_buf(),
+            format: RestoreFormat::SqlGzip,
+            file_size,
+        });
+    }
+
+    // 4. Guard against incompatible extensions or binary files being treated as plain SQL.
+    if lower_name.ends_with(".dump") || lower_name.ends_with(".backup") || lower_name.ends_with(".tar") {
+        return Err("File does not have a valid PostgreSQL archive header".into());
+    }
+    if lower_name.ends_with(".db") || lower_name.ends_with(".sqlite") || lower_name.ends_with(".sqlite3") {
+        return Err("File does not have a valid SQLite 3 database header".into());
+    }
+    if sample.contains(&0) {
+        return Err("File appears to be binary and is not a recognized backup archive".into());
+    }
+
+    Ok(RestoreFileProbe {
+        path: path.to_path_buf(),
+        format: RestoreFormat::SqlPlain,
+        file_size,
+    })
+}
+
+/// Human-readable byte size formatting (`1.4 MiB`, `320 KiB`, `512 B`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_backup_filename_sanitizes_and_uses_extension() {
+        let f = default_backup_filename("my prod/db", BackupFormat::SqlGzip);
+        assert!(f.starts_with("my_prod_db_"));
+        assert!(f.ends_with(".sql.gz"));
+
+        let empty = default_backup_filename("///", BackupFormat::PgCustom);
+        assert!(empty.starts_with("backup_"));
+        assert!(empty.ends_with(".dump"));
+    }
+
+    #[test]
+    fn rewrite_extension_swaps_double_and_single_extensions() {
+        assert_eq!(
+            rewrite_extension(Path::new("/tmp/app.sql.gz"), BackupFormat::PgCustom),
+            PathBuf::from("/tmp/app.dump")
+        );
+        assert_eq!(
+            rewrite_extension(Path::new("/tmp/app.dump"), BackupFormat::SqlGzip),
+            PathBuf::from("/tmp/app.sql.gz")
+        );
+        assert_eq!(
+            rewrite_extension(Path::new("/tmp/app"), BackupFormat::SqliteFile),
+            PathBuf::from("/tmp/app.db")
+        );
+    }
+
+    #[test]
+    fn probe_restore_file_detects_magic_and_rejects_mismatches() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let pgdmp = dir.path().join("x.dump");
+        std::fs::write(&pgdmp, b"PGDMP\x01\x0e\x00rest").unwrap();
+        assert_eq!(
+            probe_restore_file(&pgdmp, EngineKind::Postgres).unwrap().format,
+            RestoreFormat::PgArchive
+        );
+        assert!(probe_restore_file(&pgdmp, EngineKind::MySql).is_err());
+
+        let sq = dir.path().join("x.db");
+        std::fs::write(&sq, b"SQLite format 3\0payload").unwrap();
+        assert_eq!(
+            probe_restore_file(&sq, EngineKind::Sqlite).unwrap().format,
+            RestoreFormat::SqliteFile
+        );
+        assert!(probe_restore_file(&sq, EngineKind::Postgres).is_err());
+
+        let gz = dir.path().join("x.sql.gz");
+        std::fs::write(&gz, [0x1f, 0x8b, 0x08, 0x00]).unwrap();
+        assert_eq!(
+            probe_restore_file(&gz, EngineKind::MySql).unwrap().format,
+            RestoreFormat::SqlGzip
+        );
+
+        let tgz = dir.path().join("bad.tar.gz");
+        std::fs::write(&tgz, [0x1f, 0x8b, 0x08, 0x00]).unwrap();
+        assert!(probe_restore_file(&tgz, EngineKind::Postgres).is_err());
+
+        let empty = dir.path().join("empty.sql");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(probe_restore_file(&empty, EngineKind::Postgres).is_err());
+
+        let plain = dir.path().join("ok.sql");
+        std::fs::write(&plain, b"SELECT 1;\n").unwrap();
+        assert_eq!(
+            probe_restore_file(&plain, EngineKind::Postgres).unwrap().format,
+            RestoreFormat::SqlPlain
+        );
+    }
+
+    #[test]
+    fn redact_secrets_ignores_short_strings_and_hides_real_passwords() {
+        let secrets = vec!["ab".to_string(), "super-secret-pw".to_string()];
+        assert_eq!(
+            redact_secrets("auth failed for ab using super-secret-pw", &secrets),
+            "auth failed for ab using <redacted>"
+        );
+    }
+}

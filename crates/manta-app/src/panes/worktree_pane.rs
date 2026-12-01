@@ -21,6 +21,7 @@ use manta_core::agent::AgentKind;
 use manta_core::connection::{ConnectionConfig, EngineKind, WorktreeKey};
 
 use super::Shell;
+use crate::views::backup_restore_dialog::BackupRestoreTab;
 
 /// Left padding added per tree level.
 const INDENT: f32 = 12.;
@@ -123,6 +124,7 @@ fn header(shell: &Shell, conn: &ConnectionConfig, cx: &Context<Shell>) -> Div {
         )
         .when_some(active, |d, key| {
             let import_key = key.clone();
+            let backup_key = key.clone();
             let import_disabled =
                 conn.access_mode == manta_core::connection::AccessMode::ReadOnly
                     || shell.is_import_running(&key);
@@ -134,6 +136,22 @@ fn header(shell: &Shell, conn: &ConnectionConfig, cx: &Context<Shell>) -> Div {
                 "Import file… (CSV, TSV, JSON, JSONL, SQL)"
             };
             d.child(
+                icon_button(
+                    "backup-restore-header",
+                    IconName::DatabaseBackup,
+                    "Backup & Restore database…",
+                )
+                .xsmall()
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.open_backup_restore_dialog(
+                        backup_key.clone(),
+                        BackupRestoreTab::Backup,
+                        window,
+                        cx,
+                    );
+                })),
+            )
+            .child(
                 icon_button(
                     "import-file-header",
                     IconName::Upload,
@@ -234,17 +252,56 @@ fn database_row(
             this.select_worktree(target.clone(), cx);
         }))
         .context_menu(move |menu, _, _| {
-            let weak = weak_shell.clone();
-            let wk = import_key.clone();
+            let weak_import = weak_shell.clone();
+            let weak_backup = weak_shell.clone();
+            let weak_restore = weak_shell.clone();
+            let wk_import = import_key.clone();
+            let wk_backup = import_key.clone();
+            let wk_restore = import_key.clone();
             menu.item(
                 PopupMenuItem::new("Import file…")
                     .icon(IconName::Upload)
                     .disabled(import_disabled)
                     .on_click(move |_, window, cx| {
-                        weak.update(cx, |this, cx| {
-                            this.start_import_picker(wk.clone(), None, true, window, cx);
-                        })
-                        .ok();
+                        weak_import
+                            .update(cx, |this, cx| {
+                                this.start_import_picker(wk_import.clone(), None, true, window, cx);
+                            })
+                            .ok();
+                    }),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new("Backup database…")
+                    .icon(IconName::HardDriveDownload)
+                    .on_click(move |_, window, cx| {
+                        weak_backup
+                            .update(cx, |this, cx| {
+                                this.open_backup_restore_dialog(
+                                    wk_backup.clone(),
+                                    BackupRestoreTab::Backup,
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .ok();
+                    }),
+            )
+            .item(
+                PopupMenuItem::new("Restore database…")
+                    .icon(IconName::HardDriveUpload)
+                    .disabled(read_only)
+                    .on_click(move |_, window, cx| {
+                        weak_restore
+                            .update(cx, |this, cx| {
+                                this.open_backup_restore_dialog(
+                                    wk_restore.clone(),
+                                    BackupRestoreTab::Restore,
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .ok();
                     }),
             )
         })

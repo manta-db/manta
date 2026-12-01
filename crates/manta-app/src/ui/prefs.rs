@@ -41,6 +41,9 @@ pub struct UiPrefs {
     /// Folder of the last "Save failed rows…" / "Save error log…" dialog.
     #[serde(serialize_with = "serialize_dir")]
     pub import_save_dir: Option<PathBuf>,
+    /// Folder of the last Backup / Restore file dialog.
+    #[serde(serialize_with = "serialize_dir")]
+    pub backup_dir: Option<PathBuf>,
     /// Built-in MCP Server preferences (enabled state and excluded connection IDs).
     pub mcp: McpSettings,
     /// Collapsed section keys in the Connections sidebar (`"__favorites__"`, `"__ungrouped__"`, `"group:<name>"`).
@@ -60,6 +63,7 @@ impl Default for UiPrefs {
             export_dir: None,
             import_csv: CsvImportDefaults::default(),
             import_save_dir: None,
+            backup_dir: None,
             mcp: McpSettings::default(),
             collapsed_connection_groups: Vec::new(),
         }
@@ -143,6 +147,13 @@ impl UiPrefs {
             .filter(|d| !d.is_empty())
         {
             prefs.import_save_dir = Some(PathBuf::from(dir));
+        }
+        if let Some(dir) = value
+            .get("backup_dir")
+            .and_then(|v| v.as_str())
+            .filter(|d| !d.is_empty())
+        {
+            prefs.backup_dir = Some(PathBuf::from(dir));
         }
         if let Some(mcp_val) = value.get("mcp") {
             if let Some(b) = mcp_val.get("enabled").and_then(|v| v.as_bool()) {
@@ -417,5 +428,16 @@ mod tests {
                 .collapsed_connection_groups
                 .is_empty()
         );
+
+        let with_backup = UiPrefs {
+            backup_dir: Some(PathBuf::from("/tmp/backups")),
+            ..UiPrefs::default()
+        };
+        with_backup.save(&p).unwrap();
+        assert_eq!(
+            UiPrefs::load(&p).backup_dir,
+            Some(PathBuf::from("/tmp/backups"))
+        );
+        assert_eq!(load_text(r#"{"backup_dir": 99}"#).backup_dir, None);
     }
 }

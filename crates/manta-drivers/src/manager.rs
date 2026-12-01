@@ -1,6 +1,6 @@
 //! Shared connection cache: one live driver per saved connection id.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -43,6 +43,24 @@ pub struct ConnectionManager {
     registry: DriverRegistry,
     store: Arc<ConnectionStore>,
     slots: Mutex<HashMap<String, Slot>>,
+    /// Connections currently locked for exclusive maintenance (e.g. SQLite restore).
+    maintenance: Arc<Mutex<HashSet<String>>>,
+}
+
+/// RAII guard holding exclusive maintenance mode on a connection ID.
+///
+/// While alive, [`DriverProvider::driver`] rejects requests for this connection so no tab,
+/// schema reload, or MCP session can reopen the database file mid-restore.
+pub struct MaintenanceGuard {
+    id: String,
+    maintenance: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Drop for MaintenanceGuard {
+    fn drop(&mut self) {
+        let mut set = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.id);
+    }
 }
 
 impl ConnectionManager {
@@ -51,11 +69,33 @@ impl ConnectionManager {
             registry,
             store,
             slots: Mutex::new(HashMap::new()),
+            maintenance: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
     fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<String, Slot>> {
         self.slots.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Places `id` in exclusive maintenance mode and disconnects any cached driver.
+    ///
+    /// Returns an error if `id` is already in maintenance mode. Dropping the returned guard
+    /// re-enables driver acquisition.
+    pub async fn begin_maintenance(&self, id: &str) -> Result<MaintenanceGuard> {
+        {
+            let mut set = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+            if !set.insert(id.to_string()) {
+                return Err(MantaError::Connection(
+                    "Connection is already busy with a restore operation".into(),
+                ));
+            }
+        }
+        let guard = MaintenanceGuard {
+            id: id.to_string(),
+            maintenance: self.maintenance.clone(),
+        };
+        let _ = self.disconnect(id).await;
+        Ok(guard)
     }
 
     /// Connects with `cfg` and `secrets` (an unsaved or edited config), then closes the
@@ -131,11 +171,18 @@ impl ConnectionManager {
 #[async_trait]
 impl DriverProvider for ConnectionManager {
     async fn driver(&self, connection_id: &str) -> Result<Arc<dyn DriverAdapter>> {
-        let slot = self
-            .slots()
-            .entry(connection_id.to_string())
-            .or_default()
-            .clone();
+        let slot = {
+            let maint = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+            if maint.contains(connection_id) {
+                return Err(MantaError::Connection(
+                    "Connection is temporarily unavailable during restore".into(),
+                ));
+            }
+            self.slots()
+                .entry(connection_id.to_string())
+                .or_default()
+                .clone()
+        };
         let init = slot
             .cell
             .get_or_try_init(|| async {

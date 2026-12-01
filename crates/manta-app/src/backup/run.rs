@@ -1,0 +1,745 @@
+//! Async orchestrator for database Backup & Restore reusing [`ConnectionStore`],
+//! [`ConnectionManager`], [`SshTunnelManager`], and [`TempSecretDir`].
+
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use manta_core::connection::{
+    AccessMode, ConnectionConfig, EngineKind, ResolvedSecrets, WorktreeKey,
+};
+use manta_drivers::manager::ConnectionManager;
+use manta_drivers::ssh::SshTunnelManager;
+use manta_drivers::store::ConnectionStore;
+
+use super::sqlite::{backup_sqlite, restore_sqlite};
+use super::temp_secrets::TempSecretDir;
+use super::tools::{
+    CommandSpec, ToolKind, build_mysql_dump_command, build_mysql_restore_command,
+    build_pg_dump_command, build_pg_restore_command, detect_tool,
+};
+use super::{
+    BackupError, BackupFormat, BackupOptions, BackupProgress, BackupSummary, RestoreFormat,
+    RestoreOptions, RestoreSummary, probe_restore_file,
+};
+use crate::form::default_port;
+
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Context shared by [`run_backup`] and [`run_restore`].
+pub struct BackupContext {
+    pub worktree: WorktreeKey,
+    pub store: Arc<ConnectionStore>,
+    pub manager: Arc<ConnectionManager>,
+    pub ssh: Arc<SshTunnelManager>,
+    pub data_dir: PathBuf,
+    pub progress: BackupProgress,
+    pub cancel: Arc<AtomicBool>,
+}
+
+fn secret_redactions(secrets: &ResolvedSecrets) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in [
+        &secrets.password,
+        &secrets.ssh_password,
+        &secrets.ssh_passphrase,
+        &secrets.sqlcipher_key,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if s.len() >= 6 {
+            out.push(s.clone());
+        }
+    }
+    out
+}
+
+async fn load_config_and_secrets(
+    store: Arc<ConnectionStore>,
+    connection_id: String,
+) -> Result<(ConnectionConfig, ResolvedSecrets), BackupError> {
+    tokio::task::spawn_blocking(move || {
+        let cfg = store
+            .get(&connection_id)
+            .map_err(|e| BackupError::SshOrAuth(e.to_string()))?
+            .ok_or_else(|| BackupError::SshOrAuth(format!("Unknown connection: {connection_id}")))?;
+        let secrets = store
+            .resolve_secrets(&connection_id)
+            .map_err(|e| BackupError::SshOrAuth(e.to_string()))?;
+        Ok((cfg, secrets))
+    })
+    .await
+    .map_err(|e| BackupError::Io(format!("config load task failed: {e}")))?
+}
+
+/// Runs a database backup for `ctx.worktree` to `output_path`.
+pub async fn run_backup(
+    ctx: BackupContext,
+    output_path: PathBuf,
+    opts: BackupOptions,
+) -> Result<BackupSummary, BackupError> {
+    if !matches!(opts.format, BackupFormat::SqliteFile) && !opts.include_schema && !opts.include_data
+    {
+        return Err(BackupError::InvalidOptions(
+            "Select at least one of 'Include schema' or 'Include data'".into(),
+        ));
+    }
+
+    let (cfg, secrets) =
+        load_config_and_secrets(ctx.store.clone(), ctx.worktree.connection_id.clone()).await?;
+
+    if cfg.engine == EngineKind::Sqlite {
+        let progress = ctx.progress.clone();
+        let cancel = ctx.cancel.clone();
+        return tokio::task::spawn_blocking(move || {
+            backup_sqlite(&cfg, &secrets, &output_path, &opts, &progress, &cancel)
+        })
+        .await
+        .map_err(|e| BackupError::Io(format!("SQLite backup task failed: {e}")))?;
+    }
+
+    if ctx.worktree.database.trim().is_empty() {
+        return Err(BackupError::InvalidOptions(
+            "Target database name is required".into(),
+        ));
+    }
+
+    // Open SSH tunnel if configured on the connection (dropped automatically on return).
+    let _tunnel = if let Some(ssh_cfg) = &cfg.ssh {
+        let remote_host = cfg.host.as_deref().unwrap_or("localhost");
+        let remote_port = cfg
+            .port
+            .or_else(|| default_port(cfg.engine))
+            .unwrap_or(5432);
+        ctx.progress.push_log(
+            &format!("Opening SSH tunnel via {}:{}…", ssh_cfg.host, ssh_cfg.port),
+            &[],
+        );
+        let tunnel = ctx
+            .ssh
+            .open(ssh_cfg, &secrets, remote_host, remote_port)
+            .await
+            .map_err(|e| BackupError::SshOrAuth(e.to_string()))?;
+        Some(tunnel)
+    } else {
+        None
+    };
+    let tunnel_port = _tunnel.as_ref().map(|t| t.local_port());
+
+    let database = ctx.worktree.database.clone();
+    let data_dir = ctx.data_dir.clone();
+    let progress = ctx.progress.clone();
+    let cancel = ctx.cancel.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let started = Instant::now();
+        let tool_kind = match cfg.engine {
+            EngineKind::Postgres => ToolKind::PgDump,
+            EngineKind::MySql | EngineKind::MariaDb => ToolKind::MysqlDump,
+            other => {
+                return Err(BackupError::UnsupportedFormat(format!(
+                    "Backup is not supported for {other:?}"
+                )));
+            }
+        };
+        let tool = detect_tool(cfg.engine, tool_kind, opts.custom_tool_path.as_deref())
+            .ok_or_else(|| BackupError::ToolNotFound {
+                tool: tool_kind.display_name(cfg.engine).to_string(),
+                hint: tool_kind.install_hint(cfg.engine).to_string(),
+            })?;
+
+        let mut temp_dir = TempSecretDir::new(&data_dir).map_err(BackupError::Io)?;
+        let spec = match cfg.engine {
+            EngineKind::Postgres => build_pg_dump_command(
+                &tool,
+                &cfg,
+                &secrets,
+                &database,
+                tunnel_port,
+                &opts,
+                &mut temp_dir,
+            ),
+            EngineKind::MySql | EngineKind::MariaDb => build_mysql_dump_command(
+                &tool,
+                &cfg,
+                &secrets,
+                &database,
+                tunnel_port,
+                &opts,
+                &mut temp_dir,
+            ),
+            _ => unreachable!(),
+        }
+        .map_err(BackupError::InvalidOptions)?;
+
+        let redact = secret_redactions(&secrets);
+        let gzip = opts.format == BackupFormat::SqlGzip;
+        execute_backup_process(&spec, &output_path, gzip, &progress, &cancel, &redact, started)
+    })
+    .await
+    .map_err(|e| BackupError::Io(format!("backup task failed: {e}")))?
+}
+
+/// Runs a database restore for `ctx.worktree` from `input_path`.
+pub async fn run_restore(
+    ctx: BackupContext,
+    input_path: PathBuf,
+    opts: RestoreOptions,
+) -> Result<RestoreSummary, BackupError> {
+    let (cfg, secrets) =
+        load_config_and_secrets(ctx.store.clone(), ctx.worktree.connection_id.clone()).await?;
+
+    if cfg.access_mode == AccessMode::ReadOnly {
+        return Err(BackupError::ReadOnlyConnection);
+    }
+
+    let probe = probe_restore_file(&input_path, cfg.engine)
+        .map_err(BackupError::UnsupportedFormat)?;
+
+    if cfg.engine == EngineKind::Sqlite {
+        let _guard = ctx
+            .manager
+            .begin_maintenance(&cfg.id)
+            .await
+            .map_err(|e| BackupError::SshOrAuth(e.to_string()))?;
+        let progress = ctx.progress.clone();
+        let cancel = ctx.cancel.clone();
+        let format = probe.format;
+        return tokio::task::spawn_blocking(move || {
+            restore_sqlite(&cfg, &secrets, &input_path, format, &opts, &progress, &cancel)
+        })
+        .await
+        .map_err(|e| BackupError::Io(format!("SQLite restore task failed: {e}")))?;
+    }
+
+    if ctx.worktree.database.trim().is_empty() {
+        return Err(BackupError::InvalidOptions(
+            "Target database name is required".into(),
+        ));
+    }
+
+    let _tunnel = if let Some(ssh_cfg) = &cfg.ssh {
+        let remote_host = cfg.host.as_deref().unwrap_or("localhost");
+        let remote_port = cfg
+            .port
+            .or_else(|| default_port(cfg.engine))
+            .unwrap_or(5432);
+        ctx.progress.push_log(
+            &format!("Opening SSH tunnel via {}:{}…", ssh_cfg.host, ssh_cfg.port),
+            &[],
+        );
+        let tunnel = ctx
+            .ssh
+            .open(ssh_cfg, &secrets, remote_host, remote_port)
+            .await
+            .map_err(|e| BackupError::SshOrAuth(e.to_string()))?;
+        Some(tunnel)
+    } else {
+        None
+    };
+    let tunnel_port = _tunnel.as_ref().map(|t| t.local_port());
+
+    let database = ctx.worktree.database.clone();
+    let data_dir = ctx.data_dir.clone();
+    let progress = ctx.progress.clone();
+    let cancel = ctx.cancel.clone();
+    let format = probe.format;
+
+    tokio::task::spawn_blocking(move || {
+        let started = Instant::now();
+        let tool_kind = match (cfg.engine, format) {
+            (EngineKind::Postgres, RestoreFormat::PgArchive) => ToolKind::PgRestore,
+            (EngineKind::Postgres, _) => ToolKind::Psql,
+            (EngineKind::MySql | EngineKind::MariaDb, _) => ToolKind::MysqlClient,
+            (other, _) => {
+                return Err(BackupError::UnsupportedFormat(format!(
+                    "Restore is not supported for {other:?}"
+                )));
+            }
+        };
+        let tool = detect_tool(cfg.engine, tool_kind, opts.custom_tool_path.as_deref())
+            .ok_or_else(|| BackupError::ToolNotFound {
+                tool: tool_kind.display_name(cfg.engine).to_string(),
+                hint: tool_kind.install_hint(cfg.engine).to_string(),
+            })?;
+
+        let mut temp_dir = TempSecretDir::new(&data_dir).map_err(BackupError::Io)?;
+        let spec = match cfg.engine {
+            EngineKind::Postgres => build_pg_restore_command(
+                &tool,
+                &cfg,
+                &secrets,
+                &database,
+                tunnel_port,
+                format,
+                &input_path,
+                &opts,
+                &mut temp_dir,
+            ),
+            EngineKind::MySql | EngineKind::MariaDb => build_mysql_restore_command(
+                &tool,
+                &cfg,
+                &secrets,
+                &database,
+                tunnel_port,
+                format,
+                &opts,
+                &mut temp_dir,
+            ),
+            _ => unreachable!(),
+        }
+        .map_err(BackupError::InvalidOptions)?;
+
+        let redact = secret_redactions(&secrets);
+        let stream_stdin = matches!(format, RestoreFormat::SqlPlain | RestoreFormat::SqlGzip);
+        let gzip = format == RestoreFormat::SqlGzip;
+        execute_restore_process(
+            &spec,
+            &input_path,
+            stream_stdin,
+            gzip,
+            &progress,
+            &cancel,
+            &redact,
+            started,
+        )
+    })
+    .await
+    .map_err(|e| BackupError::Io(format!("restore task failed: {e}")))?
+}
+
+// --------------------------------------------------------------------------- Deadlock-free child runners
+
+fn spawn_stderr_reader(
+    stderr: std::process::ChildStderr,
+    progress: BackupProgress,
+    redact: Vec<String>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            progress.push_log(&line, &redact);
+        }
+    })
+}
+
+fn execute_backup_process(
+    spec: &CommandSpec,
+    output_path: &Path,
+    gzip: bool,
+    progress: &BackupProgress,
+    cancel: &Arc<AtomicBool>,
+    redact: &[String],
+    started: Instant,
+) -> Result<BackupSummary, BackupError> {
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| BackupError::Io(format!("cannot create output directory: {e}")))?;
+    }
+
+    let tmp_path = {
+        let dir = output_path.parent().unwrap_or_else(|| Path::new("."));
+        let stem = output_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "backup".to_string());
+        dir.join(format!(".{stem}.backup-{}.tmp", uuid::Uuid::new_v4()))
+    };
+    let out_file = File::create(&tmp_path)
+        .map_err(|e| BackupError::Io(format!("cannot create output file: {e}")))?;
+
+    let mut cmd = spec.to_std_command();
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        BackupError::Io(format!("failed to start {}: {e}", spec.program.display()))
+    })?;
+
+    let stdout = child.stdout.take().expect("stdout piped");
+    let stderr = child.stderr.take().expect("stderr piped");
+    let stderr_handle = spawn_stderr_reader(stderr, progress.clone(), redact.to_vec());
+
+    let copy_progress = progress.clone();
+    let copy_cancel = cancel.clone();
+    let stdout_handle = std::thread::spawn(move || -> Result<(), String> {
+        let mut reader = stdout;
+        let mut buf = [0u8; 64 * 1024];
+        if gzip {
+            let mut enc = GzEncoder::new(BufWriter::new(out_file), Compression::default());
+            loop {
+                let n = reader.read(&mut buf).map_err(|e| format!("read stdout: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                if copy_cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                enc.write_all(&buf[..n])
+                    .map_err(|e| format!("write gzip backup: {e}"))?;
+                copy_progress.add_bytes(n as u64);
+            }
+            let mut bw = enc.finish().map_err(|e| format!("finish gzip: {e}"))?;
+            bw.flush().map_err(|e| format!("flush backup: {e}"))?;
+            let f = bw.into_inner().map_err(|e| format!("flush backup: {e}"))?;
+            let _ = f.sync_all();
+        } else {
+            let mut bw = BufWriter::new(out_file);
+            loop {
+                let n = reader.read(&mut buf).map_err(|e| format!("read stdout: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                if copy_cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                bw.write_all(&buf[..n])
+                    .map_err(|e| format!("write backup: {e}"))?;
+                copy_progress.add_bytes(n as u64);
+            }
+            bw.flush().map_err(|e| format!("flush backup: {e}"))?;
+            let f = bw.into_inner().map_err(|e| format!("flush backup: {e}"))?;
+            let _ = f.sync_all();
+        }
+        Ok(())
+    });
+
+    // Main poll loop: responsive to cancel even while stdout/stderr threads are blocked.
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(stdout_handle);
+            drop(stderr_handle);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(BackupError::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(POLL_INTERVAL),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(BackupError::Io(format!("process wait failed: {e}")));
+            }
+        }
+    };
+
+    let copy_res = stdout_handle
+        .join()
+        .unwrap_or_else(|_| Err("stdout writer panicked".to_string()));
+    let _ = stderr_handle.join();
+
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(BackupError::Cancelled);
+    }
+    if !status.success() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(BackupError::ProcessFailed {
+            exit_code: status.code(),
+            stderr_tail: progress.tail_text(12),
+        });
+    }
+    if let Err(err) = copy_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(BackupError::Io(err));
+    }
+
+    let bytes_written = std::fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
+    std::fs::rename(&tmp_path, output_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        BackupError::Io(format!("cannot finalize backup file: {e}"))
+    })?;
+
+    Ok(BackupSummary {
+        output_path: output_path.to_path_buf(),
+        bytes_written,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_restore_process(
+    spec: &CommandSpec,
+    input_path: &Path,
+    stream_stdin: bool,
+    gzip: bool,
+    progress: &BackupProgress,
+    cancel: &Arc<AtomicBool>,
+    redact: &[String],
+    started: Instant,
+) -> Result<RestoreSummary, BackupError> {
+    let input_size = std::fs::metadata(input_path).map(|m| m.len()).unwrap_or(0);
+
+    let mut cmd = spec.to_std_command();
+    cmd.stdin(if stream_stdin {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| {
+        BackupError::Io(format!("failed to start {}: {e}", spec.program.display()))
+    })?;
+
+    let stderr = child.stderr.take().expect("stderr piped");
+    let stderr_handle = spawn_stderr_reader(stderr, progress.clone(), redact.to_vec());
+
+    let stdin_handle = if stream_stdin {
+        let mut stdin = child.stdin.take().expect("stdin piped");
+        let path = input_path.to_path_buf();
+        let feed_progress = progress.clone();
+        let feed_cancel = cancel.clone();
+        Some(std::thread::spawn(move || -> Result<u64, String> {
+            let file = File::open(&path).map_err(|e| format!("cannot open restore file: {e}"))?;
+            let mut reader: Box<dyn Read> = if gzip {
+                Box::new(GzDecoder::new(BufReader::new(file)))
+            } else {
+                Box::new(BufReader::new(file))
+            };
+            let mut buf = [0u8; 64 * 1024];
+            let mut total: u64 = 0;
+            loop {
+                if feed_cancel.load(Ordering::Relaxed) {
+                    return Ok(total);
+                }
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| format!("cannot read restore file: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                match stdin.write_all(&buf[..n]) {
+                    Ok(()) => {
+                        total += n as u64;
+                        feed_progress.add_bytes(n as u64);
+                    }
+                    // Child exited early (e.g. auth error or ON_ERROR_STOP=1): stop feeding cleanly
+                    // so the coordinator surfaces the real stderr + exit code instead of EPIPE.
+                    Err(e) if e.kind() == ErrorKind::BrokenPipe => return Ok(total),
+                    Err(e) => return Err(format!("write to database tool stdin failed: {e}")),
+                }
+            }
+            let _ = stdin.flush();
+            Ok(total)
+        }))
+    } else {
+        None
+    };
+
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(stdin_handle);
+            drop(stderr_handle);
+            return Err(BackupError::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(POLL_INTERVAL),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdin_handle {
+                    let _ = h.join();
+                }
+                let _ = stderr_handle.join();
+                return Err(BackupError::Io(format!("process wait failed: {e}")));
+            }
+        }
+    };
+
+    let feed_res = stdin_handle.map(|h| {
+        h.join()
+            .unwrap_or_else(|_| Err("stdin feeder panicked".to_string()))
+    });
+    let _ = stderr_handle.join();
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(BackupError::Cancelled);
+    }
+    if !status.success() {
+        return Err(BackupError::ProcessFailed {
+            exit_code: status.code(),
+            stderr_tail: progress.tail_text(12),
+        });
+    }
+    let bytes_read = match feed_res {
+        Some(Ok(n)) => n,
+        Some(Err(err)) => return Err(BackupError::Io(err)),
+        None => {
+            progress.add_bytes(input_size);
+            input_size
+        }
+    };
+
+    Ok(RestoreSummary {
+        input_path: input_path.to_path_buf(),
+        bytes_read,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        pre_restore_backup: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use manta_core::connection::EnvTag;
+    use manta_core::driver::DriverRegistry;
+    use manta_drivers::store::InMemorySecretStore;
+
+    fn test_ctx(
+        dir: &Path,
+        cfg: ConnectionConfig,
+        secrets: ResolvedSecrets,
+        db: &str,
+    ) -> BackupContext {
+        let store = Arc::new(ConnectionStore::new(
+            dir.join("connections.json"),
+            Arc::new(InMemorySecretStore::default()),
+        ));
+        let saved = store.save(cfg, secrets).unwrap();
+        let manager = Arc::new(ConnectionManager::new(DriverRegistry::new(), store.clone()));
+        let ssh = Arc::new(SshTunnelManager::with_default_paths(dir));
+        BackupContext {
+            worktree: WorktreeKey::new(saved.id, db),
+            store,
+            manager,
+            ssh,
+            data_dir: dir.join("data"),
+            progress: BackupProgress::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_rejects_read_only_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ConnectionConfig::new("ro", EngineKind::Postgres, EnvTag::Prod);
+        cfg.access_mode = AccessMode::ReadOnly;
+        let sql = dir.path().join("in.sql");
+        std::fs::write(&sql, "SELECT 1;\n").unwrap();
+
+        let ctx = test_ctx(dir.path(), cfg, ResolvedSecrets::default(), "app");
+        let err = run_restore(ctx, sql, RestoreOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err, BackupError::ReadOnlyConnection);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mock_pg_cli_verifies_gzip_env_broken_pipe_stderr_and_cancel() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_script = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        // 1. Mock pg_dump verifies PGPASSWORD env delivery (never in args) + gzip output.
+        let dump_bin = make_script(
+            "mock_pg_dump",
+            r#"
+if [ "$1" = "--version" ]; then echo "pg_dump (PostgreSQL) 16.4"; exit 0; fi
+echo "SELECT '$PGPASSWORD';"
+"#,
+        );
+        let mut cfg = ConnectionConfig::new("pg", EngineKind::Postgres, EnvTag::Local);
+        cfg.host = Some("127.0.0.1".into());
+        let secrets = ResolvedSecrets {
+            password: Some("super-secret-pg-pw".into()),
+            ..Default::default()
+        };
+        let out_gz = dir.path().join("dump.sql.gz");
+        let mut opts = BackupOptions::default_for(EngineKind::Postgres);
+        opts.format = BackupFormat::SqlGzip;
+        opts.custom_tool_path = Some(dump_bin);
+
+        let ctx = test_ctx(dir.path(), cfg.clone(), secrets.clone(), "app");
+        let sum = run_backup(ctx, out_gz.clone(), opts).await.unwrap();
+        assert!(sum.bytes_written > 0);
+        let mut decoded = String::new();
+        GzDecoder::new(File::open(&out_gz).unwrap())
+            .read_to_string(&mut decoded)
+            .unwrap();
+        assert!(decoded.contains("super-secret-pg-pw"));
+
+        // 2. Mock psql failing immediately on large stdin must surface stderr, NOT BrokenPipe!
+        let fail_bin = make_script(
+            "mock_psql_fail",
+            r#"
+if [ "$1" = "--version" ]; then echo "psql (PostgreSQL) 16.4"; exit 0; fi
+echo "FATAL: password authentication failed" >&2
+exit 2
+"#,
+        );
+        let big_sql = dir.path().join("big.sql");
+        std::fs::write(&big_sql, "SELECT 1;\n".repeat(50_000)).unwrap();
+        let ctx2 = test_ctx(dir.path(), cfg.clone(), secrets.clone(), "app");
+        let err = run_restore(
+            ctx2,
+            big_sql,
+            RestoreOptions {
+                custom_tool_path: Some(fail_bin),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        match err {
+            BackupError::ProcessFailed {
+                exit_code: Some(2),
+                stderr_tail,
+            } => assert!(stderr_tail.contains("password authentication failed"), "{stderr_tail}"),
+            other => panic!("expected ProcessFailed with stderr, got {other:?}"),
+        }
+
+        // 3. Cancel kills slow mock pg_dump and cleans up partial file.
+        let slow_bin = make_script(
+            "mock_pg_slow",
+            r#"
+if [ "$1" = "--version" ]; then echo "pg_dump (PostgreSQL) 16.4"; exit 0; fi
+echo "partial"
+exec sleep 30
+"#,
+        );
+        let cancelled_out = dir.path().join("cancelled.sql");
+        let ctx3 = test_ctx(dir.path(), cfg, secrets, "app");
+        let cancel_trigger = ctx3.cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            cancel_trigger.store(true, Ordering::Relaxed);
+        });
+        let mut opts3 = BackupOptions::default_for(EngineKind::Postgres);
+        opts3.format = BackupFormat::SqlPlain;
+        opts3.custom_tool_path = Some(slow_bin);
+        let err3 = run_backup(ctx3, cancelled_out.clone(), opts3)
+            .await
+            .unwrap_err();
+        assert_eq!(err3, BackupError::Cancelled);
+        assert!(!cancelled_out.exists());
+    }
+}

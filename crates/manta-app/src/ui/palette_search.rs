@@ -46,6 +46,10 @@ pub enum AppAction {
     ImportConnections,
     /// Opens the Import Connections modal on the Detect from Project tab.
     DetectProjectConnections,
+    /// Opens the Backup & Restore modal on the Backup tab for the active database.
+    BackupDatabase,
+    /// Opens the Backup & Restore modal on the Restore tab for the active database.
+    RestoreDatabase,
 }
 
 impl AppAction {

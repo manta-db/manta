@@ -1099,4 +1099,37 @@ mod metadata_and_batch_store {
         assert_eq!(saved.len(), 1);
         assert!(store.save_batch(Vec::new()).unwrap().is_empty());
     }
+
+    #[tokio::test]
+    async fn maintenance_guard_disconnects_blocks_driver_and_restores_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("maint.db");
+        let store = Arc::new(ConnectionStore::new(
+            dir.path().join("connections.json"),
+            Arc::new(InMemorySecretStore::default()),
+        ));
+        let cfg = sqlite_cfg("m1", db_path);
+        store.save(cfg.clone(), ResolvedSecrets::default()).unwrap();
+
+        let mut reg = DriverRegistry::new();
+        register_builtin_drivers(&mut reg, test_ssh());
+        let mgr = ConnectionManager::new(reg, store);
+
+        // Initially connects cleanly.
+        let _drv = mgr.driver("m1").await.unwrap();
+        assert!(mgr.is_connected("m1"));
+        drop(_drv);
+
+        // Entering maintenance disconnects and blocks concurrent driver() and nested maintenance.
+        let guard = mgr.begin_maintenance("m1").await.unwrap();
+        assert!(!mgr.is_connected("m1"));
+        assert!(mgr.driver("m1").await.is_err());
+        assert!(mgr.begin_maintenance("m1").await.is_err());
+
+        // Dropping the guard re-enables driver acquisition.
+        drop(guard);
+        let drv2 = mgr.driver("m1").await.unwrap();
+        assert!(mgr.is_connected("m1"));
+        let _ = drv2.close().await;
+    }
 }

@@ -1,0 +1,841 @@
+//! External database CLI tool discovery (`pg_dump`, `pg_restore`, `psql`, `mysqldump`,
+//! `mariadb-dump`, `mysql`, `mariadb`) and pure command-spec construction reusing connection
+//! SSH tunnel, TLS, and secret configuration.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
+
+use super::temp_secrets::TempSecretDir;
+use super::{BackupFormat, BackupOptions, RestoreFormat, RestoreOptions};
+use crate::form::default_port;
+use crate::grid::split_object_ref;
+
+/// External CLI tool roles used by PostgreSQL and MySQL/MariaDB backup & restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ToolKind {
+    PgDump,
+    PgRestore,
+    Psql,
+    MysqlDump,
+    MysqlClient,
+}
+
+impl ToolKind {
+    pub fn display_name(self, engine: EngineKind) -> &'static str {
+        match (self, engine) {
+            (Self::PgDump, _) => "pg_dump",
+            (Self::PgRestore, _) => "pg_restore",
+            (Self::Psql, _) => "psql",
+            (Self::MysqlDump, EngineKind::MariaDb) => "mariadb-dump / mysqldump",
+            (Self::MysqlDump, _) => "mysqldump",
+            (Self::MysqlClient, EngineKind::MariaDb) => "mariadb / mysql",
+            (Self::MysqlClient, _) => "mysql",
+        }
+    }
+
+    pub fn install_hint(self, engine: EngineKind) -> &'static str {
+        match (self, engine) {
+            (Self::PgDump | Self::PgRestore | Self::Psql, _) => {
+                "Install PostgreSQL client tools (e.g. `brew install libpq` or `apt install postgresql-client`) or set a custom binary path."
+            }
+            (Self::MysqlDump | Self::MysqlClient, EngineKind::MariaDb) => {
+                "Install MariaDB or MySQL client tools (e.g. `brew install mariadb` or `apt install mariadb-client`) or set a custom binary path."
+            }
+            (Self::MysqlDump | Self::MysqlClient, _) => {
+                "Install MySQL client tools (e.g. `brew install mysql-client` or `apt install mysql-client`) or set a custom binary path."
+            }
+        }
+    }
+}
+
+/// CLI flavor distinction for MySQL vs MariaDB SSL & dump flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MysqlFlavor {
+    OracleMysql,
+    MariaDb,
+}
+
+/// Probed external CLI executable metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolInfo {
+    pub path: PathBuf,
+    pub version_line: Option<String>,
+    pub mysql_flavor: Option<MysqlFlavor>,
+}
+
+/// Pure, testable process specification built before spawning a database CLI.
+///
+/// Custom `Debug` redacts all environment variable values so `PGPASSWORD` never appears in logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CommandSpec {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env_additions: Vec<(String, String)>,
+}
+
+impl fmt::Debug for CommandSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let env_keys: Vec<&str> = self.env_additions.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("CommandSpec")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env_keys", &env_keys)
+            .finish()
+    }
+}
+
+impl CommandSpec {
+    pub fn to_std_command(&self) -> Command {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(&self.args);
+        for (k, v) in &self.env_additions {
+            cmd.env(k, v);
+        }
+        cmd
+    }
+}
+
+/// Detects the required CLI tool on `PATH` or standard OS install directories, or probes
+/// `custom_override` when supplied.
+pub fn detect_tool(
+    engine: EngineKind,
+    kind: ToolKind,
+    custom_override: Option<&Path>,
+) -> Option<ToolInfo> {
+    if let Some(custom) = custom_override
+        && !custom.as_os_str().is_empty()
+    {
+        return is_executable_file(custom).then(|| probe_tool_info(custom.to_path_buf(), kind));
+    }
+
+    let names: &[&str] = match (kind, engine) {
+        (ToolKind::PgDump, _) => &["pg_dump"],
+        (ToolKind::PgRestore, _) => &["pg_restore"],
+        (ToolKind::Psql, _) => &["psql"],
+        (ToolKind::MysqlDump, EngineKind::MariaDb) => &["mariadb-dump", "mysqldump"],
+        (ToolKind::MysqlDump, _) => &["mysqldump", "mariadb-dump"],
+        (ToolKind::MysqlClient, EngineKind::MariaDb) => &["mariadb", "mysql"],
+        (ToolKind::MysqlClient, _) => &["mysql", "mariadb"],
+    };
+
+    let search_dirs = candidate_bin_dirs(kind);
+    for name in names {
+        let bin_name = exe_name(name);
+        for dir in &search_dirs {
+            let candidate = dir.join(&bin_name);
+            if is_executable_file(&candidate) {
+                return Some(probe_tool_info(candidate, kind));
+            }
+        }
+    }
+    None
+}
+
+fn exe_name(base: &str) -> String {
+    #[cfg(windows)]
+    {
+        format!("{base}.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        base.to_string()
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn candidate_bin_dirs(kind: ToolKind) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path_var));
+    }
+    let is_pg = matches!(kind, ToolKind::PgDump | ToolKind::PgRestore | ToolKind::Psql);
+
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        if is_pg {
+            dirs.push(PathBuf::from("/opt/homebrew/opt/libpq/bin"));
+            dirs.push(PathBuf::from("/usr/local/opt/libpq/bin"));
+            dirs.push(PathBuf::from(
+                "/Applications/Postgres.app/Contents/Versions/latest/bin",
+            ));
+            dirs.extend(versioned_child_bins(
+                Path::new("/opt/homebrew/opt"),
+                "postgresql@",
+            ));
+            dirs.extend(versioned_child_bins(
+                Path::new("/usr/local/opt"),
+                "postgresql@",
+            ));
+        } else {
+            dirs.push(PathBuf::from("/opt/homebrew/opt/mysql-client/bin"));
+            dirs.push(PathBuf::from("/opt/homebrew/opt/mariadb/bin"));
+            dirs.push(PathBuf::from("/usr/local/opt/mysql-client/bin"));
+            dirs.push(PathBuf::from("/usr/local/opt/mariadb/bin"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        dirs.push(PathBuf::from("/usr/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        if is_pg {
+            dirs.extend(versioned_child_bins(Path::new("/usr/lib/postgresql"), ""));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if is_pg {
+            dirs.extend(versioned_child_bins(
+                Path::new(r"C:\Program Files\PostgreSQL"),
+                "",
+            ));
+        } else {
+            dirs.extend(versioned_child_bins(
+                Path::new(r"C:\Program Files\MySQL"),
+                "MySQL Server ",
+            ));
+            dirs.extend(versioned_child_bins(
+                Path::new(r"C:\Program Files"),
+                "MariaDB ",
+            ));
+        }
+    }
+
+    dirs
+}
+
+/// Scans `root` for subdirectories matching `prefix` + version, sorted numerically descending
+/// (e.g. `17 > 16 > 9`) and returns `<entry>/bin`.
+pub(crate) fn versioned_child_bins(root: &Path, prefix: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(Vec<u64>, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let rest = name.strip_prefix(prefix)?;
+            let bin = e.path().join("bin");
+            if !bin.is_dir() {
+                return None;
+            }
+            Some((parse_version_tuple(rest), bin))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+pub(crate) fn parse_version_tuple(s: &str) -> Vec<u64> {
+    s.split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<u64>().ok())
+        .collect()
+}
+
+fn probe_tool_info(path: PathBuf, kind: ToolKind) -> ToolInfo {
+    let version_line = run_version_probe(&path);
+    let mysql_flavor = match kind {
+        ToolKind::MysqlDump | ToolKind::MysqlClient => {
+            let is_maria = version_line
+                .as_deref()
+                .is_some_and(|v| v.to_ascii_lowercase().contains("mariadb"))
+                || path
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("mariadb"));
+            Some(if is_maria {
+                MysqlFlavor::MariaDb
+            } else {
+                MysqlFlavor::OracleMysql
+            })
+        }
+        _ => None,
+    };
+    ToolInfo {
+        path,
+        version_line,
+        mysql_flavor,
+    }
+}
+
+fn run_version_probe(path: &Path) -> Option<String> {
+    let mut child = Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(Some(_)) = child.try_wait() {
+            let out = child.wait_with_output().ok()?;
+            let text = if !out.stdout.is_empty() {
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            } else {
+                String::from_utf8_lossy(&out.stderr).into_owned()
+            };
+            return text
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(str::to_string);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+// --------------------------------------------------------------------------- Command Builders
+
+/// Escapes a value for a double-quoted entry inside a MySQL `[client]` option file.
+pub fn escape_mysql_option_value(val: &str) -> String {
+    let mut out = String::with_capacity(val.len() + 2);
+    out.push('"');
+    for ch in val.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Formats a PostgreSQL table reference as a SQL double-quoted pattern for `pg_dump -t`,
+/// preserving mixed-case identifiers and preventing `*`/`?` globbing.
+pub fn format_pg_table_pattern(table_ref: &str) -> String {
+    let (schema, table) = split_object_ref(EngineKind::Postgres, table_ref);
+    let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    match schema {
+        Some(sc) => format!("{}.{}", quote(sc), quote(table)),
+        None => quote(table),
+    }
+}
+
+/// Builds the [`CommandSpec`] for a PostgreSQL `pg_dump` backup.
+pub fn build_pg_dump_command(
+    tool: &ToolInfo,
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+    database: &str,
+    tunnel_port: Option<u16>,
+    opts: &BackupOptions,
+    temp_dir: &mut TempSecretDir,
+) -> Result<CommandSpec, String> {
+    let mut args = Vec::new();
+    let mut env = Vec::new();
+    append_pg_connection(cfg, secrets, database, tunnel_port, temp_dir, &mut args, &mut env)?;
+
+    match opts.format {
+        BackupFormat::PgCustom => args.push("-Fc".to_string()),
+        BackupFormat::SqlPlain | BackupFormat::SqlGzip => args.push("-Fp".to_string()),
+        BackupFormat::SqliteFile => {
+            return Err("SQLite file format is not valid for PostgreSQL".into());
+        }
+    }
+
+    if opts.include_schema && !opts.include_data {
+        args.push("--schema-only".to_string());
+    } else if !opts.include_schema && opts.include_data {
+        args.push("--data-only".to_string());
+    }
+    if opts.add_drop && opts.include_schema {
+        args.push("--clean".to_string());
+        args.push("--if-exists".to_string());
+    }
+    args.push("--no-owner".to_string());
+    args.push("--no-privileges".to_string());
+
+    for table in &opts.tables {
+        let trimmed = table.trim();
+        if !trimmed.is_empty() {
+            args.push("-t".to_string());
+            args.push(format_pg_table_pattern(trimmed));
+        }
+    }
+
+    Ok(CommandSpec {
+        program: tool.path.clone(),
+        args,
+        env_additions: env,
+    })
+}
+
+/// Builds the [`CommandSpec`] for a PostgreSQL restore (`pg_restore` for archives, `psql` for SQL).
+#[allow(clippy::too_many_arguments)]
+pub fn build_pg_restore_command(
+    tool: &ToolInfo,
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+    database: &str,
+    tunnel_port: Option<u16>,
+    format: RestoreFormat,
+    input_path: &Path,
+    opts: &RestoreOptions,
+    temp_dir: &mut TempSecretDir,
+) -> Result<CommandSpec, String> {
+    let mut args = Vec::new();
+    let mut env = Vec::new();
+    append_pg_connection(cfg, secrets, database, tunnel_port, temp_dir, &mut args, &mut env)?;
+
+    match format {
+        RestoreFormat::PgArchive => {
+            args.push("--no-owner".to_string());
+            args.push("--no-privileges".to_string());
+            if opts.clean_before_restore {
+                args.push("--clean".to_string());
+                args.push("--if-exists".to_string());
+            }
+            if opts.stop_on_error {
+                args.push("--exit-on-error".to_string());
+            }
+            args.push("--".to_string());
+            args.push(input_path.display().to_string());
+        }
+        RestoreFormat::SqlPlain | RestoreFormat::SqlGzip => {
+            args.push("--no-psqlrc".to_string());
+            if opts.stop_on_error {
+                args.push("-v".to_string());
+                args.push("ON_ERROR_STOP=1".to_string());
+            }
+        }
+        RestoreFormat::SqliteFile => {
+            return Err("SQLite database files cannot be restored into PostgreSQL".into());
+        }
+    }
+
+    Ok(CommandSpec {
+        program: tool.path.clone(),
+        args,
+        env_additions: env,
+    })
+}
+
+fn append_pg_connection(
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+    database: &str,
+    tunnel_port: Option<u16>,
+    temp_dir: &mut TempSecretDir,
+    args: &mut Vec<String>,
+    env: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    let real_host = cfg.host.as_deref().unwrap_or("localhost");
+    let port = tunnel_port.unwrap_or_else(|| cfg.port.or_else(|| default_port(cfg.engine)).unwrap_or(5432));
+    let user = cfg.username.as_deref().unwrap_or("postgres");
+
+    args.push("-h".to_string());
+    args.push(real_host.to_string());
+    args.push("-p".to_string());
+    args.push(port.to_string());
+    args.push("-U".to_string());
+    args.push(user.to_string());
+    args.push(format!("--dbname={database}"));
+
+    if tunnel_port.is_some() {
+        // Connect over loopback SSH tunnel while keeping `-h <real_host>` for TLS hostname verification.
+        env.push(("PGHOSTADDR".to_string(), "127.0.0.1".to_string()));
+    }
+    if let Some(pw) = &secrets.password {
+        env.push(("PGPASSWORD".to_string(), pw.clone()));
+    }
+
+    if !cfg.tls.enabled {
+        env.push(("PGSSLMODE".to_string(), "disable".to_string()));
+    } else if cfg.tls.danger_accept_invalid_certs {
+        // Omit PGSSLROOTCERT so libpq does not verify against CA when invalid certs are explicitly allowed.
+        env.push(("PGSSLMODE".to_string(), "require".to_string()));
+    } else if let Some(ca) = &cfg.tls.ca_cert_path {
+        env.push(("PGSSLMODE".to_string(), "verify-full".to_string()));
+        env.push(("PGSSLROOTCERT".to_string(), ca.display().to_string()));
+    } else {
+        env.push(("PGSSLMODE".to_string(), "require".to_string()));
+    }
+
+    if cfg.tls.enabled
+        && let (Some(cert), Some(key_pem)) = (&cfg.tls.client_cert_path, &secrets.tls_client_key_pem)
+    {
+        let key_path = temp_dir.write_secret_file("pg-client.key", key_pem.as_bytes())?;
+        env.push(("PGSSLCERT".to_string(), cert.display().to_string()));
+        env.push(("PGSSLKEY".to_string(), key_path.display().to_string()));
+    }
+    Ok(())
+}
+
+/// Builds the [`CommandSpec`] for a MySQL / MariaDB backup (`mysqldump` / `mariadb-dump`).
+pub fn build_mysql_dump_command(
+    tool: &ToolInfo,
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+    database: &str,
+    tunnel_port: Option<u16>,
+    opts: &BackupOptions,
+    temp_dir: &mut TempSecretDir,
+) -> Result<CommandSpec, String> {
+    if !matches!(opts.format, BackupFormat::SqlPlain | BackupFormat::SqlGzip) {
+        return Err("Only Plain SQL and Gzip SQL formats are supported for MySQL/MariaDB".into());
+    }
+    let flavor = tool.mysql_flavor.unwrap_or(match cfg.engine {
+        EngineKind::MariaDb => MysqlFlavor::MariaDb,
+        _ => MysqlFlavor::OracleMysql,
+    });
+    let mut args = Vec::new();
+    append_mysql_connection(cfg, secrets, tunnel_port, flavor, temp_dir, &mut args)?;
+
+    if opts.single_transaction && opts.include_data {
+        args.push("--single-transaction".to_string());
+    }
+    if opts.include_schema {
+        args.push("--triggers".to_string());
+        if opts.include_routines && opts.tables.is_empty() {
+            args.push("--routines".to_string());
+        }
+    }
+    if opts.include_schema && !opts.include_data {
+        args.push("--no-data".to_string());
+    } else if !opts.include_schema && opts.include_data {
+        args.push("--no-create-info".to_string());
+    }
+    if opts.add_drop && opts.include_schema {
+        args.push("--add-drop-table".to_string());
+    } else {
+        args.push("--skip-add-drop-table".to_string());
+    }
+    args.push("--default-character-set=utf8mb4".to_string());
+
+    if flavor == MysqlFlavor::OracleMysql {
+        args.push("--column-statistics=0".to_string());
+        args.push("--set-gtid-purged=OFF".to_string());
+    }
+
+    // Terminate options before positional `<database> [tables...]` to prevent `-` injection.
+    args.push("--".to_string());
+    args.push(database.to_string());
+    for table in &opts.tables {
+        let (_, clean_table) = split_object_ref(cfg.engine, table.trim());
+        if !clean_table.is_empty() {
+            args.push(clean_table.to_string());
+        }
+    }
+
+    Ok(CommandSpec {
+        program: tool.path.clone(),
+        args,
+        env_additions: Vec::new(),
+    })
+}
+
+/// Builds the [`CommandSpec`] for a MySQL / MariaDB restore (`mysql` / `mariadb`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_mysql_restore_command(
+    tool: &ToolInfo,
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+    database: &str,
+    tunnel_port: Option<u16>,
+    format: RestoreFormat,
+    opts: &RestoreOptions,
+    temp_dir: &mut TempSecretDir,
+) -> Result<CommandSpec, String> {
+    if !matches!(format, RestoreFormat::SqlPlain | RestoreFormat::SqlGzip) {
+        return Err("Only SQL scripts can be restored into MySQL/MariaDB".into());
+    }
+    let flavor = tool.mysql_flavor.unwrap_or(match cfg.engine {
+        EngineKind::MariaDb => MysqlFlavor::MariaDb,
+        _ => MysqlFlavor::OracleMysql,
+    });
+    let mut args = Vec::new();
+    append_mysql_connection(cfg, secrets, tunnel_port, flavor, temp_dir, &mut args)?;
+    args.push("--default-character-set=utf8mb4".to_string());
+    if !opts.stop_on_error {
+        args.push("--force".to_string());
+    }
+    args.push(format!("--database={database}"));
+
+    Ok(CommandSpec {
+        program: tool.path.clone(),
+        args,
+        env_additions: Vec::new(),
+    })
+}
+
+fn append_mysql_connection(
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+    tunnel_port: Option<u16>,
+    flavor: MysqlFlavor,
+    temp_dir: &mut TempSecretDir,
+    args: &mut Vec<String>,
+) -> Result<(), String> {
+    // `--defaults-extra-file` or `--no-defaults` MUST be the very first CLI argument!
+    if let Some(pw) = &secrets.password {
+        let cnf = format!("[client]\npassword={}\n", escape_mysql_option_value(pw));
+        let cnf_path = temp_dir.write_secret_file("my.cnf", cnf.as_bytes())?;
+        args.push(format!("--defaults-extra-file={}", cnf_path.display()));
+    } else {
+        args.push("--no-defaults".to_string());
+    }
+
+    let (host, port) = match tunnel_port {
+        Some(lp) => ("127.0.0.1", lp),
+        None => (
+            cfg.host.as_deref().unwrap_or("localhost"),
+            cfg.port.or_else(|| default_port(cfg.engine)).unwrap_or(3306),
+        ),
+    };
+    let user = cfg.username.as_deref().unwrap_or("root");
+
+    args.push("--protocol=TCP".to_string());
+    args.push("-h".to_string());
+    args.push(host.to_string());
+    args.push("-P".to_string());
+    args.push(port.to_string());
+    args.push("-u".to_string());
+    args.push(user.to_string());
+
+    if !cfg.tls.enabled {
+        match flavor {
+            MysqlFlavor::OracleMysql => args.push("--ssl-mode=DISABLED".to_string()),
+            MysqlFlavor::MariaDb => args.push("--skip-ssl".to_string()),
+        }
+    } else if cfg.tls.danger_accept_invalid_certs {
+        // Omit `--ssl-ca` so invalid/self-signed server certs are accepted.
+        match flavor {
+            MysqlFlavor::OracleMysql => args.push("--ssl-mode=REQUIRED".to_string()),
+            MysqlFlavor::MariaDb => {
+                args.push("--ssl".to_string());
+                args.push("--skip-ssl-verify-server-cert".to_string());
+            }
+        }
+    } else if let Some(ca) = &cfg.tls.ca_cert_path {
+        args.push(format!("--ssl-ca={}", ca.display()));
+        match flavor {
+            MysqlFlavor::OracleMysql => {
+                let mode = if tunnel_port.is_some() {
+                    "--ssl-mode=VERIFY_CA"
+                } else {
+                    "--ssl-mode=VERIFY_IDENTITY"
+                };
+                args.push(mode.to_string());
+            }
+            MysqlFlavor::MariaDb => {
+                args.push("--ssl".to_string());
+                if tunnel_port.is_some() {
+                    args.push("--skip-ssl-verify-server-cert".to_string());
+                } else {
+                    args.push("--ssl-verify-server-cert".to_string());
+                }
+            }
+        }
+    } else {
+        match flavor {
+            MysqlFlavor::OracleMysql => args.push("--ssl-mode=REQUIRED".to_string()),
+            MysqlFlavor::MariaDb => {
+                args.push("--ssl".to_string());
+                args.push("--skip-ssl-verify-server-cert".to_string());
+            }
+        }
+    }
+
+    if cfg.tls.enabled
+        && let (Some(cert), Some(key_pem)) = (&cfg.tls.client_cert_path, &secrets.tls_client_key_pem)
+    {
+        let key_path = temp_dir.write_secret_file("mysql-client.key", key_pem.as_bytes())?;
+        args.push(format!("--ssl-cert={}", cert.display()));
+        args.push(format!("--ssl-key={}", key_path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use manta_core::connection::{EnvTag, TlsConfig};
+
+    fn dummy_tool(name: &str, flavor: Option<MysqlFlavor>) -> ToolInfo {
+        ToolInfo {
+            path: PathBuf::from(format!("/usr/bin/{name}")),
+            version_line: None,
+            mysql_flavor: flavor,
+        }
+    }
+
+    #[test]
+    fn pg_dump_uses_pghostaddr_under_ssh_keeps_password_in_env_and_quotes_tables() {
+        let base = tempfile::tempdir().unwrap();
+        let mut tmp = TempSecretDir::new(base.path()).unwrap();
+
+        let mut cfg = ConnectionConfig::new("pg", EngineKind::Postgres, EnvTag::Prod);
+        cfg.host = Some("db.prod.example".into());
+        cfg.port = Some(5432);
+        cfg.username = Some("app".into());
+        cfg.tls = TlsConfig {
+            enabled: true,
+            ca_cert_path: Some(PathBuf::from("/certs/ca.pem")),
+            client_cert_path: Some(PathBuf::from("/certs/client.pem")),
+            client_key_secret_ref: None,
+            danger_accept_invalid_certs: false,
+        };
+        let secrets = ResolvedSecrets {
+            password: Some("top-secret-pw".into()),
+            tls_client_key_pem: Some("KEY-PEM".into()),
+            ..Default::default()
+        };
+        let mut opts = BackupOptions::default_for(EngineKind::Postgres);
+        opts.format = BackupFormat::PgCustom;
+        opts.add_drop = true;
+        opts.tables = vec!["MySchema.MyTable".into()];
+
+        let spec = build_pg_dump_command(
+            &dummy_tool("pg_dump", None),
+            &cfg,
+            &secrets,
+            "-weird-db",
+            Some(43210),
+            &opts,
+            &mut tmp,
+        )
+        .unwrap();
+
+        // Password must NEVER appear in args or Debug output.
+        assert!(!spec.args.iter().any(|a| a.contains("top-secret-pw")));
+        assert!(!format!("{spec:?}").contains("top-secret-pw"));
+
+        assert!(spec.args.contains(&"-h".to_string()));
+        assert!(spec.args.contains(&"db.prod.example".to_string()));
+        assert!(spec.args.contains(&"43210".to_string()));
+        assert!(spec.args.contains(&"--dbname=-weird-db".to_string()));
+        assert!(spec.args.contains(&"-Fc".to_string()));
+        assert!(spec.args.contains(&"\"MySchema\".\"MyTable\"".to_string()));
+
+        assert!(spec.env_additions.contains(&("PGHOSTADDR".into(), "127.0.0.1".into())));
+        assert!(spec.env_additions.contains(&("PGSSLMODE".into(), "verify-full".into())));
+        assert!(spec.env_additions.contains(&("PGPASSWORD".into(), "top-secret-pw".into())));
+        assert!(spec.env_additions.iter().any(|(k, _)| k == "PGSSLKEY"));
+    }
+
+    #[test]
+    fn pg_danger_accept_invalid_certs_omits_pgsslrootcert() {
+        let base = tempfile::tempdir().unwrap();
+        let mut tmp = TempSecretDir::new(base.path()).unwrap();
+        let mut cfg = ConnectionConfig::new("pg", EngineKind::Postgres, EnvTag::Local);
+        cfg.tls.enabled = true;
+        cfg.tls.ca_cert_path = Some(PathBuf::from("/certs/ca.pem"));
+        cfg.tls.danger_accept_invalid_certs = true;
+
+        let spec = build_pg_dump_command(
+            &dummy_tool("pg_dump", None),
+            &cfg,
+            &ResolvedSecrets::default(),
+            "app",
+            None,
+            &BackupOptions::default_for(EngineKind::Postgres),
+            &mut tmp,
+        )
+        .unwrap();
+
+        assert!(spec.env_additions.contains(&("PGSSLMODE".into(), "require".into())));
+        assert!(!spec.env_additions.iter().any(|(k, _)| k == "PGSSLROOTCERT"));
+    }
+
+    #[test]
+    fn mysql_dump_puts_defaults_extra_file_first_and_respects_flavor_ssl() {
+        let base = tempfile::tempdir().unwrap();
+        let mut tmp = TempSecretDir::new(base.path()).unwrap();
+        let mut cfg = ConnectionConfig::new("my", EngineKind::MySql, EnvTag::Local);
+        cfg.host = Some("mysql.internal".into());
+        cfg.tls.enabled = true;
+        cfg.tls.ca_cert_path = Some(PathBuf::from("/certs/ca.pem"));
+
+        let secrets = ResolvedSecrets {
+            password: Some("p\"w\\#;x\n".into()),
+            ..Default::default()
+        };
+        let opts = BackupOptions::default_for(EngineKind::MySql);
+        let spec = build_mysql_dump_command(
+            &dummy_tool("mysqldump", Some(MysqlFlavor::OracleMysql)),
+            &cfg,
+            &secrets,
+            "shop",
+            None,
+            &opts,
+            &mut tmp,
+        )
+        .unwrap();
+
+        assert!(spec.args[0].starts_with("--defaults-extra-file="));
+        assert!(!spec.args.iter().any(|a| a.contains("p\"w")));
+        assert!(spec.args.contains(&"--ssl-mode=VERIFY_IDENTITY".to_string()));
+        assert!(spec.args.contains(&"--column-statistics=0".to_string()));
+        assert!(spec.args.contains(&"--set-gtid-purged=OFF".to_string()));
+        assert!(spec.args.contains(&"--".to_string()));
+
+        let cnf_path = spec.args[0].strip_prefix("--defaults-extra-file=").unwrap();
+        let cnf_text = std::fs::read_to_string(cnf_path).unwrap();
+        assert_eq!(cnf_text, "[client]\npassword=\"p\\\"w\\\\#;x\\n\"\n");
+
+        // MariaDB without password uses `--no-defaults` at argv[0] and MariaDB SSL flags.
+        let mut maria_cfg = ConnectionConfig::new("ma", EngineKind::MariaDb, EnvTag::Local);
+        maria_cfg.tls.enabled = false;
+        let maria_spec = build_mysql_dump_command(
+            &dummy_tool("mariadb-dump", Some(MysqlFlavor::MariaDb)),
+            &maria_cfg,
+            &ResolvedSecrets::default(),
+            "shop",
+            None,
+            &opts,
+            &mut tmp,
+        )
+        .unwrap();
+        assert_eq!(maria_spec.args[0], "--no-defaults");
+        assert!(maria_spec.args.contains(&"--skip-ssl".to_string()));
+        assert!(!maria_spec.args.contains(&"--column-statistics=0".to_string()));
+    }
+
+    #[test]
+    fn versioned_child_bins_sorts_numerically_descending() {
+        let dir = tempfile::tempdir().unwrap();
+        for ver in ["9", "16", "17", "14"] {
+            std::fs::create_dir_all(dir.path().join(format!("postgresql@{ver}/bin"))).unwrap();
+        }
+        let bins = versioned_child_bins(dir.path(), "postgresql@");
+        let names: Vec<String> = bins
+            .iter()
+            .map(|p| p.parent().unwrap().file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["postgresql@17", "postgresql@16", "postgresql@14", "postgresql@9"]);
+    }
+}
