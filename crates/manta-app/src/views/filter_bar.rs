@@ -7,7 +7,7 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
@@ -21,6 +21,7 @@ use manta_app::grid_filter::{
 use manta_app::rich_value::{RichKind, classify_column};
 use manta_app::table_prefs::{SavedFilter, SavedFilterBody, TablePrefsHandle};
 use manta_app::ui::components::{ghost_button, icon_button, primary_button};
+use manta_app::ui::shortcuts::CloseOverlay;
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_app::ui::tokens::{Palette, highlight_swatch_rgb};
 use manta_core::connection::{AccessMode, EngineKind};
@@ -120,6 +121,7 @@ pub struct FilterBar {
     next_highlight_id: u64,
     active_popover: Option<ActivePopover>,
     nested_popover: Option<NestedPopover>,
+    popover_focus: FocusHandle,
     saving_target: Option<SaveTarget>,
     save_name_input: Entity<InputState>,
     save_error: Option<String>,
@@ -233,6 +235,7 @@ impl FilterBar {
             next_highlight_id,
             active_popover: None,
             nested_popover: None,
+            popover_focus: cx.focus_handle(),
             saving_target: None,
             save_name_input,
             save_error: None,
@@ -292,6 +295,17 @@ impl FilterBar {
         self.save_error = None;
         cx.notify();
         true
+    }
+
+    fn escape_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.nested_popover.take().is_some() {
+            self.popover_focus.focus(window, cx);
+            cx.notify();
+        } else if self.saving_target.is_some() {
+            self.cancel_save(window, cx);
+        } else {
+            self.close_popovers(cx);
+        }
     }
 
     /// Returns the currently configured conditional highlight rules.
@@ -702,41 +716,19 @@ impl FilterBar {
     // -------------------------------------------------------------------------
 
     fn current_saveable_body(&self, cx: &App) -> Result<SavedFilterBody, String> {
-        if self.saving_target == Some(SaveTarget::FilterBuilder) {
-            let compiled = compile_filter_sql(self.engine, &self.columns, &self.draft_rules)?;
-            if compiled.is_none() {
-                return Err("Enable at least one filter rule before saving".into());
-            }
-            return Ok(SavedFilterBody::Visual {
-                rules: self.draft_rules.clone(),
-            });
-        }
-        match self.mode {
-            FilterMode::RawSql => {
-                let raw = self.raw_sql_input.read(cx).value().trim().to_string();
-                if raw.is_empty() {
-                    return Err("Enter a WHERE filter before saving".into());
-                }
-                check_filter(self.engine, self.access, &self.object, &raw)?;
-                Ok(SavedFilterBody::RawSql { sql: raw })
-            }
-            FilterMode::Visual => {
-                if self.applied_rules.iter().any(|r| r.enabled) {
-                    Ok(SavedFilterBody::Visual {
-                        rules: self.applied_rules.clone(),
-                    })
-                } else if self.draft_rules.iter().any(|r| r.enabled) {
-                    compile_filter_sql(self.engine, &self.columns, &self.draft_rules)?;
-                    Ok(SavedFilterBody::Visual {
-                        rules: self.draft_rules.clone(),
-                    })
-                } else if let Some(ref raw) = self.active_raw_sql {
-                    Ok(SavedFilterBody::RawSql { sql: raw.clone() })
-                } else {
-                    Err("Apply or add a filter rule before saving".into())
-                }
-            }
-        }
+        let raw_sql_input = self.raw_sql_input.read(cx).value();
+        resolve_saveable_body(
+            self.saving_target == Some(SaveTarget::FilterBuilder),
+            self.mode,
+            self.engine,
+            self.access,
+            &self.object,
+            &self.columns,
+            &self.applied_rules,
+            &self.draft_rules,
+            self.active_raw_sql.as_deref(),
+            raw_sql_input.as_ref(),
+        )
     }
 
     fn can_save_from_saved_popover(&self, cx: &App) -> bool {
@@ -744,8 +736,8 @@ impl FilterBar {
             FilterMode::RawSql => !self.raw_sql_input.read(cx).value().trim().is_empty(),
             FilterMode::Visual => {
                 self.applied_rules.iter().any(|r| r.enabled)
-                    || self.draft_rules.iter().any(|r| r.enabled)
                     || self.active_raw_sql.is_some()
+                    || self.draft_rules.iter().any(|r| r.enabled)
             }
         }
     }
@@ -764,9 +756,12 @@ impl FilterBar {
         cx.notify();
     }
 
-    fn cancel_save(&mut self, cx: &mut Context<Self>) {
+    fn cancel_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.saving_target = None;
         self.save_error = None;
+        if self.active_popover.is_some() {
+            self.popover_focus.focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -1312,11 +1307,9 @@ impl FilterBar {
                 .into_any_element(),
         };
 
-        div()
+        self.popover_body_container(cx)
             .w(px(BUILDER_POPOVER_WIDTH))
             .max_w(px(660.))
-            .flex()
-            .flex_col()
             .gap_2p5()
             .child(
                 div()
@@ -1655,10 +1648,8 @@ impl FilterBar {
                 .into_any_element()
         };
 
-        div()
+        self.popover_body_container(cx)
             .w(px(SAVED_POPOVER_WIDTH))
-            .flex()
-            .flex_col()
             .gap_2()
             .child(
                 div()
@@ -1744,11 +1735,9 @@ impl FilterBar {
                 .into_any_element()
         };
 
-        div()
+        self.popover_body_container(cx)
             .w(px(HIGHLIGHTS_POPOVER_WIDTH))
             .max_w(px(580.))
-            .flex()
-            .flex_col()
             .gap_2p5()
             .child(
                 div()
@@ -2378,6 +2367,19 @@ impl FilterBar {
         })
     }
 
+    fn popover_body_container(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .track_focus(&self.popover_focus)
+            .flex()
+            .flex_col()
+            .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                this.escape_popover(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+                this.escape_popover(window, cx);
+            }))
+    }
+
     fn render_inline_save_row(
         &self,
         id_prefix: &'static str,
@@ -2389,6 +2391,12 @@ impl FilterBar {
             .flex()
             .flex_col()
             .gap_1()
+            .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                this.cancel_save(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+                this.cancel_save(window, cx);
+            }))
             .child(
                 div()
                     .flex()
@@ -2412,8 +2420,8 @@ impl FilterBar {
                         ghost_button((id_prefix, 2usize), "Cancel", None)
                             .xsmall()
                             .flex_none()
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.cancel_save(cx);
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.cancel_save(window, cx);
                             })),
                     ),
             )
@@ -2587,6 +2595,63 @@ fn saved_filter_summary(body: &SavedFilterBody) -> (&'static str, String) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_saveable_body(
+    saving_from_builder: bool,
+    mode: FilterMode,
+    engine: EngineKind,
+    access: AccessMode,
+    object: &str,
+    columns: &[ColumnInfo],
+    applied_rules: &[FilterRule],
+    draft_rules: &[FilterRule],
+    active_raw_sql: Option<&str>,
+    raw_sql_input: &str,
+) -> Result<SavedFilterBody, String> {
+    let validate_visual = |rules: &[FilterRule]| -> Result<SavedFilterBody, String> {
+        let compiled = compile_filter_sql(engine, columns, rules)?;
+        let checked = match compiled {
+            Some(sql) => check_filter(engine, access, object, &sql)?,
+            None => None,
+        };
+        if checked.is_none() {
+            return Err("Enable at least one filter rule before saving".into());
+        }
+        Ok(SavedFilterBody::Visual {
+            rules: rules.to_vec(),
+        })
+    };
+
+    if saving_from_builder {
+        return validate_visual(draft_rules);
+    }
+
+    match mode {
+        FilterMode::RawSql => {
+            let trimmed = raw_sql_input.trim();
+            if trimmed.is_empty() {
+                return Err("Enter a WHERE filter before saving".into());
+            }
+            let checked = check_filter(engine, access, object, trimmed)?
+                .ok_or_else(|| "Enter a WHERE filter before saving".to_string())?;
+            Ok(SavedFilterBody::RawSql { sql: checked })
+        }
+        FilterMode::Visual => {
+            if applied_rules.iter().any(|r| r.enabled) {
+                validate_visual(applied_rules)
+            } else if let Some(raw) = active_raw_sql.map(str::trim).filter(|s| !s.is_empty()) {
+                let checked = check_filter(engine, access, object, raw)?
+                    .ok_or_else(|| "Apply or add a filter rule before saving".to_string())?;
+                Ok(SavedFilterBody::RawSql { sql: checked })
+            } else if draft_rules.iter().any(|r| r.enabled) {
+                validate_visual(draft_rules)
+            } else {
+                Err("Apply or add a filter rule before saving".into())
+            }
+        }
+    }
+}
+
 fn sql_chip_summary(sql: &str) -> String {
     const MAX_LEN: usize = 36;
     let trimmed = sql.trim();
@@ -2603,9 +2668,13 @@ fn sql_chip_summary(sql: &str) -> String {
 mod tests {
     use manta_app::grid_filter::{FilterCombinator, FilterOp, FilterRule};
     use manta_app::table_prefs::SavedFilterBody;
+    use manta_core::connection::{AccessMode, EngineKind};
     use manta_core::driver::ColumnInfo;
 
-    use super::{column_suggestions, saved_filter_summary, sql_chip_summary};
+    use super::{
+        FilterMode, column_suggestions, resolve_saveable_body, saved_filter_summary,
+        sql_chip_summary,
+    };
 
     fn col(name: &str, data_type: &str, enum_values: Vec<&str>) -> ColumnInfo {
         ColumnInfo {
@@ -2690,5 +2759,90 @@ mod tests {
         let summary = sql_chip_summary(&long);
         assert_eq!(summary.chars().count(), 36);
         assert!(summary.ends_with('…'));
+    }
+
+    #[test]
+    fn saveable_body_prefers_active_raw_sql_over_stale_draft_rules() {
+        let cols = vec![col("status", "text", vec![]), col("id", "integer", vec![])];
+        let stale_draft = vec![FilterRule {
+            id: 1,
+            enabled: true,
+            combinator: FilterCombinator::And,
+            column: "status".into(),
+            op: FilterOp::Eq,
+            value: "stale".into(),
+            value_end: String::new(),
+        }];
+
+        // When an active Raw SQL filter is applied and user switched back to Visual mode,
+        // saving from `[★ Saved ▾]` must capture the active SQL filter rather than stale drafts.
+        let body = resolve_saveable_body(
+            false,
+            FilterMode::Visual,
+            EngineKind::Postgres,
+            AccessMode::ReadOnly,
+            "orders",
+            &cols,
+            &[],
+            &stale_draft,
+            Some("id = 42"),
+            "",
+        )
+        .expect("should save active raw SQL");
+        assert_eq!(
+            body,
+            SavedFilterBody::RawSql {
+                sql: "id = 42".into()
+            }
+        );
+
+        // When saving from inside Filter Builder (`saving_from_builder = true`), draft_rules
+        // are explicitly what the user is editing.
+        let builder_body = resolve_saveable_body(
+            true,
+            FilterMode::Visual,
+            EngineKind::Postgres,
+            AccessMode::ReadOnly,
+            "orders",
+            &cols,
+            &[],
+            &stale_draft,
+            Some("id = 42"),
+            "",
+        )
+        .expect("builder save should save draft rules");
+        assert_eq!(
+            builder_body,
+            SavedFilterBody::Visual {
+                rules: stale_draft.clone()
+            }
+        );
+
+        // When neither applied_rules nor active_raw_sql is set, unapplied draft_rules
+        // still validate through compile_filter_sql + check_filter.
+        let invalid_draft = vec![FilterRule {
+            id: 2,
+            enabled: true,
+            combinator: FilterCombinator::And,
+            column: "id".into(),
+            op: FilterOp::Eq,
+            value: "not-a-number".into(),
+            value_end: String::new(),
+        }];
+        assert!(
+            resolve_saveable_body(
+                false,
+                FilterMode::Visual,
+                EngineKind::Postgres,
+                AccessMode::ReadOnly,
+                "orders",
+                &cols,
+                &[],
+                &invalid_draft,
+                None,
+                "",
+            )
+            .is_err()
+        );
     }
 }
