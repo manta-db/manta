@@ -184,6 +184,7 @@ pub struct CellInspector {
 
     // Array editor state
     array_inputs: Vec<Entity<InputState>>,
+    array_nulls: Vec<bool>,
     array_subs: Vec<Subscription>,
     array_fallback_input: Entity<TextareaState>,
     synced_array_fallback_val: String,
@@ -355,6 +356,7 @@ impl CellInspector {
             json_raw_input,
             json_raw_error: None,
             array_inputs: Vec::new(),
+            array_nulls: Vec::new(),
             array_subs: Vec::new(),
             array_fallback_input,
             synced_array_fallback_val: String::new(),
@@ -460,7 +462,11 @@ impl CellInspector {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((col, state, _)) = self.active_field().cloned() else {
+        let Some(snap) = self.snapshot.as_ref() else {
+            return;
+        };
+        let target = snap.target;
+        let Some((col, state, _)) = snap.fields.get(snap.active_col).cloned() else {
             return;
         };
         let current_val = state.as_value().cloned().unwrap_or(Value::Null);
@@ -494,18 +500,17 @@ impl CellInspector {
                 } else {
                     parse_pg_array(&raw)
                 } {
-                    let current_items: Vec<Option<String>> = self
+                    let current_texts: Vec<String> = self
                         .array_inputs
                         .iter()
-                        .map(|inp| Some(inp.read(cx).value().to_string()))
+                        .map(|inp| inp.read(cx).value().to_string())
                         .collect();
-                    let items_changed = cell_changed
-                        || self.array_inputs.len() != items.len()
-                        || items
-                            .iter()
-                            .zip(current_items.iter())
-                            .any(|(expected, cur)| expected.as_ref() != cur.as_ref());
-                    if items_changed {
+                    if array_items_need_rebuild(
+                        cell_changed,
+                        &items,
+                        &current_texts,
+                        &self.array_nulls,
+                    ) {
                         self.rebuild_array_inputs(&items, window, cx);
                     }
                 } else if cell_changed || self.array_fallback_input.read(cx).value() != raw.as_str()
@@ -595,11 +600,9 @@ impl CellInspector {
                 }
             }
             RichKind::Number => {
-                let text = match &current_val {
-                    Value::Null => String::new(),
-                    other => other.to_string(),
-                };
-                if cell_changed || self.scalar_input.read(cx).value() != text.as_str() {
+                let current_buf = self.scalar_input.read(cx).value().to_string();
+                if should_sync_scalar_input(cell_changed, target, &col, &state, &current_buf) {
+                    let text = row_field_input_text(&state);
                     self.synced_scalar_val = text.clone();
                     self.scalar_input
                         .update(cx, |s, cx| s.set_value(text, window, cx));
@@ -629,6 +632,7 @@ impl CellInspector {
         cx: &mut Context<Self>,
     ) {
         self.array_inputs.clear();
+        self.array_nulls = items.iter().map(Option::is_none).collect();
         self.array_subs.clear();
         for (idx, item) in items.iter().enumerate() {
             let initial = item.clone().unwrap_or_default();
@@ -718,12 +722,14 @@ impl CellInspector {
             return;
         }
 
-        for (c, (_col, state, _)) in fields.iter().enumerate() {
+        let row_target = snapshot.target;
+        for (c, (col, state, _)) in fields.iter().enumerate() {
             let Some(Some(input)) = self.row_inputs.get(c) else {
                 continue;
             };
-            let expected = row_field_input_text(state);
-            if input.read(cx).value() != expected.as_str() {
+            let current_buf = input.read(cx).value().to_string();
+            if should_sync_scalar_input(false, row_target, col, state, &current_buf) {
+                let expected = row_field_input_text(state);
                 if let Some(slot) = self.row_synced_texts.get_mut(c) {
                     *slot = expected.clone();
                 }
@@ -3905,6 +3911,55 @@ fn row_field_input_text(state: &FieldState) -> String {
     }
 }
 
+/// Returns `true` when `current_buffer` must be overwritten by `incoming_state` (on cell switch
+/// or when external/button changes diverge from what `current_buffer` parses to). Keeps partial
+/// decimal/numeric input like `"1."` or `"1.0"` intact while it still parses to the same `Value`.
+pub(crate) fn should_sync_scalar_input(
+    cell_changed: bool,
+    target: InspectorTarget,
+    col: &ColumnInfo,
+    incoming_state: &FieldState,
+    current_buffer: &str,
+) -> bool {
+    if cell_changed {
+        return true;
+    }
+    let expected = row_field_input_text(incoming_state);
+    if current_buffer == expected {
+        return false;
+    }
+    if let FieldState::Value(incoming_val) = incoming_state
+        && parse_field_text(target, col, Some(incoming_val), current_buffer)
+            .is_ok_and(|parsed| parsed == *incoming_val)
+    {
+        return false;
+    }
+    true
+}
+
+/// Returns `true` when `array_inputs` must be rebuilt to match `expected_items`, comparing `None`
+/// slots via `current_nulls` so editing a non-NULL sibling does not drop focus next to `NULL`.
+pub(crate) fn array_items_need_rebuild(
+    cell_changed: bool,
+    expected_items: &[Option<String>],
+    current_texts: &[String],
+    current_nulls: &[bool],
+) -> bool {
+    if cell_changed
+        || current_texts.len() != expected_items.len()
+        || current_nulls.len() != expected_items.len()
+    {
+        return true;
+    }
+    expected_items
+        .iter()
+        .zip(current_texts.iter().zip(current_nulls.iter()))
+        .any(|(expected, (text, is_null))| {
+            let cur: Option<&str> = if *is_null { None } else { Some(text.as_str()) };
+            expected.as_deref() != cur
+        })
+}
+
 fn parse_field_text(
     target: InspectorTarget,
     col: &ColumnInfo,
@@ -4144,7 +4199,8 @@ mod tests {
 
     use super::{
         FieldState, InspectorSnapshot, InspectorTarget, ReferencingSnapshot,
-        cell_edit_block_reason, json_commit_value, json_leaf_edit_text, to_gpui_image_format,
+        array_items_need_rebuild, cell_edit_block_reason, json_commit_value, json_leaf_edit_text,
+        should_sync_scalar_input, to_gpui_image_format,
     };
 
     fn col(name: &str, data_type: &str, pk: bool, generated: bool) -> ColumnInfo {
@@ -4260,5 +4316,126 @@ mod tests {
         assert_eq!(to_gpui_image_format(DetectedImage::Jpeg), ImageFormat::Jpeg);
         assert_eq!(to_gpui_image_format(DetectedImage::Gif), ImageFormat::Gif);
         assert_eq!(to_gpui_image_format(DetectedImage::Webp), ImageFormat::Webp);
+    }
+
+    #[test]
+    fn scalar_input_sync_skips_decimal_typing_but_syncs_external_changes() {
+        let float_col = col("amount", "float8", false, false);
+        let int_col = col("qty", "int4", false, false);
+
+        // Partial/trailing decimal representations parsing to Float(1.0) keep buffer intact.
+        for buf in ["1.", "1.0", "1.00"] {
+            assert!(!should_sync_scalar_input(
+                false,
+                InspectorTarget::Loaded(0),
+                &float_col,
+                &FieldState::Value(Value::Float(1.0)),
+                buf,
+            ));
+            assert!(!should_sync_scalar_input(
+                false,
+                InspectorTarget::Draft(1),
+                &float_col,
+                &FieldState::Value(Value::Float(1.0)),
+                buf,
+            ));
+        }
+        assert!(!should_sync_scalar_input(
+            false,
+            InspectorTarget::Loaded(0),
+            &float_col,
+            &FieldState::Value(Value::Float(0.0)),
+            "-0.",
+        ));
+        assert!(!should_sync_scalar_input(
+            false,
+            InspectorTarget::Loaded(0),
+            &int_col,
+            &FieldState::Value(Value::Int(7)),
+            "007",
+        ));
+
+        // External/button transitions or switching cells overwrite the buffer.
+        assert!(should_sync_scalar_input(
+            false,
+            InspectorTarget::Loaded(0),
+            &float_col,
+            &FieldState::Value(Value::Float(2.0)),
+            "1.",
+        ));
+        assert!(should_sync_scalar_input(
+            false,
+            InspectorTarget::Loaded(0),
+            &float_col,
+            &FieldState::Value(Value::Null),
+            "1.",
+        ));
+        assert!(should_sync_scalar_input(
+            false,
+            InspectorTarget::Draft(1),
+            &float_col,
+            &FieldState::Default,
+            "1.",
+        ));
+        assert!(should_sync_scalar_input(
+            true,
+            InspectorTarget::Loaded(0),
+            &float_col,
+            &FieldState::Value(Value::Float(1.0)),
+            "1.",
+        ));
+    }
+
+    #[test]
+    fn array_rebuild_skips_typing_next_to_null_but_rebuilds_on_structural_changes() {
+        let texts = vec![String::new(), "foob".to_string(), "bar".to_string()];
+        let nulls = vec![true, false, false];
+        let matching = vec![None, Some("foob".to_string()), Some("bar".to_string())];
+
+        assert!(!array_items_need_rebuild(false, &matching, &texts, &nulls));
+
+        // External text edit, NULL toggle, add/remove, or cell change must rebuild.
+        let external_text = vec![None, Some("other".to_string()), Some("bar".to_string())];
+        assert!(array_items_need_rebuild(
+            false,
+            &external_text,
+            &texts,
+            &nulls
+        ));
+
+        let toggled_null = vec![
+            Some(String::new()),
+            Some("foob".to_string()),
+            Some("bar".to_string()),
+        ];
+        assert!(array_items_need_rebuild(
+            false,
+            &toggled_null,
+            &texts,
+            &nulls
+        ));
+
+        let removed_item = vec![None, Some("foob".to_string())];
+        assert!(array_items_need_rebuild(
+            false,
+            &removed_item,
+            &texts,
+            &nulls
+        ));
+
+        let added_item = vec![
+            None,
+            Some("foob".to_string()),
+            Some("bar".to_string()),
+            Some(String::new()),
+        ];
+        assert!(array_items_need_rebuild(
+            false,
+            &added_item,
+            &texts,
+            &nulls
+        ));
+
+        assert!(array_items_need_rebuild(true, &matching, &texts, &nulls));
     }
 }
