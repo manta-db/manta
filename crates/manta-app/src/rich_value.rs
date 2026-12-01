@@ -820,7 +820,7 @@ mod tests {
         );
         assert_eq!(detect_image_format(b"plain"), None);
 
-        let dump = format_hex_dump(&vec![0x41u8; 200], 32);
+        let dump = format_hex_dump(&[0x41u8; 200], 32);
         assert!(dump.starts_with("00000000: 41 41"));
         assert_eq!(dump.lines().count(), 2);
 

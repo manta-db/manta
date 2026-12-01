@@ -216,10 +216,14 @@ pub struct CellInspector {
     // Row tab state
     row_inputs: Vec<Option<Entity<InputState>>>,
     row_synced_texts: Vec<String>,
-    row_input_subs: Vec<Subscription>,
+    row_input_subs: Vec<Option<Subscription>>,
     row_errors: HashMap<usize, String>,
     row_popover_col: Option<usize>,
     row_set_selected: HashSet<String>,
+
+    // Previous snapshot field state for skipping unrelated refreshes
+    prev_active_state: Option<(RichKind, FieldState)>,
+    prev_row_states: Vec<(RichKind, FieldState)>,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -272,9 +276,7 @@ impl CellInspector {
                 |this: &mut Self, input, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change) {
                         let raw = input.read(cx).value().to_string();
-                        this.json_raw_error = serde_json::from_str::<serde_json::Value>(&raw)
-                            .err()
-                            .map(|e| format!("Invalid JSON: {e}"));
+                        this.json_raw_error = json_raw_validation_error(&raw);
                         cx.notify();
                     }
                 },
@@ -386,6 +388,8 @@ impl CellInspector {
             row_errors: HashMap::new(),
             row_popover_col: None,
             row_set_selected: HashSet::new(),
+            prev_active_state: None,
+            prev_row_states: Vec::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -431,6 +435,13 @@ impl CellInspector {
 
         self.snapshot = next;
 
+        if !same_cell || self.snapshot.is_none() {
+            self.prev_active_state = None;
+        }
+        if !same_row || self.snapshot.is_none() {
+            self.prev_row_states.clear();
+        }
+
         if !same_cell {
             self.editing_json_path = None;
             self.adding_json_at = None;
@@ -467,10 +478,25 @@ impl CellInspector {
         };
         let target = snap.target;
         let Some((col, state, _)) = snap.fields.get(snap.active_col).cloned() else {
+            self.prev_active_state = None;
             return;
         };
         let current_val = state.as_value().cloned().unwrap_or(Value::Null);
         let kind = classify_column(&col, &current_val);
+        let (prev_kind, prev_state) = match self.prev_active_state.as_ref() {
+            Some((k, s)) if !cell_changed => (Some(*k), Some(s)),
+            _ => (None, None),
+        };
+        if !should_sync_active_cell(cell_changed, prev_state, &state, prev_kind, kind) {
+            return;
+        }
+        self.prev_active_state = Some((kind, state.clone()));
+
+        if !cell_changed && (state.is_null() || state.is_default()) {
+            self.scalar_error = None;
+            self.cal_time_error = None;
+            self.json_tree_error = None;
+        }
 
         match kind {
             RichKind::Json => {
@@ -485,9 +511,9 @@ impl CellInspector {
                 };
                 if cell_changed || self.json_raw_input.read(cx).value() != pretty.as_str() {
                     self.json_raw_input
-                        .update(cx, |s, cx| s.set_value(pretty, window, cx));
-                    self.json_raw_error = None;
+                        .update(cx, |s, cx| s.set_value(pretty.clone(), window, cx));
                 }
+                self.json_raw_error = json_raw_validation_error(&pretty);
             }
             RichKind::Array => {
                 let raw = match &current_val {
@@ -531,13 +557,13 @@ impl CellInspector {
                             let detected = detect_image_format(bytes);
                             let image_eligible =
                                 detected.is_some() && bytes.len() <= IMAGE_PREVIEW_MAX_BYTES;
-                            if cell_changed {
-                                self.binary_view_mode = if image_eligible {
-                                    BinaryViewMode::Image
-                                } else {
-                                    BinaryViewMode::Hex
-                                };
-                            }
+                            let was_empty = self.cached_binary.is_none();
+                            self.binary_view_mode = next_binary_view_mode(
+                                self.binary_view_mode,
+                                cell_changed,
+                                was_empty,
+                                image_eligible,
+                            );
                             let dimensions = if image_eligible {
                                 image_dimensions(bytes)
                             } else {
@@ -567,9 +593,7 @@ impl CellInspector {
                     }
                     _ => {
                         self.cached_binary = None;
-                        if cell_changed {
-                            self.binary_view_mode = BinaryViewMode::Hex;
-                        }
+                        self.binary_view_mode = BinaryViewMode::Hex;
                     }
                 }
             }
@@ -601,11 +625,15 @@ impl CellInspector {
             }
             RichKind::Number => {
                 let current_buf = self.scalar_input.read(cx).value().to_string();
-                if should_sync_scalar_input(cell_changed, target, &col, &state, &current_buf) {
+                let sync_input =
+                    should_sync_scalar_input(cell_changed, target, &col, &state, &current_buf);
+                if sync_input {
                     let text = row_field_input_text(&state);
                     self.synced_scalar_val = text.clone();
                     self.scalar_input
                         .update(cx, |s, cx| s.set_value(text, window, cx));
+                }
+                if should_clear_field_error_on_sync(sync_input, &state) {
                     self.scalar_error = None;
                 }
             }
@@ -655,6 +683,48 @@ impl CellInspector {
         }
     }
 
+    fn build_row_inline_input(
+        c: usize,
+        col: &ColumnInfo,
+        state: &FieldState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<InputState>, String, Subscription) {
+        let placeholder = if state.is_default() {
+            "DEFAULT"
+        } else {
+            "NULL"
+        };
+        let text = row_field_input_text(state);
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        if !text.is_empty() {
+            input.update(cx, |s, cx| s.set_value(text.clone(), window, cx));
+        }
+        let col_name = col.name.clone();
+        let sub = cx.subscribe(
+            &input,
+            move |this: &mut Self, inp, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                    let raw = inp.read(cx).value().to_string();
+                    let prev = this
+                        .row_synced_texts
+                        .get(c)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let retry_enter = matches!(event, InputEvent::PressEnter { .. })
+                        && this.row_errors.contains_key(&c);
+                    if raw != prev || retry_enter {
+                        if let Some(slot) = this.row_synced_texts.get_mut(c) {
+                            *slot = raw.clone();
+                        }
+                        this.stage_row_input(c, &col_name, &raw, cx);
+                    }
+                }
+            },
+        );
+        (input, text, sub)
+    }
+
     fn sync_row_widgets(
         &mut self,
         row_changed: bool,
@@ -665,6 +735,7 @@ impl CellInspector {
             self.row_inputs.clear();
             self.row_synced_texts.clear();
             self.row_input_subs.clear();
+            self.prev_row_states.clear();
             return;
         };
 
@@ -674,49 +745,21 @@ impl CellInspector {
             self.row_inputs.clear();
             self.row_synced_texts.clear();
             self.row_input_subs.clear();
+            self.prev_row_states.clear();
             for (c, (col, state, _)) in fields.iter().enumerate() {
                 let val = state.as_value().cloned().unwrap_or(Value::Null);
                 let kind = classify_column(col, &val);
-                let inline_text_editable = is_row_inline_text_kind(kind, &val);
-                if inline_text_editable {
-                    let placeholder = if state.is_default() {
-                        "DEFAULT"
-                    } else {
-                        "NULL"
-                    };
-                    let text = row_field_input_text(state);
-                    self.row_synced_texts.push(text.clone());
-                    let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-                    if !text.is_empty() {
-                        input.update(cx, |s, cx| s.set_value(text, window, cx));
-                    }
-                    let col_name = col.name.clone();
-                    let sub = cx.subscribe(
-                        &input,
-                        move |this: &mut Self, inp, event: &InputEvent, cx| {
-                            if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
-                                let raw = inp.read(cx).value().to_string();
-                                let prev = this
-                                    .row_synced_texts
-                                    .get(c)
-                                    .map(String::as_str)
-                                    .unwrap_or("");
-                                let retry_enter = matches!(event, InputEvent::PressEnter { .. })
-                                    && this.row_errors.contains_key(&c);
-                                if raw != prev || retry_enter {
-                                    if let Some(slot) = this.row_synced_texts.get_mut(c) {
-                                        *slot = raw.clone();
-                                    }
-                                    this.stage_row_input(c, &col_name, &raw, cx);
-                                }
-                            }
-                        },
-                    );
+                self.prev_row_states.push((kind, state.clone()));
+                if is_row_inline_text_kind(kind, &val) {
+                    let (input, text, sub) =
+                        Self::build_row_inline_input(c, col, state, window, cx);
+                    self.row_synced_texts.push(text);
                     self.row_inputs.push(Some(input));
-                    self.row_input_subs.push(sub);
+                    self.row_input_subs.push(Some(sub));
                 } else {
                     self.row_synced_texts.push(String::new());
                     self.row_inputs.push(None);
+                    self.row_input_subs.push(None);
                 }
             }
             return;
@@ -724,16 +767,60 @@ impl CellInspector {
 
         let row_target = snapshot.target;
         for (c, (col, state, _)) in fields.iter().enumerate() {
-            let Some(Some(input)) = self.row_inputs.get(c) else {
+            let val = state.as_value().cloned().unwrap_or(Value::Null);
+            let kind = classify_column(col, &val);
+            let prev = self.prev_row_states.get(c);
+            let prev_kind = prev.map(|(k, _)| *k);
+            let prev_state = prev.map(|(_, s)| s);
+            let wants_inline = is_row_inline_text_kind(kind, &val);
+            let has_inline = self.row_inputs[c].is_some();
+
+            if !should_sync_row_field(
+                false,
+                prev_state,
+                state,
+                prev_kind,
+                kind,
+                wants_inline,
+                has_inline,
+            ) {
                 continue;
-            };
-            let current_buf = input.read(cx).value().to_string();
-            if should_sync_scalar_input(false, row_target, col, state, &current_buf) {
-                let expected = row_field_input_text(state);
-                if let Some(slot) = self.row_synced_texts.get_mut(c) {
-                    *slot = expected.clone();
+            }
+            if let Some(slot) = self.prev_row_states.get_mut(c) {
+                *slot = (kind, state.clone());
+            }
+
+            if wants_inline != has_inline {
+                if wants_inline {
+                    let (input, text, sub) =
+                        Self::build_row_inline_input(c, col, state, window, cx);
+                    self.row_inputs[c] = Some(input);
+                    self.row_synced_texts[c] = text;
+                    self.row_input_subs[c] = Some(sub);
+                } else {
+                    self.row_inputs[c] = None;
+                    self.row_synced_texts[c] = String::new();
+                    self.row_input_subs[c] = None;
                 }
-                input.update(cx, |s, cx| s.set_value(expected, window, cx));
+                self.row_errors.remove(&c);
+                continue;
+            }
+
+            let sync_input = if let Some(Some(input)) = self.row_inputs.get(c) {
+                let current_buf = input.read(cx).value().to_string();
+                let sync = should_sync_scalar_input(false, row_target, col, state, &current_buf);
+                if sync {
+                    let expected = row_field_input_text(state);
+                    if let Some(slot) = self.row_synced_texts.get_mut(c) {
+                        *slot = expected.clone();
+                    }
+                    input.update(cx, |s, cx| s.set_value(expected, window, cx));
+                }
+                sync
+            } else {
+                false
+            };
+            if should_clear_field_error_on_sync(sync_input, state) {
                 self.row_errors.remove(&c);
             }
         }
@@ -958,6 +1045,11 @@ impl CellInspector {
 
     fn stage_json_raw(&mut self, cx: &mut Context<Self>) {
         let raw = self.json_raw_input.read(cx).value().to_string();
+        if raw.trim().is_empty() {
+            self.json_raw_error = None;
+            cx.notify();
+            return;
+        }
         match serde_json::from_str::<serde_json::Value>(&raw) {
             Ok(parsed) => {
                 self.json_raw_error = None;
@@ -972,6 +1064,11 @@ impl CellInspector {
 
     fn format_json_raw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.json_raw_input.read(cx).value().to_string();
+        if raw.trim().is_empty() {
+            self.json_raw_error = None;
+            cx.notify();
+            return;
+        }
         match serde_json::from_str::<serde_json::Value>(&raw) {
             Ok(parsed) => {
                 self.json_raw_error = None;
@@ -1088,6 +1185,14 @@ impl CellInspector {
             this.update(cx, |view, cx| {
                 match result {
                     Ok(bytes) => {
+                        let image_eligible = detect_image_format(&bytes).is_some()
+                            && bytes.len() <= IMAGE_PREVIEW_MAX_BYTES;
+                        view.binary_view_mode = next_binary_view_mode(
+                            view.binary_view_mode,
+                            false,
+                            true,
+                            image_eligible,
+                        );
                         view.binary_error = None;
                         view.binary_status =
                             Some(format!("Loaded {}", format_bytes_compact(bytes.len())));
@@ -1970,9 +2075,12 @@ impl CellInspector {
         mono: SharedString,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let raw = self.json_raw_input.read(cx).value();
+        let raw_empty = raw.trim().is_empty();
+        let can_stage = can_stage_json_raw(editable, &raw, self.json_raw_error.as_deref());
         let mut stage_btn = primary_button("insp-json-stage", "Stage JSON Edit", None)
             .xsmall()
-            .disabled(!editable || self.json_raw_error.is_some());
+            .disabled(!can_stage);
         if let Some(reason) = block_reason {
             stage_btn = stage_btn.tooltip(reason);
         }
@@ -1993,12 +2101,17 @@ impl CellInspector {
                 d.child(inline_error_banner(p, err))
             })
             .when(self.json_raw_error.is_none(), |d| {
-                d.child(
+                d.child(if raw_empty {
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(p.muted))
+                        .child("Empty — enter valid JSON")
+                } else {
                     div()
                         .text_size(px(11.))
                         .text_color(rgb(p.success))
-                        .child("Valid JSON"),
-                )
+                        .child("Valid JSON")
+                })
             })
             .child(
                 div()
@@ -2009,7 +2122,7 @@ impl CellInspector {
                     .child(
                         ghost_button("insp-json-format", "Format", Some(IconName::Braces))
                             .xsmall()
-                            .disabled(!editable)
+                            .disabled(!editable || raw_empty)
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.format_json_raw(window, cx);
                             })),
@@ -3488,7 +3601,8 @@ impl CellInspector {
                     .open(open)
                     .on_open_change(move |is_open, _, cx| {
                         weak.update(cx, |this, cx| {
-                            this.row_popover_col = is_open.then_some(c);
+                            this.row_popover_col =
+                                next_row_popover_col(this.row_popover_col, c, *is_open);
                             cx.notify();
                         })
                         .ok();
@@ -3571,11 +3685,10 @@ impl CellInspector {
                     .on_open_change(move |is_open, _, cx| {
                         weak.update(cx, |this, cx| {
                             if *is_open {
-                                this.row_popover_col = Some(c);
                                 this.row_set_selected = current_set.clone();
-                            } else if this.row_popover_col == Some(c) {
-                                this.row_popover_col = None;
                             }
+                            this.row_popover_col =
+                                next_row_popover_col(this.row_popover_col, c, *is_open);
                             cx.notify();
                         })
                         .ok();
@@ -3937,6 +4050,92 @@ pub(crate) fn should_sync_scalar_input(
     true
 }
 
+/// Returns `true` when `sync_active_cell_widgets` should re-read the snapshot field (on cell
+/// switch, when the snapshot `FieldState` changes externally, or when schema loading changes
+/// `RichKind`). Unrelated snapshot updates with identical `FieldState` skip resetting local
+/// uncommitted widget edits.
+fn should_sync_active_cell(
+    cell_changed: bool,
+    prev_state: Option<&FieldState>,
+    incoming_state: &FieldState,
+    prev_kind: Option<RichKind>,
+    incoming_kind: RichKind,
+) -> bool {
+    cell_changed || prev_state != Some(incoming_state) || prev_kind != Some(incoming_kind)
+}
+
+/// Returns `true` when `sync_row_widgets` should update column `c` (on row switch, `FieldState`
+/// change, `RichKind` change, or single-line <-> multiline `Text` transition).
+fn should_sync_row_field(
+    row_changed: bool,
+    prev_state: Option<&FieldState>,
+    incoming_state: &FieldState,
+    prev_kind: Option<RichKind>,
+    incoming_kind: RichKind,
+    wants_inline: bool,
+    has_inline: bool,
+) -> bool {
+    row_changed
+        || prev_state != Some(incoming_state)
+        || prev_kind != Some(incoming_kind)
+        || wants_inline != has_inline
+}
+
+/// Returns `true` when a field's inline parse error should be cleared during snapshot sync:
+/// either the input buffer was rewritten or the field transitioned to `NULL` / `DEFAULT`.
+fn should_clear_field_error_on_sync(sync_input: bool, state: &FieldState) -> bool {
+    sync_input || state.is_null() || state.is_default()
+}
+
+fn next_binary_view_mode(
+    current: BinaryViewMode,
+    cell_changed: bool,
+    was_empty: bool,
+    image_eligible: bool,
+) -> BinaryViewMode {
+    if cell_changed || (was_empty && image_eligible) {
+        if image_eligible {
+            BinaryViewMode::Image
+        } else {
+            BinaryViewMode::Hex
+        }
+    } else {
+        current
+    }
+}
+
+fn next_row_popover_col(
+    current_open: Option<usize>,
+    col: usize,
+    is_open: bool,
+) -> Option<usize> {
+    if is_open {
+        Some(col)
+    } else if current_open == Some(col) {
+        None
+    } else {
+        current_open
+    }
+}
+
+fn json_raw_validation_error(raw: &str) -> Option<String> {
+    if raw.trim().is_empty() {
+        None
+    } else {
+        serde_json::from_str::<serde_json::Value>(raw)
+            .err()
+            .map(|e| format!("Invalid JSON: {e}"))
+    }
+}
+
+fn can_stage_json_raw(
+    editable: bool,
+    raw: &str,
+    json_raw_error: Option<&str>,
+) -> bool {
+    editable && !raw.trim().is_empty() && json_raw_error.is_none()
+}
+
 /// Returns `true` when `array_inputs` must be rebuilt to match `expected_items`, comparing `None`
 /// slots via `current_nulls` so editing a non-NULL sibling does not drop focus next to `NULL`.
 pub(crate) fn array_items_need_rebuild(
@@ -4193,13 +4392,16 @@ mod tests {
     use std::collections::HashMap;
 
     use gpui_kit::ImageFormat;
-    use manta_app::rich_value::{DetectedImage, parse_json_leaf};
+    use manta_app::rich_value::{DetectedImage, RichKind, classify_column, parse_json_leaf};
     use manta_core::connection::{AccessMode, EngineKind};
     use manta_core::driver::{ColumnInfo, Value};
 
     use super::{
-        FieldState, InspectorSnapshot, InspectorTarget, ReferencingSnapshot,
-        array_items_need_rebuild, cell_edit_block_reason, json_commit_value, json_leaf_edit_text,
+        BinaryViewMode, FieldState, InspectorSnapshot, InspectorTarget, ReferencingSnapshot,
+        array_items_need_rebuild, can_stage_json_raw, cell_edit_block_reason,
+        is_row_inline_text_kind, json_commit_value, json_leaf_edit_text,
+        json_raw_validation_error, next_binary_view_mode, next_row_popover_col,
+        should_clear_field_error_on_sync, should_sync_active_cell, should_sync_row_field,
         should_sync_scalar_input, to_gpui_image_format,
     };
 
@@ -4437,5 +4639,138 @@ mod tests {
         ));
 
         assert!(array_items_need_rebuild(true, &matching, &texts, &nulls));
+    }
+
+    #[test]
+    fn unchanged_field_state_skips_reset_while_external_change_syncs() {
+        let initial = FieldState::Value(Value::Text("{\"a\":1}".into()));
+        // Unrelated refresh (e.g. referencing/PeekFk/sibling edit) keeps local uncommitted edits
+        assert!(!should_sync_active_cell(
+            false,
+            Some(&initial),
+            &initial,
+            Some(RichKind::Json),
+            RichKind::Json,
+        ));
+        assert!(!should_sync_row_field(
+            false,
+            Some(&initial),
+            &initial,
+            Some(RichKind::Text),
+            RichKind::Text,
+            true,
+            true,
+        ));
+
+        // External FieldState change or RichKind change from schema loading DOES sync
+        let external = FieldState::Value(Value::Text("{\"a\":2}".into()));
+        assert!(should_sync_active_cell(
+            false,
+            Some(&initial),
+            &external,
+            Some(RichKind::Json),
+            RichKind::Json,
+        ));
+        assert!(should_sync_active_cell(
+            false,
+            Some(&initial),
+            &initial,
+            Some(RichKind::Text),
+            RichKind::Json,
+        ));
+        assert!(should_sync_row_field(
+            false,
+            Some(&initial),
+            &external,
+            Some(RichKind::Text),
+            RichKind::Text,
+            true,
+            true,
+        ));
+
+        // Null/Default transition clears stale error even when buffer was already ""
+        assert!(should_clear_field_error_on_sync(
+            false,
+            &FieldState::Value(Value::Null)
+        ));
+        assert!(should_clear_field_error_on_sync(false, &FieldState::Default));
+        assert!(!should_clear_field_error_on_sync(
+            false,
+            &FieldState::Value(Value::Int(5))
+        ));
+    }
+
+    #[test]
+    fn binary_view_mode_switches_to_image_when_loaded_into_empty_cell() {
+        assert_eq!(
+            next_binary_view_mode(BinaryViewMode::Hex, false, true, true),
+            BinaryViewMode::Image
+        );
+        assert_eq!(
+            next_binary_view_mode(BinaryViewMode::Hex, false, true, false),
+            BinaryViewMode::Hex
+        );
+        // Existing image toggled to Hex by the user stays in Hex on unrelated refreshes
+        assert_eq!(
+            next_binary_view_mode(BinaryViewMode::Hex, false, false, true),
+            BinaryViewMode::Hex
+        );
+        assert_eq!(
+            next_binary_view_mode(BinaryViewMode::Hex, true, false, true),
+            BinaryViewMode::Image
+        );
+    }
+
+    #[test]
+    fn row_enum_popover_guard_and_text_multiline_transitions() {
+        // Closing col 0 must not clobber newly opened col 1
+        assert_eq!(next_row_popover_col(Some(1), 0, false), Some(1));
+        assert_eq!(next_row_popover_col(Some(0), 0, false), None);
+        assert_eq!(next_row_popover_col(Some(0), 1, true), Some(1));
+
+        // Single-line <-> multiline Text transitions force per-column row_inputs rebuild/clear
+        let text_col = col("bio", "text", false, false);
+        let single = FieldState::Value(Value::Text("one line".into()));
+        let multi = FieldState::Value(Value::Text("line1\nline2".into()));
+        let kind_single = classify_column(&text_col, single.as_value().unwrap());
+        let kind_multi = classify_column(&text_col, multi.as_value().unwrap());
+        let wants_multi = is_row_inline_text_kind(kind_multi, multi.as_value().unwrap());
+        let wants_single = is_row_inline_text_kind(kind_single, single.as_value().unwrap());
+        assert!(!wants_multi);
+        assert!(wants_single);
+
+        assert!(should_sync_row_field(
+            false,
+            Some(&single),
+            &multi,
+            Some(kind_single),
+            kind_multi,
+            wants_multi,
+            true,
+        ));
+        assert!(should_sync_row_field(
+            false,
+            Some(&multi),
+            &single,
+            Some(kind_multi),
+            kind_single,
+            wants_single,
+            false,
+        ));
+    }
+
+    #[test]
+    fn json_raw_empty_buffer_cannot_stage_and_has_no_syntax_error() {
+        assert_eq!(json_raw_validation_error(""), None);
+        assert_eq!(json_raw_validation_error("   \n\t "), None);
+        assert!(!can_stage_json_raw(true, "", None));
+        assert!(!can_stage_json_raw(true, "   \n ", None));
+
+        assert!(json_raw_validation_error("{invalid").is_some());
+        assert!(!can_stage_json_raw(true, "{invalid", Some("Invalid JSON")));
+
+        assert_eq!(json_raw_validation_error(r#"{"ok":true}"#), None);
+        assert!(can_stage_json_raw(true, r#"{"ok":true}"#, None));
+        assert!(!can_stage_json_raw(false, r#"{"ok":true}"#, None));
     }
 }

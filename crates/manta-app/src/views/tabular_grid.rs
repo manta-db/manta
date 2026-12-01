@@ -1171,26 +1171,20 @@ impl TableView {
                 None
             }
             GridRow::Loaded(r) => {
-                if let Some(reason) = self.edit_blocked() {
-                    return Some(reason);
-                }
-                let pk = self.editable_row_pk(r)?;
-                if self.staged.is_deleted(&pk) {
-                    return Some("Restore row before editing");
-                }
-                if enriched.is_primary_key || !column_editable(
-                    match &self.schema {
-                        Loadable::Ready(s) => s.columns.as_slice(),
-                        _ => &[],
-                    },
-                    &enriched.name,
-                ) {
-                    return Some("Primary key columns are read-only");
-                }
-                if enriched.is_generated {
-                    return Some("Generated columns are read-only");
-                }
-                None
+                let edit_blocked = self.edit_blocked();
+                let pk = self.editable_row_pk(r);
+                let is_deleted = pk.as_ref().is_some_and(|k| self.staged.is_deleted(k));
+                let schema_columns = match &self.schema {
+                    Loadable::Ready(s) => s.columns.as_slice(),
+                    _ => &[],
+                };
+                loaded_cell_edit_block_reason(
+                    edit_blocked,
+                    pk.is_some(),
+                    is_deleted,
+                    &enriched,
+                    schema_columns,
+                )
             }
         }
     }
@@ -1814,7 +1808,7 @@ impl TableView {
             return;
         };
         let text = self.edit_input.read(cx).value().to_string();
-        match row {
+        let result = match row {
             GridRow::Draft(draft_id) => {
                 let Some(page) = &self.page else {
                     self.editing = None;
@@ -1836,17 +1830,15 @@ impl TableView {
                         .unwrap_or(col_info.data_type.as_str()),
                     _ => col_info.data_type.as_str(),
                 };
-                match parse_new_cell_input(data_type, &text) {
-                    Ok(value) => {
-                        self.staged.set_draft_value(draft_id, col_name, value);
-                        self.commit_status = None;
-                        self.editing = None;
-                        self.edit_error = None;
-                        self.clear_peeks();
-                        self.inspector_dirty = true;
-                    }
-                    Err(err) => self.edit_error = Some(err),
-                }
+                apply_inline_edit_to_staged(
+                    &mut self.staged,
+                    PendingInlineEdit::Draft {
+                        draft_id,
+                        col_name,
+                        data_type,
+                        text: &text,
+                    },
+                )
             }
             GridRow::Loaded(r) => {
                 let (Some(pk), Some(page)) = (self.editable_row_pk(r), &self.page) else {
@@ -1854,22 +1846,28 @@ impl TableView {
                     cx.notify();
                     return;
                 };
-                let column = page.result.columns[col].name.clone();
+                let col_name = page.result.columns[col].name.clone();
                 let original = page.result.rows[r][col].clone();
-                match parse_cell_input(&original, &text) {
-                    Ok(value) => {
-                        self.staged
-                            .edits
-                            .stage_against_original(pk, column, value, &original);
-                        self.commit_status = None;
-                        self.editing = None;
-                        self.edit_error = None;
-                        self.clear_peeks();
-                        self.inspector_dirty = true;
-                    }
-                    Err(err) => self.edit_error = Some(err),
-                }
+                apply_inline_edit_to_staged(
+                    &mut self.staged,
+                    PendingInlineEdit::Loaded {
+                        pk,
+                        col_name,
+                        original: &original,
+                        text: &text,
+                    },
+                )
             }
+        };
+        match result {
+            Ok(()) => {
+                self.commit_status = None;
+                self.editing = None;
+                self.edit_error = None;
+                self.clear_peeks();
+                self.inspector_dirty = true;
+            }
+            Err(err) => self.edit_error = Some(err),
         }
         cx.notify();
     }
@@ -1906,22 +1904,33 @@ impl TableView {
     }
 
     fn handle_commit_staged(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.staged.is_empty() || self.committing {
+        if self.committing {
             return;
         }
-        let needs_edit_perm = !self.staged.deletes.is_empty() || !self.staged.edits.is_empty();
-        let needs_insert_perm = !self.staged.inserts.is_empty();
-        if (needs_edit_perm && self.edit_blocked().is_some())
-            || (needs_insert_perm && self.insert_blocked().is_some())
-        {
-            return;
+        if self.editing.is_some() {
+            self.finish_edit(cx);
+            if self.edit_error.is_some() {
+                return;
+            }
+            if self.editing.is_none() {
+                self.grid_focus.focus(window, cx);
+            }
         }
-        if self.staged.delete_count() > 0 {
-            self.confirm_delete_commit = true;
-            self.confirm_cancel_focus.focus(window, cx);
-            cx.notify();
-        } else {
-            self.commit(cx);
+        match plan_commit_staged(
+            self.committing,
+            &self.staged,
+            self.edit_blocked(),
+            self.insert_blocked(),
+        ) {
+            CommitPlan::Nothing | CommitPlan::Blocked => {}
+            CommitPlan::ConfirmDeletes => {
+                self.confirm_delete_commit = true;
+                self.confirm_cancel_focus.focus(window, cx);
+                cx.notify();
+            }
+            CommitPlan::CommitNow => {
+                self.commit(cx);
+            }
         }
     }
 
@@ -1955,14 +1964,24 @@ impl TableView {
     /// transaction. Staged changes stay visible while committing so there is no flicker and
     /// any failure (including background task failure) leaves them intact for retry.
     fn commit(&mut self, cx: &mut Context<Self>) {
-        if self.committing || self.staged.is_empty() {
+        if self.committing {
             return;
         }
-        let needs_edit_perm = !self.staged.deletes.is_empty() || !self.staged.edits.is_empty();
-        let needs_insert_perm = !self.staged.inserts.is_empty();
-        if (needs_edit_perm && self.edit_blocked().is_some())
-            || (needs_insert_perm && self.insert_blocked().is_some())
-        {
+        if self.editing.is_some() {
+            self.finish_edit(cx);
+            if self.edit_error.is_some() {
+                return;
+            }
+        }
+        if matches!(
+            plan_commit_staged(
+                self.committing,
+                &self.staged,
+                self.edit_blocked(),
+                self.insert_blocked(),
+            ),
+            CommitPlan::Nothing | CommitPlan::Blocked
+        ) {
             return;
         }
         self.committing = true;
@@ -3641,4 +3660,221 @@ fn error_line(p: &Palette, text: impl Into<SharedString>) -> Div {
         .text_xs()
         .text_color(rgb(p.danger))
         .child(text.into())
+}
+
+fn loaded_cell_edit_block_reason(
+    edit_blocked: Option<&'static str>,
+    pk_present: bool,
+    is_deleted: bool,
+    enriched: &ColumnInfo,
+    schema_columns: &[ColumnInfo],
+) -> Option<&'static str> {
+    if let Some(reason) = edit_blocked {
+        return Some(reason);
+    }
+    if !pk_present {
+        return Some("Row primary key is missing");
+    }
+    if is_deleted {
+        return Some("Restore row before editing");
+    }
+    if enriched.is_primary_key || !column_editable(schema_columns, &enriched.name) {
+        return Some("Primary key columns are read-only");
+    }
+    if enriched.is_generated {
+        return Some("Generated columns are read-only");
+    }
+    None
+}
+
+enum PendingInlineEdit<'a> {
+    Draft {
+        draft_id: u64,
+        col_name: String,
+        data_type: &'a str,
+        text: &'a str,
+    },
+    Loaded {
+        pk: Vec<(String, Value)>,
+        col_name: String,
+        original: &'a Value,
+        text: &'a str,
+    },
+}
+
+fn apply_inline_edit_to_staged(
+    staged: &mut StagedChanges,
+    edit: PendingInlineEdit<'_>,
+) -> Result<(), String> {
+    match edit {
+        PendingInlineEdit::Draft {
+            draft_id,
+            col_name,
+            data_type,
+            text,
+        } => {
+            let value = parse_new_cell_input(data_type, text)?;
+            staged.set_draft_value(draft_id, col_name, value);
+            Ok(())
+        }
+        PendingInlineEdit::Loaded {
+            pk,
+            col_name,
+            original,
+            text,
+        } => {
+            let value = parse_cell_input(original, text)?;
+            staged
+                .edits
+                .stage_against_original(pk, col_name, value, original);
+            Ok(())
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitPlan {
+    Nothing,
+    Blocked,
+    ConfirmDeletes,
+    CommitNow,
+}
+
+fn plan_commit_staged(
+    committing: bool,
+    staged: &StagedChanges,
+    edit_blocked: Option<&'static str>,
+    insert_blocked: Option<&'static str>,
+) -> CommitPlan {
+    if committing || staged.is_empty() {
+        return CommitPlan::Nothing;
+    }
+    let needs_edit_perm = !staged.deletes.is_empty() || !staged.edits.is_empty();
+    let needs_insert_perm = !staged.inserts.is_empty();
+    if (needs_edit_perm && edit_blocked.is_some())
+        || (needs_insert_perm && insert_blocked.is_some())
+    {
+        return CommitPlan::Blocked;
+    }
+    if staged.delete_count() > 0 {
+        CommitPlan::ConfirmDeletes
+    } else {
+        CommitPlan::CommitNow
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use manta_app::row_ops::StagedChanges;
+    use manta_core::driver::{ColumnInfo, Value};
+
+    use super::{
+        CommitPlan, PendingInlineEdit, apply_inline_edit_to_staged, loaded_cell_edit_block_reason,
+        plan_commit_staged,
+    };
+
+    fn col(name: &str, pk: bool, generated: bool) -> ColumnInfo {
+        ColumnInfo {
+            name: name.into(),
+            data_type: "text".into(),
+            nullable: !pk,
+            is_primary_key: pk,
+            default_value: None,
+            is_auto_generated: false,
+            origin: None,
+            is_generated: generated,
+            on_update_expr: None,
+            enum_values: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn loaded_cell_edit_block_reason_rejects_missing_row_pk() {
+        let id = col("id", true, false);
+        let note = col("note", false, false);
+        let total = col("total", false, true);
+        let schema = vec![id.clone(), note.clone(), total.clone()];
+
+        assert_eq!(
+            loaded_cell_edit_block_reason(None, false, false, &note, &schema),
+            Some("Row primary key is missing")
+        );
+        assert_eq!(
+            loaded_cell_edit_block_reason(
+                Some("The connection is read-only"),
+                false,
+                false,
+                &note,
+                &schema
+            ),
+            Some("The connection is read-only")
+        );
+        assert_eq!(
+            loaded_cell_edit_block_reason(None, true, true, &note, &schema),
+            Some("Restore row before editing")
+        );
+        assert_eq!(
+            loaded_cell_edit_block_reason(None, true, false, &id, &schema),
+            Some("Primary key columns are read-only")
+        );
+        assert_eq!(
+            loaded_cell_edit_block_reason(None, true, false, &total, &schema),
+            Some("Generated columns are read-only")
+        );
+        assert_eq!(
+            loaded_cell_edit_block_reason(None, true, false, &note, &schema),
+            None
+        );
+    }
+
+    #[test]
+    fn commit_plan_flushes_valid_inline_edit_and_aborts_on_parse_error() {
+        let mut staged = StagedChanges::default();
+        assert_eq!(
+            plan_commit_staged(false, &staged, None, None),
+            CommitPlan::Nothing
+        );
+
+        // Flushing an active inline edit stages it before planning commit (even when staged was empty)
+        let pk = vec![("id".to_string(), Value::Int(1))];
+        apply_inline_edit_to_staged(
+            &mut staged,
+            PendingInlineEdit::Loaded {
+                pk: pk.clone(),
+                col_name: "qty".into(),
+                original: &Value::Int(10),
+                text: "42",
+            },
+        )
+        .unwrap();
+        assert_eq!(staged.edits.get(&pk, "qty"), Some(&Value::Int(42)));
+        assert_eq!(
+            plan_commit_staged(false, &staged, None, None),
+            CommitPlan::CommitNow
+        );
+
+        // Invalid active edit leaves staged unchanged and surfaces an error to abort commit
+        let err = apply_inline_edit_to_staged(
+            &mut staged,
+            PendingInlineEdit::Loaded {
+                pk: pk.clone(),
+                col_name: "qty".into(),
+                original: &Value::Int(10),
+                text: "not_a_number",
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(staged.edits.get(&pk, "qty"), Some(&Value::Int(42)));
+
+        // Delete present -> ConfirmDeletes
+        staged.mark_deleted(pk);
+        assert_eq!(
+            plan_commit_staged(false, &staged, None, None),
+            CommitPlan::ConfirmDeletes
+        );
+        assert_eq!(
+            plan_commit_staged(false, &staged, Some("Read-only"), None),
+            CommitPlan::Blocked
+        );
+    }
 }

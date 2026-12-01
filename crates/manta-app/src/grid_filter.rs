@@ -382,6 +382,7 @@ pub fn eval_value(value: &Value, op: FilterOp, target: &str, target_end: &str) -
 enum ColKind {
     Numeric,
     Boolean,
+    TinyIntBool,
     Text,
 }
 
@@ -389,16 +390,21 @@ fn column_kind(columns: &[ColumnInfo], col_name: &str) -> ColKind {
     let Some(col) = columns.iter().find(|c| c.name == col_name) else {
         return ColKind::Text;
     };
-    let base = col
-        .data_type
+    let full = col.data_type.trim().to_ascii_lowercase();
+    if full
+        .strip_prefix("tinyint(1)")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        return ColKind::TinyIntBool;
+    }
+    let base = full
         .split('(')
         .next()
         .unwrap_or("")
         .split_whitespace()
         .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match base.as_str() {
+        .unwrap_or("");
+    match base {
         "int" | "int2" | "int4" | "int8" | "int16" | "int32" | "int64" | "int128" | "uint8"
         | "uint16" | "uint32" | "uint64" | "uint128" | "integer" | "tinyint" | "smallint"
         | "mediumint" | "bigint" | "serial" | "smallserial" | "bigserial" | "serial2"
@@ -575,15 +581,41 @@ fn format_sql_literal(
             let b = parse_bool(trimmed).ok_or_else(|| {
                 format!("Invalid boolean value '{trimmed}' for column '{col_name}'")
             })?;
-            match (b, engine) {
-                (true, EngineKind::Sqlite | EngineKind::MsSql) => Ok("1".into()),
-                (false, EngineKind::Sqlite | EngineKind::MsSql) => Ok("0".into()),
-                (true, _) => Ok("TRUE".into()),
-                (false, _) => Ok("FALSE".into()),
+            Ok(format_bool_literal(engine, b))
+        }
+        ColKind::TinyIntBool => {
+            let trimmed = raw.trim();
+            if let Some(b) = parse_bool(trimmed) {
+                Ok(format_bool_literal(engine, b))
+            } else if is_valid_sql_int(trimmed) {
+                Ok(trimmed.to_string())
+            } else {
+                Err(format!(
+                    "Invalid boolean value '{trimmed}' for column '{col_name}'"
+                ))
             }
         }
         ColKind::Text => Ok(quote_sql_string(engine, raw)),
     }
+}
+
+fn format_bool_literal(engine: EngineKind, b: bool) -> String {
+    match (b, engine) {
+        (true, EngineKind::MySql | EngineKind::MariaDb | EngineKind::Sqlite | EngineKind::MsSql) => {
+            "1".into()
+        }
+        (
+            false,
+            EngineKind::MySql | EngineKind::MariaDb | EngineKind::Sqlite | EngineKind::MsSql,
+        ) => "0".into(),
+        (true, _) => "TRUE".into(),
+        (false, _) => "FALSE".into(),
+    }
+}
+
+fn is_valid_sql_int(s: &str) -> bool {
+    let body = s.strip_prefix('-').unwrap_or(s);
+    !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn is_valid_sql_number(s: &str) -> bool {
@@ -668,10 +700,24 @@ fn compare_value(value: &Value, target: &str) -> Option<Ordering> {
             f.partial_cmp(&tf)
         }
         Value::Bool(b) => parse_bool(target.trim()).map(|tb| b.cmp(&tb)),
-        Value::Text(s) => Some(s.as_str().cmp(target)),
-        Value::Bytes(b) => Some(hex_bytes(b).as_str().cmp(target)),
-        Value::Json(j) => Some(j.to_string().as_str().cmp(target)),
+        Value::Text(s) => compare_text_or_number(s, target),
+        Value::Bytes(b) => compare_text_or_number(&hex_bytes(b), target),
+        Value::Json(j) => compare_text_or_number(&j.to_string(), target),
     }
+}
+
+fn compare_text_or_number(value_str: &str, target: &str) -> Option<Ordering> {
+    let val_trim = value_str.trim();
+    let target_trim = target.trim();
+    if !val_trim.is_empty()
+        && !target_trim.is_empty()
+        && let (Ok(vf), Ok(tf)) = (val_trim.parse::<f64>(), target_trim.parse::<f64>())
+        && vf.is_finite()
+        && tf.is_finite()
+    {
+        return vf.partial_cmp(&tf);
+    }
+    Some(value_str.to_lowercase().cmp(&target.to_lowercase()))
 }
 
 fn eval_comparison(value: &Value, op: FilterOp, target: &str) -> bool {
@@ -1135,5 +1181,165 @@ mod tests {
             Some(HighlightColor::Amber)
         );
         assert_eq!(compiled.resolve(&cols, &row, 99), None);
+    }
+
+    #[test]
+    fn compile_tinyint1_accepts_boolean_suggestions_and_integers() {
+        let cols = vec![
+            col("is_active", "tinyint(1)"),
+            col("is_verified", "TINYINT(1) UNSIGNED"),
+            col("small_code", "tinyint(4)"),
+        ];
+
+        for engine in [EngineKind::MySql, EngineKind::MariaDb, EngineKind::Sqlite] {
+            for (col_name, val, expected_lit) in [
+                ("is_active", "true", "1"),
+                ("is_active", "false", "0"),
+                ("is_active", "1", "1"),
+                ("is_active", "0", "0"),
+                ("is_active", "2", "2"),
+                ("is_active", "-1", "-1"),
+                ("is_verified", "true", "1"),
+                ("is_verified", "false", "0"),
+            ] {
+                let sql = compile_filter_sql(
+                    engine,
+                    &cols,
+                    &[rule(1, col_name, FilterOp::Eq, val)],
+                )
+                .unwrap_or_else(|e| panic!("{engine:?} {col_name}={val} failed: {e}"))
+                .expect("compiled SQL");
+                assert!(
+                    sql.ends_with(&format!("= {expected_lit}")),
+                    "{engine:?} {col_name}={val} -> {sql}"
+                );
+                assert!(
+                    check_filter(engine, AccessMode::ReadOnly, "users", &sql).is_ok(),
+                    "{engine:?} check_filter failed: {sql}"
+                );
+            }
+        }
+
+        // Non-boolean tinyint(N) still rejects non-numeric text, and invalid values fail on tinyint(1).
+        assert!(
+            compile_filter_sql(
+                EngineKind::MySql,
+                &cols,
+                &[rule(1, "small_code", FilterOp::Eq, "true")]
+            )
+            .is_err()
+        );
+        assert!(
+            compile_filter_sql(
+                EngineKind::MySql,
+                &cols,
+                &[rule(1, "is_active", FilterOp::Eq, "1 OR 1=1")]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn eval_value_and_highlights_use_numeric_and_case_insensitive_text_comparison() {
+        // Case-insensitive text matching for Eq/Neq/In/NotIn
+        assert!(eval_value(
+            &Value::Text("Failed".into()),
+            FilterOp::Eq,
+            "failed",
+            ""
+        ));
+        assert!(!eval_value(
+            &Value::Text("Failed".into()),
+            FilterOp::Neq,
+            "failed",
+            ""
+        ));
+        assert!(eval_value(
+            &Value::Text("Failed".into()),
+            FilterOp::In,
+            "pending, failed",
+            ""
+        ));
+        assert!(!eval_value(
+            &Value::Text("Failed".into()),
+            FilterOp::NotIn,
+            "pending, failed",
+            ""
+        ));
+
+        // DECIMAL/NUMERIC strings compare numerically when both parse as finite f64
+        assert!(eval_value(
+            &Value::Text("1500.00".into()),
+            FilterOp::Gte,
+            "200",
+            ""
+        ));
+        assert!(!eval_value(
+            &Value::Text("50.00".into()),
+            FilterOp::Gte,
+            "200",
+            ""
+        ));
+        assert!(eval_value(
+            &Value::Text("1500.00".into()),
+            FilterOp::Eq,
+            "1500",
+            ""
+        ));
+        assert!(eval_value(
+            &Value::Text(" 75.5 ".into()),
+            FilterOp::Between,
+            "50",
+            "100"
+        ));
+
+        // Non-finite numeric strings fall back to case-insensitive text comparison
+        assert!(eval_value(
+            &Value::Text("NaN".into()),
+            FilterOp::Eq,
+            "nan",
+            ""
+        ));
+
+        // CompiledHighlights honors the same rules
+        let cols = vec![col("status", "text"), col("total", "decimal(10,2)")];
+        let rules = vec![
+            HighlightRule {
+                id: 1,
+                enabled: true,
+                column: "status".into(),
+                op: FilterOp::Eq,
+                value: "failed".into(),
+                value_end: String::new(),
+                scope: HighlightScope::Cell,
+                color: HighlightColor::Red,
+            },
+            HighlightRule {
+                id: 2,
+                enabled: true,
+                column: "total".into(),
+                op: FilterOp::Gte,
+                value: "200".into(),
+                value_end: String::new(),
+                scope: HighlightScope::Cell,
+                color: HighlightColor::Amber,
+            },
+        ];
+        let compiled = CompiledHighlights::compile(&rules);
+        let high_row = vec![
+            Value::Text("Failed".into()),
+            Value::Text("1500.00".into()),
+        ];
+        let low_row = vec![Value::Text("Ok".into()), Value::Text("50.00".into())];
+        assert_eq!(
+            compiled.resolve(&cols, &high_row, 0),
+            Some(HighlightColor::Red)
+        );
+        assert_eq!(
+            compiled.resolve(&cols, &high_row, 1),
+            Some(HighlightColor::Amber)
+        );
+        assert_eq!(compiled.resolve(&cols, &low_row, 0), None);
+        assert_eq!(compiled.resolve(&cols, &low_row, 1), None);
     }
 }
