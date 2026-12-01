@@ -19,6 +19,8 @@ pub mod history_drawer;
 pub mod import_dialog;
 pub mod import_sql_dialog;
 pub mod import_status;
+#[allow(dead_code)] // Wired into TableView in Task 9.
+pub mod inline_picker;
 pub mod mcp_dialog;
 pub mod plan_panel;
 pub mod plus_menu;
