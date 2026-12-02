@@ -18,7 +18,7 @@ use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{
     CellEdit, ColumnInfo, ColumnOrigin, DataModel, DriverAdapter, DriverCapabilities, FailedRow,
     FailedStatement, ForeignKeyInfo, ImportBatchMsg, ImportedRow, IndexInfo, ObjectSchema,
-    PageRequest, QueryResult, ReadBatch, ReadSource, ReferencingKey, RowErrorPolicy,
+    PG_CTID_COL, PageRequest, QueryResult, ReadBatch, ReadSource, ReferencingKey, RowErrorPolicy,
     RowImportOutcome, RowImportPlan, RowImportProgress, RowMutation, SchemaSummary,
     ScriptRunResult, SqlChunk, SqlImportOutcome, SqlImportProgress, SqlStreamMsg, Value,
 };
@@ -31,7 +31,8 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use crate::cancel::{ExecGuard, Executions};
 use crate::sql_util::{
     batch_row_cap, build_batch_insert_sql_in, build_delete_sql_in, build_edit_sql_in,
-    build_insert_sql_in, build_page_sql_in, build_select_sql_in, quote_qualified,
+    build_insert_sql_in, build_page_sql_in, build_select_sql_in, delete_bind_values,
+    edit_bind_values, quote_qualified, strip_hidden_row_id,
 };
 use crate::ssh::{SshTunnel, SshTunnelManager};
 use crate::tls::build_rustls_config;
@@ -519,6 +520,7 @@ async fn run_query(
         execution_time_ms: start.elapsed().as_millis() as u64,
         truncated,
         total_count: None,
+        row_ids: Vec::new(),
     })
 }
 
@@ -975,9 +977,29 @@ impl DriverAdapter for PostgresDriver {
         };
         // The raw `filter` is embedded in the SQL: only ever run it read-only.
         let (sql, count_sql) = build_page_sql_in(ENGINE, schema.as_deref(), &req);
-        let mut results = self
-            .read_only(database, &[(sql, None), (count_sql, None)], false)
-            .await?;
+        let mut results = match self
+            .read_only(database, &[(sql, None), (count_sql.clone(), None)], false)
+            .await
+        {
+            Ok(mut res) => {
+                if req.include_row_id
+                    && let Some(page) = res.first_mut()
+                {
+                    strip_hidden_row_id(page, PG_CTID_COL);
+                }
+                res
+            }
+            Err(_) if req.include_row_id => {
+                let fallback = PageRequest {
+                    include_row_id: false,
+                    ..req
+                };
+                let (fallback_sql, _) = build_page_sql_in(ENGINE, schema.as_deref(), &fallback);
+                self.read_only(database, &[(fallback_sql, None), (count_sql, None)], false)
+                    .await?
+            }
+            Err(e) => return Err(e),
+        };
         let count = results.pop().expect("two results");
         let mut page = results.pop().expect("two results");
         page.total_count = match count.rows.first().and_then(|r| r.first()) {
@@ -1234,6 +1256,7 @@ impl DriverAdapter for PostgresDriver {
                         execution_time_ms: stmt_start.elapsed().as_millis() as u64,
                         truncated,
                         total_count: None,
+                        row_ids: Vec::new(),
                     });
                 } else {
                     total_rows_affected += cmd_count;
@@ -1316,16 +1339,13 @@ impl DriverAdapter for PostgresDriver {
                     )),
                     RowMutation::Update(edit) => build_edit_sql_in(ENGINE, schema, table, edit)
                         .map(|sql| {
-                            let params = std::iter::once(&edit.new_value)
-                                .chain(edit.primary_key.iter().map(|(_, v)| v))
-                                .map(PgText)
-                                .collect();
+                            let params = edit_bind_values(edit).into_iter().map(PgText).collect();
                             (sql, params)
                         }),
                     RowMutation::Delete(delete) => {
                         build_delete_sql_in(ENGINE, schema, table, delete).map(|sql| {
                             let params =
-                                delete.primary_key.iter().map(|(_, v)| PgText(v)).collect();
+                                delete_bind_values(delete).into_iter().map(PgText).collect();
                             (sql, params)
                         })
                     }

@@ -47,11 +47,15 @@ fn stage_two_cells_preview_discard_commit() {
                 primary_key: pk(1),
                 column: "kind".into(),
                 new_value: Value::Text("a".into()),
+                extra_sets: vec![],
+                limit_one: false,
             },
             CellEdit {
                 primary_key: pk(2),
                 column: "kind".into(),
                 new_value: Value::Text("b".into()),
+                extra_sets: vec![],
+                limit_one: false,
             },
         ]
     );

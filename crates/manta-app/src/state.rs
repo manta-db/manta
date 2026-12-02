@@ -1323,6 +1323,8 @@ impl StagedEdits {
                 primary_key: row_pk,
                 column,
                 new_value: value,
+                extra_sets: Vec::new(),
+                limit_one: false,
             }),
         }
     }

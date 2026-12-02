@@ -306,6 +306,7 @@ async fn sqlite_crud_schema_paging() {
                     direction: SortDirection::Desc,
                 }),
                 filter: Some("age > 20".into()),
+                include_row_id: false,
             },
         )
         .await
@@ -339,6 +340,8 @@ async fn sqlite_crud_schema_paging() {
                 primary_key: vec![("id".into(), Value::Int(1))],
                 column: "name".into(),
                 new_value: Value::Text("o'brien\"; DROP TABLE users; --".into()),
+                extra_sets: vec![],
+                limit_one: false,
             }],
         )
         .await
@@ -434,6 +437,8 @@ async fn apply_edits_atomic() {
         primary_key: vec![("id".into(), Value::Int(id))],
         column: col.into(),
         new_value: Value::Text(v.into()),
+        extra_sets: vec![],
+        limit_one: false,
     };
     let res = drv
         .apply_edits(
@@ -449,6 +454,8 @@ async fn apply_edits_atomic() {
         primary_key: vec![],
         column: "name".into(),
         new_value: Value::Null,
+        extra_sets: vec![],
+        limit_one: false,
     };
     assert!(drv.apply_edits("main", "users", &[empty_pk]).await.is_err());
     assert_eq!(names(&drv).await, before);
@@ -468,6 +475,8 @@ async fn sqlite_execute_write_rejects_and_rolls_back_open_transaction() {
         primary_key: vec![("id".into(), Value::Int(1))],
         column: "name".into(),
         new_value: Value::Text("ok".into()),
+        extra_sets: vec![],
+        limit_one: false,
     };
     assert_eq!(drv.apply_edits("main", "users", &[edit]).await.unwrap(), 1);
     drv.execute_write("main", "UPDATE users SET name='w' WHERE id = 3")

@@ -28,7 +28,8 @@ use mysql_async::{
 use crate::cancel::{ExecGuard, Executions};
 use crate::sql_util::{
     batch_row_cap, build_batch_insert_sql_in, build_delete_sql_in, build_edit_sql_in,
-    build_insert_sql_in, build_page_sql_in, build_select_sql_in, quote_ident, quote_qualified,
+    build_insert_sql_in, build_page_sql_in, build_select_sql_in, delete_bind_values,
+    edit_bind_values, quote_ident, quote_qualified,
 };
 use crate::ssh::{SshTunnel, SshTunnelManager};
 
@@ -523,6 +524,7 @@ async fn run_prepared(
         execution_time_ms: start.elapsed().as_millis() as u64,
         truncated,
         total_count: None,
+        row_ids: Vec::new(),
     })
 }
 
@@ -1132,6 +1134,7 @@ impl DriverAdapter for MySqlDriver {
                         execution_time_ms: stmt_start.elapsed().as_millis() as u64,
                         truncated,
                         total_count: None,
+                        row_ids: Vec::new(),
                     });
                 } else {
                     loop {
@@ -1216,10 +1219,7 @@ impl DriverAdapter for MySqlDriver {
                     )),
                     RowMutation::Update(edit) => {
                         build_edit_sql_in(self.engine, schema.as_deref(), table, edit).map(|sql| {
-                            let params = std::iter::once(&edit.new_value)
-                                .chain(edit.primary_key.iter().map(|(_, v)| v))
-                                .map(to_my)
-                                .collect();
+                            let params = edit_bind_values(edit).into_iter().map(to_my).collect();
                             (sql, params)
                         })
                     }
@@ -1227,7 +1227,7 @@ impl DriverAdapter for MySqlDriver {
                         build_delete_sql_in(self.engine, schema.as_deref(), table, delete).map(
                             |sql| {
                                 let params =
-                                    delete.primary_key.iter().map(|(_, v)| to_my(v)).collect();
+                                    delete_bind_values(delete).into_iter().map(to_my).collect();
                                 (sql, params)
                             },
                         )

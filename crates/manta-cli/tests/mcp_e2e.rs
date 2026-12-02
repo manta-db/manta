@@ -80,6 +80,7 @@ impl DriverAdapter for MockDriver {
             execution_time_ms: 3,
             truncated: false,
             total_count: None,
+            row_ids: Vec::new(),
         })
     }
     async fn execute_write(&self, _d: &str, _s: &str) -> Result<QueryResult> {

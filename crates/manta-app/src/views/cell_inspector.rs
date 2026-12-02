@@ -108,6 +108,8 @@ pub struct InspectorSnapshot {
     pub database: String,
     pub schema: Option<ObjectSchema>,
     pub fields: Vec<(ColumnInfo, FieldState, bool)>,
+    /// Key columns locked from inline edit on loaded rows (PK or `UNIQUE NOT NULL` index).
+    pub locked_key_columns: Vec<String>,
     pub edit_blocked: Option<&'static str>,
     pub insert_blocked: Option<&'static str>,
     pub committing: bool,
@@ -3992,8 +3994,14 @@ pub fn cell_edit_block_reason(
             if snapshot.deleted {
                 return Some("Restore row before editing");
             }
-            if col.is_primary_key {
-                return Some("Primary key columns are read-only");
+            if col.is_primary_key
+                || snapshot.locked_key_columns.iter().any(|k| k == &col.name)
+            {
+                return Some(if col.is_primary_key {
+                    "Primary key columns are read-only"
+                } else {
+                    "Unique key columns are read-only"
+                });
             }
             if col.is_generated {
                 return Some("Generated columns are read-only");
@@ -4446,6 +4454,7 @@ mod tests {
                     false,
                 ),
             ],
+            locked_key_columns: vec!["id".into()],
             edit_blocked: None,
             insert_blocked: None,
             committing: false,
@@ -4482,6 +4491,20 @@ mod tests {
             Some("Generated columns are read-only")
         );
         assert_eq!(cell_edit_block_reason(&draft, &draft.fields[2].0), None);
+
+        // Unique-index key column is locked on loaded rows and unlocked on drafts.
+        let mut unique_loaded = base_snapshot(InspectorTarget::Loaded(0));
+        unique_loaded.locked_key_columns = vec!["note".into()];
+        assert_eq!(
+            cell_edit_block_reason(&unique_loaded, &unique_loaded.fields[2].0),
+            Some("Unique key columns are read-only")
+        );
+        let mut unique_draft = base_snapshot(InspectorTarget::Draft(1));
+        unique_draft.locked_key_columns = vec!["note".into()];
+        assert_eq!(
+            cell_edit_block_reason(&unique_draft, &unique_draft.fields[2].0),
+            None
+        );
     }
 
     #[test]

@@ -37,6 +37,7 @@ fn page_req() -> PageRequest {
             direction: manta_core::driver::SortDirection::Desc,
         }),
         filter: Some("total > 5".into()),
+        include_row_id: false,
     }
 }
 
@@ -45,6 +46,8 @@ fn edit() -> CellEdit {
         primary_key: vec![("id".into(), Value::Int(1)), ("org".into(), Value::Int(2))],
         column: "status".into(),
         new_value: Value::Text("shipped".into()),
+        extra_sets: vec![],
+        limit_one: false,
     }
 }
 
@@ -126,6 +129,7 @@ fn insert_and_delete_sql_building() {
     let empty_ins = RowInsert { values: vec![] };
     let del = RowDelete {
         primary_key: vec![("id".into(), Value::Int(1)), ("org".into(), Value::Int(2))],
+        limit_one: false,
     };
 
     assert_eq!(
@@ -172,6 +176,7 @@ fn insert_and_delete_sql_building() {
 fn delete_sql_refuses_empty_primary_key_for_every_engine() {
     let del = RowDelete {
         primary_key: vec![],
+        limit_one: false,
     };
     for engine in [
         EngineKind::Postgres,
@@ -348,6 +353,7 @@ async fn live_pg_roundtrip() {
                     direction: manta_core::driver::SortDirection::Asc,
                 }),
                 filter: Some("id > 0".into()),
+                include_row_id: false,
             },
         )
         .await
@@ -374,11 +380,15 @@ async fn live_pg_roundtrip() {
                     primary_key: vec![("id".into(), Value::Int(1))],
                     column: "name".into(),
                     new_value: Value::Text("A".into()),
+                    extra_sets: vec![],
+                    limit_one: false,
                 },
                 CellEdit {
                     primary_key: vec![("id".into(), Value::Int(2))],
                     column: "n".into(),
                     new_value: Value::Text("9.25".into()),
+                    extra_sets: vec![],
+                    limit_one: false,
                 },
             ],
         )
@@ -395,11 +405,15 @@ async fn live_pg_roundtrip() {
                     primary_key: vec![("id".into(), Value::Int(3))],
                     column: "name".into(),
                     new_value: Value::Text("C".into()),
+                    extra_sets: vec![],
+                    limit_one: false,
                 },
                 CellEdit {
                     primary_key: vec![("id".into(), Value::Int(3))],
                     column: "name".into(),
                     new_value: Value::Null,
+                    extra_sets: vec![],
+                    limit_one: false,
                 },
             ],
         )
@@ -422,6 +436,8 @@ async fn live_pg_roundtrip() {
                 primary_key: vec![],
                 column: "name".into(),
                 new_value: Value::Text("x".into()),
+                extra_sets: vec![],
+                limit_one: false,
             }],
         )
         .await;
@@ -478,6 +494,7 @@ async fn live_pg_read_layer_blocks_nextval_and_insert() {
                 offset: 0,
                 sort: None,
                 filter: Some(format!("nextval('{s}') > 0")),
+                include_row_id: false,
             },
         )
         .await;
@@ -671,6 +688,7 @@ async fn live_mysql_roundtrip() {
                     direction: manta_core::driver::SortDirection::Asc,
                 }),
                 filter: Some("id > 0".into()),
+                include_row_id: false,
             },
         )
         .await
@@ -705,11 +723,15 @@ async fn live_mysql_roundtrip() {
                     primary_key: vec![("id".into(), Value::Int(1))],
                     column: "name".into(),
                     new_value: Value::Text("A".into()),
+                    extra_sets: vec![],
+                    limit_one: false,
                 },
                 CellEdit {
                     primary_key: vec![("id".into(), Value::Int(2))],
                     column: "n".into(),
                     new_value: Value::Text("9.25".into()),
+                    extra_sets: vec![],
+                    limit_one: false,
                 },
             ],
         )
@@ -725,11 +747,15 @@ async fn live_mysql_roundtrip() {
                     primary_key: vec![("id".into(), Value::Int(3))],
                     column: "name".into(),
                     new_value: Value::Text("C".into()),
+                    extra_sets: vec![],
+                    limit_one: false,
                 },
                 CellEdit {
                     primary_key: vec![("id".into(), Value::Int(3))],
                     column: "name".into(),
                     new_value: Value::Null,
+                    extra_sets: vec![],
+                    limit_one: false,
                 },
             ],
         )
@@ -748,6 +774,8 @@ async fn live_mysql_roundtrip() {
                 primary_key: vec![],
                 column: "name".into(),
                 new_value: Value::Text("x".into()),
+                extra_sets: vec![],
+                limit_one: false,
             }],
         )
         .await;
@@ -800,6 +828,7 @@ async fn live_mysql_read_layer_blocks_insert() {
                 offset: 0,
                 sort: None,
                 filter: Some("1=1) UNION ALL SELECT 1 FROM (SELECT 1".into()),
+                include_row_id: false,
             },
         )
         .await;
@@ -1175,6 +1204,8 @@ async fn live_mysql_failed_edits_do_not_fire_cancels() {
         primary_key: vec![("id".into(), Value::Int(id))],
         column: col.into(),
         new_value: v,
+        extra_sets: vec![],
+        limit_one: false,
     };
     // Duplicate key, unknown column, empty primary key: routine errors.
     assert!(
@@ -1191,6 +1222,8 @@ async fn live_mysql_failed_edits_do_not_fire_cancels() {
         primary_key: vec![],
         column: "v".into(),
         new_value: Value::Int(9),
+        extra_sets: vec![],
+        limit_one: false,
     };
     assert!(d.apply_edits(db, &t, &[no_pk]).await.is_err());
     // Failed reads and writes too.
@@ -1227,6 +1260,8 @@ async fn live_pg_failed_edits_do_not_fire_cancels() {
         primary_key: vec![("id".into(), Value::Int(1))],
         column: col.into(),
         new_value: v,
+        extra_sets: vec![],
+        limit_one: false,
     };
     assert!(
         d.apply_edits("postgres", &t, &[edit("id", Value::Int(2))])
@@ -1897,9 +1932,12 @@ async fn live_pg_apply_mutations_and_rollback() {
                     primary_key: vec![("id".into(), Value::Int(1))],
                     column: "name".into(),
                     new_value: Value::Text("kept".into()),
+                    extra_sets: vec![],
+                    limit_one: false,
                 }),
                 RowMutation::Delete(RowDelete {
                     primary_key: vec![("id".into(), Value::Int(2))],
+                    limit_one: false,
                 }),
             ],
         )
@@ -2264,9 +2302,12 @@ async fn live_mysql_apply_mutations_and_rollback() {
                     primary_key: vec![("id".into(), Value::Int(1))],
                     column: "name".into(),
                     new_value: Value::Text("kept".into()),
+                    extra_sets: vec![],
+                    limit_one: false,
                 }),
                 RowMutation::Delete(RowDelete {
                     primary_key: vec![("id".into(), Value::Int(2))],
+                    limit_one: false,
                 }),
             ],
         )

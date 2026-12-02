@@ -11,8 +11,9 @@ use manta_core::driver::{
     CellEdit, ColumnInfo, ColumnOrigin, DataModel, DriverAdapter, DriverCapabilities, FailedRow,
     FailedStatement, ForeignKeyInfo, ImportBatchMsg, ImportedRow, IndexInfo, ObjectSchema,
     PageRequest, QueryResult, ReadBatch, ReadSource, ReferencingKey, RowErrorPolicy,
-    RowImportOutcome, RowImportPlan, RowImportProgress, RowMutation, SchemaSummary,
-    ScriptRunResult, SqlChunk, SqlImportOutcome, SqlImportProgress, SqlStreamMsg, Value,
+    RowImportOutcome, RowImportPlan, RowImportProgress, RowMutation, SQLITE_ROWID_COL,
+    SchemaSummary, ScriptRunResult, SqlChunk, SqlImportOutcome, SqlImportProgress, SqlStreamMsg,
+    Value,
 };
 use manta_core::{MantaError, Result};
 use regex::RegexBuilder;
@@ -22,7 +23,8 @@ use rusqlite::{Connection, params_from_iter};
 
 use crate::sql_util::{
     batch_row_cap, build_batch_insert_sql_in, build_delete_sql_in, build_edit_sql_in,
-    build_insert_sql_in, build_page_sql_in, build_select_sql_in, quote_ident,
+    build_insert_sql_in, build_page_sql_in, build_select_sql_in, delete_bind_values,
+    edit_bind_values, quote_ident, strip_hidden_row_id,
 };
 
 const ENGINE: EngineKind = EngineKind::Sqlite;
@@ -118,6 +120,7 @@ fn run_query(conn: &Connection, sql: &str, limit: Option<usize>) -> Result<Query
         execution_time_ms: start.elapsed().as_millis() as u64,
         truncated,
         total_count: None,
+        row_ids: Vec::new(),
     })
 }
 
@@ -544,7 +547,24 @@ impl DriverAdapter for SqliteDriver {
         self.with_conn(move |conn| {
             let (sql, count_sql) = build_page_sql_in(ENGINE, schema_of(&database), &req);
             read_only(conn, |conn| {
-                let mut page = run_query(conn, &sql, None)?;
+                let mut page = match run_query(conn, &sql, None) {
+                    Ok(mut p) => {
+                        if req.include_row_id {
+                            strip_hidden_row_id(&mut p, SQLITE_ROWID_COL);
+                        }
+                        p
+                    }
+                    Err(_) if req.include_row_id => {
+                        let fallback = PageRequest {
+                            include_row_id: false,
+                            ..req.clone()
+                        };
+                        let (fallback_sql, _) =
+                            build_page_sql_in(ENGINE, schema_of(&database), &fallback);
+                        run_query(conn, &fallback_sql, None)?
+                    }
+                    Err(e) => return Err(e),
+                };
                 let total: i64 = conn
                     .query_row(&count_sql, [], |r| r.get(0))
                     .map_err(db_err)?;
@@ -732,6 +752,7 @@ impl DriverAdapter for SqliteDriver {
                         execution_time_ms: stmt_start.elapsed().as_millis() as u64,
                         truncated,
                         total_count: None,
+                        row_ids: Vec::new(),
                     });
                 } else {
                     let exec_res = stmt.execute([]);
@@ -793,9 +814,7 @@ impl DriverAdapter for SqliteDriver {
                 match mutation {
                     RowMutation::Update(edit) => {
                         let sql = build_edit_sql_in(ENGINE, schema_of(&database), &table, edit)?;
-                        let params = std::iter::once(&edit.new_value)
-                            .chain(edit.primary_key.iter().map(|(_, v)| v))
-                            .map(to_sql);
+                        let params = edit_bind_values(edit).into_iter().map(to_sql);
                         affected +=
                             tx.execute(&sql, params_from_iter(params)).map_err(db_err)? as u64;
                     }
@@ -808,7 +827,7 @@ impl DriverAdapter for SqliteDriver {
                     RowMutation::Delete(delete) => {
                         let sql =
                             build_delete_sql_in(ENGINE, schema_of(&database), &table, delete)?;
-                        let params = delete.primary_key.iter().map(|(_, v)| to_sql(v));
+                        let params = delete_bind_values(delete).into_iter().map(to_sql);
                         affected +=
                             tx.execute(&sql, params_from_iter(params)).map_err(db_err)? as u64;
                     }

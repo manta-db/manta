@@ -25,9 +25,10 @@ use manta_app::fk_nav::{
 };
 use manta_app::form::engine_label;
 use manta_app::grid::{
-    PAGE_SIZE, column_editable, edit_block_reason, edit_text, has_next_page, insert_block_reason,
-    next_sort, page_label, parse_cell_input, row_pk, scroll_x_to_reveal, split_object_ref,
-    unmatched_edits_warning,
+    PAGE_SIZE, RowIdentityMode, column_editable, column_editable_for_mode, edit_block_reason_for,
+    edit_text, has_next_page, insert_block_reason, key_columns, next_sort, page_label,
+    parse_cell_input, row_identity_key, row_identity_mode, row_identity_notice,
+    row_identity_tooltip, scroll_x_to_reveal, split_object_ref, unmatched_edits_warning,
 };
 use manta_app::grid_copy::{
     CopyFormat, format_cell, format_draft_row, format_in_list, format_rows_with_col,
@@ -653,6 +654,7 @@ impl TableView {
             offset: 0,
             sort: None,
             filter: Some(target.filter),
+            include_row_id: false,
         };
         let job = self.runtime.spawn(async move {
             let driver = manager.driver(&conn).await?;
@@ -697,12 +699,21 @@ impl TableView {
         self.page_error = None;
         self.filter_bar
             .update(cx, |fb, cx| fb.set_page_error(None, cx));
+        let include_row_id = match (&self.schema, self.engine) {
+            (Loadable::Ready(schema), _) => matches!(
+                row_identity_mode(self.engine, schema),
+                Some(RowIdentityMode::SqliteRowId | RowIdentityMode::PostgresCtid)
+            ),
+            (_, EngineKind::Sqlite | EngineKind::Postgres) => true,
+            _ => false,
+        };
         let request = PageRequest {
             object: self.object.clone(),
             limit: PAGE_SIZE,
             offset: self.offset,
             sort: self.sort.clone(),
             filter: self.filter.clone(),
+            include_row_id,
         };
         let manager = self.manager.clone();
         let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
@@ -768,10 +779,46 @@ impl TableView {
         self.load_page(cx);
     }
 
+    fn row_identity_mode(&self) -> Option<RowIdentityMode> {
+        match &self.schema {
+            Loadable::Ready(schema) => row_identity_mode(self.engine, schema),
+            _ => None,
+        }
+    }
+
+    fn uses_limit_one(&self) -> bool {
+        matches!(
+            self.row_identity_mode(),
+            Some(RowIdentityMode::AllColumnsLimitOne)
+        )
+    }
+
+    fn row_identity_for(&self, row: usize) -> Option<Vec<(String, Value)>> {
+        let (Some(mode), Some(page)) = (self.row_identity_mode(), &self.page) else {
+            return None;
+        };
+        row_identity_key(&mode, &page.result, row)
+    }
+
     /// Why cells cannot be edited right now (`None` when they can).
     fn edit_blocked(&self) -> Option<&'static str> {
         match &self.schema {
-            Loadable::Ready(schema) => edit_block_reason(schema, self.access),
+            Loadable::Ready(schema) => {
+                if let Some(reason) = edit_block_reason_for(self.engine, schema, self.access) {
+                    return Some(reason);
+                }
+                if matches!(
+                    row_identity_mode(self.engine, schema),
+                    Some(RowIdentityMode::SqliteRowId | RowIdentityMode::PostgresCtid)
+                ) && self
+                    .page
+                    .as_ref()
+                    .is_some_and(|p| !p.result.rows.is_empty() && p.result.row_ids.is_empty())
+                {
+                    return Some("Table has no rowid/ctid and no primary key");
+                }
+                None
+            }
             Loadable::Loading => Some("Loading the table structure…"),
             Loadable::Failed(_) => Some("The table structure could not be loaded"),
         }
@@ -786,19 +833,12 @@ impl TableView {
         }
     }
 
-    /// Primary key of page row `row`, when the table is editable and the key is in the page.
+    /// Row-identity predicate of page row `row`, when the table is editable and the key is present.
     fn editable_row_pk(&self, row: usize) -> Option<Vec<(String, Value)>> {
         if self.edit_blocked().is_some() || self.committing {
             return None;
         }
-        let (Loadable::Ready(schema), Some(page)) = (&self.schema, &self.page) else {
-            return None;
-        };
-        row_pk(
-            &schema.columns,
-            &page.result.columns,
-            page.result.rows.get(row)?,
-        )
+        self.row_identity_for(row)
     }
 
     fn enriched_column(&self, col: &ColumnInfo) -> ColumnInfo {
@@ -899,10 +939,6 @@ impl TableView {
             Loadable::Ready(s) => Some(s.clone()),
             _ => None,
         };
-        let schema_columns = schema
-            .as_ref()
-            .map(|s| s.columns.as_slice())
-            .unwrap_or(&[]);
 
         match target_row {
             GridRow::Draft(draft_id) => {
@@ -923,6 +959,7 @@ impl TableView {
                     database: self.key.database.clone(),
                     schema,
                     fields,
+                    locked_key_columns: Vec::new(),
                     edit_blocked: self.edit_blocked(),
                     insert_blocked: self.insert_blocked(),
                     committing: self.committing,
@@ -934,16 +971,26 @@ impl TableView {
             GridRow::Loaded(r) => {
                 let row = page.result.rows.get(r)?;
                 let shown_row = self.row_values(r)?;
-                let pk_all = row_pk(schema_columns, &page.result.columns, row);
-                let row_label = match &pk_all {
-                    Some(pk) if !pk.is_empty() => {
+                let identity_mode = self.row_identity_mode();
+                let locked_key_columns = identity_mode
+                    .as_ref()
+                    .map(|m| key_columns(m).to_vec())
+                    .unwrap_or_default();
+                let row_key = self.row_identity_for(r);
+                let row_label = match (&identity_mode, &row_key) {
+                    (
+                        Some(
+                            RowIdentityMode::PrimaryKey(_) | RowIdentityMode::UniqueIndex { .. },
+                        ),
+                        Some(pk),
+                    ) if !pk.is_empty() => {
                         let vals: Vec<String> = pk.iter().map(|(_, v)| v.to_string()).collect();
                         format!("#{}", vals.join(", "))
                     }
                     _ => format!("Row {}", self.offset + r as u64 + 1),
                 };
                 let editable_pk = self.editable_row_pk(r);
-                let deleted = pk_all
+                let deleted = row_key
                     .as_ref()
                     .is_some_and(|pk| self.staged.is_deleted(pk));
                 let fields = enriched
@@ -1011,6 +1058,7 @@ impl TableView {
                     database: self.key.database.clone(),
                     schema,
                     fields,
+                    locked_key_columns,
                     edit_blocked: self.edit_blocked(),
                     insert_blocked: self.insert_blocked(),
                     committing: self.committing,
@@ -1179,12 +1227,14 @@ impl TableView {
                     Loadable::Ready(s) => s.columns.as_slice(),
                     _ => &[],
                 };
+                let identity_mode = self.row_identity_mode();
                 loaded_cell_edit_block_reason(
                     edit_blocked,
                     pk.is_some(),
                     is_deleted,
                     &enriched,
                     schema_columns,
+                    identity_mode.as_ref(),
                 )
             }
         }
@@ -1800,12 +1850,18 @@ impl TableView {
                     self.edit_hint = Some("Restore row before editing");
                     return;
                 }
-                let (Some(page), Loadable::Ready(schema)) = (&self.page, &self.schema) else {
+                let (Some(page), Loadable::Ready(schema), Some(mode)) =
+                    (&self.page, &self.schema, self.row_identity_mode())
+                else {
                     return;
                 };
                 let column = &page.result.columns[col].name;
-                if !column_editable(&schema.columns, column) {
-                    self.edit_hint = Some("Primary key columns are read-only");
+                if !column_editable_for_mode(&schema.columns, &mode, column) {
+                    self.edit_hint = Some(if matches!(mode, RowIdentityMode::UniqueIndex { .. }) {
+                        "Unique key columns are read-only"
+                    } else {
+                        "Primary key columns are read-only"
+                    });
                     return;
                 }
                 let original = &page.result.rows[r][col];
@@ -2011,7 +2067,7 @@ impl TableView {
         self.commit_status = None;
         self.filter_bar.update(cx, |fb, cx| fb.set_busy(true, cx));
         self.inspector_dirty = true;
-        let mutations = self.staged.mutations();
+        let mutations = self.staged.mutations_with_limit(self.uses_limit_one());
         let count = mutations.len();
         let manager = self.manager.clone();
         let (conn, db, object) = (
@@ -2206,7 +2262,7 @@ impl TableView {
                     .flex()
                     .justify_end()
                     .when(self.mode == Mode::Data, |d| {
-                        d.when_some(self.edit_blocked(), |d, reason| {
+                        if let Some(reason) = self.edit_blocked() {
                             d.child(
                                 div()
                                     .id("table-edit-blocked")
@@ -2221,7 +2277,24 @@ impl TableView {
                                     })
                                     .child(format!("Editing disabled: {reason}")),
                             )
-                        })
+                        } else if let Some(mode) = self.row_identity_mode()
+                            && let Some(notice) = row_identity_notice(&mode)
+                        {
+                            let tip = row_identity_tooltip(&mode).unwrap_or_else(|| notice.clone());
+                            d.child(
+                                div()
+                                    .id("table-keyless-identity-notice")
+                                    .min_w_0()
+                                    .max_w_full()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(p.muted))
+                                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                                    .child(notice),
+                            )
+                        } else {
+                            d
+                        }
                     }),
             )
             .when(self.mode == Mode::Data, |d| {
@@ -2389,12 +2462,8 @@ impl TableView {
         let page = self.page.as_ref()?;
         let row = page.result.rows.get(r)?;
         let columns = &page.result.columns;
-        let schema_columns = match &self.schema {
-            Loadable::Ready(schema) => schema.columns.as_slice(),
-            _ => &[],
-        };
         let pk = (!self.staged.edits.is_empty())
-            .then(|| row_pk(schema_columns, columns, row))
+            .then(|| self.row_identity_for(r))
             .flatten();
         Some(
             columns
@@ -2485,7 +2554,6 @@ impl TableView {
             Loadable::Ready(schema) => Some(schema),
             _ => None,
         };
-        let schema_columns = schema.map(|s| s.columns.as_slice()).unwrap_or(&[]);
         let mono = mono_font(cx);
         let weak_self = cx.entity().downgrade();
         range
@@ -2662,7 +2730,7 @@ impl TableView {
                 let r = display_index - draft_count;
                 let row = page.result.rows.get(r)?;
                 let pk = (!self.staged.edits.is_empty() || !self.staged.deletes.is_empty())
-                    .then(|| row_pk(schema_columns, columns, row))
+                    .then(|| self.row_identity_for(r))
                     .flatten();
                 let is_deleted = pk.as_ref().is_some_and(|pk| self.staged.is_deleted(pk));
                 let shown_row = self.row_values(r)?;
@@ -3201,7 +3269,9 @@ impl TableView {
         let p = palette(cx);
         let deletes = self.staged.delete_count();
         let total = self.staged.len();
-        let sql_lines = self.staged.preview_sql(self.engine, &self.object);
+        let sql_lines =
+            self.staged
+                .preview_sql_with_limit(self.engine, &self.object, self.uses_limit_one());
         let title = format!(
             "Commit {deletes} {}?",
             if deletes == 1 { "delete" } else { "deletes" }
@@ -3406,7 +3476,7 @@ impl TableView {
                 .text_size(px(data_grid::MONO_SIZE))
                 .children(
                     self.staged
-                        .preview_sql(self.engine, &self.object)
+                        .preview_sql_with_limit(self.engine, &self.object, self.uses_limit_one())
                         .into_iter()
                         .map(|line| div().whitespace_nowrap().child(line)),
                 )
@@ -3741,18 +3811,29 @@ fn loaded_cell_edit_block_reason(
     is_deleted: bool,
     enriched: &ColumnInfo,
     schema_columns: &[ColumnInfo],
+    identity_mode: Option<&RowIdentityMode>,
 ) -> Option<&'static str> {
     if let Some(reason) = edit_blocked {
         return Some(reason);
     }
     if !pk_present {
-        return Some("Row primary key is missing");
+        return Some("Row identity is missing");
     }
     if is_deleted {
         return Some("Restore row before editing");
     }
-    if enriched.is_primary_key || !column_editable(schema_columns, &enriched.name) {
-        return Some("Primary key columns are read-only");
+    let key_locked = match identity_mode {
+        Some(mode) => !column_editable_for_mode(schema_columns, mode, &enriched.name),
+        None => enriched.is_primary_key || !column_editable(schema_columns, &enriched.name),
+    };
+    if key_locked {
+        return Some(
+            if matches!(identity_mode, Some(RowIdentityMode::UniqueIndex { .. })) {
+                "Unique key columns are read-only"
+            } else {
+                "Primary key columns are read-only"
+            },
+        );
     }
     if enriched.is_generated {
         return Some("Generated columns are read-only");
@@ -3863,14 +3944,17 @@ mod tests {
 
     #[test]
     fn loaded_cell_edit_block_reason_rejects_missing_row_pk() {
+        use manta_app::grid::RowIdentityMode;
+
         let id = col("id", true, false);
         let note = col("note", false, false);
         let total = col("total", false, true);
         let schema = vec![id.clone(), note.clone(), total.clone()];
+        let pk_mode = RowIdentityMode::PrimaryKey(vec!["id".into()]);
 
         assert_eq!(
-            loaded_cell_edit_block_reason(None, false, false, &note, &schema),
-            Some("Row primary key is missing")
+            loaded_cell_edit_block_reason(None, false, false, &note, &schema, Some(&pk_mode)),
+            Some("Row identity is missing")
         );
         assert_eq!(
             loaded_cell_edit_block_reason(
@@ -3878,24 +3962,66 @@ mod tests {
                 false,
                 false,
                 &note,
-                &schema
+                &schema,
+                Some(&pk_mode),
             ),
             Some("The connection is read-only")
         );
         assert_eq!(
-            loaded_cell_edit_block_reason(None, true, true, &note, &schema),
+            loaded_cell_edit_block_reason(None, true, true, &note, &schema, Some(&pk_mode)),
             Some("Restore row before editing")
         );
         assert_eq!(
-            loaded_cell_edit_block_reason(None, true, false, &id, &schema),
+            loaded_cell_edit_block_reason(None, true, false, &id, &schema, Some(&pk_mode)),
             Some("Primary key columns are read-only")
         );
         assert_eq!(
-            loaded_cell_edit_block_reason(None, true, false, &total, &schema),
+            loaded_cell_edit_block_reason(None, true, false, &total, &schema, Some(&pk_mode)),
             Some("Generated columns are read-only")
         );
         assert_eq!(
-            loaded_cell_edit_block_reason(None, true, false, &note, &schema),
+            loaded_cell_edit_block_reason(None, true, false, &note, &schema, Some(&pk_mode)),
+            None
+        );
+
+        // UniqueIndex locks unique key column; SqliteRowId allows all non-generated columns.
+        let slug = col("slug", false, false);
+        let keyless_schema = vec![slug.clone(), note.clone()];
+        let uniq_mode = RowIdentityMode::UniqueIndex {
+            name: "idx_slug".into(),
+            columns: vec!["slug".into()],
+        };
+        assert_eq!(
+            loaded_cell_edit_block_reason(
+                None,
+                true,
+                false,
+                &slug,
+                &keyless_schema,
+                Some(&uniq_mode)
+            ),
+            Some("Unique key columns are read-only")
+        );
+        assert_eq!(
+            loaded_cell_edit_block_reason(
+                None,
+                true,
+                false,
+                &note,
+                &keyless_schema,
+                Some(&uniq_mode)
+            ),
+            None
+        );
+        assert_eq!(
+            loaded_cell_edit_block_reason(
+                None,
+                true,
+                false,
+                &slug,
+                &keyless_schema,
+                Some(&RowIdentityMode::SqliteRowId)
+            ),
             None
         );
     }

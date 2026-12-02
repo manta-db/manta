@@ -4,7 +4,10 @@
 use std::ops::Range;
 
 use manta_core::connection::{AccessMode, EngineKind};
-use manta_core::driver::{ColumnInfo, ObjectSchema, SortDirection, SortSpec, Value};
+use manta_core::driver::{
+    ColumnInfo, ObjectSchema, PG_CTID_COL, QueryResult, SQLITE_ROWID_COL, SortDirection, SortSpec,
+    Value,
+};
 use manta_core::policy::{ExecutionIntent, check_execution};
 use manta_drivers::sql_util::{quote_ident, quote_qualified};
 
@@ -105,6 +108,189 @@ fn thousands(n: u64) -> String {
         out.push(c);
     }
     out
+}
+
+/// How rows in an editable base table are addressed by `UPDATE` / `DELETE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowIdentityMode {
+    /// Declared `PRIMARY KEY` columns.
+    PrimaryKey(Vec<String>),
+    /// A `UNIQUE` index whose columns are all `NOT NULL`.
+    UniqueIndex { name: String, columns: Vec<String> },
+    /// SQLite hidden `_rowid_` column.
+    SqliteRowId,
+    /// PostgreSQL hidden `ctid` physical tuple identifier.
+    PostgresCtid,
+    /// MySQL / MariaDB fallback: match all visible columns with `LIMIT 1`.
+    AllColumnsLimitOne,
+}
+
+/// Resolves the safest row-identity strategy for `object` on `engine`, or `None` when
+/// the object cannot be edited (views or tables with no columns).
+pub fn row_identity_mode(engine: EngineKind, object: &ObjectSchema) -> Option<RowIdentityMode> {
+    if object.kind.contains("view") || object.columns.is_empty() {
+        return None;
+    }
+    let pk_cols: Vec<String> = object
+        .columns
+        .iter()
+        .filter(|c| c.is_primary_key)
+        .map(|c| c.name.clone())
+        .collect();
+    if !pk_cols.is_empty() {
+        return Some(RowIdentityMode::PrimaryKey(pk_cols));
+    }
+    for idx in &object.indexes {
+        if !idx.is_unique || idx.columns.is_empty() {
+            continue;
+        }
+        let mut resolved = Vec::with_capacity(idx.columns.len());
+        let mut all_not_null = true;
+        for col_name in &idx.columns {
+            let found = object.columns.iter().find(|c| {
+                c.name == *col_name
+                    || (engine != EngineKind::Postgres && c.name.eq_ignore_ascii_case(col_name))
+            });
+            match found {
+                Some(c) if !c.nullable => resolved.push(c.name.clone()),
+                _ => {
+                    all_not_null = false;
+                    break;
+                }
+            }
+        }
+        if all_not_null && !resolved.is_empty() {
+            return Some(RowIdentityMode::UniqueIndex {
+                name: idx.name.clone(),
+                columns: resolved,
+            });
+        }
+    }
+    match engine {
+        EngineKind::Sqlite => Some(RowIdentityMode::SqliteRowId),
+        EngineKind::Postgres => Some(RowIdentityMode::PostgresCtid),
+        EngineKind::MySql | EngineKind::MariaDb => Some(RowIdentityMode::AllColumnsLimitOne),
+        _ => None,
+    }
+}
+
+/// Why the object's cells cannot be edited on `engine`, or `None` when they can.
+///
+/// Supports keyless base tables via [`row_identity_mode`] (`UNIQUE NOT NULL` index,
+/// SQLite `_rowid_`, PostgreSQL `ctid`, or MySQL/MariaDB all-column `LIMIT 1`).
+pub fn edit_block_reason_for(
+    engine: EngineKind,
+    object: &ObjectSchema,
+    access: AccessMode,
+) -> Option<&'static str> {
+    if object.kind.contains("view") {
+        Some("Views are read-only")
+    } else if access == AccessMode::ReadOnly {
+        Some("The connection is read-only")
+    } else if row_identity_mode(engine, object).is_none() {
+        Some("Table has no editable row identity")
+    } else {
+        None
+    }
+}
+
+/// Columns locked from inline editing under `mode` (PK or `UNIQUE NOT NULL` index columns).
+pub fn key_columns(mode: &RowIdentityMode) -> &[String] {
+    match mode {
+        RowIdentityMode::PrimaryKey(cols) | RowIdentityMode::UniqueIndex { columns: cols, .. } => {
+            cols
+        }
+        RowIdentityMode::SqliteRowId
+        | RowIdentityMode::PostgresCtid
+        | RowIdentityMode::AllColumnsLimitOne => &[],
+    }
+}
+
+/// Whether `column` may be edited inline under `mode`.
+pub fn column_editable_for_mode(
+    schema_columns: &[ColumnInfo],
+    mode: &RowIdentityMode,
+    column: &str,
+) -> bool {
+    let locked = key_columns(mode);
+    schema_columns.iter().any(|c| c.name == column) && !locked.iter().any(|k| k == column)
+}
+
+/// Builds the row-identity predicate for `row_idx` in `page` under `mode`.
+pub fn row_identity_key(
+    mode: &RowIdentityMode,
+    page: &QueryResult,
+    row_idx: usize,
+) -> Option<Vec<(String, Value)>> {
+    let row = page.rows.get(row_idx)?;
+    match mode {
+        RowIdentityMode::PrimaryKey(cols) | RowIdentityMode::UniqueIndex { columns: cols, .. } => {
+            cols.iter()
+                .map(|key| {
+                    let ix = page.columns.iter().position(|c| c.name == *key)?;
+                    Some((key.clone(), row.get(ix)?.clone()))
+                })
+                .collect()
+        }
+        RowIdentityMode::SqliteRowId => {
+            let id = page.row_ids.get(row_idx)?;
+            (!matches!(id, Value::Null)).then(|| vec![(SQLITE_ROWID_COL.to_string(), id.clone())])
+        }
+        RowIdentityMode::PostgresCtid => {
+            let id = page.row_ids.get(row_idx)?;
+            (!matches!(id, Value::Null)).then(|| vec![(PG_CTID_COL.to_string(), id.clone())])
+        }
+        RowIdentityMode::AllColumnsLimitOne => {
+            if page.columns.is_empty() || row.len() < page.columns.len() {
+                return None;
+            }
+            Some(
+                page.columns
+                    .iter()
+                    .zip(row.iter())
+                    .map(|(c, v)| (c.name.clone(), v.clone()))
+                    .collect(),
+            )
+        }
+    }
+}
+
+/// Subtle toolbar hint shown when editing a table without a declared primary key.
+pub fn row_identity_notice(mode: &RowIdentityMode) -> Option<String> {
+    match mode {
+        RowIdentityMode::PrimaryKey(_) => None,
+        RowIdentityMode::UniqueIndex { name, .. } => {
+            Some(format!("No PK · using unique index {name}"))
+        }
+        RowIdentityMode::SqliteRowId => Some("No PK · using rowid".into()),
+        RowIdentityMode::PostgresCtid => Some("No PK · using ctid".into()),
+        RowIdentityMode::AllColumnsLimitOne => {
+            Some("No PK · matching all columns (LIMIT 1)".into())
+        }
+    }
+}
+
+/// Explanatory tooltip for [`row_identity_notice`].
+pub fn row_identity_tooltip(mode: &RowIdentityMode) -> Option<String> {
+    match mode {
+        RowIdentityMode::PrimaryKey(_) => None,
+        RowIdentityMode::UniqueIndex { name, columns } => Some(format!(
+            "No primary key: edits and deletes target rows via UNIQUE NOT NULL index {name} ({}).",
+            columns.join(", ")
+        )),
+        RowIdentityMode::SqliteRowId => Some(
+            "No primary key: edits and deletes target rows via SQLite's hidden _rowid_ column."
+                .into(),
+        ),
+        RowIdentityMode::PostgresCtid => Some(
+            "No primary key: edits and deletes target rows via PostgreSQL's physical ctid (refreshed after each commit)."
+                .into(),
+        ),
+        RowIdentityMode::AllColumnsLimitOne => Some(
+            "No primary key: edits and deletes match all visible column values with LIMIT 1."
+                .into(),
+        ),
+    }
 }
 
 /// Why the object's cells cannot be edited, or `None` when they can.
@@ -609,5 +795,169 @@ mod tests {
         assert_eq!(gutter_row_at_y(12., -100., 28., 10), Some(4));
         // Below last row -> None.
         assert_eq!(gutter_row_at_y(300., 0., 28., 10), None);
+    }
+
+    #[test]
+    fn row_identity_mode_follows_three_tier_priority() {
+        use manta_core::driver::IndexInfo;
+        let col = |name: &str, pk: bool, nullable: bool| ColumnInfo {
+            name: name.into(),
+            data_type: "text".into(),
+            nullable,
+            is_primary_key: pk,
+            default_value: None,
+            is_auto_generated: false,
+            origin: None,
+            is_generated: false,
+            on_update_expr: None,
+            enum_values: Vec::new(),
+        };
+        let table = |cols: Vec<ColumnInfo>, indexes: Vec<IndexInfo>| ObjectSchema {
+            name: "notes".into(),
+            schema: None,
+            kind: "table".into(),
+            columns: cols,
+            indexes,
+            foreign_keys: vec![],
+        };
+
+        // Tier 1: declared PK wins over unique index.
+        let with_pk = table(
+            vec![col("id", true, false), col("slug", false, false)],
+            vec![IndexInfo {
+                name: "idx_slug".into(),
+                columns: vec!["slug".into()],
+                is_unique: true,
+                is_primary: false,
+                constraint_name: None,
+                is_immutable: false,
+            }],
+        );
+        assert_eq!(
+            row_identity_mode(EngineKind::Postgres, &with_pk),
+            Some(RowIdentityMode::PrimaryKey(vec!["id".into()]))
+        );
+
+        // Tier 2: UNIQUE NOT NULL index wins over engine fallback; nullable unique index is skipped.
+        let with_unique = table(
+            vec![col("email", false, true), col("slug", false, false)],
+            vec![
+                IndexInfo {
+                    name: "idx_email".into(),
+                    columns: vec!["email".into()],
+                    is_unique: true,
+                    is_primary: false,
+                    constraint_name: None,
+                    is_immutable: false,
+                },
+                IndexInfo {
+                    name: "idx_slug".into(),
+                    columns: vec!["slug".into()],
+                    is_unique: true,
+                    is_primary: false,
+                    constraint_name: None,
+                    is_immutable: false,
+                },
+            ],
+        );
+        let mode = row_identity_mode(EngineKind::Sqlite, &with_unique).unwrap();
+        assert_eq!(
+            mode,
+            RowIdentityMode::UniqueIndex {
+                name: "idx_slug".into(),
+                columns: vec!["slug".into()],
+            }
+        );
+        assert!(!column_editable_for_mode(&with_unique.columns, &mode, "slug"));
+        assert!(column_editable_for_mode(&with_unique.columns, &mode, "email"));
+
+        // Tier 3: engine-specific fallback when no PK and no UNIQUE NOT NULL index.
+        let keyless = table(vec![col("title", false, true), col("body", false, true)], vec![]);
+        assert_eq!(
+            row_identity_mode(EngineKind::Sqlite, &keyless),
+            Some(RowIdentityMode::SqliteRowId)
+        );
+        assert_eq!(
+            row_identity_mode(EngineKind::Postgres, &keyless),
+            Some(RowIdentityMode::PostgresCtid)
+        );
+        assert_eq!(
+            row_identity_mode(EngineKind::MySql, &keyless),
+            Some(RowIdentityMode::AllColumnsLimitOne)
+        );
+        assert_eq!(
+            row_identity_mode(EngineKind::MariaDb, &keyless),
+            Some(RowIdentityMode::AllColumnsLimitOne)
+        );
+        assert!(column_editable_for_mode(
+            &keyless.columns,
+            &RowIdentityMode::SqliteRowId,
+            "title"
+        ));
+        assert_eq!(
+            edit_block_reason_for(EngineKind::Sqlite, &keyless, AccessMode::AutoApprove),
+            None
+        );
+        assert!(
+            edit_block_reason_for(EngineKind::Sqlite, &keyless, AccessMode::ReadOnly).is_some()
+        );
+
+        // Views are always None / blocked.
+        let view = ObjectSchema {
+            kind: "view".into(),
+            ..keyless.clone()
+        };
+        assert_eq!(row_identity_mode(EngineKind::Sqlite, &view), None);
+        assert!(edit_block_reason_for(EngineKind::Sqlite, &view, AccessMode::AutoApprove).is_some());
+    }
+
+    #[test]
+    fn row_identity_key_extracts_rowid_ctid_and_all_columns() {
+        let col = |name: &str| ColumnInfo {
+            name: name.into(),
+            data_type: "text".into(),
+            nullable: true,
+            is_primary_key: false,
+            default_value: None,
+            is_auto_generated: false,
+            origin: None,
+            is_generated: false,
+            on_update_expr: None,
+            enum_values: Vec::new(),
+        };
+        let page = QueryResult {
+            columns: vec![col("title"), col("body")],
+            rows: vec![vec![Value::Text("a".into()), Value::Null]],
+            row_ids: vec![Value::Int(7)],
+            ..Default::default()
+        };
+        assert_eq!(
+            row_identity_key(&RowIdentityMode::SqliteRowId, &page, 0),
+            Some(vec![(SQLITE_ROWID_COL.into(), Value::Int(7))])
+        );
+        assert_eq!(
+            row_identity_key(&RowIdentityMode::AllColumnsLimitOne, &page, 0),
+            Some(vec![
+                ("title".into(), Value::Text("a".into())),
+                ("body".into(), Value::Null),
+            ])
+        );
+        let pg_page = QueryResult {
+            row_ids: vec![Value::Text("(0,2)".into())],
+            ..page.clone()
+        };
+        assert_eq!(
+            row_identity_key(&RowIdentityMode::PostgresCtid, &pg_page, 0),
+            Some(vec![(PG_CTID_COL.into(), Value::Text("(0,2)".into()))])
+        );
+        // Empty row_ids (e.g. SQLite WITHOUT ROWID table) returns None.
+        let no_rowid_page = QueryResult {
+            row_ids: vec![],
+            ..page
+        };
+        assert_eq!(
+            row_identity_key(&RowIdentityMode::SqliteRowId, &no_rowid_page, 0),
+            None
+        );
     }
 }

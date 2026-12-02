@@ -548,6 +548,7 @@ impl QueryView {
             offset: 0,
             sort: None,
             filter: Some(target.filter),
+            include_row_id: false,
         };
         let job = self.runtime.spawn(async move {
             let driver = manager.driver(&conn).await?;

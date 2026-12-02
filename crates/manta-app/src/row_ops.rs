@@ -4,8 +4,13 @@
 use std::collections::BTreeSet;
 
 use manta_core::connection::EngineKind;
-use manta_core::driver::{ColumnInfo, ObjectSchema, RowDelete, RowInsert, RowMutation, Value};
-use manta_drivers::sql_util::{build_delete_sql_in, build_edit_sql_in, build_insert_sql_in};
+use manta_core::driver::{
+    CellEdit, ColumnInfo, ObjectSchema, RowDelete, RowInsert, RowMutation, Value,
+};
+use manta_drivers::sql_util::{
+    build_delete_sql_in, build_edit_sql_in, build_insert_sql_in, delete_bind_values,
+    edit_bind_values,
+};
 
 use crate::export::value_text::sql_literal;
 use crate::grid::split_object_ref;
@@ -198,18 +203,42 @@ impl StagedChanges {
         parts.join(" · ")
     }
 
-    /// Ordered `Delete`s → `Update`s (excluding deleted PKs) → `Insert`s.
+    /// Ordered `Delete`s → coalesced `Update`s (excluding deleted keys) → `Insert`s.
     pub fn mutations(&self) -> Vec<RowMutation> {
+        self.mutations_with_limit(false)
+    }
+
+    /// Like [`Self::mutations`], coalescing multiple staged cell edits targeting the same
+    /// row into a single multi-column `UPDATE` and tagging `UPDATE`/`DELETE` with
+    /// `limit_one` when matching all columns on MySQL/MariaDB.
+    pub fn mutations_with_limit(&self, limit_one: bool) -> Vec<RowMutation> {
         let mut out = Vec::with_capacity(self.len());
         for pk in &self.deletes {
             out.push(RowMutation::Delete(RowDelete {
                 primary_key: pk.clone(),
+                limit_one,
             }));
         }
+        let mut coalesced: Vec<CellEdit> = Vec::new();
         for edit in self.edits.as_slice() {
-            if !self.is_deleted(&edit.primary_key) {
-                out.push(RowMutation::Update(edit.clone()));
+            if self.is_deleted(&edit.primary_key) {
+                continue;
             }
+            if let Some(existing) = coalesced
+                .iter_mut()
+                .find(|c| c.primary_key == edit.primary_key)
+            {
+                existing
+                    .extra_sets
+                    .push((edit.column.clone(), edit.new_value.clone()));
+            } else {
+                let mut cloned = edit.clone();
+                cloned.limit_one = limit_one;
+                coalesced.push(cloned);
+            }
+        }
+        for edit in coalesced {
+            out.push(RowMutation::Update(edit));
         }
         for draft in &self.inserts {
             out.push(RowMutation::Insert(RowInsert {
@@ -221,24 +250,34 @@ impl StagedChanges {
 
     /// Parameterised SQL preview lines matching [`Self::mutations`] order. Display only.
     pub fn preview_sql(&self, engine: EngineKind, table: &str) -> Vec<String> {
+        self.preview_sql_with_limit(engine, table, false)
+    }
+
+    /// Like [`Self::preview_sql`], forwarding `limit_one` to [`Self::mutations_with_limit`].
+    pub fn preview_sql_with_limit(
+        &self,
+        engine: EngineKind,
+        table: &str,
+        limit_one: bool,
+    ) -> Vec<String> {
         let (schema, name) = split_object_ref(engine, table);
-        self.mutations()
+        self.mutations_with_limit(limit_one)
             .into_iter()
             .map(|mutation| match mutation {
                 RowMutation::Delete(delete) => {
-                    let params: Vec<String> = delete
-                        .primary_key
-                        .iter()
-                        .map(|(_, v)| preview_param(engine, v))
+                    let params: Vec<String> = delete_bind_values(&delete)
+                        .into_iter()
+                        .map(|v| preview_param(engine, v))
                         .collect();
                     match build_delete_sql_in(engine, schema, name, &delete) {
+                        Ok(sql) if params.is_empty() => format!("{sql};").replace('\n', "\\n"),
                         Ok(sql) => format!("{sql}; -- {}", params.join(", ")).replace('\n', "\\n"),
                         Err(err) => format!("-- {err}"),
                     }
                 }
                 RowMutation::Update(edit) => {
-                    let params: Vec<String> = std::iter::once(&edit.new_value)
-                        .chain(edit.primary_key.iter().map(|(_, v)| v))
+                    let params: Vec<String> = edit_bind_values(&edit)
+                        .into_iter()
                         .map(|v| preview_param(engine, v))
                         .collect();
                     match build_edit_sql_in(engine, schema, name, &edit) {
@@ -617,6 +656,7 @@ mod tests {
             s.mutations(),
             vec![RowMutation::Delete(RowDelete {
                 primary_key: pk1.clone(),
+                limit_one: false,
             })]
         );
 
@@ -630,6 +670,8 @@ mod tests {
                 primary_key: pk1,
                 column: "name".into(),
                 new_value: Value::Text("Edited".into()),
+                extra_sets: vec![],
+                limit_one: false,
             })]
         );
     }
@@ -653,11 +695,14 @@ mod tests {
             vec![
                 RowMutation::Delete(RowDelete {
                     primary_key: vec![("id".into(), Value::Int(2))],
+                    limit_one: false,
                 }),
                 RowMutation::Update(CellEdit {
                     primary_key: vec![("id".into(), Value::Int(1))],
                     column: "name".into(),
                     new_value: Value::Text("Upd".into()),
+                    extra_sets: vec![],
+                    limit_one: false,
                 }),
                 RowMutation::Insert(RowInsert {
                     values: vec![("name".into(), Value::Text("New".into()))],
@@ -770,5 +815,52 @@ mod tests {
 
         sel.clear();
         assert!(sel.is_empty());
+    }
+
+    #[test]
+    fn mutations_coalesce_same_row_edits_and_render_keyless_preview() {
+        use manta_core::driver::PG_CTID_COL;
+
+        let mut pg = StagedChanges::default();
+        let ctid = vec![(PG_CTID_COL.into(), Value::Text("(0,1)".into()))];
+        pg.edits
+            .stage(ctid.clone(), "title", Value::Text("New".into()));
+        pg.edits.stage(ctid.clone(), "body", Value::Null);
+        let muts = pg.mutations_with_limit(false);
+        assert_eq!(muts.len(), 1);
+        assert_eq!(
+            muts[0],
+            RowMutation::Update(CellEdit {
+                primary_key: ctid,
+                column: "title".into(),
+                new_value: Value::Text("New".into()),
+                extra_sets: vec![("body".into(), Value::Null)],
+                limit_one: false,
+            })
+        );
+        let pg_sql = pg.preview_sql_with_limit(EngineKind::Postgres, "public.notes", false);
+        assert_eq!(
+            pg_sql,
+            vec![
+                r#"UPDATE "public"."notes" SET "title" = $1, "body" = $2 WHERE ctid = $3::tid; -- 'New', NULL, '(0,1)'"#
+            ]
+        );
+
+        let mut my = StagedChanges::default();
+        let all_cols = vec![
+            ("title".into(), Value::Text("Old".into())),
+            ("body".into(), Value::Null),
+        ];
+        my.edits
+            .stage(all_cols.clone(), "title", Value::Text("Updated".into()));
+        my.edits
+            .stage(all_cols, "body", Value::Text("Filled".into()));
+        let my_sql = my.preview_sql_with_limit(EngineKind::MySql, "notes", true);
+        assert_eq!(
+            my_sql,
+            vec![
+                "UPDATE `notes` SET `title` = ?, `body` = ? WHERE `title` = ? AND `body` IS NULL LIMIT 1; -- 'Updated', 'Filled', 'Old'"
+            ]
+        );
     }
 }

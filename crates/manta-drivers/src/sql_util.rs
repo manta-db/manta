@@ -1,7 +1,10 @@
 //! Engine-aware SQL identifier quoting and statement builders.
 
 use manta_core::connection::EngineKind;
-use manta_core::driver::{CellEdit, PageRequest, RowDelete, RowInsert, SortDirection, SortSpec};
+use manta_core::driver::{
+    CellEdit, PG_CTID_COL, PageRequest, QueryResult, RowDelete, RowInsert, SQLITE_ROWID_COL,
+    SortDirection, SortSpec, Value,
+};
 use manta_core::{MantaError, Result};
 
 /// Quotes an identifier for `engine`, doubling embedded quote characters.
@@ -34,12 +37,13 @@ pub fn build_page_sql_in(
     schema: Option<&str>,
     req: &PageRequest,
 ) -> (String, String) {
-    let sql = build_select_sql_in(
+    let sql = build_select_sql_with_projection(
         engine,
         schema,
         &req.object,
         req.filter.as_deref(),
         req.sort.as_ref(),
+        req.include_row_id,
     );
     let count = format!(
         "SELECT COUNT(*) {}",
@@ -61,7 +65,30 @@ pub fn build_select_sql_in(
     filter: Option<&str>,
     sort: Option<&SortSpec>,
 ) -> String {
-    let mut sql = format!("SELECT * {}", from_clause(engine, schema, object, filter));
+    build_select_sql_with_projection(engine, schema, object, filter, sort, false)
+}
+
+fn build_select_sql_with_projection(
+    engine: EngineKind,
+    schema: Option<&str>,
+    object: &str,
+    filter: Option<&str>,
+    sort: Option<&SortSpec>,
+    include_row_id: bool,
+) -> String {
+    let projection = if include_row_id {
+        match engine {
+            EngineKind::Sqlite => format!(r#"_rowid_ AS "{SQLITE_ROWID_COL}", *"#),
+            EngineKind::Postgres => format!(r#"ctid::text AS "{PG_CTID_COL}", *"#),
+            _ => "*".to_string(),
+        }
+    } else {
+        "*".to_string()
+    };
+    let mut sql = format!(
+        "SELECT {projection} {}",
+        from_clause(engine, schema, object, filter)
+    );
     if let Some(sort) = sort {
         let dir = match sort.direction {
             SortDirection::Asc => "ASC",
@@ -88,12 +115,80 @@ fn from_clause(
     from
 }
 
-/// Builds a parameterised `UPDATE` for one cell edit.
+/// Returns the values to bind, in exact placeholder order, for [`build_edit_sql_in`].
 ///
-/// Parameters, in order: the new value, then each primary-key value.
+/// `SET` values are always bound (even when `Value::Null`); `WHERE` predicates with
+/// `Value::Null` emit `IS NULL` and are omitted from the bind list.
+pub fn edit_bind_values(edit: &CellEdit) -> Vec<&Value> {
+    std::iter::once(&edit.new_value)
+        .chain(edit.extra_sets.iter().map(|(_, v)| v))
+        .chain(
+            edit.primary_key
+                .iter()
+                .filter_map(|(_, v)| (!matches!(v, Value::Null)).then_some(v)),
+        )
+        .collect()
+}
+
+/// Returns the values to bind, in exact placeholder order, for [`build_delete_sql_in`].
 ///
-/// Fails with `QueryRejected` when the edit has no primary key: the statement would
-/// otherwise have no predicate and update every row.
+/// `WHERE` predicates with `Value::Null` emit `IS NULL` and are omitted from the bind list.
+pub fn delete_bind_values(delete: &RowDelete) -> Vec<&Value> {
+    delete
+        .primary_key
+        .iter()
+        .filter_map(|(_, v)| (!matches!(v, Value::Null)).then_some(v))
+        .collect()
+}
+
+fn build_where_clauses(
+    engine: EngineKind,
+    predicate: &[(String, Value)],
+    start_param: usize,
+) -> Vec<String> {
+    let mut param = start_param;
+    let mut out = Vec::with_capacity(predicate.len());
+    for (col, val) in predicate {
+        if engine == EngineKind::Sqlite && col == SQLITE_ROWID_COL {
+            if matches!(val, Value::Null) {
+                out.push("_rowid_ IS NULL".to_string());
+            } else {
+                param += 1;
+                out.push("_rowid_ = ?".to_string());
+            }
+            continue;
+        }
+        if engine == EngineKind::Postgres && col == PG_CTID_COL {
+            if matches!(val, Value::Null) {
+                out.push("ctid IS NULL".to_string());
+            } else {
+                let p = param;
+                param += 1;
+                out.push(format!("ctid = ${p}::tid"));
+            }
+            continue;
+        }
+        if matches!(val, Value::Null) {
+            out.push(format!("{} IS NULL", quote_ident(engine, col)));
+        } else {
+            let p = param;
+            param += 1;
+            let ph = match engine {
+                EngineKind::Postgres => format!("${p}"),
+                _ => "?".to_string(),
+            };
+            out.push(format!("{} = {ph}", quote_ident(engine, col)));
+        }
+    }
+    out
+}
+
+/// Builds a parameterised `UPDATE` for one cell edit (plus any coalesced `extra_sets`).
+///
+/// Parameters, in order: [`edit_bind_values`].
+///
+/// Fails with `QueryRejected` when the edit has no row-identity predicate: the statement
+/// would otherwise have no `WHERE` clause and update every row.
 pub fn build_edit_sql(engine: EngineKind, table: &str, edit: &CellEdit) -> Result<String> {
     build_edit_sql_in(engine, None, table, edit)
 }
@@ -114,17 +209,30 @@ pub fn build_edit_sql_in(
         EngineKind::Postgres => format!("${n}"),
         _ => "?".to_string(),
     };
-    let wheres: Vec<String> = edit
-        .primary_key
-        .iter()
-        .enumerate()
-        .map(|(i, (col, _))| format!("{} = {}", quote_ident(engine, col), placeholder(i + 2)))
-        .collect();
-    Ok(format!(
-        "UPDATE {} SET {} = {} WHERE {}",
-        quote_qualified(engine, schema, table),
+    let mut sets = Vec::with_capacity(1 + edit.extra_sets.len());
+    sets.push(format!(
+        "{} = {}",
         quote_ident(engine, &edit.column),
-        placeholder(1),
+        placeholder(1)
+    ));
+    for (idx, (col, _)) in edit.extra_sets.iter().enumerate() {
+        sets.push(format!(
+            "{} = {}",
+            quote_ident(engine, col),
+            placeholder(idx + 2)
+        ));
+    }
+    let next_param = 2 + edit.extra_sets.len();
+    let wheres = build_where_clauses(engine, &edit.primary_key, next_param);
+    let limit = if edit.limit_one && matches!(engine, EngineKind::MySql | EngineKind::MariaDb) {
+        " LIMIT 1"
+    } else {
+        ""
+    };
+    Ok(format!(
+        "UPDATE {} SET {} WHERE {}{limit}",
+        quote_qualified(engine, schema, table),
+        sets.join(", "),
         wheres.join(" AND ")
     ))
 }
@@ -166,7 +274,7 @@ pub fn build_insert_sql_in(
 
 /// Builds a parameterised `DELETE` for one row, qualified by `schema` when given.
 ///
-/// Parameters, in order: each primary-key value. Fails with `QueryRejected` when
+/// Parameters, in order: [`delete_bind_values`]. Fails with `QueryRejected` when
 /// `delete.primary_key` is empty.
 pub fn build_delete_sql_in(
     engine: EngineKind,
@@ -179,20 +287,14 @@ pub fn build_delete_sql_in(
             "row delete without a primary key would delete every row".into(),
         ));
     }
-    let wheres: Vec<String> = delete
-        .primary_key
-        .iter()
-        .enumerate()
-        .map(|(i, (col, _))| {
-            let ph = match engine {
-                EngineKind::Postgres => format!("${}", i + 1),
-                _ => "?".to_string(),
-            };
-            format!("{} = {ph}", quote_ident(engine, col))
-        })
-        .collect();
+    let wheres = build_where_clauses(engine, &delete.primary_key, 1);
+    let limit = if delete.limit_one && matches!(engine, EngineKind::MySql | EngineKind::MariaDb) {
+        " LIMIT 1"
+    } else {
+        ""
+    };
     Ok(format!(
-        "DELETE FROM {} WHERE {}",
+        "DELETE FROM {} WHERE {}{limit}",
         quote_qualified(engine, schema, table),
         wheres.join(" AND ")
     ))
@@ -263,6 +365,21 @@ pub fn build_batch_insert_sql_in(
     Ok(sql)
 }
 
+/// Strips a synthetic leading row-identity column (`__manta_rowid__` / `__manta_ctid__`)
+/// out of `page.columns` / `page.rows` and stores its values in `page.row_ids`.
+pub(crate) fn strip_hidden_row_id(page: &mut QueryResult, hidden_col: &str) {
+    if page.columns.first().is_some_and(|c| c.name == hidden_col) {
+        page.columns.remove(0);
+        let mut ids = Vec::with_capacity(page.rows.len());
+        for row in &mut page.rows {
+            if !row.is_empty() {
+                ids.push(row.remove(0));
+            }
+        }
+        page.row_ids = ids;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,5 +410,138 @@ mod tests {
         assert_eq!(batch_row_cap(EngineKind::Postgres, 200, 500), 300);
         assert_eq!(batch_row_cap(EngineKind::Sqlite, 5, 500), 500);
         assert_eq!(batch_row_cap(EngineKind::Sqlite, 50_000, 500), 1);
+    }
+
+    #[test]
+    fn build_page_sql_projects_hidden_row_id_only_on_sqlite_and_postgres() {
+        let req = PageRequest {
+            object: "notes".into(),
+            limit: 50,
+            offset: 0,
+            filter: None,
+            sort: None,
+            include_row_id: true,
+        };
+        let (sq, _) = build_page_sql_in(EngineKind::Sqlite, None, &req);
+        assert_eq!(
+            sq,
+            r#"SELECT _rowid_ AS "__manta_rowid__", * FROM "notes" LIMIT 50 OFFSET 0"#
+        );
+        let (pg, _) = build_page_sql_in(EngineKind::Postgres, Some("public"), &req);
+        assert_eq!(
+            pg,
+            r#"SELECT ctid::text AS "__manta_ctid__", * FROM "public"."notes" LIMIT 50 OFFSET 0"#
+        );
+        let (my, _) = build_page_sql_in(EngineKind::MySql, Some("shop"), &req);
+        assert_eq!(my, "SELECT * FROM `shop`.`notes` LIMIT 50 OFFSET 0");
+    }
+
+    #[test]
+    fn build_edit_sql_handles_extra_sets_rowid_ctid_nulls_and_limit_one() {
+        // Postgres ctid with coalesced multi-column update.
+        let pg_edit = CellEdit {
+            primary_key: vec![(PG_CTID_COL.into(), Value::Text("(0,3)".into()))],
+            column: "title".into(),
+            new_value: Value::Text("a".into()),
+            extra_sets: vec![("body".into(), Value::Null)],
+            limit_one: false,
+        };
+        assert_eq!(
+            build_edit_sql_in(EngineKind::Postgres, Some("public"), "notes", &pg_edit).unwrap(),
+            r#"UPDATE "public"."notes" SET "title" = $1, "body" = $2 WHERE ctid = $3::tid"#
+        );
+        assert_eq!(
+            edit_bind_values(&pg_edit),
+            vec![
+                &Value::Text("a".into()),
+                &Value::Null,
+                &Value::Text("(0,3)".into()),
+            ]
+        );
+
+        // SQLite _rowid_.
+        let sq_edit = CellEdit {
+            primary_key: vec![(SQLITE_ROWID_COL.into(), Value::Int(42))],
+            column: "title".into(),
+            new_value: Value::Text("b".into()),
+            extra_sets: vec![],
+            limit_one: true, // ignored on SQLite
+        };
+        assert_eq!(
+            build_edit_sql_in(EngineKind::Sqlite, None, "notes", &sq_edit).unwrap(),
+            r#"UPDATE "notes" SET "title" = ? WHERE _rowid_ = ?"#
+        );
+        assert_eq!(
+            edit_bind_values(&sq_edit),
+            vec![&Value::Text("b".into()), &Value::Int(42)]
+        );
+
+        // MySQL all-columns match with NULL predicate + LIMIT 1.
+        let my_edit = CellEdit {
+            primary_key: vec![
+                ("title".into(), Value::Text("old".into())),
+                ("body".into(), Value::Null),
+                ("score".into(), Value::Int(7)),
+            ],
+            column: "title".into(),
+            new_value: Value::Text("new".into()),
+            extra_sets: vec![("score".into(), Value::Int(8))],
+            limit_one: true,
+        };
+        assert_eq!(
+            build_edit_sql_in(EngineKind::MySql, Some("shop"), "notes", &my_edit).unwrap(),
+            "UPDATE `shop`.`notes` SET `title` = ?, `score` = ? WHERE `title` = ? AND `body` IS NULL AND `score` = ? LIMIT 1"
+        );
+        assert_eq!(
+            edit_bind_values(&my_edit),
+            vec![
+                &Value::Text("new".into()),
+                &Value::Int(8),
+                &Value::Text("old".into()),
+                &Value::Int(7),
+            ]
+        );
+    }
+
+    #[test]
+    fn build_delete_sql_handles_rowid_ctid_nulls_and_limit_one() {
+        let pg_del = RowDelete {
+            primary_key: vec![(PG_CTID_COL.into(), Value::Text("(1,2)".into()))],
+            limit_one: false,
+        };
+        assert_eq!(
+            build_delete_sql_in(EngineKind::Postgres, None, "notes", &pg_del).unwrap(),
+            r#"DELETE FROM "notes" WHERE ctid = $1::tid"#
+        );
+        assert_eq!(
+            delete_bind_values(&pg_del),
+            vec![&Value::Text("(1,2)".into())]
+        );
+
+        let sq_del = RowDelete {
+            primary_key: vec![(SQLITE_ROWID_COL.into(), Value::Int(9))],
+            limit_one: false,
+        };
+        assert_eq!(
+            build_delete_sql_in(EngineKind::Sqlite, None, "notes", &sq_del).unwrap(),
+            r#"DELETE FROM "notes" WHERE _rowid_ = ?"#
+        );
+        assert_eq!(delete_bind_values(&sq_del), vec![&Value::Int(9)]);
+
+        let my_del = RowDelete {
+            primary_key: vec![
+                ("a".into(), Value::Null),
+                ("b".into(), Value::Text("x".into())),
+            ],
+            limit_one: true,
+        };
+        assert_eq!(
+            build_delete_sql_in(EngineKind::MariaDb, None, "notes", &my_del).unwrap(),
+            "DELETE FROM `notes` WHERE `a` IS NULL AND `b` = ? LIMIT 1"
+        );
+        assert_eq!(
+            delete_bind_values(&my_del),
+            vec![&Value::Text("x".into())]
+        );
     }
 }

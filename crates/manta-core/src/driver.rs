@@ -48,14 +48,23 @@ pub struct SortSpec {
     pub direction: SortDirection,
 }
 
+/// Synthetic column alias used internally to transport SQLite `_rowid_` out-of-band.
+pub const SQLITE_ROWID_COL: &str = "__manta_rowid__";
+/// Synthetic column alias used internally to transport PostgreSQL `ctid` out-of-band.
+pub const PG_CTID_COL: &str = "__manta_ctid__";
+
 /// Request parameters for fetching a page of rows/documents/keys.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PageRequest {
     pub object: String,
     pub limit: usize,
     pub offset: u64,
     pub sort: Option<SortSpec>,
     pub filter: Option<String>,
+    /// When true, drivers that support hidden row identifiers (`rowid` on SQLite, `ctid` on
+    /// PostgreSQL) return them in [`QueryResult::row_ids`] without adding a visible column.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_row_id: bool,
 }
 
 /// Typed cell or field value returned by driver queries.
@@ -189,6 +198,10 @@ pub struct QueryResult {
     pub execution_time_ms: u64,
     pub truncated: bool,
     pub total_count: Option<u64>,
+    /// Hidden engine row identifier per row (`rowid` on SQLite, `ctid` on PostgreSQL) when
+    /// requested via [`PageRequest::include_row_id`]. Empty when unavailable or unrequested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_ids: Vec<Value>,
 }
 
 /// What `stream_read` reads.
@@ -211,12 +224,19 @@ pub enum ReadBatch {
     Rows(Vec<Vec<Value>>),
 }
 
-/// Single inline cell modification keyed by primary key column/value pairs.
+/// Inline cell modification (optionally coalescing multiple columns of the same row) keyed
+/// by primary key, unique key, engine row id, or full-row match predicate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CellEdit {
     pub primary_key: Vec<(String, Value)>,
     pub column: String,
     pub new_value: Value,
+    /// Additional `(column, value)` assignments coalesced onto the same row `UPDATE`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_sets: Vec<(String, Value)>,
+    /// When true on MySQL/MariaDB, appends `LIMIT 1` to guard keyless all-column updates.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub limit_one: bool,
 }
 
 /// New row to insert. Omitted columns use the table's DEFAULT / NULL.
@@ -225,10 +245,13 @@ pub struct RowInsert {
     pub values: Vec<(String, Value)>,
 }
 
-/// Row to delete, keyed by primary key column/value pairs.
+/// Row to delete, keyed by primary key, unique key, engine row id, or full-row predicate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RowDelete {
     pub primary_key: Vec<(String, Value)>,
+    /// When true on MySQL/MariaDB, appends `LIMIT 1` to guard keyless all-column deletes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub limit_one: bool,
 }
 
 /// One staged table mutation executed atomically by [`DriverAdapter::apply_mutations`].
@@ -761,5 +784,38 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, MantaError::Unsupported(_)));
+    }
+
+    #[test]
+    fn keyless_mutation_fields_are_serde_backwards_compatible() {
+        let req: PageRequest =
+            serde_json::from_str(r#"{"object":"notes","limit":50,"offset":0}"#).unwrap();
+        assert!(!req.include_row_id);
+        let req_v = serde_json::to_value(&req).unwrap();
+        assert!(req_v.get("include_row_id").is_none());
+
+        let res: QueryResult = serde_json::from_str(
+            r#"{"columns":[],"rows":[],"rows_affected":0,"truncated":false,"execution_time_ms":1}"#,
+        )
+        .unwrap();
+        assert!(res.row_ids.is_empty());
+        let res_v = serde_json::to_value(&res).unwrap();
+        assert!(res_v.get("row_ids").is_none());
+
+        let edit: CellEdit = serde_json::from_str(
+            r#"{"primary_key":[["id",{"Int":1}]],"column":"name","new_value":{"Text":"a"}}"#,
+        )
+        .unwrap();
+        assert!(edit.extra_sets.is_empty());
+        assert!(!edit.limit_one);
+        let edit_v = serde_json::to_value(&edit).unwrap();
+        assert!(edit_v.get("extra_sets").is_none());
+        assert!(edit_v.get("limit_one").is_none());
+
+        let del: RowDelete =
+            serde_json::from_str(r#"{"primary_key":[["id",{"Int":1}]]}"#).unwrap();
+        assert!(!del.limit_one);
+        let del_v = serde_json::to_value(&del).unwrap();
+        assert!(del_v.get("limit_one").is_none());
     }
 }
