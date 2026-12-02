@@ -12,6 +12,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use manta_app::ui::assets::APP_LOGO_ASSET;
 use manta_app::ui::components::{icon_button, kbd};
 use manta_app::ui::theme_runtime::palette;
 use manta_app::ui::tokens::contrast;
@@ -87,11 +88,7 @@ pub fn render(
                 .items_center()
                 .gap_1p5()
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(div().size(px(16.)).rounded(px(5.)).bg(linear_gradient(
-                    135.,
-                    linear_color_stop(rgb(p.accent), 0.),
-                    linear_color_stop(rgb(p.accent_fill), 1.),
-                )))
+                .child(img(APP_LOGO_ASSET).size(px(20.)).flex_none())
                 .child("Manta"),
         );
     let search = div()

@@ -2,7 +2,7 @@ use std::path::Path;
 
 use gpui_kit::AssetSource;
 use gpui_kit::assets::IconName;
-use manta_app::ui::assets::{FONTS, MantaAssets};
+use manta_app::ui::assets::{APP_LOGO_ASSET, FONTS, MantaAssets};
 use manta_app::ui::brand::{
     BrandIcon, agent_icon, brand_fallback, engine_icon, resolve_engine_icon,
 };
@@ -110,6 +110,12 @@ fn brand_icon_table() {
             assert!(bytes.windows(4).any(|w| w == b"<svg"), "{path}");
         }
     }
+    // App logo asset is embedded as a valid PNG.
+    let logo_bytes = MantaAssets
+        .load(APP_LOGO_ASSET)
+        .unwrap()
+        .expect(APP_LOGO_ASSET);
+    assert!(logo_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 }
 
 #[test]

@@ -6,6 +6,14 @@ use std::borrow::Cow;
 use gpui_kit::assets::AllAssets;
 use gpui_kit::{App, AssetSource, Result, SharedString};
 
+/// Embedded Manta app logo used in the title bar.
+pub const APP_LOGO_ASSET: &str = "logo/manta.png";
+
+const LOGO: &[(&str, &[u8])] = &[(
+    APP_LOGO_ASSET,
+    include_bytes!("../../assets/logo/desktop/manta-64.png"),
+)];
+
 /// Official, unmodified logos (see `assets/brand/NOTICE.md`).
 const BRAND: &[(&str, &[u8])] = &[
     (
@@ -56,6 +64,12 @@ pub struct MantaAssets;
 
 impl AssetSource for MantaAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path.starts_with("logo/") {
+            return Ok(LOGO
+                .iter()
+                .find(|(p, _)| *p == path)
+                .map(|(_, bytes)| Cow::Borrowed(*bytes)));
+        }
         if path.starts_with("brand/") {
             return Ok(BRAND
                 .iter()
@@ -66,8 +80,9 @@ impl AssetSource for MantaAssets {
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        let mut paths: Vec<SharedString> = BRAND
+        let mut paths: Vec<SharedString> = LOGO
             .iter()
+            .chain(BRAND.iter())
             .filter(|(p, _)| p.starts_with(path))
             .map(|(p, _)| SharedString::from(*p))
             .collect();
