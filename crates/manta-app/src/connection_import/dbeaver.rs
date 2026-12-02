@@ -1,7 +1,10 @@
-//! DBeaver importer (`data-sources.json` workspace or exported JSON).
+//! DBeaver importer (`data-sources.json` workspace or exported JSON, plus sibling
+//! `credentials-config.json` decrypted with DBeaver CE's default local AES-128-CBC key).
 
 use std::path::{Path, PathBuf};
 
+use aes::Aes128;
+use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
 use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets, SshConfig, TlsConfig};
 use serde_json::Value;
 
@@ -11,6 +14,12 @@ use super::{
 };
 use crate::connection_url::parse_connection_url;
 use crate::form::default_port;
+
+/// DBeaver CE's open-source local credentials key (`DefaultCredentialStore` / `LOCAL_KEY_CACHE`).
+/// Used to decrypt `credentials-config.json` when no custom workspace master password is set.
+const DBEAVER_LOCAL_KEY: [u8; 16] = [
+    0xba, 0xbb, 0x4a, 0x9f, 0x77, 0x4a, 0xb8, 0x53, 0xc9, 0x6c, 0x2d, 0x65, 0x3d, 0xfe, 0x54, 0x4a,
+];
 
 pub fn default_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
@@ -33,7 +42,50 @@ pub fn default_paths() -> Vec<PathBuf> {
 
 pub fn parse_file(path: &Path) -> Result<ScanReport, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read file: {e}"))?;
-    parse_bytes(&bytes)
+    let cred_path = path.parent().map(|dir| dir.join("credentials-config.json"));
+    let mut read_warning = None;
+    let cred_bytes = match cred_path.filter(|p| p.is_file()) {
+        Some(p) => match std::fs::read(&p) {
+            Ok(data) => Some(data),
+            Err(err) => {
+                read_warning = Some(format!(
+                    "Could not read {}: {err}; usernames and passwords will need to be entered manually.",
+                    p.display()
+                ));
+                None
+            }
+        },
+        None => None,
+    };
+    let mut report = parse_bytes_with_credentials(&bytes, cred_bytes.as_deref())?;
+    if let Some(warn) = read_warning {
+        report.warnings.push(warn);
+    }
+    Ok(report)
+}
+
+fn decode_credentials_json(raw: &[u8]) -> Result<Value, String> {
+    if let Ok(val) = serde_json::from_slice::<Value>(raw)
+        && val.is_object()
+    {
+        return Ok(val);
+    }
+    if raw.len() <= 16 || !(raw.len() - 16).is_multiple_of(16) {
+        return Err("invalid encrypted credentials payload length".into());
+    }
+    let iv: [u8; 16] = raw[..16]
+        .try_into()
+        .map_err(|_| "invalid IV length".to_string())?;
+    let mut buf = raw[16..].to_vec();
+    let plain = cbc::Decryptor::<Aes128>::new(&DBEAVER_LOCAL_KEY.into(), &iv.into())
+        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+        .map_err(|_| "AES-128-CBC decryption failed".to_string())?;
+    let val: Value =
+        serde_json::from_slice(plain).map_err(|e| format!("invalid decrypted JSON: {e}"))?;
+    if !val.is_object() {
+        return Err("decrypted credentials JSON is not an object".into());
+    }
+    Ok(val)
 }
 
 fn json_str<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
@@ -52,6 +104,13 @@ fn json_port(val: &Value, key: &str) -> Option<u16> {
 }
 
 pub fn parse_bytes(bytes: &[u8]) -> Result<ScanReport, String> {
+    parse_bytes_with_credentials(bytes, None)
+}
+
+pub fn parse_bytes_with_credentials(
+    bytes: &[u8],
+    credentials_bytes: Option<&[u8]>,
+) -> Result<ScanReport, String> {
     let root: Value =
         serde_json::from_slice(bytes).map_err(|e| format!("invalid DBeaver JSON: {e}"))?;
     let conns = root
@@ -60,6 +119,18 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<ScanReport, String> {
         .ok_or_else(|| "DBeaver JSON missing 'connections' object".to_string())?;
 
     let mut report = ScanReport::default();
+    let creds_root = match credentials_bytes {
+        Some(raw) => match decode_credentials_json(raw) {
+            Ok(v) => Some(v),
+            Err(_) => {
+                report.warnings.push(
+                    "Could not decrypt DBeaver credentials-config.json (custom master password?); usernames and passwords will need to be entered manually.".into(),
+                );
+                None
+            }
+        },
+        None => None,
+    };
 
     for (id, entry) in conns {
         let name = json_str(entry, "name")
@@ -183,14 +254,26 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<ScanReport, String> {
                 .or_else(|| parsed_url.as_ref().and_then(|u| u.port))
                 .or_else(|| default_port(engine))
         };
+        let cred_entry = creds_root.as_ref().and_then(|c| c.get(id));
+        let conn_cred = cred_entry.and_then(|e| e.get("#connection").or(Some(e)));
+        let cred_user = conn_cred
+            .and_then(|c| json_str(c, "user"))
+            .and_then(non_empty_trimmed);
+        let cred_pw = conn_cred
+            .and_then(|c| json_str(c, "password"))
+            .filter(|p| !p.is_empty())
+            .map(str::to_string);
+
         cfg.username = if use_url_primary {
             parsed_url
                 .as_ref()
                 .and_then(|u| u.username.clone())
                 .or_else(|| json_str(conf, "user").and_then(non_empty_trimmed))
+                .or(cred_user)
         } else {
             json_str(conf, "user")
                 .and_then(non_empty_trimmed)
+                .or(cred_user)
                 .or_else(|| parsed_url.as_ref().and_then(|u| u.username.clone()))
         };
         cfg.default_database = if use_url_primary {
@@ -210,13 +293,17 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<ScanReport, String> {
                         .filter(|p| !p.is_empty())
                         .map(str::to_string)
                 })
+                .or(cred_pw)
         } else {
             json_str(conf, "password")
                 .filter(|p| !p.is_empty())
                 .map(str::to_string)
+                .or(cred_pw)
                 .or_else(|| parsed_url.as_ref().and_then(|u| u.password.clone()))
         };
 
+        let mut ssh_password = None;
+        let mut ssh_passphrase = None;
         let mut tls_enabled = parsed_url.as_ref().is_some_and(|u| u.tls);
         if let Some(handlers) = conf.get("handlers").and_then(Value::as_object) {
             for ssl_key in ["ssl", "postgres_ssl", "mysql_ssl", "mariadb_ssl"] {
@@ -230,12 +317,43 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<ScanReport, String> {
                 && ssh_handler.get("enabled").and_then(Value::as_bool) == Some(true)
             {
                 let props = ssh_handler.get("properties").unwrap_or(&Value::Null);
+                let ssh_cred = cred_entry.and_then(|e| {
+                    e.get("ssh_tunnel")
+                        .or_else(|| e.get("#network/ssh_tunnel"))
+                });
                 if let Some(ssh_host) = json_str(props, "host").and_then(non_empty_trimmed) {
                     let ssh_port = json_port(props, "port").unwrap_or(22);
                     let ssh_user = json_str(props, "user")
                         .and_then(non_empty_trimmed)
+                        .or_else(|| {
+                            ssh_cred
+                                .and_then(|c| json_str(c, "user"))
+                                .and_then(non_empty_trimmed)
+                        })
                         .unwrap_or_default();
                     let ssh_key = json_str(props, "keyPath").and_then(expand_tilde);
+                    ssh_password = json_str(props, "password")
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            ssh_cred
+                                .and_then(|c| json_str(c, "password"))
+                                .filter(|p| !p.is_empty())
+                                .map(str::to_string)
+                        });
+                    ssh_passphrase = json_str(props, "keyPassword")
+                        .or_else(|| json_str(props, "passphrase"))
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            ssh_cred
+                                .and_then(|c| {
+                                    json_str(c, "keyPassword")
+                                        .or_else(|| json_str(c, "passphrase"))
+                                })
+                                .filter(|p| !p.is_empty())
+                                .map(str::to_string)
+                        });
                     cfg.ssh = Some(SshConfig {
                         host: ssh_host,
                         port: ssh_port,
@@ -256,6 +374,8 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<ScanReport, String> {
         let needs_password = plaintext_pw.is_none();
         let secrets = ResolvedSecrets {
             password: plaintext_pw,
+            ssh_password,
+            ssh_passphrase,
             ..Default::default()
         };
         report.candidates.push(ImportCandidate {
@@ -459,5 +579,173 @@ mod tests {
             .find(|c| c.config.name == "SQLite URL")
             .unwrap();
         assert_eq!(sq.config.file_path, Some(PathBuf::from("/real/app.db")));
+    }
+
+    #[test]
+    fn decrypts_sibling_credentials_config_for_db_and_ssh_auth() {
+        use aes::Aes128;
+        use cbc::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+
+        let ds_json = br#"{
+            "connections": {
+                "pg-manual": {
+                    "provider": "postgresql",
+                    "driver": "postgres-jdbc",
+                    "name": "example_prod",
+                    "configuration": {
+                        "host": "198.51.100.20",
+                        "port": "5432",
+                        "database": "example_prod",
+                        "url": "jdbc:postgresql://198.51.100.20:5432/example_prod",
+                        "configurationType": "MANUAL",
+                        "type": "prod",
+                        "handlers": {
+                            "ssh_tunnel": {
+                                "enabled": true,
+                                "properties": {
+                                    "host": "bastion.internal",
+                                    "port": 22
+                                }
+                            }
+                        }
+                    }
+                },
+                "pg-url-no-creds": {
+                    "provider": "postgresql",
+                    "driver": "postgres-jdbc",
+                    "name": "URL No Creds",
+                    "configuration": {
+                        "host": "localhost",
+                        "port": "5432",
+                        "url": "jdbc:postgresql://10.0.0.8:5432/appdb",
+                        "configurationType": "URL"
+                    }
+                },
+                "pg-url-with-creds": {
+                    "provider": "postgresql",
+                    "driver": "postgres-jdbc",
+                    "name": "URL With Creds",
+                    "configuration": {
+                        "host": "localhost",
+                        "port": "5432",
+                        "url": "jdbc:postgresql://urluser:urlpass@10.0.0.9:5432/appdb",
+                        "configurationType": "URL"
+                    }
+                }
+            }
+        }"#;
+
+        let creds_plain = br##"{
+            "pg-manual": {
+                "#connection": {
+                    "user": "app_admin",
+                    "password": "s3cr3t-pg-password"
+                },
+                "ssh_tunnel": {
+                    "user": "ops",
+                    "password": "ssh-pw",
+                    "keyPassword": "ssh-key-passphrase"
+                }
+            },
+            "pg-url-no-creds": {
+                "#connection": {
+                    "user": "url_cred_user",
+                    "password": "url_cred_pw"
+                }
+            },
+            "pg-url-with-creds": {
+                "#connection": {
+                    "user": "ignored_user",
+                    "password": "ignored_pw"
+                }
+            }
+        }"##;
+
+        let iv: [u8; 16] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba,
+            0xdc, 0xfe,
+        ];
+        let mut buf = vec![0u8; creds_plain.len() + 16];
+        buf[..creds_plain.len()].copy_from_slice(creds_plain);
+        let ct = cbc::Encryptor::<Aes128>::new(&DBEAVER_LOCAL_KEY.into(), &iv.into())
+            .encrypt_padded_mut::<Pkcs7>(&mut buf, creds_plain.len())
+            .unwrap();
+        let mut encrypted_file = Vec::with_capacity(16 + ct.len());
+        encrypted_file.extend_from_slice(&iv);
+        encrypted_file.extend_from_slice(ct);
+
+        let dir = tempfile::tempdir().unwrap();
+        let ds_path = dir.path().join("data-sources.json");
+        std::fs::write(&ds_path, ds_json).unwrap();
+        std::fs::write(dir.path().join("credentials-config.json"), &encrypted_file).unwrap();
+
+        let report = parse_file(&ds_path).unwrap();
+        assert!(report.warnings.is_empty(), "warnings: {:?}", report.warnings);
+        assert_eq!(report.candidates.len(), 3);
+
+        let manual = report
+            .candidates
+            .iter()
+            .find(|c| c.config.name == "example_prod")
+            .unwrap();
+        assert_eq!(manual.config.username.as_deref(), Some("app_admin"));
+        assert_eq!(manual.secrets.password.as_deref(), Some("s3cr3t-pg-password"));
+        assert!(!manual.needs_password);
+        let ssh = manual.config.ssh.as_ref().unwrap();
+        assert_eq!(ssh.username, "ops");
+        assert_eq!(manual.secrets.ssh_password.as_deref(), Some("ssh-pw"));
+        assert_eq!(
+            manual.secrets.ssh_passphrase.as_deref(),
+            Some("ssh-key-passphrase")
+        );
+
+        let url_no_creds = report
+            .candidates
+            .iter()
+            .find(|c| c.config.name == "URL No Creds")
+            .unwrap();
+        assert_eq!(url_no_creds.config.username.as_deref(), Some("url_cred_user"));
+        assert_eq!(url_no_creds.secrets.password.as_deref(), Some("url_cred_pw"));
+        assert!(!url_no_creds.needs_password);
+
+        let url_with_creds = report
+            .candidates
+            .iter()
+            .find(|c| c.config.name == "URL With Creds")
+            .unwrap();
+        assert_eq!(url_with_creds.config.username.as_deref(), Some("urluser"));
+        assert_eq!(url_with_creds.secrets.password.as_deref(), Some("urlpass"));
+    }
+
+    #[test]
+    fn accepts_plaintext_credentials_and_warns_gracefully_on_undecryptable_file() {
+        let ds_json = br#"{
+            "connections": {
+                "pg-1": {
+                    "provider": "postgresql",
+                    "driver": "postgres-jdbc",
+                    "name": "App",
+                    "configuration": {
+                        "host": "db.internal",
+                        "port": "5432",
+                        "database": "app"
+                    }
+                }
+            }
+        }"#;
+        let plain_creds =
+            br##"{"pg-1": {"#connection": {"user": "plain_u", "password": "plain_p"}}}"##;
+        let ok_report = parse_bytes_with_credentials(ds_json, Some(plain_creds)).unwrap();
+        assert!(ok_report.warnings.is_empty());
+        assert_eq!(ok_report.candidates[0].config.username.as_deref(), Some("plain_u"));
+        assert_eq!(ok_report.candidates[0].secrets.password.as_deref(), Some("plain_p"));
+        assert!(!ok_report.candidates[0].needs_password);
+
+        let garbage = vec![0x42u8; 48];
+        let warn_report = parse_bytes_with_credentials(ds_json, Some(&garbage)).unwrap();
+        assert_eq!(warn_report.candidates.len(), 1);
+        assert_eq!(warn_report.candidates[0].config.username, None);
+        assert!(warn_report.candidates[0].needs_password);
+        assert_eq!(warn_report.warnings.len(), 1);
     }
 }
