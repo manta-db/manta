@@ -1490,6 +1490,24 @@ impl TableView {
         }
     }
 
+    fn gutter_row_clicked(
+        &mut self,
+        display_index: usize,
+        modifiers: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let draft_count = self.staged.inserts.len();
+        if display_index < draft_count {
+            let draft_id = self.staged.inserts[display_index].id;
+            self.draft_cell_clicked(draft_id, 0, 1, window, cx);
+        } else {
+            let row = display_index - draft_count;
+            let col = self.selected_cell.map(|(_, c)| c).unwrap_or(0);
+            self.loaded_cell_clicked(row, col, 1, modifiers, window, cx);
+        }
+    }
+
     fn draft_cell_clicked(
         &mut self,
         draft_id: u64,
@@ -2244,7 +2262,40 @@ impl TableView {
                     )
             }),
         );
-        let total_rows = self.staged.inserts.len() + page.result.rows.len();
+        let draft_count = self.staged.inserts.len();
+        let total_rows = draft_count + page.result.rows.len();
+        let mut row_tones = Vec::with_capacity(total_rows);
+        for _ in 0..draft_count {
+            row_tones.push(data_grid::RowTone::Draft);
+        }
+        for r in 0..page.result.rows.len() {
+            let deleted = self
+                .editable_row_pk(r)
+                .is_some_and(|pk| self.staged.is_deleted(&pk));
+            let tone = if deleted {
+                data_grid::RowTone::Deleted
+            } else if self.selection.contains(r) {
+                data_grid::RowTone::Selected
+            } else {
+                data_grid::RowTone::Normal
+            };
+            row_tones.push(tone);
+        }
+        let view = cx.entity().downgrade();
+        let gutter = data_grid::RowNumberGutter {
+            start_number: self.offset + 1,
+            row_count: total_rows,
+            draft_count,
+            row_tone: Some(Box::new(move |i| {
+                row_tones.get(i).copied().unwrap_or(data_grid::RowTone::Normal)
+            })),
+            on_click: Some(Box::new(move |display_index, modifiers, window, cx| {
+                view.update(cx, |this, cx| {
+                    this.gutter_row_clicked(display_index, modifiers, window, cx);
+                })
+                .ok();
+            })),
+        };
         let rows = uniform_list(
             "grid-rows",
             total_rows,
@@ -2259,6 +2310,7 @@ impl TableView {
             &page.widths,
             &self.list_scroll,
             &self.h_scroll,
+            gutter,
         )
         .key_context(TABLE_GRID)
         .track_focus(&self.grid_focus)

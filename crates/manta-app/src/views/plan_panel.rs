@@ -797,8 +797,16 @@ impl PlanPanel {
                     },
                 ),
             );
-            return data_grid::frame(cx, header, rows, &widths, &self.raw_list, &self.raw_h)
-                .into_any_element();
+            return data_grid::frame(
+                cx,
+                header,
+                rows,
+                &widths,
+                &self.raw_list,
+                &self.raw_h,
+                data_grid::RowNumberGutter::simple(table.rows.len()),
+            )
+            .into_any_element();
         }
         div()
             .id("plan-raw")

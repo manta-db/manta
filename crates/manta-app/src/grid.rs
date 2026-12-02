@@ -232,6 +232,52 @@ pub const GRID_KEY_ICON_PX: f32 = 11.;
 pub const GRID_SORT_ICON_PX: f32 = 12.;
 pub const GRID_MIN_COL_PX: f32 = 70.;
 pub const GRID_MAX_COL_PX: f32 = 320.;
+/// Minimum width of the fixed left row-number (`#`) gutter column.
+pub const ROW_NUMBER_MIN_PX: f32 = 44.;
+
+/// Width of the fixed left row-number (`#`) column, wide enough for the largest displayed
+/// row number (`start_number + loaded_rows - 1`), at least [`ROW_NUMBER_MIN_PX`].
+pub fn row_number_column_width(start_number: u64, row_count: usize, draft_count: usize) -> f32 {
+    let loaded = row_count.saturating_sub(draft_count);
+    let max_num = if loaded == 0 {
+        start_number.max(1)
+    } else {
+        start_number.saturating_add((loaded - 1) as u64)
+    };
+    let digits = max_num.to_string().len().max(3);
+    (digits as f32 * GRID_CHAR_PX + 22.).max(ROW_NUMBER_MIN_PX)
+}
+
+/// Label drawn inside the fixed row-number (`#`) column for `display_index`: `"+"` for leading
+/// staged draft rows, and `start_number + (display_index - draft_count)` for loaded rows.
+pub fn row_number_label(display_index: usize, start_number: u64, draft_count: usize) -> String {
+    if display_index < draft_count {
+        "+".into()
+    } else {
+        start_number
+            .saturating_add((display_index - draft_count) as u64)
+            .to_string()
+    }
+}
+
+/// Maps a pointer Y coordinate relative to the row-number gutter's top edge and the list's
+/// vertical scroll offset (`<= 0.0` when scrolled down) to a `display_index` in `0..row_count`.
+pub fn gutter_row_at_y(
+    y_in_gutter: f32,
+    scroll_y: f32,
+    row_height: f32,
+    row_count: usize,
+) -> Option<usize> {
+    if row_height <= 0. || row_count == 0 {
+        return None;
+    }
+    let content_y = y_in_gutter - scroll_y;
+    if content_y < 0. {
+        return None;
+    }
+    let idx = (content_y / row_height).floor() as usize;
+    (idx < row_count).then_some(idx)
+}
 
 /// Width of a column: wide enough for its widest sampled value and for the whole header
 /// (key icon, name, type, sort arrow), within [`GRID_MIN_COL_PX`]..=[`GRID_MAX_COL_PX`].
@@ -546,5 +592,22 @@ mod tests {
         assert_eq!(scroll_x_to_reveal(&[50., 400.], 1, 0., 250.), 50.);
         // Out of range: unchanged.
         assert_eq!(scroll_x_to_reveal(&w, 9, 70., 250.), 70.);
+    }
+
+    #[test]
+    fn row_number_width_labels_and_hit_testing() {
+        assert_eq!(row_number_column_width(1, 50, 0), ROW_NUMBER_MIN_PX);
+        assert!(row_number_column_width(10_000, 500, 0) > ROW_NUMBER_MIN_PX);
+        assert_eq!(row_number_label(0, 501, 2), "+");
+        assert_eq!(row_number_label(1, 501, 2), "+");
+        assert_eq!(row_number_label(2, 501, 2), "501");
+        assert_eq!(row_number_label(3, 501, 2), "502");
+        // At scroll_y = 0, y = 0..28 -> row 0; y = 30 -> row 1.
+        assert_eq!(gutter_row_at_y(5., 0., 28., 10), Some(0));
+        assert_eq!(gutter_row_at_y(30., 0., 28., 10), Some(1));
+        // Scrolled down 100px (scroll_y = -100): y = 12 -> content_y = 112 -> row 4.
+        assert_eq!(gutter_row_at_y(12., -100., 28., 10), Some(4));
+        // Below last row -> None.
+        assert_eq!(gutter_row_at_y(300., 0., 28., 10), None);
     }
 }

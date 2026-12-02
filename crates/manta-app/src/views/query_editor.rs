@@ -1644,8 +1644,16 @@ impl QueryView {
                         None => Vec::new(),
                     }),
                 );
-                data_grid::frame(cx, header, rows, widths, &self.list_scroll, &self.h_scroll)
-                    .into_any_element()
+                data_grid::frame(
+                    cx,
+                    header,
+                    rows,
+                    widths,
+                    &self.list_scroll,
+                    &self.h_scroll,
+                    data_grid::RowNumberGutter::simple(result.rows.len()),
+                )
+                .into_any_element()
             }
             None => div().into_any_element(),
         }

@@ -6,7 +6,9 @@
 //! zebra rows; cells in the mono font with numbers right-aligned and NULL italic muted;
 //! staged cells get the accent tint with an inset border; the selected row is `selected`.
 
+use std::cell::Cell;
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -16,7 +18,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::grid::{
     CellKind, ColumnSpan, GRID_KEY_ICON_PX, cell_preview, cell_style_kind, column_width,
-    header_name_budget, row_is_zebra, visible_columns,
+    gutter_row_at_y, header_name_budget, row_is_zebra, row_number_column_width, row_number_label,
+    visible_columns,
 };
 use manta_app::rich_value::{DetectedImage, RichKind, detect_image_format};
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
@@ -159,15 +162,7 @@ pub fn body_row_with_tone(p: &Palette, index: usize, tone: RowTone) -> Div {
         RowTone::Normal => row
             .when(row_is_zebra(index), |d| d.bg(rgb(p.zebra)))
             .hover(|s| s.bg(rgb(p.hover))),
-        RowTone::Selected => row.bg(rgb(p.selected)).child(
-            div()
-                .absolute()
-                .left_0()
-                .top_0()
-                .bottom_0()
-                .w(px(2.))
-                .bg(rgb(p.accent)),
-        ),
+        RowTone::Selected => row.bg(rgb(p.selected)),
         RowTone::Draft => row.bg(with_alpha(p.success, 0.13)),
         RowTone::Deleted => row
             .bg(with_alpha(p.danger, 0.13))
@@ -501,10 +496,40 @@ pub fn read_only_rows_with(
         .collect()
 }
 
-/// `header` above the virtualized `rows`, in the mono font. Both scroll sideways together; a
-/// sideways gesture never scrolls the rows vertically, and the reverse. The horizontal
-/// scrollbar sits in its own strip below the rows and stays visible whenever the columns
-/// overflow, so wide tables show they can be scrolled.
+type GutterRowToneFn = Box<dyn Fn(usize) -> RowTone>;
+type GutterRowClickFn = Box<dyn Fn(usize, Modifiers, &mut Window, &mut App)>;
+
+/// Configuration for the fixed left row-number (`#`) gutter column.
+pub struct RowNumberGutter {
+    /// 1-based row number for the first non-draft row (e.g. `offset + 1`).
+    pub start_number: u64,
+    /// Total virtualized rows in the `UniformList` (`draft_count + loaded_rows`).
+    pub row_count: usize,
+    /// Leading staged draft rows rendered as `"+"` with [`RowTone::Draft`].
+    pub draft_count: usize,
+    /// Optional per-display-index row tone; defaults to [`RowTone::Normal`].
+    pub row_tone: Option<GutterRowToneFn>,
+    /// Optional click handler `(display_index, modifiers, window, cx)`.
+    pub on_click: Option<GutterRowClickFn>,
+}
+
+impl RowNumberGutter {
+    /// Read-only 1-based row numbers (`1..=row_count`) with no drafts or click selection.
+    pub fn simple(row_count: usize) -> Self {
+        Self {
+            start_number: 1,
+            row_count,
+            draft_count: 0,
+            row_tone: None,
+            on_click: None,
+        }
+    }
+}
+
+/// `header` above the virtualized `rows`, in the mono font, with a fixed left `#` row-number
+/// gutter column that stays pinned during horizontal scrolling and tracks `list_scroll`
+/// vertically in lockstep. The horizontal scrollbar sits in its own strip below the scrollable
+/// columns and stays visible whenever the columns overflow.
 pub fn frame(
     cx: &App,
     header: Div,
@@ -512,18 +537,205 @@ pub fn frame(
     widths: &[Pixels],
     list_scroll: &UniformListScrollHandle,
     h_scroll: &ScrollHandle,
+    gutter: RowNumberGutter,
 ) -> Div {
-    let p = palette(cx);
+    let p = *palette(cx);
+    let font_family = mono_font(cx);
     let total_width: Pixels = widths.iter().copied().sum();
+    let gutter_w = px(row_number_column_width(
+        gutter.start_number,
+        gutter.row_count,
+        gutter.draft_count,
+    ));
     let rows = rows.flex_1().track_scroll(list_scroll).map(|mut list| {
         list.style().restrict_scroll_to_axis = Some(true);
         list
     });
+
+    let gutter_bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
+    let gutter_bounds_prepaint = gutter_bounds.clone();
+    let gutter_bounds_click = gutter_bounds;
+    let list_scroll_paint = list_scroll.clone();
+    let list_scroll_wheel = list_scroll.clone();
+    let list_scroll_click = list_scroll.clone();
+
+    let RowNumberGutter {
+        start_number,
+        row_count,
+        draft_count,
+        row_tone,
+        on_click,
+    } = gutter;
+    let has_click = on_click.is_some();
+
+    let gutter_font = font(font_family.clone());
+    let gutter_canvas = canvas(
+        move |bounds, _window, _cx| {
+            gutter_bounds_prepaint.set(bounds);
+            bounds
+        },
+        move |bounds, _, window, cx| {
+            // Paint after `grid-scroll-x` so `list_scroll` already reflects the current frame.
+            let scroll_y = list_scroll_paint.0.borrow().base_handle.offset().y;
+            window.paint_quad(fill(bounds, rgb(p.bg)));
+
+            let right_edge = Bounds::new(
+                point(bounds.right() - px(1.), bounds.origin.y),
+                size(px(1.), bounds.size.height),
+            );
+            let content_w = (bounds.size.width - px(1.)).max(px(0.));
+
+            let first = (f32::from(-scroll_y) / ROW_HEIGHT).floor().max(0.) as usize;
+            let last = ((f32::from(-scroll_y) + f32::from(bounds.size.height)) / ROW_HEIGHT)
+                .ceil()
+                .max(0.) as usize;
+            let end = last.min(row_count);
+
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                for i in first..end {
+                    let y = bounds.origin.y + scroll_y + px(i as f32 * ROW_HEIGHT);
+                    let row_rect = Bounds::new(point(bounds.origin.x, y), size(content_w, px(ROW_HEIGHT)));
+                    let tone = match &row_tone {
+                        Some(f) => f(i),
+                        None => RowTone::Normal,
+                    };
+                    match tone {
+                        RowTone::Normal if row_is_zebra(i) => {
+                            window.paint_quad(fill(row_rect, rgb(p.zebra)));
+                        }
+                        RowTone::Normal => {}
+                        RowTone::Selected => {
+                            window.paint_quad(fill(row_rect, rgb(p.selected)));
+                            window.paint_quad(fill(
+                                Bounds::new(point(bounds.origin.x, y), size(px(2.), px(ROW_HEIGHT))),
+                                rgb(p.accent),
+                            ));
+                        }
+                        RowTone::Draft => {
+                            window.paint_quad(fill(row_rect, with_alpha(p.success, 0.13)));
+                        }
+                        RowTone::Deleted => {
+                            window.paint_quad(fill(row_rect, with_alpha(p.danger, 0.13)));
+                        }
+                    }
+
+                    // Bottom horizontal grid divider matching body rows.
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(bounds.origin.x, y + px(ROW_HEIGHT - 1.)),
+                            size(content_w, px(1.)),
+                        ),
+                        rgb(p.grid_line),
+                    ));
+
+                    let label = row_number_label(i, start_number, draft_count);
+                    let text_color: Hsla = match tone {
+                        RowTone::Selected => rgb(p.text).into(),
+                        RowTone::Draft => rgb(p.success).into(),
+                        RowTone::Normal | RowTone::Deleted => rgb(p.muted).into(),
+                    };
+                    let strikethrough = (tone == RowTone::Deleted).then_some(StrikethroughStyle {
+                        thickness: px(1.),
+                        color: Some(text_color),
+                    });
+                    let run = TextRun {
+                        len: label.len(),
+                        font: gutter_font.clone(),
+                        color: text_color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough,
+                    };
+                    let shaped = window.text_system().shape_line(
+                        label.into(),
+                        px(MONO_SIZE),
+                        &[run],
+                        None,
+                    );
+                    let x = (bounds.origin.x + content_w - px(8.) - shaped.width())
+                        .max(bounds.origin.x + px(4.));
+                    let _ = shaped.paint(
+                        point(x, y),
+                        px(ROW_HEIGHT),
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+            });
+
+            window.paint_quad(fill(right_edge, rgb(p.border)));
+        },
+    )
+    .size_full();
+
+    let gutter_body = div()
+        .id("grid-row-number-gutter")
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_hidden()
+        .when(has_click, |d| d.cursor_pointer())
+        .on_scroll(move |ev: &ScrollEvent, window, _cx| {
+            let dy = ev.delta.pixel_delta(px(ROW_HEIGHT)).y;
+            if dy == px(0.) {
+                return;
+            }
+            let base = list_scroll_wheel.0.borrow().base_handle.clone();
+            let cur = base.offset();
+            let max_y = base.max_offset().y;
+            let next_y = (cur.y + dy).clamp(-max_y, px(0.));
+            if next_y != cur.y {
+                base.set_offset(point(cur.x, next_y));
+                window.refresh();
+            }
+        })
+        .when_some(on_click, move |d, on_click| {
+            d.on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+                let bounds = gutter_bounds_click.get();
+                let scroll_y = list_scroll_click.0.borrow().base_handle.offset().y;
+                let y_in_gutter = f32::from(ev.position.y - bounds.origin.y);
+                if let Some(display_index) =
+                    gutter_row_at_y(y_in_gutter, f32::from(scroll_y), ROW_HEIGHT, row_count)
+                {
+                    on_click(display_index, ev.modifiers, window, cx);
+                }
+            })
+        })
+        .child(gutter_canvas);
+
+    let gutter_column = div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .bottom_0()
+        .w(gutter_w)
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_end()
+                .h(px(ROW_HEIGHT))
+                .w_full()
+                .px_2()
+                .bg(rgb(p.thead))
+                .border_b_1()
+                .border_r_1()
+                .border_color(rgb(p.border))
+                .text_color(rgb(p.muted))
+                .child("#"),
+        )
+        .child(gutter_body);
+
     div()
         .size_full()
         .flex()
         .flex_col()
-        .font_family(mono_font(cx))
+        .font_family(font_family)
         .text_size(px(MONO_SIZE))
         .text_color(rgb(p.text))
         .child(
@@ -533,23 +745,28 @@ pub fn frame(
                 .min_h_0()
                 .w_full()
                 .child(
-                    div()
-                        .id("grid-scroll-x")
-                        .size_full()
-                        .overflow_x_scroll()
-                        .restrict_scroll_to_axis()
-                        .track_scroll(h_scroll)
-                        .child(
-                            div()
-                                .h_full()
-                                .min_w_full()
-                                .w(total_width)
-                                .flex()
-                                .flex_col()
-                                .child(header)
-                                .child(rows),
-                        ),
+                    div().size_full().pl(gutter_w).child(
+                        div()
+                            .id("grid-scroll-x")
+                            .size_full()
+                            .overflow_x_scroll()
+                            .restrict_scroll_to_axis()
+                            .track_scroll(h_scroll)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .min_w_full()
+                                    .w(total_width)
+                                    .flex()
+                                    .flex_col()
+                                    .child(header)
+                                    .child(rows),
+                            ),
+                    ),
                 )
+                // Rendered after `grid-scroll-x` so the gutter canvas reads the updated
+                // `list_scroll` vertical offset for the current frame with zero lag.
+                .child(gutter_column)
                 .child(
                     div()
                         .absolute()
@@ -561,10 +778,25 @@ pub fn frame(
                 ),
         )
         .child(
-            div().flex_none().w_full().h(Scrollbar::width()).child(
-                Scrollbar::horizontal(h_scroll)
-                    .mode(ScrollbarMode::Always)
-                    .viewport_from_layout(),
-            ),
+            div()
+                .flex_none()
+                .w_full()
+                .h(Scrollbar::width())
+                .flex()
+                .child(
+                    div()
+                        .flex_none()
+                        .w(gutter_w)
+                        .h_full()
+                        .border_r_1()
+                        .border_color(rgb(p.border)),
+                )
+                .child(
+                    div().flex_1().min_w_0().h_full().child(
+                        Scrollbar::horizontal(h_scroll)
+                            .mode(ScrollbarMode::Always)
+                            .viewport_from_layout(),
+                    ),
+                ),
         )
 }
