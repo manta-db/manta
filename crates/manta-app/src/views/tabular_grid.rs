@@ -12,6 +12,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::{Disableable as _, Selectable as _};
 use gpui_kit::component::Sizable as _;
@@ -2166,6 +2167,9 @@ impl TableView {
         }));
 
         div()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .flex()
             .flex_none()
             .items_center()
@@ -2195,18 +2199,33 @@ impl TableView {
             .when(self.inspector_only, |d| {
                 d.child(div().flex_none().truncate().child(self.object.clone()))
             })
-            .child(div().flex_1().min_w_0())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .justify_end()
+                    .when(self.mode == Mode::Data, |d| {
+                        d.when_some(self.edit_blocked(), |d, reason| {
+                            d.child(
+                                div()
+                                    .id("table-edit-blocked")
+                                    .min_w_0()
+                                    .max_w_full()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(p.warning))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(format!("Editing disabled: {reason}"))
+                                            .build(window, cx)
+                                    })
+                                    .child(format!("Editing disabled: {reason}")),
+                            )
+                        })
+                    }),
+            )
             .when(self.mode == Mode::Data, |d| {
-                d.when_some(self.edit_blocked(), |d, reason| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(rgb(p.warning))
-                            .child(format!("Editing disabled: {reason}")),
-                    )
-                })
-                .child(add_row_btn)
+                d.child(add_row_btn)
                 .child(v_sep(p))
                 .child(
                     ghost_button("table-refresh", "Refresh", Some(IconName::RefreshCw))
@@ -3664,12 +3683,14 @@ impl Render for TableView {
         };
         div()
             .size_full()
+            .min_w_0()
+            .overflow_hidden()
             .relative()
             .flex()
             .flex_col()
             .bg(rgb(p.panel))
             .child(self.render_toolbar(cx))
-            .child(div().flex_1().min_h_0().child(body))
+            .child(div().flex_1().min_h_0().min_w_0().child(body))
             .children(self.export.render_dialog())
             .when(self.confirm_delete_commit, |d| {
                 d.child(self.render_delete_commit_dialog(cx))

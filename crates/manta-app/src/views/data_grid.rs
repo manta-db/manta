@@ -577,7 +577,7 @@ pub fn frame(
         move |bounds, _, window, cx| {
             // Paint after `grid-scroll-x` so `list_scroll` already reflects the current frame.
             let scroll_y = list_scroll_paint.0.borrow().base_handle.offset().y;
-            window.paint_quad(fill(bounds, rgb(p.bg)));
+            window.paint_quad(fill(bounds, rgb(p.panel)));
 
             let right_edge = Bounds::new(
                 point(bounds.right() - px(1.), bounds.origin.y),
@@ -684,7 +684,7 @@ pub fn frame(
             }
             let base = list_scroll_wheel.0.borrow().base_handle.clone();
             let cur = base.offset();
-            let max_y = base.max_offset().y;
+            let max_y = base.max_offset().y.max(px(0.));
             let next_y = (cur.y + dy).clamp(-max_y, px(0.));
             if next_y != cur.y {
                 base.set_offset(point(cur.x, next_y));
@@ -788,6 +788,7 @@ pub fn frame(
                         .flex_none()
                         .w(gutter_w)
                         .h_full()
+                        .bg(rgb(p.panel))
                         .border_r_1()
                         .border_color(rgb(p.border)),
                 )
