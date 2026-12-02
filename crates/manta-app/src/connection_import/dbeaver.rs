@@ -478,7 +478,7 @@ mod tests {
                     "configuration": {
                         "host": "localhost",
                         "port": "3306",
-                        "url": "jdbc:mysql://report:s3cr3t@203.0.113.10:3307/example_db",
+                        "url": "jdbc:mysql://app_user:s3cr3t@203.0.113.10:3307/example_db",
                         "configurationType": "URL",
                         "type": "dev"
                     }
@@ -545,7 +545,7 @@ mod tests {
             .unwrap();
         assert_eq!(mysql.config.host.as_deref(), Some("203.0.113.10"));
         assert_eq!(mysql.config.port, Some(3307));
-        assert_eq!(mysql.config.username.as_deref(), Some("report"));
+        assert_eq!(mysql.config.username.as_deref(), Some("app_user"));
         assert_eq!(mysql.config.default_database.as_deref(), Some("example_db"));
         assert_eq!(mysql.secrets.password.as_deref(), Some("s3cr3t"));
         assert!(!mysql.needs_password);
@@ -591,7 +591,7 @@ mod tests {
                 "pg-manual": {
                     "provider": "postgresql",
                     "driver": "postgres-jdbc",
-                    "name": "example_prod",
+                    "name": "Example Prod",
                     "configuration": {
                         "host": "198.51.100.20",
                         "port": "5432",
@@ -603,7 +603,7 @@ mod tests {
                             "ssh_tunnel": {
                                 "enabled": true,
                                 "properties": {
-                                    "host": "bastion.internal",
+                                    "host": "bastion.example.internal",
                                     "port": 22
                                 }
                             }
@@ -639,7 +639,7 @@ mod tests {
             "pg-manual": {
                 "#connection": {
                     "user": "app_admin",
-                    "password": "s3cr3t-pg-password"
+                    "password": "example-pg-password"
                 },
                 "ssh_tunnel": {
                     "user": "ops",
@@ -686,10 +686,13 @@ mod tests {
         let manual = report
             .candidates
             .iter()
-            .find(|c| c.config.name == "example_prod")
+            .find(|c| c.config.name == "Example Prod")
             .unwrap();
         assert_eq!(manual.config.username.as_deref(), Some("app_admin"));
-        assert_eq!(manual.secrets.password.as_deref(), Some("s3cr3t-pg-password"));
+        assert_eq!(
+            manual.secrets.password.as_deref(),
+            Some("example-pg-password")
+        );
         assert!(!manual.needs_password);
         let ssh = manual.config.ssh.as_ref().unwrap();
         assert_eq!(ssh.username, "ops");
