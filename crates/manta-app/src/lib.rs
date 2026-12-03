@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod backup;
+pub mod compare;
 pub mod connection_dialog;
 pub mod connection_edit;
 pub mod connection_import;
