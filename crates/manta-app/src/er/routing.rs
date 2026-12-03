@@ -64,6 +64,14 @@ pub struct RoutedEdge {
     pub segments: Vec<PathSegment>,
     pub circles: Vec<CircleMarker>,
     pub hit_polyline: Vec<Pt>,
+    /// Axis-aligned world-space bounding box `(min_x, min_y, max_x, max_y)` enclosing
+    /// all segments (including Bezier control points) and circle markers.
+    pub bounds: (f32, f32, f32, f32),
+}
+
+/// Returns true when two `(min_x, min_y, max_x, max_y)` rectangles intersect.
+pub fn bounds_intersect(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
+    a.0 <= b.2 && a.2 >= b.0 && a.1 <= b.3 && a.3 >= b.1
 }
 
 /// Evaluates a cubic Bezier curve `(p0, c1, c2, p3)` at parameter `t` in `[0.0, 1.0]`.
@@ -161,103 +169,233 @@ pub fn route_edges(graph: &ErGraph, layout: &ErLayout, detail: DetailLevel) -> V
             continue;
         };
 
-        let pair_key = if rel.child_table <= rel.parent_table {
-            (rel.child_table.as_str(), rel.parent_table.as_str())
-        } else {
-            (rel.parent_table.as_str(), rel.child_table.as_str())
-        };
+        let pair_key = unordered_pair(&rel.child_table, &rel.parent_table);
         let parallel_idx = *pair_counts
             .entry(pair_key)
             .and_modify(|c| *c += 1)
             .or_insert(0);
-        let stagger = parallel_idx as f32 * PARALLEL_HANDLE_STEP;
 
-        let is_self_ref = rel.is_self_ref || rel.child_table == rel.parent_table;
-        let (child_side, parent_side) = choose_sides(child_card, parent_card, is_self_ref);
-        let child_dir = side_dir(child_side);
-        let parent_dir = side_dir(parent_side);
-
-        let child_ys = resolve_column_ys(child_table, child_card, &rel.child_columns, detail);
-        let parent_ys = resolve_column_ys(parent_table, parent_card, &rel.parent_columns, detail);
-
-        let mut segments = Vec::new();
-        let stub_len = STUB_LEN + parallel_idx as f32 * PARALLEL_STUB_STEP;
-
-        let is_composite = child_ys.len() > 1 || parent_ys.len() > 1;
-        let child_anchor = if is_composite {
-            emit_collector(
-                side_x(child_card, child_side),
-                child_dir,
-                stub_len,
-                &child_ys,
-                &mut segments,
-            )
-        } else {
-            Pt::new(side_x(child_card, child_side), child_ys[0])
-        };
-
-        let parent_anchor = if is_composite {
-            emit_collector(
-                side_x(parent_card, parent_side),
-                parent_dir,
-                stub_len,
-                &parent_ys,
-                &mut segments,
-            )
-        } else {
-            Pt::new(side_x(parent_card, parent_side), parent_ys[0])
-        };
-
-        let (c1, c2) = compute_control_points(
-            child_anchor,
-            parent_anchor,
+        out.push(route_single_relation(
+            rel,
+            child_table,
+            parent_table,
             child_card,
             parent_card,
-            child_side,
-            parent_side,
-            is_self_ref,
-            stagger,
-        );
-
-        segments.push(PathSegment::Cubic(child_anchor, c1, c2, parent_anchor));
-
-        let hit_polyline: Vec<Pt> = (0..=HIT_SAMPLES)
-            .map(|i| {
-                eval_cubic(
-                    child_anchor,
-                    c1,
-                    c2,
-                    parent_anchor,
-                    i as f32 / HIT_SAMPLES as f32,
-                )
-            })
-            .collect();
-
-        let (child_marker_segs, child_circles) =
-            crows_foot_geometry(child_anchor, child_dir, rel.child_cardinality);
-        let (parent_marker_segs, parent_circles) =
-            crows_foot_geometry(parent_anchor, parent_dir, rel.parent_cardinality);
-
-        segments.extend(child_marker_segs);
-        segments.extend(parent_marker_segs);
-
-        let mut circles = Vec::with_capacity(child_circles.len() + parent_circles.len());
-        circles.extend(child_circles);
-        circles.extend(parent_circles);
-
-        out.push(RoutedEdge {
-            relation_id: rel.id.clone(),
-            child_table: rel.child_table.clone(),
-            parent_table: rel.parent_table.clone(),
-            child_side,
-            parent_side,
-            segments,
-            circles,
-            hit_polyline,
-        });
+            detail,
+            parallel_idx,
+        ));
     }
 
     out
+}
+
+/// Re-routes in place only the edges touching `table_id` (used during live card drag to
+/// avoid O(all relations) re-routing on every pointer move).
+pub fn update_edges_for_table(
+    edges: &mut Vec<RoutedEdge>,
+    graph: &ErGraph,
+    layout: &ErLayout,
+    detail: DetailLevel,
+    table_id: &str,
+) {
+    let mut pair_counts: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut updated: HashMap<&str, RoutedEdge> = HashMap::new();
+
+    for rel in &graph.relations {
+        if rel.child_table != table_id && rel.parent_table != table_id {
+            continue;
+        }
+        let (Some(child_card), Some(parent_card)) = (
+            layout.card(&rel.child_table),
+            layout.card(&rel.parent_table),
+        ) else {
+            continue;
+        };
+        let (Some(child_table), Some(parent_table)) = (
+            graph.table(&rel.child_table),
+            graph.table(&rel.parent_table),
+        ) else {
+            continue;
+        };
+
+        let pair_key = unordered_pair(&rel.child_table, &rel.parent_table);
+        let parallel_idx = *pair_counts
+            .entry(pair_key)
+            .and_modify(|c| *c += 1)
+            .or_insert(0);
+
+        updated.insert(
+            rel.id.as_str(),
+            route_single_relation(
+                rel,
+                child_table,
+                parent_table,
+                child_card,
+                parent_card,
+                detail,
+                parallel_idx,
+            ),
+        );
+    }
+
+    if updated.is_empty() {
+        return;
+    }
+
+    for edge in edges.iter_mut() {
+        if let Some(replacement) = updated.remove(edge.relation_id.as_str()) {
+            *edge = replacement;
+        }
+    }
+}
+
+fn unordered_pair<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+fn route_single_relation(
+    rel: &crate::er::model::ErRelation,
+    child_table: &ErTable,
+    parent_table: &ErTable,
+    child_card: &CardRect,
+    parent_card: &CardRect,
+    detail: DetailLevel,
+    parallel_idx: usize,
+) -> RoutedEdge {
+    let stagger = parallel_idx as f32 * PARALLEL_HANDLE_STEP;
+    let is_self_ref = rel.is_self_ref || rel.child_table == rel.parent_table;
+    let (child_side, parent_side) = choose_sides(child_card, parent_card, is_self_ref);
+    let child_dir = side_dir(child_side);
+    let parent_dir = side_dir(parent_side);
+
+    let child_ys = resolve_column_ys(child_table, child_card, &rel.child_columns, detail);
+    let parent_ys = resolve_column_ys(parent_table, parent_card, &rel.parent_columns, detail);
+
+    let mut segments = Vec::new();
+    let stub_len = STUB_LEN + parallel_idx as f32 * PARALLEL_STUB_STEP;
+
+    let is_composite = child_ys.len() > 1 || parent_ys.len() > 1;
+    let child_anchor = if is_composite {
+        emit_collector(
+            side_x(child_card, child_side),
+            child_dir,
+            stub_len,
+            &child_ys,
+            &mut segments,
+        )
+    } else {
+        Pt::new(side_x(child_card, child_side), child_ys[0])
+    };
+
+    let parent_anchor = if is_composite {
+        emit_collector(
+            side_x(parent_card, parent_side),
+            parent_dir,
+            stub_len,
+            &parent_ys,
+            &mut segments,
+        )
+    } else {
+        Pt::new(side_x(parent_card, parent_side), parent_ys[0])
+    };
+
+    let (c1, c2) = compute_control_points(
+        child_anchor,
+        parent_anchor,
+        child_card,
+        parent_card,
+        child_side,
+        parent_side,
+        is_self_ref,
+        stagger,
+    );
+
+    segments.push(PathSegment::Cubic(child_anchor, c1, c2, parent_anchor));
+
+    let hit_polyline: Vec<Pt> = (0..=HIT_SAMPLES)
+        .map(|i| {
+            eval_cubic(
+                child_anchor,
+                c1,
+                c2,
+                parent_anchor,
+                i as f32 / HIT_SAMPLES as f32,
+            )
+        })
+        .collect();
+
+    let (child_marker_segs, child_circles) =
+        crows_foot_geometry(child_anchor, child_dir, rel.child_cardinality);
+    let (parent_marker_segs, parent_circles) =
+        crows_foot_geometry(parent_anchor, parent_dir, rel.parent_cardinality);
+
+    segments.extend(child_marker_segs);
+    segments.extend(parent_marker_segs);
+
+    let mut circles = Vec::with_capacity(child_circles.len() + parent_circles.len());
+    circles.extend(child_circles);
+    circles.extend(parent_circles);
+
+    let bounds = compute_edge_bounds(&segments, &circles);
+
+    RoutedEdge {
+        relation_id: rel.id.clone(),
+        child_table: rel.child_table.clone(),
+        parent_table: rel.parent_table.clone(),
+        child_side,
+        parent_side,
+        segments,
+        circles,
+        hit_polyline,
+        bounds,
+    }
+}
+
+fn compute_edge_bounds(segments: &[PathSegment], circles: &[CircleMarker]) -> (f32, f32, f32, f32) {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+
+    let mut include = |p: Pt| {
+        if p.x.is_finite() && p.y.is_finite() {
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        }
+    };
+
+    for seg in segments {
+        match *seg {
+            PathSegment::Line(a, b) => {
+                include(a);
+                include(b);
+            }
+            PathSegment::Cubic(p0, c1, c2, p3) => {
+                include(p0);
+                include(c1);
+                include(c2);
+                include(p3);
+            }
+        }
+    }
+
+    for c in circles {
+        if c.center.x.is_finite() && c.center.y.is_finite() && c.radius.is_finite() {
+            let r = c.radius.abs();
+            min_x = min_x.min(c.center.x - r);
+            min_y = min_y.min(c.center.y - r);
+            max_x = max_x.max(c.center.x + r);
+            max_y = max_y.max(c.center.y + r);
+        }
+    }
+
+    if min_x.is_finite() {
+        (min_x, min_y, max_x, max_y)
+    } else {
+        (0.0, 0.0, 0.0, 0.0)
+    }
 }
 
 /// Returns the `relation_id` of the closest routed edge within `tolerance` world px of `world_pt`.
@@ -271,9 +409,18 @@ pub fn hit_test_edge(edges: &[RoutedEdge], world_pt: Pt, tolerance: f32) -> Opti
     }
 
     let tol_sq = tolerance * tolerance;
+    let query_box = (
+        world_pt.x - tolerance,
+        world_pt.y - tolerance,
+        world_pt.x + tolerance,
+        world_pt.y + tolerance,
+    );
     let mut best: Option<(f32, &str)> = None;
 
     for edge in edges {
+        if !bounds_intersect(edge.bounds, query_box) {
+            continue;
+        }
         for pair in edge.hit_polyline.windows(2) {
             let dist_sq = point_to_segment_dist_sq(world_pt, pair[0], pair[1]);
             if dist_sq <= tol_sq && best.is_none_or(|(best_sq, _)| dist_sq < best_sq) {
@@ -1029,5 +1176,128 @@ mod tests {
             })
             .unwrap();
         assert!(((c1_x_0 - c1_x_1).abs() - PARALLEL_HANDLE_STEP).abs() < 1e-3);
+    }
+
+    #[test]
+    fn routed_edge_bounds_enclose_all_segments_and_circles() {
+        let users = tbl(
+            "users",
+            vec![col("id", "integer", false, true)],
+            vec![],
+            vec![],
+        );
+        let orders = tbl(
+            "orders",
+            vec![
+                col("id", "integer", false, true),
+                col("user_id", "integer", true, false),
+            ],
+            vec![],
+            vec![fk(&["user_id"], "users", &["id"])],
+        );
+        let graph = build_er_graph(EngineKind::Sqlite, "main", &[users, orders], None);
+        let layout = make_layout(vec![
+            CardRect {
+                table_id: "users".into(),
+                x: 40.0,
+                y: 40.0,
+                w: 200.0,
+                h: 60.0,
+            },
+            CardRect {
+                table_id: "orders".into(),
+                x: 340.0,
+                y: 80.0,
+                w: 200.0,
+                h: 90.0,
+            },
+        ]);
+        let edges = route_edges(&graph, &layout, DetailLevel::AllColumns);
+        assert_eq!(edges.len(), 1);
+        let e = &edges[0];
+        let (min_x, min_y, max_x, max_y) = e.bounds;
+        for seg in &e.segments {
+            match *seg {
+                PathSegment::Line(a, b) => {
+                    for p in [a, b] {
+                        assert!(p.x >= min_x && p.x <= max_x);
+                        assert!(p.y >= min_y && p.y <= max_y);
+                    }
+                }
+                PathSegment::Cubic(p0, c1, c2, p3) => {
+                    for p in [p0, c1, c2, p3] {
+                        assert!(p.x >= min_x && p.x <= max_x);
+                        assert!(p.y >= min_y && p.y <= max_y);
+                    }
+                }
+            }
+        }
+        for c in &e.circles {
+            assert!(c.center.x - c.radius >= min_x && c.center.x + c.radius <= max_x);
+            assert!(c.center.y - c.radius >= min_y && c.center.y + c.radius <= max_y);
+        }
+        assert!(bounds_intersect(e.bounds, (200.0, 50.0, 300.0, 120.0)));
+        assert!(!bounds_intersect(e.bounds, (900.0, 900.0, 1000.0, 1000.0)));
+    }
+
+    #[test]
+    fn update_edges_for_table_matches_full_route_edges_after_drag() {
+        let users = tbl(
+            "users",
+            vec![col("id", "integer", false, true)],
+            vec![],
+            vec![],
+        );
+        let orders = tbl(
+            "orders",
+            vec![
+                col("id", "integer", false, true),
+                col("user_id", "integer", false, false),
+            ],
+            vec![],
+            vec![fk(&["user_id"], "users", &["id"])],
+        );
+        let items = tbl(
+            "items",
+            vec![
+                col("id", "integer", false, true),
+                col("order_id", "integer", false, false),
+            ],
+            vec![],
+            vec![fk(&["order_id"], "orders", &["id"])],
+        );
+        let graph = build_er_graph(EngineKind::Sqlite, "main", &[users, orders, items], None);
+        let mut layout = make_layout(vec![
+            CardRect {
+                table_id: "users".into(),
+                x: 40.0,
+                y: 40.0,
+                w: 200.0,
+                h: 60.0,
+            },
+            CardRect {
+                table_id: "orders".into(),
+                x: 340.0,
+                y: 40.0,
+                w: 200.0,
+                h: 90.0,
+            },
+            CardRect {
+                table_id: "items".into(),
+                x: 640.0,
+                y: 40.0,
+                w: 200.0,
+                h: 90.0,
+            },
+        ]);
+        let mut edges = route_edges(&graph, &layout, DetailLevel::AllColumns);
+        // Drag `items` far to the left of `orders` (flips sides) and down.
+        let items_card = layout.card_mut("items").unwrap();
+        items_card.x = 20.0;
+        items_card.y = 260.0;
+
+        update_edges_for_table(&mut edges, &graph, &layout, DetailLevel::AllColumns, "items");
+        let full = route_edges(&graph, &layout, DetailLevel::AllColumns);
+        assert_eq!(edges, full);
     }
 }

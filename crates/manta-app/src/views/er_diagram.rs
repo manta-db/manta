@@ -27,7 +27,10 @@ use manta_app::er::model::{
     Cardinality, DetailLevel, ErGraph, ErRelation, ErTable, ExternalFk, build_er_graph,
     collect_available_schemas, resolve_schema_filter,
 };
-use manta_app::er::routing::{PathSegment, Pt, RoutedEdge, hit_test_edge, route_edges};
+use manta_app::er::routing::{
+    PathSegment, Pt, RoutedEdge, bounds_intersect, hit_test_edge, route_edges,
+    update_edges_for_table,
+};
 use manta_app::er::store::{ErLayoutHandle, ErLayoutPrefs, er_layout_key};
 use manta_app::er::{FOOTER_H, HEADER_H, ROW_H};
 use manta_app::explain::layout::{WheelDelta, is_click, wheel_zoom_steps};
@@ -49,9 +52,13 @@ use crate::views::er_diagram::helpers::*;
 const TOOLBAR_H: f32 = 36.0;
 const INSPECTOR_W: f32 = 260.0;
 const ZOOM_STEP: f32 = 0.1;
-const DOT_GRID_STEP: f32 = 20.0;
-const DOT_MIN_SCREEN_STEP: f32 = 12.0;
+const DOT_GRID_STEP: f32 = 24.0;
+const DOT_MIN_SCREEN_STEP: f32 = 22.0;
+const DOT_HIDE_BELOW_ZOOM: f32 = 0.45;
 const DOT_SIZE: f32 = 1.5;
+const CULL_MARGIN_PX: f32 = 280.0;
+const CULL_REBUILD_THRESHOLD_PX: f32 = 96.0;
+const LOD_COMPACT_ZOOM: f32 = 0.55;
 const DIM_OPACITY: f32 = 0.42;
 const TOAST_AUTO_DISMISS: Duration = Duration::from_secs(5);
 const SMALL_SCHEMA_ISOLATED_THRESHOLD: usize = 40;
@@ -139,7 +146,7 @@ pub struct ErDiagramView {
     graph: ErGraph,
     layout: ErLayout,
     pre_focus_positions: HashMap<String, [f32; 2]>,
-    routed_edges: Vec<RoutedEdge>,
+    routed_edges: Arc<Vec<RoutedEdge>>,
     view_origin: (f32, f32),
 
     selected: Option<ErSelection>,
@@ -154,6 +161,8 @@ pub struct ErDiagramView {
     viewport: Rc<Cell<(f32, f32)>>,
     viewport_origin: Rc<Cell<(f32, f32)>>,
     content_origin: Rc<Cell<(f32, f32)>>,
+    last_cull_scroll: Cell<(f32, f32)>,
+    scroll_cull_pending: bool,
     auto_fit: bool,
     pending_pan_to: Option<PendingPan>,
     wheel_carry: f32,
@@ -231,7 +240,7 @@ impl ErDiagramView {
             graph,
             layout: ErLayout::default(),
             pre_focus_positions: HashMap::new(),
-            routed_edges: Vec::new(),
+            routed_edges: Arc::new(Vec::new()),
             view_origin: (0.0, 0.0),
             selected: None,
             focus_anchor: None,
@@ -244,6 +253,8 @@ impl ErDiagramView {
             viewport: Rc::default(),
             viewport_origin: Rc::default(),
             content_origin: Rc::default(),
+            last_cull_scroll: Cell::new((0.0, 0.0)),
+            scroll_cull_pending: false,
             auto_fit: true,
             pending_pan_to: None,
             wheel_carry: 0.0,
@@ -299,6 +310,7 @@ impl ErDiagramView {
         } else if was_empty && !self.graph.tables.is_empty() {
             let key = self.layout_key();
             if !self.layouts.store().layouts.contains_key(&key) {
+                self.detail_level = default_detail_level_for(&self.graph);
                 let default_iso = default_show_isolated_for(&self.graph);
                 self.persisted_show_isolated = default_iso;
                 self.show_isolated = default_iso;
@@ -385,7 +397,7 @@ impl ErDiagramView {
         if self.layout.cards.is_empty() {
             self.viewport.set((0.0, 0.0));
         }
-        self.routed_edges = route_edges(&self.graph, &self.layout, self.detail_level);
+        self.routed_edges = Arc::new(route_edges(&self.graph, &self.layout, self.detail_level));
         self.view_origin = compute_view_origin(&self.layout, self.focus_anchor.is_some());
 
         if let Some(sel) = &self.selected {
@@ -819,7 +831,13 @@ impl ErDiagramView {
                         card.x = orig_pos.0 + dx;
                         card.y = orig_pos.1 + dy;
                     }
-                    self.routed_edges = route_edges(&self.graph, &self.layout, self.detail_level);
+                    update_edges_for_table(
+                        Arc::make_mut(&mut self.routed_edges),
+                        &self.graph,
+                        &self.layout,
+                        self.detail_level,
+                        &table_id,
+                    );
                     cx.notify();
                 }
                 self.drag_mode = Some(DragMode::MoveCard {
@@ -1373,6 +1391,9 @@ impl ErDiagramView {
             },
             move |bounds, (), window, _| {
                 window.paint_quad(fill(bounds, bg));
+                if z < DOT_HIDE_BELOW_ZOOM {
+                    return;
+                }
                 let mut step = DOT_GRID_STEP * z;
                 while step < DOT_MIN_SCREEN_STEP {
                     step *= 2.0;
@@ -1406,7 +1427,11 @@ impl ErDiagramView {
         .size_full()
     }
 
-    fn render_edges_canvas(&self, p: &Palette) -> impl IntoElement {
+    fn render_edges_canvas(
+        &self,
+        visible_world: (f32, f32, f32, f32),
+        p: &Palette,
+    ) -> impl IntoElement {
         let z = self.zoom;
         let view_origin = self.view_origin;
         let edge_base = composite(p.muted, 0.78, p.bg);
@@ -1416,8 +1441,9 @@ impl ErDiagramView {
         let circle_bg = rgb(p.bg);
         let has_selection = self.selected.is_some();
         let selected_clone = self.selected.clone();
-        let routed_edges = self.routed_edges.clone();
+        let routed_edges = Arc::clone(&self.routed_edges);
         let content_origin = self.content_origin.clone();
+        let draw_circles = z >= LOD_COMPACT_ZOOM;
 
         canvas(
             move |bounds, _, _| {
@@ -1439,60 +1465,105 @@ impl ErDiagramView {
                     None => false,
                 };
 
-                for highlight_pass in [false, true] {
-                    for edge in &routed_edges {
-                        let hi = is_highlighted(edge);
-                        if hi != highlight_pass {
-                            continue;
-                        }
-                        let (stroke_w, stroke_color) = if hi {
-                            ((1.8 * z).max(1.2), active_stroke)
-                        } else if has_selection {
-                            ((1.5 * z).max(0.9), dimmed_stroke)
-                        } else {
-                            ((1.5 * z).max(0.9), normal_stroke)
-                        };
+                let base_stroke_w = (1.5 * z).max(0.9);
+                let base_stroke_color = if has_selection {
+                    dimmed_stroke
+                } else {
+                    normal_stroke
+                };
+                let hi_stroke_w = (1.8 * z).max(1.2);
 
-                        if !edge.segments.is_empty() {
-                            let mut pb = PathBuilder::stroke(px(stroke_w));
-                            for seg in &edge.segments {
-                                match *seg {
-                                    PathSegment::Line(a, b) => {
-                                        pb.move_to(to_screen(a));
-                                        pb.line_to(to_screen(b));
-                                    }
-                                    PathSegment::Cubic(p0, c1, c2, p3) => {
-                                        pb.move_to(to_screen(p0));
-                                        pb.cubic_bezier_to(
-                                            to_screen(p3),
-                                            to_screen(c1),
-                                            to_screen(c2),
-                                        );
-                                    }
-                                }
-                            }
-                            if let Ok(path) = pb.build() {
-                                window.paint_path(path, stroke_color);
-                            }
-                        }
+                let mut base_pb = PathBuilder::stroke(px(base_stroke_w));
+                let mut base_has_segs = false;
+                let mut hi_pb = PathBuilder::stroke(px(hi_stroke_w));
+                let mut hi_has_segs = false;
+                let mut base_circles = Vec::new();
+                let mut hi_circles = Vec::new();
 
-                        for circle in &edge.circles {
-                            let c = to_screen(circle.center);
-                            let r = (circle.radius * z).max(1.5);
-                            let outer = r + stroke_w * 0.5;
-                            window.paint_quad(quad(
-                                Bounds::new(
-                                    point(c.x - px(outer), c.y - px(outer)),
-                                    size(px(outer * 2.0), px(outer * 2.0)),
-                                ),
-                                Corners::all(px(outer)),
-                                circle_bg,
-                                Edges::all(px(stroke_w)),
-                                stroke_color,
-                                BorderStyle::Solid,
-                            ));
+                for edge in routed_edges.iter() {
+                    if !bounds_intersect(edge.bounds, visible_world) {
+                        continue;
+                    }
+                    let hi = is_highlighted(edge);
+                    let (pb, has_segs, circles_out) = if hi {
+                        (&mut hi_pb, &mut hi_has_segs, &mut hi_circles)
+                    } else {
+                        (&mut base_pb, &mut base_has_segs, &mut base_circles)
+                    };
+
+                    for seg in &edge.segments {
+                        match *seg {
+                            PathSegment::Line(a, b) => {
+                                pb.move_to(to_screen(a));
+                                pb.line_to(to_screen(b));
+                                *has_segs = true;
+                            }
+                            PathSegment::Cubic(p0, c1, c2, p3) => {
+                                pb.move_to(to_screen(p0));
+                                pb.cubic_bezier_to(
+                                    to_screen(p3),
+                                    to_screen(c1),
+                                    to_screen(c2),
+                                );
+                                *has_segs = true;
+                            }
                         }
                     }
+
+                    if draw_circles {
+                        for circle in &edge.circles {
+                            let r = circle.radius.abs();
+                            let cbox = (
+                                circle.center.x - r,
+                                circle.center.y - r,
+                                circle.center.x + r,
+                                circle.center.y + r,
+                            );
+                            if bounds_intersect(cbox, visible_world) {
+                                circles_out.push(*circle);
+                            }
+                        }
+                    }
+                }
+
+                if base_has_segs && let Ok(path) = base_pb.build() {
+                    window.paint_path(path, base_stroke_color);
+                }
+                for circle in base_circles {
+                    let c = to_screen(circle.center);
+                    let r = (circle.radius * z).max(1.5);
+                    let outer = r + base_stroke_w * 0.5;
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            point(c.x - px(outer), c.y - px(outer)),
+                            size(px(outer * 2.0), px(outer * 2.0)),
+                        ),
+                        Corners::all(px(outer)),
+                        circle_bg,
+                        Edges::all(px(base_stroke_w)),
+                        base_stroke_color,
+                        BorderStyle::Solid,
+                    ));
+                }
+
+                if hi_has_segs && let Ok(path) = hi_pb.build() {
+                    window.paint_path(path, active_stroke);
+                }
+                for circle in hi_circles {
+                    let c = to_screen(circle.center);
+                    let r = (circle.radius * z).max(1.5);
+                    let outer = r + hi_stroke_w * 0.5;
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            point(c.x - px(outer), c.y - px(outer)),
+                            size(px(outer * 2.0), px(outer * 2.0)),
+                        ),
+                        Corners::all(px(outer)),
+                        circle_bg,
+                        Edges::all(px(hi_stroke_w)),
+                        active_stroke,
+                        BorderStyle::Solid,
+                    ));
                 }
             },
         )
@@ -1553,6 +1624,20 @@ impl ErDiagramView {
 
         let z = self.zoom;
         let (content_w, content_h) = self.content_bounds();
+        let scroll_off = self.scroll.offset();
+        let scroll_xy = (scroll_off.x.as_f32(), scroll_off.y.as_f32());
+        self.last_cull_scroll.set(scroll_xy);
+        let visible_world = visible_world_rect(
+            self.viewport.get(),
+            scroll_xy,
+            self.view_origin,
+            z,
+            CULL_MARGIN_PX,
+        );
+        let dragging_table_id = match &self.drag_mode {
+            Some(DragMode::MoveCard { table_id, .. }) => Some(table_id.as_str()),
+            _ => None,
+        };
         let active_set = self.active_highlight_tables();
         let search_set: HashSet<&str> = self.search_matches.iter().map(String::as_str).collect();
         let current_search_id = self
@@ -1566,6 +1651,11 @@ impl ErDiagramView {
             .into_iter()
             .enumerate()
             .filter_map(|(idx, card)| {
+                if dragging_table_id != Some(card.table_id.as_str())
+                    && !is_card_in_viewport(card, visible_world)
+                {
+                    return None;
+                }
                 let table = self.graph.table(&card.table_id)?;
                 let dimmed = active_set
                     .as_ref()
@@ -1613,7 +1703,7 @@ impl ErDiagramView {
                     cx.notify();
                 }),
             )
-            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                 let m = &event.modifiers;
                 let zoom_key = if cfg!(target_os = "macos") {
                     m.platform
@@ -1621,6 +1711,19 @@ impl ErDiagramView {
                     m.control
                 };
                 if !zoom_key {
+                    if !this.scroll_cull_pending {
+                        this.scroll_cull_pending = true;
+                        cx.on_next_frame(window, |this, _, cx| {
+                            this.scroll_cull_pending = false;
+                            let cur = this.scroll.offset();
+                            let last = this.last_cull_scroll.get();
+                            if (cur.x.as_f32() - last.0).abs() > CULL_REBUILD_THRESHOLD_PX
+                                || (cur.y.as_f32() - last.1).abs() > CULL_REBUILD_THRESHOLD_PX
+                            {
+                                cx.notify();
+                            }
+                        });
+                    }
                     return;
                 }
                 let delta = match event.delta {
@@ -1636,7 +1739,7 @@ impl ErDiagramView {
                 }
                 cx.stop_propagation();
             }))
-            .child(self.render_edges_canvas(p))
+            .child(self.render_edges_canvas(visible_world, p))
             .children(cards);
 
         div()
@@ -1733,11 +1836,10 @@ impl ErDiagramView {
             _ => None,
         };
 
-        let visible = table.visible_columns(self.detail_level);
-        let hidden_count = table.columns.len().saturating_sub(visible.len());
         let table_id = table.id.clone();
         let orig_x = card.x;
         let orig_y = card.y;
+        let compact_lod = is_compact_lod(z);
 
         let header = div()
             .relative()
@@ -1747,7 +1849,7 @@ impl ErDiagramView {
             .flex_none()
             .items_center()
             .gap(px(4.0 * z))
-            .px(px(10.0 * z))
+            .px(px((10.0 * z).max(4.0)))
             .bg(rgb(header_bg))
             .border_b_1()
             .border_color(rgb(p.border))
@@ -1767,7 +1869,7 @@ impl ErDiagramView {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(12.0 * z))
+                    .text_size(px((12.0 * z).max(8.5)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(p.text))
                     .child(table.name.clone()),
@@ -1779,6 +1881,84 @@ impl ErDiagramView {
                         .text_color(rgb(p.accent)),
                 )
             });
+
+        let border_overlay = div()
+            .absolute()
+            .inset_0()
+            .rounded(radius)
+            .when(is_selected, |d| d.border_2().border_color(rgb(p.accent)))
+            .when(!is_selected && is_current_match, |d| {
+                d.border_2().border_color(rgb(p.warning))
+            })
+            .when(!is_selected && !is_current_match && is_search_match, |d| {
+                d.border_2()
+                    .border_color(rgb(composite(p.warning, 0.70, p.border)))
+            })
+            .when(!is_selected && !is_search_match, |d| {
+                d.border_1().border_color(rgb(base_border))
+            });
+
+        let base_card = div()
+            .id(("er-table-card", idx))
+            .absolute()
+            .left(px((card.x - ox) * z))
+            .top(px((card.y - oy) * z))
+            .w(px(card.w * z))
+            .h(px(card.h * z))
+            .flex()
+            .flex_col()
+            .rounded(radius)
+            .bg(rgb(p.panel))
+            .overflow_hidden()
+            .cursor_pointer()
+            .when(dimmed && !is_search_match, |d| d.opacity(DIM_OPACITY))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.take_focus(window, cx);
+                    if event.click_count >= 2 {
+                        this.drag_mode = None;
+                        cx.emit(ErDiagramEvent::OpenTable(table_id.clone()));
+                        return;
+                    }
+                    this.drag_mode = Some(DragMode::MoveCard {
+                        table_id: table_id.clone(),
+                        start_mouse: event.position,
+                        orig_pos: (orig_x, orig_y),
+                        moved: false,
+                    });
+                }),
+            )
+            .child(header);
+
+        if compact_lod {
+            let col_count = table.columns.len();
+            let fk_count = table.columns.iter().filter(|c| c.is_fk).count();
+            let summary = if fk_count > 0 {
+                format!("{col_count} cols · {fk_count} FK")
+            } else {
+                format!("{col_count} cols")
+            };
+            return base_card
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .px(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(9.0))
+                        .text_color(rgb(p.muted))
+                        .truncate()
+                        .child(summary),
+                )
+                .child(border_overlay);
+        }
+
+        let visible = table.visible_columns(self.detail_level);
+        let hidden_count = table.columns.len().saturating_sub(visible.len());
 
         let rows = visible.into_iter().enumerate().map(|(row_idx, (_, col))| {
             let is_rel_col = selected_rel.is_some_and(|rel| {
@@ -1843,55 +2023,7 @@ impl ErDiagramView {
                 )
         });
 
-        let border_overlay = div()
-            .absolute()
-            .inset_0()
-            .rounded(radius)
-            .when(is_selected, |d| d.border_2().border_color(rgb(p.accent)))
-            .when(!is_selected && is_current_match, |d| {
-                d.border_2().border_color(rgb(p.warning))
-            })
-            .when(!is_selected && !is_current_match && is_search_match, |d| {
-                d.border_2()
-                    .border_color(rgb(composite(p.warning, 0.70, p.border)))
-            })
-            .when(!is_selected && !is_search_match, |d| {
-                d.border_1().border_color(rgb(base_border))
-            });
-
-        div()
-            .id(("er-table-card", idx))
-            .absolute()
-            .left(px((card.x - ox) * z))
-            .top(px((card.y - oy) * z))
-            .w(px(card.w * z))
-            .h(px(card.h * z))
-            .flex()
-            .flex_col()
-            .rounded(radius)
-            .bg(rgb(p.panel))
-            .overflow_hidden()
-            .cursor_pointer()
-            .when(dimmed && !is_search_match, |d| d.opacity(DIM_OPACITY))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    this.take_focus(window, cx);
-                    if event.click_count >= 2 {
-                        this.drag_mode = None;
-                        cx.emit(ErDiagramEvent::OpenTable(table_id.clone()));
-                        return;
-                    }
-                    this.drag_mode = Some(DragMode::MoveCard {
-                        table_id: table_id.clone(),
-                        start_mouse: event.position,
-                        orig_pos: (orig_x, orig_y),
-                        moved: false,
-                    });
-                }),
-            )
-            .child(header)
+        base_card
             .children(rows)
             .when(
                 self.detail_level == DetailLevel::KeysOnly && hidden_count > 0,
@@ -2750,7 +2882,10 @@ fn load_initial_prefs(
     graph: &ErGraph,
 ) -> (ErLayoutPrefs, bool) {
     let has_stored = layouts.store().layouts.contains_key(key);
-    let prefs = layouts.get(key);
+    let mut prefs = layouts.get(key);
+    if !has_stored {
+        prefs.detail_level = default_detail_level_for(graph);
+    }
     let show_isolated = if has_stored {
         prefs.show_isolated
     } else {
@@ -3191,6 +3326,48 @@ mod helpers {
             _ => database.to_string(),
         }
     }
+
+    pub(super) fn visible_world_rect(
+        viewport: (f32, f32),
+        scroll_offset: (f32, f32),
+        view_origin: (f32, f32),
+        zoom: f32,
+        margin_px: f32,
+    ) -> (f32, f32, f32, f32) {
+        let z = zoom.max(1e-3);
+        let (vw, vh) = if viewport.0 > 0.0 && viewport.1 > 0.0 {
+            viewport
+        } else {
+            (1440.0, 900.0)
+        };
+        let min_x = view_origin.0 + (-scroll_offset.0 - margin_px) / z;
+        let max_x = view_origin.0 + (-scroll_offset.0 + vw + margin_px) / z;
+        let min_y = view_origin.1 + (-scroll_offset.1 - margin_px) / z;
+        let max_y = view_origin.1 + (-scroll_offset.1 + vh + margin_px) / z;
+        (min_x, min_y, max_x, max_y)
+    }
+
+    pub(super) fn is_card_in_viewport(
+        card: &CardRect,
+        visible_world: (f32, f32, f32, f32),
+    ) -> bool {
+        card.x <= visible_world.2
+            && card.right() >= visible_world.0
+            && card.y <= visible_world.3
+            && card.bottom() >= visible_world.1
+    }
+
+    pub(super) fn is_compact_lod(zoom: f32) -> bool {
+        zoom < super::LOD_COMPACT_ZOOM
+    }
+
+    pub(super) fn default_detail_level_for(graph: &ErGraph) -> DetailLevel {
+        if graph.tables.len() > super::SMALL_SCHEMA_ISOLATED_THRESHOLD {
+            DetailLevel::KeysOnly
+        } else {
+            DetailLevel::AllColumns
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3211,10 +3388,11 @@ mod tests {
 
     use super::helpers::{
         atomic_write_bytes, commit_card_drag_positions, compute_center_scroll_offset,
-        compute_search_matches, effective_pan_viewport, fk_badge_colors, focus_pill_colors,
-        is_warning_fk_action, pk_badge_colors, relation_summary_phrase, schema_badge_label,
-        screen_to_world, selected_rel_row_bg, should_schedule_next_frame,
-        should_show_schema_dropdown, step_er_zoom, suggested_export_name, warning_chip_colors,
+        compute_search_matches, default_detail_level_for, effective_pan_viewport, fk_badge_colors,
+        focus_pill_colors, is_card_in_viewport, is_compact_lod, is_warning_fk_action,
+        pk_badge_colors, relation_summary_phrase, schema_badge_label, screen_to_world,
+        selected_rel_row_bg, should_schedule_next_frame, should_show_schema_dropdown,
+        step_er_zoom, suggested_export_name, visible_world_rect, warning_chip_colors,
     };
 
     fn tbl(name: &str, schema: Option<&str>) -> ObjectSchema {
@@ -3615,5 +3793,55 @@ mod tests {
         assert!(!should_show_schema_dropdown(&sqlite, None));
         assert_eq!(schema_badge_label("main", &sqlite, None), "main");
         assert_eq!(schema_badge_label("local.db", &sqlite, None), "local.db · main");
+    }
+
+    #[test]
+    fn visible_world_rect_and_card_culling_filter_offscreen_cards() {
+        let vis = visible_world_rect((1000.0, 700.0), (-500.0, -300.0), (0.0, 0.0), 1.0, 200.0);
+        assert_eq!(vis, (300.0, 100.0, 1700.0, 1200.0));
+
+        let offscreen_left = CardRect {
+            table_id: "left".into(),
+            x: 40.0,
+            y: 200.0,
+            w: 200.0,
+            h: 100.0,
+        };
+        let onscreen = CardRect {
+            table_id: "mid".into(),
+            x: 600.0,
+            y: 400.0,
+            w: 220.0,
+            h: 120.0,
+        };
+        let offscreen_right = CardRect {
+            table_id: "right".into(),
+            x: 2000.0,
+            y: 400.0,
+            w: 200.0,
+            h: 100.0,
+        };
+        assert!(!is_card_in_viewport(&offscreen_left, vis));
+        assert!(is_card_in_viewport(&onscreen, vis));
+        assert!(!is_card_in_viewport(&offscreen_right, vis));
+
+        // Unmeasured viewport falls back to a sensible window rather than culling everything.
+        let fallback = visible_world_rect((0.0, 0.0), (0.0, 0.0), (0.0, 0.0), 1.0, 200.0);
+        assert!(is_card_in_viewport(&offscreen_left, fallback));
+    }
+
+    #[test]
+    fn large_schema_defaults_to_keys_only_and_lod_triggers_below_threshold() {
+        assert!(is_compact_lod(0.4));
+        assert!(!is_compact_lod(0.55));
+        assert!(!is_compact_lod(1.0));
+
+        let make_tables = |n: usize| -> Vec<ObjectSchema> {
+            (0..n).map(|i| tbl(&format!("t_{i}"), None)).collect()
+        };
+        let small = build_er_graph(EngineKind::Sqlite, "db", &make_tables(10), None);
+        let large = build_er_graph(EngineKind::Sqlite, "db", &make_tables(60), None);
+        assert_eq!(default_detail_level_for(&small), DetailLevel::AllColumns);
+        assert_eq!(default_detail_level_for(&large), DetailLevel::KeysOnly);
     }
 }
