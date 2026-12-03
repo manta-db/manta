@@ -21,9 +21,12 @@ manta-terminal = { path = "../manta-terminal" }
 notify-rust = "4"
 percent-encoding = "2"
 regex = "1"
+resvg = "0.46"
 rusqlite = "0.37"
+rust-sugiyama = "0.4"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+tiny-skia = "0.11"
 tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
 url = "2"
 uuid = { workspace = true, features = ["v4"] }

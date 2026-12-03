@@ -119,6 +119,16 @@ pub fn highlight_swatch_rgb(color: HighlightColor) -> u32 {
     }
 }
 
+/// Six semantic swatches assigned to connected ER Diagram clusters (reserving Red/Coral for selection).
+pub const ER_CLUSTER_SWATCHES: [HighlightColor; 6] = [
+    HighlightColor::Blue,
+    HighlightColor::Green,
+    HighlightColor::Purple,
+    HighlightColor::Cyan,
+    HighlightColor::Amber,
+    HighlightColor::Pink,
+];
+
 /// Returns `(rgb, alpha)` calibrated so compositing the highlight tint over row surfaces
 /// keeps WCAG AA (`>= 4.5`) text contrast in both dark and light themes.
 pub fn highlight_tint(palette: &Palette, color: HighlightColor) -> (u32, f32) {

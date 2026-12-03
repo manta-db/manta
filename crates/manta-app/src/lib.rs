@@ -7,6 +7,7 @@ pub mod connection_edit;
 pub mod connection_import;
 pub mod connection_org;
 pub mod connection_url;
+pub mod er;
 pub mod explain;
 pub mod explorer;
 pub mod export;
