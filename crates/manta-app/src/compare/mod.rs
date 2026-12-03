@@ -1,6 +1,7 @@
 //! GPUI-free database Compare & Sync domain types and diff/SQL engines.
 
 pub mod schema_diff;
+pub mod schema_sql;
 
 use manta_core::connection::{AccessMode, EngineKind, EnvTag};
 
