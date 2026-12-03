@@ -18,3 +18,11 @@ portable-pty = "0.9.0"
 # Fixes a panic on Vietnamese (Latin-1 COMPOUND_TEXT) IME input under X11; see vendor/xim-ctext/PATCHED.md.
 [patch.crates-io]
 xim-ctext = { path = "vendor/xim-ctext" }
+
+# Keep dev/test binaries small: ~94% of each test binary was debug info (~800 MB each).
+# Backtraces keep file:line; switch to `debug = true` temporarily for gdb/lldb variable inspection.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
