@@ -337,20 +337,20 @@ impl CompareSyncView {
     }
 
     fn pick_database(&mut self, side: EndpointSide, database: String, cx: &mut Context<Self>) {
+        if self.slot(side).spec.is_none() {
+            return;
+        }
+        if should_skip_pick_database(self.slot(side), &database, self.session.mode) {
+            self.keys_popover_open = false;
+            cx.notify();
+            return;
+        }
         self.keys_popover_open = false;
         self.where_error = None;
         self.session.clear_stale_compare_state();
         self.row_col_widths.clear();
         self.row_display_order.clear();
 
-        let already_loaded = {
-            let slot = self.slot(side);
-            slot.spec.as_ref().is_some_and(|s| s.database == database)
-                && !slot.pg_schemas.is_empty()
-        };
-        if already_loaded {
-            return;
-        }
         let Some(spec) = self.slot_mut(side).spec.as_mut() else {
             return;
         };
@@ -448,8 +448,7 @@ impl CompareSyncView {
 
     fn ensure_rows_metadata_loaded(&mut self, cx: &mut Context<Self>) {
         for side in [EndpointSide::Source, EndpointSide::Target] {
-            let slot = self.slot(side);
-            if slot.spec.is_some() && !slot.objects_ready && !slot.meta_loading {
+            if should_fetch_rows_metadata(self.slot(side)) {
                 self.load_endpoint_metadata(side, true, cx);
             }
         }
@@ -470,10 +469,11 @@ impl CompareSyncView {
         }
         slot.meta_gen = slot.meta_gen.wrapping_add(1);
         slot.meta_loading = true;
-        slot.meta_error = None;
-        let generation = slot.meta_gen;
         let have_dbs = !slot.databases.is_empty();
         let have_objects = slot.objects_ready;
+        slot.meta_loading_objects = also_load_objects && !have_objects;
+        slot.meta_error = None;
+        let generation = slot.meta_gen;
         let manager = self.manager.clone();
 
         let job = self.runtime.spawn(async move {
@@ -507,12 +507,15 @@ impl CompareSyncView {
                 Err(e) => Err(format!("Metadata load failed: {e}")),
             };
             this.update(cx, |this, cx| {
+                let in_rows_mode = this.session.mode == CompareMode::Rows;
                 let slot = this.slot_mut(side);
                 if slot.meta_gen != generation {
                     return;
                 }
                 slot.meta_job = None;
                 slot.meta_loading = false;
+                slot.meta_loading_objects = false;
+                let mut should_retry_objects = false;
                 match res {
                     Ok((dbs, active_db, pg_schemas, objects)) => {
                         if !dbs.is_empty() {
@@ -533,12 +536,17 @@ impl CompareSyncView {
                         if let Some(objs) = objects {
                             slot.objects = objs;
                             slot.objects_ready = true;
+                        } else if in_rows_mode && !slot.objects_ready {
+                            should_retry_objects = true;
                         }
                         this.session.refresh_common_tables();
                     }
                     Err(err) => {
                         slot.meta_error = Some(err);
                     }
+                }
+                if should_retry_objects {
+                    this.load_endpoint_metadata(side, true, cx);
                 }
                 cx.notify();
             })
@@ -794,31 +802,9 @@ impl CompareSyncView {
     }
 
     fn apply_bulk_selection(&mut self, kind: BulkSelectionKind, cx: &mut Context<Self>) {
-        if self.session.comparing || self.session.applying {
-            return;
+        if self.session.apply_bulk_selection(kind) {
+            cx.notify();
         }
-        match self.session.mode {
-            CompareMode::Schema => {
-                if let Some(diff) = &mut self.session.schema_diff {
-                    match kind {
-                        BulkSelectionKind::Safe => diff.select_safe(),
-                        BulkSelectionKind::All => diff.select_all(),
-                        BulkSelectionKind::None => diff.clear_selection(),
-                    }
-                }
-            }
-            CompareMode::Rows => {
-                if let Some(diff) = &mut self.session.row_diff {
-                    match kind {
-                        BulkSelectionKind::Safe => diff.select_safe(),
-                        BulkSelectionKind::All => diff.select_all(),
-                        BulkSelectionKind::None => diff.clear_selection(),
-                    }
-                }
-            }
-        }
-        self.session.recompile_script();
-        cx.notify();
     }
 
     fn toggle_schema_table(&mut self, table_idx: usize, cx: &mut Context<Self>) {
@@ -858,16 +844,11 @@ impl CompareSyncView {
     }
 
     fn is_schema_cross_engine(&self) -> bool {
-        matches!(
-            self.current_sync_capability(),
-            Some(SyncCapability::CrossEngineReadOnly)
-        )
+        self.session.is_schema_cross_engine()
     }
 
     fn current_sync_capability(&self) -> Option<SyncCapability> {
-        let src = self.session.source.spec.as_ref()?;
-        let tgt = self.session.target.spec.as_ref()?;
-        Some(sync_capability(self.session.mode, src, tgt))
+        self.session.current_sync_capability()
     }
 
     fn apply_block(&self) -> Option<ApplyBlockReason> {
@@ -1509,11 +1490,7 @@ impl CompareSyncView {
                 .child(format!("{label} ({count})"))
         };
 
-        let has_diff = match self.session.mode {
-            CompareMode::Schema => self.session.schema_diff.is_some(),
-            CompareMode::Rows => self.session.row_diff.is_some(),
-        };
-        let bulk_disabled = !has_diff || self.session.comparing || self.session.applying;
+        let bulk_disabled = self.session.bulk_selection_disabled();
         let has_search = !self.search_input.read(cx).value().trim().is_empty();
 
         div()
@@ -4082,6 +4059,7 @@ mod helpers {
         pub(super) objects: Vec<ObjectSchema>,
         pub(super) objects_ready: bool,
         pub(super) meta_loading: bool,
+        pub(super) meta_loading_objects: bool,
         pub(super) meta_error: Option<String>,
         pub(super) meta_job: Option<AbortHandle>,
         pub(super) meta_gen: u64,
@@ -4099,6 +4077,7 @@ mod helpers {
             self.objects.clear();
             self.objects_ready = false;
             self.meta_loading = false;
+            self.meta_loading_objects = false;
             self.meta_error = None;
         }
     }
@@ -4158,10 +4137,12 @@ mod helpers {
             if let Some(job) = self.source.meta_job.take() {
                 job.abort();
                 self.source.meta_loading = false;
+                self.source.meta_loading_objects = false;
             }
             if let Some(job) = self.target.meta_job.take() {
                 job.abort();
                 self.target.meta_loading = false;
+                self.target.meta_loading_objects = false;
             }
             self.source.meta_gen = self.source.meta_gen.wrapping_add(1);
             self.target.meta_gen = self.target.meta_gen.wrapping_add(1);
@@ -4265,6 +4246,61 @@ mod helpers {
             }
         }
 
+        pub(super) fn current_sync_capability(&self) -> Option<SyncCapability> {
+            let src = self.source.spec.as_ref()?;
+            let tgt = self.target.spec.as_ref()?;
+            Some(sync_capability(self.mode, src, tgt))
+        }
+
+        pub(super) fn is_schema_cross_engine(&self) -> bool {
+            matches!(
+                self.current_sync_capability(),
+                Some(SyncCapability::CrossEngineReadOnly)
+            )
+        }
+
+        pub(super) fn bulk_selection_disabled(&self) -> bool {
+            let has_diff = match self.mode {
+                CompareMode::Schema => self.schema_diff.is_some(),
+                CompareMode::Rows => self.row_diff.is_some(),
+            };
+            !has_diff
+                || self.comparing
+                || self.applying
+                || (self.mode == CompareMode::Schema && self.is_schema_cross_engine())
+        }
+
+        pub(super) fn apply_bulk_selection(&mut self, kind: BulkSelectionKind) -> bool {
+            if self.comparing
+                || self.applying
+                || (self.mode == CompareMode::Schema && self.is_schema_cross_engine())
+            {
+                return false;
+            }
+            match self.mode {
+                CompareMode::Schema => {
+                    if let Some(diff) = &mut self.schema_diff {
+                        match kind {
+                            BulkSelectionKind::Safe => diff.select_safe(),
+                            BulkSelectionKind::All => diff.select_all(),
+                            BulkSelectionKind::None => diff.clear_selection(),
+                        }
+                    }
+                }
+                CompareMode::Rows => {
+                    if let Some(diff) = &mut self.row_diff {
+                        match kind {
+                            BulkSelectionKind::Safe => diff.select_safe(),
+                            BulkSelectionKind::All => diff.select_all(),
+                            BulkSelectionKind::None => diff.clear_selection(),
+                        }
+                    }
+                }
+            }
+            self.recompile_script();
+            true
+        }
+
         pub(super) fn recompile_script(&mut self) {
             let Some(tgt) = self.target.spec.as_ref() else {
                 self.cached_script = None;
@@ -4276,15 +4312,44 @@ mod helpers {
                     .as_ref()
                     .map(|diff| compile_schema_sync(diff, tgt.engine, tgt.schema.as_deref())),
                 CompareMode::Rows => self.row_diff.as_ref().map(|diff| {
+                    let target_table_name = self
+                        .selected_common_table()
+                        .filter(|tbl| tbl.source.name == diff.table_name)
+                        .or_else(|| {
+                            self.common_tables
+                                .iter()
+                                .find(|tbl| tbl.source.name == diff.table_name)
+                        })
+                        .map_or(diff.table_name.as_str(), |tbl| tbl.target.name.as_str());
                     let tgt_ref = object_ref(
                         tgt.engine,
                         diff.target_schema.as_deref().or(tgt.schema.as_deref()),
-                        &diff.table_name,
+                        target_table_name,
                     );
                     compile_row_sync(diff, tgt.engine, &tgt_ref)
                 }),
             };
         }
+    }
+
+    pub(super) fn should_fetch_rows_metadata(slot: &EndpointSlot) -> bool {
+        slot.spec.is_some() && !slot.objects_ready && !slot.meta_loading_objects
+    }
+
+    pub(super) fn should_skip_pick_database(
+        slot: &EndpointSlot,
+        database: &str,
+        mode: CompareMode,
+    ) -> bool {
+        let Some(spec) = &slot.spec else {
+            return false;
+        };
+        if spec.database != database || slot.meta_loading || slot.meta_error.is_some() {
+            return false;
+        }
+        let pg_ok = spec.engine != EngineKind::Postgres || !slot.pg_schemas.is_empty();
+        let objs_ok = mode != CompareMode::Rows || slot.objects_ready;
+        pg_ok && objs_ok
     }
 
     pub(super) fn endpoint_from_config(cfg: &ConnectionConfig) -> EndpointSpec {
@@ -5379,5 +5444,225 @@ mod tests {
             let join_err = pending.await.unwrap_err();
             assert!(join_err.is_cancelled());
         });
+    }
+
+    #[test]
+    fn cross_engine_bulk_selection_is_locked() {
+        let mut session = CompareSessionState {
+            mode: CompareMode::Schema,
+            source: EndpointSlot {
+                spec: Some(ep(
+                    "src",
+                    EngineKind::Postgres,
+                    EnvTag::Local,
+                    AccessMode::AutoApprove,
+                    "app",
+                    Some("public"),
+                )),
+                ..Default::default()
+            },
+            target: EndpointSlot {
+                spec: Some(ep(
+                    "tgt",
+                    EngineKind::MySql,
+                    EnvTag::Local,
+                    AccessMode::AutoApprove,
+                    "app",
+                    None,
+                )),
+                ..Default::default()
+            },
+            schema_diff: Some(SchemaDiff {
+                source_engine: EngineKind::Postgres,
+                target_engine: EngineKind::MySql,
+                source_schema: Some("public".into()),
+                target_schema: None,
+                tables: vec![TableSchemaDiff {
+                    table_name: "legacy_tbl".into(),
+                    source: None,
+                    target: None,
+                    status: DiffStatus::OnlyTarget,
+                    unsupported_reason: None,
+                    checked: false,
+                    items: vec![],
+                }],
+            }),
+            ..Default::default()
+        };
+
+        assert!(session.bulk_selection_disabled());
+        assert!(!session.apply_bulk_selection(BulkSelectionKind::All));
+        assert!(!session.schema_diff.as_ref().unwrap().tables[0].checked);
+        assert!(!session.apply_bulk_selection(BulkSelectionKind::Safe));
+        assert!(!session.apply_bulk_selection(BulkSelectionKind::None));
+    }
+
+    #[test]
+    fn rows_recompile_script_uses_target_table_casing() {
+        let col_id = ColumnInfo {
+            name: "id".into(),
+            data_type: "int4".into(),
+            nullable: false,
+            is_primary_key: true,
+            default_value: None,
+            is_auto_generated: false,
+            origin: None,
+            is_generated: false,
+            on_update_expr: None,
+            enum_values: Vec::new(),
+        };
+        let col_name = ColumnInfo {
+            name: "name".into(),
+            data_type: "text".into(),
+            nullable: false,
+            is_primary_key: false,
+            default_value: None,
+            is_auto_generated: false,
+            origin: None,
+            is_generated: false,
+            on_update_expr: None,
+            enum_values: Vec::new(),
+        };
+        let src_obj = ObjectSchema {
+            name: "Users".into(),
+            schema: None,
+            kind: "table".into(),
+            columns: vec![col_id.clone(), col_name.clone()],
+            indexes: vec![],
+            foreign_keys: vec![],
+        };
+        let tgt_obj = ObjectSchema {
+            name: "users".into(),
+            schema: Some("public".into()),
+            kind: "table".into(),
+            columns: vec![col_id.clone(), col_name.clone()],
+            indexes: vec![],
+            foreign_keys: vec![],
+        };
+
+        let mut session = CompareSessionState {
+            mode: CompareMode::Rows,
+            source: EndpointSlot {
+                spec: Some(ep(
+                    "src",
+                    EngineKind::MySql,
+                    EnvTag::Local,
+                    AccessMode::ReadOnly,
+                    "app",
+                    None,
+                )),
+                objects: vec![src_obj.clone()],
+                objects_ready: true,
+                ..Default::default()
+            },
+            target: EndpointSlot {
+                spec: Some(ep(
+                    "tgt",
+                    EngineKind::Postgres,
+                    EnvTag::Staging,
+                    AccessMode::ApprovalRequired,
+                    "app",
+                    Some("public"),
+                )),
+                objects: vec![tgt_obj.clone()],
+                objects_ready: true,
+                ..Default::default()
+            },
+            row_diff: Some(RowDiffResult {
+                table_name: "Users".into(),
+                source_engine: EngineKind::MySql,
+                target_engine: EngineKind::Postgres,
+                source_schema: None,
+                target_schema: Some("public".into()),
+                key_columns: vec!["id".into()],
+                key_col_indices: vec![0],
+                compared_columns: vec![
+                    AlignedColumn {
+                        source_idx: 0,
+                        target_idx: 0,
+                        source_info: col_id.clone(),
+                        target_info: col_id,
+                        writable: true,
+                    },
+                    AlignedColumn {
+                        source_idx: 1,
+                        target_idx: 1,
+                        source_info: col_name.clone(),
+                        target_info: col_name,
+                        writable: true,
+                    },
+                ],
+                source_only_columns: vec![],
+                target_only_columns: vec![],
+                entries: vec![RowDiffEntry {
+                    key_display: "1".into(),
+                    status: DiffStatus::OnlySource,
+                    checked: true,
+                    source_values: vec![Value::Int(1), Value::Text("Alice".into())],
+                    target_values: vec![],
+                    changed_col_indices: vec![],
+                }],
+                source_rows_read: 1,
+                target_rows_read: 0,
+                source_truncated: false,
+                target_truncated: false,
+                duplicate_source_keys: 0,
+                duplicate_target_keys: 0,
+            }),
+            ..Default::default()
+        };
+
+        session.refresh_common_tables();
+        session.recompile_script();
+
+        let sql = &session.cached_script.as_ref().unwrap().sql;
+        assert!(
+            sql.contains(r#"INSERT INTO "public"."users""#),
+            "expected target table casing \"public\".\"users\", got: {sql}"
+        );
+        assert!(
+            !sql.contains(r#""public"."Users""#),
+            "unexpected source table casing \"public\".\"Users\" in: {sql}"
+        );
+    }
+
+    #[test]
+    fn rows_metadata_load_not_blocked_by_schema_load_and_same_db_repick_preserves_diff() {
+        let mut slot = EndpointSlot {
+            spec: Some(ep(
+                "src",
+                EngineKind::Postgres,
+                EnvTag::Local,
+                AccessMode::ApprovalRequired,
+                "app",
+                Some("public"),
+            )),
+            pg_schemas: vec!["public".into()],
+            meta_loading: true,
+            meta_loading_objects: false,
+            objects_ready: false,
+            ..Default::default()
+        };
+
+        // Switching to Rows while Schema-only metadata load is in flight must trigger objects load.
+        assert!(should_fetch_rows_metadata(&slot));
+
+        // Once object-loading job is active or objects are ready, avoid duplicate restart.
+        slot.meta_loading_objects = true;
+        assert!(!should_fetch_rows_metadata(&slot));
+
+        slot.meta_loading = false;
+        slot.meta_loading_objects = false;
+        slot.objects_ready = true;
+        assert!(!should_fetch_rows_metadata(&slot));
+
+        // Re-picking the already-loaded DB should skip clearing stale diff state.
+        assert!(should_skip_pick_database(&slot, "app", CompareMode::Schema));
+        assert!(should_skip_pick_database(&slot, "app", CompareMode::Rows));
+        assert!(!should_skip_pick_database(&slot, "other_db", CompareMode::Schema));
+
+        // If an error is present, re-picking the same DB should retry.
+        slot.meta_error = Some("transient failure".into());
+        assert!(!should_skip_pick_database(&slot, "app", CompareMode::Schema));
     }
 }
