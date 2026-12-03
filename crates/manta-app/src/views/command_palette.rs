@@ -114,6 +114,7 @@ fn item_icon(item: &PaletteItem) -> IconName {
             AppAction::BackupDatabase => IconName::HardDriveDownload,
             AppAction::RestoreDatabase => IconName::HardDriveUpload,
             AppAction::OpenErDiagram => IconName::Network,
+            AppAction::OpenCompareSync => IconName::GitCompare,
         },
         (PaletteKind::Connection, _) => IconName::Server,
         (PaletteKind::Database, _) => IconName::Database,

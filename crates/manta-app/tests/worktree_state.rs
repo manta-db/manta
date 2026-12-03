@@ -1041,3 +1041,33 @@ fn open_er_diagram_deduplicates_per_schema_and_updates_schema() {
     assert_eq!(wt, before);
     assert_layout_valid(&wt);
 }
+
+#[test]
+fn open_compare_sync_is_singleton_per_worktree_and_cleans_up_on_close() {
+    let mut wt = WorktreeState::default();
+    let compare_id = wt.open_compare_sync();
+    let tab = wt.tabs.iter().find(|t| t.id == compare_id).unwrap();
+    assert_eq!(tab.title, "Compare & Sync");
+    assert_eq!(tab.kind, TabKind::CompareSync);
+    assert_eq!(wt.active_tab, Some(compare_id));
+
+    let users = wt.open_object("users".into());
+    assert_eq!(wt.active_tab, Some(users));
+
+    assert_eq!(wt.open_compare_sync(), compare_id);
+    assert_eq!(wt.tabs.len(), 2);
+    assert_eq!(wt.active_tab, Some(compare_id));
+    assert_layout_valid(&wt);
+
+    assert_eq!(wt.close_tab(compare_id), None);
+    assert_eq!(wt.tabs.len(), 1);
+    assert_eq!(wt.active_tab, Some(users));
+    assert!(!wt.tabs.iter().any(|t| t.kind == TabKind::CompareSync));
+    assert_layout_valid(&wt);
+
+    let reopened_id = wt.open_compare_sync();
+    assert_ne!(reopened_id, compare_id);
+    assert_eq!(wt.tabs.len(), 2);
+    assert_eq!(wt.active_tab, Some(reopened_id));
+    assert_layout_valid(&wt);
+}

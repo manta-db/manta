@@ -66,6 +66,7 @@ pub enum TabKind {
     ErDiagram {
         schema: Option<String>,
     },
+    CompareSync,
 }
 
 impl TabKind {
@@ -78,6 +79,7 @@ impl TabKind {
             Self::Result { title } => title.clone(),
             Self::ErDiagram { schema: Some(s) } => format!("ER · {s}"),
             Self::ErDiagram { schema: None } => "ER Diagram".into(),
+            Self::CompareSync => "Compare & Sync".into(),
         }
     }
 }
@@ -790,6 +792,18 @@ impl WorktreeState {
             t.kind = TabKind::ErDiagram { schema };
             t.title = t.kind.default_title();
         }
+    }
+
+    /// Shows the Compare & Sync tab, opening one unless one is already open in this worktree.
+    pub fn open_compare_sync(&mut self) -> TabId {
+        if let Some(id) = self.tabs.iter().find_map(|t| match &t.kind {
+            TabKind::CompareSync => Some(t.id),
+            _ => None,
+        }) {
+            self.activate_tab(id);
+            return id;
+        }
+        self.open_tab(TabKind::CompareSync)
     }
 
     /// Converts a `NewTable` tab in place into a plain `Table` tab for `object`, keeping its
@@ -1521,5 +1535,15 @@ mod tests {
                 schema: Some("sales".into()),
             }
         );
+    }
+
+    #[test]
+    fn open_compare_sync_is_singleton_per_worktree() {
+        let mut wt = WorktreeState::default();
+        let id = wt.open_compare_sync();
+        assert_eq!(wt.tabs[0].title, "Compare & Sync");
+        assert_eq!(wt.tabs[0].kind, TabKind::CompareSync);
+        assert_eq!(wt.open_compare_sync(), id);
+        assert_eq!(wt.tabs.len(), 1);
     }
 }

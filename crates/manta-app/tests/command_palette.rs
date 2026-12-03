@@ -190,3 +190,41 @@ fn open_er_diagram_action_has_shortcut_and_ranks_cleanly() {
     );
     assert_eq!(search(&items, "view er", Some(PaletteKind::Action)), [3]);
 }
+
+#[test]
+fn open_compare_sync_action_has_shortcut_and_ranks_cleanly() {
+    assert_eq!(AppAction::OpenCompareSync.shortcut(), Some("Ctrl+Shift+Y"));
+
+    let items = vec![
+        item("orders", PaletteKind::Table),
+        PaletteItem {
+            title: "New Query".into(),
+            subtitle: Some("local · app".into()),
+            kind: PaletteKind::Action,
+            target: PaletteTarget::Action(AppAction::NewQuery),
+        },
+        PaletteItem {
+            title: "Open Compare & Sync".into(),
+            subtitle: Some("local · app".into()),
+            kind: PaletteKind::Action,
+            target: PaletteTarget::Action(AppAction::OpenCompareSync),
+        },
+        PaletteItem {
+            title: "Compare & Sync".into(),
+            subtitle: Some("local · app".into()),
+            kind: PaletteKind::Action,
+            target: PaletteTarget::Action(AppAction::OpenCompareSync),
+        },
+    ];
+
+    let found = search(&items, "compare", None);
+    assert_eq!(found, [3, 2]);
+    assert_eq!(
+        items[found[0]].target,
+        PaletteTarget::Action(AppAction::OpenCompareSync)
+    );
+    assert_eq!(
+        search(&items, "compare", Some(PaletteKind::Action)),
+        [3, 2]
+    );
+}

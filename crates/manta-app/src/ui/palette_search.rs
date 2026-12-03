@@ -52,6 +52,8 @@ pub enum AppAction {
     RestoreDatabase,
     /// Opens the ER Diagram tab for the active database.
     OpenErDiagram,
+    /// Opens the Compare & Sync tab for the active database.
+    OpenCompareSync,
 }
 
 impl AppAction {
@@ -65,6 +67,7 @@ impl AppAction {
             Self::Export => Some("Ctrl+Shift+X"),
             Self::Import => Some("Ctrl+Shift+I"),
             Self::OpenErDiagram => Some("Ctrl+Shift+D"),
+            Self::OpenCompareSync => Some("Ctrl+Shift+Y"),
             _ => None,
         }
     }
@@ -173,5 +176,25 @@ mod tests {
             },
         ];
         assert_eq!(search(&items, "er diagram", None), [1, 0]);
+    }
+
+    #[test]
+    fn open_compare_sync_action_has_shortcut_and_ranks() {
+        assert_eq!(AppAction::OpenCompareSync.shortcut(), Some("Ctrl+Shift+Y"));
+        let items = vec![
+            PaletteItem {
+                title: "Open Compare & Sync".into(),
+                subtitle: None,
+                kind: PaletteKind::Action,
+                target: PaletteTarget::Action(AppAction::OpenCompareSync),
+            },
+            PaletteItem {
+                title: "Compare & Sync".into(),
+                subtitle: None,
+                kind: PaletteKind::Action,
+                target: PaletteTarget::Action(AppAction::OpenCompareSync),
+            },
+        ];
+        assert_eq!(search(&items, "compare", None), [1, 0]);
     }
 }

@@ -213,6 +213,7 @@ fn tab_icon(shell: &Shell, tab: &TabState) -> IconName {
         TabKind::Query { .. } => IconName::SquareCode,
         TabKind::Result { .. } => IconName::Rows3,
         TabKind::ErDiagram { .. } => IconName::Network,
+        TabKind::CompareSync => IconName::GitCompare,
     }
 }
 
@@ -903,6 +904,7 @@ fn pane(
             Some((view, _)) => view.clone().into_any_element(),
             None => empty_state(p, "Loading…").into_any_element(),
         },
+        TabKind::CompareSync => div().child("Compare & Sync").into_any_element(),
     };
     let target = key.clone();
     // A press anywhere in an agent's pane (status strip, docked card body, border) that no

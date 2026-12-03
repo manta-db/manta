@@ -2100,6 +2100,7 @@ impl Shell {
                 }
             }
             AppAction::OpenErDiagram => self.open_er_diagram_in_active(window, cx),
+            AppAction::OpenCompareSync => {}
         }
         cx.notify();
     }

@@ -2,9 +2,9 @@ use std::any::Any as _;
 
 use gpui_kit::{KeyBinding, Keystroke};
 use manta_app::ui::shortcuts::{
-    CopyGridCell, DeleteGridRows, ENGINE_PICKER, ER_DIAGRAM, ER_DIAGRAM_SHORTCUT_LABEL,
-    OpenErDiagram, RefreshErDiagram, TABLE_GRID, TERMINAL, WORKSPACE, allowed_in_terminal,
-    key_bindings,
+    COMPARE_SYNC, COMPARE_SYNC_SHORTCUT_LABEL, CopyGridCell, DeleteGridRows, ENGINE_PICKER,
+    ER_DIAGRAM, ER_DIAGRAM_SHORTCUT_LABEL, OpenCompareSync, OpenErDiagram, RefreshErDiagram,
+    TABLE_GRID, TERMINAL, WORKSPACE, allowed_in_terminal, key_bindings,
 };
 
 fn ks(source: &'static str) -> Keystroke {
@@ -217,5 +217,35 @@ fn er_diagram_shortcuts_are_bound_and_terminal_gated() {
     assert_eq!(
         refresh_bindings[0].predicate().unwrap().to_string(),
         ER_DIAGRAM
+    );
+}
+
+#[test]
+fn compare_sync_shortcut_is_bound_and_terminal_gated() {
+    let open_chord = if cfg!(target_os = "macos") {
+        "cmd-shift-y"
+    } else {
+        "ctrl-shift-y"
+    };
+    let expected_label = if cfg!(target_os = "macos") {
+        "Cmd+Shift+Y"
+    } else {
+        "Ctrl+Shift+Y"
+    };
+    assert_eq!(COMPARE_SYNC, "CompareSync");
+    assert_eq!(COMPARE_SYNC_SHORTCUT_LABEL, expected_label);
+    assert!(!allowed_in_terminal(&ks("ctrl-shift-y")));
+    assert!(!allowed_in_terminal(&ks(open_chord)));
+
+    let bindings = key_bindings();
+    let open_bindings: Vec<_> = bindings
+        .iter()
+        .filter(|b| b.action().type_id() == OpenCompareSync.type_id())
+        .collect();
+    assert_eq!(open_bindings.len(), 1, "expected 1 OpenCompareSync binding");
+    assert!(is_chord(open_bindings[0], open_chord));
+    assert_eq!(
+        open_bindings[0].predicate().unwrap().to_string(),
+        format!("{WORKSPACE} && !{TERMINAL}")
     );
 }

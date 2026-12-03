@@ -30,6 +30,8 @@ gpui_kit::actions!(
         OpenErDiagram,
         /// Refreshes the active ER Diagram tab (Ctrl+R, Cmd+R on macOS).
         RefreshErDiagram,
+        /// Opens the Compare & Sync tab for the active database (Ctrl+Shift+Y, Cmd+Shift+Y on macOS).
+        OpenCompareSync,
         /// Collapses or reopens the Connections column (Ctrl+B).
         ToggleConnections,
         /// Collapses or reopens the worktree column (Ctrl+Shift+B).
@@ -99,6 +101,8 @@ pub const TABLE_GRID: &str = "TableGrid";
 pub const CELL_INSPECTOR: &str = "CellInspector";
 /// Key context of an ER Diagram tab.
 pub const ER_DIAGRAM: &str = "ErDiagram";
+/// Key context of a Compare & Sync tab.
+pub const COMPARE_SYNC: &str = "CompareSync";
 /// Peek-reference chord of a Table grid.
 const PEEK_KEYS: &str = if cfg!(target_os = "macos") {
     "cmd-enter"
@@ -152,6 +156,18 @@ const REFRESH_ER_KEYS: &str = if cfg!(target_os = "macos") {
     "cmd-r"
 } else {
     "ctrl-r"
+};
+/// Open Compare & Sync chord. Not an [`allowed_in_terminal`] chord, so an agent tab never sees it.
+const COMPARE_SYNC_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-y"
+} else {
+    "ctrl-shift-y"
+};
+/// Display label for [`OpenCompareSync`].
+pub const COMPARE_SYNC_SHORTCUT_LABEL: &str = if cfg!(target_os = "macos") {
+    "Cmd+Shift+Y"
+} else {
+    "Ctrl+Shift+Y"
 };
 /// Key context of the History drawer (search field and list).
 pub const HISTORY_DRAWER: &str = "HistoryDrawer";
@@ -244,6 +260,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         app_binding(EXPORT_KEYS, ExportData),
         app_binding(IMPORT_KEYS, ImportFile),
         app_binding(ER_DIAGRAM_KEYS, OpenErDiagram),
+        app_binding(COMPARE_SYNC_KEYS, OpenCompareSync),
         app_binding("escape", CloseOverlay),
         KeyBinding::new("up", SelectPrev, Some(COMMAND_PALETTE)),
         KeyBinding::new("down", SelectNext, Some(COMMAND_PALETTE)),
@@ -296,6 +313,7 @@ pub fn swallow_app_shortcuts<E: InteractiveElement>(el: E) -> E {
         .on_action(|_: &ExportData, _, _| {})
         .on_action(|_: &ImportFile, _, _| {})
         .on_action(|_: &OpenErDiagram, _, _| {})
+        .on_action(|_: &OpenCompareSync, _, _| {})
 }
 
 /// Registers [`key_bindings`]; call once at startup.
@@ -385,5 +403,31 @@ mod tests {
             matches!(refresh.keystrokes(), [k] if *k.inner() == Keystroke::parse(refresh_chord).unwrap())
         );
         assert_eq!(refresh.predicate().unwrap().to_string(), ER_DIAGRAM);
+    }
+
+    #[test]
+    fn compare_sync_shortcut_is_bound_and_not_allowed_in_terminal() {
+        let open_chord = if cfg!(target_os = "macos") {
+            "cmd-shift-y"
+        } else {
+            "ctrl-shift-y"
+        };
+        assert!(!allowed_in_terminal(
+            &Keystroke::parse("ctrl-shift-y").unwrap()
+        ));
+        assert!(!allowed_in_terminal(&Keystroke::parse(open_chord).unwrap()));
+
+        let bindings = key_bindings();
+        let open = bindings
+            .iter()
+            .find(|b| b.action().type_id() == OpenCompareSync.type_id())
+            .expect("OpenCompareSync binding");
+        assert!(
+            matches!(open.keystrokes(), [k] if *k.inner() == Keystroke::parse(open_chord).unwrap())
+        );
+        assert_eq!(
+            open.predicate().unwrap().to_string(),
+            format!("{WORKSPACE} && !{TERMINAL}")
+        );
     }
 }
