@@ -1,6 +1,8 @@
 //! Entity-Relationship (ER) Diagram model, layout, geometry, and export.
 
+pub mod layout;
 pub mod model;
+pub mod store;
 
 /// Header height of a table card in logical pixels.
 pub const HEADER_H: f32 = 30.0;
