@@ -2,6 +2,7 @@
 
 pub mod layout;
 pub mod model;
+pub mod routing;
 pub mod store;
 
 /// Header height of a table card in logical pixels.
