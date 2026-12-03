@@ -159,6 +159,12 @@ fn open_er_diagram_action_has_shortcut_and_ranks_cleanly() {
             target: PaletteTarget::Action(AppAction::Export),
         },
         PaletteItem {
+            title: "View ER Diagram".into(),
+            subtitle: Some("local · app".into()),
+            kind: PaletteKind::Action,
+            target: PaletteTarget::Action(AppAction::OpenErDiagram),
+        },
+        PaletteItem {
             title: "Open ER Diagram".into(),
             subtitle: Some("local · app".into()),
             kind: PaletteKind::Action,
@@ -173,13 +179,14 @@ fn open_er_diagram_action_has_shortcut_and_ranks_cleanly() {
     ];
 
     let found = search(&items, "er diagram", None);
-    assert_eq!(found, [4, 3]);
+    assert_eq!(found, [5, 3, 4]);
     assert_eq!(
         items[found[0]].target,
         PaletteTarget::Action(AppAction::OpenErDiagram)
     );
     assert_eq!(
         search(&items, "er diagram", Some(PaletteKind::Action)),
-        [4, 3]
+        [5, 3, 4]
     );
+    assert_eq!(search(&items, "view er", Some(PaletteKind::Action)), [3]);
 }

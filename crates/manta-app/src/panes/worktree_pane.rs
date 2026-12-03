@@ -26,6 +26,12 @@ use crate::views::backup_restore_dialog::BackupRestoreTab;
 /// Left padding added per tree level.
 const INDENT: f32 = 12.;
 
+const ER_DIAGRAM_HEADER_TOOLTIP: &str = if cfg!(target_os = "macos") {
+    "View ER Diagram (Cmd+Shift+D)"
+} else {
+    "View ER Diagram (Ctrl+Shift+D)"
+};
+
 pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     let p = palette(cx);
     let conn = shell
@@ -122,68 +128,90 @@ fn header(shell: &Shell, conn: &ConnectionConfig, cx: &Context<Shell>) -> Div {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(conn.name.clone()),
         )
-        .when_some(active, |d, key| {
-            let import_key = key.clone();
-            let backup_key = key.clone();
-            let import_disabled =
-                conn.access_mode == manta_core::connection::AccessMode::ReadOnly
-                    || shell.is_import_running(&key);
-            let import_tip = if conn.access_mode == manta_core::connection::AccessMode::ReadOnly {
-                "Connection is read-only"
-            } else if shell.is_import_running(&key) {
-                "An import is already running"
-            } else {
-                "Import file… (CSV, TSV, JSON, JSONL, SQL)"
-            };
-            d.child(
-                icon_button(
-                    "backup-restore-header",
-                    IconName::DatabaseBackup,
-                    "Backup & Restore database…",
-                )
-                .xsmall()
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.open_backup_restore_dialog(
-                        backup_key.clone(),
-                        BackupRestoreTab::Backup,
-                        window,
-                        cx,
-                    );
-                })),
-            )
-            .child(
-                icon_button(
-                    "import-file-header",
-                    IconName::Upload,
-                    import_tip,
-                )
-                .xsmall()
-                .disabled(import_disabled)
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.start_import_picker(import_key.clone(), None, true, window, cx);
-                })),
-            )
-            .child(
-                icon_button(
-                    "refresh-objects",
-                    IconName::RefreshCw,
-                    "Refresh tables and views",
-                )
-                .xsmall()
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.load_objects(key.clone(), cx);
-                    cx.notify();
-                })),
-            )
-        })
         .child(
-            icon_button(
-                SharedString::from(format!("reconnect-{id}")),
-                IconName::PlugZap,
-                "Reconnect",
-            )
-            .xsmall()
-            .on_click(reconnect),
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_0p5()
+                .when_some(active, |d, key| {
+                    let er_key = key.clone();
+                    let import_key = key.clone();
+                    let backup_key = key.clone();
+                    let import_disabled =
+                        conn.access_mode == manta_core::connection::AccessMode::ReadOnly
+                            || shell.is_import_running(&key);
+                    let import_tip =
+                        if conn.access_mode == manta_core::connection::AccessMode::ReadOnly {
+                            "Connection is read-only"
+                        } else if shell.is_import_running(&key) {
+                            "An import is already running"
+                        } else {
+                            "Import file… (CSV, TSV, JSON, JSONL, SQL)"
+                        };
+                    d.child(
+                        icon_button(
+                            "er-diagram-header",
+                            IconName::Network,
+                            ER_DIAGRAM_HEADER_TOOLTIP,
+                        )
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.open_er_diagram(er_key.clone(), None, window, cx);
+                        })),
+                    )
+                    .child(
+                        icon_button(
+                            "backup-restore-header",
+                            IconName::DatabaseBackup,
+                            "Backup & Restore database…",
+                        )
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.open_backup_restore_dialog(
+                                backup_key.clone(),
+                                BackupRestoreTab::Backup,
+                                window,
+                                cx,
+                            );
+                        })),
+                    )
+                    .child(
+                        icon_button("import-file-header", IconName::Upload, import_tip)
+                            .xsmall()
+                            .disabled(import_disabled)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.start_import_picker(
+                                    import_key.clone(),
+                                    None,
+                                    true,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        icon_button(
+                            "refresh-objects",
+                            IconName::RefreshCw,
+                            "Refresh tables and views",
+                        )
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.load_objects(key.clone(), cx);
+                            cx.notify();
+                        })),
+                    )
+                })
+                .child(
+                    icon_button(
+                        SharedString::from(format!("reconnect-{id}")),
+                        IconName::PlugZap,
+                        "Reconnect",
+                    )
+                    .xsmall()
+                    .on_click(reconnect),
+                ),
         )
 }
 
@@ -252,13 +280,28 @@ fn database_row(
             this.select_worktree(target.clone(), cx);
         }))
         .context_menu(move |menu, _, _| {
+            let weak_er = weak_shell.clone();
             let weak_import = weak_shell.clone();
             let weak_backup = weak_shell.clone();
             let weak_restore = weak_shell.clone();
+            let wk_er = import_key.clone();
             let wk_import = import_key.clone();
             let wk_backup = import_key.clone();
             let wk_restore = import_key.clone();
             menu.item(
+                PopupMenuItem::new("View ER Diagram")
+                    .icon(IconName::Network)
+                    .on_click(move |_, window, cx| {
+                        weak_er
+                            .update(cx, |this, cx| {
+                                this.focus.focus(window, cx);
+                                this.open_er_diagram(wk_er.clone(), None, window, cx);
+                            })
+                            .ok();
+                    }),
+            )
+            .separator()
+            .item(
                 PopupMenuItem::new("Import file…")
                     .icon(IconName::Upload)
                     .disabled(import_disabled)
@@ -575,18 +618,52 @@ fn schema_group(
     let p = palette(cx);
     let shell = cx.entity().downgrade();
     let (header, depth) = match &group.schema {
-        Some(schema) if with_schema => (
-            Some(
-                row(1)
-                    .child(
-                        Icon::new(IconName::Layers)
-                            .size(px(13.))
-                            .text_color(rgb(p.muted)),
-                    )
-                    .child(div().truncate().child(schema.clone())),
-            ),
-            2,
-        ),
+        Some(schema) if with_schema => {
+            let schema_row = row(1)
+                .id(SharedString::from(format!(
+                    "schema-{}-{schema}",
+                    key.as_slug()
+                )))
+                .child(
+                    Icon::new(IconName::Layers)
+                        .size(px(13.))
+                        .text_color(rgb(p.muted)),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(schema.clone()));
+            let header = if engine == Some(EngineKind::Postgres) {
+                let weak_er = shell.clone();
+                let wk_er = key.clone();
+                let sc_er = schema.clone();
+                schema_row
+                    .hover(|s| s.bg(rgb(p.hover)))
+                    .context_menu(move |menu, _, _| {
+                        let weak_er = weak_er.clone();
+                        let wk_er = wk_er.clone();
+                        let sc_er = sc_er.clone();
+                        menu.item(
+                            PopupMenuItem::new("View ER Diagram")
+                                .icon(IconName::Network)
+                                .on_click(move |_, window, cx| {
+                                    weak_er
+                                        .update(cx, |this, cx| {
+                                            this.focus.focus(window, cx);
+                                            this.open_er_diagram(
+                                                wk_er.clone(),
+                                                Some(sc_er.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                        .ok();
+                                }),
+                        )
+                    })
+                    .into_any_element()
+            } else {
+                schema_row.into_any_element()
+            };
+            (Some(header), 2)
+        }
         _ => (None, 1),
     };
     div()

@@ -2,8 +2,6 @@
 //! with 36px toolbar, live card dragging & persisted layout, Crow's Foot curves, inline search,
 //! pinned Focus mode, 260px collapsible Right Inspector, and atomic SVG/PNG/Mermaid export.
 
-#![allow(dead_code)] // Mounted by Shell in Task 7; remove once panes/ mounts ErDiagramView.
-
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::io::Write as _;
@@ -27,6 +25,7 @@ use manta_app::er::layout::{
 };
 use manta_app::er::model::{
     Cardinality, DetailLevel, ErGraph, ErRelation, ErTable, ExternalFk, build_er_graph,
+    collect_available_schemas, resolve_schema_filter,
 };
 use manta_app::er::routing::{PathSegment, Pt, RoutedEdge, hit_test_edge, route_edges};
 use manta_app::er::store::{ErLayoutHandle, ErLayoutPrefs, er_layout_key};
@@ -2897,37 +2896,6 @@ fn render_index_card(idx: &IndexInfo, p: &Palette, mono: SharedString) -> Div {
 mod helpers {
     use super::*;
 
-    pub(super) fn collect_available_schemas(objects: &[ObjectSchema]) -> Vec<String> {
-        let mut schemas: Vec<String> = objects
-            .iter()
-            .filter(|o| o.kind == "table")
-            .filter_map(|o| o.schema.as_ref().map(|s| s.trim().to_string()))
-            .filter(|s| !s.is_empty())
-            .collect();
-        schemas.sort();
-        schemas.dedup();
-        schemas
-    }
-
-    pub(super) fn resolve_schema_filter(
-        engine: EngineKind,
-        schema_filter: Option<String>,
-        available_schemas: &[String],
-    ) -> Option<String> {
-        if let Some(sf) = schema_filter {
-            return Some(sf);
-        }
-        if available_schemas.len() > 1
-            || (engine == EngineKind::Postgres && !available_schemas.is_empty())
-        {
-            if let Some(public) = available_schemas.iter().find(|s| s.as_str() == "public") {
-                return Some(public.clone());
-            }
-            return available_schemas.first().cloned();
-        }
-        None
-    }
-
     pub(super) fn compute_search_matches(graph: &ErGraph, query: &str) -> Vec<String> {
         let q = query.trim().to_ascii_lowercase();
         if q.is_empty() {
@@ -3086,17 +3054,18 @@ mod helpers {
 #[cfg(test)]
 mod tests {
     use manta_app::er::layout::{ZOOM_MAX, ZOOM_MIN};
-    use manta_app::er::model::{Cardinality, build_er_graph};
+    use manta_app::er::model::{
+        Cardinality, build_er_graph, collect_available_schemas, resolve_schema_filter,
+    };
     use manta_app::ui::components::composite;
     use manta_app::ui::tokens::{DARK, ER_CLUSTER_SWATCHES, LIGHT, contrast, highlight_swatch_rgb};
     use manta_core::connection::EngineKind;
     use manta_core::driver::{ColumnInfo, ForeignKeyInfo, ObjectSchema};
 
     use super::helpers::{
-        atomic_write_bytes, collect_available_schemas, compute_search_matches, fk_badge_colors,
-        focus_pill_colors, is_warning_fk_action, pk_badge_colors, relation_summary_phrase,
-        resolve_schema_filter, screen_to_world, selected_rel_row_bg, step_er_zoom,
-        suggested_export_name, warning_chip_colors,
+        atomic_write_bytes, compute_search_matches, fk_badge_colors, focus_pill_colors,
+        is_warning_fk_action, pk_badge_colors, relation_summary_phrase, screen_to_world,
+        selected_rel_row_bg, step_er_zoom, suggested_export_name, warning_chip_colors,
     };
 
     fn tbl(name: &str, schema: Option<&str>) -> ObjectSchema {

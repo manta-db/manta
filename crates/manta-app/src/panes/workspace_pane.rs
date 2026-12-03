@@ -3,7 +3,8 @@
 //! terminal, Table and Schema tabs a [`TableView`](crate::views::tabular_grid::TableView), New
 //! Table tabs a [`StructureEditor`](crate::views::structure_editor::StructureEditor), Query tabs
 //! a [`QueryView`](crate::views::query_editor::QueryView), Result tabs a
-//! [`ResultGrid`](crate::views::result_grid::ResultGrid).
+//! [`ResultGrid`](crate::views::result_grid::ResultGrid), ER Diagram tabs an
+//! [`ErDiagramView`](crate::views::er_diagram::ErDiagramView).
 //!
 //! Approval cards dock under their agent's pane while it is visible; the others open the
 //! approval drawer on the right, which also holds the session history.
@@ -898,7 +899,10 @@ fn pane(
             Some(view) => view.clone().into_any_element(),
             None => empty_state(p, "Loading…").into_any_element(),
         },
-        TabKind::ErDiagram { .. } => div().child("ER Diagram").into_any_element(),
+        TabKind::ErDiagram { .. } => match shell.er_diagrams.get(&(key.clone(), id)) {
+            Some((view, _)) => view.clone().into_any_element(),
+            None => empty_state(p, "Loading…").into_any_element(),
+        },
     };
     let target = key.clone();
     // A press anywhere in an agent's pane (status strip, docked card body, border) that no

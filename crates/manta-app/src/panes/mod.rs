@@ -23,6 +23,7 @@ use manta_app::connection_edit::{
     classify_change, delete_outcome,
 };
 use manta_app::connection_org::ConnectionFilter;
+use manta_app::er::model::{collect_available_schemas, resolve_schema_filter};
 use manta_app::explorer::{LoadError, Loadable, SchemaGroup, group_objects, shows_schema_level};
 use manta_app::form::{StoredSecrets, engine_label};
 use manta_app::grid::object_ref;
@@ -53,8 +54,8 @@ use manta_app::ui::chrome::env_label;
 use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, PaletteTarget};
 use manta_app::ui::prefs::{ThemePref, UiPrefs};
 use manta_app::ui::shortcuts::{
-    self, CloseOverlay, ExportData, ImportFile, NewQuery, OpenApprovals, OpenPalette, OpenTable,
-    ToggleConnections, ToggleWorktree,
+    self, CloseOverlay, ExportData, ImportFile, NewQuery, OpenApprovals, OpenErDiagram,
+    OpenPalette, OpenTable, ToggleConnections, ToggleWorktree,
 };
 use manta_app::ui::theme_runtime::{
     ActiveTheme, current_ui_prefs, palette, save_ui_prefs, set_theme_pref,
@@ -62,7 +63,7 @@ use manta_app::ui::theme_runtime::{
 use manta_core::agent::{AgentKind, AgentLaunchSpec};
 use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalState};
 use manta_core::connection::{AccessMode, ConnectionConfig, WorktreeKey};
-use manta_core::driver::DriverProvider as _;
+use manta_core::driver::{DriverProvider as _, ObjectSchema};
 use manta_core::ipc::UiEvent;
 use manta_terminal::pty::PtySession;
 use manta_terminal::view::TerminalView;
@@ -84,6 +85,7 @@ use crate::views::connection_form::{ConnectionFormView, FormEvent, FormServices}
 use crate::views::connection_import_dialog::{
     ConnectionImportEvent, ImportConnectionsDialog, ImportTab,
 };
+use crate::views::er_diagram::{ErDiagramEvent, ErDiagramView};
 use crate::views::import_dialog::{ImportDialog, ImportDialogEvent};
 use crate::views::import_sql_dialog::{ImportSqlDialog, ImportSqlDialogEvent};
 use crate::views::import_status::{FailedArtifact, ImportRetry, ImportWorktreeState};
@@ -151,6 +153,8 @@ pub struct Shell {
     objects: HashMap<WorktreeKey, Loadable<Vec<SchemaGroup>>>,
     /// Table and column names per database, from the same load, for Query-tab completion.
     completion_schemas: HashMap<WorktreeKey, CompletionSchema>,
+    /// Full introspected schema objects per database, from the same load, for ER diagrams.
+    schemas: HashMap<WorktreeKey, Arc<Vec<ObjectSchema>>>,
     /// Databases whose object tree the user folded.
     collapsed: HashSet<WorktreeKey>,
     /// The open "new connection" or "edit connection" form, shown in place of the workspace.
@@ -193,6 +197,8 @@ pub struct Shell {
     import_modal: Option<ImportModal>,
     /// Views of New Table tabs (`TabKind::NewTable`), with their `StructureEvent` subscription.
     new_tables: HashMap<(WorktreeKey, TabId), (Entity<StructureEditor>, Subscription)>,
+    /// Views of ER Diagram tabs (`TabKind::ErDiagram`), with their `ErDiagramEvent` subscription.
+    er_diagrams: HashMap<(WorktreeKey, TabId), (Entity<ErDiagramView>, Subscription)>,
     /// Views of Query tabs, with subscriptions for drafts, links, opens, and FK jumps.
     queries: HashMap<(WorktreeKey, TabId), (Entity<QueryView>, [Subscription; 4])>,
     /// What a Query tab opened from the History drawer starts with, until its view exists.
@@ -341,6 +347,7 @@ impl Shell {
             databases: HashMap::new(),
             objects: HashMap::new(),
             completion_schemas: HashMap::new(),
+            schemas: HashMap::new(),
             collapsed: HashSet::new(),
             form: None,
             form_restore_focus: None,
@@ -360,6 +367,7 @@ impl Shell {
             imports: HashMap::new(),
             import_modal: None,
             new_tables: HashMap::new(),
+            er_diagrams: HashMap::new(),
             queries: HashMap::new(),
             pending_starts: HashMap::new(),
             library,
@@ -791,17 +799,20 @@ impl Shell {
             Ok::<_, LoadError>((
                 group_objects(&summary.objects),
                 CompletionSchema::from_objects(driver.engine(), &summary.objects),
+                Arc::new(summary.objects),
             ))
         });
         Self::on_done(cx, job, move |shell, result, cx| {
-            let result = result.map(|(groups, schema)| {
+            let result = result.map(|(groups, schema, objects)| {
                 shell.set_completion_schema(&key, schema, cx);
+                shell.schemas.insert(key.clone(), objects);
                 groups
             });
             let ok = result.is_ok();
             shell.objects.insert(key.clone(), result.into());
             if ok {
                 shell.sync_available_tables(&key, cx);
+                shell.sync_er_diagrams(&key, cx);
             }
         });
     }
@@ -881,6 +892,19 @@ impl Shell {
             }
         }
         self.completion_schemas.insert(key.clone(), schema);
+    }
+
+    /// Pushes `key`'s cached schema objects to every open `ErDiagramView` in `key`.
+    fn sync_er_diagrams(&mut self, key: &WorktreeKey, cx: &mut App) {
+        let Some(objects) = self.schemas.get(key).cloned() else {
+            return;
+        };
+        for ((k, _), (view, _)) in &self.er_diagrams {
+            if k == key {
+                let objects = objects.clone();
+                view.update(cx, |view, cx| view.set_schema_objects(objects, cx));
+            }
+        }
     }
 
     /// Records the presented SSH host key in Manta's trust store, then reconnects.
@@ -1366,6 +1390,139 @@ impl Shell {
         }
     }
 
+    /// Creates the views of the active worktree's `ErDiagram` tabs that have none yet.
+    fn ensure_er_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.state.active_worktree_key().cloned() else {
+            return;
+        };
+        let (Some(conn), Some(worktree)) = (
+            self.connection(&key.connection_id).cloned(),
+            self.state.worktree(&key),
+        ) else {
+            return;
+        };
+        let missing: Vec<(TabId, Option<String>)> = worktree
+            .tabs
+            .iter()
+            .filter_map(|t| match &t.kind {
+                TabKind::ErDiagram { schema } => Some((t.id, schema.clone())),
+                _ => None,
+            })
+            .filter(|(id, _)| !self.er_diagrams.contains_key(&(key.clone(), *id)))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let objects = self
+            .schemas
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(Vec::new()));
+        let available = collect_available_schemas(&objects);
+        for (id, orig_schema) in missing {
+            let resolved = resolve_schema_filter(conn.engine, orig_schema.clone(), &available);
+            if resolved != orig_schema {
+                self.state
+                    .worktree_mut(&key)
+                    .set_er_diagram_schema(id, resolved.clone());
+            }
+            let view = cx.new(|cx| {
+                ErDiagramView::new(
+                    key.connection_id.clone(),
+                    key.database.clone(),
+                    conn.engine,
+                    resolved,
+                    objects.clone(),
+                    self.services.er_layouts.clone(),
+                    self.services.runtime.clone(),
+                    window,
+                    cx,
+                )
+            });
+            let wk = key.clone();
+            let sub = cx.subscribe_in(
+                &view,
+                window,
+                move |this, _, event: &ErDiagramEvent, window, cx| match event {
+                    ErDiagramEvent::OpenTable(object) => {
+                        this.open_object(&wk, object.clone(), cx);
+                    }
+                    ErDiagramEvent::OpenStructure(object) => {
+                        this.open_object_structure(wk.clone(), object.clone(), window, cx);
+                    }
+                    ErDiagramEvent::RefreshRequested => {
+                        this.load_objects(wk.clone(), cx);
+                    }
+                    ErDiagramEvent::SchemaChanged(new_schema) => {
+                        this.state
+                            .worktree_mut(&wk)
+                            .set_er_diagram_schema(id, new_schema.clone());
+                        cx.notify();
+                    }
+                },
+            );
+            self.er_diagrams.insert((key.clone(), id), (view, sub));
+        }
+    }
+
+    /// Opens or focuses the ER Diagram tab for `key`, optionally scoped to `schema`.
+    pub(crate) fn open_er_diagram(
+        &mut self,
+        key: WorktreeKey,
+        schema: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(engine) = self.connection(&key.connection_id).map(|c| c.engine) else {
+            return;
+        };
+        if self.state.active_worktree_key() != Some(&key) {
+            self.collapsed.remove(&key);
+            self.state.select_worktree(key.clone());
+        }
+        if !matches!(
+            self.objects.get(&key),
+            Some(Loadable::Loading | Loadable::Ready(_))
+        ) {
+            self.load_objects(key.clone(), cx);
+        }
+        let resolved_schema = match schema {
+            Some(s) => Some(s),
+            None => {
+                let available = self
+                    .schemas
+                    .get(&key)
+                    .map(|objs| collect_available_schemas(objs))
+                    .unwrap_or_default();
+                resolve_schema_filter(engine, None, &available)
+            }
+        };
+        let tab_id = self.state.worktree_mut(&key).open_er_diagram(resolved_schema);
+        if self.state.active_worktree_key() == Some(&key) {
+            self.ensure_er_views(window, cx);
+        }
+        if let Some((view, _)) = self.er_diagrams.get(&(key, tab_id)) {
+            view.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Opens or focuses the ER Diagram tab for the active database.
+    fn open_er_diagram_in_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(key) = self.state.active_worktree_key().cloned() {
+            self.open_er_diagram(key, None, window, cx);
+        }
+    }
+
+    fn on_open_er_diagram(
+        &mut self,
+        _: &OpenErDiagram,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_er_diagram_in_active(window, cx);
+    }
+
     /// Creates the views of the active worktree's Query tabs that have none yet, seeded with
     /// the tab's draft. Every edit is written back as the draft.
     fn ensure_query_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1683,9 +1840,10 @@ impl Shell {
 
     /// Closes a tab of `key`. For an agent tab, revokes its token, then drops the PTY.
     fn close_tab(&mut self, key: &WorktreeKey, tab: TabId, cx: &mut Context<Self>) {
-        // Dropping a table, structure editor, or query view cancels its running task.
+        // Dropping a table, structure editor, ER diagram, or query view cancels its running task.
         self.tables.remove(&(key.clone(), tab));
         self.new_tables.remove(&(key.clone(), tab));
+        self.er_diagrams.remove(&(key.clone(), tab));
         self.queries.remove(&(key.clone(), tab));
         self.results.remove(&(key.clone(), tab));
         if let Some(session_id) = self.state.worktree_mut(key).close_tab(tab)
@@ -1713,6 +1871,8 @@ impl Shell {
         });
         if let Some(agent) = session.and_then(|s| self.agents.get(&s)) {
             agent.terminal.focus_handle(cx).focus(window, cx);
+        } else if let Some((er, _)) = self.er_diagrams.get(&(key.clone(), tab)) {
+            er.focus_handle(cx).focus(window, cx);
         }
         cx.notify();
     }
@@ -1939,7 +2099,7 @@ impl Shell {
                     self.open_backup_restore_dialog(wk, BackupRestoreTab::Restore, window, cx);
                 }
             }
-            AppAction::OpenErDiagram => {}
+            AppAction::OpenErDiagram => self.open_er_diagram_in_active(window, cx),
         }
         cx.notify();
     }
@@ -1980,6 +2140,11 @@ impl Shell {
                     AppAction::NewTable,
                 ));
             }
+            items.push(action(
+                "View ER Diagram",
+                active_location.clone(),
+                AppAction::OpenErDiagram,
+            ));
         }
         items.push(action("New Connection…", None, AppAction::NewConnection));
         items.push(action(
@@ -3102,6 +3267,8 @@ impl Shell {
         for (key, tab) in tabs {
             self.close_tab(&key, tab, cx);
         }
+        self.er_diagrams
+            .retain(|(key, _), _| key.connection_id != id);
         self.state.forget_connection(id);
         self.drop_stale_cards();
         cx.notify();
@@ -3116,6 +3283,9 @@ impl Shell {
                 self.objects.retain(|key, _| key.connection_id != id);
                 self.completion_schemas
                     .retain(|key, _| key.connection_id != id);
+                self.schemas.retain(|key, _| key.connection_id != id);
+                self.er_diagrams
+                    .retain(|(key, _), _| key.connection_id != id);
                 self.library.update(cx, |library, cx| {
                     library.change(cx, |l| l.forget_connection(&id))
                 });
@@ -3155,6 +3325,7 @@ impl Shell {
                 // Again: rejection events that landed after the teardown recreate worktrees.
                 self.state.forget_connection(&id);
                 self.services.table_prefs.prune_connection(&id);
+                self.services.er_layouts.prune_connection(&id);
                 self.drop_stale_cards();
                 self.reload_connections(cx);
             }
@@ -4130,6 +4301,7 @@ impl Render for Shell {
         let p = palette(cx);
         self.ensure_table_views(window, cx);
         self.ensure_new_table_views(window, cx);
+        self.ensure_er_views(window, cx);
         self.ensure_query_views(window, cx);
         self.ensure_result_views(cx);
         self.ensure_cards(window, cx);
@@ -4186,6 +4358,7 @@ impl Render for Shell {
                 this.open_palette(Some(PaletteKind::Table), window, cx)
             }))
             .on_action(cx.listener(|this, _: &NewQuery, _, cx| this.open_query(cx)))
+            .on_action(cx.listener(Self::on_open_er_diagram))
             .on_action(cx.listener(|this, _: &OpenApprovals, _, cx| this.toggle_approvals(cx)))
             .on_action(
                 cx.listener(|this, _: &ExportData, window, cx| this.export_active(window, cx)),

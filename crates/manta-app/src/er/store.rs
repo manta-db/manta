@@ -255,4 +255,31 @@ mod tests {
         assert_eq!(corrupt.version, ER_LAYOUTS_VERSION);
         assert!(corrupt.layouts.is_empty());
     }
+
+    #[test]
+    fn prune_connection_removes_only_matching_connection_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("er_layouts.json");
+
+        let k_a_pub = er_layout_key("conn-a", "app", Some("public"));
+        let k_a_audit = er_layout_key("conn-a", "app", Some("audit"));
+        let k_a_extra = er_layout_key("conn-a-extra", "app", Some("public"));
+        let k_b_pub = er_layout_key("conn-b", "app", Some("public"));
+
+        let handle = ErLayoutHandle::load(Some(path.clone()));
+        for key in [&k_a_pub, &k_a_audit, &k_a_extra, &k_b_pub] {
+            handle.update(key, |prefs| {
+                prefs.positions.insert("t".into(), [10.0, 20.0]);
+            });
+        }
+
+        handle.prune_connection("conn-a");
+
+        let reloaded = ErLayoutHandle::load(Some(path));
+        let store = reloaded.store();
+        assert!(!store.layouts.contains_key(&k_a_pub));
+        assert!(!store.layouts.contains_key(&k_a_audit));
+        assert!(store.layouts.contains_key(&k_a_extra));
+        assert!(store.layouts.contains_key(&k_b_pub));
+    }
 }

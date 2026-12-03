@@ -128,6 +128,41 @@ impl ErGraph {
     }
 }
 
+/// Collects sorted, deduplicated non-empty schema names across real tables in `objects`.
+pub fn collect_available_schemas(objects: &[ObjectSchema]) -> Vec<String> {
+    let mut schemas: Vec<String> = objects
+        .iter()
+        .filter(|o| o.kind == "table")
+        .filter_map(|o| o.schema.as_ref().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    schemas.sort();
+    schemas.dedup();
+    schemas
+}
+
+/// Resolves the active schema filter for an ER diagram: explicit requests pass through,
+/// PostgreSQL (or multi-schema objects) default to `"public"` when present else the first
+/// schema in `available_schemas`, and single-schema engines resolve to `None`.
+pub fn resolve_schema_filter(
+    engine: EngineKind,
+    schema_filter: Option<String>,
+    available_schemas: &[String],
+) -> Option<String> {
+    if let Some(sf) = schema_filter {
+        return Some(sf);
+    }
+    if available_schemas.len() > 1
+        || (engine == EngineKind::Postgres && !available_schemas.is_empty())
+    {
+        if let Some(public) = available_schemas.iter().find(|s| s.as_str() == "public") {
+            return Some(public.clone());
+        }
+        return available_schemas.first().cloned();
+    }
+    None
+}
+
 /// Builds an [`ErGraph`] from introspected [`ObjectSchema`]s, including only real tables
 /// (`kind == "table"`) and real foreign keys.
 pub fn build_er_graph(
@@ -1001,6 +1036,53 @@ mod tests {
                 .find(|c| c.name == "user_id")
                 .unwrap()
                 .is_fk_target
+        );
+    }
+
+    #[test]
+    fn collect_and_resolve_schema_filter_defaults_across_engines() {
+        let pg_objs = vec![
+            table("events", Some("audit"), vec![], vec![], vec![]),
+            table("users", Some("public"), vec![], vec![], vec![]),
+            ObjectSchema {
+                name: "v_summary".into(),
+                schema: Some("reporting".into()),
+                kind: "view".into(),
+                columns: vec![],
+                indexes: vec![],
+                foreign_keys: vec![],
+            },
+        ];
+        let pg_schemas = collect_available_schemas(&pg_objs);
+        assert_eq!(pg_schemas, vec!["audit".to_string(), "public".to_string()]);
+        assert_eq!(
+            resolve_schema_filter(EngineKind::Postgres, None, &pg_schemas),
+            Some("public".to_string())
+        );
+        assert_eq!(
+            resolve_schema_filter(EngineKind::Postgres, None, &["analytics".to_string()]),
+            Some("analytics".to_string())
+        );
+        assert_eq!(
+            resolve_schema_filter(EngineKind::Postgres, Some("audit".into()), &pg_schemas),
+            Some("audit".to_string())
+        );
+        assert_eq!(resolve_schema_filter(EngineKind::Postgres, None, &[]), None);
+
+        let sqlite_objs = vec![table("users", Some("main"), vec![], vec![], vec![])];
+        let sqlite_schemas = collect_available_schemas(&sqlite_objs);
+        assert_eq!(sqlite_schemas, vec!["main".to_string()]);
+        assert_eq!(
+            resolve_schema_filter(EngineKind::Sqlite, None, &sqlite_schemas),
+            None
+        );
+        assert_eq!(
+            resolve_schema_filter(EngineKind::MySql, None, &["shop".to_string()]),
+            None
+        );
+        assert_eq!(
+            resolve_schema_filter(EngineKind::MariaDb, None, &["shop".to_string()]),
+            None
         );
     }
 }

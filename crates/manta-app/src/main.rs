@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::*;
+use manta_app::er::store::{ErLayoutHandle, default_er_layouts_path};
 use manta_app::mcp::{load_or_create_mcp_token, workspace_connection_info};
 use manta_app::table_prefs::{TablePrefsHandle, default_table_prefs_path};
 use manta_app::ui::assets::{MantaAssets, register_fonts};
@@ -47,6 +48,8 @@ pub struct Services {
     pub cli_bin_dir: PathBuf,
     /// Persisted per-table saved filters and conditional highlight rules.
     pub table_prefs: TablePrefsHandle,
+    /// Persisted ER diagram card positions and display preferences.
+    pub er_layouts: ErLayoutHandle,
 }
 
 pub struct Bridge {
@@ -198,6 +201,7 @@ fn main() {
         data_dir: app_data_dir,
         cli_bin_dir,
         table_prefs: TablePrefsHandle::load(default_table_prefs_path()),
+        er_layouts: ErLayoutHandle::load(default_er_layouts_path()),
     };
     gpui_kit::application()
         .with_assets(MantaAssets)
