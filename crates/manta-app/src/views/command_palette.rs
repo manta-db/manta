@@ -113,6 +113,7 @@ fn item_icon(item: &PaletteItem) -> IconName {
             AppAction::DetectProjectConnections => IconName::FolderSearch,
             AppAction::BackupDatabase => IconName::HardDriveDownload,
             AppAction::RestoreDatabase => IconName::HardDriveUpload,
+            AppAction::OpenErDiagram => IconName::Network,
         },
         (PaletteKind::Connection, _) => IconName::Server,
         (PaletteKind::Database, _) => IconName::Database,

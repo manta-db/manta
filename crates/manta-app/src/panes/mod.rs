@@ -1939,6 +1939,7 @@ impl Shell {
                     self.open_backup_restore_dialog(wk, BackupRestoreTab::Restore, window, cx);
                 }
             }
+            AppAction::OpenErDiagram => {}
         }
         cx.notify();
     }
