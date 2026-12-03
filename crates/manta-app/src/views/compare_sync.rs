@@ -1,0 +1,5383 @@
+#![allow(dead_code)]
+//! Option B 3-Pane IDE Diff view for Compare & Sync (Schema + Rows).
+//!
+//! Layout:
+//! 1. Top Config Bar (40px, responsive): `Schema | Rows` toggle, Source/Target endpoint
+//!    pickers (`Connection ▾`, lazy `Database ▾`, PG `Schema ▾`), `Swap ⇄`, and `Compare`/`Cancel`.
+//! 2. Summary & Filter Strip (30px): clickable status filter chips (`+`, `~`, `−`, `=`),
+//!    search input, and `Safe` / `All` / `None` bulk selection buttons.
+//! 3. Main Diff Pane: Schema Master-Detail split or Rows sub-bar + virtualized `uniform_list` grid.
+//! 4. Always-visible resizable Live Bottom SQL Pane (`96.0..=380.0`, default `160.0`, collapsible).
+//! 5. Sticky Footer Bar (36px), in-tab Confirmation Overlay (with DB name input for `EnvTag::Prod`),
+//!    and bottom-left tab-local Toast.
+
+use std::collections::{BTreeSet, HashSet};
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::base::FocusTrapElement as _;
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use manta_app::compare::row_diff::{ROW_COMPARE_CAP, RowDiffResult, fetch_and_diff_rows};
+use manta_app::compare::row_sql::compile_row_sync;
+use manta_app::compare::schema_diff::{
+    SchemaDiff, SchemaDiffItem, SchemaItemKind, TableSchemaDiff, diff_schemas,
+};
+use manta_app::compare::schema_sql::{CompiledSyncScript, compile_schema_sync};
+use manta_app::compare::{
+    CompareMode, DiffStatus, EndpointSpec, SyncCapability, engines_schema_sync_compatible,
+    sync_capability,
+};
+use manta_app::form::engine_label;
+use manta_app::grid::{cell_preview, check_filter, column_width, object_ref};
+use manta_app::ui::chrome::{access_mode_label, env_label};
+use manta_app::ui::components::{
+    ACCESS_PILL_ALPHA, access_pill_colors, composite, danger_button, empty_view, ghost_button,
+    icon_button, primary_button, section_label,
+};
+use manta_app::ui::shortcuts::{COMPARE_SYNC, CloseOverlay, swallow_app_shortcuts};
+use manta_app::ui::theme_runtime::{mono_font, palette};
+use manta_app::ui::tokens::{Palette, env_color};
+use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
+use manta_core::driver::{
+    DriverAdapter, DriverProvider as _, ObjectSchema, QueryResult, ScriptRunResult, Value,
+};
+use manta_core::policy::{ExecutionIntent, check_execution};
+use manta_drivers::manager::ConnectionManager;
+use tokio::task::AbortHandle;
+
+use crate::views::compare_sync::helpers::*;
+use crate::views::data_grid::MONO_SIZE;
+use crate::views::schema_inspector::highlighted_sql;
+
+const TOP_BAR_H: f32 = 40.0;
+const FILTER_STRIP_H: f32 = 30.0;
+const ROWS_SUB_BAR_H: f32 = 32.0;
+const FOOTER_H: f32 = 36.0;
+const SQL_HEADER_H: f32 = 28.0;
+const SQL_PANE_MIN_H: f32 = 96.0;
+const SQL_PANE_MAX_H: f32 = 380.0;
+const SQL_PANE_DEFAULT_H: f32 = 160.0;
+const SQL_PREVIEW_MAX_STMTS: usize = 300;
+const SCHEMA_MASTER_W: f32 = 250.0;
+const SCHEMA_TABLE_ROW_H: f32 = 30.0;
+const ROWS_GRID_ROW_H: f32 = 28.0;
+const COPIED_RESET_DELAY: Duration = Duration::from_secs(2);
+const TOAST_AUTO_DISMISS: Duration = Duration::from_secs(8);
+
+/// Events emitted by [`CompareSyncView`] to its host pane (`Shell`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompareSyncEvent {
+    OpenInQuery {
+        target_key: WorktreeKey,
+        sql: String,
+    },
+    TargetMutated(WorktreeKey),
+}
+
+impl EventEmitter<CompareSyncEvent> for CompareSyncView {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndpointSide {
+    Source,
+    Target,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SplitterDrag {
+    start_y: f32,
+    start_height: f32,
+}
+
+#[derive(Debug, Clone)]
+enum CompareToast {
+    Applied {
+        statements_executed: u64,
+        rows_affected: u64,
+        elapsed_ms: u64,
+    },
+    Failed {
+        message: String,
+        rolled_back: bool,
+        wrap_tx: bool,
+    },
+}
+
+/// Option B 3-Pane IDE Diff GPUI view for Schema & Row comparison and sync.
+pub struct CompareSyncView {
+    connections: Vec<ConnectionConfig>,
+    manager: Arc<ConnectionManager>,
+    runtime: tokio::runtime::Handle,
+    session: CompareSessionState,
+
+    filters: StatusFilters,
+    search_input: Entity<InputState>,
+    where_input: Entity<InputState>,
+    where_error: Option<String>,
+    prod_confirm_input: Entity<InputState>,
+    keys_popover_open: bool,
+
+    sql_pane_height: f32,
+    sql_pane_collapsed: bool,
+    splitter_drag: Option<SplitterDrag>,
+    copied_sql: bool,
+    copied_seq: u64,
+
+    apply_job: Option<AbortHandle>,
+    toast: Option<CompareToast>,
+    toast_gen: u64,
+    toast_timer: Option<Task<()>>,
+
+    schema_list_scroll: UniformListScrollHandle,
+    rows_list_scroll: UniformListScrollHandle,
+    rows_h_scroll: ScrollHandle,
+    row_col_widths: Vec<Pixels>,
+    row_display_order: Vec<usize>,
+
+    focus: FocusHandle,
+    confirm_cancel_focus: FocusHandle,
+    confirm_trap_focus: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Focusable for CompareSyncView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Drop for CompareSyncView {
+    fn drop(&mut self) {
+        self.session.abort_all_jobs();
+        if let Some(job) = self.apply_job.take() {
+            job.abort();
+        }
+    }
+}
+
+impl CompareSyncView {
+    pub fn new(
+        connections: Vec<ConnectionConfig>,
+        initial_source: Option<EndpointSpec>,
+        manager: Arc<ConnectionManager>,
+        runtime: tokio::runtime::Handle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter tables…"));
+        let where_input = cx.new(|cx| InputState::new(window, cx).placeholder("id > 0 AND active"));
+        let prod_confirm_input = cx.new(|cx| InputState::new(window, cx).placeholder("database"));
+
+        let subscriptions = vec![
+            cx.subscribe(&search_input, |this: &mut Self, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.sync_selected_table_after_filter(cx);
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&where_input, |this: &mut Self, _, ev: &InputEvent, cx| match ev {
+                InputEvent::Change => {
+                    this.where_error = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. }
+                    if this.session.mode == CompareMode::Rows
+                        && !this.session.comparing
+                        && !this.session.applying =>
+                {
+                    this.start_compare(cx);
+                }
+                _ => {}
+            }),
+            cx.subscribe(
+                &prod_confirm_input,
+                |_: &mut Self, _, ev: &InputEvent, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ),
+        ];
+
+        let mut session = CompareSessionState::default();
+        if let Some(src) = initial_source {
+            session.source.spec = Some(src);
+        } else if let Some(first) = connections.first() {
+            session.source.spec = Some(endpoint_from_config(first));
+        }
+
+        let mut view = Self {
+            connections,
+            manager,
+            runtime,
+            session,
+            filters: StatusFilters::default(),
+            search_input,
+            where_input,
+            where_error: None,
+            prod_confirm_input,
+            keys_popover_open: false,
+            sql_pane_height: SQL_PANE_DEFAULT_H,
+            sql_pane_collapsed: false,
+            splitter_drag: None,
+            copied_sql: false,
+            copied_seq: 0,
+            apply_job: None,
+            toast: None,
+            toast_gen: 0,
+            toast_timer: None,
+            schema_list_scroll: UniformListScrollHandle::new(),
+            rows_list_scroll: UniformListScrollHandle::new(),
+            rows_h_scroll: ScrollHandle::new(),
+            row_col_widths: Vec::new(),
+            row_display_order: Vec::new(),
+            focus: cx.focus_handle(),
+            confirm_cancel_focus: cx.focus_handle(),
+            confirm_trap_focus: cx.focus_handle(),
+            _subscriptions: subscriptions,
+        };
+
+        if view.session.source.spec.is_some() {
+            view.load_endpoint_metadata(EndpointSide::Source, false, cx);
+        }
+        view
+    }
+
+    pub fn set_connections(&mut self, connections: Vec<ConnectionConfig>, cx: &mut Context<Self>) {
+        self.connections = connections;
+        let mut reset_needed = false;
+        let mut reload_src = false;
+        let mut reload_tgt = false;
+
+        if let Some(src) = &mut self.session.source.spec {
+            if let Some(cfg) = self.connections.iter().find(|c| c.id == src.connection_id) {
+                let db_filled = src.database.is_empty() && cfg.default_database.is_some();
+                update_endpoint_from_config(src, cfg);
+                if db_filled {
+                    reload_src = true;
+                }
+            } else {
+                self.session.source.clear();
+                reset_needed = true;
+            }
+        }
+
+        if let Some(tgt) = &mut self.session.target.spec {
+            if let Some(cfg) = self.connections.iter().find(|c| c.id == tgt.connection_id) {
+                let db_filled = tgt.database.is_empty() && cfg.default_database.is_some();
+                update_endpoint_from_config(tgt, cfg);
+                if db_filled {
+                    reload_tgt = true;
+                }
+            } else {
+                self.session.target.clear();
+                reset_needed = true;
+            }
+        }
+
+        if reset_needed {
+            self.session.clear_stale_compare_state();
+            self.keys_popover_open = false;
+            self.row_col_widths.clear();
+            self.row_display_order.clear();
+        } else {
+            self.session.recompile_script();
+        }
+
+        if reload_src {
+            self.load_endpoint_metadata(EndpointSide::Source, false, cx);
+        }
+        if reload_tgt {
+            self.load_endpoint_metadata(EndpointSide::Target, false, cx);
+        }
+        cx.notify();
+    }
+
+    fn slot_mut(&mut self, side: EndpointSide) -> &mut EndpointSlot {
+        match side {
+            EndpointSide::Source => &mut self.session.source,
+            EndpointSide::Target => &mut self.session.target,
+        }
+    }
+
+    fn slot(&self, side: EndpointSide) -> &EndpointSlot {
+        match side {
+            EndpointSide::Source => &self.session.source,
+            EndpointSide::Target => &self.session.target,
+        }
+    }
+
+    fn pick_connection(&mut self, side: EndpointSide, conn_id: &str, cx: &mut Context<Self>) {
+        let Some(cfg) = self.connections.iter().find(|c| c.id == conn_id).cloned() else {
+            return;
+        };
+        self.keys_popover_open = false;
+        self.where_error = None;
+        self.session.clear_stale_compare_state();
+        self.row_col_widths.clear();
+        self.row_display_order.clear();
+
+        let slot = self.slot_mut(side);
+        slot.clear();
+        slot.spec = Some(endpoint_from_config(&cfg));
+
+        let load_objects = self.session.mode == CompareMode::Rows;
+        self.load_endpoint_metadata(side, load_objects, cx);
+        self.session.refresh_common_tables();
+        cx.notify();
+    }
+
+    fn pick_database(&mut self, side: EndpointSide, database: String, cx: &mut Context<Self>) {
+        self.keys_popover_open = false;
+        self.where_error = None;
+        self.session.clear_stale_compare_state();
+        self.row_col_widths.clear();
+        self.row_display_order.clear();
+
+        let already_loaded = {
+            let slot = self.slot(side);
+            slot.spec.as_ref().is_some_and(|s| s.database == database)
+                && !slot.pg_schemas.is_empty()
+        };
+        if already_loaded {
+            return;
+        }
+        let Some(spec) = self.slot_mut(side).spec.as_mut() else {
+            return;
+        };
+        spec.database = database;
+        if spec.engine == EngineKind::Postgres {
+            spec.schema = Some("public".to_string());
+        } else {
+            spec.schema = None;
+        }
+        let slot = self.slot_mut(side);
+        slot.pg_schemas.clear();
+        slot.objects.clear();
+        slot.objects_ready = false;
+
+        let load_objects = self.session.mode == CompareMode::Rows;
+        self.load_endpoint_metadata(side, load_objects, cx);
+        self.session.refresh_common_tables();
+        cx.notify();
+    }
+
+    fn pick_pg_schema(&mut self, side: EndpointSide, schema: String, cx: &mut Context<Self>) {
+        self.keys_popover_open = false;
+        self.where_error = None;
+        self.session.clear_stale_compare_state();
+        self.row_col_widths.clear();
+        self.row_display_order.clear();
+
+        if let Some(spec) = self.slot_mut(side).spec.as_mut() {
+            spec.schema = Some(schema);
+        }
+        self.session.refresh_common_tables();
+        cx.notify();
+    }
+
+    fn swap_endpoints(&mut self, cx: &mut Context<Self>) {
+        if self.session.applying {
+            return;
+        }
+        self.keys_popover_open = false;
+        self.where_error = None;
+        self.session.swap_endpoints();
+        self.row_col_widths.clear();
+        self.row_display_order.clear();
+
+        // Reload metadata if either endpoint was mid-load or missing database list.
+        let need_src_meta = self
+            .session
+            .source
+            .spec
+            .as_ref()
+            .is_some_and(|s| self.session.source.databases.is_empty() && !s.connection_id.is_empty());
+        let need_tgt_meta = self
+            .session
+            .target
+            .spec
+            .as_ref()
+            .is_some_and(|t| self.session.target.databases.is_empty() && !t.connection_id.is_empty());
+        let load_objs = self.session.mode == CompareMode::Rows;
+        if need_src_meta {
+            self.load_endpoint_metadata(EndpointSide::Source, load_objs, cx);
+        } else if load_objs && self.session.source.spec.is_some() && !self.session.source.objects_ready {
+            self.load_endpoint_metadata(EndpointSide::Source, true, cx);
+        }
+        if need_tgt_meta {
+            self.load_endpoint_metadata(EndpointSide::Target, load_objs, cx);
+        } else if load_objs && self.session.target.spec.is_some() && !self.session.target.objects_ready {
+            self.load_endpoint_metadata(EndpointSide::Target, true, cx);
+        }
+        cx.notify();
+    }
+
+    fn switch_mode(&mut self, mode: CompareMode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.mode == mode || self.session.comparing || self.session.applying {
+            return;
+        }
+        self.session.mode = mode;
+        self.keys_popover_open = false;
+        self.where_error = None;
+        self.session.compare_error = None;
+        self.session.confirm_open = false;
+        let placeholder = match mode {
+            CompareMode::Schema => "Filter tables…",
+            CompareMode::Rows => "Filter keys/values…",
+        };
+        self.search_input
+            .update(cx, |inp, cx| inp.set_placeholder(placeholder, window, cx));
+
+        if mode == CompareMode::Rows {
+            self.ensure_rows_metadata_loaded(cx);
+            self.session.refresh_common_tables();
+        }
+        self.session.recompile_script();
+        cx.notify();
+    }
+
+    fn ensure_rows_metadata_loaded(&mut self, cx: &mut Context<Self>) {
+        for side in [EndpointSide::Source, EndpointSide::Target] {
+            let slot = self.slot(side);
+            if slot.spec.is_some() && !slot.objects_ready && !slot.meta_loading {
+                self.load_endpoint_metadata(side, true, cx);
+            }
+        }
+    }
+
+    fn load_endpoint_metadata(
+        &mut self,
+        side: EndpointSide,
+        also_load_objects: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(spec) = self.slot(side).spec.clone() else {
+            return;
+        };
+        let slot = self.slot_mut(side);
+        if let Some(prev) = slot.meta_job.take() {
+            prev.abort();
+        }
+        slot.meta_gen = slot.meta_gen.wrapping_add(1);
+        slot.meta_loading = true;
+        slot.meta_error = None;
+        let generation = slot.meta_gen;
+        let have_dbs = !slot.databases.is_empty();
+        let have_objects = slot.objects_ready;
+        let manager = self.manager.clone();
+
+        let job = self.runtime.spawn(async move {
+            let driver = manager.driver(&spec.connection_id).await?;
+            let databases = if have_dbs {
+                Vec::new()
+            } else {
+                driver.list_databases().await?
+            };
+            let active_db = resolve_active_database(&spec, &databases);
+            let pg_schemas = if spec.engine == EngineKind::Postgres {
+                fetch_pg_schemas(&*driver, &active_db).await
+            } else {
+                Vec::new()
+            };
+            let objects = if also_load_objects && !have_objects {
+                Some(driver.get_schema(&active_db, None).await?.objects)
+            } else {
+                None
+            };
+            Ok::<_, manta_core::MantaError>((databases, active_db, pg_schemas, objects))
+        });
+
+        let abort = job.abort_handle();
+        self.slot_mut(side).meta_job = Some(abort);
+
+        cx.spawn(async move |this, cx| {
+            let res = match job.await {
+                Ok(r) => r.map_err(|e| e.to_string()),
+                Err(e) if e.is_cancelled() => return,
+                Err(e) => Err(format!("Metadata load failed: {e}")),
+            };
+            this.update(cx, |this, cx| {
+                let slot = this.slot_mut(side);
+                if slot.meta_gen != generation {
+                    return;
+                }
+                slot.meta_job = None;
+                slot.meta_loading = false;
+                match res {
+                    Ok((dbs, active_db, pg_schemas, objects)) => {
+                        if !dbs.is_empty() {
+                            slot.databases = dbs;
+                        }
+                        if let Some(ep) = &mut slot.spec {
+                            if ep.database.is_empty() && !active_db.is_empty() {
+                                ep.database = active_db;
+                            }
+                            if ep.engine == EngineKind::Postgres && !pg_schemas.is_empty() {
+                                ep.schema =
+                                    resolve_pg_schema_selection(&pg_schemas, ep.schema.as_deref());
+                            }
+                        }
+                        if !pg_schemas.is_empty() {
+                            slot.pg_schemas = pg_schemas;
+                        }
+                        if let Some(objs) = objects {
+                            slot.objects = objs;
+                            slot.objects_ready = true;
+                        }
+                        this.session.refresh_common_tables();
+                    }
+                    Err(err) => {
+                        slot.meta_error = Some(err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn start_compare(&mut self, cx: &mut Context<Self>) {
+        if self.session.applying {
+            return;
+        }
+        let (Some(src), Some(tgt)) = (
+            self.session.source.spec.clone(),
+            self.session.target.spec.clone(),
+        ) else {
+            return;
+        };
+
+        self.where_error = None;
+        if self.session.mode == CompareMode::Rows {
+            let Some(table_info) = self.session.selected_common_table().cloned() else {
+                self.session.compare_error = Some("Select a common table to compare rows.".into());
+                cx.notify();
+                return;
+            };
+            if self.session.selected_key_columns.is_empty() {
+                self.session.compare_error =
+                    Some("Select at least one key column to compare rows.".into());
+                cx.notify();
+                return;
+            }
+            let raw_where = self.where_input.read(cx).value().to_string();
+            let src_ref = object_ref(
+                src.engine,
+                table_info.source.schema.as_deref().or(src.schema.as_deref()),
+                &table_info.source.name,
+            );
+            let tgt_ref = object_ref(
+                tgt.engine,
+                table_info.target.schema.as_deref().or(tgt.schema.as_deref()),
+                &table_info.target.name,
+            );
+            let validated = match check_filter(src.engine, AccessMode::ReadOnly, &src_ref, &raw_where)
+                .and_then(|f| {
+                    check_filter(tgt.engine, AccessMode::ReadOnly, &tgt_ref, &raw_where).map(|_| f)
+                }) {
+                Ok(f) => f,
+                Err(err) => {
+                    self.where_error = Some(err.clone());
+                    self.session.compare_error = Some(format!("Invalid WHERE filter: {err}"));
+                    cx.notify();
+                    return;
+                }
+            };
+
+            self.run_rows_compare(src, tgt, table_info, validated, cx);
+            return;
+        }
+
+        self.run_schema_compare(src, tgt, cx);
+    }
+
+    fn run_schema_compare(
+        &mut self,
+        src: EndpointSpec,
+        tgt: EndpointSpec,
+        cx: &mut Context<Self>,
+    ) {
+        self.session.cancel_compare();
+        self.session.comparing = true;
+        self.session.compare_error = None;
+        self.session.confirm_open = false;
+        let generation = self.session.compare_gen;
+        let manager = self.manager.clone();
+
+        let job = self.runtime.spawn(async move {
+            let (src_drv, tgt_drv) = tokio::try_join!(
+                manager.driver(&src.connection_id),
+                manager.driver(&tgt.connection_id),
+            )?;
+            let (src_sum, tgt_sum) = tokio::try_join!(
+                src_drv.get_schema(&src.database, None),
+                tgt_drv.get_schema(&tgt.database, None),
+            )?;
+            let src_objs = src_sum.objects;
+            let tgt_objs = tgt_sum.objects;
+            let diff = diff_schemas(
+                src.engine,
+                tgt.engine,
+                &src_objs,
+                &tgt_objs,
+                src.schema.as_deref(),
+                tgt.schema.as_deref(),
+            );
+            Ok::<_, manta_core::MantaError>((src_objs, tgt_objs, diff))
+        });
+
+        self.session.compare_job = Some(job.abort_handle());
+
+        cx.spawn(async move |this, cx| {
+            let res = match job.await {
+                Ok(r) => r.map_err(|e| e.to_string()),
+                Err(e) if e.is_cancelled() => return,
+                Err(e) => Err(format!("Schema compare failed: {e}")),
+            };
+            this.update(cx, |this, cx| {
+                if this.session.compare_gen != generation {
+                    return;
+                }
+                this.session.compare_job = None;
+                this.session.comparing = false;
+                match res {
+                    Ok((src_objs, tgt_objs, diff)) => {
+                        this.session.source.objects = src_objs;
+                        this.session.source.objects_ready = true;
+                        this.session.target.objects = tgt_objs;
+                        this.session.target.objects_ready = true;
+                        this.session.refresh_common_tables();
+                        this.session.schema_diff = Some(diff);
+                        this.session.selected_table_idx = None;
+                        this.sync_selected_table_after_filter(cx);
+                        this.session.recompile_script();
+                    }
+                    Err(err) => {
+                        this.session.compare_error = Some(err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn run_rows_compare(
+        &mut self,
+        src: EndpointSpec,
+        tgt: EndpointSpec,
+        table_info: CommonTableInfo,
+        where_filter: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.session.cancel_compare();
+        self.session.comparing = true;
+        self.session.compare_error = None;
+        self.session.confirm_open = false;
+        let generation = self.session.compare_gen;
+        let key_columns = self.session.selected_key_columns.clone();
+        let manager = self.manager.clone();
+
+        let job = self.runtime.spawn(async move {
+            let (src_drv, tgt_drv) = tokio::try_join!(
+                manager.driver(&src.connection_id),
+                manager.driver(&tgt.connection_id),
+            )?;
+            let src_ref = object_ref(
+                src.engine,
+                table_info.source.schema.as_deref().or(src.schema.as_deref()),
+                &table_info.source.name,
+            );
+            let tgt_ref = object_ref(
+                tgt.engine,
+                table_info.target.schema.as_deref().or(tgt.schema.as_deref()),
+                &table_info.target.name,
+            );
+            let (src_fresh, tgt_fresh) = tokio::try_join!(
+                src_drv.get_schema(&src.database, Some(&src_ref)),
+                tgt_drv.get_schema(&tgt.database, Some(&tgt_ref)),
+            )?;
+            let src_obj = src_fresh
+                .objects
+                .into_iter()
+                .find(|o| o.kind.eq_ignore_ascii_case("table"))
+                .unwrap_or(table_info.source);
+            let tgt_obj = tgt_fresh
+                .objects
+                .into_iter()
+                .find(|o| o.kind.eq_ignore_ascii_case("table"))
+                .unwrap_or(table_info.target);
+
+            fetch_and_diff_rows(
+                &*src_drv,
+                &src.database,
+                src.engine,
+                &src_obj,
+                &*tgt_drv,
+                &tgt.database,
+                tgt.engine,
+                &tgt_obj,
+                &key_columns,
+                where_filter.as_deref(),
+                ROW_COMPARE_CAP,
+            )
+            .await
+        });
+
+        self.session.compare_job = Some(job.abort_handle());
+
+        cx.spawn(async move |this, cx| {
+            let res = match job.await {
+                Ok(r) => r.map_err(|e| e.to_string()),
+                Err(e) if e.is_cancelled() => return,
+                Err(e) => Err(format!("Row compare failed: {e}")),
+            };
+            this.update(cx, |this, cx| {
+                if this.session.compare_gen != generation {
+                    return;
+                }
+                this.session.compare_job = None;
+                this.session.comparing = false;
+                match res {
+                    Ok(diff) => {
+                        this.row_display_order = build_rows_display_order(&diff);
+                        this.row_col_widths = compute_rows_col_widths(&diff, &this.row_display_order);
+                        this.session.row_diff = Some(diff);
+                        this.session.recompile_script();
+                    }
+                    Err(err) => {
+                        this.session.compare_error = Some(err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn cancel_compare(&mut self, cx: &mut Context<Self>) {
+        self.session.cancel_compare();
+        cx.notify();
+    }
+
+    fn sync_selected_table_after_filter(&mut self, cx: &App) {
+        if self.session.mode != CompareMode::Schema {
+            return;
+        }
+        let Some(diff) = &self.session.schema_diff else {
+            self.session.selected_table_idx = None;
+            return;
+        };
+        let query = self.search_input.read(cx).value().to_string();
+        let visible = filtered_schema_table_indices(diff, self.filters, &query);
+        if let Some(cur) = self.session.selected_table_idx
+            && visible.contains(&cur)
+        {
+            return;
+        }
+        self.session.selected_table_idx = visible.first().copied();
+    }
+
+    fn apply_bulk_selection(&mut self, kind: BulkSelectionKind, cx: &mut Context<Self>) {
+        if self.session.comparing || self.session.applying {
+            return;
+        }
+        match self.session.mode {
+            CompareMode::Schema => {
+                if let Some(diff) = &mut self.session.schema_diff {
+                    match kind {
+                        BulkSelectionKind::Safe => diff.select_safe(),
+                        BulkSelectionKind::All => diff.select_all(),
+                        BulkSelectionKind::None => diff.clear_selection(),
+                    }
+                }
+            }
+            CompareMode::Rows => {
+                if let Some(diff) = &mut self.session.row_diff {
+                    match kind {
+                        BulkSelectionKind::Safe => diff.select_safe(),
+                        BulkSelectionKind::All => diff.select_all(),
+                        BulkSelectionKind::None => diff.clear_selection(),
+                    }
+                }
+            }
+        }
+        self.session.recompile_script();
+        cx.notify();
+    }
+
+    fn toggle_schema_table(&mut self, table_idx: usize, cx: &mut Context<Self>) {
+        if self.session.applying || self.is_schema_cross_engine() {
+            return;
+        }
+        if let Some(diff) = &mut self.session.schema_diff {
+            diff.toggle_table(table_idx);
+            self.session.recompile_script();
+            cx.notify();
+        }
+    }
+
+    fn toggle_schema_item(&mut self, table_idx: usize, item_idx: usize, cx: &mut Context<Self>) {
+        if self.session.applying || self.is_schema_cross_engine() {
+            return;
+        }
+        if let Some(diff) = &mut self.session.schema_diff {
+            diff.toggle_item(table_idx, item_idx);
+            self.session.recompile_script();
+            cx.notify();
+        }
+    }
+
+    fn toggle_row_entry(&mut self, entry_idx: usize, cx: &mut Context<Self>) {
+        if self.session.applying {
+            return;
+        }
+        if let Some(diff) = &mut self.session.row_diff
+            && let Some(entry) = diff.entries.get_mut(entry_idx)
+            && entry.status != DiffStatus::Identical
+        {
+            entry.checked = !entry.checked;
+            self.session.recompile_script();
+            cx.notify();
+        }
+    }
+
+    fn is_schema_cross_engine(&self) -> bool {
+        matches!(
+            self.current_sync_capability(),
+            Some(SyncCapability::CrossEngineReadOnly)
+        )
+    }
+
+    fn current_sync_capability(&self) -> Option<SyncCapability> {
+        let src = self.session.source.spec.as_ref()?;
+        let tgt = self.session.target.spec.as_ref()?;
+        Some(sync_capability(self.session.mode, src, tgt))
+    }
+
+    fn apply_block(&self) -> Option<ApplyBlockReason> {
+        let truncated = self.session.row_diff.as_ref().is_some_and(RowDiffResult::is_truncated);
+        apply_block_reason(
+            self.session.mode,
+            self.session.source.spec.as_ref(),
+            self.session.target.spec.as_ref(),
+            self.session.comparing,
+            self.session.applying,
+            truncated,
+            self.session.cached_script.as_ref(),
+        )
+    }
+
+    fn copy_sql(&mut self, cx: &mut Context<Self>) {
+        let Some(script) = &self.session.cached_script else {
+            return;
+        };
+        if script.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(script.sql.clone()));
+        self.copied_seq = self.copied_seq.wrapping_add(1);
+        let seq = self.copied_seq;
+        self.copied_sql = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_RESET_DELAY).await;
+            this.update(cx, |this, cx| {
+                if this.copied_seq == seq {
+                    this.copied_sql = false;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn open_in_query(&mut self, cx: &mut Context<Self>) {
+        let Some(tgt) = self.session.target.spec.as_ref() else {
+            return;
+        };
+        let Some(script) = self.session.cached_script.as_ref() else {
+            return;
+        };
+        if !can_open_in_query(
+            Some(tgt),
+            self.session.comparing,
+            self.session.applying,
+            Some(script),
+        ) {
+            return;
+        }
+        cx.emit(CompareSyncEvent::OpenInQuery {
+            target_key: WorktreeKey::new(tgt.connection_id.clone(), tgt.database.clone()),
+            sql: script.sql.clone(),
+        });
+    }
+
+    fn open_confirm_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.apply_block().is_some() {
+            return;
+        }
+        self.keys_popover_open = false;
+        self.prod_confirm_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.session.confirm_open = true;
+        self.confirm_cancel_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_confirm_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.applying {
+            return;
+        }
+        self.session.confirm_open = false;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn execute_apply_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.apply_block().is_some() {
+            return;
+        }
+        let Some(tgt) = self.session.target.spec.clone() else {
+            return;
+        };
+        let typed = self.prod_confirm_input.read(cx).value().to_string();
+        if !can_confirm_prod_apply(&tgt, &typed) {
+            return;
+        }
+        let Some(script) = self.session.cached_script.clone() else {
+            return;
+        };
+
+        self.session.confirm_open = false;
+        self.session.applying = true;
+        self.focus.focus(window, cx);
+        let manager = self.manager.clone();
+        let statements = script.statements.clone();
+        let wrap_tx = script.wrap_tx;
+        let target_key = WorktreeKey::new(tgt.connection_id.clone(), tgt.database.clone());
+
+        let job = self.runtime.spawn(async move {
+            for stmt in &statements {
+                check_execution(tgt.engine, tgt.access_mode, ExecutionIntent::Mutate, stmt)?;
+            }
+            let driver = manager.driver(&tgt.connection_id).await?;
+            driver
+                .execute_script(&tgt.database, &statements, wrap_tx, None)
+                .await
+        });
+
+        self.apply_job = Some(job.abort_handle());
+
+        cx.spawn(async move |this, cx| {
+            let res: std::result::Result<ScriptRunResult, String> = match job.await {
+                Ok(r) => r.map_err(|e| e.to_string()),
+                Err(e) if e.is_cancelled() => return,
+                Err(e) => Err(format!("Apply task failed: {e}")),
+            };
+            this.update(cx, |this, cx| {
+                this.apply_job = None;
+                this.session.applying = false;
+                match res {
+                    Ok(run) => {
+                        this.session.target.objects_ready = false;
+                        this.show_toast(
+                            CompareToast::Applied {
+                                statements_executed: run.statements_executed,
+                                rows_affected: run.total_rows_affected,
+                                elapsed_ms: run.execution_time_ms,
+                            },
+                            cx,
+                        );
+                        cx.emit(CompareSyncEvent::TargetMutated(target_key));
+                    }
+                    Err(err) => {
+                        this.show_toast(
+                            CompareToast::Failed {
+                                message: err,
+                                rolled_back: wrap_tx,
+                                wrap_tx,
+                            },
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn show_toast(&mut self, toast: CompareToast, cx: &mut Context<Self>) {
+        let sticky = matches!(toast, CompareToast::Failed { .. });
+        self.toast_gen = self.toast_gen.wrapping_add(1);
+        let generation = self.toast_gen;
+        self.toast = Some(toast);
+        self.toast_timer = if sticky {
+            None
+        } else {
+            Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(TOAST_AUTO_DISMISS).await;
+                this.update(cx, |this, cx| {
+                    if this.toast_gen == generation {
+                        this.toast = None;
+                        this.toast_timer = None;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }))
+        };
+        cx.notify();
+    }
+
+    fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
+        self.toast_gen = self.toast_gen.wrapping_add(1);
+        self.toast = None;
+        self.toast_timer = None;
+        cx.notify();
+    }
+
+    fn handle_splitter_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = self.splitter_drag else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.splitter_drag = None;
+            return;
+        }
+        let delta_up = drag.start_y - f32::from(event.position.y);
+        let next = clamp_sql_pane_height(drag.start_height + delta_up);
+        if (next - self.sql_pane_height).abs() > 0.25 {
+            self.sql_pane_height = next;
+            cx.notify();
+        }
+    }
+
+    fn finish_splitter_drag(&mut self, cx: &mut Context<Self>) {
+        if self.splitter_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.confirm_open {
+            self.close_confirm_overlay(window, cx);
+            return;
+        }
+        if self.keys_popover_open {
+            self.keys_popover_open = false;
+            cx.notify();
+            return;
+        }
+        if self.search_input.focus_handle(cx).is_focused(window) {
+            self.search_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.sync_selected_table_after_filter(cx);
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        cx.propagate();
+    }
+
+    fn render_top_bar(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let mode_seg = {
+            let seg = |id: &'static str, label: &'static str, mode: CompareMode| {
+                let active = self.session.mode == mode;
+                div()
+                    .id(id)
+                    .px_2()
+                    .py(px(2.5))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .when(active, |d| {
+                        d.bg(rgb(p.selected))
+                            .text_color(rgb(p.text))
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!active, |d| {
+                        d.text_color(rgb(p.muted))
+                            .hover(|s| s.text_color(rgb(p.text)))
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.switch_mode(mode, window, cx);
+                    }))
+                    .child(label)
+            };
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(2.))
+                .p(px(2.))
+                .rounded(px(6.))
+                .bg(rgb(p.bg))
+                .border_1()
+                .border_color(rgb(p.border))
+                .child(seg("compare-mode-schema", "Schema", CompareMode::Schema))
+                .child(seg("compare-mode-rows", "Rows", CompareMode::Rows))
+        };
+
+        let swap_disabled = self.session.applying
+            || (self.session.source.spec.is_none() && self.session.target.spec.is_none());
+
+        let compare_disabled = self.session.applying || !self.can_run_compare(cx);
+        let compare_tip = self.compare_button_tooltip(cx);
+        let action_btn: AnyElement = if self.session.comparing {
+            danger_button("compare-cancel-btn", "Cancel", Some(IconName::Square))
+                .xsmall()
+                .flex_none()
+                .tooltip("Cancel active comparison")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.cancel_compare(cx);
+                }))
+                .into_any_element()
+        } else {
+            primary_button("compare-run-btn", "Compare", Some(IconName::Play))
+                .xsmall()
+                .flex_none()
+                .disabled(compare_disabled)
+                .when_some(compare_tip, |b, tip| b.tooltip(tip))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.start_compare(cx);
+                }))
+                .into_any_element()
+        };
+
+        div()
+            .w_full()
+            .h(px(TOP_BAR_H))
+            .overflow_hidden()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1p5()
+            .px_2p5()
+            .bg(rgb(p.tabbar))
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .text_xs()
+            .child(mode_seg)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1p5()
+                    .overflow_hidden()
+                    .child(self.render_endpoint_group(EndpointSide::Source, p, cx))
+                    .child(
+                        icon_button(
+                            "compare-swap-btn",
+                            IconName::ArrowLeftRight,
+                            "Swap Source and Target endpoints",
+                        )
+                        .xsmall()
+                        .flex_none()
+                        .disabled(swap_disabled)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.swap_endpoints(cx);
+                        })),
+                    )
+                    .child(self.render_endpoint_group(EndpointSide::Target, p, cx)),
+            )
+            .child(action_btn)
+    }
+
+    fn render_endpoint_group(
+        &self,
+        side: EndpointSide,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let slot = self.slot(side);
+        let spec = slot.spec.as_ref();
+        let (prefix_id, role_label) = match side {
+            EndpointSide::Source => ("compare-src", "Src"),
+            EndpointSide::Target => ("compare-tgt", "Tgt"),
+        };
+        let disabled = self.session.applying;
+
+        let conn_label = spec.map_or_else(
+            || "Select connection".to_string(),
+            |s| s.connection_name.clone(),
+        );
+        let conn_tip = spec.map_or_else(
+            || format!("Choose {role_label} connection"),
+            endpoint_tooltip,
+        );
+        let current_conn_id = spec.map(|s| s.connection_id.clone());
+        let conns = self.connections.clone();
+        let weak = cx.entity().downgrade();
+        let conn_btn = ghost_button(format!("{prefix_id}-conn"), conn_label, Some(IconName::ChevronDown))
+            .xsmall()
+            .max_w_full()
+            .flex_shrink(1.)
+            .disabled(disabled || conns.is_empty())
+            .tooltip(conn_tip)
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                menu = menu.scrollable(true).max_h(px(280.)).min_w(px(200.));
+                for cfg in &conns {
+                    let cid = cfg.id.clone();
+                    let checked = current_conn_id.as_deref() == Some(cid.as_str());
+                    let label = format!(
+                        "{} ({} · {})",
+                        cfg.name,
+                        cfg.engine.short_badge(),
+                        env_label(cfg.env_tag)
+                    );
+                    let w = weak.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(checked)
+                            .on_click(move |_, _, cx| {
+                                w.update(cx, |this, cx| this.pick_connection(side, &cid, cx))
+                                    .ok();
+                            }),
+                    );
+                }
+                menu
+            });
+
+        let db_label = match spec {
+            None => "Database".to_string(),
+            Some(_) if slot.meta_loading && slot.databases.is_empty() => "Loading…".to_string(),
+            Some(s) if s.database.is_empty() => "Database".to_string(),
+            Some(s) => s.database.clone(),
+        };
+        let current_db = spec.map(|s| s.database.clone()).unwrap_or_default();
+        let dbs = slot.databases.clone();
+        let meta_err = slot.meta_error.clone();
+        let weak_db = cx.entity().downgrade();
+        let db_tip = meta_err
+            .clone()
+            .unwrap_or_else(|| format!("{role_label} database: {db_label}"));
+        let db_btn = ghost_button(format!("{prefix_id}-db"), db_label, Some(IconName::ChevronDown))
+            .xsmall()
+            .max_w_full()
+            .flex_shrink(1.)
+            .disabled(disabled || spec.is_none())
+            .tooltip(db_tip)
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                menu = menu.scrollable(true).max_h(px(280.)).min_w(px(160.));
+                if dbs.is_empty() {
+                    if let Some(err) = &meta_err {
+                        menu = menu.item(PopupMenuItem::label(format!("Error: {err}")));
+                    } else {
+                        menu = menu.item(PopupMenuItem::label("No databases loaded"));
+                    }
+                    let w = weak_db.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Retry")
+                            .icon(IconName::RefreshCw)
+                            .on_click(move |_, _, cx| {
+                                w.update(cx, |this, cx| {
+                                    let load_objs = this.session.mode == CompareMode::Rows;
+                                    this.load_endpoint_metadata(side, load_objs, cx);
+                                })
+                                .ok();
+                            }),
+                    );
+                } else {
+                    for db in &dbs {
+                        let d = db.clone();
+                        let checked = d == current_db;
+                        let w = weak_db.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(d.clone())
+                                .checked(checked)
+                                .on_click(move |_, _, cx| {
+                                    w.update(cx, |this, cx| {
+                                        this.pick_database(side, d.clone(), cx)
+                                    })
+                                    .ok();
+                                }),
+                        );
+                    }
+                }
+                menu
+            });
+
+        let is_pg = spec.is_some_and(|s| s.engine == EngineKind::Postgres);
+        let schema_ctrl = is_pg.then(|| {
+            let current_schema = spec
+                .and_then(|s| s.schema.clone())
+                .unwrap_or_else(|| "public".to_string());
+            let schemas = if slot.pg_schemas.is_empty() {
+                vec![current_schema.clone()]
+            } else {
+                slot.pg_schemas.clone()
+            };
+            let weak_sch = cx.entity().downgrade();
+            let sch_btn = ghost_button(
+                format!("{prefix_id}-schema"),
+                current_schema.clone(),
+                Some(IconName::ChevronDown),
+            )
+            .xsmall()
+            .max_w_full()
+            .flex_shrink(1.)
+            .tooltip(format!("PostgreSQL schema: {current_schema}"))
+            .disabled(disabled)
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                menu = menu.scrollable(true).max_h(px(280.)).min_w(px(150.));
+                for sch in &schemas {
+                    let s = sch.clone();
+                    let checked = s == current_schema;
+                    let w = weak_sch.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(s.clone())
+                            .checked(checked)
+                            .on_click(move |_, _, cx| {
+                                w.update(cx, |this, cx| this.pick_pg_schema(side, s.clone(), cx))
+                                    .ok();
+                            }),
+                    );
+                }
+                menu
+            });
+
+            div()
+                .min_w(px(54.))
+                .max_w(px(108.))
+                .flex_shrink(1.)
+                .overflow_hidden()
+                .child(sch_btn)
+        });
+
+        let show_ro_badge = side == EndpointSide::Target
+            && spec.is_some_and(|s| s.access_mode == AccessMode::ReadOnly);
+        let show_prod_badge = side == EndpointSide::Target
+            && spec.is_some_and(|s| s.env_tag == EnvTag::Prod);
+
+        div()
+            .flex()
+            .flex_1()
+            .min_w(px(140.))
+            .items_center()
+            .gap_1()
+            .px_1p5()
+            .py(px(2.))
+            .rounded(px(6.))
+            .bg(rgb(p.bg))
+            .border_1()
+            .border_color(rgb(p.border))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(p.muted))
+                    .child(role_label),
+            )
+            .when_some(spec, |d, s| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(rgb(env_color(s.env_tag))),
+                )
+            })
+            .child(
+                div()
+                    .min_w(px(64.))
+                    .max_w(px(150.))
+                    .flex_shrink(1.)
+                    .overflow_hidden()
+                    .child(conn_btn),
+            )
+            .child(
+                div()
+                    .min_w(px(56.))
+                    .max_w(px(120.))
+                    .flex_shrink(1.)
+                    .overflow_hidden()
+                    .child(db_btn),
+            )
+            .children(schema_ctrl)
+            .when(show_ro_badge, |d| {
+                let (fg, bg) = readonly_badge_colors(p);
+                d.child(compact_pill("READ-ONLY", fg, bg))
+            })
+            .when(show_prod_badge, |d| {
+                let (fg, bg) = env_badge_colors(EnvTag::Prod, p);
+                d.child(compact_pill("PROD", fg, bg))
+            })
+    }
+
+    fn can_run_compare(&self, cx: &App) -> bool {
+        let (Some(_), Some(_)) = (&self.session.source.spec, &self.session.target.spec) else {
+            return false;
+        };
+        if self.session.mode == CompareMode::Rows {
+            if self.session.selected_common_table().is_none()
+                || self.session.selected_key_columns.is_empty()
+            {
+                return false;
+            }
+            let _ = cx;
+        }
+        true
+    }
+
+    fn compare_button_tooltip(&self, _cx: &App) -> Option<&'static str> {
+        if self.session.source.spec.is_none() || self.session.target.spec.is_none() {
+            return Some("Select Source and Target connections");
+        }
+        if self.session.mode == CompareMode::Rows {
+            if self.session.selected_common_table().is_none() {
+                return Some("Select a common table to compare rows");
+            }
+            if self.session.selected_key_columns.is_empty() {
+                return Some("Select at least one key column");
+            }
+        }
+        None
+    }
+
+    fn render_filter_strip(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let (c_src, c_diff, c_tgt, c_eq) = match self.session.mode {
+            CompareMode::Schema => match &self.session.schema_diff {
+                Some(d) => {
+                    let c = d.counts();
+                    (c.only_source, c.different, c.only_target, c.identical)
+                }
+                None => (0, 0, 0, 0),
+            },
+            CompareMode::Rows => match &self.session.row_diff {
+                Some(d) => {
+                    let c = d.counts();
+                    (c.only_source, c.different, c.only_target, c.identical)
+                }
+                None => (0, 0, 0, 0),
+            },
+        };
+
+        let chip = |id: &'static str,
+                    status: DiffStatus,
+                    label: &'static str,
+                    count: usize,
+                    active: bool| {
+            let (fg, border, bg) = filter_chip_colors(status, active, p);
+            let glyph = status_glyph(status);
+            div()
+                .id(id)
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py(px(2.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(rgb(border))
+                .bg(rgb(bg))
+                .text_size(px(11.))
+                .text_color(rgb(fg))
+                .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.filters.toggle(status);
+                    this.sync_selected_table_after_filter(cx);
+                    cx.notify();
+                }))
+                .child(glyph)
+                .child(format!("{label} ({count})"))
+        };
+
+        let has_diff = match self.session.mode {
+            CompareMode::Schema => self.session.schema_diff.is_some(),
+            CompareMode::Rows => self.session.row_diff.is_some(),
+        };
+        let bulk_disabled = !has_diff || self.session.comparing || self.session.applying;
+        let has_search = !self.search_input.read(cx).value().trim().is_empty();
+
+        div()
+            .w_full()
+            .h(px(FILTER_STRIP_H))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2p5()
+            .bg(rgb(p.sidebar2))
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .child(chip(
+                        "cmp-filter-only-src",
+                        DiffStatus::OnlySource,
+                        "Only Source",
+                        c_src,
+                        self.filters.only_source,
+                    ))
+                    .child(chip(
+                        "cmp-filter-diff",
+                        DiffStatus::Different,
+                        "Different",
+                        c_diff,
+                        self.filters.different,
+                    ))
+                    .child(chip(
+                        "cmp-filter-only-tgt",
+                        DiffStatus::OnlyTarget,
+                        "Only Target",
+                        c_tgt,
+                        self.filters.only_target,
+                    ))
+                    .child(chip(
+                        "cmp-filter-identical",
+                        DiffStatus::Identical,
+                        "Identical",
+                        c_eq,
+                        self.filters.identical,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w(px(120.))
+                    .max_w(px(280.))
+                    .items_center()
+                    .child(
+                        Input::new(&self.search_input)
+                            .xsmall()
+                            .prefix(Icon::new(IconName::Search).size(px(12.)).text_color(rgb(p.muted)))
+                            .when(has_search, |inp| {
+                                inp.suffix(
+                                    div()
+                                        .id("compare-search-clear")
+                                        .cursor_pointer()
+                                        .text_color(rgb(p.muted))
+                                        .hover(|s| s.text_color(rgb(p.text)))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                            this.search_input.update(cx, |s, cx| {
+                                                s.set_value("", window, cx);
+                                            });
+                                            this.sync_selected_table_after_filter(cx);
+                                            cx.notify();
+                                        }))
+                                        .child(Icon::new(IconName::X).size(px(11.))),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        ghost_button("compare-bulk-safe", "Safe", None)
+                            .xsmall()
+                            .disabled(bulk_disabled)
+                            .tooltip("Select all non-destructive supported changes")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.apply_bulk_selection(BulkSelectionKind::Safe, cx);
+                            })),
+                    )
+                    .child(
+                        ghost_button("compare-bulk-all", "All", None)
+                            .xsmall()
+                            .disabled(bulk_disabled)
+                            .tooltip("Select all supported changes (includes drops/deletes)")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.apply_bulk_selection(BulkSelectionKind::All, cx);
+                            })),
+                    )
+                    .child(
+                        ghost_button("compare-bulk-none", "None", None)
+                            .xsmall()
+                            .disabled(bulk_disabled)
+                            .tooltip("Clear all selections")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.apply_bulk_selection(BulkSelectionKind::None, cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn render_main_diff_pane(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let error_banner = self.session.compare_error.as_ref().map(|err| {
+            let (fg, border, bg) = danger_banner_colors(p);
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .bg(rgb(bg))
+                .border_b_1()
+                .border_color(rgb(border))
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Icon::new(IconName::CircleAlert)
+                                .size(px(13.))
+                                .flex_none()
+                                .text_color(rgb(fg)),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(rgb(p.text))
+                                .child(err.clone()),
+                        ),
+                )
+                .child(
+                    icon_button("compare-err-dismiss", IconName::Close, "Dismiss error")
+                        .xsmall()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.session.compare_error = None;
+                            cx.notify();
+                        })),
+                )
+        });
+
+        let body: AnyElement = match self.session.mode {
+            CompareMode::Schema => self.render_schema_diff_pane(p, cx),
+            CompareMode::Rows => self.render_rows_diff_pane(p, cx),
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .children(error_banner)
+            .child(body)
+    }
+
+    fn render_schema_diff_pane(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        if self.session.comparing {
+            return self.render_loading_diff(
+                "Comparing table schemas on Source and Target…",
+                p,
+                cx,
+            );
+        }
+
+        let Some(diff) = &self.session.schema_diff else {
+            let has_both =
+                self.session.source.spec.is_some() && self.session.target.spec.is_some();
+            return div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(
+                    empty_view(
+                        IconName::GitCompare,
+                        "Select Source and Target endpoints and click Compare to diff schemas",
+                        cx,
+                    )
+                    .h_auto(),
+                )
+                .when(has_both && !self.session.applying, |d| {
+                    d.child(
+                        primary_button("compare-empty-run", "Compare Schemas", Some(IconName::Play))
+                            .small()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.start_compare(cx);
+                            })),
+                    )
+                })
+                .into_any_element();
+        };
+
+        let cross_engine = self.is_schema_cross_engine();
+        let query = self.search_input.read(cx).value().to_string();
+        let filtered_indices = filtered_schema_table_indices(diff, self.filters, &query);
+        let selected_orig_idx = self
+            .session
+            .selected_table_idx
+            .filter(|idx| filtered_indices.contains(idx))
+            .or_else(|| filtered_indices.first().copied());
+
+        let cross_banner = cross_engine.then(|| {
+            let (fg, border, bg) = warning_banner_colors(p);
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .bg(rgb(bg))
+                .border_b_1()
+                .border_color(rgb(border))
+                .child(
+                    Icon::new(IconName::TriangleAlert)
+                        .size(px(13.))
+                        .flex_none()
+                        .text_color(rgb(fg)),
+                )
+                .child(
+                    div().text_xs().text_color(rgb(p.text)).child(format!(
+                        "Cross-engine schema comparison ({} → {}) is read-only — automated DDL generation and Apply Sync are disabled.",
+                        engine_label(diff.source_engine),
+                        engine_label(diff.target_engine),
+                    )),
+                )
+        });
+
+        let master_list: AnyElement = if filtered_indices.is_empty() {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .text_xs()
+                .text_color(rgb(p.muted))
+                .child("No tables match active filters")
+                .into_any_element()
+        } else {
+            let row_indices = filtered_indices.clone();
+            let applying = self.session.applying;
+            let p_copy = *p;
+            uniform_list(
+                "compare-schema-tables",
+                row_indices.len(),
+                cx.processor(move |this, range: Range<usize>, _window, cx| {
+                    let Some(diff) = &this.session.schema_diff else {
+                        return Vec::new();
+                    };
+                    range
+                        .filter_map(|display_i| {
+                            let orig_idx = *row_indices.get(display_i)?;
+                            let table = diff.tables.get(orig_idx)?;
+                            let is_selected = selected_orig_idx == Some(orig_idx);
+                            let (badge_fg, badge_bg) =
+                                diff_status_badge_colors(table.status, &p_copy);
+                            let (checked, indeterminate, disabled) =
+                                table_checkbox_state(table, cross_engine, applying);
+                            let row_bg = if is_selected {
+                                p_copy.selected
+                            } else if display_i % 2 == 1 {
+                                p_copy.zebra
+                            } else {
+                                p_copy.sidebar
+                            };
+                            let unsupported_tip = table.unsupported_reason.clone();
+
+                            Some(
+                                div()
+                                    .id(("cmp-schema-tbl", orig_idx))
+                                    .w_full()
+                                    .h(px(SCHEMA_TABLE_ROW_H))
+                                    .px_2()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .bg(rgb(row_bg))
+                                    .border_b_1()
+                                    .border_color(rgb(p_copy.grid_line))
+                                    .hover(|s| s.bg(rgb(p_copy.hover)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, _, cx| {
+                                            this.session.selected_table_idx = Some(orig_idx);
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .child(
+                                                Checkbox::new(("cmp-tbl-cb", orig_idx))
+                                                    .xsmall()
+                                                    .checked(checked)
+                                                    .indeterminate(indeterminate)
+                                                    .disabled(disabled)
+                                                    .accessibility_label(format!(
+                                                        "Select table {}",
+                                                        table.table_name
+                                                    ))
+                                                    .on_change(cx.listener(
+                                                        move |this, _: &bool, _, cx| {
+                                                            this.toggle_schema_table(orig_idx, cx);
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .child(status_glyph_chip(table.status, badge_fg, badge_bg))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(rgb(p_copy.text))
+                                            .when(is_selected, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                            .child(table.table_name.clone()),
+                                    )
+                                    .when_some(unsupported_tip, |d, tip| {
+                                        d.child(
+                                            div()
+                                                .id(("cmp-tbl-lock", orig_idx))
+                                                .flex_none()
+                                                .text_color(rgb(p_copy.warning))
+                                                .tooltip(move |window, cx| {
+                                                    Tooltip::new(tip.clone()).build(window, cx)
+                                                })
+                                                .child(Icon::new(IconName::Lock).size(px(11.))),
+                                        )
+                                    })
+                                    .when(!table.items.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .flex_none()
+                                                .px_1p5()
+                                                .py(px(1.))
+                                                .rounded(px(7.))
+                                                .bg(rgb(composite(
+                                                    p_copy.muted,
+                                                    0.15,
+                                                    p_copy.panel,
+                                                )))
+                                                .text_size(px(10.))
+                                                .text_color(rgb(p_copy.text))
+                                                .child(table.items.len().to_string()),
+                                        )
+                                    })
+                                    .into_any_element(),
+                            )
+                        })
+                        .collect()
+                }),
+            )
+            .flex_1()
+            .track_scroll(&self.schema_list_scroll)
+            .into_any_element()
+        };
+
+        let left_pane = div()
+            .w(px(SCHEMA_MASTER_W))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(p.sidebar))
+            .border_r_1()
+            .border_color(rgb(p.border))
+            .child(
+                div()
+                    .flex_none()
+                    .px_2p5()
+                    .py_1p5()
+                    .border_b_1()
+                    .border_color(rgb(p.border))
+                    .child(section_label("Tables", Some(filtered_indices.len()), cx)),
+            )
+            .child(master_list);
+
+        let right_pane = match selected_orig_idx.and_then(|idx| diff.tables.get(idx).map(|t| (idx, t)))
+        {
+            Some((orig_idx, table)) => {
+                self.render_schema_table_detail(orig_idx, table, cross_engine, p, cx)
+            }
+            None => div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(rgb(p.muted))
+                .child("Select a table to inspect schema differences")
+                .into_any_element(),
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .children(cross_banner)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .overflow_hidden()
+                    .child(left_pane)
+                    .child(right_pane),
+            )
+            .into_any_element()
+    }
+
+    fn render_schema_table_detail(
+        &self,
+        table_idx: usize,
+        table: &TableSchemaDiff,
+        cross_engine: bool,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mono = mono_font(cx);
+        let (st_fg, st_bg) = diff_status_badge_colors(table.status, p);
+        let (checked, indeterminate, cb_disabled) =
+            table_checkbox_state(table, cross_engine, self.session.applying);
+
+        let header = div()
+            .flex_none()
+            .px_3()
+            .py_2()
+            .bg(rgb(p.panel))
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .when(table.status != DiffStatus::Identical, |d| {
+                        d.child(
+                            Checkbox::new(("cmp-detail-tbl-cb", table_idx))
+                                .xsmall()
+                                .checked(checked)
+                                .indeterminate(indeterminate)
+                                .disabled(cb_disabled)
+                                .accessibility_label(format!(
+                                    "Select table {}",
+                                    table.table_name
+                                ))
+                                .on_change(cx.listener(move |this, _: &bool, _, cx| {
+                                    this.toggle_schema_table(table_idx, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.text))
+                            .truncate()
+                            .child(table.table_name.clone()),
+                    )
+                    .child(compact_pill(status_label(table.status), st_fg, st_bg)),
+            )
+            .when(table.status == DiffStatus::OnlyTarget, |d| {
+                let (dfg, dbg) = destructive_chip_colors(p);
+                d.child(compact_pill("DROP TABLE", dfg, dbg))
+            });
+
+        let unsupported_banner = table.unsupported_reason.as_ref().map(|reason| {
+            let (fg, border, bg) = warning_banner_colors(p);
+            div()
+                .flex_none()
+                .px_3()
+                .py_1p5()
+                .bg(rgb(bg))
+                .border_b_1()
+                .border_color(rgb(border))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(Icon::new(IconName::Lock).size(px(12.)).text_color(rgb(fg)))
+                .child(div().text_xs().text_color(rgb(p.text)).child(reason.clone()))
+        });
+
+        let body: AnyElement = if table.status == DiffStatus::Different {
+            let sections = [
+                ("Columns", SchemaItemKind::Column),
+                ("Indexes", SchemaItemKind::Index),
+                ("Foreign Keys", SchemaItemKind::ForeignKey),
+            ];
+            let mut section_els = Vec::new();
+            for (title, kind) in sections {
+                let matching: Vec<(usize, &SchemaDiffItem)> = table
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| item.kind == kind)
+                    .collect();
+                if matching.is_empty() {
+                    continue;
+                }
+                section_els.push(self.render_schema_item_section(
+                    table_idx,
+                    title,
+                    &matching,
+                    cross_engine,
+                    p,
+                    mono.clone(),
+                    cx,
+                ));
+            }
+
+            div()
+                .id("compare-schema-detail-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .children(section_els)
+                .into_any_element()
+        } else {
+            let obj = table.source.as_ref().or(table.target.as_ref());
+            self.render_whole_table_preview(table.status, obj, p, mono, cx)
+        };
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(p.bg))
+            .overflow_hidden()
+            .child(header)
+            .children(unsupported_banner)
+            .child(body)
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_schema_item_section(
+        &self,
+        table_idx: usize,
+        title: &'static str,
+        items: &[(usize, &SchemaDiffItem)],
+        cross_engine: bool,
+        p: &Palette,
+        mono: SharedString,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let applying = self.session.applying;
+        let rows = items.iter().enumerate().map(|(row_i, &(item_idx, item))| {
+            let (s_fg, s_bg) = diff_status_badge_colors(item.status, p);
+            let item_disabled =
+                item.unsupported_reason.is_some() || cross_engine || applying;
+            let row_bg = diff_status_row_bg(item.status, p, row_i % 2 == 1);
+            let unsupported = item.unsupported_reason.clone();
+
+            div()
+                .id(("cmp-item-row", table_idx * 4096 + item_idx))
+                .w_full()
+                .px_2p5()
+                .py_1p5()
+                .bg(rgb(row_bg))
+                .border_b_1()
+                .border_color(rgb(p.grid_line))
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .child(
+                    div().w(px(22.)).flex_none().child(
+                        Checkbox::new(("cmp-item-cb", table_idx * 4096 + item_idx))
+                            .xsmall()
+                            .checked(item.checked)
+                            .disabled(item_disabled)
+                            .accessibility_label(format!("Select {}", item.name))
+                            .on_change(cx.listener(move |this, _: &bool, _, cx| {
+                                this.toggle_schema_item(table_idx, item_idx, cx);
+                            })),
+                    ),
+                )
+                .child(
+                    div()
+                        .w(px(28.))
+                        .flex_none()
+                        .child(status_glyph_chip(item.status, s_fg, s_bg)),
+                )
+                .child(
+                    div()
+                        .w(px(150.))
+                        .flex_none()
+                        .truncate()
+                        .font_family(mono.clone())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(p.text))
+                        .child(item.name.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(mono.clone())
+                        .text_size(px(11.))
+                        .text_color(rgb(if item.source_desc.is_empty() {
+                            p.muted
+                        } else {
+                            p.text
+                        }))
+                        .child(if item.source_desc.is_empty() {
+                            "—".to_string()
+                        } else {
+                            item.source_desc.clone()
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(mono.clone())
+                        .text_size(px(11.))
+                        .text_color(rgb(if item.target_desc.is_empty() {
+                            p.muted
+                        } else {
+                            p.text
+                        }))
+                        .child(if item.target_desc.is_empty() {
+                            "—".to_string()
+                        } else {
+                            item.target_desc.clone()
+                        }),
+                )
+                .child(div().w(px(96.)).flex_none().flex().justify_end().child(
+                    if let Some(reason) = unsupported {
+                        let (wfg, wbg) = warning_chip_colors(p);
+                        div()
+                            .id(("cmp-item-lock", table_idx * 4096 + item_idx))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(rgb(wbg))
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(wfg))
+                            .tooltip(move |window, cx| Tooltip::new(reason.clone()).build(window, cx))
+                            .child(Icon::new(IconName::Lock).size(px(10.)))
+                            .child("Locked")
+                            .into_any_element()
+                    } else if item.destructive {
+                        let (dfg, dbg) = destructive_chip_colors(p);
+                        let lbl = if item.status == DiffStatus::OnlyTarget {
+                            "DROP"
+                        } else {
+                            "RECREATE"
+                        };
+                        compact_pill(lbl, dfg, dbg).into_any_element()
+                    } else {
+                        div().into_any_element()
+                    },
+                ))
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(section_label(title, Some(items.len()), cx))
+            .child(
+                div()
+                    .w_full()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .bg(rgb(p.panel))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w_full()
+                            .px_2p5()
+                            .py_1()
+                            .bg(rgb(p.thead))
+                            .border_b_1()
+                            .border_color(rgb(p.border))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.muted))
+                            .child(div().w(px(22.)).flex_none())
+                            .child(div().w(px(28.)).flex_none().child("St"))
+                            .child(div().w(px(150.)).flex_none().child("Name"))
+                            .child(div().flex_1().min_w_0().child("Source"))
+                            .child(div().flex_1().min_w_0().child("Target"))
+                            .child(div().w(px(96.)).flex_none().text_right().child("Notes")),
+                    )
+                    .children(rows),
+            )
+    }
+
+    fn render_whole_table_preview(
+        &self,
+        status: DiffStatus,
+        obj: Option<&ObjectSchema>,
+        p: &Palette,
+        mono: SharedString,
+        cx: &App,
+    ) -> AnyElement {
+        let note = match status {
+            DiffStatus::OnlySource => "Table exists only on Source. When checked, Sync generates CREATE TABLE (with indexes and foreign keys).",
+            DiffStatus::OnlyTarget => "Table exists only on Target. Unchecked by default — checking it generates DROP TABLE.",
+            DiffStatus::Identical => "Table columns, indexes, and foreign keys match between Source and Target.",
+            DiffStatus::Different => "",
+        };
+        let Some(obj) = obj else {
+            return div()
+                .p_3()
+                .text_xs()
+                .text_color(rgb(p.muted))
+                .child(note)
+                .into_any_element();
+        };
+
+        div()
+            .id("compare-schema-table-preview")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().text_xs().text_color(rgb(p.muted)).child(note))
+            .child(section_label("Columns", Some(obj.columns.len()), cx))
+            .child(
+                div()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .bg(rgb(p.panel))
+                    .overflow_hidden()
+                    .children(obj.columns.iter().enumerate().map(|(i, col)| {
+                        div()
+                            .px_2p5()
+                            .py_1()
+                            .when(i % 2 == 1, |d| d.bg(rgb(p.zebra)))
+                            .border_b_1()
+                            .border_color(rgb(p.grid_line))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .font_family(mono.clone())
+                            .child(
+                                div()
+                                    .w(px(180.))
+                                    .flex_none()
+                                    .truncate()
+                                    .text_color(rgb(p.text))
+                                    .child(col.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(160.))
+                                    .flex_none()
+                                    .truncate()
+                                    .text_color(rgb(p.muted))
+                                    .child(col.data_type.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(p.muted))
+                                    .child(if col.nullable { "NULL" } else { "NOT NULL" }),
+                            )
+                            .when(col.is_primary_key, |d| {
+                                d.child(compact_pill("PK", p.on_accent, p.accent_fill))
+                            })
+                    })),
+            )
+            .when(!obj.indexes.is_empty(), |d| {
+                d.child(section_label("Indexes", Some(obj.indexes.len()), cx))
+                    .child(
+                        div()
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .bg(rgb(p.panel))
+                            .overflow_hidden()
+                            .children(obj.indexes.iter().enumerate().map(|(i, idx)| {
+                                div()
+                                    .px_2p5()
+                                    .py_1()
+                                    .when(i % 2 == 1, |d| d.bg(rgb(p.zebra)))
+                                    .border_b_1()
+                                    .border_color(rgb(p.grid_line))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .font_family(mono.clone())
+                                    .child(
+                                        div()
+                                            .w(px(180.))
+                                            .flex_none()
+                                            .truncate()
+                                            .text_color(rgb(p.text))
+                                            .child(idx.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(rgb(p.muted))
+                                            .child(format!("({})", idx.columns.join(", "))),
+                                    )
+                                    .when(idx.is_unique, |d| {
+                                        let (wfg, wbg) = warning_chip_colors(p);
+                                        d.child(compact_pill("UNIQUE", wfg, wbg))
+                                    })
+                            })),
+                    )
+            })
+            .when(!obj.foreign_keys.is_empty(), |d| {
+                d.child(section_label(
+                    "Foreign Keys",
+                    Some(obj.foreign_keys.len()),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .bg(rgb(p.panel))
+                        .overflow_hidden()
+                        .children(obj.foreign_keys.iter().enumerate().map(|(i, fk)| {
+                            div()
+                                .px_2p5()
+                                .py_1()
+                                .when(i % 2 == 1, |d| d.bg(rgb(p.zebra)))
+                                .border_b_1()
+                                .border_color(rgb(p.grid_line))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_xs()
+                                .font_family(mono.clone())
+                                .child(
+                                    div()
+                                        .w(px(180.))
+                                        .flex_none()
+                                        .truncate()
+                                        .text_color(rgb(p.text))
+                                        .child(
+                                            fk.name
+                                                .clone()
+                                                .unwrap_or_else(|| "(unnamed)".to_string()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(rgb(p.muted))
+                                        .child(format!(
+                                            "({}) → {} ({})",
+                                            fk.columns.join(", "),
+                                            fk.referenced_table,
+                                            fk.referenced_columns.join(", ")
+                                        )),
+                                )
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_rows_diff_pane(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let sub_bar = self.render_rows_sub_bar(p, cx);
+
+        if self.session.comparing {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(sub_bar)
+                .child(self.render_loading_diff(
+                    "Streaming up to 50,000 rows per side in key order…",
+                    p,
+                    cx,
+                ))
+                .into_any_element();
+        }
+
+        let keyless_warning = (self.session.selected_common_table().is_some()
+            && self.session.selected_key_columns.is_empty())
+        .then(|| {
+            let (fg, border, bg) = warning_banner_colors(p);
+            render_banner(
+                IconName::Key,
+                fg,
+                border,
+                bg,
+                "Table has no primary key — select key column(s) above to compare rows.",
+                p,
+            )
+        });
+
+        let Some(diff) = &self.session.row_diff else {
+            let msg = if self.session.source.meta_loading || self.session.target.meta_loading {
+                "Loading common tables…"
+            } else if self.session.common_tables.is_empty() {
+                "No common tables found between Source and Target"
+            } else {
+                "Pick a table, key column(s), and optional WHERE filter, then click Compare"
+            };
+            return div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(sub_bar)
+                .children(keyless_warning)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_3()
+                        .child(empty_view(IconName::Table, msg, cx).h_auto())
+                        .when(self.can_run_compare(cx) && !self.session.applying, |d| {
+                            d.child(
+                                primary_button(
+                                    "compare-rows-empty-run",
+                                    "Compare Rows",
+                                    Some(IconName::Play),
+                                )
+                                .small()
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.start_compare(cx);
+                                })),
+                            )
+                        }),
+                )
+                .into_any_element();
+        };
+
+        let trunc_banner = diff.is_truncated().then(|| {
+            let (fg, border, bg) = warning_banner_colors(p);
+            render_banner(
+                IconName::TriangleAlert,
+                fg,
+                border,
+                bg,
+                "Capped at 50,000 rows per side — Apply Sync is disabled. Add a WHERE filter for complete results.",
+                p,
+            )
+        });
+
+        let dup_banner = (diff.duplicate_source_keys > 0 || diff.duplicate_target_keys > 0).then(|| {
+            let (fg, border, bg) = warning_banner_colors(p);
+            render_banner(
+                IconName::TriangleAlert,
+                fg,
+                border,
+                bg,
+                format!(
+                    "Excluded {} source and {} target duplicate key(s) from diff & sync.",
+                    diff.duplicate_source_keys, diff.duplicate_target_keys
+                ),
+                p,
+            )
+        });
+
+        let mismatch_banner = (!diff.source_only_columns.is_empty()
+            || !diff.target_only_columns.is_empty())
+        .then(|| {
+            let mut parts = Vec::new();
+            if !diff.source_only_columns.is_empty() {
+                parts.push(format!("Source only: {}", diff.source_only_columns.join(", ")));
+            }
+            if !diff.target_only_columns.is_empty() {
+                parts.push(format!("Target only: {}", diff.target_only_columns.join(", ")));
+            }
+            let (fg, border, bg) = warning_banner_colors(p);
+            render_banner(
+                IconName::CircleAlert,
+                fg,
+                border,
+                bg,
+                format!("Excluded non-common columns — {}", parts.join(" · ")),
+                p,
+            )
+        });
+
+        let query = self.search_input.read(cx).value().to_string();
+        let filtered_indices = filtered_row_entry_indices(diff, self.filters, &query);
+        let grid_el = if filtered_indices.is_empty() {
+            let empty_msg = if diff.entries.is_empty() {
+                "Both tables have 0 rows in scope"
+            } else if diff.counts().identical == diff.entries.len() && !self.filters.identical {
+                "All compared rows are identical — toggle '= Identical' above to inspect them"
+            } else {
+                "No rows match active filters"
+            };
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(rgb(p.muted))
+                .child(empty_msg)
+                .into_any_element()
+        } else {
+            self.render_rows_grid(diff, filtered_indices, p, cx)
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(sub_bar)
+            .children(keyless_warning)
+            .children(trunc_banner)
+            .children(dup_banner)
+            .children(mismatch_banner)
+            .child(grid_el)
+            .into_any_element()
+    }
+
+    fn render_rows_sub_bar(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let disabled = self.session.comparing || self.session.applying;
+        let common_tables = self.session.common_tables.clone();
+        let selected_table = self.session.selected_row_table.clone();
+        let loading_tables = self.session.source.meta_loading || self.session.target.meta_loading;
+
+        let table_label = match (&selected_table, loading_tables) {
+            (Some(t), _) => t.clone(),
+            (None, true) => "Loading tables…".to_string(),
+            (None, false) if common_tables.is_empty() => "No common tables".to_string(),
+            (None, false) => "Select table…".to_string(),
+        };
+        let weak_tbl = cx.entity().downgrade();
+        let table_dropdown = ghost_button("compare-rows-table", table_label, Some(IconName::ChevronDown))
+            .xsmall()
+            .max_w_full()
+            .flex_shrink(1.)
+            .disabled(disabled || common_tables.is_empty())
+            .tooltip("Common tables present in both Source and Target")
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                menu = menu.scrollable(true).max_h(px(280.)).min_w(px(200.));
+                for tbl in &common_tables {
+                    let name = tbl.display_name.clone();
+                    let checked = selected_table.as_deref() == Some(name.as_str());
+                    let w = weak_tbl.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(name.clone())
+                            .checked(checked)
+                            .on_click(move |_, _, cx| {
+                                w.update(cx, |this, cx| {
+                                    this.session.select_common_table(&name);
+                                    this.row_col_widths.clear();
+                                    this.row_display_order.clear();
+                                    cx.notify();
+                                })
+                                .ok();
+                            }),
+                    );
+                }
+                menu
+            });
+
+        let key_cols = &self.session.selected_key_columns;
+        let keys_label = if key_cols.is_empty() {
+            "Keys: none (pick)".to_string()
+        } else {
+            format!("Keys: {}", key_cols.join(", "))
+        };
+        let common_cols: Vec<CommonColumnInfo> = self
+            .session
+            .selected_common_table()
+            .map(|t| t.common_columns.clone())
+            .unwrap_or_default();
+        let keys_trigger = ghost_button("compare-rows-keys", keys_label, Some(IconName::ChevronDown))
+            .xsmall()
+            .max_w_full()
+            .flex_shrink(1.)
+            .disabled(disabled || common_cols.is_empty())
+            .tooltip("Key columns used to match and order rows");
+
+        let weak_keys = cx.entity().downgrade();
+        let keys_popover: AnyElement = if disabled || common_cols.is_empty() {
+            keys_trigger.into_any_element()
+        } else {
+            let selected_keys: HashSet<String> =
+                self.session.selected_key_columns.iter().cloned().collect();
+            let p_copy = *p;
+            let mono = mono_font(cx);
+            Popover::new("compare-rows-keys-popover")
+                .anchor(Anchor::TopLeft)
+                .open(self.keys_popover_open)
+                .on_open_change(move |open, _, cx| {
+                    weak_keys
+                        .update(cx, |this, cx| {
+                            this.keys_popover_open = *open;
+                            cx.notify();
+                        })
+                        .ok();
+                })
+                .trigger(keys_trigger)
+                .p_1p5()
+                .child(
+                    div()
+                        .id("compare-rows-keys-list")
+                        .w(px(240.))
+                        .max_h(px(240.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .children(common_cols.into_iter().enumerate().map(|(i, col)| {
+                            let is_checked = selected_keys.contains(&col.name);
+                            let col_name = col.name.clone();
+                            let col_name2 = col.name.clone();
+                            div()
+                                .id(("cmp-key-opt", i))
+                                .px_2()
+                                .py_1()
+                                .rounded(px(5.))
+                                .hover(|s| s.bg(rgb(p_copy.hover)))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.session.toggle_key_column(&col_name);
+                                    this.row_col_widths.clear();
+                                    this.row_display_order.clear();
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .child(
+                                                    Checkbox::new(("cmp-key-cb", i))
+                                                        .xsmall()
+                                                        .checked(is_checked)
+                                                        .accessibility_label(format!(
+                                                            "Use key column {}",
+                                                            col.name
+                                                        ))
+                                                        .on_change(cx.listener(
+                                                            move |this, _: &bool, _, cx| {
+                                                                this.session
+                                                                    .toggle_key_column(&col_name2);
+                                                                this.row_col_widths.clear();
+                                                                this.row_display_order.clear();
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(mono.clone())
+                                                .text_xs()
+                                                .text_color(rgb(p_copy.text))
+                                                .truncate()
+                                                .child(col.name),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .flex_none()
+                                        .when(col.is_pk, |d| {
+                                            d.child(compact_pill("PK", p_copy.on_accent, p_copy.accent_fill))
+                                        })
+                                        .child(
+                                            div()
+                                                .font_family(mono.clone())
+                                                .text_size(px(10.))
+                                                .text_color(rgb(p_copy.muted))
+                                                .child(col.data_type),
+                                        ),
+                                )
+                        })),
+                )
+                .into_any_element()
+        };
+
+        let has_where = !self.where_input.read(cx).value().trim().is_empty();
+        let where_err = self.where_error.clone();
+        let mono = mono_font(cx);
+        let row_stats = self.session.row_diff.as_ref().map(|d| {
+            format!(
+                "{} src · {} tgt",
+                d.source_rows_read, d.target_rows_read
+            )
+        });
+
+        div()
+            .w_full()
+            .h(px(ROWS_SUB_BAR_H))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .px_2p5()
+            .bg(rgb(p.panel))
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .overflow_hidden()
+            .child(
+                div()
+                    .min_w(px(110.))
+                    .max_w(px(210.))
+                    .flex_shrink(1.)
+                    .overflow_hidden()
+                    .child(table_dropdown),
+            )
+            .child(
+                div()
+                    .min_w(px(90.))
+                    .max_w(px(200.))
+                    .flex_shrink(1.)
+                    .overflow_hidden()
+                    .child(keys_popover),
+            )
+            .child(
+                div()
+                    .id("compare-where-wrap")
+                    .flex_1()
+                    .min_w(px(140.))
+                    .rounded(px(6.))
+                    .when(where_err.is_some(), |d| {
+                        d.border_1().border_color(rgb(p.danger))
+                    })
+                    .when_some(where_err, |d, err| {
+                        d.tooltip(move |window, cx| Tooltip::new(err.clone()).build(window, cx))
+                    })
+                    .child(
+                        Input::new(&self.where_input)
+                            .xsmall()
+                            .disabled(disabled)
+                            .prefix(
+                                div()
+                                    .font_family(mono)
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(p.muted))
+                                    .child("WHERE"),
+                            )
+                            .when(has_where && !disabled, |inp| {
+                                inp.suffix(
+                                    div()
+                                        .id("compare-where-clear")
+                                        .cursor_pointer()
+                                        .text_color(rgb(p.muted))
+                                        .hover(|s| s.text_color(rgb(p.text)))
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| {
+                                                this.where_input.update(cx, |s, cx| {
+                                                    s.set_value("", window, cx);
+                                                });
+                                                this.where_error = None;
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .child(Icon::new(IconName::X).size(px(11.))),
+                                )
+                            }),
+                    ),
+            )
+            .when_some(row_stats, |d, stats| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.))
+                        .text_color(rgb(p.muted))
+                        .child(stats),
+                )
+            })
+    }
+
+    fn render_rows_grid(
+        &self,
+        diff: &RowDiffResult,
+        filtered_indices: Vec<usize>,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mono = mono_font(cx);
+        let widths = if self.row_col_widths.len() == self.row_display_order.len() + 2 {
+            self.row_col_widths.clone()
+        } else {
+            compute_rows_col_widths(diff, &self.row_display_order)
+        };
+        let total_w: Pixels = widths.iter().copied().sum();
+        let display_order = self.row_display_order.clone();
+        let key_set: HashSet<usize> = diff.key_col_indices.iter().copied().collect();
+        let applying = self.session.applying;
+        let p_copy = *p;
+
+        let header = div()
+            .flex()
+            .flex_none()
+            .h(px(ROWS_GRID_ROW_H))
+            .bg(rgb(p.thead))
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .child(
+                div()
+                    .w(widths[0])
+                    .h_full()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_r_1()
+                    .border_color(rgb(p.grid_line))
+                    .text_size(px(10.5))
+                    .text_color(rgb(p.muted))
+                    .child("Sync"),
+            )
+            .child(
+                div()
+                    .w(widths[1])
+                    .h_full()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_r_1()
+                    .border_color(rgb(p.grid_line))
+                    .text_size(px(10.5))
+                    .text_color(rgb(p.muted))
+                    .child("St"),
+            )
+            .children(display_order.iter().enumerate().map(|(pos, &col_idx)| {
+                let col = &diff.compared_columns[col_idx];
+                let is_key = key_set.contains(&col_idx);
+                let w = widths[pos + 2];
+                div()
+                    .w(w)
+                    .h_full()
+                    .flex_none()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .border_r_1()
+                    .border_color(rgb(p.grid_line))
+                    .overflow_hidden()
+                    .when(is_key, |d| {
+                        d.child(
+                            Icon::new(IconName::Key)
+                                .size(px(11.))
+                                .flex_none()
+                                .text_color(rgb(p.warning)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(p.text))
+                            .child(col.target_info.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(10.))
+                            .text_color(rgb(p.muted))
+                            .child(col.target_info.data_type.to_lowercase()),
+                    )
+            }));
+
+        let list = uniform_list(
+            "compare-rows-uniform-list",
+            filtered_indices.len(),
+            cx.processor(move |this, range: Range<usize>, _window, cx| {
+                let Some(diff) = &this.session.row_diff else {
+                    return Vec::new();
+                };
+                range
+                    .filter_map(|display_i| {
+                        let orig_idx = *filtered_indices.get(display_i)?;
+                        let entry = diff.entries.get(orig_idx)?;
+                        let row_bg = diff_status_row_bg(entry.status, &p_copy, display_i % 2 == 1);
+                        let (st_fg, st_bg) = diff_status_badge_colors(entry.status, &p_copy);
+                        let cb_disabled = applying || entry.status == DiffStatus::Identical;
+
+                        let cells = display_order.iter().enumerate().map(|(pos, &col_idx)| {
+                            let w = widths[pos + 2];
+                            let is_changed = entry.status == DiffStatus::Different
+                                && entry.changed_col_indices.contains(&col_idx);
+
+                            let (display_text, tip) = match entry.status {
+                                DiffStatus::OnlySource | DiffStatus::Identical => {
+                                    let val = entry
+                                        .source_values
+                                        .get(col_idx)
+                                        .unwrap_or(&Value::Null);
+                                    let s = cell_preview(val);
+                                    (s, None)
+                                }
+                                DiffStatus::OnlyTarget => {
+                                    let val = entry
+                                        .target_values
+                                        .get(col_idx)
+                                        .unwrap_or(&Value::Null);
+                                    let s = cell_preview(val);
+                                    (s, None)
+                                }
+                                DiffStatus::Different => {
+                                    let src_val = entry
+                                        .source_values
+                                        .get(col_idx)
+                                        .unwrap_or(&Value::Null);
+                                    let tgt_val = entry
+                                        .target_values
+                                        .get(col_idx)
+                                        .unwrap_or(&Value::Null);
+                                    if is_changed {
+                                        let tgt_s = cell_preview(tgt_val);
+                                        let src_s = cell_preview(src_val);
+                                        let full_tip = format!(
+                                            "Target (current): {tgt_val}\nSource (incoming): {src_val}"
+                                        );
+                                        (format!("{tgt_s} → {src_s}"), Some(full_tip))
+                                    } else {
+                                        (cell_preview(src_val), None)
+                                    }
+                                }
+                            };
+
+                            let cell_id = orig_idx * 512 + col_idx;
+                            div()
+                                .id(("cmp-row-cell", cell_id))
+                                .w(w)
+                                .h_full()
+                                .flex_none()
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .border_r_1()
+                                .border_color(rgb(p_copy.grid_line))
+                                .overflow_hidden()
+                                .when(is_changed, |d| d.bg(rgb(changed_cell_bg(&p_copy))))
+                                .when_some(tip, |d, tip| {
+                                    d.tooltip(move |window, cx| {
+                                        Tooltip::new(tip.clone()).build(window, cx)
+                                    })
+                                })
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(rgb(p_copy.text))
+                                        .child(display_text),
+                                )
+                        });
+
+                        Some(
+                            div()
+                                .id(("cmp-row-tr", orig_idx))
+                                .w_full()
+                                .h(px(ROWS_GRID_ROW_H))
+                                .flex()
+                                .items_center()
+                                .bg(rgb(row_bg))
+                                .border_b_1()
+                                .border_color(rgb(p_copy.grid_line))
+                                .hover(|s| s.bg(rgb(p_copy.hover)))
+                                .child(
+                                    div()
+                                        .w(widths[0])
+                                        .h_full()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .border_r_1()
+                                        .border_color(rgb(p_copy.grid_line))
+                                        .child(
+                                            Checkbox::new(("cmp-row-cb", orig_idx))
+                                                .xsmall()
+                                                .checked(entry.checked)
+                                                .disabled(cb_disabled)
+                                                .accessibility_label(format!(
+                                                    "Select row {}",
+                                                    entry.key_display
+                                                ))
+                                                .on_change(cx.listener(
+                                                    move |this, _: &bool, _, cx| {
+                                                        this.toggle_row_entry(orig_idx, cx);
+                                                    },
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(widths[1])
+                                        .h_full()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .border_r_1()
+                                        .border_color(rgb(p_copy.grid_line))
+                                        .child(status_glyph_chip(entry.status, st_fg, st_bg)),
+                                )
+                                .children(cells)
+                                .into_any_element(),
+                        )
+                    })
+                    .collect()
+            }),
+        )
+        .flex_1()
+        .track_scroll(&self.rows_list_scroll)
+        .map(|mut list| {
+            list.style().restrict_scroll_to_axis = Some(true);
+            list
+        });
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .font_family(mono)
+            .text_size(px(MONO_SIZE))
+            .text_color(rgb(p.text))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        div()
+                            .id("compare-rows-scroll-x")
+                            .size_full()
+                            .overflow_x_scroll()
+                            .restrict_scroll_to_axis()
+                            .track_scroll(&self.rows_h_scroll)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .min_w_full()
+                                    .w(total_w)
+                                    .flex()
+                                    .flex_col()
+                                    .child(header)
+                                    .child(list),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(ROWS_GRID_ROW_H))
+                            .right_0()
+                            .bottom_0()
+                            .w(Scrollbar::width())
+                            .child(
+                                Scrollbar::vertical(&self.rows_list_scroll).viewport_from_layout(),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .h(Scrollbar::width())
+                    .bg(rgb(p.panel))
+                    .border_t_1()
+                    .border_color(rgb(p.border))
+                    .child(
+                        Scrollbar::horizontal(&self.rows_h_scroll)
+                            .mode(ScrollbarMode::Always)
+                            .viewport_from_layout(),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_loading_diff(
+        &self,
+        message: &'static str,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(
+                Icon::new(IconName::RefreshCw)
+                    .size(px(24.))
+                    .text_color(rgb(p.accent)),
+            )
+            .child(div().text_sm().text_color(rgb(p.muted)).child(message))
+            .child(
+                danger_button("compare-loading-cancel", "Cancel", Some(IconName::Square))
+                    .small()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.cancel_compare(cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_bottom_sql_pane(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let script = self.session.cached_script.as_ref();
+        let stmt_count = script.map_or(0, |s| s.statements.len());
+        let destructive_count = script.map_or(0, |s| s.destructive_count);
+        let note = script.map_or("", |s| s.note);
+        let validation_issues = script.map(|s| s.validation_issues.as_slice()).unwrap_or(&[]);
+        let dragging = self.splitter_drag.is_some();
+
+        let splitter = (!self.sql_pane_collapsed).then(|| {
+            div()
+                .id("compare-sql-splitter")
+                .flex_none()
+                .w_full()
+                .h(px(6.))
+                .cursor(CursorStyle::ResizeUpDown)
+                .flex()
+                .items_center()
+                .bg(rgb(p.panel))
+                .hover(|s| s.bg(rgb(p.hover)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                        this.splitter_drag = Some(SplitterDrag {
+                            start_y: f32::from(ev.position.y),
+                            start_height: this.sql_pane_height,
+                        });
+                        cx.notify();
+                    }),
+                )
+                .child(div().w_full().h(px(1.)).bg(rgb(if dragging {
+                    p.accent
+                } else {
+                    p.border
+                })))
+        });
+
+        let header = div()
+            .flex_none()
+            .w_full()
+            .h(px(SQL_HEADER_H))
+            .px_2p5()
+            .bg(rgb(p.thead))
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        icon_button(
+                            "compare-sql-collapse",
+                            if self.sql_pane_collapsed {
+                                IconName::ChevronUp
+                            } else {
+                                IconName::ChevronDown
+                            },
+                            if self.sql_pane_collapsed {
+                                "Expand Live SQL pane"
+                            } else {
+                                "Collapse Live SQL pane"
+                            },
+                        )
+                        .xsmall()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.sql_pane_collapsed = !this.sql_pane_collapsed;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.text))
+                            .whitespace_nowrap()
+                            .child(format!("Sync Script ({stmt_count} statements)")),
+                    )
+                    .when(destructive_count > 0, |d| {
+                        let (dfg, dbg) = destructive_chip_colors(p);
+                        d.child(compact_pill(
+                            format!("{destructive_count} destructive"),
+                            dfg,
+                            dbg,
+                        ))
+                    })
+                    .when(!validation_issues.is_empty(), |d| {
+                        let (wfg, wbg) = warning_chip_colors(p);
+                        d.child(compact_pill(
+                            format!("{} conflict(s)", validation_issues.len()),
+                            wfg,
+                            wbg,
+                        ))
+                    })
+                    .when(!note.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(rgb(p.muted))
+                                .child(note),
+                        )
+                    }),
+            )
+            .child(
+                ghost_button(
+                    "compare-copy-sql",
+                    if self.copied_sql { "Copied" } else { "Copy SQL" },
+                    Some(if self.copied_sql {
+                        IconName::Check
+                    } else {
+                        IconName::Copy
+                    }),
+                )
+                .xsmall()
+                .flex_none()
+                .disabled(stmt_count == 0)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.copy_sql(cx);
+                })),
+            );
+
+        let body = (!self.sql_pane_collapsed).then(|| {
+            let validation_banner = (!validation_issues.is_empty()).then(|| {
+                let (fg, border, bg) = danger_banner_colors(p);
+                div()
+                    .id("compare-sql-validation")
+                    .flex_none()
+                    .max_h(px(64.))
+                    .overflow_y_scroll()
+                    .px_3()
+                    .py_1p5()
+                    .bg(rgb(bg))
+                    .border_b_1()
+                    .border_color(rgb(border))
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .children(validation_issues.iter().map(|issue| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .size(px(11.))
+                                    .flex_none()
+                                    .text_color(rgb(fg)),
+                            )
+                            .child(div().text_color(rgb(p.text)).child(issue.clone()))
+                    }))
+            });
+
+            let mono = mono_font(cx);
+            let sql_content: AnyElement = match script {
+                Some(sc) if !sc.is_empty() => {
+                    let (preview, remaining) = sc.preview_sql(SQL_PREVIEW_MAX_STMTS);
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().child(highlighted_sql(preview, cx)))
+                        .when(remaining > 0, |d| {
+                            d.child(div().text_xs().text_color(rgb(p.muted)).child(format!(
+                                "… {remaining} more statement(s) omitted from preview (Copy SQL, Open in Query, and Apply Sync use the full script)."
+                            )))
+                        })
+                        .into_any_element()
+                }
+                Some(sc) if !sc.note.is_empty() && self.is_schema_cross_engine() => div()
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .child(sc.note)
+                    .into_any_element(),
+                _ => div()
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .child("No statements selected — compare endpoints or adjust checkboxes above.")
+                    .into_any_element(),
+            };
+
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .children(validation_banner)
+                .child(
+                    div()
+                        .id("compare-sql-preview")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .overflow_x_scroll()
+                        .p_2p5()
+                        .bg(rgb(p.bg))
+                        .font_family(mono)
+                        .text_size(px(MONO_SIZE))
+                        .text_color(rgb(p.text))
+                        .child(sql_content),
+                )
+        });
+
+        div()
+            .flex_none()
+            .w_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(p.panel))
+            .when(self.sql_pane_collapsed, |d| {
+                d.border_t_1().border_color(rgb(p.border))
+            })
+            .when(!self.sql_pane_collapsed, |d| {
+                d.h(px(clamp_sql_pane_height(self.sql_pane_height)))
+            })
+            .children(splitter)
+            .child(header)
+            .children(body)
+    }
+
+    fn render_footer(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let selected_count = self.selected_count();
+        let script = self.session.cached_script.as_ref();
+        let stmt_count = script.map_or(0, |s| s.statements.len());
+        let destructive_count = script.map_or(0, |s| s.destructive_count);
+        let skipped = script.map_or(0, |s| s.skipped_unsupported);
+
+        let summary = if skipped > 0 {
+            format!("{selected_count} selected · {stmt_count} statements · {skipped} unsupported")
+        } else {
+            format!("{selected_count} selected · {stmt_count} statements")
+        };
+
+        let block_reason = self.apply_block();
+        let open_enabled = can_open_in_query(
+            self.session.target.spec.as_ref(),
+            self.session.comparing,
+            self.session.applying,
+            script,
+        );
+        let apply_label = if self.session.applying {
+            "Applying…"
+        } else {
+            "Apply Sync…"
+        };
+        let apply_btn = if destructive_count > 0 {
+            danger_button("compare-apply-sync", apply_label, Some(IconName::Play))
+        } else {
+            primary_button("compare-apply-sync", apply_label, Some(IconName::Play))
+        }
+        .small()
+        .disabled(block_reason.is_some())
+        .when_some(block_reason, |b, reason| {
+            b.tooltip(apply_block_message(reason))
+        })
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            this.open_confirm_overlay(window, cx);
+        }));
+
+        div()
+            .w_full()
+            .h(px(FOOTER_H))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .bg(rgb(p.tabbar))
+            .border_t_1()
+            .border_color(rgb(p.border))
+            .text_xs()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_color(rgb(p.text))
+                            .font_weight(FontWeight::MEDIUM)
+                            .whitespace_nowrap()
+                            .child(summary),
+                    )
+                    .when_some(block_reason, |d, reason| {
+                        let color = match reason {
+                            ApplyBlockReason::TargetReadOnly
+                            | ApplyBlockReason::CrossEngineSchemaReadOnly
+                            | ApplyBlockReason::RowsTruncated => p.warning,
+                            ApplyBlockReason::ValidationIssues => p.danger,
+                            _ => p.muted,
+                        };
+                        d.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(rgb(color))
+                                .child(apply_block_message(reason)),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        ghost_button("compare-open-query", "Open in Query", Some(IconName::Code))
+                            .small()
+                            .disabled(!open_enabled)
+                            .tooltip("Open generated SQL in a Query tab on Target")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.open_in_query(cx);
+                            })),
+                    )
+                    .child(apply_btn),
+            )
+    }
+
+    fn selected_count(&self) -> usize {
+        match self.session.mode {
+            CompareMode::Schema => self.session.schema_diff.as_ref().map_or(0, |d| {
+                let c = d.counts();
+                d.tables
+                    .iter()
+                    .filter(|t| t.status != DiffStatus::Different && t.checked)
+                    .count()
+                    + c.selected_items
+            }),
+            CompareMode::Rows => self
+                .session
+                .row_diff
+                .as_ref()
+                .map_or(0, |d| d.counts().selected),
+        }
+    }
+
+    fn render_confirm_overlay(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if !self.session.confirm_open {
+            return None;
+        }
+        let tgt = self.session.target.spec.as_ref()?;
+        let script = self.session.cached_script.as_ref()?;
+        let is_prod = tgt.env_tag == EnvTag::Prod;
+        let expected_db = expected_prod_confirm_name(tgt);
+        let typed = self.prod_confirm_input.read(cx).value().to_string();
+        let can_confirm = !self.session.applying && can_confirm_prod_apply(tgt, &typed);
+
+        let (env_fg, env_bg) = env_badge_colors(tgt.env_tag, p);
+        let target_display = match &tgt.schema {
+            Some(s) => format!("{} · {}.{}", tgt.connection_name, tgt.database, s),
+            None => format!("{} · {}", tgt.connection_name, tgt.database),
+        };
+        let mono = mono_font(cx);
+
+        let confirm_btn = if is_prod || script.destructive_count > 0 {
+            danger_button("compare-confirm-apply", "Apply Sync", Some(IconName::Play))
+        } else {
+            primary_button("compare-confirm-apply", "Apply Sync", Some(IconName::Play))
+        }
+        .disabled(!can_confirm)
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            this.execute_apply_sync(window, cx);
+        }));
+
+        let panel = swallow_app_shortcuts(div().id("compare-confirm-panel"))
+            .focus_trap("compare-confirm-trap", &self.confirm_trap_focus)
+            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+                this.close_confirm_overlay(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                this.close_confirm_overlay(window, cx);
+            }))
+            .w(px(460.))
+            .max_w(relative(0.92))
+            .p_4()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgb(p.popover_border))
+            .bg(rgb(p.popover))
+            .shadow_lg()
+            .text_color(rgb(p.text))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .text_base()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Apply Sync to Target?"),
+            )
+            .child(
+                div()
+                    .p_2p5()
+                    .rounded(px(8.))
+                    .bg(rgb(p.bg))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(8.))
+                                    .rounded_full()
+                                    .bg(rgb(env_color(tgt.env_tag))),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .child(target_display),
+                            ),
+                    )
+                    .child(compact_pill(
+                        env_label(tgt.env_tag).to_ascii_uppercase(),
+                        env_fg,
+                        env_bg,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .text_xs()
+                    .child(
+                        div()
+                            .text_color(rgb(p.text))
+                            .child(format!("Statements to execute: {}", script.statements.len())),
+                    )
+                    .child(div().text_color(rgb(p.muted)).child(script.note)),
+            )
+            .when(script.destructive_count > 0, |d| {
+                let (fg, border, bg) = danger_banner_colors(p);
+                d.child(
+                    div()
+                        .p_2p5()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(border))
+                        .bg(rgb(bg))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(IconName::ShieldAlert)
+                                .size(px(14.))
+                                .flex_none()
+                                .text_color(rgb(fg)),
+                        )
+                        .child(div().text_xs().text_color(rgb(p.text)).child(format!(
+                            "Includes {} destructive DROP/DELETE statement(s). Verify before applying.",
+                            script.destructive_count
+                        ))),
+                )
+            })
+            .when(is_prod, |d| {
+                let (fg, border, bg) = danger_banner_colors(p);
+                d.child(
+                    div()
+                        .p_2p5()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(border))
+                        .bg(rgb(bg))
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(fg))
+                                .child(Icon::new(IconName::TriangleAlert).size(px(13.)))
+                                .child("Production target confirmation"),
+                        )
+                        .child(div().text_xs().text_color(rgb(p.text)).child(format!(
+                            "Type \"{expected_db}\" to enable Apply Sync:"
+                        )))
+                        .child(
+                            div()
+                                .font_family(mono)
+                                .child(Input::new(&self.prod_confirm_input).small()),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        ghost_button("compare-confirm-cancel", "Cancel", None)
+                            .track_focus(&self.confirm_cancel_focus)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.close_confirm_overlay(window, cx);
+                            })),
+                    )
+                    .child(confirm_btn),
+            );
+
+        let cancel_focus = self.confirm_cancel_focus.clone();
+        Some(
+            div()
+                .id("compare-confirm-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(cx.theme().overlay)
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    if !window.default_prevented() {
+                        cancel_focus.focus(window, cx);
+                        window.prevent_default();
+                    }
+                    cx.stop_propagation();
+                })
+                .child(panel),
+        )
+    }
+
+    fn render_toast(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let toast = self.toast.as_ref()?;
+        let (icon, icon_color, title, detail, show_recompare) = match toast {
+            CompareToast::Applied {
+                statements_executed,
+                rows_affected,
+                elapsed_ms,
+            } => {
+                let stmt_word = if *statements_executed == 1 {
+                    "statement"
+                } else {
+                    "statements"
+                };
+                let row_word = if *rows_affected == 1 { "row" } else { "rows" };
+                (
+                    IconName::CircleCheck,
+                    p.success,
+                    format!(
+                        "Applied {statements_executed} {stmt_word} ({rows_affected} {row_word}) in {elapsed_ms} ms"
+                    ),
+                    None,
+                    true,
+                )
+            }
+            CompareToast::Failed {
+                message,
+                rolled_back,
+                wrap_tx,
+            } => {
+                let rollback_note = if *rolled_back {
+                    "Rolled back — no changes committed."
+                } else if !*wrap_tx {
+                    "MySQL/MariaDB DDL commits implicitly per statement — earlier statements may have committed."
+                } else {
+                    "Changes were not committed."
+                };
+                (
+                    IconName::CircleAlert,
+                    p.danger,
+                    "Sync failed".to_string(),
+                    Some(format!("{message}\n{rollback_note}")),
+                    false,
+                )
+            }
+        };
+
+        Some(
+            div()
+                .id("compare-sync-toast")
+                .occlude()
+                .absolute()
+                .left(px(12.))
+                .bottom(px(FOOTER_H + 10.0))
+                .w(px(360.))
+                .max_w(relative(0.88))
+                .px_3()
+                .py_2()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(p.popover_border))
+                .bg(rgb(p.popover))
+                .shadow_lg()
+                .flex()
+                .items_start()
+                .gap_2()
+                .text_xs()
+                .text_color(rgb(p.text))
+                .child(
+                    Icon::new(icon)
+                        .flex_none()
+                        .size_4()
+                        .mt_0p5()
+                        .text_color(rgb(icon_color)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                        .when_some(detail, |d, msg| {
+                            d.child(div().text_size(px(11.)).text_color(rgb(p.muted)).child(msg))
+                        }),
+                )
+                .when(show_recompare, |d| {
+                    d.child(
+                        ghost_button("compare-toast-recompare", "Re-compare", Some(IconName::RefreshCw))
+                            .xsmall()
+                            .flex_none()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.dismiss_toast(cx);
+                                this.start_compare(cx);
+                            })),
+                    )
+                })
+                .child(
+                    icon_button("compare-toast-close", IconName::Close, "Dismiss")
+                        .xsmall()
+                        .flex_none()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.dismiss_toast(cx);
+                        })),
+                ),
+        )
+    }
+}
+
+impl Render for CompareSyncView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = *palette(cx);
+        div()
+            .id("compare-sync-root")
+            .key_context(COMPARE_SYNC)
+            .track_focus(&self.focus)
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(p.bg))
+            .text_color(rgb(p.text))
+            .overflow_hidden()
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.handle_splitter_move(event, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    this.finish_splitter_drag(cx);
+                }),
+            )
+            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+                this.handle_escape(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                this.handle_escape(window, cx);
+            }))
+            .child(self.render_top_bar(&p, cx))
+            .child(self.render_filter_strip(&p, cx))
+            .child(self.render_main_diff_pane(&p, cx))
+            .child(self.render_bottom_sql_pane(&p, cx))
+            .child(self.render_footer(&p, cx))
+            .children(self.render_toast(&p, cx))
+            .children(self.render_confirm_overlay(&p, cx))
+    }
+}
+
+fn compact_pill(label: impl Into<SharedString>, fg: u32, bg: u32) -> Div {
+    div()
+        .flex_none()
+        .px_1p5()
+        .py(px(1.))
+        .rounded(px(4.))
+        .bg(rgb(bg))
+        .text_size(px(10.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(fg))
+        .child(label.into())
+}
+
+fn status_glyph_chip(status: DiffStatus, fg: u32, bg: u32) -> Div {
+    div()
+        .flex_none()
+        .w(px(18.))
+        .h(px(16.))
+        .rounded(px(4.))
+        .bg(rgb(bg))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(fg))
+        .child(status_glyph(status))
+}
+
+fn render_banner(
+    icon: IconName,
+    fg: u32,
+    border: u32,
+    bg: u32,
+    message: impl Into<SharedString>,
+    p: &Palette,
+) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_1p5()
+        .bg(rgb(bg))
+        .border_b_1()
+        .border_color(rgb(border))
+        .child(Icon::new(icon).size(px(13.)).flex_none().text_color(rgb(fg)))
+        .child(div().text_xs().text_color(rgb(p.text)).child(message.into()))
+}
+
+fn table_checkbox_state(
+    table: &TableSchemaDiff,
+    cross_engine: bool,
+    applying: bool,
+) -> (bool, bool, bool) {
+    let base_disabled =
+        table.status == DiffStatus::Identical || table.unsupported_reason.is_some() || cross_engine || applying;
+    if table.status == DiffStatus::Different {
+        let supported: Vec<&SchemaDiffItem> = table
+            .items
+            .iter()
+            .filter(|i| i.unsupported_reason.is_none())
+            .collect();
+        let checked_count = supported.iter().filter(|i| i.checked).count();
+        let checked = checked_count > 0;
+        let indeterminate = checked_count > 0 && checked_count < supported.len();
+        (checked, indeterminate, base_disabled || supported.is_empty())
+    } else {
+        (table.checked, false, base_disabled)
+    }
+}
+
+fn endpoint_tooltip(spec: &EndpointSpec) -> String {
+    let loc = match &spec.schema {
+        Some(s) if !spec.database.is_empty() => format!("{}.{}", spec.database, s),
+        Some(s) => s.clone(),
+        None => spec.database.clone(),
+    };
+    format!(
+        "{} · {} ({} · {} · {})",
+        spec.connection_name,
+        loc,
+        engine_label(spec.engine),
+        env_label(spec.env_tag),
+        access_mode_label(spec.access_mode)
+    )
+}
+
+mod helpers {
+    use super::*;
+
+    pub(super) const PG_SCHEMA_LIST_SQL: &str =
+        "SELECT nspname FROM pg_namespace WHERE nspname NOT LIKE 'pg_%' AND nspname <> 'information_schema' ORDER BY nspname";
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum BulkSelectionKind {
+        Safe,
+        All,
+        None,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum ApplyBlockReason {
+        CompareRunning,
+        ApplyRunning,
+        NoTarget,
+        TargetReadOnly,
+        CrossEngineSchemaReadOnly,
+        RowsTruncated,
+        ValidationIssues,
+        NoStatements,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct StatusFilters {
+        pub(super) only_source: bool,
+        pub(super) different: bool,
+        pub(super) only_target: bool,
+        pub(super) identical: bool,
+    }
+
+    impl Default for StatusFilters {
+        fn default() -> Self {
+            Self {
+                only_source: true,
+                different: true,
+                only_target: true,
+                identical: false,
+            }
+        }
+    }
+
+    impl StatusFilters {
+        pub(super) fn matches(self, status: DiffStatus) -> bool {
+            match status {
+                DiffStatus::OnlySource => self.only_source,
+                DiffStatus::Different => self.different,
+                DiffStatus::OnlyTarget => self.only_target,
+                DiffStatus::Identical => self.identical,
+            }
+        }
+
+        pub(super) fn toggle(&mut self, status: DiffStatus) {
+            match status {
+                DiffStatus::OnlySource => self.only_source = !self.only_source,
+                DiffStatus::Different => self.different = !self.different,
+                DiffStatus::OnlyTarget => self.only_target = !self.only_target,
+                DiffStatus::Identical => self.identical = !self.identical,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) struct CommonColumnInfo {
+        pub(super) name: String,
+        pub(super) data_type: String,
+        pub(super) is_pk: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) struct CommonTableInfo {
+        pub(super) display_name: String,
+        pub(super) source: ObjectSchema,
+        pub(super) target: ObjectSchema,
+        pub(super) common_columns: Vec<CommonColumnInfo>,
+        pub(super) default_keys: Vec<String>,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub(super) struct EndpointSlot {
+        pub(super) spec: Option<EndpointSpec>,
+        pub(super) databases: Vec<String>,
+        pub(super) pg_schemas: Vec<String>,
+        pub(super) objects: Vec<ObjectSchema>,
+        pub(super) objects_ready: bool,
+        pub(super) meta_loading: bool,
+        pub(super) meta_error: Option<String>,
+        pub(super) meta_job: Option<AbortHandle>,
+        pub(super) meta_gen: u64,
+    }
+
+    impl EndpointSlot {
+        pub(super) fn clear(&mut self) {
+            if let Some(job) = self.meta_job.take() {
+                job.abort();
+            }
+            self.meta_gen = self.meta_gen.wrapping_add(1);
+            self.spec = None;
+            self.databases.clear();
+            self.pg_schemas.clear();
+            self.objects.clear();
+            self.objects_ready = false;
+            self.meta_loading = false;
+            self.meta_error = None;
+        }
+    }
+
+    #[derive(Debug, Default)]
+    pub(super) struct CompareSessionState {
+        pub(super) mode: CompareMode,
+        pub(super) source: EndpointSlot,
+        pub(super) target: EndpointSlot,
+        pub(super) comparing: bool,
+        pub(super) applying: bool,
+        pub(super) compare_gen: u64,
+        pub(super) compare_job: Option<AbortHandle>,
+        pub(super) schema_diff: Option<SchemaDiff>,
+        pub(super) selected_table_idx: Option<usize>,
+        pub(super) row_diff: Option<RowDiffResult>,
+        pub(super) cached_script: Option<CompiledSyncScript>,
+        pub(super) compare_error: Option<String>,
+        pub(super) confirm_open: bool,
+        pub(super) common_tables: Vec<CommonTableInfo>,
+        pub(super) selected_row_table: Option<String>,
+        pub(super) selected_key_columns: Vec<String>,
+    }
+
+    impl CompareSessionState {
+        pub(super) fn abort_all_jobs(&mut self) {
+            if let Some(job) = self.compare_job.take() {
+                job.abort();
+            }
+            if let Some(job) = self.source.meta_job.take() {
+                job.abort();
+            }
+            if let Some(job) = self.target.meta_job.take() {
+                job.abort();
+            }
+        }
+
+        pub(super) fn cancel_compare(&mut self) {
+            if let Some(job) = self.compare_job.take() {
+                job.abort();
+            }
+            self.compare_gen = self.compare_gen.wrapping_add(1);
+            self.comparing = false;
+        }
+
+        pub(super) fn clear_stale_compare_state(&mut self) {
+            self.cancel_compare();
+            self.schema_diff = None;
+            self.selected_table_idx = None;
+            self.row_diff = None;
+            self.cached_script = None;
+            self.compare_error = None;
+            self.confirm_open = false;
+        }
+
+        pub(super) fn swap_endpoints(&mut self) {
+            if let Some(job) = self.source.meta_job.take() {
+                job.abort();
+                self.source.meta_loading = false;
+            }
+            if let Some(job) = self.target.meta_job.take() {
+                job.abort();
+                self.target.meta_loading = false;
+            }
+            self.source.meta_gen = self.source.meta_gen.wrapping_add(1);
+            self.target.meta_gen = self.target.meta_gen.wrapping_add(1);
+            std::mem::swap(&mut self.source, &mut self.target);
+            self.clear_stale_compare_state();
+            self.refresh_common_tables();
+        }
+
+        pub(super) fn refresh_common_tables(&mut self) {
+            let (Some(src), Some(tgt)) = (&self.source.spec, &self.target.spec) else {
+                self.common_tables.clear();
+                self.selected_row_table = None;
+                self.selected_key_columns.clear();
+                return;
+            };
+            if !self.source.objects_ready || !self.target.objects_ready {
+                self.common_tables.clear();
+                self.selected_row_table = None;
+                self.selected_key_columns.clear();
+                return;
+            }
+            self.common_tables = compute_common_tables(
+                src.engine,
+                src.schema.as_deref(),
+                &self.source.objects,
+                tgt.engine,
+                tgt.schema.as_deref(),
+                &self.target.objects,
+            );
+            let prev_name = self.selected_row_table.clone();
+            if let Some(prev) = prev_name
+                && let Some(tbl) = self
+                    .common_tables
+                    .iter()
+                    .find(|t| t.display_name == prev)
+                    .cloned()
+            {
+                let valid_existing: Vec<String> = self
+                    .selected_key_columns
+                    .iter()
+                    .filter(|k| tbl.common_columns.iter().any(|c| &c.name == *k))
+                    .cloned()
+                    .collect();
+                if !valid_existing.is_empty() {
+                    self.selected_key_columns = valid_existing;
+                } else {
+                    self.selected_key_columns = tbl.default_keys;
+                }
+            } else if let Some(first) = self.common_tables.first().cloned() {
+                self.selected_row_table = Some(first.display_name);
+                self.selected_key_columns = first.default_keys;
+            } else {
+                self.selected_row_table = None;
+                self.selected_key_columns.clear();
+            }
+        }
+
+        pub(super) fn selected_common_table(&self) -> Option<&CommonTableInfo> {
+            let name = self.selected_row_table.as_deref()?;
+            self.common_tables.iter().find(|t| t.display_name == name)
+        }
+
+        pub(super) fn select_common_table(&mut self, table_name: &str) {
+            let Some(tbl) = self
+                .common_tables
+                .iter()
+                .find(|t| t.display_name == table_name)
+                .cloned()
+            else {
+                return;
+            };
+            self.selected_row_table = Some(tbl.display_name);
+            self.selected_key_columns = tbl.default_keys;
+            self.row_diff = None;
+            self.compare_error = None;
+            if self.mode == CompareMode::Rows {
+                self.cached_script = None;
+            }
+        }
+
+        pub(super) fn toggle_key_column(&mut self, col_name: &str) {
+            if let Some(pos) = self.selected_key_columns.iter().position(|c| c == col_name) {
+                self.selected_key_columns.remove(pos);
+            } else {
+                self.selected_key_columns.push(col_name.to_string());
+                if let Some(order) = self.selected_common_table().map(|tbl| {
+                    tbl.common_columns
+                        .iter()
+                        .map(|c| c.name.clone())
+                        .collect::<Vec<_>>()
+                }) {
+                    self.selected_key_columns.sort_by_key(|k| {
+                        order.iter().position(|c| c == k).unwrap_or(usize::MAX)
+                    });
+                }
+            }
+            self.row_diff = None;
+            self.compare_error = None;
+            if self.mode == CompareMode::Rows {
+                self.cached_script = None;
+            }
+        }
+
+        pub(super) fn recompile_script(&mut self) {
+            let Some(tgt) = self.target.spec.as_ref() else {
+                self.cached_script = None;
+                return;
+            };
+            self.cached_script = match self.mode {
+                CompareMode::Schema => self
+                    .schema_diff
+                    .as_ref()
+                    .map(|diff| compile_schema_sync(diff, tgt.engine, tgt.schema.as_deref())),
+                CompareMode::Rows => self.row_diff.as_ref().map(|diff| {
+                    let tgt_ref = object_ref(
+                        tgt.engine,
+                        diff.target_schema.as_deref().or(tgt.schema.as_deref()),
+                        &diff.table_name,
+                    );
+                    compile_row_sync(diff, tgt.engine, &tgt_ref)
+                }),
+            };
+        }
+    }
+
+    pub(super) fn endpoint_from_config(cfg: &ConnectionConfig) -> EndpointSpec {
+        let database = cfg
+            .default_database
+            .clone()
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or_else(|| match cfg.engine {
+                EngineKind::Sqlite | EngineKind::DuckDb => "main".to_string(),
+                _ => String::new(),
+            });
+        let schema = (cfg.engine == EngineKind::Postgres).then(|| "public".to_string());
+        EndpointSpec {
+            connection_id: cfg.id.clone(),
+            connection_name: cfg.name.clone(),
+            engine: cfg.engine,
+            env_tag: cfg.env_tag,
+            access_mode: cfg.access_mode,
+            database,
+            schema,
+        }
+    }
+
+    pub(super) fn update_endpoint_from_config(spec: &mut EndpointSpec, cfg: &ConnectionConfig) {
+        spec.connection_name = cfg.name.clone();
+        spec.env_tag = cfg.env_tag;
+        spec.access_mode = cfg.access_mode;
+        spec.engine = cfg.engine;
+        if spec.database.is_empty()
+            && let Some(db) = cfg.default_database.as_deref().filter(|s| !s.trim().is_empty())
+        {
+            spec.database = db.to_string();
+        }
+    }
+
+    pub(super) fn resolve_active_database(spec: &EndpointSpec, databases: &[String]) -> String {
+        if !spec.database.trim().is_empty()
+            && (databases.is_empty() || databases.iter().any(|d| d == &spec.database))
+        {
+            return spec.database.clone();
+        }
+        if spec.engine == EngineKind::Postgres
+            && let Some(pg) = databases.iter().find(|d| d.as_str() == "postgres")
+        {
+            return pg.clone();
+        }
+        if matches!(spec.engine, EngineKind::MySql | EngineKind::MariaDb)
+            && let Some(user_db) = databases.iter().find(|d| {
+                !matches!(
+                    d.as_str(),
+                    "information_schema" | "mysql" | "performance_schema" | "sys"
+                )
+            })
+        {
+            return user_db.clone();
+        }
+        databases
+            .first()
+            .cloned()
+            .unwrap_or_else(|| spec.database.clone())
+    }
+
+    pub(super) fn status_glyph(status: DiffStatus) -> &'static str {
+        match status {
+            DiffStatus::OnlySource => "+",
+            DiffStatus::Different => "~",
+            DiffStatus::OnlyTarget => "−",
+            DiffStatus::Identical => "=",
+        }
+    }
+
+    pub(super) fn status_label(status: DiffStatus) -> &'static str {
+        match status {
+            DiffStatus::OnlySource => "Only in Source",
+            DiffStatus::Different => "Different",
+            DiffStatus::OnlyTarget => "Only in Target",
+            DiffStatus::Identical => "Identical",
+        }
+    }
+
+    pub(super) fn diff_status_badge_colors(status: DiffStatus, p: &Palette) -> (u32, u32) {
+        match status {
+            DiffStatus::OnlySource => (p.success, composite(p.success, ACCESS_PILL_ALPHA, p.panel)),
+            DiffStatus::Different => (p.warning, composite(p.warning, ACCESS_PILL_ALPHA, p.panel)),
+            DiffStatus::OnlyTarget => (p.danger, composite(p.danger, ACCESS_PILL_ALPHA, p.panel)),
+            DiffStatus::Identical => (p.muted, p.selected),
+        }
+    }
+
+    pub(super) fn diff_status_row_bg(status: DiffStatus, p: &Palette, zebra: bool) -> u32 {
+        match status {
+            DiffStatus::OnlySource => composite(p.success, 0.08, p.panel),
+            DiffStatus::OnlyTarget => composite(p.danger, 0.08, p.panel),
+            DiffStatus::Different | DiffStatus::Identical => {
+                if zebra {
+                    p.zebra
+                } else {
+                    p.panel
+                }
+            }
+        }
+    }
+
+    pub(super) fn changed_cell_bg(p: &Palette) -> u32 {
+        composite(p.warning, 0.14, p.panel)
+    }
+
+    pub(super) fn env_badge_colors(tag: EnvTag, p: &Palette) -> (u32, u32) {
+        let fg = match tag {
+            EnvTag::Local => p.success,
+            EnvTag::Staging => p.warning,
+            EnvTag::Prod => p.danger,
+        };
+        (fg, composite(fg, ACCESS_PILL_ALPHA, p.panel))
+    }
+
+    pub(super) fn destructive_chip_colors(p: &Palette) -> (u32, u32) {
+        (p.danger, composite(p.danger, ACCESS_PILL_ALPHA, p.panel))
+    }
+
+    pub(super) fn warning_chip_colors(p: &Palette) -> (u32, u32) {
+        (p.warning, composite(p.warning, ACCESS_PILL_ALPHA, p.panel))
+    }
+
+    pub(super) fn warning_banner_colors(p: &Palette) -> (u32, u32, u32) {
+        (
+            p.warning,
+            composite(p.warning, 0.45, p.border),
+            composite(p.warning, 0.12, p.panel),
+        )
+    }
+
+    pub(super) fn danger_banner_colors(p: &Palette) -> (u32, u32, u32) {
+        (
+            p.danger,
+            composite(p.danger, 0.45, p.border),
+            composite(p.danger, 0.10, p.panel),
+        )
+    }
+
+    pub(super) fn readonly_badge_colors(p: &Palette) -> (u32, u32) {
+        access_pill_colors(AccessMode::ReadOnly, p)
+    }
+
+    pub(super) fn filter_chip_colors(
+        status: DiffStatus,
+        active: bool,
+        p: &Palette,
+    ) -> (u32, u32, u32) {
+        if !active {
+            return (p.muted, p.border, p.bg);
+        }
+        if status == DiffStatus::Identical {
+            return (p.text, p.popover_border, p.selected);
+        }
+        let (fg, bg) = diff_status_badge_colors(status, p);
+        (fg, composite(fg, 0.45, p.border), bg)
+    }
+
+    pub(super) fn clamp_sql_pane_height(height: f32) -> f32 {
+        height.clamp(SQL_PANE_MIN_H, SQL_PANE_MAX_H)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_block_reason(
+        mode: CompareMode,
+        source: Option<&EndpointSpec>,
+        target: Option<&EndpointSpec>,
+        comparing: bool,
+        applying: bool,
+        rows_truncated: bool,
+        script: Option<&CompiledSyncScript>,
+    ) -> Option<ApplyBlockReason> {
+        if comparing {
+            return Some(ApplyBlockReason::CompareRunning);
+        }
+        if applying {
+            return Some(ApplyBlockReason::ApplyRunning);
+        }
+        let Some(tgt) = target else {
+            return Some(ApplyBlockReason::NoTarget);
+        };
+        if tgt.access_mode == AccessMode::ReadOnly {
+            return Some(ApplyBlockReason::TargetReadOnly);
+        }
+        if mode == CompareMode::Schema
+            && source.is_some_and(|src| !engines_schema_sync_compatible(src.engine, tgt.engine))
+        {
+            return Some(ApplyBlockReason::CrossEngineSchemaReadOnly);
+        }
+        if mode == CompareMode::Rows && rows_truncated {
+            return Some(ApplyBlockReason::RowsTruncated);
+        }
+        let Some(sc) = script else {
+            return Some(ApplyBlockReason::NoStatements);
+        };
+        if !sc.validation_issues.is_empty() {
+            return Some(ApplyBlockReason::ValidationIssues);
+        }
+        if sc.is_empty() {
+            return Some(ApplyBlockReason::NoStatements);
+        }
+        None
+    }
+
+    pub(super) fn apply_block_message(reason: ApplyBlockReason) -> &'static str {
+        match reason {
+            ApplyBlockReason::CompareRunning => "Comparison in progress…",
+            ApplyBlockReason::ApplyRunning => "Applying sync…",
+            ApplyBlockReason::NoTarget => "Select a Target connection",
+            ApplyBlockReason::TargetReadOnly => "Target is Read-Only",
+            ApplyBlockReason::CrossEngineSchemaReadOnly => "Cross-engine schema sync disabled",
+            ApplyBlockReason::RowsTruncated => {
+                "Truncated at 50,000 rows — add a WHERE filter to apply sync"
+            }
+            ApplyBlockReason::ValidationIssues => {
+                "Resolve validation conflicts before applying sync"
+            }
+            ApplyBlockReason::NoStatements => "No executable statements selected",
+        }
+    }
+
+    pub(super) fn can_open_in_query(
+        target: Option<&EndpointSpec>,
+        comparing: bool,
+        applying: bool,
+        script: Option<&CompiledSyncScript>,
+    ) -> bool {
+        !comparing
+            && !applying
+            && target.is_some()
+            && script.is_some_and(|s| !s.is_empty())
+    }
+
+    pub(super) fn expected_prod_confirm_name(target: &EndpointSpec) -> &str {
+        let db = target.database.trim();
+        if db.is_empty() {
+            target.connection_name.trim()
+        } else {
+            db
+        }
+    }
+
+    pub(super) fn can_confirm_prod_apply(target: &EndpointSpec, typed_db_name: &str) -> bool {
+        if target.env_tag != EnvTag::Prod {
+            return true;
+        }
+        typed_db_name.trim() == expected_prod_confirm_name(target)
+    }
+
+    pub(super) fn parse_pg_schema_rows(result: &QueryResult) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for row in &result.rows {
+            let Some(val) = row.first() else {
+                continue;
+            };
+            let name = match val {
+                Value::Null => continue,
+                Value::Text(s) => s.trim().to_string(),
+                other => other.to_string().trim().to_string(),
+            };
+            if !name.is_empty() && seen.insert(name.clone()) {
+                out.push(name);
+            }
+        }
+        out
+    }
+
+    pub(super) fn fallback_pg_schemas(objects: &[ObjectSchema]) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        for obj in objects {
+            if let Some(s) = obj.schema.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                set.insert(s.to_string());
+            }
+        }
+        set.insert("public".to_string());
+        set.into_iter().collect()
+    }
+
+    pub(super) fn resolve_pg_schema_selection(
+        schemas: &[String],
+        current: Option<&str>,
+    ) -> Option<String> {
+        if let Some(cur) = current
+            && schemas.iter().any(|s| s == cur)
+        {
+            return Some(cur.to_string());
+        }
+        if schemas.iter().any(|s| s == "public") {
+            return Some("public".to_string());
+        }
+        schemas.first().cloned()
+    }
+
+    pub(super) async fn fetch_pg_schemas(
+        driver: &dyn DriverAdapter,
+        database: &str,
+    ) -> Vec<String> {
+        if check_execution(
+            EngineKind::Postgres,
+            AccessMode::ReadOnly,
+            ExecutionIntent::Read,
+            PG_SCHEMA_LIST_SQL,
+        )
+        .is_ok()
+            && let Ok(res) = driver.execute_read(database, PG_SCHEMA_LIST_SQL, None).await
+        {
+            let parsed = parse_pg_schema_rows(&res);
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+
+        match driver.get_schema(database, None).await {
+            Ok(summary) => fallback_pg_schemas(&summary.objects),
+            Err(_) => vec!["public".to_string()],
+        }
+    }
+
+    fn ident_key(case_sensitive: bool, ident: &str) -> String {
+        let trimmed = ident.trim();
+        if case_sensitive {
+            trimmed.to_string()
+        } else {
+            trimmed.to_ascii_lowercase()
+        }
+    }
+
+    fn filter_tables_in_scope<'a>(
+        objs: &'a [ObjectSchema],
+        schema: Option<&str>,
+    ) -> Vec<&'a ObjectSchema> {
+        objs.iter()
+            .filter(|o| o.kind.eq_ignore_ascii_case("table"))
+            .filter(|o| match schema {
+                Some(expected) => o.schema.as_deref() == Some(expected),
+                None => true,
+            })
+            .collect()
+    }
+
+    pub(super) fn compute_common_tables(
+        source_engine: EngineKind,
+        source_schema: Option<&str>,
+        source_objects: &[ObjectSchema],
+        target_engine: EngineKind,
+        target_schema: Option<&str>,
+        target_objects: &[ObjectSchema],
+    ) -> Vec<CommonTableInfo> {
+        let case_sensitive =
+            source_engine == EngineKind::Postgres && target_engine == EngineKind::Postgres;
+
+        let src_tables = filter_tables_in_scope(source_objects, source_schema);
+        let tgt_tables = filter_tables_in_scope(target_objects, target_schema);
+        let mut matched_tgt = vec![false; tgt_tables.len()];
+        let mut common = Vec::new();
+
+        for src in src_tables {
+            let key = ident_key(case_sensitive, &src.name);
+            let Some(tgt_idx) = tgt_tables.iter().enumerate().position(|(i, t)| {
+                !matched_tgt[i] && ident_key(case_sensitive, &t.name) == key
+            }) else {
+                continue;
+            };
+            matched_tgt[tgt_idx] = true;
+            let tgt = tgt_tables[tgt_idx];
+
+            let mut common_columns = Vec::new();
+            let mut src_pks = Vec::new();
+            let mut tgt_pks = Vec::new();
+
+            for scol in &src.columns {
+                let ckey = ident_key(case_sensitive, &scol.name);
+                if let Some(tcol) = tgt
+                    .columns
+                    .iter()
+                    .find(|tc| ident_key(case_sensitive, &tc.name) == ckey)
+                {
+                    let is_pk = tcol.is_primary_key || scol.is_primary_key;
+                    if tcol.is_primary_key {
+                        tgt_pks.push(scol.name.clone());
+                    }
+                    if scol.is_primary_key {
+                        src_pks.push(scol.name.clone());
+                    }
+                    common_columns.push(CommonColumnInfo {
+                        name: scol.name.clone(),
+                        data_type: tcol.data_type.clone(),
+                        is_pk,
+                    });
+                }
+            }
+
+            if common_columns.is_empty() {
+                continue;
+            }
+            let default_keys = if !tgt_pks.is_empty() {
+                tgt_pks
+            } else {
+                src_pks
+            };
+
+            common.push(CommonTableInfo {
+                display_name: src.name.clone(),
+                source: src.clone(),
+                target: tgt.clone(),
+                common_columns,
+                default_keys,
+            });
+        }
+
+        common.sort_by(|a, b| {
+            a.display_name
+                .to_ascii_lowercase()
+                .cmp(&b.display_name.to_ascii_lowercase())
+                .then_with(|| a.display_name.cmp(&b.display_name))
+        });
+        common
+    }
+
+    pub(super) fn filtered_schema_table_indices(
+        diff: &SchemaDiff,
+        filters: StatusFilters,
+        query: &str,
+    ) -> Vec<usize> {
+        let q = query.trim().to_ascii_lowercase();
+        diff.tables
+            .iter()
+            .enumerate()
+            .filter(|(_, table)| filters.matches(table.status))
+            .filter(|(_, table)| {
+                if q.is_empty() {
+                    return true;
+                }
+                table.table_name.to_ascii_lowercase().contains(&q)
+                    || table
+                        .items
+                        .iter()
+                        .any(|item| item.name.to_ascii_lowercase().contains(&q))
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    pub(super) fn filtered_row_entry_indices(
+        diff: &RowDiffResult,
+        filters: StatusFilters,
+        query: &str,
+    ) -> Vec<usize> {
+        let q = query.trim().to_ascii_lowercase();
+        diff.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| filters.matches(entry.status))
+            .filter(|(_, entry)| {
+                if q.is_empty() {
+                    return true;
+                }
+                entry.key_display.to_ascii_lowercase().contains(&q)
+                    || entry
+                        .source_values
+                        .iter()
+                        .any(|v| v.to_string().to_ascii_lowercase().contains(&q))
+                    || entry
+                        .target_values
+                        .iter()
+                        .any(|v| v.to_string().to_ascii_lowercase().contains(&q))
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    pub(super) fn build_rows_display_order(diff: &RowDiffResult) -> Vec<usize> {
+        let mut order = Vec::with_capacity(diff.compared_columns.len());
+        let mut seen = vec![false; diff.compared_columns.len()];
+        for &kidx in &diff.key_col_indices {
+            if kidx < seen.len() && !seen[kidx] {
+                seen[kidx] = true;
+                order.push(kidx);
+            }
+        }
+        for (idx, used) in seen.into_iter().enumerate() {
+            if !used {
+                order.push(idx);
+            }
+        }
+        order
+    }
+
+    pub(super) fn compute_rows_col_widths(
+        diff: &RowDiffResult,
+        display_order: &[usize],
+    ) -> Vec<Pixels> {
+        let mut widths = Vec::with_capacity(display_order.len() + 2);
+        widths.push(px(38.0));
+        widths.push(px(36.0));
+        for &col_idx in display_order {
+            let col = &diff.compared_columns[col_idx];
+            let widest = diff
+                .entries
+                .iter()
+                .take(50)
+                .map(|entry| {
+                    let s_len = entry
+                        .source_values
+                        .get(col_idx)
+                        .map_or(0, |v| cell_preview(v).chars().count());
+                    let t_len = entry
+                        .target_values
+                        .get(col_idx)
+                        .map_or(0, |v| cell_preview(v).chars().count());
+                    if entry.status == DiffStatus::Different
+                        && entry.changed_col_indices.contains(&col_idx)
+                    {
+                        s_len + t_len + 3
+                    } else {
+                        s_len.max(t_len)
+                    }
+                })
+                .max()
+                .unwrap_or(0);
+            let w = column_width(&col.target_info.name, &col.target_info.data_type, widest)
+                .clamp(100.0, 280.0);
+            widths.push(px(w));
+        }
+        widths
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::time::Duration;
+
+    use manta_app::compare::row_diff::{AlignedColumn, RowDiffEntry, RowDiffResult};
+    use manta_app::compare::schema_diff::{SchemaDiff, TableSchemaDiff};
+    use manta_app::compare::schema_sql::CompiledSyncScript;
+    use manta_app::compare::{CompareMode, DiffStatus, EndpointSpec};
+    use manta_app::ui::tokens::{DARK, LIGHT, contrast};
+    use manta_core::connection::{AccessMode, EngineKind, EnvTag};
+    use manta_core::driver::{
+        CellEdit, ColumnInfo, DriverAdapter, DriverCapabilities, ObjectSchema, PageRequest,
+        QueryResult, SchemaSummary, Value,
+    };
+    use manta_core::{MantaError, Result};
+
+    use super::helpers::*;
+
+    fn ep(
+        id: &str,
+        engine: EngineKind,
+        env_tag: EnvTag,
+        access_mode: AccessMode,
+        db: &str,
+        schema: Option<&str>,
+    ) -> EndpointSpec {
+        EndpointSpec {
+            connection_id: id.to_string(),
+            connection_name: id.to_string(),
+            engine,
+            env_tag,
+            access_mode,
+            database: db.to_string(),
+            schema: schema.map(str::to_string),
+        }
+    }
+
+    fn non_empty_script(validation_issues: Vec<String>) -> CompiledSyncScript {
+        CompiledSyncScript {
+            statements: vec!["CREATE TABLE t (id INT);".to_string()],
+            sql: "CREATE TABLE t (id INT);".to_string(),
+            wrap_tx: true,
+            note: "Runs atomically in one transaction",
+            destructive_count: 0,
+            skipped_unsupported: 0,
+            validation_issues,
+        }
+    }
+
+    #[test]
+    fn wcag_aa_contrast_on_all_compare_badges_and_rows() {
+        for (theme_name, p) in [("dark", DARK), ("light", LIGHT)] {
+            for status in [
+                DiffStatus::OnlySource,
+                DiffStatus::Different,
+                DiffStatus::OnlyTarget,
+                DiffStatus::Identical,
+            ] {
+                let (fg, bg) = diff_status_badge_colors(status, &p);
+                let ratio = contrast(fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{theme_name} badge {status:?}: #{fg:06x} on #{bg:06x} contrast {ratio:.2} < 4.5"
+                );
+
+                for active in [true, false] {
+                    let (cfg, _, cbg) = filter_chip_colors(status, active, &p);
+                    let r = contrast(cfg, cbg);
+                    assert!(
+                        r >= 4.5,
+                        "{theme_name} filter_chip {status:?} active={active}: #{cfg:06x} on #{cbg:06x} contrast {r:.2} < 4.5"
+                    );
+                }
+
+                for zebra in [false, true] {
+                    let rbg = diff_status_row_bg(status, &p, zebra);
+                    let r = contrast(p.text, rbg);
+                    assert!(
+                        r >= 4.5,
+                        "{theme_name} row_text {status:?} zebra={zebra}: #{:06x} on #{rbg:06x} contrast {r:.2} < 4.5",
+                        p.text
+                    );
+                    let mr = contrast(p.muted, rbg);
+                    assert!(
+                        mr >= 4.5,
+                        "{theme_name} row_muted {status:?} zebra={zebra}: #{:06x} on #{rbg:06x} contrast {mr:.2} < 4.5",
+                        p.muted
+                    );
+                }
+            }
+
+            let cell_bg = changed_cell_bg(&p);
+            assert!(
+                contrast(p.text, cell_bg) >= 4.5,
+                "{theme_name} changed_cell_bg failed AA"
+            );
+
+            for tag in [EnvTag::Local, EnvTag::Staging, EnvTag::Prod] {
+                let (fg, bg) = env_badge_colors(tag, &p);
+                assert!(
+                    contrast(fg, bg) >= 4.5,
+                    "{theme_name} env_badge {tag:?}: #{fg:06x} on #{bg:06x} failed AA"
+                );
+            }
+
+            let (ro_fg, ro_bg) = readonly_badge_colors(&p);
+            assert!(
+                contrast(ro_fg, ro_bg) >= 4.5,
+                "{theme_name} readonly_badge failed AA"
+            );
+
+            let (des_fg, des_bg) = destructive_chip_colors(&p);
+            assert!(
+                contrast(des_fg, des_bg) >= 4.5,
+                "{theme_name} destructive_chip failed AA"
+            );
+
+            let (warn_fg, warn_bg) = warning_chip_colors(&p);
+            assert!(
+                contrast(warn_fg, warn_bg) >= 4.5,
+                "{theme_name} warning_chip failed AA"
+            );
+
+            let (w_fg, _, w_bg) = warning_banner_colors(&p);
+            assert!(
+                contrast(w_fg, w_bg) >= 4.5,
+                "{theme_name} warning_banner icon failed AA"
+            );
+            assert!(
+                contrast(p.text, w_bg) >= 4.5,
+                "{theme_name} warning_banner text failed AA"
+            );
+
+            let (d_fg, _, d_bg) = danger_banner_colors(&p);
+            assert!(
+                contrast(d_fg, d_bg) >= 4.5,
+                "{theme_name} danger_banner icon failed AA"
+            );
+            assert!(
+                contrast(p.text, d_bg) >= 4.5,
+                "{theme_name} danger_banner text failed AA"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_gate_blocks_readonly_cross_engine_truncated_and_validation_issues() {
+        let src_pg = ep(
+            "src",
+            EngineKind::Postgres,
+            EnvTag::Staging,
+            AccessMode::ApprovalRequired,
+            "app",
+            Some("public"),
+        );
+        let tgt_pg_ro = ep(
+            "tgt",
+            EngineKind::Postgres,
+            EnvTag::Prod,
+            AccessMode::ReadOnly,
+            "app",
+            Some("public"),
+        );
+        let tgt_pg_rw = ep(
+            "tgt",
+            EngineKind::Postgres,
+            EnvTag::Prod,
+            AccessMode::ApprovalRequired,
+            "app",
+            Some("public"),
+        );
+        let tgt_mysql = ep(
+            "tgt-my",
+            EngineKind::MySql,
+            EnvTag::Local,
+            AccessMode::AutoApprove,
+            "app",
+            None,
+        );
+        let ok_script = non_empty_script(Vec::new());
+        let invalid_script = non_empty_script(vec!["Unchecked parent table".to_string()]);
+        let empty_script = CompiledSyncScript {
+            statements: Vec::new(),
+            sql: String::new(),
+            wrap_tx: true,
+            note: "",
+            destructive_count: 0,
+            skipped_unsupported: 0,
+            validation_issues: Vec::new(),
+        };
+
+        assert_eq!(
+            apply_block_reason(
+                CompareMode::Schema,
+                Some(&src_pg),
+                Some(&tgt_pg_ro),
+                false,
+                false,
+                false,
+                Some(&ok_script),
+            ),
+            Some(ApplyBlockReason::TargetReadOnly)
+        );
+        assert_eq!(
+            apply_block_reason(
+                CompareMode::Schema,
+                Some(&src_pg),
+                Some(&tgt_mysql),
+                false,
+                false,
+                false,
+                Some(&empty_script),
+            ),
+            Some(ApplyBlockReason::CrossEngineSchemaReadOnly)
+        );
+        assert_eq!(
+            apply_block_reason(
+                CompareMode::Rows,
+                Some(&src_pg),
+                Some(&tgt_pg_rw),
+                false,
+                false,
+                true,
+                Some(&ok_script),
+            ),
+            Some(ApplyBlockReason::RowsTruncated)
+        );
+        assert!(can_open_in_query(
+            Some(&tgt_pg_rw),
+            false,
+            false,
+            Some(&ok_script),
+        ));
+        assert!(!can_open_in_query(
+            Some(&tgt_pg_rw),
+            false,
+            false,
+            Some(&empty_script),
+        ));
+        assert_eq!(
+            apply_block_reason(
+                CompareMode::Schema,
+                Some(&src_pg),
+                Some(&tgt_pg_rw),
+                false,
+                false,
+                false,
+                Some(&invalid_script),
+            ),
+            Some(ApplyBlockReason::ValidationIssues)
+        );
+        assert_eq!(
+            apply_block_reason(
+                CompareMode::Schema,
+                Some(&src_pg),
+                Some(&tgt_pg_rw),
+                false,
+                false,
+                false,
+                Some(&empty_script),
+            ),
+            Some(ApplyBlockReason::NoStatements)
+        );
+        assert_eq!(
+            apply_block_reason(
+                CompareMode::Schema,
+                Some(&src_pg),
+                Some(&tgt_pg_rw),
+                true,
+                false,
+                false,
+                Some(&ok_script),
+            ),
+            Some(ApplyBlockReason::CompareRunning)
+        );
+        assert_eq!(
+            apply_block_reason(
+                CompareMode::Schema,
+                Some(&src_pg),
+                Some(&tgt_pg_rw),
+                false,
+                true,
+                false,
+                Some(&ok_script),
+            ),
+            Some(ApplyBlockReason::ApplyRunning)
+        );
+        assert_eq!(
+            apply_block_reason(
+                CompareMode::Schema,
+                Some(&src_pg),
+                Some(&tgt_pg_rw),
+                false,
+                false,
+                false,
+                Some(&ok_script),
+            ),
+            None
+        );
+
+        assert!(!can_confirm_prod_apply(&tgt_pg_rw, "wrong"));
+        assert!(can_confirm_prod_apply(&tgt_pg_rw, "app"));
+        assert!(can_confirm_prod_apply(&tgt_mysql, ""));
+        assert_eq!(clamp_sql_pane_height(10.0), super::SQL_PANE_MIN_H);
+        assert_eq!(clamp_sql_pane_height(999.0), super::SQL_PANE_MAX_H);
+    }
+
+    struct MockPgDriver {
+        fail_query: bool,
+        observed_sql: std::sync::Mutex<Option<String>>,
+        schemas_in_pg_namespace: Vec<String>,
+        objects_in_get_schema: Vec<ObjectSchema>,
+    }
+
+    impl DriverAdapter for MockPgDriver {
+        fn engine(&self) -> EngineKind {
+            EngineKind::Postgres
+        }
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities::default()
+        }
+        fn list_databases<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<String>>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(vec!["app".to_string()]) })
+        }
+        fn get_schema<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            db: &'life1 str,
+            _object: Option<&'life2 str>,
+        ) -> Pin<Box<dyn Future<Output = Result<SchemaSummary>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            let database = db.to_string();
+            let objects = self.objects_in_get_schema.clone();
+            Box::pin(async move { Ok(SchemaSummary { database, objects }) })
+        }
+        fn fetch_page<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _database: &'life1 str,
+            _req: PageRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<QueryResult>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { unimplemented!() })
+        }
+        fn execute_read<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _database: &'life1 str,
+            query: &'life2 str,
+            _limit: Option<usize>,
+        ) -> Pin<Box<dyn Future<Output = Result<QueryResult>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            *self.observed_sql.lock().unwrap() = Some(query.to_string());
+            let fail = self.fail_query;
+            let schemas = self.schemas_in_pg_namespace.clone();
+            Box::pin(async move {
+                if fail {
+                    return Err(MantaError::Driver("permission denied for pg_namespace".into()));
+                }
+                Ok(QueryResult {
+                    columns: vec![ColumnInfo {
+                        name: "nspname".into(),
+                        data_type: "name".into(),
+                        nullable: false,
+                        is_primary_key: false,
+                        default_value: None,
+                        is_auto_generated: false,
+                        origin: None,
+                        is_generated: false,
+                        on_update_expr: None,
+                        enum_values: Vec::new(),
+                    }],
+                    rows: schemas
+                        .into_iter()
+                        .map(|s| vec![Value::Text(s)])
+                        .collect(),
+                    ..Default::default()
+                })
+            })
+        }
+        fn execute_write<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _database: &'life1 str,
+            _statement: &'life2 str,
+        ) -> Pin<Box<dyn Future<Output = Result<QueryResult>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { unimplemented!() })
+        }
+        fn apply_edits<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+            &'life0 self,
+            _database: &'life1 str,
+            _table: &'life2 str,
+            _edits: &'life3 [CellEdit],
+        ) -> Pin<Box<dyn Future<Output = Result<u64>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            'life3: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { unimplemented!() })
+        }
+        fn close<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[test]
+    fn pg_schema_list_query_fallback_and_swap_state_reset() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // 1. Primary path: pg_namespace includes empty target schemas like `v2`.
+            let drv_ok = MockPgDriver {
+                fail_query: false,
+                observed_sql: std::sync::Mutex::new(None),
+                schemas_in_pg_namespace: vec!["audit".into(), "public".into(), "v2".into()],
+                objects_in_get_schema: vec![],
+            };
+            let got = fetch_pg_schemas(&drv_ok, "prod").await;
+            assert_eq!(got, vec!["audit", "public", "v2"]);
+            assert_eq!(
+                drv_ok.observed_sql.lock().unwrap().as_deref(),
+                Some(PG_SCHEMA_LIST_SQL)
+            );
+
+            // 2. Fallback path: pg_namespace fails -> falls back to get_schema + "public".
+            let drv_err = MockPgDriver {
+                fail_query: true,
+                observed_sql: std::sync::Mutex::new(None),
+                schemas_in_pg_namespace: vec![],
+                objects_in_get_schema: vec![ObjectSchema {
+                    name: "events".into(),
+                    schema: Some("analytics".into()),
+                    kind: "table".into(),
+                    columns: vec![],
+                    indexes: vec![],
+                    foreign_keys: vec![],
+                }],
+            };
+            let fallback = fetch_pg_schemas(&drv_err, "prod").await;
+            assert_eq!(fallback, vec!["analytics", "public"]);
+
+            // 3. Swap cancels in-flight compare AbortHandle and resets stale diffs/scripts/errors.
+            let pending = tokio::spawn(async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+            let abort_handle = pending.abort_handle();
+
+            let mut session = CompareSessionState {
+                mode: CompareMode::Schema,
+                source: EndpointSlot {
+                    spec: Some(ep(
+                        "src",
+                        EngineKind::Postgres,
+                        EnvTag::Staging,
+                        AccessMode::ApprovalRequired,
+                        "db_a",
+                        Some("public"),
+                    )),
+                    ..Default::default()
+                },
+                target: EndpointSlot {
+                    spec: Some(ep(
+                        "tgt",
+                        EngineKind::Postgres,
+                        EnvTag::Prod,
+                        AccessMode::ReadOnly,
+                        "db_b",
+                        Some("v2"),
+                    )),
+                    ..Default::default()
+                },
+                comparing: true,
+                applying: false,
+                compare_gen: 3,
+                compare_job: Some(abort_handle),
+                schema_diff: Some(SchemaDiff {
+                    source_engine: EngineKind::Postgres,
+                    target_engine: EngineKind::Postgres,
+                    source_schema: Some("public".into()),
+                    target_schema: Some("v2".into()),
+                    tables: vec![TableSchemaDiff {
+                        table_name: "users".into(),
+                        source: None,
+                        target: None,
+                        status: DiffStatus::OnlySource,
+                        unsupported_reason: None,
+                        checked: true,
+                        items: vec![],
+                    }],
+                }),
+                selected_table_idx: Some(0),
+                row_diff: Some(RowDiffResult {
+                    table_name: "users".into(),
+                    source_engine: EngineKind::Postgres,
+                    target_engine: EngineKind::Postgres,
+                    source_schema: Some("public".into()),
+                    target_schema: Some("v2".into()),
+                    key_columns: vec!["id".into()],
+                    key_col_indices: vec![0],
+                    compared_columns: Vec::<AlignedColumn>::new(),
+                    source_only_columns: vec![],
+                    target_only_columns: vec![],
+                    entries: Vec::<RowDiffEntry>::new(),
+                    source_rows_read: 0,
+                    target_rows_read: 0,
+                    source_truncated: false,
+                    target_truncated: false,
+                    duplicate_source_keys: 0,
+                    duplicate_target_keys: 0,
+                }),
+                cached_script: Some(non_empty_script(vec!["stale issue".into()])),
+                compare_error: Some("stale error".into()),
+                confirm_open: true,
+                ..Default::default()
+            };
+
+            session.swap_endpoints();
+
+            assert!(!session.comparing);
+            assert!(session.compare_job.is_none());
+            assert!(session.compare_gen > 3);
+            assert!(session.schema_diff.is_none());
+            assert!(session.selected_table_idx.is_none());
+            assert!(session.row_diff.is_none());
+            assert!(session.cached_script.is_none());
+            assert!(session.compare_error.is_none());
+            assert!(!session.confirm_open);
+            assert_eq!(session.source.spec.as_ref().unwrap().connection_id, "tgt");
+            assert_eq!(session.target.spec.as_ref().unwrap().connection_id, "src");
+            let join_err = pending.await.unwrap_err();
+            assert!(join_err.is_cancelled());
+        });
+    }
+}

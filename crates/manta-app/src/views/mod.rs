@@ -5,6 +5,7 @@ pub mod approval_drawer;
 pub mod backup_restore_dialog;
 pub mod cell_inspector;
 pub mod command_palette;
+pub mod compare_sync;
 pub mod confirm_dialog;
 pub mod connection_form;
 pub mod connection_import_dialog;
