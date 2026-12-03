@@ -851,7 +851,9 @@ async fn stream_table_capped(
 
     let (stream_res, recv_res) = tokio::join!(stream_fut, recv_fut);
     let (rows, truncated) = recv_res?;
-    stream_res?;
+    if !truncated {
+        stream_res?;
+    }
     Ok((rows, truncated))
 }
 
@@ -938,10 +940,15 @@ pub async fn fetch_and_diff_rows(
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
     use std::path::Path;
+    use std::pin::Pin;
 
     use manta_core::connection::{ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets};
-    use manta_core::driver::{ColumnInfo, DriverAdapter, ObjectSchema, Value};
+    use manta_core::driver::{
+        ColumnInfo, DriverAdapter, DriverCapabilities, ObjectSchema, PageRequest, QueryResult,
+        ReadBatch, ReadSource, SchemaSummary, Value,
+    };
     use manta_drivers::sqlite::SqliteDriver;
     use tempfile::TempDir;
 
@@ -1405,5 +1412,231 @@ mod tests {
                 selected: 2,
             }
         );
+    }
+
+    struct ClosedChannelErrorDriver {
+        total_rows: usize,
+    }
+
+    impl DriverAdapter for ClosedChannelErrorDriver {
+        fn engine(&self) -> EngineKind {
+            EngineKind::Sqlite
+        }
+
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities::default()
+        }
+
+        fn list_databases<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<String>>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { unimplemented!() })
+        }
+
+        fn get_schema<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _database: &'life1 str,
+            _object: Option<&'life2 str>,
+        ) -> Pin<Box<dyn Future<Output = Result<SchemaSummary>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { unimplemented!() })
+        }
+
+        fn fetch_page<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _database: &'life1 str,
+            _req: PageRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<QueryResult>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { unimplemented!() })
+        }
+
+        fn execute_read<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _database: &'life1 str,
+            _query: &'life2 str,
+            _limit: Option<usize>,
+        ) -> Pin<Box<dyn Future<Output = Result<QueryResult>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { unimplemented!() })
+        }
+
+        fn stream_read<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _database: &'life1 str,
+            _source: ReadSource,
+            batch: usize,
+            tx: tokio::sync::mpsc::Sender<ReadBatch>,
+        ) -> Pin<Box<dyn Future<Output = Result<u64>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let total_rows = self.total_rows;
+            Box::pin(async move {
+                let batch = batch.max(1);
+                if tx.send(ReadBatch::Columns(Vec::new())).await.is_err() {
+                    return Err(MantaError::Driver("receiver dropped on columns".into()));
+                }
+                let mut idx = 0usize;
+                while idx < total_rows {
+                    let end = (idx + batch).min(total_rows);
+                    let rows: Vec<Vec<Value>> = (idx..end)
+                        .map(|i| vec![Value::Int(i as i64), Value::Text(format!("row_{i}"))])
+                        .collect();
+                    if tx.send(ReadBatch::Rows(rows)).await.is_err() {
+                        return Err(MantaError::Driver("receiver dropped mid-stream".into()));
+                    }
+                    idx = end;
+                }
+                Ok(total_rows as u64)
+            })
+        }
+
+        fn execute_write<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _database: &'life1 str,
+            _statement: &'life2 str,
+        ) -> Pin<Box<dyn Future<Output = Result<QueryResult>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { unimplemented!() })
+        }
+
+        fn apply_edits<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+            &'life0 self,
+            _database: &'life1 str,
+            _table: &'life2 str,
+            _edits: &'life3 [manta_core::driver::CellEdit],
+        ) -> Pin<Box<dyn Future<Output = Result<u64>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            'life3: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { unimplemented!() })
+        }
+
+        fn close<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_batch_truncation_succeeds_even_when_driver_errors_on_closed_channel() {
+        let schema = schema_with_cols(
+            "big_tbl",
+            vec![col("id", "integer", true), col("name", "text", false)],
+        );
+        // > STREAM_BATCH * channel_capacity (500 * 4 = 2000) so tx.send blocks and hits closed rx.
+        let src_drv = ClosedChannelErrorDriver { total_rows: 3_500 };
+        let tgt_drv = ClosedChannelErrorDriver { total_rows: 10 };
+
+        let diff = fetch_and_diff_rows(
+            &src_drv,
+            "main",
+            EngineKind::Sqlite,
+            &schema,
+            &tgt_drv,
+            "main",
+            EngineKind::Sqlite,
+            &schema,
+            &["id".to_string()],
+            None,
+            550,
+        )
+        .await
+        .expect("truncation should succeed even if driver returns Err on dropped rx");
+
+        assert!(diff.source_truncated);
+        assert!(!diff.target_truncated);
+        assert!(diff.is_truncated());
+        assert_eq!(diff.source_rows_read, 550);
+        assert_eq!(diff.target_rows_read, 10);
+    }
+
+    #[tokio::test]
+    async fn sqlite_e2e_multi_batch_truncation_over_stream_batch() {
+        let dir = TempDir::new().unwrap();
+        let src_drv = open_sqlite(dir.path(), "src_big.db").await;
+        let tgt_drv = open_sqlite(dir.path(), "tgt_big.db").await;
+
+        let seed = "CREATE TABLE big_events (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+            WITH RECURSIVE seq(i) AS (
+                SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < 650
+            )
+            INSERT INTO big_events SELECT i, 'v' || i FROM seq;";
+        src_drv.execute_write("main", seed).await.unwrap();
+        tgt_drv.execute_write("main", seed).await.unwrap();
+
+        let src_schema = src_drv
+            .get_schema("main", Some("big_events"))
+            .await
+            .unwrap()
+            .objects
+            .into_iter()
+            .next()
+            .unwrap();
+        let tgt_schema = tgt_drv
+            .get_schema("main", Some("big_events"))
+            .await
+            .unwrap()
+            .objects
+            .into_iter()
+            .next()
+            .unwrap();
+
+        let diff = fetch_and_diff_rows(
+            &src_drv,
+            "main",
+            EngineKind::Sqlite,
+            &src_schema,
+            &tgt_drv,
+            "main",
+            EngineKind::Sqlite,
+            &tgt_schema,
+            &["id".to_string()],
+            None,
+            550,
+        )
+        .await
+        .expect("multi-batch sqlite truncation");
+
+        assert!(diff.source_truncated);
+        assert!(diff.target_truncated);
+        assert!(diff.is_truncated());
+        assert_eq!(diff.source_rows_read, 550);
+        assert_eq!(diff.target_rows_read, 550);
     }
 }
