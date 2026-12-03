@@ -3,7 +3,7 @@
 //! pinned Focus mode, 260px collapsible Right Inspector, and atomic SVG/PNG/Mermaid export.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -77,6 +77,12 @@ enum ErSelection {
     Relation(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingPan {
+    table_id: String,
+    deduct_inspector_w: bool,
+}
+
 enum DragMode {
     Pan {
         start_mouse: Point<Pixels>,
@@ -132,6 +138,7 @@ pub struct ErDiagramView {
 
     graph: ErGraph,
     layout: ErLayout,
+    pre_focus_positions: HashMap<String, [f32; 2]>,
     routed_edges: Vec<RoutedEdge>,
     view_origin: (f32, f32),
 
@@ -148,7 +155,7 @@ pub struct ErDiagramView {
     viewport_origin: Rc<Cell<(f32, f32)>>,
     content_origin: Rc<Cell<(f32, f32)>>,
     auto_fit: bool,
-    pending_pan_to: Option<String>,
+    pending_pan_to: Option<PendingPan>,
     wheel_carry: f32,
     drag_mode: Option<DragMode>,
 
@@ -223,6 +230,7 @@ impl ErDiagramView {
             runtime,
             graph,
             layout: ErLayout::default(),
+            pre_focus_positions: HashMap::new(),
             routed_edges: Vec::new(),
             view_origin: (0.0, 0.0),
             selected: None,
@@ -258,6 +266,7 @@ impl ErDiagramView {
     /// Replaces the introspected schema objects (e.g. after Refresh or DDL edit) while
     /// preserving custom dragged table positions and placing newly added tables cleanly.
     pub fn set_schema_objects(&mut self, objects: Arc<Vec<ObjectSchema>>, cx: &mut Context<Self>) {
+        self.clear_transient_motion();
         let was_empty = self.graph.tables.is_empty();
         self.objects = objects;
         self.available_schemas = collect_available_schemas(&self.objects);
@@ -326,19 +335,19 @@ impl ErDiagramView {
     }
 
     fn persist_prefs(&self, mutate: impl FnOnce(&mut ErLayoutPrefs)) {
-        let key = self.layout_key();
-        let existed = self.layouts.store().layouts.contains_key(&key);
-        let fallback_detail = self.detail_level;
-        let fallback_iso = self.persisted_show_isolated;
-        let fallback_cluster = self.cluster_colors;
-        self.layouts.update(&key, |prefs| {
-            if !existed {
-                prefs.detail_level = fallback_detail;
-                prefs.show_isolated = fallback_iso;
-                prefs.cluster_colors = fallback_cluster;
-            }
-            mutate(prefs);
-        });
+        update_prefs_for_key(
+            &self.layouts,
+            &self.layout_key(),
+            self.detail_level,
+            self.persisted_show_isolated,
+            self.cluster_colors,
+            mutate,
+        );
+    }
+
+    fn clear_transient_motion(&mut self) {
+        self.drag_mode = None;
+        self.pending_pan_to = None;
     }
 
     fn rebuild_layout(&mut self, cx: &App) {
@@ -360,6 +369,12 @@ impl ErDiagramView {
         let auto = compute_layout(&self.graph, self.detail_level, include_isolated, &metrics);
         let mut merged = merge_saved_positions(auto, &saved);
 
+        self.pre_focus_positions = merged
+            .cards
+            .iter()
+            .map(|(id, c)| (id.clone(), [c.x, c.y]))
+            .collect();
+
         if let Some(anchor) = &self.focus_anchor {
             let keep = focus_subgraph(&self.graph, anchor);
             merged.cards.retain(|id, _| keep.contains(id));
@@ -367,6 +382,9 @@ impl ErDiagramView {
         }
 
         self.layout = merged;
+        if self.layout.cards.is_empty() {
+            self.viewport.set((0.0, 0.0));
+        }
         self.routed_edges = route_edges(&self.graph, &self.layout, self.detail_level);
         self.view_origin = compute_view_origin(&self.layout, self.focus_anchor.is_some());
 
@@ -414,43 +432,60 @@ impl ErDiagramView {
         cx.notify();
     }
 
-    fn center_on_table(&mut self, table_id: &str, cx: &mut Context<Self>) {
+    fn center_on_table(
+        &mut self,
+        table_id: &str,
+        inspector_opening: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.layout.card(table_id).is_none() {
             return;
         }
-        self.pending_pan_to = Some(table_id.to_string());
+        let vp = self.viewport.get();
+        let deduct_inspector_w = inspector_opening && vp.0 > 0.0 && vp.1 > 0.0;
+        self.pending_pan_to = Some(PendingPan {
+            table_id: table_id.to_string(),
+            deduct_inspector_w,
+        });
         self.apply_pending_pan();
         cx.notify();
     }
 
     fn apply_pending_pan(&mut self) {
-        let Some(table_id) = self.pending_pan_to.as_deref() else {
+        let Some(pending) = self.pending_pan_to.as_ref() else {
             return;
         };
         let viewport = self.viewport.get();
         if viewport.0 <= 0.0 || viewport.1 <= 0.0 {
             return;
         }
-        let Some(card) = self.layout.card(table_id) else {
+        let Some(card) = self.layout.card(&pending.table_id) else {
             self.pending_pan_to = None;
             return;
         };
-        let cx_content = (card.center_x() - self.view_origin.0) * self.zoom;
-        let cy_content = (card.center_y() - self.view_origin.1) * self.zoom;
-        self.scroll.set_offset(point(
-            px(-(cx_content - viewport.0 * 0.5)),
-            px(-(cy_content - viewport.1 * 0.5)),
-        ));
+        let effective_vp = effective_pan_viewport(viewport, pending.deduct_inspector_w);
+        let (ox, oy) =
+            compute_center_scroll_offset(card, self.view_origin, self.zoom, effective_vp);
+        self.scroll.set_offset(point(px(ox), px(oy)));
         self.pending_pan_to = None;
     }
 
     fn apply_auto_fit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.layout.cards.is_empty() {
+            self.pending_pan_to = None;
+            return;
+        }
+        let viewport = self.viewport.get();
+        if should_schedule_next_frame(
+            !self.layout.cards.is_empty(),
+            self.auto_fit,
+            self.pending_pan_to.is_some(),
+            viewport,
+        ) {
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+            return;
+        }
         if self.auto_fit {
-            let viewport = self.viewport.get();
-            if viewport.0 <= 0.0 || viewport.1 <= 0.0 {
-                cx.on_next_frame(window, |_, _, cx| cx.notify());
-                return;
-            }
             self.auto_fit = false;
             let bounds = self.content_bounds();
             if bounds.0 > viewport.0 || bounds.1 > viewport.1 {
@@ -466,11 +501,6 @@ impl ErDiagramView {
             self.scroll.set_offset(point(px(0.0), px(0.0)));
         }
         if self.pending_pan_to.is_some() {
-            let viewport = self.viewport.get();
-            if viewport.0 <= 0.0 || viewport.1 <= 0.0 {
-                cx.on_next_frame(window, |_, _, cx| cx.notify());
-                return;
-            }
             self.apply_pending_pan();
         }
     }
@@ -527,6 +557,7 @@ impl ErDiagramView {
         if self.schema_filter.as_deref() == Some(new_schema.as_str()) {
             return;
         }
+        self.clear_transient_motion();
         self.schema_filter = Some(new_schema);
         self.selected = None;
         self.focus_anchor = None;
@@ -555,6 +586,7 @@ impl ErDiagramView {
         if self.detail_level == detail {
             return;
         }
+        self.clear_transient_motion();
         self.detail_level = detail;
         self.persist_prefs(|p| p.detail_level = detail);
         self.rebuild_layout(cx);
@@ -562,6 +594,7 @@ impl ErDiagramView {
     }
 
     fn toggle_isolated(&mut self, cx: &mut Context<Self>) {
+        self.clear_transient_motion();
         self.show_isolated = !self.show_isolated;
         self.persisted_show_isolated = self.show_isolated;
         let show = self.persisted_show_isolated;
@@ -578,6 +611,7 @@ impl ErDiagramView {
     }
 
     fn reset_auto_layout(&mut self, cx: &mut Context<Self>) {
+        self.clear_transient_motion();
         let key = self.layout_key();
         if self.layouts.store().layouts.contains_key(&key) {
             self.layouts.update(&key, |p| p.positions.clear());
@@ -592,6 +626,7 @@ impl ErDiagramView {
         if self.focus_anchor == anchor {
             return;
         }
+        self.clear_transient_motion();
         self.focus_anchor = anchor;
         self.rebuild_layout(cx);
         self.auto_fit = true;
@@ -643,6 +678,8 @@ impl ErDiagramView {
     }
 
     fn navigate_to_search_match(&mut self, table_id: String, cx: &mut Context<Self>) {
+        self.drag_mode = None;
+        let inspector_opening = self.selected.is_none();
         let mut need_rebuild = false;
         if let Some(table) = self.graph.table(&table_id)
             && table.isolated
@@ -662,16 +699,17 @@ impl ErDiagramView {
             self.rebuild_layout(cx);
         }
         self.selected = Some(ErSelection::Table(table_id.clone()));
-        self.center_on_table(&table_id, cx);
+        self.center_on_table(&table_id, inspector_opening, cx);
     }
 
     fn navigate_to_table(&mut self, table_id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.layout.card(&table_id).is_none() {
             return;
         }
+        let inspector_opening = self.selected.is_none();
         self.selected = Some(ErSelection::Table(table_id.clone()));
         self.take_focus(window, cx);
-        self.center_on_table(&table_id, cx);
+        self.center_on_table(&table_id, inspector_opening, cx);
     }
 
     fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -708,10 +746,18 @@ impl ErDiagramView {
         let Some(card) = self.layout.card(table_id).cloned() else {
             return;
         };
-        let id = table_id.to_string();
-        self.persist_prefs(|p| {
-            p.positions.insert(id, [card.x, card.y]);
-        });
+        let key = self.layout_key();
+        let pre_focus = &mut self.pre_focus_positions;
+        update_prefs_for_key(
+            &self.layouts,
+            &key,
+            self.detail_level,
+            self.persisted_show_isolated,
+            self.cluster_colors,
+            |p| {
+                commit_card_drag_positions(pre_focus, &mut p.positions, table_id, [card.x, card.y]);
+            },
+        );
         self.layout.recompute_bounds();
         let old_origin = self.view_origin;
         let new_origin = compute_view_origin(&self.layout, self.focus_anchor.is_some());
@@ -961,7 +1007,7 @@ impl ErDiagramView {
     }
 
     fn render_schema_control(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        if self.available_schemas.len() > 1 {
+        if should_show_schema_dropdown(&self.available_schemas, self.schema_filter.as_deref()) {
             let current = self
                 .schema_filter
                 .clone()
@@ -1003,10 +1049,11 @@ impl ErDiagramView {
                 .into_any_element();
         }
 
-        let label = match self.available_schemas.as_slice() {
-            [only] if only != &self.database => format!("{} · {only}", self.database),
-            _ => self.database.clone(),
-        };
+        let label = schema_badge_label(
+            &self.database,
+            &self.available_schemas,
+            self.schema_filter.as_deref(),
+        );
         let tip = label.clone();
         div()
             .id("er-db-badge")
@@ -1566,15 +1613,6 @@ impl ErDiagramView {
                     cx.notify();
                 }),
             )
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                this.handle_mouse_move(event, cx);
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, window, cx| {
-                    this.handle_mouse_up(event, window, cx);
-                }),
-            )
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                 let m = &event.modifiers;
                 let zoom_key = if cfg!(target_os = "macos") {
@@ -1795,6 +1833,9 @@ impl ErDiagramView {
                 .child(
                     div()
                         .flex_none()
+                        .min_w_0()
+                        .max_w(px(card.w * 0.42 * z))
+                        .truncate()
                         .font_family(mono.clone())
                         .text_size(px(10.5 * z))
                         .text_color(rgb(p.muted))
@@ -2663,6 +2704,15 @@ impl Render for ErDiagramView {
             .flex()
             .flex_col()
             .bg(rgb(palette(cx).bg))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.handle_mouse_move(event, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    this.handle_mouse_up(event, window, cx);
+                }),
+            )
             .on_action(cx.listener(|_, _: &RefreshErDiagram, _, cx| {
                 cx.emit(ErDiagramEvent::RefreshRequested);
             }))
@@ -3049,13 +3099,110 @@ mod helpers {
             None => path.display().to_string(),
         }
     }
+
+    pub(super) fn update_prefs_for_key(
+        layouts: &ErLayoutHandle,
+        key: &str,
+        fallback_detail: DetailLevel,
+        fallback_iso: bool,
+        fallback_cluster: bool,
+        mutate: impl FnOnce(&mut ErLayoutPrefs),
+    ) {
+        let existed = layouts.store().layouts.contains_key(key);
+        layouts.update(key, |prefs| {
+            if !existed {
+                prefs.detail_level = fallback_detail;
+                prefs.show_isolated = fallback_iso;
+                prefs.cluster_colors = fallback_cluster;
+            }
+            mutate(prefs);
+        });
+    }
+
+    pub(super) fn commit_card_drag_positions(
+        pre_focus_positions: &mut HashMap<String, [f32; 2]>,
+        saved_positions: &mut HashMap<String, [f32; 2]>,
+        table_id: &str,
+        new_pos: [f32; 2],
+    ) {
+        pre_focus_positions.insert(table_id.to_string(), new_pos);
+        for (id, pos) in pre_focus_positions.iter() {
+            saved_positions.entry(id.clone()).or_insert(*pos);
+        }
+        saved_positions.insert(table_id.to_string(), new_pos);
+    }
+
+    pub(super) fn should_schedule_next_frame(
+        has_cards: bool,
+        auto_fit: bool,
+        has_pending_pan: bool,
+        viewport: (f32, f32),
+    ) -> bool {
+        has_cards
+            && (auto_fit || has_pending_pan)
+            && (viewport.0 <= 0.0 || viewport.1 <= 0.0)
+    }
+
+    pub(super) fn effective_pan_viewport(
+        viewport: (f32, f32),
+        inspector_opening: bool,
+    ) -> (f32, f32) {
+        if inspector_opening && viewport.0 > 0.0 {
+            ((viewport.0 - INSPECTOR_W).max(1.0), viewport.1)
+        } else {
+            viewport
+        }
+    }
+
+    pub(super) fn compute_center_scroll_offset(
+        card: &CardRect,
+        view_origin: (f32, f32),
+        zoom: f32,
+        viewport: (f32, f32),
+    ) -> (f32, f32) {
+        let cx_content = (card.center_x() - view_origin.0) * zoom;
+        let cy_content = (card.center_y() - view_origin.1) * zoom;
+        (
+            -(cx_content - viewport.0 * 0.5),
+            -(cy_content - viewport.1 * 0.5),
+        )
+    }
+
+    pub(super) fn should_show_schema_dropdown(
+        available_schemas: &[String],
+        schema_filter: Option<&str>,
+    ) -> bool {
+        !available_schemas.is_empty()
+            && (available_schemas.len() > 1
+                || schema_filter.is_some_and(|sf| sf != available_schemas[0].as_str()))
+    }
+
+    pub(super) fn schema_badge_label(
+        database: &str,
+        available_schemas: &[String],
+        schema_filter: Option<&str>,
+    ) -> String {
+        let active = schema_filter.or_else(|| match available_schemas {
+            [only] => Some(only.as_str()),
+            _ => None,
+        });
+        match active {
+            Some(schema) if schema != database => format!("{database} · {schema}"),
+            _ => database.to_string(),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use manta_app::er::layout::{ZOOM_MAX, ZOOM_MIN};
+    use std::collections::HashMap;
+
+    use manta_app::er::layout::{
+        CardRect, LayoutMetrics, ZOOM_MAX, ZOOM_MIN, compute_layout, focus_subgraph,
+        merge_saved_positions,
+    };
     use manta_app::er::model::{
-        Cardinality, build_er_graph, collect_available_schemas, resolve_schema_filter,
+        Cardinality, DetailLevel, build_er_graph, collect_available_schemas, resolve_schema_filter,
     };
     use manta_app::ui::components::composite;
     use manta_app::ui::tokens::{DARK, ER_CLUSTER_SWATCHES, LIGHT, contrast, highlight_swatch_rgb};
@@ -3063,9 +3210,11 @@ mod tests {
     use manta_core::driver::{ColumnInfo, ForeignKeyInfo, ObjectSchema};
 
     use super::helpers::{
-        atomic_write_bytes, compute_search_matches, fk_badge_colors, focus_pill_colors,
-        is_warning_fk_action, pk_badge_colors, relation_summary_phrase, screen_to_world,
-        selected_rel_row_bg, step_er_zoom, suggested_export_name, warning_chip_colors,
+        atomic_write_bytes, commit_card_drag_positions, compute_center_scroll_offset,
+        compute_search_matches, effective_pan_viewport, fk_badge_colors, focus_pill_colors,
+        is_warning_fk_action, pk_badge_colors, relation_summary_phrase, schema_badge_label,
+        screen_to_world, selected_rel_row_bg, should_schedule_next_frame,
+        should_show_schema_dropdown, step_er_zoom, suggested_export_name, warning_chip_colors,
     };
 
     fn tbl(name: &str, schema: Option<&str>) -> ObjectSchema {
@@ -3268,5 +3417,203 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn tbl_with_fk(name: &str, fk_target: Option<&str>) -> ObjectSchema {
+        let mut columns = vec![
+            ColumnInfo {
+                name: "id".into(),
+                data_type: "int4".into(),
+                nullable: false,
+                is_primary_key: true,
+                default_value: None,
+                is_auto_generated: false,
+                origin: None,
+                is_generated: false,
+                on_update_expr: None,
+                enum_values: Vec::new(),
+            },
+            ColumnInfo {
+                name: "label".into(),
+                data_type: "text".into(),
+                nullable: false,
+                is_primary_key: false,
+                default_value: None,
+                is_auto_generated: false,
+                origin: None,
+                is_generated: false,
+                on_update_expr: None,
+                enum_values: Vec::new(),
+            },
+        ];
+        let mut foreign_keys = Vec::new();
+        if let Some(target) = fk_target {
+            columns.push(ColumnInfo {
+                name: format!("{target}_id"),
+                data_type: "int4".into(),
+                nullable: false,
+                is_primary_key: false,
+                default_value: None,
+                is_auto_generated: false,
+                origin: None,
+                is_generated: false,
+                on_update_expr: None,
+                enum_values: Vec::new(),
+            });
+            foreign_keys.push(ForeignKeyInfo {
+                name: None,
+                columns: vec![format!("{target}_id")],
+                referenced_table: target.into(),
+                referenced_columns: vec!["id".into()],
+                referenced_database: None,
+                on_delete: None,
+                on_update: None,
+            });
+        }
+        ObjectSchema {
+            name: name.into(),
+            schema: Some("public".into()),
+            kind: "table".into(),
+            columns,
+            indexes: Vec::new(),
+            foreign_keys,
+        }
+    }
+
+    #[test]
+    fn dragging_one_card_preserves_sugiyama_positions_across_detail_focus_and_refresh() {
+        let objs = vec![
+            tbl_with_fk("users", None),
+            tbl_with_fk("orders", Some("users")),
+            tbl_with_fk("order_items", Some("orders")),
+            tbl_with_fk("shipments", Some("order_items")),
+        ];
+        let graph = build_er_graph(EngineKind::Postgres, "app", &objs, Some("public"));
+        let metrics = LayoutMetrics::monospace_estimate();
+
+        // 1. Initial auto-layout with empty saved positions.
+        let mut saved: HashMap<String, [f32; 2]> = HashMap::new();
+        let initial_auto = compute_layout(&graph, DetailLevel::AllColumns, true, &metrics);
+        let initial_merged = merge_saved_positions(initial_auto, &saved);
+        let orig_positions: HashMap<String, [f32; 2]> = initial_merged
+            .cards
+            .iter()
+            .map(|(id, c)| (id.clone(), [c.x, c.y]))
+            .collect();
+        assert_eq!(orig_positions.len(), 4);
+
+        // 2. Enter Focus on `public.orders` (hides `public.shipments`), keeping pre-focus positions.
+        let mut pre_focus_positions = orig_positions.clone();
+        let keep = focus_subgraph(&graph, "public.orders");
+        assert!(!keep.contains("public.shipments"));
+
+        // 3. Drag the single card `public.orders` while Focus is active.
+        let dragged_pos = [777.0_f32, 333.0_f32];
+        commit_card_drag_positions(
+            &mut pre_focus_positions,
+            &mut saved,
+            "public.orders",
+            dragged_pos,
+        );
+
+        // 4. Rebuild with DetailLevel::KeysOnly (with Focus exited):
+        //    untouched 3 tables keep exact original Sugiyama coords, dragged table keeps dragged coord.
+        let keys_auto = compute_layout(&graph, DetailLevel::KeysOnly, true, &metrics);
+        let keys_merged = merge_saved_positions(keys_auto, &saved);
+        assert_eq!(keys_merged.cards.len(), 4);
+        for untouched in ["public.users", "public.order_items", "public.shipments"] {
+            let card = keys_merged.card(untouched).unwrap();
+            assert_eq!(
+                [card.x, card.y],
+                orig_positions[untouched],
+                "{untouched} drifted after KeysOnly rebuild"
+            );
+        }
+        let dragged_card = keys_merged.card("public.orders").unwrap();
+        assert_eq!([dragged_card.x, dragged_card.y], dragged_pos);
+
+        // 5. Refresh adding a 5th table (`payments` -> `orders`):
+        //    existing 4 keep their exact positions and only `payments` is placed to the right.
+        let mut objs_refresh = objs;
+        objs_refresh.push(tbl_with_fk("payments", Some("orders")));
+        let graph2 = build_er_graph(EngineKind::Postgres, "app", &objs_refresh, Some("public"));
+        let auto2 = compute_layout(&graph2, DetailLevel::AllColumns, true, &metrics);
+        let refreshed = merge_saved_positions(auto2, &saved);
+        assert_eq!(refreshed.cards.len(), 5);
+        for untouched in ["public.users", "public.order_items", "public.shipments"] {
+            let card = refreshed.card(untouched).unwrap();
+            assert_eq!([card.x, card.y], orig_positions[untouched]);
+        }
+        let orders2 = refreshed.card("public.orders").unwrap();
+        assert_eq!([orders2.x, orders2.y], dragged_pos);
+        let payments = refreshed.card("public.payments").unwrap();
+        assert!(payments.x > orders2.right());
+    }
+
+    #[test]
+    fn never_schedules_next_frame_when_canvas_has_no_cards() {
+        assert!(!should_schedule_next_frame(false, true, false, (0.0, 0.0)));
+        assert!(!should_schedule_next_frame(false, false, true, (0.0, 0.0)));
+        assert!(!should_schedule_next_frame(false, true, true, (0.0, 0.0)));
+
+        assert!(should_schedule_next_frame(true, true, false, (0.0, 0.0)));
+        assert!(should_schedule_next_frame(true, false, true, (0.0, 0.0)));
+        assert!(!should_schedule_next_frame(true, false, false, (0.0, 0.0)));
+        assert!(!should_schedule_next_frame(true, true, true, (900.0, 600.0)));
+    }
+
+    #[test]
+    fn search_pan_accounts_for_newly_opened_inspector_width() {
+        let card = CardRect {
+            table_id: "public.orders".into(),
+            x: 400.0,
+            y: 200.0,
+            w: 200.0,
+            h: 120.0,
+        };
+        let pre_inspector_vp = (1000.0, 700.0);
+
+        let adjusted = effective_pan_viewport(pre_inspector_vp, true);
+        assert_eq!(adjusted, (1000.0 - super::INSPECTOR_W, 700.0));
+
+        let (ox, oy) = compute_center_scroll_offset(&card, (0.0, 0.0), 1.0, adjusted);
+        // Card center is (500, 260); post-inspector canvas center is (370, 350) -> offset (-130, 90).
+        assert!((ox - (-130.0)).abs() < 1e-4, "expected ox=-130, got {ox}");
+        assert!((oy - 90.0).abs() < 1e-4, "expected oy=90, got {oy}");
+
+        // Already-open inspector leaves viewport untouched and avoids negative widths on narrow panes.
+        assert_eq!(effective_pan_viewport((740.0, 700.0), false), (740.0, 700.0));
+        assert_eq!(effective_pan_viewport((200.0, 700.0), true), (1.0, 700.0));
+        assert_eq!(effective_pan_viewport((0.0, 0.0), true), (0.0, 0.0));
+    }
+
+    #[test]
+    fn schema_control_handles_single_and_view_only_schemas() {
+        // Postgres: 1 table-bearing schema (`public`), user opened view-only schema (`reporting`).
+        let pg_single = vec!["public".to_string()];
+        assert!(should_show_schema_dropdown(&pg_single, Some("reporting")));
+        assert!(!should_show_schema_dropdown(&pg_single, Some("public")));
+
+        // Postgres: multi-schema always shows dropdown.
+        let pg_multi = vec!["audit".to_string(), "public".to_string()];
+        assert!(should_show_schema_dropdown(&pg_multi, Some("public")));
+
+        // Postgres: 0 table-bearing schemas with active view-only schema (`reporting`).
+        let empty: Vec<String> = Vec::new();
+        assert!(!should_show_schema_dropdown(&empty, Some("reporting")));
+        assert_eq!(
+            schema_badge_label("app", &empty, Some("reporting")),
+            "app · reporting"
+        );
+        assert_eq!(
+            schema_badge_label("app", &pg_single, Some("public")),
+            "app · public"
+        );
+
+        // SQLite / single-schema default (`schema_filter == None`) stays non-interactive badge.
+        let sqlite = vec!["main".to_string()];
+        assert!(!should_show_schema_dropdown(&sqlite, None));
+        assert_eq!(schema_badge_label("main", &sqlite, None), "main");
+        assert_eq!(schema_badge_label("local.db", &sqlite, None), "local.db · main");
     }
 }

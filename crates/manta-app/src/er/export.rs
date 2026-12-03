@@ -143,12 +143,76 @@ impl SvgColors {
             text: hex(p.text),
             muted: hex(p.muted),
             edge: hex(composite(p.muted, 0.78, p.bg)),
-            pk_bg: hex(composite(p.accent, 0.20, p.panel)),
-            pk_fg: hex(p.accent),
-            fk_bg: hex(composite(p.muted, 0.18, p.panel)),
+            pk_bg: hex(p.accent_fill),
+            pk_fg: hex(p.on_accent),
+            fk_bg: hex(p.selected),
             fk_fg: hex(p.muted),
         }
     }
+}
+
+const SVG_COL_TEXT_GAP: f32 = 8.0;
+
+fn estimate_svg_char_width(ch: char, font_size: f32, is_mono: bool) -> f32 {
+    if is_mono {
+        let factor = if ch.is_ascii() { 0.62 } else { 0.85 };
+        return font_size * factor;
+    }
+    let factor = match ch {
+        'i' | 'l' | 'j' | 't' | 'f' | 'r' | '.' | ',' | ':' | ';' | '|' | '!' | '\'' | ' ' => {
+            0.36
+        }
+        'm' | 'w' | 'M' | 'W' | 'Q' | 'G' | 'O' | '@' | '%' | '&' => 0.90,
+        _ if ch.is_ascii_uppercase() => 0.74,
+        _ if ch.is_ascii() => 0.58,
+        _ => 0.85,
+    };
+    font_size * factor
+}
+
+fn estimate_svg_text_width(text: &str, font_size: f32, is_mono: bool) -> f32 {
+    text.chars()
+        .map(|ch| estimate_svg_char_width(ch, font_size, is_mono))
+        .sum()
+}
+
+fn truncate_svg_text(text: &str, max_width: f32, font_size: f32, is_mono: bool) -> (String, f32) {
+    if text.is_empty() || max_width <= 0.0 {
+        return (String::new(), 0.0);
+    }
+    let full_w = estimate_svg_text_width(text, font_size, is_mono);
+    if full_w <= max_width {
+        return (text.to_string(), full_w);
+    }
+    let ellipsis = '…';
+    let ellipsis_w = estimate_svg_char_width(ellipsis, font_size, is_mono);
+    if ellipsis_w > max_width {
+        return (String::new(), 0.0);
+    }
+    let mut out = String::new();
+    let mut acc = 0.0_f32;
+    for ch in text.chars() {
+        let cw = estimate_svg_char_width(ch, font_size, is_mono);
+        if acc + cw + ellipsis_w > max_width {
+            break;
+        }
+        out.push(ch);
+        acc += cw;
+    }
+    out.push(ellipsis);
+    (out, acc + ellipsis_w)
+}
+
+fn row_text_budgets(card_w: f32, col_x: f32, right_x: f32) -> (f32, f32, f32) {
+    let avail_w = (right_x - col_x).max(0.0);
+    if avail_w <= SVG_COL_TEXT_GAP {
+        return (avail_w, 0.0, 0.0);
+    }
+    let min_name_w = 48.0_f32.min((avail_w - SVG_COL_TEXT_GAP) * 0.45);
+    let avail_for_type = (avail_w - SVG_COL_TEXT_GAP - min_name_w).max(0.0);
+    let max_type_w = (card_w * 0.42).min(avail_for_type);
+    let max_name_w = (avail_w - SVG_COL_TEXT_GAP - max_type_w).max(0.0);
+    (max_name_w, max_type_w, SVG_COL_TEXT_GAP)
 }
 
 fn append_edge_svg(out: &mut String, edge: &RoutedEdge, colors: &SvgColors) {
@@ -258,13 +322,14 @@ fn append_card_svg(
         card.y + HEADER_H,
         colors.border
     );
+    let (header_name, _) = truncate_svg_text(&table.name, (card.w - 20.0).max(0.0), 12.0, false);
     let _ = writeln!(
         out,
         r#"      <text x="{:.1}" y="{:.1}" font-family="Inter, sans-serif" font-size="12" font-weight="600" fill="{}">{}</text>"#,
         card.x + 10.0,
         card.y + HEADER_H * 0.5 + 4.0,
         colors.text,
-        xml_escape(&table.name)
+        xml_escape(&header_name)
     );
 
     let visible = table.visible_columns(opts.detail_level);
@@ -289,25 +354,41 @@ fn append_card_svg(
             col_x += 2.0;
         }
 
+        let right_x = card.right() - 10.0;
+        let (_max_name_w, max_type_w, gap) = row_text_budgets(card.w, col_x, right_x);
+        let (type_text, type_w) = truncate_svg_text(&col.data_type, max_type_w, 10.5, true);
+        let name_budget = if type_text.is_empty() {
+            (right_x - col_x).max(0.0)
+        } else {
+            (right_x - col_x - gap - type_w).max(0.0)
+        };
+        let (name_text, _) = truncate_svg_text(&col.name, name_budget, 11.5, false);
+
         let text_y = row_y + ROW_H * 0.5 + 4.0;
-        let _ = writeln!(
-            out,
-            r#"      <text x="{col_x:.1}" y="{text_y:.1}" font-family="Inter, sans-serif" font-size="11.5" fill="{}">{}</text>"#,
-            colors.text,
-            xml_escape(&col.name)
-        );
-        let _ = writeln!(
-            out,
-            r#"      <text x="{:.1}" y="{text_y:.1}" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="10.5" fill="{}">{}</text>"#,
-            card.right() - 10.0,
-            colors.muted,
-            xml_escape(&col.data_type)
-        );
+        if !name_text.is_empty() {
+            let _ = writeln!(
+                out,
+                r#"      <text x="{col_x:.1}" y="{text_y:.1}" font-family="Inter, sans-serif" font-size="11.5" fill="{}">{}</text>"#,
+                colors.text,
+                xml_escape(&name_text)
+            );
+        }
+        if !type_text.is_empty() {
+            let _ = writeln!(
+                out,
+                r#"      <text x="{right_x:.1}" y="{text_y:.1}" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="10.5" fill="{}">{}</text>"#,
+                colors.muted,
+                xml_escape(&type_text)
+            );
+        }
     }
 
     let hidden = table.columns.len().saturating_sub(visible.len());
     if opts.detail_level == DetailLevel::KeysOnly && hidden > 0 {
         let footer_y = card.y + HEADER_H + visible.len() as f32 * ROW_H;
+        let footer_raw = format!("+{hidden} more columns");
+        let (footer_text, _) =
+            truncate_svg_text(&footer_raw, (card.w - 20.0).max(0.0), 10.0, false);
         let _ = writeln!(
             out,
             r#"      <line x1="{:.1}" y1="{footer_y:.1}" x2="{:.1}" y2="{footer_y:.1}" stroke="{}" stroke-width="1"/>"#,
@@ -317,10 +398,11 @@ fn append_card_svg(
         );
         let _ = writeln!(
             out,
-            r#"      <text x="{:.1}" y="{:.1}" font-family="Inter, sans-serif" font-size="10" fill="{}">+{hidden} more columns</text>"#,
+            r#"      <text x="{:.1}" y="{:.1}" font-family="Inter, sans-serif" font-size="10" fill="{}">{}</text>"#,
             card.x + 10.0,
             footer_y + FOOTER_H * 0.5 + 3.5,
-            colors.muted
+            colors.muted,
+            xml_escape(&footer_text)
         );
     }
 
@@ -888,5 +970,114 @@ mod tests {
             !focused.contains("label"),
             "KeysOnly should omit non-key column"
         );
+    }
+
+    fn parse_hex_color(s: &str) -> u32 {
+        let hex = s.strip_prefix('#').expect("expected #rrggbb hex color");
+        u32::from_str_radix(hex, 16).expect("valid 24-bit hex color")
+    }
+
+    #[test]
+    fn svg_colors_meet_wcag_aa_contrast_in_dark_and_light() {
+        use crate::ui::tokens::contrast;
+
+        for (theme_name, p) in [("dark", DARK), ("light", LIGHT)] {
+            let colors = SvgColors::from_palette(&p);
+            let pk_fg = parse_hex_color(&colors.pk_fg);
+            let pk_bg = parse_hex_color(&colors.pk_bg);
+            let fk_fg = parse_hex_color(&colors.fk_fg);
+            let fk_bg = parse_hex_color(&colors.fk_bg);
+            let text = parse_hex_color(&colors.text);
+            let muted = parse_hex_color(&colors.muted);
+            let panel = parse_hex_color(&colors.panel);
+            let zebra = parse_hex_color(&colors.zebra);
+
+            assert_eq!(pk_bg, p.accent_fill, "{theme_name} pk_bg mismatch");
+            assert_eq!(pk_fg, p.on_accent, "{theme_name} pk_fg mismatch");
+            assert_eq!(fk_bg, p.selected, "{theme_name} fk_bg mismatch");
+            assert_eq!(fk_fg, p.muted, "{theme_name} fk_fg mismatch");
+
+            for (label, fg, bg) in [
+                ("pk_badge", pk_fg, pk_bg),
+                ("fk_badge", fk_fg, fk_bg),
+                ("col_name_panel", text, panel),
+                ("col_name_zebra", text, zebra),
+                ("col_type_panel", muted, panel),
+                ("col_type_zebra", muted, zebra),
+                ("header_text", p.text, p.thead),
+            ] {
+                let ratio = contrast(fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{theme_name} {label}: #{fg:06x} on #{bg:06x} contrast {ratio:.2} < 4.5"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn svg_truncates_long_types_and_names_without_overlap() {
+        let long_enum = "enum('pending','processing','shipped','delivered','cancelled','refunded','chargeback','disputed','archived','expired_hold')";
+        assert!(long_enum.len() >= 115);
+
+        let long_col_name = "customer_fulfillment_status_transition_state_code";
+        let long_table_name = "enterprise_order_fulfillment_audit_history_records_archive";
+
+        let orders = tbl(
+            long_table_name,
+            vec![
+                col("id", "int4", false, true),
+                col(long_col_name, long_enum, false, false),
+            ],
+            vec![],
+            vec![],
+        );
+
+        let graph = build_er_graph(EngineKind::MySql, "shop", &[orders], None);
+        let layout = compute_layout(
+            &graph,
+            DetailLevel::AllColumns,
+            true,
+            &LayoutMetrics::monospace_estimate(),
+        );
+        let edges = route_edges(&graph, &layout, DetailLevel::AllColumns);
+        let svg = render_svg(&graph, &layout, &edges, &DARK, &ErExportOptions::default());
+
+        assert!(
+            !svg.contains(long_enum),
+            "full 120-char enum should be truncated in SVG:\n{svg}"
+        );
+        assert!(
+            !svg.contains(long_col_name),
+            "overlong column name should be truncated in SVG:\n{svg}"
+        );
+        assert!(
+            !svg.contains(long_table_name),
+            "overlong table name should be truncated in SVG:\n{svg}"
+        );
+        assert!(svg.contains('…'), "expected ellipsis truncation in SVG:\n{svg}");
+
+        let card = layout.cards.values().next().unwrap();
+        let col_x = card.x + 10.0;
+        let right_x = card.right() - 10.0;
+        let (_max_name_w, max_type_w, gap) = row_text_budgets(card.w, col_x, right_x);
+        let (trunc_type, type_w) = truncate_svg_text(long_enum, max_type_w, 10.5, true);
+        let name_budget = (right_x - col_x - gap - type_w).max(0.0);
+        let (trunc_name, name_w) = truncate_svg_text(long_col_name, name_budget, 11.5, false);
+
+        assert!(trunc_type.ends_with('…'));
+        assert!(trunc_name.ends_with('…'));
+        assert!(name_w > 40.0, "column name crushed to {name_w}px");
+        assert!(
+            col_x + name_w + gap <= right_x - type_w + 0.01,
+            "name ({}..{}) collides with type ({}..{})",
+            col_x,
+            col_x + name_w,
+            right_x - type_w,
+            right_x
+        );
+
+        let png = render_png(&svg).expect("PNG rasterization with truncated labels failed");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 }
