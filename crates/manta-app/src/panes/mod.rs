@@ -18,6 +18,7 @@ use gpui_kit::*;
 use manta_app::agent::{
     AgentLaunchRequest, launch_agent, manta_cli_present, numbered_agent_labels,
 };
+use manta_app::compare::EndpointSpec;
 use manta_app::connection_edit::{
     ApplyStep, ConnectionChange, DELETED_NOTE, DeleteImpact, DeleteOutcome, apply_steps,
     classify_change, delete_outcome,
@@ -54,15 +55,15 @@ use manta_app::ui::chrome::env_label;
 use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, PaletteTarget};
 use manta_app::ui::prefs::{ThemePref, UiPrefs};
 use manta_app::ui::shortcuts::{
-    self, CloseOverlay, ExportData, ImportFile, NewQuery, OpenApprovals, OpenErDiagram,
-    OpenPalette, OpenTable, ToggleConnections, ToggleWorktree,
+    self, CloseOverlay, ExportData, ImportFile, NewQuery, OpenApprovals, OpenCompareSync,
+    OpenErDiagram, OpenPalette, OpenTable, ToggleConnections, ToggleWorktree,
 };
 use manta_app::ui::theme_runtime::{
     ActiveTheme, current_ui_prefs, palette, save_ui_prefs, set_theme_pref,
 };
 use manta_core::agent::{AgentKind, AgentLaunchSpec};
 use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalState};
-use manta_core::connection::{AccessMode, ConnectionConfig, WorktreeKey};
+use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{DriverProvider as _, ObjectSchema};
 use manta_core::ipc::UiEvent;
 use manta_terminal::pty::PtySession;
@@ -80,6 +81,7 @@ use crate::views::backup_restore_dialog::{
     BackupDialogServices, BackupRestoreDialog, BackupRestoreEvent, BackupRestoreTab,
 };
 use crate::views::command_palette::{self, PaletteState};
+use crate::views::compare_sync::{CompareSyncEvent, CompareSyncView};
 use crate::views::confirm_dialog::{self, CloseExportConfirm, DeleteConfirm, TableOpConfirm};
 use crate::views::connection_form::{ConnectionFormView, FormEvent, FormServices};
 use crate::views::connection_import_dialog::{
@@ -199,6 +201,10 @@ pub struct Shell {
     new_tables: HashMap<(WorktreeKey, TabId), (Entity<StructureEditor>, Subscription)>,
     /// Views of ER Diagram tabs (`TabKind::ErDiagram`), with their `ErDiagramEvent` subscription.
     er_diagrams: HashMap<(WorktreeKey, TabId), (Entity<ErDiagramView>, Subscription)>,
+    /// Views of Compare & Sync tabs (`TabKind::CompareSync`), with their `CompareSyncEvent` subscription.
+    compare_syncs: HashMap<(WorktreeKey, TabId), (Entity<CompareSyncView>, Subscription)>,
+    /// Pre-filled source endpoint for a newly opened Compare & Sync tab until its view exists.
+    pending_compare_source: HashMap<(WorktreeKey, TabId), EndpointSpec>,
     /// Views of Query tabs, with subscriptions for drafts, links, opens, and FK jumps.
     queries: HashMap<(WorktreeKey, TabId), (Entity<QueryView>, [Subscription; 4])>,
     /// What a Query tab opened from the History drawer starts with, until its view exists.
@@ -368,6 +374,8 @@ impl Shell {
             import_modal: None,
             new_tables: HashMap::new(),
             er_diagrams: HashMap::new(),
+            compare_syncs: HashMap::new(),
+            pending_compare_source: HashMap::new(),
             queries: HashMap::new(),
             pending_starts: HashMap::new(),
             library,
@@ -694,6 +702,7 @@ impl Shell {
             shell.connections = result.into();
             shell.sync_history_names(cx);
             shell.sync_mcp_workspace_connections(cx);
+            shell.sync_compare_connections(cx);
         });
     }
 
@@ -904,6 +913,18 @@ impl Shell {
                 let objects = objects.clone();
                 view.update(cx, |view, cx| view.set_schema_objects(objects, cx));
             }
+        }
+    }
+
+    /// Pushes the latest saved connections list to every open `CompareSyncView`.
+    fn sync_compare_connections(&mut self, cx: &mut App) {
+        let connections = match &self.connections {
+            Loadable::Ready(list) => list.clone(),
+            _ => return,
+        };
+        for (view, _) in self.compare_syncs.values() {
+            let connections = connections.clone();
+            view.update(cx, |view, cx| view.set_connections(connections, cx));
         }
     }
 
@@ -1523,6 +1544,158 @@ impl Shell {
         self.open_er_diagram_in_active(window, cx);
     }
 
+    fn compare_endpoint_for(
+        key: &WorktreeKey,
+        conn: &ConnectionConfig,
+        schema: Option<String>,
+    ) -> EndpointSpec {
+        EndpointSpec {
+            connection_id: conn.id.clone(),
+            connection_name: conn.name.clone(),
+            engine: conn.engine,
+            env_tag: conn.env_tag,
+            access_mode: conn.access_mode,
+            database: key.database.clone(),
+            schema: (conn.engine == EngineKind::Postgres)
+                .then(|| schema.unwrap_or_else(|| "public".to_string())),
+        }
+    }
+
+    /// Creates the views of the active worktree's `CompareSync` tabs that have none yet.
+    fn ensure_compare_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.state.active_worktree_key().cloned() else {
+            return;
+        };
+        let (Some(conn), Some(worktree)) = (
+            self.connection(&key.connection_id).cloned(),
+            self.state.worktree(&key),
+        ) else {
+            return;
+        };
+        let missing: Vec<TabId> = worktree
+            .tabs
+            .iter()
+            .filter_map(|t| match t.kind {
+                TabKind::CompareSync => Some(t.id),
+                _ => None,
+            })
+            .filter(|id| !self.compare_syncs.contains_key(&(key.clone(), *id)))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let connections = match &self.connections {
+            Loadable::Ready(list) => list.clone(),
+            _ => Vec::new(),
+        };
+        for id in missing {
+            let initial_source = self
+                .pending_compare_source
+                .remove(&(key.clone(), id))
+                .or_else(|| Some(Self::compare_endpoint_for(&key, &conn, None)));
+            let view = cx.new(|cx| {
+                CompareSyncView::new(
+                    connections.clone(),
+                    initial_source,
+                    self.services.manager.clone(),
+                    self.services.runtime.clone(),
+                    window,
+                    cx,
+                )
+            });
+            let sub = cx.subscribe_in(
+                &view,
+                window,
+                move |this, _, event: &CompareSyncEvent, _, cx| match event {
+                    CompareSyncEvent::OpenInQuery { target_key, sql } => {
+                        this.open_compare_query(target_key.clone(), sql.clone(), cx);
+                    }
+                    CompareSyncEvent::TargetMutated(target_key) => {
+                        this.handle_compare_target_mutated(target_key.clone(), cx);
+                    }
+                },
+            );
+            self.compare_syncs.insert((key.clone(), id), (view, sub));
+        }
+    }
+
+    /// Opens or focuses the Compare & Sync tab for `key`, pre-filling Source with `key`
+    /// (and optional PostgreSQL `initial_schema`).
+    pub(crate) fn open_compare_sync(
+        &mut self,
+        key: WorktreeKey,
+        initial_schema: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conn) = self.connection(&key.connection_id).cloned() else {
+            return;
+        };
+        if self.state.active_worktree_key() != Some(&key) {
+            self.collapsed.remove(&key);
+            self.state.select_worktree(key.clone());
+        }
+        if !matches!(
+            self.objects.get(&key),
+            Some(Loadable::Loading | Loadable::Ready(_))
+        ) {
+            self.load_objects(key.clone(), cx);
+        }
+        let tab_id = self.state.worktree_mut(&key).open_compare_sync();
+        if !self.compare_syncs.contains_key(&(key.clone(), tab_id)) {
+            let spec = Self::compare_endpoint_for(&key, &conn, initial_schema);
+            self.pending_compare_source
+                .insert((key.clone(), tab_id), spec);
+        }
+        if self.state.active_worktree_key() == Some(&key) {
+            self.ensure_compare_views(window, cx);
+        }
+        if let Some((view, _)) = self.compare_syncs.get(&(key, tab_id)) {
+            view.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Opens or focuses the Compare & Sync tab for the active database.
+    fn open_compare_sync_in_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(key) = self.state.active_worktree_key().cloned() {
+            self.open_compare_sync(key, None, window, cx);
+        }
+    }
+
+    fn on_open_compare_sync(
+        &mut self,
+        _: &OpenCompareSync,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_compare_sync_in_active(window, cx);
+    }
+
+    fn open_compare_query(
+        &mut self,
+        target_key: WorktreeKey,
+        sql: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_worktree(target_key.clone(), cx);
+        self.open_query_with(&target_key, sql, None, cx);
+    }
+
+    fn handle_compare_target_mutated(
+        &mut self,
+        target_key: WorktreeKey,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_objects(target_key.clone(), cx);
+        for ((k, _), (view, _)) in &self.tables {
+            if k == &target_key {
+                view.update(cx, |tv, cx| tv.refresh_after_external_schema_change(cx));
+            }
+        }
+        cx.notify();
+    }
+
     /// Creates the views of the active worktree's Query tabs that have none yet, seeded with
     /// the tab's draft. Every edit is written back as the draft.
     fn ensure_query_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1844,6 +2017,8 @@ impl Shell {
         self.tables.remove(&(key.clone(), tab));
         self.new_tables.remove(&(key.clone(), tab));
         self.er_diagrams.remove(&(key.clone(), tab));
+        self.compare_syncs.remove(&(key.clone(), tab));
+        self.pending_compare_source.remove(&(key.clone(), tab));
         self.queries.remove(&(key.clone(), tab));
         self.results.remove(&(key.clone(), tab));
         if let Some(session_id) = self.state.worktree_mut(key).close_tab(tab)
@@ -1873,6 +2048,8 @@ impl Shell {
             agent.terminal.focus_handle(cx).focus(window, cx);
         } else if let Some((er, _)) = self.er_diagrams.get(&(key.clone(), tab)) {
             er.focus_handle(cx).focus(window, cx);
+        } else if let Some((cs, _)) = self.compare_syncs.get(&(key.clone(), tab)) {
+            cs.focus_handle(cx).focus(window, cx);
         }
         cx.notify();
     }
@@ -2100,7 +2277,7 @@ impl Shell {
                 }
             }
             AppAction::OpenErDiagram => self.open_er_diagram_in_active(window, cx),
-            AppAction::OpenCompareSync => {}
+            AppAction::OpenCompareSync => self.open_compare_sync_in_active(window, cx),
         }
         cx.notify();
     }
@@ -2145,6 +2322,11 @@ impl Shell {
                 "View ER Diagram",
                 active_location.clone(),
                 AppAction::OpenErDiagram,
+            ));
+            items.push(action(
+                "Compare & Sync Databases…",
+                active_location.clone(),
+                AppAction::OpenCompareSync,
             ));
         }
         items.push(action("New Connection…", None, AppAction::NewConnection));
@@ -3270,6 +3452,10 @@ impl Shell {
         }
         self.er_diagrams
             .retain(|(key, _), _| key.connection_id != id);
+        self.compare_syncs
+            .retain(|(key, _), _| key.connection_id != id);
+        self.pending_compare_source
+            .retain(|(key, _), _| key.connection_id != id);
         self.state.forget_connection(id);
         self.drop_stale_cards();
         cx.notify();
@@ -3286,6 +3472,10 @@ impl Shell {
                     .retain(|key, _| key.connection_id != id);
                 self.schemas.retain(|key, _| key.connection_id != id);
                 self.er_diagrams
+                    .retain(|(key, _), _| key.connection_id != id);
+                self.compare_syncs
+                    .retain(|(key, _), _| key.connection_id != id);
+                self.pending_compare_source
                     .retain(|(key, _), _| key.connection_id != id);
                 self.library.update(cx, |library, cx| {
                     library.change(cx, |l| l.forget_connection(&id))
@@ -4303,6 +4493,7 @@ impl Render for Shell {
         self.ensure_table_views(window, cx);
         self.ensure_new_table_views(window, cx);
         self.ensure_er_views(window, cx);
+        self.ensure_compare_views(window, cx);
         self.ensure_query_views(window, cx);
         self.ensure_result_views(cx);
         self.ensure_cards(window, cx);
@@ -4360,6 +4551,7 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &NewQuery, _, cx| this.open_query(cx)))
             .on_action(cx.listener(Self::on_open_er_diagram))
+            .on_action(cx.listener(Self::on_open_compare_sync))
             .on_action(cx.listener(|this, _: &OpenApprovals, _, cx| this.toggle_approvals(cx)))
             .on_action(
                 cx.listener(|this, _: &ExportData, window, cx| this.export_active(window, cx)),

@@ -904,7 +904,10 @@ fn pane(
             Some((view, _)) => view.clone().into_any_element(),
             None => empty_state(p, "Loading…").into_any_element(),
         },
-        TabKind::CompareSync => div().child("Compare & Sync").into_any_element(),
+        TabKind::CompareSync => match shell.compare_syncs.get(&(key.clone(), id)) {
+            Some((view, _)) => view.clone().into_any_element(),
+            None => empty_state(p, "Loading…").into_any_element(),
+        },
     };
     let target = key.clone();
     // A press anywhere in an agent's pane (status strip, docked card body, border) that no

@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Option B 3-Pane IDE Diff view for Compare & Sync (Schema + Rows).
 //!
 //! Layout:
@@ -845,10 +844,6 @@ impl CompareSyncView {
 
     fn is_schema_cross_engine(&self) -> bool {
         self.session.is_schema_cross_engine()
-    }
-
-    fn current_sync_capability(&self) -> Option<SyncCapability> {
-        self.session.current_sync_capability()
     }
 
     fn apply_block(&self) -> Option<ApplyBlockReason> {

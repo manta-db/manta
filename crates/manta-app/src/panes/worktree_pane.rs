@@ -281,10 +281,12 @@ fn database_row(
         }))
         .context_menu(move |menu, _, _| {
             let weak_er = weak_shell.clone();
+            let weak_compare = weak_shell.clone();
             let weak_import = weak_shell.clone();
             let weak_backup = weak_shell.clone();
             let weak_restore = weak_shell.clone();
             let wk_er = import_key.clone();
+            let wk_compare = import_key.clone();
             let wk_import = import_key.clone();
             let wk_backup = import_key.clone();
             let wk_restore = import_key.clone();
@@ -296,6 +298,18 @@ fn database_row(
                             .update(cx, |this, cx| {
                                 this.focus.focus(window, cx);
                                 this.open_er_diagram(wk_er.clone(), None, window, cx);
+                            })
+                            .ok();
+                    }),
+            )
+            .item(
+                PopupMenuItem::new("Compare & Sync…")
+                    .icon(IconName::GitCompare)
+                    .on_click(move |_, window, cx| {
+                        weak_compare
+                            .update(cx, |this, cx| {
+                                this.focus.focus(window, cx);
+                                this.open_compare_sync(wk_compare.clone(), None, window, cx);
                             })
                             .ok();
                     }),
@@ -640,6 +654,9 @@ fn schema_group(
                         let weak_er = weak_er.clone();
                         let wk_er = wk_er.clone();
                         let sc_er = sc_er.clone();
+                        let weak_compare = weak_er.clone();
+                        let wk_compare = wk_er.clone();
+                        let sc_compare = sc_er.clone();
                         menu.item(
                             PopupMenuItem::new("View ER Diagram")
                                 .icon(IconName::Network)
@@ -650,6 +667,23 @@ fn schema_group(
                                             this.open_er_diagram(
                                                 wk_er.clone(),
                                                 Some(sc_er.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                        .ok();
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Compare & Sync…")
+                                .icon(IconName::GitCompare)
+                                .on_click(move |_, window, cx| {
+                                    weak_compare
+                                        .update(cx, |this, cx| {
+                                            this.focus.focus(window, cx);
+                                            this.open_compare_sync(
+                                                wk_compare.clone(),
+                                                Some(sc_compare.clone()),
                                                 window,
                                                 cx,
                                             );
