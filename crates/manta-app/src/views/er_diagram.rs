@@ -33,7 +33,9 @@ use manta_app::er::store::{ErLayoutHandle, ErLayoutPrefs, er_layout_key};
 use manta_app::er::{FOOTER_H, HEADER_H, ROW_H};
 use manta_app::explain::layout::{WheelDelta, is_click, wheel_zoom_steps};
 use manta_app::grid::object_ref;
-use manta_app::ui::components::{composite, ghost_button, icon_button, primary_button};
+use manta_app::ui::components::{
+    ACCESS_PILL_ALPHA, composite, ghost_button, icon_button, primary_button,
+};
 use manta_app::ui::shortcuts::{CloseOverlay, ER_DIAGRAM, RefreshErDiagram};
 use manta_app::ui::theme_runtime::{
     current_ui_prefs, mono_font, palette, save_ui_prefs, with_alpha,
@@ -965,15 +967,18 @@ impl ErDiagramView {
                 .schema_filter
                 .clone()
                 .unwrap_or_else(|| self.available_schemas[0].clone());
+            let tip = format!("Schema: {current}");
             let schemas = self.available_schemas.clone();
             let weak = cx.entity().downgrade();
-            return ghost_button(
+            let btn = ghost_button(
                 "er-schema-menu",
-                format!("Schema: {current}"),
+                current.clone(),
                 Some(IconName::ChevronDown),
             )
             .xsmall()
-            .flex_none()
+            .max_w_full()
+            .flex_shrink(1.)
+            .tooltip(tip)
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
                 for schema in &schemas {
                     let s = schema.clone();
@@ -989,17 +994,28 @@ impl ErDiagramView {
                     );
                 }
                 menu
-            })
-            .into_any_element();
+            });
+            return div()
+                .min_w(px(64.))
+                .max_w(px(136.))
+                .flex_shrink(1.)
+                .overflow_hidden()
+                .child(btn)
+                .into_any_element();
         }
 
         let label = match self.available_schemas.as_slice() {
             [only] if only != &self.database => format!("{} · {only}", self.database),
             _ => self.database.clone(),
         };
+        let tip = label.clone();
         div()
+            .id("er-db-badge")
+            .min_w(px(64.))
+            .max_w(px(136.))
+            .flex_shrink(1.)
+            .overflow_hidden()
             .flex()
-            .flex_none()
             .items_center()
             .gap_1()
             .px_2()
@@ -1010,8 +1026,9 @@ impl ErDiagramView {
             .border_color(rgb(p.border))
             .text_xs()
             .text_color(rgb(p.muted))
-            .child(Icon::new(IconName::Database).size(px(12.)))
-            .child(label)
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .child(Icon::new(IconName::Database).size(px(12.)).flex_none())
+            .child(div().min_w_0().truncate().child(label))
             .into_any_element()
     }
 
@@ -1024,6 +1041,7 @@ impl ErDiagramView {
         let can_focus =
             self.focus_anchor.is_some() || matches!(self.selected, Some(ErSelection::Table(_)));
         let focus_active = self.focus_anchor.is_some();
+        let (focus_fg, focus_bg, focus_border) = focus_pill_colors(p);
 
         let search_suffix = has_search.then(|| {
             let count_text = if self.search_matches.is_empty() {
@@ -1060,11 +1078,12 @@ impl ErDiagramView {
                 let active = self.detail_level == level;
                 div()
                     .id(id)
-                    .px_2()
+                    .px_1p5()
                     .py(px(2.))
                     .rounded(px(4.))
                     .cursor_pointer()
                     .text_xs()
+                    .whitespace_nowrap()
                     .when(active, |d| {
                         d.bg(rgb(p.selected))
                             .text_color(rgb(p.text))
@@ -1131,18 +1150,19 @@ impl ErDiagramView {
         div()
             .w_full()
             .h(px(TOOLBAR_H))
+            .overflow_hidden()
             .flex()
             .flex_none()
             .items_center()
-            .gap_1p5()
-            .px_2p5()
+            .gap_1()
+            .px_2()
             .bg(rgb(p.tabbar))
             .border_b_1()
             .border_color(rgb(p.border))
             .text_xs()
             .child(self.render_schema_control(p, cx))
             .child(
-                div().w(px(176.)).flex_none().child(
+                div().w(px(164.)).min_w(px(96.)).flex_shrink(1.).child(
                     Input::new(&self.search_input)
                         .xsmall()
                         .prefix(
@@ -1163,10 +1183,11 @@ impl ErDiagramView {
                         .flex_none()
                         .items_center()
                         .gap_1()
-                        .px_2()
-                        .py(px(3.))
+                        .px_1p5()
+                        .py(px(2.5))
                         .rounded(px(6.))
                         .border_1()
+                        .whitespace_nowrap()
                         .cursor_pointer()
                         .when(active, |b| {
                             b.bg(rgb(p.selected))
@@ -1192,14 +1213,15 @@ impl ErDiagramView {
                     .flex_none()
                     .items_center()
                     .gap_1()
-                    .px_2()
-                    .py(px(3.))
+                    .px_1p5()
+                    .py(px(2.5))
                     .rounded(px(6.))
                     .border_1()
+                    .whitespace_nowrap()
                     .when(focus_active, |d| {
-                        d.bg(rgb(composite(p.staged, p.staged_bg_alpha, p.panel)))
-                            .border_color(rgb(composite(p.staged, p.staged_border_alpha, p.border)))
-                            .text_color(rgb(p.staged_text))
+                        d.bg(rgb(focus_bg))
+                            .border_color(rgb(focus_border))
+                            .text_color(rgb(focus_fg))
                             .font_weight(FontWeight::SEMIBOLD)
                     })
                     .when(!focus_active && can_focus, |d| {
@@ -1236,9 +1258,10 @@ impl ErDiagramView {
             .when(has_no_fks, |d| {
                 d.child(
                     div()
-                        .min_w_0()
+                        .min_w(px(0.))
+                        .flex_shrink(3.)
                         .truncate()
-                        .px_2()
+                        .px_1p5()
                         .py(px(2.5))
                         .rounded(px(6.))
                         .bg(rgb(p.panel))
@@ -1249,7 +1272,7 @@ impl ErDiagramView {
                         .child("No foreign keys defined"),
                 )
             })
-            .child(div().flex_1())
+            .child(div().flex_1().min_w_0())
             .child(
                 icon_button(
                     "er-cluster-colors",
@@ -1661,10 +1684,12 @@ impl ErDiagramView {
             None => p.border,
         };
 
-        let pk_bg = rgb(composite(p.accent, 0.20, p.panel));
-        let pk_fg = rgb(p.accent);
-        let fk_bg = rgb(composite(p.muted, 0.18, p.panel));
-        let fk_fg = rgb(p.muted);
+        let (pk_fg_u32, pk_bg_u32) = pk_badge_colors(p);
+        let (fk_fg_u32, fk_bg_u32) = fk_badge_colors(p);
+        let pk_bg = rgb(pk_bg_u32);
+        let pk_fg = rgb(pk_fg_u32);
+        let fk_bg = rgb(fk_bg_u32);
+        let fk_fg = rgb(fk_fg_u32);
 
         let selected_rel = match &self.selected {
             Some(ErSelection::Relation(rid)) => self.graph.relation(rid),
@@ -1725,7 +1750,7 @@ impl ErDiagramView {
                         && rel.parent_columns.iter().any(|c| c == &col.name))
             });
             let row_bg = if is_rel_col {
-                Some(rgb(composite(p.accent, 0.14, p.panel)))
+                Some(rgb(selected_rel_row_bg(p)))
             } else if row_idx % 2 == 1 {
                 Some(rgb(p.zebra))
             } else {
@@ -2121,22 +2146,25 @@ impl ErDiagramView {
     ) -> Stateful<Div> {
         let in_view = self.layout.card(&target_id).is_some();
         let top = match badge_or_sublabel {
-            Ok((_, chip)) => div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_1()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(mono)
-                        .text_size(px(11.))
-                        .text_color(rgb(p.text))
-                        .child(expr),
-                )
-                .child(inspector_chip(chip, p.muted, p.selected)),
+            Ok((_, chip)) => {
+                let (chip_fg, chip_bg) = fk_badge_colors(p);
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono)
+                            .text_size(px(11.))
+                            .text_color(rgb(p.text))
+                            .child(expr),
+                    )
+                    .child(inspector_chip(chip, chip_fg, chip_bg))
+            }
             Err(sub) => div()
                 .flex()
                 .flex_col()
@@ -2529,13 +2557,13 @@ impl ErDiagramView {
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
-                                    .child(inspector_chip(
-                                        card_ratio,
-                                        p.accent,
-                                        composite(p.accent, 0.16, p.panel),
-                                    ))
+                                    .child({
+                                        let (fg, bg) = pk_badge_colors(p);
+                                        inspector_chip(card_ratio, fg, bg)
+                                    })
                                     .when(rel.is_self_ref, |d| {
-                                        d.child(inspector_chip("self-ref", p.muted, p.selected))
+                                        let (fg, bg) = fk_badge_colors(p);
+                                        d.child(inspector_chip("self-ref", fg, bg))
                                     }),
                             )
                             .child(
@@ -2722,7 +2750,7 @@ fn inspector_heading(title: &'static str, count: Option<usize>, p: &Palette) -> 
             div()
                 .px_1()
                 .rounded(px(7.))
-                .bg(with_alpha(p.muted, 0.15))
+                .bg(rgb(composite(p.muted, 0.15, p.sidebar2)))
                 .text_color(rgb(p.text))
                 .child(n.to_string()),
         ),
@@ -2754,9 +2782,9 @@ fn render_fk_rule_badges(
     let badge = |prefix: &str, action: &str| {
         let upper = action.trim().to_ascii_uppercase();
         let (fg, bg) = if is_warning_fk_action(&upper) {
-            (p.warning, composite(p.warning, 0.15, p.panel))
+            warning_chip_colors(p)
         } else {
-            (p.muted, p.selected)
+            fk_badge_colors(p)
         };
         inspector_chip(format!("{prefix} {upper}"), fg, bg)
     };
@@ -2786,6 +2814,7 @@ fn render_external_fk_card(
         ext.referenced_table,
         ext.referenced_columns.join(", ")
     );
+    let (ext_fg, ext_bg) = fk_badge_colors(p);
     div()
         .id(("er-ins-ext", idx))
         .p_2()
@@ -2812,15 +2841,17 @@ fn render_external_fk_card(
                         .text_color(rgb(p.text))
                         .child(expr),
                 )
-                .child(inspector_chip("external", p.muted, p.selected)),
+                .child(inspector_chip("external", ext_fg, ext_bg)),
         )
 }
 
 fn render_index_card(idx: &IndexInfo, p: &Palette, mono: SharedString) -> Div {
     let badge = if idx.is_primary {
-        Some(("PK", p.accent, composite(p.accent, 0.16, p.panel)))
+        let (fg, bg) = pk_badge_colors(p);
+        Some(("PK", fg, bg))
     } else if idx.is_unique {
-        Some(("UNIQUE", p.warning, composite(p.warning, 0.16, p.panel)))
+        let (fg, bg) = warning_chip_colors(p);
+        Some(("UNIQUE", fg, bg))
     } else {
         None
     };
@@ -2969,6 +3000,30 @@ mod helpers {
         )
     }
 
+    pub(super) fn pk_badge_colors(p: &Palette) -> (u32, u32) {
+        (p.on_accent, p.accent_fill)
+    }
+
+    pub(super) fn fk_badge_colors(p: &Palette) -> (u32, u32) {
+        (p.muted, p.selected)
+    }
+
+    pub(super) fn warning_chip_colors(p: &Palette) -> (u32, u32) {
+        (p.warning, composite(p.warning, ACCESS_PILL_ALPHA, p.panel))
+    }
+
+    pub(super) fn focus_pill_colors(p: &Palette) -> (u32, u32, u32) {
+        (
+            p.text,
+            composite(p.staged, p.staged_bg_alpha, p.panel),
+            composite(p.staged, p.staged_border_alpha, p.border),
+        )
+    }
+
+    pub(super) fn selected_rel_row_bg(p: &Palette) -> u32 {
+        composite(p.accent, ACCESS_PILL_ALPHA, p.panel)
+    }
+
     pub(super) fn is_warning_fk_action(action: &str) -> bool {
         matches!(
             action.trim().to_ascii_uppercase().as_str(),
@@ -3032,13 +3087,16 @@ mod helpers {
 mod tests {
     use manta_app::er::layout::{ZOOM_MAX, ZOOM_MIN};
     use manta_app::er::model::{Cardinality, build_er_graph};
+    use manta_app::ui::components::composite;
+    use manta_app::ui::tokens::{DARK, ER_CLUSTER_SWATCHES, LIGHT, contrast, highlight_swatch_rgb};
     use manta_core::connection::EngineKind;
     use manta_core::driver::{ColumnInfo, ForeignKeyInfo, ObjectSchema};
 
     use super::helpers::{
-        atomic_write_bytes, collect_available_schemas, compute_search_matches,
-        is_warning_fk_action, relation_summary_phrase, resolve_schema_filter, screen_to_world,
-        step_er_zoom, suggested_export_name,
+        atomic_write_bytes, collect_available_schemas, compute_search_matches, fk_badge_colors,
+        focus_pill_colors, is_warning_fk_action, pk_badge_colors, relation_summary_phrase,
+        resolve_schema_filter, screen_to_world, selected_rel_row_bg, step_er_zoom,
+        suggested_export_name, warning_chip_colors,
     };
 
     fn tbl(name: &str, schema: Option<&str>) -> ObjectSchema {
@@ -3200,5 +3258,46 @@ mod tests {
         assert!(is_warning_fk_action("SET NULL"));
         assert!(!is_warning_fk_action("RESTRICT"));
         assert!(!is_warning_fk_action("NO ACTION"));
+    }
+
+    #[test]
+    fn wcag_aa_contrast_on_all_er_badges_and_chips() {
+        for (theme_name, p) in [("dark", DARK), ("light", LIGHT)] {
+            let (pk_fg, pk_bg) = pk_badge_colors(&p);
+            let (fk_fg, fk_bg) = fk_badge_colors(&p);
+            let (warn_fg, warn_bg) = warning_chip_colors(&p);
+            let (focus_fg, focus_bg, _) = focus_pill_colors(&p);
+            let rel_row_bg = selected_rel_row_bg(&p);
+            let heading_count_bg = composite(p.muted, 0.15, p.sidebar2);
+
+            let pairs = [
+                ("pk_badge_and_chip", pk_fg, pk_bg),
+                ("fk_badge_and_muted_chip", fk_fg, fk_bg),
+                ("warning_fk_and_unique_chip", warn_fg, warn_bg),
+                ("focus_pill_active", focus_fg, focus_bg),
+                ("inspector_count_chip", p.text, heading_count_bg),
+                ("selected_rel_row_text", p.text, rel_row_bg),
+                ("selected_rel_row_type", p.muted, rel_row_bg),
+                ("no_fk_info_chip", p.muted, p.panel),
+                ("inspector_default_text", p.muted, p.sidebar2),
+            ];
+            for (label, fg, bg) in pairs {
+                let ratio = contrast(fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{theme_name} {label}: #{fg:06x} on #{bg:06x} contrast {ratio:.2} < 4.5"
+                );
+            }
+
+            for (idx, swatch) in ER_CLUSTER_SWATCHES.iter().enumerate() {
+                let header_bg = composite(highlight_swatch_rgb(*swatch), 0.14, p.thead);
+                let ratio = contrast(p.text, header_bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{theme_name} cluster_header[{idx}]: #{:06x} on #{header_bg:06x} contrast {ratio:.2} < 4.5",
+                    p.text
+                );
+            }
+        }
     }
 }
