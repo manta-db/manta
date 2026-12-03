@@ -26,6 +26,10 @@ gpui_kit::actions!(
         ExportData,
         /// Opens the Import file picker for the active database (Ctrl+Shift+I, Cmd+Shift+I on macOS).
         ImportFile,
+        /// Opens the ER Diagram tab for the active database (Ctrl+Shift+D, Cmd+Shift+D on macOS).
+        OpenErDiagram,
+        /// Refreshes the active ER Diagram tab (Ctrl+R, Cmd+R on macOS).
+        RefreshErDiagram,
         /// Collapses or reopens the Connections column (Ctrl+B).
         ToggleConnections,
         /// Collapses or reopens the worktree column (Ctrl+Shift+B).
@@ -93,6 +97,8 @@ pub const QUERY_VIEW: &str = "QueryView";
 pub const TABLE_GRID: &str = "TableGrid";
 /// Key context of a Table tab's cell inspector drawer.
 pub const CELL_INSPECTOR: &str = "CellInspector";
+/// Key context of an ER Diagram tab.
+pub const ER_DIAGRAM: &str = "ErDiagram";
 /// Peek-reference chord of a Table grid.
 const PEEK_KEYS: &str = if cfg!(target_os = "macos") {
     "cmd-enter"
@@ -128,6 +134,24 @@ const IMPORT_KEYS: &str = if cfg!(target_os = "macos") {
     "cmd-shift-i"
 } else {
     "ctrl-shift-i"
+};
+/// Open ER Diagram chord. Not an [`allowed_in_terminal`] chord, so an agent tab never sees it.
+const ER_DIAGRAM_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-d"
+} else {
+    "ctrl-shift-d"
+};
+/// Display label for [`OpenErDiagram`].
+pub const ER_DIAGRAM_SHORTCUT_LABEL: &str = if cfg!(target_os = "macos") {
+    "Cmd+Shift+D"
+} else {
+    "Ctrl+Shift+D"
+};
+/// Refresh ER Diagram chord, scoped to an ER Diagram tab.
+const REFRESH_ER_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-r"
+} else {
+    "ctrl-r"
 };
 /// Key context of the History drawer (search field and list).
 pub const HISTORY_DRAWER: &str = "HistoryDrawer";
@@ -219,6 +243,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         app_binding("ctrl-shift-b", ToggleWorktree),
         app_binding(EXPORT_KEYS, ExportData),
         app_binding(IMPORT_KEYS, ImportFile),
+        app_binding(ER_DIAGRAM_KEYS, OpenErDiagram),
         app_binding("escape", CloseOverlay),
         KeyBinding::new("up", SelectPrev, Some(COMMAND_PALETTE)),
         KeyBinding::new("down", SelectNext, Some(COMMAND_PALETTE)),
@@ -255,6 +280,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("right", SelectCellRight, Some(TABLE_GRID)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-backspace", DeleteGridRows, Some(TABLE_GRID)),
+        KeyBinding::new(REFRESH_ER_KEYS, RefreshErDiagram, Some(ER_DIAGRAM)),
     ]
 }
 
@@ -269,6 +295,7 @@ pub fn swallow_app_shortcuts<E: InteractiveElement>(el: E) -> E {
         .on_action(|_: &ToggleWorktree, _, _| {})
         .on_action(|_: &ExportData, _, _| {})
         .on_action(|_: &ImportFile, _, _| {})
+        .on_action(|_: &OpenErDiagram, _, _| {})
 }
 
 /// Registers [`key_bindings`]; call once at startup.
@@ -318,5 +345,45 @@ mod tests {
             CELL_INSPECTOR,
             CommitStaged.type_id()
         ));
+    }
+
+    #[test]
+    fn er_diagram_shortcuts_are_bound_and_not_allowed_in_terminal() {
+        let open_chord = if cfg!(target_os = "macos") {
+            "cmd-shift-d"
+        } else {
+            "ctrl-shift-d"
+        };
+        let refresh_chord = if cfg!(target_os = "macos") {
+            "cmd-r"
+        } else {
+            "ctrl-r"
+        };
+        assert!(!allowed_in_terminal(
+            &Keystroke::parse("ctrl-shift-d").unwrap()
+        ));
+        assert!(!allowed_in_terminal(&Keystroke::parse(open_chord).unwrap()));
+
+        let bindings = key_bindings();
+        let open = bindings
+            .iter()
+            .find(|b| b.action().type_id() == OpenErDiagram.type_id())
+            .expect("OpenErDiagram binding");
+        assert!(
+            matches!(open.keystrokes(), [k] if *k.inner() == Keystroke::parse(open_chord).unwrap())
+        );
+        assert_eq!(
+            open.predicate().unwrap().to_string(),
+            format!("{WORKSPACE} && !{TERMINAL}")
+        );
+
+        let refresh = bindings
+            .iter()
+            .find(|b| b.action().type_id() == RefreshErDiagram.type_id())
+            .expect("RefreshErDiagram binding");
+        assert!(
+            matches!(refresh.keystrokes(), [k] if *k.inner() == Keystroke::parse(refresh_chord).unwrap())
+        );
+        assert_eq!(refresh.predicate().unwrap().to_string(), ER_DIAGRAM);
     }
 }

@@ -50,6 +50,8 @@ pub enum AppAction {
     BackupDatabase,
     /// Opens the Backup & Restore modal on the Restore tab for the active database.
     RestoreDatabase,
+    /// Opens the ER Diagram tab for the active database.
+    OpenErDiagram,
 }
 
 impl AppAction {
@@ -62,6 +64,7 @@ impl AppAction {
             Self::ToggleWorktree => Some("Ctrl+Shift+B"),
             Self::Export => Some("Ctrl+Shift+X"),
             Self::Import => Some("Ctrl+Shift+I"),
+            Self::OpenErDiagram => Some("Ctrl+Shift+D"),
             _ => None,
         }
     }
@@ -150,5 +153,25 @@ mod tests {
     #[test]
     fn export_action_has_shortcut_label() {
         assert_eq!(AppAction::Export.shortcut(), Some("Ctrl+Shift+X"));
+    }
+
+    #[test]
+    fn open_er_diagram_action_has_shortcut_and_ranks() {
+        assert_eq!(AppAction::OpenErDiagram.shortcut(), Some("Ctrl+Shift+D"));
+        let items = vec![
+            PaletteItem {
+                title: "Open ER Diagram".into(),
+                subtitle: None,
+                kind: PaletteKind::Action,
+                target: PaletteTarget::Action(AppAction::OpenErDiagram),
+            },
+            PaletteItem {
+                title: "ER Diagram".into(),
+                subtitle: None,
+                kind: PaletteKind::Action,
+                target: PaletteTarget::Action(AppAction::OpenErDiagram),
+            },
+        ];
+        assert_eq!(search(&items, "er diagram", None), [1, 0]);
     }
 }

@@ -975,3 +975,69 @@ fn close_object_tabs_closes_matching_and_keeps_unrelated_with_valid_active_tab()
     assert!(wt.active_tab.is_some());
     assert_layout_valid(&wt);
 }
+
+#[test]
+fn open_er_diagram_deduplicates_per_schema_and_updates_schema() {
+    let mut wt = WorktreeState::default();
+    let public_id = wt.open_er_diagram(Some("public".into()));
+    let tab = wt.tabs.iter().find(|t| t.id == public_id).unwrap();
+    assert_eq!(tab.title, "ER · public");
+    assert_eq!(
+        tab.kind,
+        TabKind::ErDiagram {
+            schema: Some("public".into()),
+        }
+    );
+    assert_eq!(wt.active_tab, Some(public_id));
+
+    let users = wt.open_object("users".into());
+    assert_eq!(wt.active_tab, Some(users));
+
+    assert_eq!(wt.open_er_diagram(Some("public".into())), public_id);
+    assert_eq!(wt.tabs.len(), 2);
+    assert_eq!(wt.active_tab, Some(public_id));
+
+    let analytics_id = wt.open_er_diagram(Some("analytics".into()));
+    assert_ne!(analytics_id, public_id);
+    assert_eq!(wt.tabs.len(), 3);
+    let analytics_tab = wt.tabs.iter().find(|t| t.id == analytics_id).unwrap();
+    assert_eq!(analytics_tab.title, "ER · analytics");
+    assert_eq!(
+        analytics_tab.kind,
+        TabKind::ErDiagram {
+            schema: Some("analytics".into()),
+        }
+    );
+
+    let bare_id = wt.open_er_diagram(None);
+    assert_ne!(bare_id, public_id);
+    assert_ne!(bare_id, analytics_id);
+    assert_eq!(wt.tabs.len(), 4);
+    assert_eq!(
+        wt.tabs.iter().find(|t| t.id == bare_id).unwrap().title,
+        "ER Diagram"
+    );
+    assert_eq!(wt.open_er_diagram(None), bare_id);
+    assert_eq!(wt.tabs.len(), 4);
+
+    wt.set_er_diagram_schema(bare_id, Some("reporting".into()));
+    let updated = wt.tabs.iter().find(|t| t.id == bare_id).unwrap();
+    assert_eq!(updated.title, "ER · reporting");
+    assert_eq!(
+        updated.kind,
+        TabKind::ErDiagram {
+            schema: Some("reporting".into()),
+        }
+    );
+
+    wt.set_er_diagram_schema(bare_id, None);
+    let cleared = wt.tabs.iter().find(|t| t.id == bare_id).unwrap();
+    assert_eq!(cleared.title, "ER Diagram");
+    assert_eq!(cleared.kind, TabKind::ErDiagram { schema: None });
+
+    let before = wt.clone();
+    wt.set_er_diagram_schema(users, Some("ignored".into()));
+    wt.set_er_diagram_schema(TabId(999), Some("ignored".into()));
+    assert_eq!(wt, before);
+    assert_layout_valid(&wt);
+}

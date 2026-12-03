@@ -139,3 +139,47 @@ fn new_table_action_is_searchable() {
     );
     assert_eq!(AppAction::NewTable.shortcut(), None);
 }
+
+#[test]
+fn open_er_diagram_action_has_shortcut_and_ranks_cleanly() {
+    assert_eq!(AppAction::OpenErDiagram.shortcut(), Some("Ctrl+Shift+D"));
+
+    let items = vec![
+        item("orders", PaletteKind::Table),
+        PaletteItem {
+            title: "New Query".into(),
+            subtitle: Some("local · app".into()),
+            kind: PaletteKind::Action,
+            target: PaletteTarget::Action(AppAction::NewQuery),
+        },
+        PaletteItem {
+            title: "Export Data".into(),
+            subtitle: Some("local · app".into()),
+            kind: PaletteKind::Action,
+            target: PaletteTarget::Action(AppAction::Export),
+        },
+        PaletteItem {
+            title: "Open ER Diagram".into(),
+            subtitle: Some("local · app".into()),
+            kind: PaletteKind::Action,
+            target: PaletteTarget::Action(AppAction::OpenErDiagram),
+        },
+        PaletteItem {
+            title: "ER Diagram".into(),
+            subtitle: Some("local · app".into()),
+            kind: PaletteKind::Action,
+            target: PaletteTarget::Action(AppAction::OpenErDiagram),
+        },
+    ];
+
+    let found = search(&items, "er diagram", None);
+    assert_eq!(found, [4, 3]);
+    assert_eq!(
+        items[found[0]].target,
+        PaletteTarget::Action(AppAction::OpenErDiagram)
+    );
+    assert_eq!(
+        search(&items, "er diagram", Some(PaletteKind::Action)),
+        [4, 3]
+    );
+}

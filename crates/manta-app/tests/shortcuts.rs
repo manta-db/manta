@@ -2,7 +2,9 @@ use std::any::Any as _;
 
 use gpui_kit::{KeyBinding, Keystroke};
 use manta_app::ui::shortcuts::{
-    CopyGridCell, DeleteGridRows, ENGINE_PICKER, TABLE_GRID, allowed_in_terminal, key_bindings,
+    CopyGridCell, DeleteGridRows, ENGINE_PICKER, ER_DIAGRAM, ER_DIAGRAM_SHORTCUT_LABEL,
+    OpenErDiagram, RefreshErDiagram, TABLE_GRID, TERMINAL, WORKSPACE, allowed_in_terminal,
+    key_bindings,
 };
 
 fn ks(source: &'static str) -> Keystroke {
@@ -166,4 +168,54 @@ fn table_grid_chords_are_scoped_to_table_grid() {
     for b in &delete_bindings {
         assert_eq!(b.predicate().unwrap().to_string(), TABLE_GRID);
     }
+}
+
+#[test]
+fn er_diagram_shortcuts_are_bound_and_terminal_gated() {
+    let open_chord = if cfg!(target_os = "macos") {
+        "cmd-shift-d"
+    } else {
+        "ctrl-shift-d"
+    };
+    let refresh_chord = if cfg!(target_os = "macos") {
+        "cmd-r"
+    } else {
+        "ctrl-r"
+    };
+    let expected_label = if cfg!(target_os = "macos") {
+        "Cmd+Shift+D"
+    } else {
+        "Ctrl+Shift+D"
+    };
+    assert_eq!(ER_DIAGRAM, "ErDiagram");
+    assert_eq!(ER_DIAGRAM_SHORTCUT_LABEL, expected_label);
+    assert!(!allowed_in_terminal(&ks("ctrl-shift-d")));
+    assert!(!allowed_in_terminal(&ks(open_chord)));
+
+    let bindings = key_bindings();
+    let open_bindings: Vec<_> = bindings
+        .iter()
+        .filter(|b| b.action().type_id() == OpenErDiagram.type_id())
+        .collect();
+    assert_eq!(open_bindings.len(), 1, "expected 1 OpenErDiagram binding");
+    assert!(is_chord(open_bindings[0], open_chord));
+    assert_eq!(
+        open_bindings[0].predicate().unwrap().to_string(),
+        format!("{WORKSPACE} && !{TERMINAL}")
+    );
+
+    let refresh_bindings: Vec<_> = bindings
+        .iter()
+        .filter(|b| b.action().type_id() == RefreshErDiagram.type_id())
+        .collect();
+    assert_eq!(
+        refresh_bindings.len(),
+        1,
+        "expected 1 RefreshErDiagram binding"
+    );
+    assert!(is_chord(refresh_bindings[0], refresh_chord));
+    assert_eq!(
+        refresh_bindings[0].predicate().unwrap().to_string(),
+        ER_DIAGRAM
+    );
 }

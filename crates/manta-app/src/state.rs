@@ -63,6 +63,9 @@ pub enum TabKind {
     Result {
         title: String,
     },
+    ErDiagram {
+        schema: Option<String>,
+    },
 }
 
 impl TabKind {
@@ -73,6 +76,8 @@ impl TabKind {
             Self::Query { .. } => "Query".into(),
             Self::Agent { .. } => "Agent".into(),
             Self::Result { title } => title.clone(),
+            Self::ErDiagram { schema: Some(s) } => format!("ER · {s}"),
+            Self::ErDiagram { schema: None } => "ER Diagram".into(),
         }
     }
 }
@@ -762,6 +767,29 @@ impl WorktreeState {
     /// Opens a New Table tab (in Create mode) in the active group, optionally pre-selecting `schema`.
     pub fn open_new_table(&mut self, schema: Option<String>) -> TabId {
         self.open_tab(TabKind::NewTable { schema })
+    }
+
+    /// Shows the ER Diagram tab for `schema`, opening one unless one with the same schema is
+    /// already open.
+    pub fn open_er_diagram(&mut self, schema: Option<String>) -> TabId {
+        if let Some(id) = self.tabs.iter().find_map(|t| match &t.kind {
+            TabKind::ErDiagram { schema: s } if *s == schema => Some(t.id),
+            _ => None,
+        }) {
+            self.activate_tab(id);
+            return id;
+        }
+        self.open_tab(TabKind::ErDiagram { schema })
+    }
+
+    /// Updates an ER Diagram tab's schema and title; other tab kinds are left untouched.
+    pub fn set_er_diagram_schema(&mut self, id: TabId, schema: Option<String>) {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id)
+            && matches!(t.kind, TabKind::ErDiagram { .. })
+        {
+            t.kind = TabKind::ErDiagram { schema };
+            t.title = t.kind.default_title();
+        }
     }
 
     /// Converts a `NewTable` tab in place into a plain `Table` tab for `object`, keeping its
@@ -1469,5 +1497,29 @@ mod tests {
         let reused = wt.open_object("customers".into());
         assert_eq!(reused, plain_id);
         assert_eq!(wt.tabs.len(), 2);
+    }
+
+    #[test]
+    fn open_er_diagram_and_set_schema_behave_cleanly() {
+        let mut wt = WorktreeState::default();
+        let pub_id = wt.open_er_diagram(Some("public".into()));
+        assert_eq!(wt.tabs[0].title, "ER · public");
+        assert_eq!(wt.open_er_diagram(Some("public".into())), pub_id);
+        assert_eq!(wt.tabs.len(), 1);
+
+        let other_id = wt.open_er_diagram(Some("analytics".into()));
+        assert_ne!(other_id, pub_id);
+        assert_eq!(wt.tabs.len(), 2);
+
+        let bare_id = wt.open_er_diagram(None);
+        assert_eq!(wt.tabs[2].title, "ER Diagram");
+        wt.set_er_diagram_schema(bare_id, Some("sales".into()));
+        assert_eq!(wt.tabs[2].title, "ER · sales");
+        assert_eq!(
+            wt.tabs[2].kind,
+            TabKind::ErDiagram {
+                schema: Some("sales".into()),
+            }
+        );
     }
 }
