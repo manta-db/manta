@@ -58,7 +58,7 @@ const DOT_HIDE_BELOW_ZOOM: f32 = 0.45;
 const DOT_SIZE: f32 = 1.5;
 const CULL_MARGIN_PX: f32 = 280.0;
 const CULL_REBUILD_THRESHOLD_PX: f32 = 96.0;
-const LOD_COMPACT_ZOOM: f32 = 0.55;
+const LOD_COMPACT_ZOOM: f32 = 0.30;
 const DIM_OPACITY: f32 = 0.42;
 const TOAST_AUTO_DISMISS: Duration = Duration::from_secs(5);
 const SMALL_SCHEMA_ISOLATED_THRESHOLD: usize = 40;
@@ -3832,8 +3832,9 @@ mod tests {
 
     #[test]
     fn large_schema_defaults_to_keys_only_and_lod_triggers_below_threshold() {
-        assert!(is_compact_lod(0.4));
-        assert!(!is_compact_lod(0.55));
+        assert!(is_compact_lod(0.25));
+        assert!(!is_compact_lod(0.30));
+        assert!(!is_compact_lod(0.45));
         assert!(!is_compact_lod(1.0));
 
         let make_tables = |n: usize| -> Vec<ObjectSchema> {
