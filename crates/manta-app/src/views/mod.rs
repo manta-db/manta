@@ -10,6 +10,7 @@ pub mod connection_form;
 pub mod connection_import_dialog;
 pub mod data_grid;
 pub mod engine_picker;
+pub mod er_diagram;
 pub mod export_controller;
 pub mod export_dialog;
 pub mod export_status;
