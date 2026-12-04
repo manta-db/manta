@@ -106,7 +106,7 @@ pub struct ColumnOrigin {
 }
 
 /// Metadata describing a column in a table, view, or query result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColumnInfo {
     pub name: String,
     pub data_type: String,

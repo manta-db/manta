@@ -5,6 +5,8 @@ compile_error!("features `sqlite` and `sqlcipher` are mutually exclusive");
 
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 mod cancel;
+#[cfg(feature = "duckdb")]
+pub mod duckdb;
 pub mod manager;
 #[cfg(feature = "mysql")]
 pub mod mysql;
@@ -37,6 +39,16 @@ pub fn register_builtin_drivers(reg: &mut DriverRegistry, ssh: Arc<SshTunnelMana
         Arc::new(|(cfg, secrets)| {
             Box::pin(async move {
                 let drv = sqlite::SqliteDriver::connect(&cfg, &secrets).await?;
+                Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
+            })
+        }),
+    );
+    #[cfg(feature = "duckdb")]
+    reg.register(
+        manta_core::connection::EngineKind::DuckDb,
+        Arc::new(|(cfg, secrets)| {
+            Box::pin(async move {
+                let drv = duckdb::DuckDbDriver::connect(&cfg, &secrets).await?;
                 Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
             })
         }),
