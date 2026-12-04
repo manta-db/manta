@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use manta_core::approval::{ApprovalDecision, ApprovalPreview, ApprovalRequest, ApprovalState};
 use manta_core::connection::{AccessMode, EngineKind, WorktreeKey};
+use manta_core::driver::{RoutineDetail, SchemaResponse, SchemaSummary, routine_matches};
 use manta_core::ipc::{
     BridgeCapabilities, BridgeMethod, BridgeRequest, BridgeResponse, MutateOutcome, StatusPayload,
     UiEvent, WorkspaceConnectionInfo,
@@ -243,7 +244,47 @@ async fn dispatch(
                 resolve_target_scope(shared, auth, token, connection, database)?;
             let driver = shared.drivers.driver(&scope.connection_id).await?;
             let live = reverify_live_scope(shared, is_workspace, token, &scope)?;
-            json(&driver.get_schema(&live.database, object.as_deref()).await?)
+            let summary = driver.get_schema(&live.database, object.as_deref()).await;
+            let Some(name) = object.as_deref() else {
+                // A routine listing failure must never hide the tables.
+                let routines = driver
+                    .list_routines(&live.database)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|info| RoutineDetail {
+                        info,
+                        definition: None,
+                    })
+                    .collect();
+                return json(&SchemaResponse {
+                    summary: summary?,
+                    routines,
+                });
+            };
+            let mut routines = Vec::new();
+            for info in driver.list_routines(&live.database).await.unwrap_or_default() {
+                if !routine_matches(&info, name) {
+                    continue;
+                }
+                match driver.routine_definition(&live.database, &info).await {
+                    Ok(None) => {}
+                    Ok(definition) => routines.push(RoutineDetail { info, definition }),
+                    Err(_) => routines.push(RoutineDetail {
+                        info,
+                        definition: None,
+                    }),
+                }
+            }
+            let summary = match summary {
+                Ok(s) => s,
+                Err(_) if !routines.is_empty() => SchemaSummary {
+                    database: live.database.clone(),
+                    objects: vec![],
+                },
+                Err(e) => return Err(e),
+            };
+            json(&SchemaResponse { summary, routines })
         }
         BridgeMethod::Query {
             query,

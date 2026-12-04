@@ -842,13 +842,13 @@ fn workspace_tools(ann: bool) -> Vec<Value> {
         ),
         tool_def(
             "get_schema",
-            "Inspect tables, views, columns, primary keys, indexes, and foreign keys in a database (optionally filtered to one object).",
+            "Inspect tables, views, columns, primary keys, indexes, and foreign keys in a database (optionally filtered to one object), plus functions, procedures, triggers, sequences, events and macros (pass one as object to get its DDL).",
             json!({
                 "type": "object",
                 "properties": {
                     "connection": { "type": "string", "description": "Connection id or unique name" },
                     "database": { "type": "string", "description": "Database name (optional if connection has a default_database or is SQLite)" },
-                    "object": { "type": "string", "description": "Optional table/view name to inspect" }
+                    "object": { "type": "string", "description": "Optional table/view/routine name to inspect" }
                 },
                 "required": ["connection"],
                 "additionalProperties": false
@@ -944,11 +944,11 @@ fn worktree_tools(ann: bool) -> Vec<Value> {
         ),
         tool_def(
             "get_schema",
-            "Inspect tables, views, columns, primary keys, indexes, and foreign keys in the active database.",
+            "Inspect tables, views, columns, primary keys, indexes, and foreign keys in the active database, plus functions, procedures, triggers, sequences, events and macros (pass one as object to get its DDL).",
             json!({
                 "type": "object",
                 "properties": {
-                    "object": { "type": "string", "description": "Optional table/view name to inspect" }
+                    "object": { "type": "string", "description": "Optional table/view/routine name to inspect" }
                 },
                 "additionalProperties": false
             }),

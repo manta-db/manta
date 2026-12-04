@@ -951,6 +951,8 @@ mod tests {
         assert!(routine_matches(&t, "audit"));
         assert!(routine_matches(&t, "public.audit"));
         assert!(routine_matches(&t, "public.orders.audit"));
+        assert!(!routine_matches(&t, "orders.audit"));
+        assert!(!routine_matches(&t, "other.orders.audit"));
     }
 
     #[test]
@@ -973,6 +975,25 @@ mod tests {
             serde_json::to_value(d).unwrap(),
             serde_json::json!({"kind":"function","schema":"public","name":"calc","signature":"int"})
         );
+    }
+
+    #[test]
+    fn schema_response_round_trips_with_routine_definition() {
+        let json = serde_json::json!({
+            "database": "db",
+            "objects": [],
+            "routines": [{
+                "kind": "function", "schema": "public", "name": "calc",
+                "definition": {"ddl": "CREATE FUNCTION calc()"}
+            }]
+        });
+        let r: SchemaResponse = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(r.routines[0].info.name, "calc");
+        assert_eq!(
+            r.routines[0].definition.as_ref().unwrap().ddl.as_deref(),
+            Some("CREATE FUNCTION calc()")
+        );
+        assert_eq!(serde_json::to_value(&r).unwrap(), json);
     }
 
     #[tokio::test]

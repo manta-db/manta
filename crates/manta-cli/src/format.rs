@@ -1,6 +1,6 @@
 //! Human-readable rendering of bridge payloads.
 
-use manta_core::driver::{QueryResult, SchemaSummary};
+use manta_core::driver::{QueryResult, SchemaResponse};
 use manta_core::ipc::StatusPayload;
 /// Aligned text table followed by a row-count footer.
 pub fn table(result: &QueryResult) -> String {
@@ -58,7 +58,8 @@ pub fn status(s: &StatusPayload) -> String {
 }
 
 /// One block per object with its columns.
-pub fn schema(s: &SchemaSummary) -> String {
+pub fn schema(r: &SchemaResponse) -> String {
+    let s = &r.summary;
     let mut out = format!("database: {}\n", s.database);
     for o in &s.objects {
         let name = match &o.schema {
@@ -76,5 +77,68 @@ pub fn schema(s: &SchemaSummary) -> String {
             ));
         }
     }
+    if !r.routines.is_empty() {
+        out.push_str("routines:\n");
+    }
+    for d in &r.routines {
+        let i = &d.info;
+        let schema = i
+            .schema
+            .as_deref()
+            .map(|s| format!("{s}."))
+            .unwrap_or_default();
+        let on = i
+            .table
+            .as_deref()
+            .map(|t| format!(" on {t}"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "  {} {schema}{}{on}\n",
+            i.kind.as_str(),
+            i.display_name()
+        ));
+        if let Some(def) = &d.definition {
+            match &def.ddl {
+                Some(ddl) => ddl
+                    .lines()
+                    .for_each(|l| out.push_str(&format!("    {l}\n"))),
+                None => out.push_str("    (definition hidden: needs SHOW_ROUTINE or ownership)\n"),
+            }
+        }
+    }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use manta_core::driver::{
+        RoutineDefinition, RoutineDetail, RoutineInfo, RoutineKind, SchemaSummary,
+    };
+
+    #[test]
+    fn format_schema_prints_routines() {
+        let r = SchemaResponse {
+            summary: SchemaSummary {
+                database: "db".into(),
+                objects: vec![],
+            },
+            routines: vec![RoutineDetail {
+                info: RoutineInfo {
+                    kind: RoutineKind::Trigger,
+                    schema: Some("public".into()),
+                    name: "audit".into(),
+                    signature: None,
+                    table: Some("public.orders".into()),
+                },
+                definition: Some(RoutineDefinition {
+                    ddl: Some("CREATE TRIGGER audit ...".into()),
+                    properties: vec![],
+                }),
+            }],
+        };
+        assert!(schema(&r).contains(
+            "routines:\n  trigger public.audit on public.orders\n    CREATE TRIGGER audit ..."
+        ));
+    }
 }

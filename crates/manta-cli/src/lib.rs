@@ -44,7 +44,7 @@ mod imp {
     use std::io::Write;
 
     use manta_core::approval::ApprovalState;
-    use manta_core::driver::{QueryResult, SchemaSummary};
+    use manta_core::driver::{QueryResult, SchemaResponse};
     use manta_core::ipc::{BridgeMethod, MutateOutcome, StatusPayload};
     use serde_json::Value;
 
@@ -213,7 +213,7 @@ mod imp {
         }
         match cmd.as_str() {
             "status" => human(opts.json, out, &data, |s: StatusPayload| format::status(&s))?,
-            "schema" => human(opts.json, out, &data, |s: SchemaSummary| format::schema(&s))?,
+            "schema" => human(opts.json, out, &data, |s: SchemaResponse| format::schema(&s))?,
             "query" => human(opts.json, out, &data, |r: QueryResult| format::table(&r))?,
             "mutate" | "wait" => {
                 let outcome: MutateOutcome = serde_json::from_value(data)

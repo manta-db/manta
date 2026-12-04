@@ -11,8 +11,8 @@ use manta_bridge::{BridgeConfig, BridgeHandle, BridgeServer, SessionScope, gener
 use manta_core::approval::{ApprovalDecision, ApprovalManager, ApprovalState};
 use manta_core::connection::{AccessMode, EngineKind, EnvTag, WorktreeKey};
 use manta_core::driver::{
-    CellEdit, DriverAdapter, DriverCapabilities, DriverProvider, PageRequest, QueryResult,
-    SchemaSummary,
+    CellEdit, DriverAdapter, DriverCapabilities, DriverProvider, ObjectSchema, PageRequest,
+    QueryResult, RoutineDefinition, RoutineInfo, RoutineKind, SchemaSummary,
 };
 use manta_core::ipc::{
     BridgeCapabilities, BridgeMethod, BridgeRequest, BridgeResponse, MutateOutcome, UiEvent,
@@ -37,6 +37,9 @@ struct Mock {
     block_writes: bool,
     write_started: tokio::sync::Notify,
     write_gate: tokio::sync::Notify,
+    with_table: bool,
+    with_routine: bool,
+    fail_list_routines: bool,
 }
 
 #[async_trait]
@@ -50,11 +53,52 @@ impl DriverAdapter for Mock {
     async fn list_databases(&self) -> Result<Vec<String>> {
         Ok(vec!["app".into(), "analytics".into()])
     }
-    async fn get_schema(&self, database: &str, _object: Option<&str>) -> Result<SchemaSummary> {
+    async fn get_schema(&self, database: &str, object: Option<&str>) -> Result<SchemaSummary> {
+        if let Some(o) = object {
+            return Err(MantaError::Driver(format!("object not found: {o}")));
+        }
+        let objects = if self.with_table {
+            vec![ObjectSchema {
+                name: "t".into(),
+                schema: None,
+                kind: "table".into(),
+                columns: vec![],
+                indexes: vec![],
+                foreign_keys: vec![],
+            }]
+        } else {
+            vec![]
+        };
         Ok(SchemaSummary {
             database: database.to_string(),
-            objects: vec![],
+            objects,
         })
+    }
+    async fn list_routines(&self, _database: &str) -> Result<Vec<RoutineInfo>> {
+        if self.fail_list_routines {
+            return Err(MantaError::Driver("no routines".into()));
+        }
+        Ok(if self.with_routine {
+            vec![RoutineInfo {
+                kind: RoutineKind::Function,
+                schema: None,
+                name: "calc".into(),
+                signature: None,
+                table: None,
+            }]
+        } else {
+            vec![]
+        })
+    }
+    async fn routine_definition(
+        &self,
+        _database: &str,
+        _routine: &RoutineInfo,
+    ) -> Result<Option<RoutineDefinition>> {
+        Ok(Some(RoutineDefinition {
+            ddl: Some("CREATE FUNCTION calc() ...".into()),
+            properties: vec![],
+        }))
     }
     async fn fetch_page(&self, _d: &str, _r: PageRequest) -> Result<QueryResult> {
         Ok(QueryResult::default())
@@ -1244,4 +1288,81 @@ async fn workspace_mcp_revoked_during_driver_await_blocks_preview_query() {
     // Preview SELECT must NOT have executed after MCP was disabled!
     assert_eq!(h.mock.reads.load(Ordering::SeqCst), 0);
     assert_eq!(h.mock.writes.load(Ordering::SeqCst), 0);
+}
+
+fn schema_call(object: Option<&str>) -> BridgeMethod {
+    BridgeMethod::Schema {
+        object: object.map(String::from),
+        connection: None,
+        database: None,
+    }
+}
+
+#[tokio::test]
+async fn schema_lists_routines_without_object() {
+    let h = harness_mock(
+        Mock {
+            with_table: true,
+            with_routine: true,
+            ..Default::default()
+        },
+        Duration::from_secs(30),
+    )
+    .await;
+    let t = h.handle.issue_token(scope("s1", AccessMode::ReadOnly));
+    let r = call(&h, &t, schema_call(None)).await;
+    assert!(r.ok, "{r:?}");
+    let d = r.data.unwrap();
+    assert_eq!(d["objects"].as_array().unwrap().len(), 1);
+    assert_eq!(d["routines"][0]["name"], "calc");
+    assert!(d["routines"][0].get("definition").is_none());
+}
+
+#[tokio::test]
+async fn schema_object_resolves_routine() {
+    let h = harness_mock(
+        Mock {
+            with_routine: true,
+            ..Default::default()
+        },
+        Duration::from_secs(30),
+    )
+    .await;
+    let t = h.handle.issue_token(scope("s1", AccessMode::ReadOnly));
+    let r = call(&h, &t, schema_call(Some("calc"))).await;
+    assert!(r.ok, "{r:?}");
+    let d = r.data.unwrap();
+    assert_eq!(d["objects"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        d["routines"][0]["definition"]["ddl"],
+        "CREATE FUNCTION calc() ..."
+    );
+}
+
+#[tokio::test]
+async fn schema_object_missing_everywhere_errors() {
+    let h = harness().await;
+    let t = h.handle.issue_token(scope("s1", AccessMode::ReadOnly));
+    let r = call(&h, &t, schema_call(Some("nope"))).await;
+    assert_eq!(code(&r), "driver");
+    assert!(r.error.unwrap().message.contains("object not found: nope"));
+}
+
+#[tokio::test]
+async fn schema_routine_failure_keeps_tables() {
+    let h = harness_mock(
+        Mock {
+            with_table: true,
+            fail_list_routines: true,
+            ..Default::default()
+        },
+        Duration::from_secs(30),
+    )
+    .await;
+    let t = h.handle.issue_token(scope("s1", AccessMode::ReadOnly));
+    let r = call(&h, &t, schema_call(None)).await;
+    assert!(r.ok, "{r:?}");
+    let d = r.data.unwrap();
+    assert_eq!(d["objects"].as_array().unwrap().len(), 1);
+    assert!(d.get("routines").is_none());
 }
