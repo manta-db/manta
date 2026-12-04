@@ -2,6 +2,7 @@ use manta_app::ui::palette_search::{
     AppAction, MAX_RESULTS, PaletteItem, PaletteKind, PaletteTarget, search,
 };
 use manta_core::connection::WorktreeKey;
+use manta_core::driver::{RoutineInfo, RoutineKind};
 
 fn key() -> WorktreeKey {
     WorktreeKey::new("c1", "app")
@@ -227,4 +228,27 @@ fn open_compare_sync_action_has_shortcut_and_ranks_cleanly() {
         search(&items, "compare", Some(PaletteKind::Action)),
         [3, 2]
     );
+}
+
+#[test]
+fn routine_item_is_found_by_name() {
+    let routine = RoutineInfo {
+        kind: RoutineKind::Function,
+        schema: Some("public".into()),
+        name: "slugify".into(),
+        signature: Some("text".into()),
+        table: None,
+    };
+    let items = vec![
+        item("orders", PaletteKind::Table),
+        PaletteItem {
+            title: "slugify".into(),
+            subtitle: Some("local · app".into()),
+            kind: PaletteKind::Routine,
+            target: PaletteTarget::OpenRoutine(key(), routine),
+        },
+    ];
+    assert_eq!(search(&items, "slug", None), [1]);
+    assert_eq!(search(&items, "slug", Some(PaletteKind::Routine)), [1]);
+    assert!(search(&items, "slug", Some(PaletteKind::Table)).is_empty());
 }

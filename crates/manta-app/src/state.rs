@@ -20,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalState};
 use manta_core::classifier::StatementKind;
 use manta_core::connection::{EngineKind, WorktreeKey};
-use manta_core::driver::{CellEdit, QueryResult, Value};
+use manta_core::driver::{CellEdit, QueryResult, RoutineInfo, Value};
 use manta_core::ipc::UiEvent;
 use manta_drivers::sql_util::{build_edit_sql, build_edit_sql_in};
 
@@ -66,6 +66,9 @@ pub enum TabKind {
     ErDiagram {
         schema: Option<String>,
     },
+    Routine {
+        routine: RoutineInfo,
+    },
     CompareSync,
 }
 
@@ -79,6 +82,7 @@ impl TabKind {
             Self::Result { title } => title.clone(),
             Self::ErDiagram { schema: Some(s) } => format!("ER · {s}"),
             Self::ErDiagram { schema: None } => "ER Diagram".into(),
+            Self::Routine { routine } => routine.name.clone(),
             Self::CompareSync => "Compare & Sync".into(),
         }
     }
@@ -789,6 +793,19 @@ impl WorktreeState {
             return id;
         }
         self.open_tab(TabKind::ErDiagram { schema })
+    }
+
+    /// Shows the tab for `routine`, opening one unless a tab for an equal routine (same
+    /// signature, so overloads stay separate) is already open.
+    pub fn open_routine(&mut self, routine: RoutineInfo) -> TabId {
+        if let Some(id) = self.tabs.iter().find_map(|t| match &t.kind {
+            TabKind::Routine { routine: r } if *r == routine => Some(t.id),
+            _ => None,
+        }) {
+            self.activate_tab(id);
+            return id;
+        }
+        self.open_tab(TabKind::Routine { routine })
     }
 
     /// Updates an ER Diagram tab's schema and title; other tab kinds are left untouched.

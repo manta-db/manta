@@ -2265,6 +2265,8 @@ impl Shell {
                 self.show_worktree(key.clone(), cx);
                 self.open_object(&key, object, cx);
             }
+            // Task 8 wires routine tabs into the shell.
+            PaletteTarget::OpenRoutine(..) => {}
             PaletteTarget::ActivateTab(key, tab) => {
                 self.show_worktree(key.clone(), cx);
                 self.activate_tab(&key, tab, window, cx);

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use manta_core::MantaError;
-use manta_core::driver::ObjectSchema;
+use manta_core::driver::{ObjectSchema, RoutineInfo, RoutineKind};
 
 /// State of a value fetched off the UI thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +144,52 @@ pub fn group_objects(objects: &[ObjectSchema]) -> Vec<SchemaGroup> {
         .collect()
 }
 
+/// One schema's routines of a single kind, sorted by `(name, signature)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutineGroup {
+    pub kind: RoutineKind,
+    pub items: Vec<RoutineInfo>,
+}
+
+/// Per schema: groups in `RoutineKind` order, items sorted by (name, signature). Empty kinds omitted.
+pub fn group_routines(routines: &[RoutineInfo]) -> BTreeMap<Option<String>, Vec<RoutineGroup>> {
+    let mut by_schema: BTreeMap<Option<String>, BTreeMap<RoutineKind, Vec<RoutineInfo>>> =
+        BTreeMap::new();
+    for r in routines {
+        by_schema
+            .entry(r.schema.clone())
+            .or_default()
+            .entry(r.kind)
+            .or_default()
+            .push(r.clone());
+    }
+    by_schema
+        .into_iter()
+        .map(|(schema, kinds)| {
+            let groups = kinds
+                .into_iter()
+                .map(|(kind, mut items)| {
+                    items.sort_by(|a, b| (&a.name, &a.signature).cmp(&(&b.name, &b.signature)));
+                    RoutineGroup { kind, items }
+                })
+                .collect();
+            (schema, groups)
+        })
+        .collect()
+}
+
+/// Sorted union of schemas from object groups and routines.
+pub fn tree_schemas(groups: &[SchemaGroup], routines: &[RoutineInfo]) -> Vec<Option<String>> {
+    let mut schemas: Vec<Option<String>> = groups
+        .iter()
+        .map(|g| g.schema.clone())
+        .chain(routines.iter().map(|r| r.schema.clone()))
+        .collect();
+    schemas.sort();
+    schemas.dedup();
+    schemas
+}
+
 /// Whether the tree under `database` shows a schema level. It is skipped when it would only
 /// repeat the database: a single schema named like the database (SQLite's `main`, MySQL) or
 /// none at all.
@@ -160,5 +206,70 @@ pub fn kind_heading(kind: &str) -> String {
     match chars.next() {
         Some(first) => format!("{}{}s", first.to_uppercase(), chars.as_str()),
         None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn routine(kind: RoutineKind, schema: &str, name: &str, sig: Option<&str>) -> RoutineInfo {
+        RoutineInfo {
+            kind,
+            schema: Some(schema.into()),
+            name: name.into(),
+            signature: sig.map(str::to_string),
+            table: None,
+        }
+    }
+
+    #[test]
+    fn group_routines_orders_kinds_and_names() {
+        use RoutineKind::*;
+        let b = routine(Trigger, "public", "b", None);
+        let z = routine(Function, "public", "z", Some("int"));
+        let a_int = routine(Function, "public", "a", Some("int"));
+        let a_empty = routine(Function, "public", "a", Some(""));
+        let s = routine(Sequence, "public", "s", None);
+        let grouped = group_routines(&[
+            b.clone(),
+            z.clone(),
+            a_int.clone(),
+            a_empty.clone(),
+            s.clone(),
+        ]);
+        assert_eq!(
+            grouped[&Some("public".to_string())],
+            [
+                RoutineGroup {
+                    kind: Function,
+                    items: vec![a_empty, a_int, z]
+                },
+                RoutineGroup {
+                    kind: Trigger,
+                    items: vec![b]
+                },
+                RoutineGroup {
+                    kind: Sequence,
+                    items: vec![s]
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn tree_schemas_includes_routine_only_schema() {
+        let groups = [SchemaGroup {
+            schema: Some("public".into()),
+            kinds: vec![],
+        }];
+        let routines = [
+            routine(RoutineKind::Function, "public", "f", None),
+            routine(RoutineKind::Function, "util", "g", None),
+        ];
+        assert_eq!(
+            tree_schemas(&groups, &routines),
+            [Some("public".to_string()), Some("util".to_string())]
+        );
     }
 }

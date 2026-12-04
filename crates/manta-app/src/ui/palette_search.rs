@@ -4,6 +4,7 @@
 
 use manta_core::agent::AgentKind;
 use manta_core::connection::WorktreeKey;
+use manta_core::driver::RoutineInfo;
 
 use crate::state::TabId;
 
@@ -16,6 +17,7 @@ pub enum PaletteKind {
     Database,
     Table,
     View,
+    Routine,
     Tab,
     Agent,
     Action,
@@ -80,6 +82,8 @@ pub enum PaletteTarget {
     SelectWorktree(WorktreeKey),
     /// Opens (or shows) the object's Table tab; the string is a driver object reference.
     OpenObject(WorktreeKey, String),
+    /// Opens (or shows) the routine's tab.
+    OpenRoutine(WorktreeKey, RoutineInfo),
     ActivateTab(WorktreeKey, TabId),
     /// Shows the agent's tab and focuses its terminal (by `agent_session_id`).
     FocusAgent(String),

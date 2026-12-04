@@ -4,6 +4,7 @@ use manta_app::state::{
 };
 use manta_app::ui::prefs::UiPrefs;
 use manta_core::connection::WorktreeKey;
+use manta_core::driver::{RoutineInfo, RoutineKind};
 
 fn agent(id: &str) -> TabKind {
     TabKind::Agent {
@@ -1069,5 +1070,39 @@ fn open_compare_sync_is_singleton_per_worktree_and_cleans_up_on_close() {
     assert_ne!(reopened_id, compare_id);
     assert_eq!(wt.tabs.len(), 2);
     assert_eq!(wt.active_tab, Some(reopened_id));
+    assert_layout_valid(&wt);
+}
+
+fn slugify(signature: &str) -> RoutineInfo {
+    RoutineInfo {
+        kind: RoutineKind::Function,
+        schema: Some("public".into()),
+        name: "slugify".into(),
+        signature: Some(signature.into()),
+        table: None,
+    }
+}
+
+#[test]
+fn open_routine_dedupes_by_signature() {
+    let mut wt = WorktreeState::default();
+    let first = wt.open_routine(slugify("text"));
+    assert_eq!(wt.tabs[0].title, "slugify");
+    assert_eq!(
+        wt.tabs[0].kind,
+        TabKind::Routine {
+            routine: slugify("text")
+        }
+    );
+
+    let other = wt.open_object("users".into());
+    assert_eq!(wt.open_routine(slugify("text")), first);
+    assert_eq!(wt.tabs.len(), 2);
+    assert_eq!(wt.active_tab, Some(first));
+    assert_ne!(other, first);
+
+    let overload = wt.open_routine(slugify("text, integer"));
+    assert_ne!(overload, first);
+    assert_eq!(wt.tabs.len(), 3);
     assert_layout_valid(&wt);
 }

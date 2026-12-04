@@ -213,6 +213,7 @@ fn tab_icon(shell: &Shell, tab: &TabState) -> IconName {
         TabKind::Query { .. } => IconName::SquareCode,
         TabKind::Result { .. } => IconName::Rows3,
         TabKind::ErDiagram { .. } => IconName::Network,
+        TabKind::Routine { .. } => IconName::SquareCode,
         TabKind::CompareSync => IconName::GitCompare,
     }
 }
@@ -904,6 +905,7 @@ fn pane(
             Some((view, _)) => view.clone().into_any_element(),
             None => empty_state(p, "Loading…").into_any_element(),
         },
+        TabKind::Routine { .. } => empty_state(p, "Loading…").into_any_element(),
         TabKind::CompareSync => match shell.compare_syncs.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
             None => empty_state(p, "Loading…").into_any_element(),
