@@ -27,6 +27,7 @@ pub mod plan_panel;
 pub mod plus_menu;
 pub mod query_editor;
 pub mod result_grid;
+pub mod routine_view;
 pub mod schema_inspector;
 pub mod shell_slot;
 pub mod structure_editor;

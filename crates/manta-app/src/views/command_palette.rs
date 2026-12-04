@@ -20,6 +20,7 @@ use manta_app::ui::shortcuts::{
 use manta_app::ui::theme_runtime::palette;
 
 use crate::panes::Shell;
+use crate::views::routine_view::routine_icon;
 
 const WIDTH: f32 = 560.;
 const LIST_MAX_HEIGHT: f32 = 380.;
@@ -121,6 +122,7 @@ fn item_icon(item: &PaletteItem) -> IconName {
         (PaletteKind::Database, _) => IconName::Database,
         (PaletteKind::Table, _) => IconName::Table,
         (PaletteKind::View, _) => IconName::Eye,
+        (_, PaletteTarget::OpenRoutine(_, routine)) => routine_icon(routine.kind),
         (PaletteKind::Routine, _) => IconName::SquareCode,
         (PaletteKind::Tab, _) => IconName::AppWindow,
         (PaletteKind::Agent, _) => IconName::Bot,

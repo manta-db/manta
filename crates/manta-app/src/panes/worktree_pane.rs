@@ -9,7 +9,10 @@ use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_app::explorer::{LoadError, Loadable, SchemaGroup, kind_heading, shows_schema_level};
+use manta_app::explorer::{
+    LoadError, Loadable, RoutineGroup, SchemaGroup, group_routines, kind_heading,
+    shows_schema_level, tree_schemas,
+};
 use manta_app::grid::object_ref;
 use manta_app::table_ops::TableOpKind;
 use manta_app::ui::brand::agent_icon;
@@ -19,9 +22,11 @@ use manta_app::ui::theme_runtime::{mono_font, palette};
 use manta_app::ui::tokens::Palette;
 use manta_core::agent::AgentKind;
 use manta_core::connection::{ConnectionConfig, EngineKind, WorktreeKey};
+use manta_core::driver::RoutineInfo;
 
 use super::Shell;
 use crate::views::backup_restore_dialog::BackupRestoreTab;
+use crate::views::routine_view::routine_icon;
 
 /// Left padding added per tree level.
 const INDENT: f32 = 12.;
@@ -551,7 +556,11 @@ fn object_tree(shell: &Shell, key: &WorktreeKey, cx: &Context<Shell>) -> Div {
     let p = palette(cx);
     let read_only = shell.is_read_only(key);
     let conn = shell.connection(&key.connection_id);
-    match shell.objects.get(key) {
+    let routines = match shell.routines.get(key) {
+        Some(Loadable::Ready(list)) => list.as_slice(),
+        _ => &[],
+    };
+    let tree = match shell.objects.get(key) {
         None | Some(Loadable::Loading) => row(1).text_color(rgb(p.muted)).child("Loading objects…"),
         Some(Loadable::Failed(err)) => {
             let target = key.clone();
@@ -575,7 +584,7 @@ fn object_tree(shell: &Shell, key: &WorktreeKey, cx: &Context<Shell>) -> Div {
                     }),
                 ))
         }
-        Some(Loadable::Ready(groups)) if groups.is_empty() => {
+        Some(Loadable::Ready(groups)) if groups.is_empty() && routines.is_empty() => {
             let empty = row(1)
                 .text_color(rgb(p.muted))
                 .child(div().flex_1().min_w_0().truncate().child("No tables or views"));
@@ -599,13 +608,30 @@ fn object_tree(shell: &Shell, key: &WorktreeKey, cx: &Context<Shell>) -> Div {
         }
         Some(Loadable::Ready(groups)) => {
             let engine = conn.map(|c| c.engine);
-            let with_schema = shows_schema_level(&key.database, groups);
-            div().children(
-                groups
-                    .iter()
-                    .map(|g| schema_group(key, engine, read_only, g, with_schema, cx)),
-            )
+            // A schema holding only routines has no object group: show it with no kinds.
+            let schemas: Vec<SchemaGroup> = tree_schemas(groups, routines)
+                .into_iter()
+                .map(|schema| SchemaGroup {
+                    schema,
+                    kinds: Vec::new(),
+                })
+                .collect();
+            let with_schema = shows_schema_level(&key.database, &schemas);
+            let mut routine_groups = group_routines(routines);
+            div().children(schemas.iter().map(|s| {
+                let group = groups.iter().find(|g| g.schema == s.schema).unwrap_or(s);
+                let routines = routine_groups.remove(&s.schema).unwrap_or_default();
+                schema_group(key, engine, read_only, group, routines, with_schema, cx)
+            }))
         }
+    };
+    match (shell.objects.get(key), shell.routines.get(key)) {
+        (Some(Loadable::Ready(_)), Some(Loadable::Failed(err))) => tree.child(
+            row(1)
+                .text_color(rgb(p.muted))
+                .child(format!("Couldn't load routines: {err}")),
+        ),
+        _ => tree,
     }
 }
 
@@ -621,11 +647,13 @@ fn kind_icon(kind: &str) -> IconName {
 /// One schema's objects (under a schema row when `with_schema`), each kind under a
 /// `TABLES n` / `VIEWS n` heading; clicking an object opens (or shows) its Table tab, and
 /// right-clicking offers `Open Table`, `Open Structure`, and (for tables) lifecycle ops.
+/// The schema's routines follow, one `FUNCTIONS n`-style heading per kind.
 fn schema_group(
     key: &WorktreeKey,
     engine: Option<EngineKind>,
     read_only: bool,
     group: &SchemaGroup,
+    routines: Vec<RoutineGroup>,
     with_schema: bool,
     cx: &Context<Shell>,
 ) -> Div {
@@ -762,6 +790,144 @@ fn schema_group(
                     .into_any_element()
                 }))
         }))
+        .children(routines.into_iter().map(|g| {
+            let icon = routine_icon(g.kind);
+            div()
+                .child(section(
+                    depth,
+                    &kind_heading(g.kind.as_str()),
+                    g.items.len(),
+                    cx,
+                ))
+                .children(
+                    g.items
+                        .into_iter()
+                        .map(|r| routine_row(&shell, key, depth, icon, r, cx)),
+                )
+        }))
+}
+
+/// A routine: its name with a muted `(signature)` or ` on <table>`; a click opens its tab.
+fn routine_row(
+    shell: &WeakEntity<Shell>,
+    key: &WorktreeKey,
+    depth: usize,
+    icon: IconName,
+    routine: RoutineInfo,
+    cx: &Context<Shell>,
+) -> AnyElement {
+    let p = palette(cx);
+    let suffix = match (&routine.signature, &routine.table) {
+        (Some(sig), _) if !sig.is_empty() => Some(format!("({sig})")),
+        (_, Some(table)) => Some(format!(" on {table}")),
+        _ => None,
+    };
+    let target = key.clone();
+    let open = routine.clone();
+    row(depth)
+        .id(SharedString::from(format!(
+            "routine-{}-{routine:?}",
+            key.as_slug()
+        )))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(p.hover)))
+        .child(Icon::new(icon).size(px(13.)).text_color(rgb(p.muted)))
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .child(div().min_w_0().truncate().child(routine.name.clone()))
+                .when_some(suffix, |d, suffix| {
+                    d.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(p.muted))
+                            .child(suffix),
+                    )
+                }),
+        )
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            this.focus.focus(window, cx);
+            this.open_routine(&target, open.clone(), cx);
+        }))
+        .context_menu(routine_context_menu(
+            shell.clone(),
+            key.clone(),
+            routine,
+            icon,
+        ))
+        .into_any_element()
+}
+
+fn routine_context_menu(
+    shell: WeakEntity<Shell>,
+    key: WorktreeKey,
+    routine: RoutineInfo,
+    open_icon: IconName,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _, _| {
+        let (shell_open, key_open, r_open) = (shell.clone(), key.clone(), routine.clone());
+        let (shell_query, key_query, r_query) = (shell.clone(), key.clone(), routine.clone());
+        let (shell_ddl, key_ddl, r_ddl) = (shell.clone(), key.clone(), routine.clone());
+        let name = routine.display_name();
+        menu.item(
+            PopupMenuItem::new("Open")
+                .icon(open_icon)
+                .on_click(move |_, window, cx| {
+                    shell_open
+                        .update(cx, |this, cx| {
+                            this.focus.focus(window, cx);
+                            this.open_routine(&key_open, r_open.clone(), cx);
+                        })
+                        .ok();
+                }),
+        )
+        .item(
+            PopupMenuItem::new("Open in Query")
+                .icon(IconName::SquareCode)
+                .on_click(move |_, _, cx| {
+                    shell_query
+                        .update(cx, |this, cx| {
+                            let key = key_query.clone();
+                            this.with_routine_ddl(
+                                &key_query,
+                                r_query.clone(),
+                                move |this, ddl, cx| {
+                                    this.open_query_with(&key, ddl, None, None, cx)
+                                },
+                                cx,
+                            );
+                        })
+                        .ok();
+                }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new("Copy name")
+                .icon(IconName::Copy)
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
+                }),
+        )
+        .item(
+            PopupMenuItem::new("Copy DDL")
+                .icon(IconName::Copy)
+                .on_click(move |_, _, cx| {
+                    shell_ddl
+                        .update(cx, |this, cx| {
+                            this.with_routine_ddl(
+                                &key_ddl,
+                                r_ddl.clone(),
+                                |_, ddl, cx| cx.write_to_clipboard(ClipboardItem::new_string(ddl)),
+                                cx,
+                            );
+                        })
+                        .ok();
+                }),
+        )
+    }
 }
 
 fn object_context_menu(

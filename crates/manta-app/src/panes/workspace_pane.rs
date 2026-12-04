@@ -28,6 +28,7 @@ use super::Shell;
 use crate::views::approval_drawer::{self, ApprovalCard};
 use crate::views::import_status::{self, ImportToastActions};
 use crate::views::plus_menu::plus_menu;
+use crate::views::routine_view::routine_icon;
 
 /// Agent sessions whose tab is visible in the worktree's layout.
 fn visible_sessions(worktree: &WorktreeState) -> Vec<&str> {
@@ -213,7 +214,7 @@ fn tab_icon(shell: &Shell, tab: &TabState) -> IconName {
         TabKind::Query { .. } => IconName::SquareCode,
         TabKind::Result { .. } => IconName::Rows3,
         TabKind::ErDiagram { .. } => IconName::Network,
-        TabKind::Routine { .. } => IconName::SquareCode,
+        TabKind::Routine { routine } => routine_icon(routine.kind),
         TabKind::CompareSync => IconName::GitCompare,
     }
 }
@@ -905,7 +906,10 @@ fn pane(
             Some((view, _)) => view.clone().into_any_element(),
             None => empty_state(p, "Loading…").into_any_element(),
         },
-        TabKind::Routine { .. } => empty_state(p, "Loading…").into_any_element(),
+        TabKind::Routine { .. } => match shell.routine_views.get(&(key.clone(), id)) {
+            Some(view) => view.clone().into_any_element(),
+            None => empty_state(p, "Loading…").into_any_element(),
+        },
         TabKind::CompareSync => match shell.compare_syncs.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
             None => empty_state(p, "Loading…").into_any_element(),

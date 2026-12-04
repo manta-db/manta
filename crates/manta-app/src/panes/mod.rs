@@ -66,7 +66,9 @@ use manta_app::ui::theme_runtime::{
 use manta_core::agent::{AgentKind, AgentLaunchSpec};
 use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalState};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
-use manta_core::driver::{DriverProvider as _, ObjectSchema};
+use manta_core::driver::{
+    DriverProvider as _, ObjectSchema, RoutineDefinition, RoutineInfo, RoutineKind, routine_matches,
+};
 use manta_core::ipc::UiEvent;
 use manta_terminal::pty::PtySession;
 use manta_terminal::view::TerminalView;
@@ -100,6 +102,7 @@ use crate::views::query_editor::{
     file_label,
 };
 use crate::views::result_grid::ResultGrid;
+use crate::views::routine_view::{RoutineEvent, RoutineView};
 use crate::views::shell_slot::ShellSlot;
 use crate::views::structure_editor::{StructureEditor, StructureEvent};
 use crate::views::tabular_grid::{
@@ -161,6 +164,8 @@ pub struct Shell {
     completion_schemas: HashMap<WorktreeKey, CompletionSchema>,
     /// Full introspected schema objects per database, from the same load, for ER diagrams.
     schemas: HashMap<WorktreeKey, Arc<Vec<ObjectSchema>>>,
+    /// Routines, triggers, sequences, events and macros per database, reloaded with `objects`.
+    routines: HashMap<WorktreeKey, Loadable<Vec<RoutineInfo>>>,
     /// Databases whose object tree the user folded.
     collapsed: HashSet<WorktreeKey>,
     /// The open "new connection" or "edit connection" form, shown in place of the workspace.
@@ -205,6 +210,9 @@ pub struct Shell {
     new_tables: HashMap<(WorktreeKey, TabId), (Entity<StructureEditor>, Subscription)>,
     /// Views of ER Diagram tabs (`TabKind::ErDiagram`), with their `ErDiagramEvent` subscription.
     er_diagrams: HashMap<(WorktreeKey, TabId), (Entity<ErDiagramView>, Subscription)>,
+    /// Views of Routine tabs (`TabKind::Routine`); their `RoutineEvent` subscriptions are
+    /// detached and end when the view is dropped.
+    routine_views: HashMap<(WorktreeKey, TabId), Entity<RoutineView>>,
     /// Views of Compare & Sync tabs (`TabKind::CompareSync`), with their `CompareSyncEvent` subscription.
     compare_syncs: HashMap<(WorktreeKey, TabId), (Entity<CompareSyncView>, Subscription)>,
     /// Pre-filled source endpoint for a newly opened Compare & Sync tab until its view exists.
@@ -371,6 +379,7 @@ impl Shell {
             objects: HashMap::new(),
             completion_schemas: HashMap::new(),
             schemas: HashMap::new(),
+            routines: HashMap::new(),
             collapsed: HashSet::new(),
             form: None,
             form_restore_focus: None,
@@ -391,6 +400,7 @@ impl Shell {
             import_modal: None,
             new_tables: HashMap::new(),
             er_diagrams: HashMap::new(),
+            routine_views: HashMap::new(),
             compare_syncs: HashMap::new(),
             pending_compare_source: HashMap::new(),
             queries: HashMap::new(),
@@ -830,6 +840,7 @@ impl Shell {
         cx.notify();
         let manager = self.services.manager.clone();
         let (conn, db) = (key.connection_id.clone(), key.database.clone());
+        self.load_routines(key.clone(), cx);
         let job = self.services.runtime.spawn(async move {
             let driver = manager.driver(&conn).await?;
             let summary = driver.get_schema(&db, None).await?;
@@ -851,6 +862,20 @@ impl Shell {
                 shell.sync_available_tables(&key, cx);
                 shell.sync_er_diagrams(&key, cx);
             }
+        });
+    }
+
+    /// Lists `key`'s routines off the UI thread. A failure only affects the routine rows.
+    fn load_routines(&mut self, key: WorktreeKey, cx: &mut Context<Self>) {
+        self.routines.insert(key.clone(), Loadable::Loading);
+        let manager = self.services.manager.clone();
+        let (conn, db) = (key.connection_id.clone(), key.database.clone());
+        let job = self.services.runtime.spawn(async move {
+            let driver = manager.driver(&conn).await?;
+            Ok::<_, LoadError>(driver.list_routines(&db).await?)
+        });
+        Self::on_done(cx, job, move |shell, result, _| {
+            shell.routines.insert(key, result.into());
         });
     }
 
@@ -1209,6 +1234,92 @@ impl Shell {
     fn open_object(&mut self, key: &WorktreeKey, object: String, cx: &mut Context<Self>) {
         self.state.worktree_mut(key).open_object(object);
         cx.notify();
+    }
+
+    /// Shows `routine` of `key` in its Routine tab, opening one unless it is already open.
+    fn open_routine(&mut self, key: &WorktreeKey, routine: RoutineInfo, cx: &mut Context<Self>) {
+        self.state.worktree_mut(key).open_routine(routine);
+        cx.notify();
+    }
+
+    /// Fetches `routine`'s DDL off the UI thread, then hands it to `done`. A failed fetch, a
+    /// vanished object or a hidden body does nothing: the shell has no error toast for it.
+    fn with_routine_ddl(
+        &mut self,
+        key: &WorktreeKey,
+        routine: RoutineInfo,
+        done: impl FnOnce(&mut Self, String, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let manager = self.services.manager.clone();
+        let (conn, db) = (key.connection_id.clone(), key.database.clone());
+        let job = self.services.runtime.spawn(async move {
+            let driver = manager.driver(&conn).await?;
+            Ok::<_, LoadError>(driver.routine_definition(&db, &routine).await?)
+        });
+        Self::on_done(cx, job, move |shell, result, cx| {
+            if let Ok(Some(RoutineDefinition { ddl: Some(ddl), .. })) = result {
+                done(shell, ddl, cx);
+            }
+        });
+    }
+
+    /// Opens the function a trigger calls (`[schema.]name(args)`, as PostgreSQL prints it)
+    /// when `key`'s loaded routines hold it. Trigger functions take no arguments.
+    fn open_trigger_function(&mut self, key: &WorktreeKey, function: &str, cx: &mut Context<Self>) {
+        let name = function.split('(').next().unwrap_or(function);
+        let found = match self.routines.get(key) {
+            Some(Loadable::Ready(list)) => list
+                .iter()
+                .find(|r| {
+                    r.kind == RoutineKind::Function
+                        && r.signature.as_deref().unwrap_or_default().is_empty()
+                        && routine_matches(r, name)
+                })
+                .cloned(),
+            _ => None,
+        };
+        if let Some(routine) = found {
+            self.open_routine(key, routine, cx);
+        }
+    }
+
+    /// Creates the views of the active worktree's Routine tabs that have none yet.
+    fn ensure_routine_views(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.state.active_worktree_key().cloned() else {
+            return;
+        };
+        let Some(worktree) = self.state.worktree(&key) else {
+            return;
+        };
+        let missing: Vec<(TabId, RoutineInfo)> = worktree
+            .tabs
+            .iter()
+            .filter_map(|t| match &t.kind {
+                TabKind::Routine { routine } => Some((t.id, routine.clone())),
+                _ => None,
+            })
+            .filter(|(id, _)| !self.routine_views.contains_key(&(key.clone(), *id)))
+            .collect();
+        for (id, routine) in missing {
+            let view = cx.new(|cx| RoutineView::new(key.clone(), routine, &self.services, cx));
+            let wk = key.clone();
+            cx.subscribe(
+                &view,
+                move |this, _, event: &RoutineEvent, cx| match event {
+                    RoutineEvent::OpenInQuery(ddl) => {
+                        this.open_query_with(&wk, ddl.clone(), None, None, cx);
+                    }
+                    RoutineEvent::OpenTable(object) => this.open_object(&wk, object.clone(), cx),
+                    RoutineEvent::OpenFunction(function) => {
+                        this.open_trigger_function(&wk, function, cx);
+                    }
+                    RoutineEvent::Close => this.close_tab(&wk, id, cx),
+                },
+            )
+            .detach();
+            self.routine_views.insert((key.clone(), id), view);
+        }
     }
 
     /// Opens or activates `object` in `key` and switches its `TableView` to Structure mode.
@@ -2068,6 +2179,7 @@ impl Shell {
         self.tables.remove(&(key.clone(), tab));
         self.new_tables.remove(&(key.clone(), tab));
         self.er_diagrams.remove(&(key.clone(), tab));
+        self.routine_views.remove(&(key.clone(), tab));
         self.compare_syncs.remove(&(key.clone(), tab));
         self.pending_compare_source.remove(&(key.clone(), tab));
         self.queries.remove(&(key.clone(), tab));
@@ -2265,8 +2377,10 @@ impl Shell {
                 self.show_worktree(key.clone(), cx);
                 self.open_object(&key, object, cx);
             }
-            // Task 8 wires routine tabs into the shell.
-            PaletteTarget::OpenRoutine(..) => {}
+            PaletteTarget::OpenRoutine(key, routine) => {
+                self.show_worktree(key.clone(), cx);
+                self.open_routine(&key, routine, cx);
+            }
             PaletteTarget::ActivateTab(key, tab) => {
                 self.show_worktree(key.clone(), cx);
                 self.activate_tab(&key, tab, window, cx);
@@ -2601,6 +2715,20 @@ impl Shell {
                             ),
                         });
                     }
+                }
+            }
+            if let Some(Loadable::Ready(routines)) = self.routines.get(key) {
+                for routine in routines {
+                    let subtitle = match &routine.schema {
+                        Some(schema) if with_schema => format!("{location} · {schema}"),
+                        _ => location.clone(),
+                    };
+                    items.push(PaletteItem {
+                        title: routine.display_name(),
+                        subtitle: Some(subtitle),
+                        kind: PaletteKind::Routine,
+                        target: PaletteTarget::OpenRoutine(key.clone(), routine.clone()),
+                    });
                 }
             }
         }
@@ -3505,6 +3633,8 @@ impl Shell {
         }
         self.er_diagrams
             .retain(|(key, _), _| key.connection_id != id);
+        self.routine_views
+            .retain(|(key, _), _| key.connection_id != id);
         self.compare_syncs
             .retain(|(key, _), _| key.connection_id != id);
         self.pending_compare_source
@@ -3524,7 +3654,10 @@ impl Shell {
                 self.completion_schemas
                     .retain(|key, _| key.connection_id != id);
                 self.schemas.retain(|key, _| key.connection_id != id);
+                self.routines.retain(|key, _| key.connection_id != id);
                 self.er_diagrams
+                    .retain(|(key, _), _| key.connection_id != id);
+                self.routine_views
                     .retain(|(key, _), _| key.connection_id != id);
                 self.compare_syncs
                     .retain(|(key, _), _| key.connection_id != id);
@@ -4549,6 +4682,7 @@ impl Render for Shell {
         self.ensure_table_views(window, cx);
         self.ensure_new_table_views(window, cx);
         self.ensure_er_views(window, cx);
+        self.ensure_routine_views(cx);
         self.ensure_compare_views(window, cx);
         self.ensure_query_views(window, cx);
         self.ensure_result_views(cx);
