@@ -822,7 +822,7 @@ impl DriverAdapter for MySqlDriver {
                 None,
             ),
             RoutineKind::Event => (
-                "SELECT STATUS, EVENT_TYPE, INTERVAL_VALUE, INTERVAL_FIELD, EXECUTE_AT, DEFINER \
+                "SELECT STATUS, EVENT_TYPE, CAST(INTERVAL_VALUE AS CHAR), INTERVAL_FIELD, CAST(EXECUTE_AT AS CHAR), DEFINER \
                  FROM information_schema.EVENTS WHERE EVENT_SCHEMA = ? AND EVENT_NAME = ?",
                 "EVENT",
                 "Create Event",

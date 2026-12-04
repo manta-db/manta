@@ -731,6 +731,13 @@ async fn live_mysql_routines() {
         )
         .await
         .is_ok();
+    let has_once = d
+        .execute_write(
+            &db,
+            "CREATE EVENT once_ev ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 1 DAY DO DELETE FROM orders",
+        )
+        .await
+        .is_ok();
     let is_maria = d.engine() == EngineKind::MariaDb;
     if is_maria {
         d.execute_write(&db, "CREATE SEQUENCE s1").await.unwrap();
@@ -782,6 +789,16 @@ async fn live_mysql_routines() {
         let ev = find(RoutineKind::Event, "purge");
         let def = d.routine_definition(&db, ev).await.unwrap().unwrap();
         assert!(ddl(def).contains("purge"));
+    }
+    if has_once {
+        let ev = find(RoutineKind::Event, "once_ev");
+        let def = d.routine_definition(&db, ev).await.unwrap().unwrap();
+        let schedule = def.properties.iter().find(|(k, _)| k == "schedule");
+        assert!(
+            schedule.is_some_and(|(_, v)| !v.is_empty()),
+            "{:?}",
+            def.properties
+        );
     }
     if is_maria {
         let seq = find(RoutineKind::Sequence, "s1");
