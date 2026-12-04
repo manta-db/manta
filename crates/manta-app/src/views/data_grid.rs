@@ -507,7 +507,8 @@ pub struct RowNumberGutter {
     pub row_count: usize,
     /// Leading staged draft rows rendered as `"+"` with [`RowTone::Draft`].
     pub draft_count: usize,
-    /// Optional per-display-index row tone; defaults to [`RowTone::Normal`].
+    /// Optional per-display-index row tone; defaults to [`RowTone::Normal`]. Called at paint
+    /// for the visible rows only, so it may answer for just the rows the list built this frame.
     pub row_tone: Option<GutterRowToneFn>,
     /// Optional click handler `(display_index, modifiers, window, cx)`.
     pub on_click: Option<GutterRowClickFn>,

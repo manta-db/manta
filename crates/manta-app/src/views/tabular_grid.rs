@@ -2,8 +2,11 @@
 //! inline edits staged until committed) and a Structure view powered by [`StructureEditor`].
 //! A Schema tab hosts [`StructureEditor`] alone. All driver calls run on the tokio runtime.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
@@ -153,6 +156,10 @@ pub struct TableView {
     confirm_trap_focus: FocusHandle,
     committing: bool,
     commit_status: Option<CommitStatus>,
+    /// [`Self::enriched_columns`] of the current page and schema; `None` once either changes.
+    enriched_cache: Option<Rc<Vec<ColumnInfo>>>,
+    /// Gutter tone of each row `render_rows` built this frame, keyed by display index.
+    visible_tones: Rc<RefCell<HashMap<usize, data_grid::RowTone>>>,
     list_scroll: UniformListScrollHandle,
     h_scroll: ScrollHandle,
     /// The running page fetch; aborting it drops the driver future, which cancels the query.
@@ -319,6 +326,8 @@ impl TableView {
             confirm_trap_focus: cx.focus_handle(),
             committing: false,
             commit_status: None,
+            enriched_cache: None,
+            visible_tones: Rc::default(),
             list_scroll: UniformListScrollHandle::new(),
             h_scroll: ScrollHandle::new(),
             in_flight: None,
@@ -528,6 +537,7 @@ impl TableView {
             job.abort();
         }
         self.schema = Loadable::Loading;
+        self.enriched_cache = None;
         self.referencing = Loadable::Loading;
         let manager = self.manager.clone();
         let (conn, db, object) = (
@@ -547,6 +557,7 @@ impl TableView {
         self.schema_tasks.push(job.abort_handle());
         Self::on_done(cx, job, |view, result, cx| {
             view.schema = result.into();
+            view.enriched_cache = None;
             if let Loadable::Ready(object) = &view.schema
                 && let Some((editor, _)) = &view.structure
             {
@@ -729,6 +740,7 @@ impl TableView {
                 Ok(result) => {
                     let widths = column_widths(&result);
                     view.page = Some(Page { result, widths });
+                    view.enriched_cache = None;
                     view.selection.clear();
                     if view
                         .selected_draft
@@ -895,6 +907,16 @@ impl TableView {
         } else {
             Vec::new()
         }
+    }
+
+    /// [`Self::enriched_columns`], cached until the page or the schema changes.
+    fn enriched_columns_rc(&mut self) -> Rc<Vec<ColumnInfo>> {
+        if let Some(cols) = &self.enriched_cache {
+            return cols.clone();
+        }
+        let cols = Rc::new(self.enriched_columns());
+        self.enriched_cache = Some(cols.clone());
+        cols
     }
 
     fn sync_filter_bar_columns(&mut self, cx: &mut Context<Self>) {
@@ -2331,9 +2353,13 @@ impl TableView {
             .child(access_pill(self.access, cx))
     }
 
-    fn render_grid(&self, page: &Page, cx: &mut Context<Self>) -> AnyElement {
+    fn render_grid(
+        &self,
+        page: &Page,
+        enriched_cols: &[ColumnInfo],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = palette(cx);
-        let enriched_cols = self.enriched_columns();
         let header = data_grid::header_row(
             p,
             enriched_cols.iter().enumerate().map(|(c, column)| {
@@ -2356,30 +2382,19 @@ impl TableView {
         );
         let draft_count = self.staged.inserts.len();
         let total_rows = draft_count + page.result.rows.len();
-        let mut row_tones = Vec::with_capacity(total_rows);
-        for _ in 0..draft_count {
-            row_tones.push(data_grid::RowTone::Draft);
-        }
-        for r in 0..page.result.rows.len() {
-            let deleted = self
-                .editable_row_pk(r)
-                .is_some_and(|pk| self.staged.is_deleted(&pk));
-            let tone = if deleted {
-                data_grid::RowTone::Deleted
-            } else if self.selection.contains(r) {
-                data_grid::RowTone::Selected
-            } else {
-                data_grid::RowTone::Normal
-            };
-            row_tones.push(tone);
-        }
+        // `render_rows` fills these during prepaint; the gutter reads them at paint.
+        let row_tones = self.visible_tones.clone();
         let view = cx.entity().downgrade();
         let gutter = data_grid::RowNumberGutter {
             start_number: self.offset + 1,
             row_count: total_rows,
             draft_count,
             row_tone: Some(Box::new(move |i| {
-                row_tones.get(i).copied().unwrap_or(data_grid::RowTone::Normal)
+                row_tones
+                    .borrow()
+                    .get(&i)
+                    .copied()
+                    .unwrap_or(data_grid::RowTone::Normal)
             })),
             on_click: Some(Box::new(move |display_index, modifiers, window, cx| {
                 view.update(cx, |this, cx| {
@@ -2479,6 +2494,24 @@ impl TableView {
         )
     }
 
+    /// Shown values of row `r`: borrowed from the page when the row has no staged edit,
+    /// owned with the staged edits substituted otherwise.
+    fn shown_row(&self, r: usize) -> Option<Cow<'_, [Value]>> {
+        let page = self.page.as_ref()?;
+        let mut shown = Cow::Borrowed(page.result.rows.get(r)?.as_slice());
+        let pk = (!self.staged.edits.is_empty())
+            .then(|| self.row_identity_for(r))
+            .flatten();
+        if let Some(pk) = pk {
+            for (c, column) in page.result.columns.iter().enumerate() {
+                if let Some(value) = self.staged.edits.get(&pk, &column.name) {
+                    shown.to_mut()[c] = value.clone();
+                }
+            }
+        }
+        Some(shown)
+    }
+
     fn cell_trigger_info(
         &self,
         row: GridRow,
@@ -2543,12 +2576,16 @@ impl TableView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let p = palette(cx);
+        let visible_tones = self.visible_tones.clone();
+        visible_tones.borrow_mut().clear();
+        let enriched_cols = self.enriched_columns_rc();
+        let can_delete = self.edit_blocked().is_none() && !self.committing;
+        let can_insert = self.insert_blocked().is_none() && !self.committing;
         let Some(page) = &self.page else {
             return Vec::new();
         };
         let span = data_grid::columns_in_view(&page.widths, &self.h_scroll, window);
         let columns = &page.result.columns;
-        let enriched_cols = self.enriched_columns();
         let draft_count = self.staged.inserts.len();
         let schema = match &self.schema {
             Loadable::Ready(schema) => Some(schema),
@@ -2722,6 +2759,9 @@ impl TableView {
                             .into_any_element();
                         self.wrap_inline_picker(cell_el, cell_id, grid_row, c, &weak_self)
                     });
+                    visible_tones
+                        .borrow_mut()
+                        .insert(display_index, data_grid::RowTone::Draft);
                     let row =
                         data_grid::body_row_with_tone(p, display_index, data_grid::RowTone::Draft);
                     return Some(data_grid::spanned_row(row, &span, cells).into_any_element());
@@ -2733,7 +2773,7 @@ impl TableView {
                     .then(|| self.row_identity_for(r))
                     .flatten();
                 let is_deleted = pk.as_ref().is_some_and(|pk| self.staged.is_deleted(pk));
-                let shown_row = self.row_values(r)?;
+                let shown_row = self.shown_row(r)?;
                 let selected = self.selection.contains(r);
                 let tone = if is_deleted {
                     data_grid::RowTone::Deleted
@@ -2742,17 +2782,26 @@ impl TableView {
                 } else {
                     data_grid::RowTone::Normal
                 };
+                // The gutter shows a staged delete only while rows can be edited.
+                let gutter_tone = if is_deleted && !can_delete {
+                    if selected {
+                        data_grid::RowTone::Selected
+                    } else {
+                        data_grid::RowTone::Normal
+                    }
+                } else {
+                    tone
+                };
+                visible_tones.borrow_mut().insert(display_index, gutter_tone);
                 let target_rows: Vec<usize> = if selected && self.selection.len() > 1 {
                     self.selection.rows()
                 } else {
                     vec![r]
                 };
-                let can_duplicate =
-                    self.insert_blocked().is_none() && !self.committing && target_rows.len() == 1;
-                let can_delete = self.edit_blocked().is_none() && !self.committing;
+                let can_duplicate = can_insert && target_rows.len() == 1;
                 let all_targets_deleted = can_delete
                     && target_rows.iter().all(|&tr| {
-                        self.editable_row_pk(tr)
+                        self.row_identity_for(tr)
                             .is_some_and(|pk| self.staged.is_deleted(&pk))
                     });
                 let ref_entries: Vec<(String, FkTarget)> = match &self.referencing {
@@ -3582,7 +3631,7 @@ impl TableView {
             .child(bar)
     }
 
-    fn render_data(&self, cx: &mut Context<Self>) -> Div {
+    fn render_data(&self, enriched_cols: &[ColumnInfo], cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let body = match &self.page {
             Some(page) if page.result.columns.is_empty() => {
@@ -3592,7 +3641,7 @@ impl TableView {
                 let grid_area = div()
                     .size_full()
                     .relative()
-                    .child(self.render_grid(page, cx))
+                    .child(self.render_grid(page, enriched_cols, cx))
                     .when(self.selection.len() >= 2, |d| {
                         d.child(self.render_floating_selection_bar(page, cx))
                     });
@@ -3730,7 +3779,10 @@ impl Render for TableView {
         }
         let p = palette(cx);
         let body = match self.mode {
-            Mode::Data => self.render_data(cx).into_any_element(),
+            Mode::Data => {
+                let enriched_cols = self.enriched_columns_rc();
+                self.render_data(&enriched_cols, cx).into_any_element()
+            }
             // A running export's strip and its toast stay in reach here too.
             Mode::Structure => {
                 let toast = self.export.render_toast(cx);
