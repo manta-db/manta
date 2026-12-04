@@ -323,3 +323,38 @@ fn header_name_budget_leaves_room_for_icons() {
     // Never negative, however narrow the column.
     assert_eq!(header_name_budget(10.0, true, true, true), 0.0);
 }
+
+#[test]
+fn cell_preview_matches_full_format_for_short_values() {
+    for v in [
+        Value::Null,
+        Value::Bool(true),
+        Value::Int(-7),
+        Value::Float(1.5),
+        Value::Text("a\nb".into()),
+        Value::Bytes(vec![0; 64 * 1024]),
+        Value::Json(serde_json::json!({"k": [1, 2]})),
+    ] {
+        let full: String = v
+            .to_string()
+            .chars()
+            .map(|c| if c == '\n' { '↵' } else { c })
+            .collect();
+        assert_eq!(cell_preview(&v), full);
+    }
+}
+
+#[test]
+fn cell_preview_truncates_long_text_and_json_at_200_chars() {
+    let text = Value::Text("é".repeat(5000));
+    assert_eq!(cell_preview(&text), format!("{}…", "é".repeat(200)));
+    let json = Value::Json(serde_json::json!({"k": "x".repeat(10_000)}));
+    let p = cell_preview(&json);
+    assert_eq!(p.chars().count(), 201);
+    assert!(p.starts_with("{\"k\":\"xxx") && p.ends_with('…'));
+}
+
+#[test]
+fn cell_preview_exactly_200_chars_has_no_ellipsis() {
+    assert_eq!(cell_preview(&Value::Text("z".repeat(200))), "z".repeat(200));
+}

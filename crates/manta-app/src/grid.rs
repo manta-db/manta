@@ -393,16 +393,42 @@ pub fn edit_text(value: &Value) -> String {
 
 /// Single-line, length-capped text shown in a grid cell.
 pub fn cell_preview(value: &Value) -> String {
-    let text = value.to_string();
-    let mut out: String = text
-        .chars()
-        .take(PREVIEW_CHARS)
-        .map(|c| if c == '\n' { '↵' } else { c })
-        .collect();
-    if text.chars().nth(PREVIEW_CHARS).is_some() {
-        out.push('…');
+    use std::fmt::Write;
+
+    /// Collects at most `PREVIEW_CHARS + 1` chars (newline -> `↵`), erroring to stop `Display` early.
+    struct Bounded {
+        out: String,
+        chars: usize,
     }
-    out
+    impl Write for Bounded {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            for c in s.chars() {
+                if self.chars > PREVIEW_CHARS {
+                    return Err(std::fmt::Error);
+                }
+                self.out.push(if c == '\n' { '↵' } else { c });
+                self.chars += 1;
+            }
+            Ok(())
+        }
+    }
+
+    let mut buf = Bounded {
+        out: String::new(),
+        chars: 0,
+    };
+    // The only error is our own early stop.
+    let _ = write!(buf, "{value}");
+    if buf.chars > PREVIEW_CHARS {
+        let cut = buf
+            .out
+            .char_indices()
+            .nth(PREVIEW_CHARS)
+            .map_or(buf.out.len(), |(i, _)| i);
+        buf.out.truncate(cut);
+        buf.out.push('…');
+    }
+    buf.out
 }
 
 /// Grid metrics in px (mono 11.5px text), shared by the column sizing and the header layout.
