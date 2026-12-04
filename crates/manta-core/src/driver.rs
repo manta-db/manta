@@ -59,7 +59,9 @@ pub struct PageRequest {
     pub object: String,
     pub limit: usize,
     pub offset: u64,
-    pub sort: Option<SortSpec>,
+    /// Sort keys in priority order; empty means unsorted.
+    #[serde(default)]
+    pub sort: Vec<SortSpec>,
     pub filter: Option<String>,
     /// When true, drivers that support hidden row identifiers (`rowid` on SQLite, `ctid` on
     /// PostgreSQL) return them in [`QueryResult::row_ids`] without adding a visible column.
@@ -213,7 +215,7 @@ pub enum ReadSource {
     Object {
         object: String,
         filter: Option<String>,
-        sort: Option<SortSpec>,
+        sort: Vec<SortSpec>,
     },
 }
 

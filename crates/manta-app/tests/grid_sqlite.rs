@@ -49,7 +49,7 @@ async fn filter_sort_stage_two_cells_commit_and_reload() {
         object: object.clone(),
         limit: PAGE_SIZE,
         offset: 0,
-        sort: next_sort(None, "id").and_then(|asc| next_sort(Some(&asc), "id")),
+        sort: next_sort(&next_sort(&[], "id", false), "id", false),
         filter,
         include_row_id: false,
     };

@@ -548,7 +548,7 @@ impl QueryView {
             object: target.object,
             limit: 1,
             offset: 0,
-            sort: None,
+            sort: Vec::new(),
             filter: Some(target.filter),
             include_row_id: false,
         };

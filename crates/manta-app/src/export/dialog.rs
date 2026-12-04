@@ -20,7 +20,7 @@ pub enum ExportOrigin {
         /// Driver object reference: what is read, and the prefilled SQL table name.
         qualified: String,
         filter: Option<String>,
-        sort: Option<SortSpec>,
+        sort: Vec<SortSpec>,
         total: Option<u64>,
         page_rows: usize,
         page_start: u64,
@@ -167,12 +167,18 @@ impl ExportDialogModel {
                 if let Some(f) = filter {
                     parts.push(format!("WHERE {f}"));
                 }
-                if let Some(s) = sort {
-                    let arrow = match s.direction {
-                        SortDirection::Asc => "↑",
-                        SortDirection::Desc => "↓",
-                    };
-                    parts.push(format!("sorted by {} {arrow}", s.column));
+                if !sort.is_empty() {
+                    let keys: Vec<String> = sort
+                        .iter()
+                        .map(|s| {
+                            let arrow = match s.direction {
+                                SortDirection::Asc => "↑",
+                                SortDirection::Desc => "↓",
+                            };
+                            format!("{} {arrow}", s.column)
+                        })
+                        .collect();
+                    parts.push(format!("sorted by {}", keys.join(", ")));
                 }
                 let hint = (!parts.is_empty()).then(|| parts.join(" · "));
                 let page_hint = format!(
@@ -308,7 +314,7 @@ mod tests {
     use crate::export::writer::preview;
     use manta_core::driver::{ColumnInfo, ObjectSchema, Value};
 
-    fn table(filter: Option<&str>, sort: Option<SortSpec>, total: Option<u64>) -> ExportOrigin {
+    fn table(filter: Option<&str>, sort: Vec<SortSpec>, total: Option<u64>) -> ExportOrigin {
         ExportOrigin::Table {
             object: "orders".into(),
             qualified: "public.orders".into(),
@@ -339,7 +345,7 @@ mod tests {
             column: "created_at".into(),
             direction: SortDirection::Desc,
         };
-        let m = model(table(Some("status = 'paid'"), Some(sort), Some(48213)));
+        let m = model(table(Some("status = 'paid'"), vec![sort], Some(48213)));
         let [a, b] = m.rows_section().unwrap();
         assert_eq!(a.1, "All 48,213 matching rows");
         assert_eq!(
@@ -349,7 +355,7 @@ mod tests {
         assert_eq!(b.1, "This page only");
         assert_eq!(b.2.as_deref(), Some("Rows 1–100"));
 
-        let [a, _] = model(table(None, None, None)).rows_section().unwrap();
+        let [a, _] = model(table(None, Vec::new(), None)).rows_section().unwrap();
         assert_eq!(a.1, "All matching rows");
         assert_eq!(a.2, None);
     }
@@ -372,13 +378,13 @@ mod tests {
             column: "id".into(),
             direction: SortDirection::Asc,
         };
-        let m = model(table(Some("a = 1"), Some(sort.clone()), None));
+        let m = model(table(Some("a = 1"), vec![sort.clone()], None));
         assert_eq!(
             m.source(),
             Some(ReadSource::Object {
                 object: "public.orders".into(),
                 filter: Some("a = 1".into()),
-                sort: Some(sort),
+                sort: vec![sort],
             })
         );
     }
@@ -409,7 +415,7 @@ mod tests {
 
     #[test]
     fn staged_hint_shown_only_with_staged_edits() {
-        let mut m = model(table(None, None, None));
+        let mut m = model(table(None, Vec::new(), None));
         assert_eq!(m.staged_hint(), None);
         if let ExportOrigin::Table { staged_edits, .. } = &mut m.origin {
             *staged_edits = 2;
@@ -419,14 +425,14 @@ mod tests {
 
     #[test]
     fn suggested_names() {
-        let mut m = model(table(None, None, None));
+        let mut m = model(table(None, Vec::new(), None));
         assert_eq!(m.suggested_file_name(), "orders.csv");
         m.settings.format = ExportFormat::Json;
         assert_eq!(m.suggested_file_name(), "orders.json");
         m.settings.format = ExportFormat::SqlInsert;
         assert_eq!(m.suggested_file_name(), "orders.sql");
         assert_eq!(model(query(false)).suggested_file_name(), "query.csv");
-        let mut odd = model(table(None, None, None));
+        let mut odd = model(table(None, Vec::new(), None));
         if let ExportOrigin::Table { object, .. } = &mut odd.origin {
             *object = "a/b\\c:d*e?f\"g<h>i|j".into();
         }
@@ -484,7 +490,7 @@ mod tests {
         let out = preview(q.writer(ddl()), &cols, &rows);
         assert!(!out.contains("CREATE TABLE"), "{out}");
 
-        let mut t = model(table(None, None, None));
+        let mut t = model(table(None, Vec::new(), None));
         t.settings.format = ExportFormat::SqlInsert;
         let out = preview(t.writer(ddl()), &cols, &rows);
         assert!(!out.contains("CREATE TABLE"), "option off: {out}");
@@ -495,7 +501,7 @@ mod tests {
 
     #[test]
     fn postgres_table_names() {
-        let m = model(table(None, None, None));
+        let m = model(table(None, Vec::new(), None));
         assert_eq!(m.title(), "Export orders");
         assert_eq!(m.suggested_file_name(), "orders.csv");
         assert!(matches!(
@@ -528,7 +534,7 @@ mod tests {
 
     #[test]
     fn create_table_ddl_targets_typed_name() {
-        let mut m = model(table(None, None, None));
+        let mut m = model(table(None, Vec::new(), None));
         m.sql_table = " orders_copy ".into();
         let ddl = m.create_table_ddl(&orders_schema());
         assert!(ddl.starts_with("CREATE TABLE \"orders_copy\" ("), "{ddl}");
@@ -599,20 +605,20 @@ mod tests {
 
     #[test]
     fn title_and_create_table() {
-        assert_eq!(model(table(None, None, None)).title(), "Export orders");
+        assert_eq!(model(table(None, Vec::new(), None)).title(), "Export orders");
         assert_eq!(model(query(false)).title(), "Export query result");
-        assert!(model(table(None, None, None)).create_table_available());
+        assert!(model(table(None, Vec::new(), None)).create_table_available());
         assert!(!model(query(false)).create_table_available());
     }
     #[test]
     fn retry_takes_the_current_origin_and_keeps_the_choices() {
-        let mut failed = model(table(Some("bad filter"), None, Some(10)));
+        let mut failed = model(table(Some("bad filter"), Vec::new(), Some(10)));
         failed.settings.format = ExportFormat::SqlInsert;
         failed.settings.sql.rows_per_insert = 1;
         failed.rows = RowsChoice::Loaded;
         failed.sql_table = "orders_copy".into();
-        let r = ExportDialogModel::retry_from(&failed, table(Some("a = 1"), None, Some(3)));
-        assert_eq!(r.origin, table(Some("a = 1"), None, Some(3)));
+        let r = ExportDialogModel::retry_from(&failed, table(Some("a = 1"), Vec::new(), Some(3)));
+        assert_eq!(r.origin, table(Some("a = 1"), Vec::new(), Some(3)));
         assert_eq!(r.settings, failed.settings);
         assert_eq!(r.rows, RowsChoice::Loaded);
         assert_eq!(r.sql_table, "orders_copy");
@@ -620,7 +626,7 @@ mod tests {
         assert_eq!(r.source(), None);
         let mut all = failed.clone();
         all.rows = RowsChoice::All;
-        let r = ExportDialogModel::retry_from(&all, table(Some("a = 1"), None, Some(3)));
+        let r = ExportDialogModel::retry_from(&all, table(Some("a = 1"), Vec::new(), Some(3)));
         assert!(matches!(
             r.source(),
             Some(ReadSource::Object { filter: Some(f), .. }) if f == "a = 1"
@@ -650,6 +656,6 @@ mod tests {
         // Nothing to run again: the file holds exactly what the user saw.
         assert_eq!(m.source(), None);
         assert_eq!(model(query(true)).rows, RowsChoice::All);
-        assert_eq!(model(table(None, None, None)).rows, RowsChoice::All);
+        assert_eq!(model(table(None, Vec::new(), None)).rows, RowsChoice::All);
     }
 }

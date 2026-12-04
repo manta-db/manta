@@ -158,7 +158,7 @@ async fn keyless_table_rowid_updates_and_deletes_single_duplicate_row() {
                 limit: 50,
                 offset: 0,
                 filter: None,
-                sort: None,
+                sort: Vec::new(),
                 include_row_id: true,
             },
         )
@@ -233,7 +233,7 @@ async fn keyless_table_rowid_updates_and_deletes_single_duplicate_row() {
                 limit: 50,
                 offset: 0,
                 filter: None,
-                sort: None,
+                sort: Vec::new(),
                 include_row_id: true,
             },
         )

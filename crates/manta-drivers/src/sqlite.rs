@@ -605,7 +605,7 @@ impl DriverAdapter for SqliteDriver {
                 schema_of(database),
                 &object,
                 filter.as_deref(),
-                sort.as_ref(),
+                &sort,
             ),
         };
         // `with_conn` runs on a blocking thread, so `blocking_send` is allowed here.

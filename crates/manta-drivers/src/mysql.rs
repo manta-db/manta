@@ -974,7 +974,7 @@ impl DriverAdapter for MySqlDriver {
                 self.effective_db(database),
                 &object,
                 filter.as_deref(),
-                sort.as_ref(),
+                &sort,
             ),
         };
         let (mut conn, mut exec) = self.acquire(database).await?;

@@ -1025,7 +1025,7 @@ impl DriverAdapter for PostgresDriver {
                 sort,
             } => {
                 let (schema, table) = split_object(&object);
-                build_select_sql_in(ENGINE, schema, table, filter.as_deref(), sort.as_ref())
+                build_select_sql_in(ENGINE, schema, table, filter.as_deref(), &sort)
             }
         };
         let mut conn = self.acquire(database).await?;

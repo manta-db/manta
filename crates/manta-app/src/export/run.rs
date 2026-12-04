@@ -303,7 +303,7 @@ mod tests {
         ReadSource::Object {
             object: "t".into(),
             filter: None,
-            sort: None,
+            sort: Vec::new(),
         }
     }
 

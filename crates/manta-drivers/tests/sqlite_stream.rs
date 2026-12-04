@@ -30,10 +30,10 @@ fn object(filter: Option<&str>, direction: SortDirection) -> ReadSource {
     ReadSource::Object {
         object: "t".into(),
         filter: filter.map(str::to_string),
-        sort: Some(SortSpec {
+        sort: vec![SortSpec {
             column: "id".into(),
             direction,
-        }),
+        }],
     }
 }
 

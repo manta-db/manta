@@ -59,19 +59,32 @@ pub fn check_filter(
     .map_err(|e| e.to_string())
 }
 
-/// Sort after a click on `column`'s header: ascending, then descending, then unsorted.
-pub fn next_sort(current: Option<&SortSpec>, column: &str) -> Option<SortSpec> {
-    let direction = match current {
-        Some(s) if s.column == column => match s.direction {
-            SortDirection::Asc => SortDirection::Desc,
-            SortDirection::Desc => return None,
-        },
-        _ => SortDirection::Asc,
+/// Sort keys after a click on `column`'s header. The column cycles ascending, descending,
+/// then off. A plain click sorts by that column alone; with `add` (Shift-click) it cycles in
+/// place as one more key and the other keys stay.
+pub fn next_sort(current: &[SortSpec], column: &str, add: bool) -> Vec<SortSpec> {
+    let pos = current.iter().position(|s| s.column == column);
+    // A plain click on one key of a multi-column sort starts over from that column.
+    let restart = !add && current.len() > 1;
+    let direction = match pos.map(|i| current[i].direction) {
+        Some(SortDirection::Asc) if !restart => Some(SortDirection::Desc),
+        Some(SortDirection::Desc) if !restart => None,
+        _ => Some(SortDirection::Asc),
     };
-    Some(SortSpec {
+    let mut keys = if add { current.to_vec() } else { Vec::new() };
+    let spec = direction.map(|direction| SortSpec {
         column: column.to_string(),
         direction,
-    })
+    });
+    match (add.then_some(pos).flatten(), spec) {
+        (Some(i), Some(spec)) => keys[i] = spec,
+        (Some(i), None) => {
+            keys.remove(i);
+        }
+        (None, Some(spec)) => keys.push(spec),
+        (None, None) => {}
+    }
+    keys
 }
 
 /// `rows X–Y of N` for a page of `shown` rows starting at `offset`.

@@ -42,7 +42,7 @@ pub fn build_page_sql_in(
         schema,
         &req.object,
         req.filter.as_deref(),
-        req.sort.as_ref(),
+        &req.sort,
         req.include_row_id,
     );
     let count = format!(
@@ -63,7 +63,7 @@ pub fn build_select_sql_in(
     schema: Option<&str>,
     object: &str,
     filter: Option<&str>,
-    sort: Option<&SortSpec>,
+    sort: &[SortSpec],
 ) -> String {
     build_select_sql_with_projection(engine, schema, object, filter, sort, false)
 }
@@ -73,7 +73,7 @@ fn build_select_sql_with_projection(
     schema: Option<&str>,
     object: &str,
     filter: Option<&str>,
-    sort: Option<&SortSpec>,
+    sort: &[SortSpec],
     include_row_id: bool,
 ) -> String {
     let projection = if include_row_id {
@@ -89,15 +89,18 @@ fn build_select_sql_with_projection(
         "SELECT {projection} {}",
         from_clause(engine, schema, object, filter)
     );
-    if let Some(sort) = sort {
-        let dir = match sort.direction {
-            SortDirection::Asc => "ASC",
-            SortDirection::Desc => "DESC",
-        };
-        sql.push_str(&format!(
-            " ORDER BY {} {dir}",
-            quote_ident(engine, &sort.column)
-        ));
+    if !sort.is_empty() {
+        let keys: Vec<String> = sort
+            .iter()
+            .map(|s| {
+                let dir = match s.direction {
+                    SortDirection::Asc => "ASC",
+                    SortDirection::Desc => "DESC",
+                };
+                format!("{} {dir}", quote_ident(engine, &s.column))
+            })
+            .collect();
+        sql.push_str(&format!(" ORDER BY {}", keys.join(", ")));
     }
     sql
 }
@@ -413,13 +416,37 @@ mod tests {
     }
 
     #[test]
+    fn build_page_sql_orders_by_every_sort_key_in_priority() {
+        let key = |column: &str, direction| SortSpec {
+            column: column.into(),
+            direction,
+        };
+        let req = PageRequest {
+            object: "orders".into(),
+            limit: 10,
+            offset: 0,
+            filter: None,
+            sort: vec![
+                key("status", SortDirection::Asc),
+                key("total", SortDirection::Desc),
+            ],
+            include_row_id: false,
+        };
+        let (my, _) = build_page_sql_in(EngineKind::MySql, None, &req);
+        assert_eq!(
+            my,
+            "SELECT * FROM `orders` ORDER BY `status` ASC, `total` DESC LIMIT 10 OFFSET 0"
+        );
+    }
+
+    #[test]
     fn build_page_sql_projects_hidden_row_id_only_on_sqlite_and_postgres() {
         let req = PageRequest {
             object: "notes".into(),
             limit: 50,
             offset: 0,
             filter: None,
-            sort: None,
+            sort: Vec::new(),
             include_row_id: true,
         };
         let (sq, _) = build_page_sql_in(EngineKind::Sqlite, None, &req);

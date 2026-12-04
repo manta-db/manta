@@ -301,10 +301,10 @@ async fn sqlite_crud_schema_paging() {
                 object: "users".into(),
                 limit: 2,
                 offset: 1,
-                sort: Some(SortSpec {
+                sort: vec![SortSpec {
                     column: "age".into(),
                     direction: SortDirection::Desc,
-                }),
+                }],
                 filter: Some("age > 20".into()),
                 include_row_id: false,
             },

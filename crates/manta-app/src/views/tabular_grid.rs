@@ -121,7 +121,8 @@ pub struct TableView {
     page_error: Option<String>,
     loading: bool,
     offset: u64,
-    sort: Option<SortSpec>,
+    /// Sort keys in priority order (Shift-click a header adds one).
+    sort: Vec<SortSpec>,
     /// The WHERE filter of the shown page (already accepted by the policy check).
     filter: Option<String>,
     filter_bar: Entity<FilterBar>,
@@ -303,7 +304,7 @@ impl TableView {
             page_error: None,
             loading: false,
             offset: 0,
-            sort: None,
+            sort: Vec::new(),
             filter: initial_filter,
             filter_bar,
             compiled_highlights,
@@ -668,7 +669,7 @@ impl TableView {
             object: target.object,
             limit: 1,
             offset: 0,
-            sort: None,
+            sort: Vec::new(),
             filter: Some(target.filter),
             include_row_id: false,
         };
@@ -779,11 +780,11 @@ impl TableView {
         cx.notify();
     }
 
-    fn toggle_sort(&mut self, column: &str, cx: &mut Context<Self>) {
+    fn toggle_sort(&mut self, column: &str, add: bool, cx: &mut Context<Self>) {
         if self.committing {
             return;
         }
-        self.sort = next_sort(self.sort.as_ref(), column);
+        self.sort = next_sort(&self.sort, column, add);
         self.offset = 0;
         self.load_page(cx);
     }
@@ -2372,18 +2373,25 @@ impl TableView {
             enriched_cols.iter().enumerate().map(|(c, column)| {
                 let name = column.name.clone();
                 let pk = column.is_primary_key;
-                let arrow = match &self.sort {
-                    Some(s) if s.column == column.name => Some(match s.direction {
-                        SortDirection::Asc => IconName::ArrowUp,
-                        SortDirection::Desc => IconName::ArrowDown,
-                    }),
-                    _ => None,
-                };
+                let ranked = self.sort.len() > 1;
+                let arrow = self
+                    .sort
+                    .iter()
+                    .position(|s| s.column == column.name)
+                    .map(|i| {
+                        let icon = match self.sort[i].direction {
+                            SortDirection::Asc => IconName::ArrowUp,
+                            SortDirection::Desc => IconName::ArrowDown,
+                        };
+                        (icon, ranked.then_some(i + 1))
+                    });
                 data_grid::header_cell(p, c, page.widths[c], column, pk, arrow)
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(p.hover)))
                     .on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_sort(&name, cx)),
+                        cx.listener(move |this, e: &ClickEvent, _, cx| {
+                            this.toggle_sort(&name, e.modifiers().shift, cx)
+                        }),
                     )
             }),
         );

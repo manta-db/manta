@@ -32,10 +32,10 @@ fn page_req() -> PageRequest {
         object: "orders".into(),
         limit: 50,
         offset: 100,
-        sort: Some(manta_core::driver::SortSpec {
+        sort: vec![manta_core::driver::SortSpec {
             column: "id".into(),
             direction: manta_core::driver::SortDirection::Desc,
-        }),
+        }],
         filter: Some("total > 5".into()),
         include_row_id: false,
     }
@@ -60,7 +60,7 @@ fn select_sql_matches_page_sql_without_limit() {
             Some("public"),
             "orders",
             Some("total > 5"),
-            req.sort.as_ref()
+            &req.sort
         ),
         "SELECT * FROM \"public\".\"orders\" WHERE (total > 5) ORDER BY \"id\" DESC"
     );
@@ -348,10 +348,10 @@ async fn live_pg_roundtrip() {
                 object: t.clone(),
                 limit: 2,
                 offset: 1,
-                sort: Some(manta_core::driver::SortSpec {
+                sort: vec![manta_core::driver::SortSpec {
                     column: "id".into(),
                     direction: manta_core::driver::SortDirection::Asc,
-                }),
+                }],
                 filter: Some("id > 0".into()),
                 include_row_id: false,
             },
@@ -492,7 +492,7 @@ async fn live_pg_read_layer_blocks_nextval_and_insert() {
                 object: t.clone(),
                 limit: 10,
                 offset: 0,
-                sort: None,
+                sort: Vec::new(),
                 filter: Some(format!("nextval('{s}') > 0")),
                 include_row_id: false,
             },
@@ -683,10 +683,10 @@ async fn live_mysql_roundtrip() {
                 object: t.clone(),
                 limit: 2,
                 offset: 1,
-                sort: Some(manta_core::driver::SortSpec {
+                sort: vec![manta_core::driver::SortSpec {
                     column: "id".into(),
                     direction: manta_core::driver::SortDirection::Asc,
-                }),
+                }],
                 filter: Some("id > 0".into()),
                 include_row_id: false,
             },
@@ -826,7 +826,7 @@ async fn live_mysql_read_layer_blocks_insert() {
                 object: t.clone(),
                 limit: 10,
                 offset: 0,
-                sort: None,
+                sort: Vec::new(),
                 filter: Some("1=1) UNION ALL SELECT 1 FROM (SELECT 1".into()),
                 include_row_id: false,
             },
@@ -1325,10 +1325,10 @@ async fn live_pg_stream_read_batches_and_snapshot() {
     let source = ReadSource::Object {
         object: t.clone(),
         filter: None,
-        sort: Some(SortSpec {
+        sort: vec![SortSpec {
             column: "id".into(),
             direction: SortDirection::Asc,
-        }),
+        }],
     };
     let run = d.stream_read("postgres", source, 1000, tx);
     let recv = async {
@@ -1373,10 +1373,10 @@ async fn live_pg_stream_read_object_filter_sort() {
     let source = ReadSource::Object {
         object: t.clone(),
         filter: Some("id <= 3".into()),
-        sort: Some(SortSpec {
+        sort: vec![SortSpec {
             column: "id".into(),
             direction: SortDirection::Desc,
-        }),
+        }],
     };
     let n = d.stream_read("postgres", source, 1000, tx).await.unwrap();
     assert_eq!(n, 3);
@@ -1387,7 +1387,7 @@ async fn live_pg_stream_read_object_filter_sort() {
     let source = ReadSource::Object {
         object: t.clone(),
         filter: Some("id < 0".into()),
-        sort: None,
+        sort: Vec::new(),
     };
     assert_eq!(
         d.stream_read("postgres", source, 1000, tx).await.unwrap(),
@@ -1559,10 +1559,10 @@ async fn live_mysql_stream_read_batches_and_snapshot() {
     let source = ReadSource::Object {
         object: t.clone(),
         filter: None,
-        sort: Some(SortSpec {
+        sort: vec![SortSpec {
             column: "id".into(),
             direction: SortDirection::Asc,
-        }),
+        }],
     };
     let run = d.stream_read("", source, 1000, tx);
     let recv = async {
@@ -1601,10 +1601,10 @@ async fn live_mysql_stream_read_object_filter_sort() {
     let source = ReadSource::Object {
         object: t.clone(),
         filter: Some("id <= 3".into()),
-        sort: Some(SortSpec {
+        sort: vec![SortSpec {
             column: "id".into(),
             direction: SortDirection::Desc,
-        }),
+        }],
     };
     let n = d.stream_read("", source, 1000, tx).await.unwrap();
     assert_eq!(n, 3);
@@ -1615,7 +1615,7 @@ async fn live_mysql_stream_read_object_filter_sort() {
     let source = ReadSource::Object {
         object: t.clone(),
         filter: Some("id < 0".into()),
-        sort: None,
+        sort: Vec::new(),
     };
     assert_eq!(d.stream_read("", source, 1000, tx).await.unwrap(), 0);
     assert!(matches!(rx.recv().await, Some(ReadBatch::Columns(_))));

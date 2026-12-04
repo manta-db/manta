@@ -83,21 +83,46 @@ fn object_refs_are_schema_qualified_only_for_postgres() {
     );
 }
 
+fn key(column: &str, direction: SortDirection) -> SortSpec {
+    SortSpec {
+        column: column.into(),
+        direction,
+    }
+}
+
 #[test]
 fn header_click_cycles_asc_desc_none() {
-    let asc = next_sort(None, "id").expect("asc");
-    assert_eq!(asc.direction, SortDirection::Asc);
-    let desc = next_sort(Some(&asc), "id").expect("desc");
-    assert_eq!(desc.direction, SortDirection::Desc);
-    assert_eq!(next_sort(Some(&desc), "id"), None);
+    use SortDirection::{Asc, Desc};
+    let asc = next_sort(&[], "id", false);
+    assert_eq!(asc, vec![key("id", Asc)]);
+    let desc = next_sort(&asc, "id", false);
+    assert_eq!(desc, vec![key("id", Desc)]);
+    assert_eq!(next_sort(&desc, "id", false), vec![]);
     // Another column starts over at ascending.
+    assert_eq!(next_sort(&desc, "kind", false), vec![key("kind", Asc)]);
+}
+
+#[test]
+fn shift_click_adds_cycles_and_removes_a_key() {
+    use SortDirection::{Asc, Desc};
+    let one = vec![key("a", Desc)];
+    let two = next_sort(&one, "b", true);
+    assert_eq!(two, vec![key("a", Desc), key("b", Asc)]);
+    // A key keeps its priority while it cycles, and leaves after descending.
     assert_eq!(
-        next_sort(Some(&desc), "kind"),
-        Some(SortSpec {
-            column: "kind".into(),
-            direction: SortDirection::Asc
-        })
+        next_sort(&[key("a", Asc), key("b", Asc)], "a", true),
+        vec![key("a", Desc), key("b", Asc)]
     );
+    assert_eq!(next_sort(&two, "a", true), vec![key("b", Asc)]);
+    assert_eq!(
+        next_sort(&two, "b", true),
+        vec![key("a", Desc), key("b", Desc)]
+    );
+    // Shift-click on nothing sorted is a plain first key.
+    assert_eq!(next_sort(&[], "a", true), vec![key("a", Asc)]);
+    // A plain click on one key of several restarts from that column alone.
+    assert_eq!(next_sort(&two, "b", false), vec![key("b", Asc)]);
+    assert_eq!(next_sort(&two, "a", false), vec![key("a", Asc)]);
 }
 
 #[test]

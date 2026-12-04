@@ -19,7 +19,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::grid::{
-    CellKind, ColumnSpan, GRID_KEY_ICON_PX, cell_preview, cell_style_kind, column_width,
+    CellKind, ColumnSpan, GRID_KEY_ICON_PX, GRID_TYPE_CHAR_PX, cell_preview, cell_style_kind, column_width,
     gutter_row_at_y, header_name_budget, row_is_zebra, row_number_column_width, row_number_label,
     visible_columns,
 };
@@ -71,10 +71,12 @@ pub fn header_cell(
     width: Pixels,
     column: &ColumnInfo,
     pk: bool,
-    sort: Option<IconName>,
+    sort: Option<(IconName, Option<usize>)>,
 ) -> Stateful<Div> {
     let has_type = !column.data_type.is_empty();
-    let name_budget = header_name_budget(f32::from(width), pk, sort.is_some(), has_type);
+    let rank = sort.and_then(|(_, rank)| rank);
+    let name_budget = header_name_budget(f32::from(width), pk, sort.is_some(), has_type)
+        - if rank.is_some() { GRID_TYPE_CHAR_PX } else { 0. };
     div()
         .id(("grid-th", c))
         .flex()
@@ -114,12 +116,18 @@ pub fn header_cell(
                     .child(column.data_type.to_lowercase()),
             )
         })
-        .when_some(sort, |d, arrow| {
+        .when_some(sort, |d, (arrow, rank)| {
             d.child(
-                Icon::new(arrow)
-                    .size_3()
+                div()
+                    .flex()
                     .flex_none()
-                    .text_color(rgb(p.accent)),
+                    .items_center()
+                    .text_color(rgb(p.accent))
+                    .child(Icon::new(arrow).size_3())
+                    // Priority of this key when the grid sorts by several columns.
+                    .when_some(rank, |d, n| {
+                        d.child(div().text_size(px(TYPE_SIZE)).child(n.to_string()))
+                    }),
             )
         })
 }
