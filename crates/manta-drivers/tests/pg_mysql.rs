@@ -258,6 +258,118 @@ fn cell(r: &manta_core::driver::QueryResult, row: usize, col: usize) -> &Value {
 
 #[tokio::test]
 #[ignore = "needs MANTA_TEST_PG_URL"]
+async fn live_pg_routines() {
+    use manta_core::driver::{RoutineInfo, RoutineKind};
+    let d = pg().await;
+    let s = uniq("manta_rt");
+    d.execute_write(
+        "postgres",
+        &format!(
+            "CREATE SCHEMA {s}; \
+             CREATE TABLE {s}.orders (id serial); \
+             CREATE FUNCTION {s}.slugify(text) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT lower($1) $$; \
+             CREATE FUNCTION {s}.slugify(text, int) RETURNS text LANGUAGE sql AS $$ SELECT lower($1) || $2 $$; \
+             CREATE PROCEDURE {s}.refresh() LANGUAGE sql AS $$ SELECT 1 $$; \
+             CREATE FUNCTION {s}.audit_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$; \
+             CREATE TRIGGER \"Order Audit\" AFTER INSERT OR UPDATE ON {s}.orders \
+               FOR EACH ROW EXECUTE FUNCTION {s}.audit_fn();"
+        ),
+    )
+    .await
+    .unwrap();
+    let all = d.list_routines("postgres").await.unwrap();
+    let mine: Vec<&RoutineInfo> = all
+        .iter()
+        .filter(|r| r.schema.as_deref() == Some(s.as_str()))
+        .collect();
+    let find = |kind, name: &str| -> Vec<&RoutineInfo> {
+        mine.iter()
+            .copied()
+            .filter(|r| r.kind == kind && r.name == name)
+            .collect()
+    };
+    let slug = find(RoutineKind::Function, "slugify");
+    let sigs: Vec<_> = slug.iter().map(|r| r.signature.as_deref()).collect();
+    assert_eq!(sigs, [Some("text"), Some("text, integer")], "{mine:?}");
+    let refresh = find(RoutineKind::Procedure, "refresh");
+    assert_eq!(refresh.len(), 1);
+    let trg = find(RoutineKind::Trigger, "Order Audit");
+    assert_eq!(trg.len(), 1);
+    assert_eq!(
+        trg[0].table.as_deref(),
+        Some(format!("{s}.orders").as_str())
+    );
+    let seq = find(RoutineKind::Sequence, "orders_id_seq");
+    assert_eq!(seq.len(), 1);
+
+    let def = d
+        .routine_definition("postgres", slug[1])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(def.ddl.unwrap().contains("slugify(text, integer)"));
+    let def = d
+        .routine_definition("postgres", slug[0])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(def.ddl.unwrap().contains("slugify(text)"));
+    let def = d
+        .routine_definition("postgres", trg[0])
+        .await
+        .unwrap()
+        .unwrap();
+    for (k, v) in [
+        ("timing", "AFTER"),
+        ("events", "INSERT OR UPDATE"),
+        ("enabled", "enabled"),
+    ] {
+        assert!(
+            def.properties.contains(&(k.into(), v.into())),
+            "{:?}",
+            def.properties
+        );
+    }
+    let def = d
+        .routine_definition("postgres", seq[0])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        def.properties
+            .contains(&("owned by".into(), "orders.id".into())),
+        "{:?}",
+        def.properties
+    );
+
+    d.execute_write("postgres", &format!("DROP PROCEDURE {s}.refresh()"))
+        .await
+        .unwrap();
+    assert!(
+        d.routine_definition("postgres", refresh[0])
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    if d.execute_write("postgres", "CREATE EXTENSION IF NOT EXISTS pgcrypto")
+        .await
+        .is_ok()
+    {
+        let all = d.list_routines("postgres").await.unwrap();
+        assert!(
+            !all.iter()
+                .any(|r| r.name == "gen_random_uuid" || r.name == "digest"),
+            "extension members leaked"
+        );
+    }
+    d.execute_write("postgres", &format!("DROP SCHEMA {s} CASCADE"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_PG_URL"]
 async fn live_pg_roundtrip() {
     let d = pg().await;
     let t = uniq("rt");

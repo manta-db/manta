@@ -18,9 +18,10 @@ use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{
     CellEdit, ColumnInfo, ColumnOrigin, DataModel, DriverAdapter, DriverCapabilities, FailedRow,
     FailedStatement, ForeignKeyInfo, ImportBatchMsg, ImportedRow, IndexInfo, ObjectSchema,
-    PG_CTID_COL, PageRequest, QueryResult, ReadBatch, ReadSource, ReferencingKey, RowErrorPolicy,
-    RowImportOutcome, RowImportPlan, RowImportProgress, RowMutation, SchemaSummary,
-    ScriptRunResult, SqlChunk, SqlImportOutcome, SqlImportProgress, SqlStreamMsg, Value,
+    PG_CTID_COL, PageRequest, QueryResult, ReadBatch, ReadSource, ReferencingKey,
+    RoutineDefinition, RoutineInfo, RoutineKind, RowErrorPolicy, RowImportOutcome, RowImportPlan,
+    RowImportProgress, RowMutation, SchemaSummary, ScriptRunResult, SqlChunk, SqlImportOutcome,
+    SqlImportProgress, SqlStreamMsg, Value,
 };
 use manta_core::{MantaError, Result};
 use tokio_postgres::tls::MakeTlsConnect;
@@ -712,6 +713,53 @@ async fn run_stream(
     Ok(sent)
 }
 
+/// `pg_trigger.tgtype` bits to (timing, events, level).
+fn decode_tgtype(tgtype: i16) -> (&'static str, String, &'static str) {
+    let timing = if tgtype & 64 != 0 {
+        "INSTEAD OF"
+    } else if tgtype & 2 != 0 {
+        "BEFORE"
+    } else {
+        "AFTER"
+    };
+    let events = [
+        (4, "INSERT"),
+        (16, "UPDATE"),
+        (8, "DELETE"),
+        (32, "TRUNCATE"),
+    ]
+    .iter()
+    .filter(|(bit, _)| tgtype & bit != 0)
+    .map(|(_, n)| *n)
+    .collect::<Vec<_>>()
+    .join(" OR ");
+    (
+        timing,
+        events,
+        if tgtype & 1 != 0 { "ROW" } else { "STATEMENT" },
+    )
+}
+
+/// Rebuilds a `CREATE SEQUENCE` statement from `pg_sequences` columns.
+#[allow(clippy::too_many_arguments)]
+fn compose_sequence_ddl(
+    schema: &str,
+    name: &str,
+    data_type: &str,
+    start: i64,
+    increment: i64,
+    min: i64,
+    max: i64,
+    cycle: bool,
+) -> String {
+    format!(
+        "CREATE SEQUENCE {} AS {data_type} INCREMENT BY {increment} MINVALUE {min} \
+         MAXVALUE {max} START WITH {start} {};",
+        quote_qualified(ENGINE, Some(schema), name),
+        if cycle { "CYCLE" } else { "NO CYCLE" }
+    )
+}
+
 fn kind_label(relkind: &str) -> &'static str {
     match relkind {
         "v" => "view",
@@ -927,6 +975,242 @@ impl DriverAdapter for PostgresDriver {
             database.to_string()
         };
         Ok(SchemaSummary { database, objects })
+    }
+
+    async fn list_routines(&self, database: &str) -> Result<Vec<RoutineInfo>> {
+        let conn = self.acquire(database).await?;
+        let client = conn.client();
+        let mut out = Vec::new();
+        let rows = client
+            .query(
+                "SELECT p.prokind::text, n.nspname::text, p.proname::text, \
+                        pg_get_function_identity_arguments(p.oid) \
+                 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+                 WHERE p.prokind IN ('f','p') \
+                   AND n.nspname NOT IN ('pg_catalog','information_schema') \
+                   AND n.nspname NOT LIKE 'pg\\_toast%' \
+                   AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid \
+                                   AND d.classid = 'pg_proc'::regclass AND d.deptype = 'e')",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        for r in &rows {
+            let prokind: String = r.get(0);
+            out.push(RoutineInfo {
+                kind: if prokind == "p" {
+                    RoutineKind::Procedure
+                } else {
+                    RoutineKind::Function
+                },
+                schema: Some(r.get(1)),
+                name: r.get(2),
+                signature: Some(r.get(3)),
+                table: None,
+            });
+        }
+        let rows = client
+            .query(
+                "SELECT n.nspname::text, t.tgname::text, n.nspname::text || '.' || c.relname::text \
+                 FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE NOT t.tgisinternal \
+                   AND n.nspname NOT IN ('pg_catalog','information_schema') \
+                   AND n.nspname NOT LIKE 'pg\\_toast%' \
+                   AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = t.oid \
+                                   AND d.classid = 'pg_trigger'::regclass AND d.deptype = 'e')",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        for r in &rows {
+            out.push(RoutineInfo {
+                kind: RoutineKind::Trigger,
+                schema: Some(r.get(0)),
+                name: r.get(1),
+                signature: None,
+                table: Some(r.get(2)),
+            });
+        }
+        let rows = client
+            .query(
+                "SELECT n.nspname::text, c.relname::text \
+                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE c.relkind = 'S' \
+                   AND n.nspname NOT IN ('pg_catalog','information_schema') \
+                   AND n.nspname NOT LIKE 'pg\\_toast%' \
+                   AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = c.oid \
+                                   AND d.classid = 'pg_class'::regclass AND d.deptype = 'e')",
+                &[],
+            )
+            .await
+            .map_err(pg_err)?;
+        for r in &rows {
+            out.push(RoutineInfo {
+                kind: RoutineKind::Sequence,
+                schema: Some(r.get(0)),
+                name: r.get(1),
+                signature: None,
+                table: None,
+            });
+        }
+        out.sort_by(|a, b| {
+            (a.kind, &a.schema, &a.name, &a.signature).cmp(&(
+                b.kind,
+                &b.schema,
+                &b.name,
+                &b.signature,
+            ))
+        });
+        Ok(out)
+    }
+
+    async fn routine_definition(
+        &self,
+        database: &str,
+        routine: &RoutineInfo,
+    ) -> Result<Option<RoutineDefinition>> {
+        let conn = self.acquire(database).await?;
+        let client = conn.client();
+        let schema = routine.schema.as_deref().unwrap_or_default();
+        let prop = |k: &str, v: String| (k.to_string(), v);
+        match routine.kind {
+            RoutineKind::Function | RoutineKind::Procedure => {
+                let sig = routine.signature.as_deref().unwrap_or_default();
+                let Some(r) = client
+                    .query_opt(
+                        "SELECT pg_get_functiondef(p.oid), l.lanname::text, p.provolatile::text, \
+                                pg_get_function_result(p.oid), pg_get_userbyid(p.proowner)::text, \
+                                p.prokind::text \
+                         FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+                         JOIN pg_language l ON l.oid = p.prolang \
+                         WHERE n.nspname = $1 AND p.proname = $2 AND p.prokind IN ('f','p') \
+                           AND pg_get_function_identity_arguments(p.oid) = $3",
+                        &[&schema, &routine.name, &sig],
+                    )
+                    .await
+                    .map_err(pg_err)?
+                else {
+                    return Ok(None);
+                };
+                let volatility: String = r.get(2);
+                let prokind: String = r.get(5);
+                let mut properties = vec![
+                    prop("language", r.get(1)),
+                    prop(
+                        "volatility",
+                        match volatility.as_str() {
+                            "i" => "immutable",
+                            "s" => "stable",
+                            _ => "volatile",
+                        }
+                        .to_string(),
+                    ),
+                ];
+                if prokind == "f" {
+                    properties.push(prop("returns", r.get(3)));
+                }
+                properties.push(prop("owner", r.get(4)));
+                Ok(Some(RoutineDefinition {
+                    ddl: Some(r.get(0)),
+                    properties,
+                }))
+            }
+            RoutineKind::Trigger => {
+                let table = routine.table.as_deref().unwrap_or_default();
+                let (tschema, tname) = split_object(table);
+                let Some(r) = client
+                    .query_opt(
+                        "SELECT pg_get_triggerdef(t.oid, true), t.tgtype::int2, t.tgenabled::text, \
+                                t.tgfoid::regprocedure::text \
+                         FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid \
+                         JOIN pg_namespace n ON n.oid = c.relnamespace \
+                         WHERE NOT t.tgisinternal AND n.nspname = $1 AND c.relname = $2 \
+                           AND t.tgname = $3",
+                        &[&tschema.unwrap_or(schema), &tname, &routine.name],
+                    )
+                    .await
+                    .map_err(pg_err)?
+                else {
+                    return Ok(None);
+                };
+                let (timing, events, level) = decode_tgtype(r.get(1));
+                let enabled: String = r.get(2);
+                Ok(Some(RoutineDefinition {
+                    ddl: Some(r.get(0)),
+                    properties: vec![
+                        prop("table", table.to_string()),
+                        prop("timing", timing.to_string()),
+                        prop("events", events),
+                        prop("level", level.to_string()),
+                        prop(
+                            "enabled",
+                            match enabled.as_str() {
+                                "D" => "disabled",
+                                "R" => "replica",
+                                "A" => "always",
+                                _ => "enabled",
+                            }
+                            .to_string(),
+                        ),
+                        prop("function", r.get(3)),
+                    ],
+                }))
+            }
+            RoutineKind::Sequence => {
+                let Some(r) = client
+                    .query_opt(
+                        "SELECT s.data_type::text, s.start_value, s.increment_by, s.min_value, \
+                                s.max_value, s.cycle, s.last_value, \
+                                (SELECT tc.relname::text || '.' || a.attname::text \
+                                   FROM pg_depend d \
+                                   JOIN pg_class tc ON tc.oid = d.refobjid \
+                                   JOIN pg_attribute a ON a.attrelid = d.refobjid \
+                                                      AND a.attnum = d.refobjsubid \
+                                  WHERE d.objid = c.oid AND d.classid = 'pg_class'::regclass \
+                                    AND d.deptype = 'a' LIMIT 1) \
+                         FROM pg_sequences s \
+                         JOIN pg_namespace n ON n.nspname = s.schemaname \
+                         JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = s.sequencename \
+                         WHERE s.schemaname = $1 AND s.sequencename = $2",
+                        &[&schema, &routine.name],
+                    )
+                    .await
+                    .map_err(pg_err)?
+                else {
+                    return Ok(None);
+                };
+                let data_type: String = r.get(0);
+                let (start, inc, min, max): (i64, i64, i64, i64) =
+                    (r.get(1), r.get(2), r.get(3), r.get(4));
+                let ddl = compose_sequence_ddl(
+                    schema,
+                    &routine.name,
+                    &data_type,
+                    start,
+                    inc,
+                    min,
+                    max,
+                    r.get(5),
+                );
+                let mut properties = vec![
+                    prop("type", data_type),
+                    prop("start", start.to_string()),
+                    prop("increment", inc.to_string()),
+                ];
+                if let Some(v) = r.get::<_, Option<i64>>(6) {
+                    properties.push(prop("last value", v.to_string()));
+                }
+                if let Some(v) = r.get::<_, Option<String>>(7) {
+                    properties.push(prop("owned by", v));
+                }
+                Ok(Some(RoutineDefinition {
+                    ddl: Some(ddl),
+                    properties,
+                }))
+            }
+            _ => Ok(None),
+        }
     }
 
     async fn referencing_keys(&self, database: &str, object: &str) -> Result<Vec<ReferencingKey>> {
@@ -1835,6 +2119,30 @@ async fn pg_exec_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_tgtype_after_insert_update_row() {
+        assert_eq!(
+            decode_tgtype(1 | 4 | 16),
+            ("AFTER", "INSERT OR UPDATE".to_string(), "ROW")
+        );
+        assert_eq!(
+            decode_tgtype(2 | 8),
+            ("BEFORE", "DELETE".to_string(), "STATEMENT")
+        );
+        assert_eq!(
+            decode_tgtype(64 | 1 | 4),
+            ("INSTEAD OF", "INSERT".to_string(), "ROW")
+        );
+    }
+
+    #[test]
+    fn compose_sequence_ddl_basic() {
+        assert_eq!(
+            compose_sequence_ddl("public", "s", "bigint", 1, 1, 1, i64::MAX, false),
+            r#"CREATE SEQUENCE "public"."s" AS bigint INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 START WITH 1 NO CYCLE;"#
+        );
+    }
 
     #[test]
     fn open_transaction_probe_never_errors_on_idle_sessions() {
