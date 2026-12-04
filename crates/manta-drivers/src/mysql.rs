@@ -13,9 +13,10 @@ use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{
     CellEdit, ColumnInfo, ColumnOrigin, DataModel, DriverAdapter, DriverCapabilities, FailedRow,
     FailedStatement, ForeignKeyInfo, ImportBatchMsg, IndexInfo, ObjectSchema, PageRequest,
-    QueryResult, ReadBatch, ReadSource, ReferencingKey, RowErrorPolicy, RowImportOutcome,
-    RowImportPlan, RowImportProgress, RowMutation, SchemaSummary, ScriptRunResult, SqlChunk,
-    SqlImportOutcome, SqlImportProgress, SqlStreamMsg, Value,
+    QueryResult, ReadBatch, ReadSource, ReferencingKey, RoutineDefinition, RoutineInfo,
+    RoutineKind, RowErrorPolicy, RowImportOutcome, RowImportPlan, RowImportProgress, RowMutation,
+    SchemaSummary, ScriptRunResult, SqlChunk, SqlImportOutcome, SqlImportProgress, SqlStreamMsg,
+    Value,
 };
 use manta_core::{MantaError, Result};
 use mysql_async::consts::{ColumnFlags, ColumnType};
@@ -542,6 +543,12 @@ fn text(row: &Row, i: usize) -> String {
         .unwrap_or_default()
 }
 
+/// Picks the DDL column by name; NULL or missing column → None.
+fn show_create_ddl(columns: &[String], row: &[Option<String>], wanted: &str) -> Option<String> {
+    let i = columns.iter().position(|c| c == wanted)?;
+    row.get(i).cloned().flatten()
+}
+
 fn is_current_timestamp_keyword(s: &str) -> bool {
     let t = s.trim();
     if t.eq_ignore_ascii_case("CURRENT_TIMESTAMP") {
@@ -724,6 +731,183 @@ impl DriverAdapter for MySqlDriver {
             .await
             .map_err(my_err)?;
         Ok(rows.iter().map(|r| text(r, 0)).collect())
+    }
+
+    async fn list_routines(&self, database: &str) -> Result<Vec<RoutineInfo>> {
+        let db = self
+            .effective_db(database)
+            .ok_or_else(|| MantaError::Driver("no database selected".into()))?
+            .to_string();
+        let mut conn = self.pool.get_conn().await.map_err(my_err)?;
+        let mut queries = vec![
+            (
+                "SELECT ROUTINE_TYPE, ROUTINE_NAME, NULL FROM information_schema.ROUTINES \
+                 WHERE ROUTINE_SCHEMA = ?",
+                None,
+            ),
+            (
+                "SELECT 'TRIGGER', TRIGGER_NAME, EVENT_OBJECT_TABLE FROM information_schema.TRIGGERS \
+                 WHERE TRIGGER_SCHEMA = ?",
+                Some(RoutineKind::Trigger),
+            ),
+            (
+                "SELECT 'EVENT', EVENT_NAME, NULL FROM information_schema.EVENTS \
+                 WHERE EVENT_SCHEMA = ?",
+                Some(RoutineKind::Event),
+            ),
+        ];
+        if self.engine == EngineKind::MariaDb {
+            queries.push((
+                "SELECT 'SEQUENCE', TABLE_NAME, NULL FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'SEQUENCE'",
+                Some(RoutineKind::Sequence),
+            ));
+        }
+        let mut out = Vec::new();
+        for (sql, fixed) in queries {
+            let rows: Vec<Row> = conn.exec(sql, (db.as_str(),)).await.map_err(my_err)?;
+            for r in &rows {
+                let kind = fixed.unwrap_or(if text(r, 0) == "PROCEDURE" {
+                    RoutineKind::Procedure
+                } else {
+                    RoutineKind::Function
+                });
+                out.push(RoutineInfo {
+                    kind,
+                    schema: Some(db.clone()),
+                    name: text(r, 1),
+                    signature: None,
+                    table: r.get::<Option<String>, _>(2).flatten(),
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            (a.kind as u8, &a.schema, &a.name).cmp(&(b.kind as u8, &b.schema, &b.name))
+        });
+        Ok(out)
+    }
+
+    async fn routine_definition(
+        &self,
+        database: &str,
+        routine: &RoutineInfo,
+    ) -> Result<Option<RoutineDefinition>> {
+        let db = self
+            .effective_db(database)
+            .ok_or_else(|| MantaError::Driver("no database selected".into()))?
+            .to_string();
+        let name = routine.name.as_str();
+        // (existence + properties query, SHOW CREATE keyword, DDL column, ROUTINE_TYPE bind)
+        let (meta_sql, show, column, kind_arg) = match routine.kind {
+            RoutineKind::Function | RoutineKind::Procedure => {
+                let (t, show, col) = if routine.kind == RoutineKind::Function {
+                    ("FUNCTION", "FUNCTION", "Create Function")
+                } else {
+                    ("PROCEDURE", "PROCEDURE", "Create Procedure")
+                };
+                (
+                    "SELECT DTD_IDENTIFIER, SECURITY_TYPE, DEFINER, IS_DETERMINISTIC \
+                     FROM information_schema.ROUTINES \
+                     WHERE ROUTINE_SCHEMA = ? AND ROUTINE_NAME = ? AND ROUTINE_TYPE = ?",
+                    show,
+                    col,
+                    Some(t),
+                )
+            }
+            RoutineKind::Trigger => (
+                "SELECT EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION, ACTION_ORIENTATION, DEFINER \
+                 FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ? AND TRIGGER_NAME = ?",
+                "TRIGGER",
+                "SQL Original Statement",
+                None,
+            ),
+            RoutineKind::Event => (
+                "SELECT STATUS, EVENT_TYPE, INTERVAL_VALUE, INTERVAL_FIELD, EXECUTE_AT, DEFINER \
+                 FROM information_schema.EVENTS WHERE EVENT_SCHEMA = ? AND EVENT_NAME = ?",
+                "EVENT",
+                "Create Event",
+                None,
+            ),
+            RoutineKind::Sequence if self.engine == EngineKind::MariaDb => (
+                "SELECT 1 FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND TABLE_TYPE = 'SEQUENCE'",
+                "SEQUENCE",
+                "Create Table",
+                None,
+            ),
+            _ => return Ok(None),
+        };
+        let (mut conn, _guard) = self.acquire(database).await?;
+        let meta: Option<Row> = conn
+            .exec_first(
+                meta_sql,
+                [Some(db.as_str()), Some(name), kind_arg]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>(),
+            )
+            .await
+            .map_err(my_err)?;
+        let Some(meta) = meta else {
+            return Ok(None);
+        };
+        let get = |i: usize| text(&meta, i);
+        let props: Vec<(&str, String)> = match routine.kind {
+            RoutineKind::Function | RoutineKind::Procedure => {
+                let mut p = Vec::new();
+                if routine.kind == RoutineKind::Function {
+                    p.push(("returns", get(0)));
+                }
+                p.extend([
+                    ("security", get(1)),
+                    ("definer", get(2)),
+                    ("deterministic", get(3)),
+                ]);
+                p
+            }
+            RoutineKind::Trigger => vec![
+                ("table", get(0)),
+                ("timing", get(1)),
+                ("events", get(2)),
+                ("level", get(3)),
+                ("definer", get(4)),
+            ],
+            RoutineKind::Event => {
+                let schedule = if get(1) == "RECURRING" {
+                    format!("RECURRING EVERY {} {}", get(2), get(3))
+                } else {
+                    format!("{} AT {}", get(1), get(4))
+                };
+                vec![
+                    ("status", get(0)),
+                    ("schedule", schedule),
+                    ("definer", get(5)),
+                ]
+            }
+            _ => Vec::new(),
+        };
+        let shown: Option<Row> = conn
+            .query_first(format!(
+                "SHOW CREATE {show} {}",
+                quote_qualified(self.engine, Some(&db), name)
+            ))
+            .await
+            .map_err(my_err)?;
+        let ddl = shown.and_then(|r| {
+            let cols: Vec<String> = r
+                .columns_ref()
+                .iter()
+                .map(|c| c.name_str().into_owned())
+                .collect();
+            let vals: Vec<Option<String>> = (0..cols.len())
+                .map(|i| r.get::<Option<String>, _>(i).flatten())
+                .collect();
+            show_create_ddl(&cols, &vals, column)
+        });
+        Ok(Some(RoutineDefinition {
+            ddl,
+            properties: props.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+        }))
     }
 
     async fn get_schema(&self, database: &str, object: Option<&str>) -> Result<SchemaSummary> {
@@ -1694,6 +1878,24 @@ fn my_sql_snippet(sql: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn show_create_ddl_null_is_none() {
+        let cols: Vec<String> = ["Procedure", "sql_mode", "Create Procedure"]
+            .map(String::from)
+            .to_vec();
+        let row =
+            |ddl: Option<&str>| vec![Some("p".into()), Some("".into()), ddl.map(String::from)];
+        assert_eq!(show_create_ddl(&cols, &row(None), "Create Procedure"), None);
+        assert_eq!(
+            show_create_ddl(&cols, &row(Some("CREATE x")), "Create Procedure"),
+            Some("CREATE x".into())
+        );
+        assert_eq!(
+            show_create_ddl(&cols, &row(Some("CREATE x")), "Create Event"),
+            None
+        );
+    }
 
     #[test]
     fn drop_table_if_exists_quotes_schema_and_table() {

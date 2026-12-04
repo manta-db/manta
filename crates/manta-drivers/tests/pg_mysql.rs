@@ -709,6 +709,97 @@ async fn live_pg_batch_leaving_transaction_open_is_rejected_and_rolled_back() {
 
 #[tokio::test]
 #[ignore = "needs MANTA_TEST_MYSQL_URL"]
+async fn live_mysql_routines() {
+    use manta_core::driver::{RoutineInfo, RoutineKind};
+    let d = mysql().await;
+    let db = uniq("manta_rt");
+    d.execute_write("", &format!("CREATE DATABASE {db}"))
+        .await
+        .unwrap();
+    for stmt in [
+        "CREATE TABLE orders (id int)",
+        "CREATE PROCEDURE refresh_stats(IN p_days INT) SELECT p_days",
+        "CREATE FUNCTION add_tax(x DECIMAL(10,2)) RETURNS DECIMAL(10,2) DETERMINISTIC RETURN x * 1.2",
+        "CREATE TRIGGER orders_bi BEFORE INSERT ON orders FOR EACH ROW SET NEW.id = NEW.id + 1",
+    ] {
+        d.execute_write(&db, stmt).await.unwrap();
+    }
+    let has_event = d
+        .execute_write(
+            &db,
+            "CREATE EVENT purge ON SCHEDULE EVERY 1 DAY DO DELETE FROM orders",
+        )
+        .await
+        .is_ok();
+    let is_maria = d.engine() == EngineKind::MariaDb;
+    if is_maria {
+        d.execute_write(&db, "CREATE SEQUENCE s1").await.unwrap();
+    }
+
+    let all = d.list_routines(&db).await.unwrap();
+    assert!(all.iter().all(|r| r.schema.as_deref() == Some(db.as_str())));
+    let find = |kind, name: &str| -> &RoutineInfo {
+        all.iter()
+            .find(|r| r.kind == kind && r.name == name)
+            .unwrap_or_else(|| panic!("{kind:?} {name} missing: {all:?}"))
+    };
+    let proc_ = find(RoutineKind::Procedure, "refresh_stats");
+    let func = find(RoutineKind::Function, "add_tax");
+    let trg = find(RoutineKind::Trigger, "orders_bi");
+    assert_eq!(trg.table.as_deref(), Some("orders"));
+    assert_eq!(proc_.signature, None);
+    let kinds: Vec<_> = all.iter().map(|r| r.kind).collect();
+    assert!(
+        kinds.windows(2).all(|w| (w[0] as u8) <= (w[1] as u8)),
+        "{kinds:?}"
+    );
+
+    let ddl = |def: manta_core::driver::RoutineDefinition| def.ddl.unwrap();
+    let def = d.routine_definition(&db, proc_).await.unwrap().unwrap();
+    assert!(ddl(def).contains("refresh_stats"));
+    let def = d.routine_definition(&db, func).await.unwrap().unwrap();
+    assert!(
+        def.properties
+            .contains(&("deterministic".into(), "YES".into())),
+        "{:?}",
+        def.properties
+    );
+    assert!(ddl(def).contains("add_tax"));
+    let def = d.routine_definition(&db, trg).await.unwrap().unwrap();
+    for (k, v) in [
+        ("timing", "BEFORE"),
+        ("events", "INSERT"),
+        ("table", "orders"),
+    ] {
+        assert!(
+            def.properties.contains(&(k.into(), v.into())),
+            "{:?}",
+            def.properties
+        );
+    }
+    assert!(ddl(def).contains("orders_bi"));
+    if has_event {
+        let ev = find(RoutineKind::Event, "purge");
+        let def = d.routine_definition(&db, ev).await.unwrap().unwrap();
+        assert!(ddl(def).contains("purge"));
+    }
+    if is_maria {
+        let seq = find(RoutineKind::Sequence, "s1");
+        let def = d.routine_definition(&db, seq).await.unwrap().unwrap();
+        assert!(ddl(def).contains("CREATE SEQUENCE"));
+    }
+
+    d.execute_write(&db, "DROP PROCEDURE refresh_stats")
+        .await
+        .unwrap();
+    assert!(d.routine_definition(&db, proc_).await.unwrap().is_none());
+    d.execute_write("", &format!("DROP DATABASE {db}"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_MYSQL_URL"]
 async fn live_mysql_roundtrip() {
     let d = mysql().await;
     let db = "test";
