@@ -1181,6 +1181,7 @@ impl TableView {
             Some(&id) => self.select_draft_cell(id, col, window, cx),
             None => self.select_loaded_cell(display - drafts.len(), col, window, cx),
         }
+        self.wheel.cancel();
         self.list_scroll
             .scroll_to_item(display, ScrollStrategy::Nearest);
         let offset = self.h_scroll.offset();
@@ -2431,14 +2432,7 @@ impl TableView {
                 }
                 // Outside the cells: close the empty menu and give the grid the focus that the
                 // right-click would have given it without a menu.
-                None => {
-                    let grid_focus = view.read(cx).grid_focus.clone();
-                    cx.defer_in(window, move |_, window, cx| {
-                        cx.emit(DismissEvent);
-                        grid_focus.focus(window, cx);
-                    });
-                    menu
-                }
+                None => Self::dismiss_empty_menu(&view, menu, window, cx),
             }
         });
         data_grid::frame(
@@ -2606,6 +2600,22 @@ impl TableView {
             .into_any_element()
     }
 
+    /// Closes a menu that has nothing to show and gives the grid the focus that the right-click
+    /// would have given it without a menu.
+    fn dismiss_empty_menu(
+        view: &Entity<Self>,
+        menu: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let grid_focus = view.read(cx).grid_focus.clone();
+        cx.defer_in(window, move |_, window, cx| {
+            cx.emit(DismissEvent);
+            grid_focus.focus(window, cx);
+        });
+        menu
+    }
+
     /// Context menu of loaded cell (`r`, `c`), built from the current state when it opens.
     fn loaded_cell_menu(
         view: &Entity<Self>,
@@ -2617,14 +2627,14 @@ impl TableView {
     ) -> PopupMenu {
         let this = view.read(cx);
         let Some(page) = &this.page else {
-            return menu;
+            return Self::dismiss_empty_menu(view, menu, window, cx);
         };
         let Some(shown_row) = this.shown_row(r) else {
-            return menu;
+            return Self::dismiss_empty_menu(view, menu, window, cx);
         };
         let columns = &page.result.columns;
         let Some(column) = columns.get(c) else {
-            return menu;
+            return Self::dismiss_empty_menu(view, menu, window, cx);
         };
         let grid_row = GridRow::Loaded(r);
         let can_delete = this.edit_blocked().is_none() && !this.committing;
@@ -2868,7 +2878,7 @@ impl TableView {
             .as_ref()
             .and_then(|page| page.result.columns.get(c))
         else {
-            return menu;
+            return Self::dismiss_empty_menu(view, menu, window, cx);
         };
         let grid_row = GridRow::Draft(draft_id);
         let col_name = column.name.clone();

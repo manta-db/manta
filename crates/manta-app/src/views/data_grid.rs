@@ -539,6 +539,14 @@ impl RowNumberGutter {
 #[derive(Clone, Default)]
 pub struct WheelGlide(Rc<RefCell<GlideState>>);
 
+impl WheelGlide {
+    /// Drops the in-flight glide target so a programmatic scroll (keyboard reveal) is not
+    /// carried further by the remaining glide.
+    pub fn cancel(&self) {
+        self.0.borrow_mut().target = None;
+    }
+}
+
 #[derive(Default)]
 struct GlideState {
     from: f32,
@@ -670,7 +678,8 @@ fn wheel_driver(wheel: &WheelGlide, list_scroll: &UniformListScrollHandle) -> im
 /// gutter column that stays pinned during horizontal scrolling and tracks `list_scroll`
 /// vertically in lockstep. The horizontal scrollbar sits in its own strip below the scrollable
 /// columns and stays visible whenever the columns overflow. With `body_menu`, a right-click
-/// under the header opens the menu it builds.
+/// under the header opens the menu it builds. A caller that passes `body_menu` must clear its
+/// per-cell menu target on a capture-phase right-click, so the body menu does not show a stale cell.
 pub fn frame(
     cx: &App,
     header: Div,
