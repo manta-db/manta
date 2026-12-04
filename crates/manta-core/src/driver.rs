@@ -191,6 +191,95 @@ pub struct SchemaSummary {
     pub objects: Vec<ObjectSchema>,
 }
 
+/// Kind of a stored routine-like object, in sidebar order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutineKind {
+    Function,
+    Procedure,
+    Trigger,
+    Sequence,
+    Event,
+    Macro,
+}
+
+impl RoutineKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Function => "function",
+            Self::Procedure => "procedure",
+            Self::Trigger => "trigger",
+            Self::Sequence => "sequence",
+            Self::Event => "event",
+            Self::Macro => "macro",
+        }
+    }
+}
+
+/// A routine-like object listed by name only; the DDL is fetched lazily.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RoutineInfo {
+    pub kind: RoutineKind,
+    pub schema: Option<String>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    /// Owning table (driver object reference) for triggers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
+}
+
+impl RoutineInfo {
+    /// `name(signature)` when a signature is known, else `name`.
+    pub fn display_name(&self) -> String {
+        match &self.signature {
+            Some(sig) => format!("{}({sig})", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// `name` is bare, `schema.name`, or (triggers) `<table ref>.name`. Case-sensitive.
+pub fn routine_matches(r: &RoutineInfo, name: &str) -> bool {
+    if name == r.name {
+        return true;
+    }
+    let Some(prefix) = name
+        .strip_suffix(r.name.as_str())
+        .and_then(|p| p.strip_suffix('.'))
+    else {
+        return false;
+    };
+    r.schema.as_deref() == Some(prefix) || r.table.as_deref() == Some(prefix)
+}
+
+/// A routine's definition text and engine-specific properties.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutineDefinition {
+    /// None = server hides the body (MySQL without SHOW_ROUTINE/ownership).
+    pub ddl: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub properties: Vec<(String, String)>,
+}
+
+/// A routine with its definition, when fetched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutineDetail {
+    #[serde(flatten)]
+    pub info: RoutineInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<RoutineDefinition>,
+}
+
+/// Agent-facing schema output: the summary plus any requested routines.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SchemaResponse {
+    #[serde(flatten)]
+    pub summary: SchemaSummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routines: Vec<RoutineDetail>,
+}
+
 /// Tabular or structured result returned by read/write query execution.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct QueryResult {
@@ -413,6 +502,22 @@ pub trait DriverAdapter: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Lists routines, triggers, sequences, events and macros in `database` (names only).
+    async fn list_routines(&self, database: &str) -> Result<Vec<RoutineInfo>> {
+        let _ = database;
+        Ok(Vec::new())
+    }
+
+    /// Fetches the definition of `routine`. `Ok(None)` when the object no longer exists.
+    async fn routine_definition(
+        &self,
+        database: &str,
+        routine: &RoutineInfo,
+    ) -> Result<Option<RoutineDefinition>> {
+        let _ = (database, routine);
+        Err(MantaError::Unsupported("routine definitions".into()))
+    }
+
     /// Fetches a paginated slice of rows/items from an object.
     async fn fetch_page(&self, database: &str, req: PageRequest) -> Result<QueryResult>;
 
@@ -521,7 +626,9 @@ pub trait DriverAdapter: Send + Sync {
         row_limit: Option<usize>,
     ) -> Result<ScriptRunResult> {
         let _ = (database, statements, wrap_tx, row_limit);
-        Err(MantaError::Unsupported("multi-statement script execution".into()))
+        Err(MantaError::Unsupported(
+            "multi-statement script execution".into(),
+        ))
     }
 
     /// Closes the underlying connection/pool cleanly.
@@ -814,10 +921,69 @@ mod tests {
         assert!(edit_v.get("extra_sets").is_none());
         assert!(edit_v.get("limit_one").is_none());
 
-        let del: RowDelete =
-            serde_json::from_str(r#"{"primary_key":[["id",{"Int":1}]]}"#).unwrap();
+        let del: RowDelete = serde_json::from_str(r#"{"primary_key":[["id",{"Int":1}]]}"#).unwrap();
         assert!(!del.limit_one);
         let del_v = serde_json::to_value(&del).unwrap();
         assert!(del_v.get("limit_one").is_none());
+    }
+
+    fn routine(kind: RoutineKind, name: &str) -> RoutineInfo {
+        RoutineInfo {
+            kind,
+            schema: Some("public".into()),
+            name: name.into(),
+            signature: None,
+            table: None,
+        }
+    }
+
+    #[test]
+    fn routine_matches_bare_qualified_and_trigger_table() {
+        let f = routine(RoutineKind::Function, "calc");
+        assert!(routine_matches(&f, "calc"));
+        assert!(routine_matches(&f, "public.calc"));
+        assert!(!routine_matches(&f, "other.calc"));
+        assert!(!routine_matches(&f, "Calc"));
+        let t = RoutineInfo {
+            table: Some("public.orders".into()),
+            ..routine(RoutineKind::Trigger, "audit")
+        };
+        assert!(routine_matches(&t, "audit"));
+        assert!(routine_matches(&t, "public.audit"));
+        assert!(routine_matches(&t, "public.orders.audit"));
+    }
+
+    #[test]
+    fn schema_response_omits_empty_routines() {
+        let v = serde_json::to_value(SchemaResponse::default()).unwrap();
+        assert!(v.get("routines").is_none());
+        assert!(v.get("database").is_some() && v.get("objects").is_some());
+    }
+
+    #[test]
+    fn routine_detail_flattens_info() {
+        let d = RoutineDetail {
+            info: RoutineInfo {
+                signature: Some("int".into()),
+                ..routine(RoutineKind::Function, "calc")
+            },
+            definition: None,
+        };
+        assert_eq!(
+            serde_json::to_value(d).unwrap(),
+            serde_json::json!({"kind":"function","schema":"public","name":"calc","signature":"int"})
+        );
+    }
+
+    #[tokio::test]
+    async fn default_list_routines_is_empty() {
+        assert!(Mock(0).list_routines("db").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn default_routine_definition_is_unsupported() {
+        let r = routine(RoutineKind::Function, "calc");
+        let err = Mock(0).routine_definition("db", &r).await.unwrap_err();
+        assert!(matches!(err, MantaError::Unsupported(_)));
     }
 }
