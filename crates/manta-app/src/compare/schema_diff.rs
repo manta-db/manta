@@ -243,7 +243,7 @@ fn collapse_type_whitespace(raw: &str) -> String {
         let next = chars.get(i + 1).copied();
         if ch == ' ' {
             let drop_for_paren = matches!(next, Some('(' | ')' | ',' | '['))
-                || matches!(prev, Some('('));
+                || matches!(prev, Some('(' | ','));
             if drop_for_paren {
                 continue;
             }
@@ -657,6 +657,11 @@ fn diff_columns(
         } else {
             let unsupported_reason = if src.is_generated {
                 Some("Generated column expression is unavailable in schema metadata".to_string())
+            } else if src.is_primary_key || src.is_auto_generated {
+                Some(
+                    "Adding a primary-key or auto-generated column to an existing table is not supported"
+                        .to_string(),
+                )
             } else if target_engine == EngineKind::Sqlite
                 && !src.nullable
                 && src
@@ -1243,6 +1248,7 @@ mod tests {
                 col("b", "bool"),
                 col("c", "varchar(64)"),
                 col("d", "timestamptz"),
+                col("e", "DECIMAL(10, 2)"),
             ],
         )];
         let pg_tgt = vec![table(
@@ -1252,6 +1258,7 @@ mod tests {
                 col("b", "boolean"),
                 col("c", "character varying(64)"),
                 col("d", "timestamp with time zone"),
+                col("e", "NUMERIC(10,2)"),
             ],
         )];
         let pg_diff = diff_schemas(
@@ -1279,6 +1286,34 @@ mod tests {
         assert_eq!(my_diff.tables.len(), 1);
         assert_eq!(my_diff.tables[0].status, DiffStatus::Identical);
         assert!(my_diff.tables[0].items.is_empty());
+    }
+
+    #[test]
+    fn added_primary_key_or_auto_generated_column_is_unsupported_and_unchecked() {
+        let mut pk_col = col("new_id", "integer");
+        pk_col.is_primary_key = true;
+        pk_col.nullable = false;
+        let mut auto_col = col("seq", "integer");
+        auto_col.is_auto_generated = true;
+        let src = vec![table(
+            "items",
+            vec![col("a", "integer"), pk_col, auto_col, col("note", "text")],
+        )];
+        let tgt = vec![table("items", vec![col("a", "integer")])];
+        for engine in [EngineKind::Postgres, EngineKind::MySql, EngineKind::Sqlite] {
+            let diff = diff_schemas(engine, engine, &src, &tgt, None, None);
+            let items = &diff.tables[0].items;
+            let find = |name: &str| items.iter().find(|i| i.name == name).unwrap();
+            for name in ["new_id", "seq"] {
+                let item = find(name);
+                assert_eq!(item.status, DiffStatus::OnlySource);
+                assert!(item.unsupported_reason.is_some(), "{engine:?} {name}");
+                assert!(!item.checked, "{engine:?} {name}");
+            }
+            let note = find("note");
+            assert!(note.unsupported_reason.is_none());
+            assert!(note.checked);
+        }
     }
 
     #[test]

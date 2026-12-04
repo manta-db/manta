@@ -168,7 +168,7 @@ pub fn compile_schema_sync(
                 emit_drop_fk(
                     target_engine,
                     tbl_schema,
-                    &table.table_name,
+                    target_table_name(table),
                     tgt_fk,
                     &mut phase1_drop_fks,
                     &mut validation_issues,
@@ -671,9 +671,26 @@ fn compile_create_table(
     }
 
     for idx in &src.indexes {
-        if idx.is_primary
-            || (target_engine == EngineKind::Sqlite && is_sqlite_autoindex(&idx.name))
-        {
+        if idx.is_primary {
+            // Preserve the Source PK column order (e.g. composite `(b, a)`), which
+            // per-column `is_primary_key` flags alone would reorder to table order.
+            if !idx.columns.is_empty() {
+                let id = full_state.add_index();
+                if let Some(draft) = full_state.indexes.iter_mut().find(|i| i.id == id) {
+                    draft.name = if idx.name.trim().is_empty() {
+                        "PRIMARY".to_string()
+                    } else {
+                        idx.name.clone()
+                    };
+                    draft.name_custom = true;
+                    draft.columns = idx.columns.clone();
+                    draft.is_unique = true;
+                    draft.is_primary = true;
+                }
+            }
+            continue;
+        }
+        if target_engine == EngineKind::Sqlite && is_sqlite_autoindex(&idx.name) {
             continue;
         }
         full_state.add_index();
@@ -965,13 +982,21 @@ fn compile_alter_table(
 
         if fk_valid {
             pending_phase4_fks.push(PendingAddFk {
-                table_name: table.table_name.clone(),
+                table_name: target_table_name(table).to_string(),
                 table_schema: tbl_schema.map(str::to_string),
                 source_table_schema: table.source.as_ref().and_then(|s| s.schema.clone()),
                 fk: src_fk.clone(),
             });
         }
     }
+}
+
+/// Name of the table as it exists on the Target (preserves Target casing for DDL).
+fn target_table_name(table: &TableSchemaDiff) -> &str {
+    table
+        .target
+        .as_ref()
+        .map_or(table.table_name.as_str(), |t| t.name.as_str())
 }
 
 fn fk_matches(case_sensitive: bool, a: &ForeignKeyInfo, b: &ForeignKeyInfo) -> bool {
@@ -1282,6 +1307,103 @@ mod tests {
             indexes,
             foreign_keys,
         }
+    }
+
+    #[test]
+    fn create_table_preserves_composite_primary_key_column_order() {
+        let mut pk = idx("", &["b", "a"], true);
+        pk.is_primary = true;
+        let pairs = table(
+            None,
+            "pairs",
+            vec![
+                col("a", "integer", false, true),
+                col("b", "integer", false, true),
+                col("note", "text", true, false),
+            ],
+            vec![pk],
+            vec![],
+        );
+        for engine in [EngineKind::Postgres, EngineKind::MySql, EngineKind::Sqlite] {
+            let schema = (engine == EngineKind::Postgres).then_some("public");
+            let mut src = pairs.clone();
+            src.schema = schema.map(str::to_string);
+            let diff = diff_schemas(engine, engine, &[src], &[], schema, schema);
+            let script = compile_schema_sync(&diff, engine, schema);
+            assert!(script.validation_issues.is_empty(), "{engine:?}: {:?}", script.validation_issues);
+            let create = script
+                .statements
+                .iter()
+                .find(|s| s.contains("CREATE TABLE"))
+                .unwrap_or_else(|| panic!("{engine:?}: no CREATE TABLE in {:?}", script.statements));
+            let pk_line = create
+                .lines()
+                .find(|l| l.contains("PRIMARY KEY"))
+                .unwrap_or_else(|| panic!("{engine:?}: no PRIMARY KEY in {create}"));
+            let b_pos = pk_line.find('b').unwrap();
+            let a_pos = pk_line[pk_line.find('(').unwrap()..].find('a').unwrap()
+                + pk_line.find('(').unwrap();
+            assert!(b_pos < a_pos, "{engine:?}: PK order lost: {pk_line}");
+            assert!(
+                !script.statements.iter().any(|s| s.contains("INDEX") && s.contains("PRIMARY")),
+                "{engine:?}: PK must not be emitted as a secondary index: {:?}",
+                script.statements
+            );
+        }
+    }
+
+    #[test]
+    fn mysql_fk_drop_and_add_use_target_table_casing() {
+        let users = table(None, "users", vec![col("id", "int", false, true)], vec![], vec![]);
+        let cols = || {
+            vec![
+                col("id", "int", false, true),
+                col("user_id", "int", true, false),
+                col("owner_id", "int", true, false),
+            ]
+        };
+        let src_orders = table(
+            None,
+            "Orders",
+            cols(),
+            vec![],
+            vec![fk(Some("fk_new"), &["user_id"], "users", &["id"])],
+        );
+        let tgt_orders = table(
+            None,
+            "orders",
+            cols(),
+            vec![],
+            vec![fk(Some("fk_old"), &["owner_id"], "users", &["id"])],
+        );
+        let mut diff = diff_schemas(
+            EngineKind::MySql,
+            EngineKind::MySql,
+            &[src_orders, users.clone()],
+            &[tgt_orders, users],
+            None,
+            None,
+        );
+        diff.select_all();
+        let script = compile_schema_sync(&diff, EngineKind::MySql, None);
+        assert!(script.validation_issues.is_empty(), "{:?}", script.validation_issues);
+        let drop = script
+            .statements
+            .iter()
+            .find(|s| s.contains("DROP FOREIGN KEY"))
+            .expect("phase 1 FK drop");
+        let add = script
+            .statements
+            .iter()
+            .find(|s| s.contains("ADD CONSTRAINT") && s.contains("fk_new"))
+            .expect("phase 4 FK add");
+        assert!(drop.contains("`orders`"), "{drop}");
+        assert!(add.contains("`orders`"), "{add}");
+        assert!(
+            !script.statements.iter().any(|s| s.contains("`Orders`")),
+            "{:?}",
+            script.statements
+        );
     }
 
     #[test]

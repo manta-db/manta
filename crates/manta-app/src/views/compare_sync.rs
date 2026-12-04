@@ -141,6 +141,9 @@ pub struct CompareSyncView {
     rows_h_scroll: ScrollHandle,
     row_col_widths: Vec<Pixels>,
     row_display_order: Vec<usize>,
+    /// Cached filtered row-entry indices for the Rows grid. Recomputed only when
+    /// `row_diff`, the status filters, or the search query change — never per frame.
+    row_filter_cache: RowFilterCache,
 
     focus: FocusHandle,
     confirm_cancel_focus: FocusHandle,
@@ -179,7 +182,7 @@ impl CompareSyncView {
         let subscriptions = vec![
             cx.subscribe(&search_input, |this: &mut Self, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
-                    this.sync_selected_table_after_filter(cx);
+                    this.on_filters_changed(cx);
                     cx.notify();
                 }
             }),
@@ -239,6 +242,7 @@ impl CompareSyncView {
             rows_h_scroll: ScrollHandle::new(),
             row_col_widths: Vec::new(),
             row_display_order: Vec::new(),
+            row_filter_cache: RowFilterCache::default(),
             focus: cx.focus_handle(),
             confirm_cancel_focus: cx.focus_handle(),
             confirm_trap_focus: cx.focus_handle(),
@@ -288,6 +292,7 @@ impl CompareSyncView {
             self.keys_popover_open = false;
             self.row_col_widths.clear();
             self.row_display_order.clear();
+            self.row_filter_cache.clear();
         } else {
             self.session.recompile_script();
         }
@@ -324,6 +329,7 @@ impl CompareSyncView {
         self.session.clear_stale_compare_state();
         self.row_col_widths.clear();
         self.row_display_order.clear();
+        self.row_filter_cache.clear();
 
         let slot = self.slot_mut(side);
         slot.clear();
@@ -349,6 +355,7 @@ impl CompareSyncView {
         self.session.clear_stale_compare_state();
         self.row_col_widths.clear();
         self.row_display_order.clear();
+        self.row_filter_cache.clear();
 
         let Some(spec) = self.slot_mut(side).spec.as_mut() else {
             return;
@@ -376,6 +383,7 @@ impl CompareSyncView {
         self.session.clear_stale_compare_state();
         self.row_col_widths.clear();
         self.row_display_order.clear();
+        self.row_filter_cache.clear();
 
         if let Some(spec) = self.slot_mut(side).spec.as_mut() {
             spec.schema = Some(schema);
@@ -393,6 +401,7 @@ impl CompareSyncView {
         self.session.swap_endpoints();
         self.row_col_widths.clear();
         self.row_display_order.clear();
+        self.row_filter_cache.clear();
 
         // Reload metadata if either endpoint was mid-load or missing database list.
         let need_src_meta = self
@@ -400,13 +409,13 @@ impl CompareSyncView {
             .source
             .spec
             .as_ref()
-            .is_some_and(|s| self.session.source.databases.is_empty() && !s.connection_id.is_empty());
+            .is_some_and(|s| needs_endpoint_meta_reload(&self.session.source, s));
         let need_tgt_meta = self
             .session
             .target
             .spec
             .as_ref()
-            .is_some_and(|t| self.session.target.databases.is_empty() && !t.connection_id.is_empty());
+            .is_some_and(|t| needs_endpoint_meta_reload(&self.session.target, t));
         let load_objs = self.session.mode == CompareMode::Rows;
         if need_src_meta {
             self.load_endpoint_metadata(EndpointSide::Source, load_objs, cx);
@@ -667,7 +676,7 @@ impl CompareSyncView {
                         this.session.refresh_common_tables();
                         this.session.schema_diff = Some(diff);
                         this.session.selected_table_idx = None;
-                        this.sync_selected_table_after_filter(cx);
+                        this.on_filters_changed(cx);
                         this.session.recompile_script();
                     }
                     Err(err) => {
@@ -763,6 +772,7 @@ impl CompareSyncView {
                         this.row_display_order = build_rows_display_order(&diff);
                         this.row_col_widths = compute_rows_col_widths(&diff, &this.row_display_order);
                         this.session.row_diff = Some(diff);
+                        this.refresh_row_filter_cache(cx);
                         this.session.recompile_script();
                     }
                     Err(err) => {
@@ -780,6 +790,18 @@ impl CompareSyncView {
     fn cancel_compare(&mut self, cx: &mut Context<Self>) {
         self.session.cancel_compare();
         cx.notify();
+    }
+
+    /// Called whenever status filters or the search query change.
+    fn on_filters_changed(&mut self, cx: &App) {
+        self.refresh_row_filter_cache(cx);
+        self.sync_selected_table_after_filter(cx);
+    }
+
+    fn refresh_row_filter_cache(&mut self, cx: &App) {
+        let query = self.search_input.read(cx).value().to_string();
+        self.row_filter_cache
+            .recompute(self.session.row_diff.as_ref(), self.filters, &query);
     }
 
     fn sync_selected_table_after_filter(&mut self, cx: &App) {
@@ -1067,7 +1089,7 @@ impl CompareSyncView {
         if self.search_input.focus_handle(cx).is_focused(window) {
             self.search_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
-            self.sync_selected_table_after_filter(cx);
+            self.on_filters_changed(cx);
             self.focus.focus(window, cx);
             cx.notify();
             return;
@@ -1336,7 +1358,7 @@ impl CompareSyncView {
             });
 
             div()
-                .min_w(px(54.))
+                .min_w(px(32.))
                 .max_w(px(108.))
                 .flex_shrink(1.)
                 .overflow_hidden()
@@ -1378,23 +1400,34 @@ impl CompareSyncView {
                         .bg(rgb(env_color(s.env_tag))),
                 )
             })
+            // Pickers truncate inside their own shrinkable group so the Target
+            // safety pills (READ-ONLY / PROD) rendered after it are never clipped.
             .child(
                 div()
-                    .min_w(px(64.))
-                    .max_w(px(150.))
-                    .flex_shrink(1.)
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1()
                     .overflow_hidden()
-                    .child(conn_btn),
+                    .child(
+                        div()
+                            .min_w(px(36.))
+                            .max_w(px(150.))
+                            .flex_shrink(1.)
+                            .overflow_hidden()
+                            .child(conn_btn),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(32.))
+                            .max_w(px(120.))
+                            .flex_shrink(1.)
+                            .overflow_hidden()
+                            .child(db_btn),
+                    )
+                    .children(schema_ctrl),
             )
-            .child(
-                div()
-                    .min_w(px(56.))
-                    .max_w(px(120.))
-                    .flex_shrink(1.)
-                    .overflow_hidden()
-                    .child(db_btn),
-            )
-            .children(schema_ctrl)
             .when(show_ro_badge, |d| {
                 let (fg, bg) = readonly_badge_colors(p);
                 d.child(compact_pill("READ-ONLY", fg, bg))
@@ -1409,6 +1442,12 @@ impl CompareSyncView {
         let (Some(_), Some(_)) = (&self.session.source.spec, &self.session.target.spec) else {
             return false;
         };
+        if !endpoints_have_databases(
+            self.session.source.spec.as_ref(),
+            self.session.target.spec.as_ref(),
+        ) {
+            return false;
+        }
         if self.session.mode == CompareMode::Rows {
             if self.session.selected_common_table().is_none()
                 || self.session.selected_key_columns.is_empty()
@@ -1423,6 +1462,12 @@ impl CompareSyncView {
     fn compare_button_tooltip(&self, _cx: &App) -> Option<&'static str> {
         if self.session.source.spec.is_none() || self.session.target.spec.is_none() {
             return Some("Select Source and Target connections");
+        }
+        if !endpoints_have_databases(
+            self.session.source.spec.as_ref(),
+            self.session.target.spec.as_ref(),
+        ) {
+            return Some("Select Source and Target databases");
         }
         if self.session.mode == CompareMode::Rows {
             if self.session.selected_common_table().is_none() {
@@ -1478,7 +1523,7 @@ impl CompareSyncView {
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.filters.toggle(status);
-                    this.sync_selected_table_after_filter(cx);
+                    this.on_filters_changed(cx);
                     cx.notify();
                 }))
                 .child(glyph)
@@ -1558,7 +1603,7 @@ impl CompareSyncView {
                                             this.search_input.update(cx, |s, cx| {
                                                 s.set_value("", window, cx);
                                             });
-                                            this.sync_selected_table_after_filter(cx);
+                                            this.on_filters_changed(cx);
                                             cx.notify();
                                         }))
                                         .child(Icon::new(IconName::X).size(px(11.))),
@@ -1673,8 +1718,7 @@ impl CompareSyncView {
         }
 
         let Some(diff) = &self.session.schema_diff else {
-            let has_both =
-                self.session.source.spec.is_some() && self.session.target.spec.is_some();
+            let can_compare = self.can_run_compare(cx);
             return div()
                 .flex_1()
                 .min_h_0()
@@ -1691,7 +1735,7 @@ impl CompareSyncView {
                     )
                     .h_auto(),
                 )
-                .when(has_both && !self.session.applying, |d| {
+                .when(can_compare && !self.session.applying, |d| {
                     d.child(
                         primary_button("compare-empty-run", "Compare Schemas", Some(IconName::Play))
                             .small()
@@ -2537,9 +2581,8 @@ impl CompareSyncView {
             )
         });
 
-        let query = self.search_input.read(cx).value().to_string();
-        let filtered_indices = filtered_row_entry_indices(diff, self.filters, &query);
-        let grid_el = if filtered_indices.is_empty() {
+        let filtered_len = self.row_filter_cache.indices().len();
+        let grid_el = if filtered_len == 0 {
             let empty_msg = if diff.entries.is_empty() {
                 "Both tables have 0 rows in scope"
             } else if diff.counts().identical == diff.entries.len() && !self.filters.identical {
@@ -2558,7 +2601,7 @@ impl CompareSyncView {
                 .child(empty_msg)
                 .into_any_element()
         } else {
-            self.render_rows_grid(diff, filtered_indices, p, cx)
+            self.render_rows_grid(diff, filtered_len, p, cx)
         };
 
         div()
@@ -2845,7 +2888,7 @@ impl CompareSyncView {
     fn render_rows_grid(
         &self,
         diff: &RowDiffResult,
-        filtered_indices: Vec<usize>,
+        filtered_len: usize,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2940,14 +2983,14 @@ impl CompareSyncView {
 
         let list = uniform_list(
             "compare-rows-uniform-list",
-            filtered_indices.len(),
+            filtered_len,
             cx.processor(move |this, range: Range<usize>, _window, cx| {
                 let Some(diff) = &this.session.row_diff else {
                     return Vec::new();
                 };
                 range
                     .filter_map(|display_i| {
-                        let orig_idx = *filtered_indices.get(display_i)?;
+                        let orig_idx = *this.row_filter_cache.indices().get(display_i)?;
                         let entry = diff.entries.get(orig_idx)?;
                         let row_bg = diff_status_row_bg(entry.status, &p_copy, display_i % 2 == 1);
                         let (st_fg, st_bg) = diff_status_badge_colors(entry.status, &p_copy);
@@ -2997,7 +3040,7 @@ impl CompareSyncView {
                                 }
                             };
 
-                            let cell_id = orig_idx * 512 + col_idx;
+                            let cell_id = orig_idx * diff.compared_columns.len().max(1) + col_idx;
                             div()
                                 .id(("cmp-row-cell", cell_id))
                                 .w(w)
@@ -3346,7 +3389,7 @@ impl CompareSyncView {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(div().child(highlighted_sql(preview, cx)))
+                        .child(div().whitespace_nowrap().child(highlighted_sql(preview, cx)))
                         .when(remaining > 0, |d| {
                             d.child(div().text_xs().text_color(rgb(p.muted)).child(format!(
                                 "… {remaining} more statement(s) omitted from preview (Copy SQL, Open in Query, and Apply Sync use the full script)."
@@ -3984,6 +4027,7 @@ mod helpers {
         CompareRunning,
         ApplyRunning,
         NoTarget,
+        NoTargetDatabase,
         TargetReadOnly,
         CrossEngineSchemaReadOnly,
         RowsTruncated,
@@ -4327,6 +4371,14 @@ mod helpers {
         }
     }
 
+    /// After a swap, reload metadata when the database list is missing or a
+    /// Postgres endpoint has no schema list yet.
+    pub(super) fn needs_endpoint_meta_reload(slot: &EndpointSlot, spec: &EndpointSpec) -> bool {
+        !spec.connection_id.is_empty()
+            && (slot.databases.is_empty()
+                || (spec.engine == EngineKind::Postgres && slot.pg_schemas.is_empty()))
+    }
+
     pub(super) fn should_fetch_rows_metadata(slot: &EndpointSlot) -> bool {
         slot.spec.is_some() && !slot.objects_ready && !slot.meta_loading_objects
     }
@@ -4527,6 +4579,9 @@ mod helpers {
         let Some(tgt) = target else {
             return Some(ApplyBlockReason::NoTarget);
         };
+        if tgt.database.trim().is_empty() {
+            return Some(ApplyBlockReason::NoTargetDatabase);
+        }
         if tgt.access_mode == AccessMode::ReadOnly {
             return Some(ApplyBlockReason::TargetReadOnly);
         }
@@ -4555,6 +4610,7 @@ mod helpers {
             ApplyBlockReason::CompareRunning => "Comparison in progress…",
             ApplyBlockReason::ApplyRunning => "Applying sync…",
             ApplyBlockReason::NoTarget => "Select a Target connection",
+            ApplyBlockReason::NoTargetDatabase => "Select a Target database",
             ApplyBlockReason::TargetReadOnly => "Target is Read-Only",
             ApplyBlockReason::CrossEngineSchemaReadOnly => "Cross-engine schema sync disabled",
             ApplyBlockReason::RowsTruncated => {
@@ -4575,7 +4631,7 @@ mod helpers {
     ) -> bool {
         !comparing
             && !applying
-            && target.is_some()
+            && target.is_some_and(|t| !t.database.trim().is_empty())
             && script.is_some_and(|s| !s.is_empty())
     }
 
@@ -4816,6 +4872,42 @@ mod helpers {
             })
             .map(|(idx, _)| idx)
             .collect()
+    }
+
+    /// Memoized filtered row indices for the Rows grid; render only reads it.
+    #[derive(Debug, Default)]
+    pub(super) struct RowFilterCache {
+        indices: Vec<usize>,
+    }
+
+    impl RowFilterCache {
+        pub(super) fn recompute(
+            &mut self,
+            diff: Option<&RowDiffResult>,
+            filters: StatusFilters,
+            query: &str,
+        ) {
+            self.indices = diff
+                .map(|d| filtered_row_entry_indices(d, filters, query))
+                .unwrap_or_default();
+        }
+
+        pub(super) fn clear(&mut self) {
+            self.indices.clear();
+        }
+
+        pub(super) fn indices(&self) -> &[usize] {
+            &self.indices
+        }
+    }
+
+    /// Both endpoints must have a non-empty database selected before comparing.
+    pub(super) fn endpoints_have_databases(
+        source: Option<&EndpointSpec>,
+        target: Option<&EndpointSpec>,
+    ) -> bool {
+        matches!((source, target), (Some(s), Some(t))
+            if !s.database.trim().is_empty() && !t.database.trim().is_empty())
     }
 
     pub(super) fn build_rows_display_order(diff: &RowDiffResult) -> Vec<usize> {
@@ -5659,5 +5751,73 @@ mod tests {
         // If an error is present, re-picking the same DB should retry.
         slot.meta_error = Some("transient failure".into());
         assert!(!should_skip_pick_database(&slot, "app", CompareMode::Schema));
+    }
+
+    #[test]
+    fn missing_database_blocks_compare_and_apply_and_row_filter_cache_tracks_filters() {
+        let src = ep("src", EngineKind::Postgres, EnvTag::Local, AccessMode::AutoApprove, "app", Some("public"));
+        let tgt = ep("tgt", EngineKind::Postgres, EnvTag::Local, AccessMode::AutoApprove, "app", Some("public"));
+        let tgt_no_db = ep("tgt", EngineKind::Postgres, EnvTag::Local, AccessMode::AutoApprove, "  ", Some("public"));
+
+        assert!(endpoints_have_databases(Some(&src), Some(&tgt)));
+        assert!(!endpoints_have_databases(Some(&src), Some(&tgt_no_db)));
+        assert!(!endpoints_have_databases(None, Some(&tgt)));
+
+        let script = non_empty_script(Vec::new());
+        assert_eq!(
+            apply_block_reason(CompareMode::Schema, Some(&src), Some(&tgt_no_db), false, false, false, Some(&script)),
+            Some(ApplyBlockReason::NoTargetDatabase)
+        );
+        assert!(!can_open_in_query(Some(&tgt_no_db), false, false, Some(&script)));
+        assert!(can_open_in_query(Some(&tgt), false, false, Some(&script)));
+
+        // Swap reload: PG endpoint with databases but no schema list must reload.
+        let mut slot = EndpointSlot { databases: vec!["app".into()], ..Default::default() };
+        assert!(needs_endpoint_meta_reload(&slot, &src));
+        slot.pg_schemas = vec!["public".into()];
+        assert!(!needs_endpoint_meta_reload(&slot, &src));
+        let my = ep("my", EngineKind::MySql, EnvTag::Local, AccessMode::AutoApprove, "app", None);
+        assert!(!needs_endpoint_meta_reload(&EndpointSlot { databases: vec!["app".into()], ..Default::default() }, &my));
+
+        let entry = |key: &str, status: DiffStatus| RowDiffEntry {
+            key_display: key.into(),
+            status,
+            checked: true,
+            source_values: vec![],
+            target_values: vec![],
+            changed_col_indices: vec![],
+        };
+        let diff = RowDiffResult {
+            table_name: "users".into(),
+            source_engine: EngineKind::Postgres,
+            target_engine: EngineKind::Postgres,
+            source_schema: None,
+            target_schema: None,
+            key_columns: vec!["id".into()],
+            key_col_indices: vec![0],
+            compared_columns: Vec::<AlignedColumn>::new(),
+            source_only_columns: vec![],
+            target_only_columns: vec![],
+            entries: vec![
+                entry("1", DiffStatus::OnlySource),
+                entry("2", DiffStatus::Identical),
+                entry("12", DiffStatus::Different),
+            ],
+            source_rows_read: 3,
+            target_rows_read: 2,
+            source_truncated: false,
+            target_truncated: false,
+            duplicate_source_keys: 0,
+            duplicate_target_keys: 0,
+        };
+        let mut cache = RowFilterCache::default();
+        cache.recompute(Some(&diff), StatusFilters::default(), "");
+        assert_eq!(cache.indices(), &[0, 2]);
+        cache.recompute(Some(&diff), StatusFilters::default(), "12");
+        assert_eq!(cache.indices(), &[2]);
+        cache.clear();
+        assert!(cache.indices().is_empty());
+        cache.recompute(None, StatusFilters::default(), "");
+        assert!(cache.indices().is_empty());
     }
 }
