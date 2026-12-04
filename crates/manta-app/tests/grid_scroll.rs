@@ -59,3 +59,11 @@ fn glide_eases_out_and_finishes_at_110ms() {
     assert_eq!(glide_offset(0., -84., 110.), (-84., true));
     assert_eq!(glide_offset(0., -84., 500.), (-84., true));
 }
+#[test]
+fn notch_target_with_negative_max_does_not_panic() {
+    assert_eq!(notch_target(None, 0., -1, 28., -50.), 0.);
+}
+#[test]
+fn glide_ignores_negative_elapsed() {
+    assert_eq!(glide_offset(0., -84., -55.), (0., false));
+}

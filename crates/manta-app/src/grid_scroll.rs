@@ -29,11 +29,11 @@ pub fn notch_target(
     max_offset: f32,
 ) -> f32 {
     let base = pending.unwrap_or_else(|| (current / row_height).round() * row_height);
-    (base + lines as f32 * row_height).clamp(-max_offset, 0.0)
+    (base + lines as f32 * row_height).clamp(-max_offset.max(0.0), 0.0)
 }
 
 pub fn glide_offset(from: f32, target: f32, elapsed_ms: f32) -> (f32, bool) {
-    let t = (elapsed_ms / WHEEL_GLIDE_MS).min(1.0);
+    let t = (elapsed_ms / WHEEL_GLIDE_MS).max(0.0).min(1.0);
     if t >= 1.0 {
         return (target, true);
     }
