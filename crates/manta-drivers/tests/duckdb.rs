@@ -561,3 +561,36 @@ async fn duckdb_sequence_definition() {
             .contains(&("start".to_string(), "10".to_string()))
     );
 }
+
+#[tokio::test]
+async fn duckdb_table_macro_definition_roundtrips() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = with_routines(&dir).await;
+    let def = d
+        .routine_definition(
+            "main",
+            &routine(RoutineKind::Macro, "paid_orders", Some("")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let ddl = def.ddl.unwrap();
+    assert!(ddl.contains("AS TABLE"), "{ddl}");
+    assert_eq!(
+        def.properties,
+        vec![("type".to_string(), "table macro".to_string())]
+    );
+    d.execute_script(
+        "main",
+        &["DROP MACRO TABLE paid_orders".into(), ddl],
+        true,
+        None,
+    )
+    .await
+    .expect("recreate");
+    let r = d
+        .execute_read("main", "SELECT count(*) FROM paid_orders()", None)
+        .await
+        .unwrap();
+    assert_eq!(r.rows[0][0], Value::Int(2));
+}
