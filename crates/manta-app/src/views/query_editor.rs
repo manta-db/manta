@@ -16,6 +16,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -44,8 +45,8 @@ use manta_app::history::{
     DRAWER_MIN_PX, EDITOR_MIN_PX, NewRun, Outcome, Source, TabStart, explain_source, share_at,
 };
 use manta_app::query::{
-    QueryRun, RunTarget, ScriptRun, exportable, resolve_run_target, run_query, run_script,
-    run_target_text,
+    QueryRun, RunTarget, SQL_FILE_MAX_BYTES, ScriptRun, exportable, read_sql_file,
+    resolve_run_target, run_query, run_script, run_target_text,
 };
 use manta_app::query_params::{bind_params, param_names};
 use manta_app::sql_complete::{CompletionSchema, SuggestionKind, complete_sql};
@@ -55,10 +56,10 @@ use manta_app::state::now_ms;
 use manta_app::ui::chrome::empty_state;
 use manta_app::ui::components::{focus_on_press, ghost_button, primary_button};
 use manta_app::ui::shortcuts::{
-    CloseOverlay, ExplainAnalyzeQuery, ExplainQuery, FormatQuery, QUERY_VIEW, RunAllQueries,
-    RunQuery, SaveQuery, ToggleHistory,
+    CloseOverlay, ExplainAnalyzeQuery, ExplainQuery, FormatQuery, OpenSqlFile, QUERY_VIEW,
+    RunAllQueries, RunQuery, SaveQuery, SaveQueryToFile, ToggleHistory,
 };
-use manta_app::ui::theme_runtime::{mono_font, palette};
+use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{
     ColumnInfo, DriverProvider as _, ObjectSchema, PageRequest, QueryResult, Value,
@@ -71,6 +72,7 @@ use crate::Services;
 use crate::library::Library;
 use crate::run_history::RunHistory;
 use crate::views::data_grid::{self, WheelGlide, column_widths};
+use crate::views::er_diagram::helpers::atomic_write_bytes;
 use crate::views::export_controller::{ExportController, ExportSource};
 use crate::views::fk_peek;
 use crate::views::history_drawer::{DrawerEvent, HistoryDrawer};
@@ -81,6 +83,12 @@ const RUN_SHORTCUT: &str = if cfg!(target_os = "macos") {
     "⌘↩"
 } else {
     "Ctrl+Enter"
+};
+
+const SAVE_SHORTCUT: &str = if cfg!(target_os = "macos") {
+    "⌘S"
+} else {
+    "Ctrl+S"
 };
 
 const RUN_ALL_SHORTCUT: &str = if cfg!(target_os = "macos") {
@@ -109,7 +117,12 @@ pub struct LinkedSaved {
 pub struct OpenQueryTab {
     pub sql: String,
     pub start: Option<TabStart>,
+    /// The `.sql` file the new tab saves to.
+    pub file: Option<PathBuf>,
 }
+
+/// The tab now saves to this `.sql` file; the shell titles the tab after it.
+pub struct FileLinked(pub PathBuf);
 
 /// The app-wide stores every Query tab uses: saved queries and the run history.
 pub struct QueryStores {
@@ -125,6 +138,8 @@ pub struct QuerySeed {
     pub schema: CompletionSchema,
     /// What the tab does once it opens (a run reused from the History drawer).
     pub start: Option<TabStart>,
+    /// The `.sql` file the tab saves to.
+    pub file: Option<PathBuf>,
 }
 
 /// Structured schema of the worktree, shared with the completion provider.
@@ -239,6 +254,8 @@ pub struct QueryView {
     dragging: bool,
     /// Id of the saved query this tab edits.
     saved: Option<String>,
+    /// The `.sql` file this tab saves to (Save writes it instead of the saved queries).
+    file: Option<PathBuf>,
     /// The name field shown by Save in an unlinked tab, with its subscription.
     naming: Option<(Entity<InputState>, Subscription)>,
     name_error: Option<String>,
@@ -261,6 +278,7 @@ pub struct QueryView {
 impl EventEmitter<DraftChanged> for QueryView {}
 impl EventEmitter<LinkedSaved> for QueryView {}
 impl EventEmitter<OpenQueryTab> for QueryView {}
+impl EventEmitter<FileLinked> for QueryView {}
 impl EventEmitter<OpenJump> for QueryView {}
 
 impl Drop for QueryView {
@@ -357,6 +375,7 @@ impl QueryView {
             body_bounds: Rc::default(),
             dragging: false,
             saved: seed.saved,
+            file: seed.file,
             naming: None,
             name_error: None,
             params: Vec::new(),
@@ -1016,6 +1035,9 @@ impl QueryView {
         if self.naming.is_some() {
             return self.confirm_name(window, cx);
         }
+        if let Some(path) = self.file.clone() {
+            return self.write_file(path, cx);
+        }
         let sql = self.editor.read(cx).value().to_string();
         if let Some(id) = self.saved.clone() {
             let key = self.key.clone();
@@ -1035,6 +1057,115 @@ impl QueryView {
             self.saved = None;
         }
         self.start_naming(window, cx);
+    }
+
+    /// Writes the editor text to `path` and makes it the file this tab saves to.
+    fn write_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let sql = self.editor.read(cx).value().to_string();
+        let name = file_label(&path);
+        match atomic_write_bytes(&path, sql.as_bytes()) {
+            Ok(()) => {
+                self.error = None;
+                self.status = Some(format!("Saved to {name}"));
+                if self.file.as_ref() != Some(&path) {
+                    self.file = Some(path.clone());
+                    cx.emit(FileLinked(path));
+                }
+            }
+            Err(err) => self.error = Some(format!("Could not save {name}: {err}")),
+        }
+        cx.notify();
+    }
+
+    /// Asks where to write the editor text as a `.sql` file.
+    fn save_to_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (dir, suggested) = match &self.file {
+            Some(path) => (
+                path.parent().map(Path::to_path_buf).unwrap_or_default(),
+                file_label(path),
+            ),
+            None => (
+                current_ui_prefs(cx)
+                    .export_dir
+                    .filter(|dir| dir.is_dir())
+                    .or_else(dirs::document_dir)
+                    .or_else(dirs::home_dir)
+                    .unwrap_or_default(),
+                "query.sql".to_string(),
+            ),
+        };
+        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = rx.await;
+            this.update(cx, |this, cx| match picked {
+                Ok(Ok(Some(path))) => this.write_file(path, cx),
+                Ok(Err(err)) => {
+                    this.error = Some(format!("Could not open the save dialog: {err}"));
+                    cx.notify();
+                }
+                Ok(Ok(None)) | Err(_) => {}
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Asks for a `.sql` file and opens it here when this tab is empty and unlinked, otherwise
+    /// in a new Query tab.
+    fn open_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open SQL file".into()),
+        });
+        let bg = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let path = match rx.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Err(err)) => {
+                    this.update(cx, |this, cx| {
+                        this.error = Some(format!("Could not open the file picker: {err}"));
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+                _ => None,
+            };
+            let Some(path) = path else {
+                return;
+            };
+            let read_path = path.clone();
+            let read = bg
+                .spawn(async move { read_sql_file(&read_path, SQL_FILE_MAX_BYTES) })
+                .await;
+            this.update_in(cx, |this, window, cx| match read {
+                Ok(sql) => {
+                    let here = this.saved.is_none()
+                        && this.file.is_none()
+                        && this.editor.read(cx).value().trim().is_empty();
+                    if here {
+                        this.load_history(sql, window, cx);
+                        this.error = None;
+                        this.file = Some(path.clone());
+                        cx.emit(FileLinked(path));
+                    } else {
+                        cx.emit(OpenQueryTab {
+                            sql,
+                            start: None,
+                            file: Some(path),
+                        });
+                    }
+                }
+                Err(err) => {
+                    this.error = Some(err);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn start_naming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1128,6 +1259,7 @@ impl QueryView {
                         DrawerEvent::OpenTab { sql, start } => cx.emit(OpenQueryTab {
                             sql: sql.clone(),
                             start: *start,
+                            file: None,
                         }),
                         DrawerEvent::Copied => {
                             this.status = Some("Query copied".into());
@@ -1288,8 +1420,25 @@ impl QueryView {
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.format_editor(window, cx)
             }));
-        let save = ghost_button("query-save", "Save", Some(IconName::Save))
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.save(window, cx)));
+        let save_target = self.editor.focus_handle(cx);
+        let save_tooltip = match &self.file {
+            Some(path) => format!("Save to {} ({SAVE_SHORTCUT})", file_label(path)),
+            None => format!("Save query ({SAVE_SHORTCUT})"),
+        };
+        let save = DropdownButton::new("query-save-split")
+            .button(
+                ghost_button("query-save", "Save", Some(IconName::Save))
+                    .tooltip(save_tooltip)
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.save(window, cx)),
+                    ),
+            )
+            .menu_accessibility_label("Save options")
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                menu.action_context(save_target.clone())
+                    .menu("Save to File…", Box::new(SaveQueryToFile))
+                    .menu("Open SQL File…", Box::new(OpenSqlFile))
+            });
         let readable = self.export_sql().is_some();
         let export = ghost_button("query-export", "Export", Some(IconName::Download))
             .disabled(!self.can_export())
@@ -1768,6 +1917,10 @@ impl Render for QueryView {
         div()
             .key_context(QUERY_VIEW)
             .on_action(cx.listener(|this, _: &SaveQuery, window, cx| this.save(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &SaveQueryToFile, window, cx| this.save_to_file(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &OpenSqlFile, window, cx| this.open_file(window, cx)))
             .on_action(cx.listener(|this, _: &RunQuery, window, cx| {
                 this.reclaim_focus(window, cx);
                 this.run(cx)
@@ -1849,4 +2002,11 @@ fn single_origin_table(columns: &[ColumnInfo]) -> Option<&str> {
                 .is_some_and(|o| o.database == first.database && o.table == first.table)
         })
         .then_some(first.table.as_str())
+}
+
+/// A file's name for status lines and tab titles.
+pub fn file_label(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
 }

@@ -3078,7 +3078,7 @@ fn render_index_card(idx: &IndexInfo, p: &Palette, mono: SharedString) -> Div {
         )
 }
 
-mod helpers {
+pub(crate) mod helpers {
     use super::*;
 
     pub(super) fn compute_search_matches(graph: &ErGraph, query: &str) -> Vec<String> {
@@ -3200,7 +3200,7 @@ mod helpers {
         }
     }
 
-    pub(super) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         if let Some(dir) = path.parent()
             && !dir.as_os_str().is_empty()
         {

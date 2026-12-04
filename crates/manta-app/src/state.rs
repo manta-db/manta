@@ -654,6 +654,13 @@ impl WorktreeState {
         }
     }
 
+    /// Retitles tab `tab`.
+    pub fn set_title(&mut self, tab: TabId, title: String) {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+            t.title = title;
+        }
+    }
+
     /// After saved query `id` was deleted: its tabs keep their text as plain Query tabs.
     pub fn unlink_saved(&mut self, id: &str) {
         for t in &mut self.tabs {

@@ -6,6 +6,26 @@ use manta_core::driver::{DriverAdapter, ObjectSchema, QueryResult};
 use manta_core::policy::{ExecutionIntent, check_execution};
 use manta_core::{MantaError, Result};
 
+/// Largest `.sql` file the Query editor opens; bigger scripts belong in Import SQL File.
+pub const SQL_FILE_MAX_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Reads a `.sql` file for the Query editor: UTF-8 text no larger than `max` bytes.
+pub fn read_sql_file(path: &std::path::Path, max: u64) -> std::result::Result<String, String> {
+    let name = path.display();
+    let len = std::fs::metadata(path)
+        .map_err(|e| format!("Could not open {name}: {e}"))?
+        .len();
+    if len > max {
+        return Err(format!(
+            "{name} is {:.1} MB; the editor opens files up to {} MB. Use Import SQL File to run it.",
+            len as f64 / 1_048_576.0,
+            max / 1_048_576
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("Could not read {name}: {e}"))?;
+    String::from_utf8(bytes).map_err(|_| format!("{name} is not UTF-8 text"))
+}
+
 /// Most rows a read shows; more are cut off and the result is marked truncated.
 pub const QUERY_ROW_LIMIT: usize = 1000;
 
@@ -508,6 +528,28 @@ pub fn completions(prefix: &str, names: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn read_sql_file_checks_size_and_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = dir.path().join("ok.sql");
+        std::fs::write(&ok, "SELECT 1;\n").unwrap();
+        assert_eq!(super::read_sql_file(&ok, 100).unwrap(), "SELECT 1;\n");
+
+        let err = super::read_sql_file(&ok, 4).unwrap_err();
+        assert!(err.contains("Import SQL File"), "{err}");
+
+        let bin = dir.path().join("bin.sql");
+        std::fs::write(&bin, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(
+            super::read_sql_file(&bin, 100)
+                .unwrap_err()
+                .contains("not UTF-8")
+        );
+
+        let missing = super::read_sql_file(&dir.path().join("none.sql"), 100).unwrap_err();
+        assert!(missing.starts_with("Could not open"), "{missing}");
+    }
+
     use super::*;
 
     #[test]

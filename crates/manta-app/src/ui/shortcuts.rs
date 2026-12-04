@@ -46,6 +46,10 @@ gpui_kit::actions!(
         ConfirmSelection,
         /// Saves the Query tab's text as a saved query (Ctrl+S, Cmd+S on macOS).
         SaveQuery,
+        /// Writes the Query tab's text to a `.sql` file it then saves to (Save ▾ menu).
+        SaveQueryToFile,
+        /// Opens a `.sql` file in a Query tab (Save ▾ menu).
+        OpenSqlFile,
         /// Runs the selection or statement at cursor in the Query tab (Ctrl+Enter, Cmd+Enter on macOS).
         RunQuery,
         /// Runs every statement in the Query tab as a script (Ctrl+Shift+Enter, Cmd+Shift+Enter on macOS).

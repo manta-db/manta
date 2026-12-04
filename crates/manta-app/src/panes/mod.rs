@@ -96,7 +96,8 @@ use crate::views::import_status::{FailedArtifact, ImportRetry, ImportWorktreeSta
 use crate::views::mcp_dialog::{McpDialog, McpDialogEvent, McpDialogProps};
 use crate::views::plus_menu::PlusMenuState;
 use crate::views::query_editor::{
-    DraftChanged, LinkedSaved, OpenQueryTab, QuerySeed, QueryStores, QueryView,
+    DraftChanged, FileLinked, LinkedSaved, OpenQueryTab, QuerySeed, QueryStores, QueryView,
+    file_label,
 };
 use crate::views::result_grid::ResultGrid;
 use crate::views::shell_slot::ShellSlot;
@@ -208,10 +209,12 @@ pub struct Shell {
     compare_syncs: HashMap<(WorktreeKey, TabId), (Entity<CompareSyncView>, Subscription)>,
     /// Pre-filled source endpoint for a newly opened Compare & Sync tab until its view exists.
     pending_compare_source: HashMap<(WorktreeKey, TabId), EndpointSpec>,
-    /// Views of Query tabs, with subscriptions for drafts, links, opens, and FK jumps.
-    queries: HashMap<(WorktreeKey, TabId), (Entity<QueryView>, [Subscription; 4])>,
+    /// Views of Query tabs, with subscriptions for drafts, links, opens, FK jumps and file links.
+    queries: HashMap<(WorktreeKey, TabId), (Entity<QueryView>, [Subscription; 5])>,
     /// What a Query tab opened from the History drawer starts with, until its view exists.
     pending_starts: HashMap<(WorktreeKey, TabId), TabStart>,
+    /// `.sql` files of Query tabs whose view is not created yet.
+    pending_files: HashMap<(WorktreeKey, TabId), PathBuf>,
     /// Saved queries of every database.
     library: Entity<Library>,
     /// Runs of every Query tab (`history.db`).
@@ -392,6 +395,7 @@ impl Shell {
             pending_compare_source: HashMap::new(),
             queries: HashMap::new(),
             pending_starts: HashMap::new(),
+            pending_files: HashMap::new(),
             library,
             run_history,
             saved_delete: None,
@@ -1286,7 +1290,7 @@ impl Shell {
             let wk = key.clone();
             let query_sub =
                 cx.subscribe(&view, move |this, _, event: &OpenQueryFromStructure, cx| {
-                    this.open_query_with(&wk, event.sql.clone(), None, cx);
+                    this.open_query_with(&wk, event.sql.clone(), None, None, cx);
                 });
             let dirty_sub = cx.subscribe(&view, move |_, _, _: &SchemaDirtyChanged, cx| {
                 cx.notify();
@@ -1367,7 +1371,7 @@ impl Shell {
                         cx.notify();
                     }
                     StructureEvent::OpenQueryRequested { sql } => {
-                        this.open_query_with(&wk, sql.clone(), None, cx);
+                        this.open_query_with(&wk, sql.clone(), None, None, cx);
                     }
                     StructureEvent::DirtyChanged(_) => {
                         cx.notify();
@@ -1385,12 +1389,18 @@ impl Shell {
         key: &WorktreeKey,
         sql: String,
         start: Option<TabStart>,
+        file: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        let id = self.state.worktree_mut(key).open_tab(TabKind::Query {
+        let worktree = self.state.worktree_mut(key);
+        let id = worktree.open_tab(TabKind::Query {
             draft: sql,
             saved: None,
         });
+        if let Some(path) = file {
+            worktree.set_title(id, file_label(&path));
+            self.pending_files.insert((key.clone(), id), path);
+        }
         if let Some(start) = start {
             self.pending_starts.insert((key.clone(), id), start);
         }
@@ -1703,7 +1713,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.show_worktree(target_key.clone(), cx);
-        self.open_query_with(&target_key, sql, None, cx);
+        self.open_query_with(&target_key, sql, None, None, cx);
     }
 
     fn handle_compare_target_mutated(
@@ -1759,6 +1769,7 @@ impl Shell {
                         saved,
                         schema,
                         start: self.pending_starts.remove(&(key.clone(), id)),
+                        file: self.pending_files.remove(&(key.clone(), id)),
                     },
                     QueryStores {
                         library: self.library.clone(),
@@ -1786,7 +1797,21 @@ impl Shell {
             });
             let target = key.clone();
             let opens = cx.subscribe(&view, move |shell, _, event: &OpenQueryTab, cx| {
-                shell.open_query_with(&target, event.sql.clone(), event.start, cx);
+                shell.open_query_with(
+                    &target,
+                    event.sql.clone(),
+                    event.start,
+                    event.file.clone(),
+                    cx,
+                );
+            });
+            let target = key.clone();
+            let files = cx.subscribe(&view, move |shell, _, event: &FileLinked, cx| {
+                shell
+                    .state
+                    .worktree_mut(&target)
+                    .set_title(id, file_label(&event.0));
+                cx.notify();
             });
             let target = key.clone();
             let jumps = cx.subscribe(&view, move |shell, _, event: &OpenJump, cx| {
@@ -1798,8 +1823,10 @@ impl Shell {
                 );
                 cx.notify();
             });
-            self.queries
-                .insert((key.clone(), id), (view, [drafts, links, opens, jumps]));
+            self.queries.insert(
+                (key.clone(), id),
+                (view, [drafts, links, opens, jumps, files]),
+            );
         }
     }
 
