@@ -17,6 +17,7 @@ pub mod form;
 pub mod grid;
 pub mod grid_copy;
 pub mod grid_filter;
+pub mod grid_scroll;
 pub mod history;
 pub mod import;
 pub mod mcp;
