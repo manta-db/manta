@@ -45,6 +45,8 @@ pub fn probe_file(path: &Path, allow_sql: bool) -> Result<FileProbe, String> {
         let prefix = read_prefix_text(path)?;
         let delim = detect_delimiter(strip_bom(&prefix));
         (ImportFileKind::Data(DataFormat::Csv), delim)
+    } else if lower.ends_with(".xlsx") {
+        (ImportFileKind::Data(DataFormat::Xlsx), Delimiter::Comma)
     } else if lower.ends_with(".jsonl") || lower.ends_with(".ndjson") {
         (ImportFileKind::Data(DataFormat::JsonLines), Delimiter::Comma)
     } else if lower.ends_with(".json") {
@@ -62,9 +64,9 @@ pub fn probe_file(path: &Path, allow_sql: bool) -> Result<FileProbe, String> {
         }
     } else {
         let supported = if allow_sql {
-            "CSV, TSV, JSON, JSONL, SQL, or SQL.GZ"
+            "CSV, TSV, JSON, JSONL, XLSX, SQL, or SQL.GZ"
         } else {
-            "CSV, TSV, JSON, or JSONL"
+            "CSV, TSV, JSON, JSONL, or XLSX"
         };
         return Err(format!(
             "Unsupported file type for \"{file_name}\". Supported: {supported}."
@@ -225,8 +227,15 @@ mod tests {
         let preview = read_sql_preview(&gz_p, true, 2).unwrap();
         assert_eq!(preview, "-- line 1\nSELECT 1;");
 
-        let bad_p = dir.path().join("sheet.xlsx");
-        std::fs::write(&bad_p, b"PK").unwrap();
+        let xlsx_p = dir.path().join("sheet.xlsx");
+        std::fs::write(&xlsx_p, b"PK").unwrap();
+        assert_eq!(
+            probe_file(&xlsx_p, true).unwrap().kind,
+            ImportFileKind::Data(DataFormat::Xlsx)
+        );
+
+        let bad_p = dir.path().join("sheet.xls");
+        std::fs::write(&bad_p, b"x").unwrap();
         assert!(probe_file(&bad_p, true).is_err());
     }
 }

@@ -147,7 +147,7 @@ fn header(shell: &Shell, conn: &ConnectionConfig, cx: &Context<Shell>) -> Div {
                         } else if shell.is_import_running(&key) {
                             "An import is already running"
                         } else {
-                            "Import file… (CSV, TSV, JSON, JSONL, SQL)"
+                            "Import file… (CSV, TSV, JSON, JSONL, XLSX, SQL)"
                         };
                     d.child(
                         icon_button(

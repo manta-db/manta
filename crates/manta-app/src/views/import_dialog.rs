@@ -1,4 +1,4 @@
-//! Modal dialog for importing CSV / TSV / JSON / JSONL into an existing or new table.
+//! Modal dialog for importing CSV / TSV / JSON / JSONL / XLSX into an existing or new table.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;

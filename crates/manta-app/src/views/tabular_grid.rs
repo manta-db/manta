@@ -2439,7 +2439,7 @@ impl TableView {
         } else if matches!(&self.schema, Loadable::Ready(s) if s.kind.contains("view")) {
             "Views are read-only"
         } else {
-            "Import CSV, TSV, JSON, or JSONL into this table"
+            "Import CSV, TSV, JSON, JSONL, or XLSX into this table"
         }
     }
 

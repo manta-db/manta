@@ -1,5 +1,5 @@
 //! GPUI-free import logic: file detection, streaming CSV/TSV/JSON/JSONL readers, schema
-//! inference, value coercion, SQL statement splitting, failed-row writing, dialog models, and
+//! inference, Excel reading, value coercion, SQL statement splitting, failed-row writing, dialog models, and
 //! background runner.
 
 pub mod coerce;
@@ -10,6 +10,7 @@ pub mod infer;
 pub mod run;
 pub mod sql_split;
 pub mod tabular;
+pub mod xlsx;
 
 use std::path::PathBuf;
 
@@ -31,6 +32,8 @@ pub enum DataFormat {
     Tsv,
     JsonArray,
     JsonLines,
+    /// First worksheet of an Excel workbook; its first non-empty row is the header.
+    Xlsx,
 }
 
 impl DataFormat {
@@ -40,6 +43,7 @@ impl DataFormat {
             Self::Tsv => "TSV",
             Self::JsonArray => "JSON",
             Self::JsonLines => "JSONL",
+            Self::Xlsx => "Excel",
         }
     }
 

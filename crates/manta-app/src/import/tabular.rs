@@ -126,6 +126,15 @@ pub fn sample_file(
         DataFormat::Csv | DataFormat::Tsv => sample_delimited(path, csv_opts, max_rows),
         DataFormat::JsonArray => sample_json_array(path, max_rows),
         DataFormat::JsonLines => sample_jsonl(path, max_rows),
+        DataFormat::Xlsx => {
+            let sheet = super::xlsx::read_first_sheet(path)?;
+            let rows = sheet.rows.into_iter().take(max_rows).collect();
+            Ok(SampledData {
+                columns: sheet.columns,
+                rows,
+                malformed_in_sample: Vec::new(),
+            })
+        }
     }
 }
 
@@ -570,6 +579,10 @@ enum StreamKind {
         iter: JsonLinesObjectIter<BufReader<CountingBomReader<File>>>,
         columns: Vec<String>,
     },
+    /// An Excel sheet, read whole up front (the format has no row-by-row reader).
+    Rows {
+        rows: std::iter::Zip<std::ops::RangeFrom<u64>, std::vec::IntoIter<Vec<RawCell>>>,
+    },
 }
 
 /// Bounded-memory streaming iterator over data rows.
@@ -585,6 +598,19 @@ impl TabularStream {
         expected_columns: Vec<String>,
         bytes_read: Arc<AtomicU64>,
     ) -> Result<Self, String> {
+        if format == DataFormat::Xlsx {
+            let sheet = super::xlsx::read_first_sheet(path)?;
+            if sheet.columns != expected_columns {
+                return Err("The sheet's columns changed since it was previewed".into());
+            }
+            let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            bytes_read.fetch_add(size, Ordering::Relaxed);
+            return Ok(Self {
+                inner: StreamKind::Rows {
+                    rows: (1..).zip(sheet.rows),
+                },
+            });
+        }
         let f = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
         let counting = CountingBomReader::new(f, bytes_read);
         let inner = match format {
@@ -614,6 +640,7 @@ impl TabularStream {
                 iter: JsonLinesObjectIter::new(BufReader::new(counting)),
                 columns: expected_columns,
             },
+            DataFormat::Xlsx => unreachable!("Excel sheets are read above"),
         };
         Ok(Self { inner })
     }
@@ -703,6 +730,14 @@ impl Iterator for TabularStream {
             StreamKind::JsonLines { iter, columns } => iter
                 .next()
                 .map(|res| res.map(|(rn, map)| map_json_row(rn, map, columns))),
+            StreamKind::Rows { rows } => rows.next().map(|(row_number, cells)| {
+                let raw_fields = cells.iter().map(raw_cell_to_string).collect();
+                Ok(ParsedRow {
+                    row_number,
+                    cells,
+                    raw_fields,
+                })
+            }),
         }
     }
 }

@@ -3710,9 +3710,9 @@ impl Shell {
         }
 
         let prompt = if allow_sql {
-            "Select CSV, TSV, JSON, JSONL, or SQL file to import"
+            "Select CSV, TSV, JSON, JSONL, XLSX, or SQL file to import"
         } else {
-            "Select CSV, TSV, JSON, or JSONL file to import"
+            "Select CSV, TSV, JSON, JSONL, or XLSX file to import"
         };
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
