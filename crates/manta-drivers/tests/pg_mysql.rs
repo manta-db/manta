@@ -2748,3 +2748,71 @@ async fn live_mysql_whole_database_schema_attributes_metadata_to_owning_table() 
     assert_eq!(ob.foreign_keys[0].referenced_table, a);
     assert_eq!(&d.get_schema(db, Some(&b)).await.unwrap().objects[0], ob);
 }
+
+// ------------------------------------------------------------- multi-column sort
+
+/// Pages `t` sorted by `grp` ASC then `n` DESC and returns the `id` column.
+async fn ids_by_two_keys(d: &Arc<dyn DriverAdapter>, db: &str, t: &str) -> Vec<Value> {
+    use manta_core::driver::{SortDirection, SortSpec};
+    let page = d
+        .fetch_page(
+            db,
+            PageRequest {
+                object: t.to_string(),
+                limit: 10,
+                offset: 0,
+                sort: vec![
+                    SortSpec {
+                        column: "grp".into(),
+                        direction: SortDirection::Asc,
+                    },
+                    SortSpec {
+                        column: "n".into(),
+                        direction: SortDirection::Desc,
+                    },
+                ],
+                filter: None,
+                include_row_id: false,
+            },
+        )
+        .await
+        .unwrap();
+    page.rows.iter().map(|r| r[0].clone()).collect()
+}
+
+const SORT_ROWS: &str = "(1,'b',1),(2,'a',1),(3,'b',9),(4,'a',5)";
+const SORTED_IDS: [i64; 4] = [4, 2, 3, 1];
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_PG_URL"]
+async fn live_pg_pages_by_several_sort_keys() {
+    let d = pg().await;
+    let t = uniq("sort");
+    d.execute_write(
+        "postgres",
+        &format!(
+            "CREATE TABLE {t} (id int PRIMARY KEY, grp text, n int); INSERT INTO {t} VALUES {SORT_ROWS}"
+        ),
+    )
+    .await
+    .unwrap();
+    let ids = ids_by_two_keys(&d, "postgres", &format!("public.{t}")).await;
+    d.execute_write("postgres", &format!("DROP TABLE {t}")).await.unwrap();
+    assert_eq!(ids, SORTED_IDS.map(Value::Int));
+}
+
+#[tokio::test]
+#[ignore = "needs MANTA_TEST_MYSQL_URL"]
+async fn live_mysql_pages_by_several_sort_keys() {
+    let d = mysql().await;
+    let t = uniq("sort");
+    for stmt in [
+        format!("CREATE TABLE {t} (id int PRIMARY KEY, grp varchar(5), n int)"),
+        format!("INSERT INTO {t} VALUES {SORT_ROWS}"),
+    ] {
+        d.execute_write("test", &stmt).await.unwrap();
+    }
+    let ids = ids_by_two_keys(&d, "test", &t).await;
+    d.execute_write("test", &format!("DROP TABLE {t}")).await.unwrap();
+    assert_eq!(ids, SORTED_IDS.map(Value::Int));
+}
