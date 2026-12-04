@@ -15,16 +15,16 @@ use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{
     CellEdit, ColumnInfo, DataModel, DriverAdapter, DriverCapabilities, FailedRow, FailedStatement,
     ForeignKeyInfo, ImportBatchMsg, ImportedRow, IndexInfo, ObjectSchema, PageRequest, QueryResult,
-    ReadBatch, ReadSource, ReferencingKey, RowErrorPolicy, RowImportOutcome, RowImportPlan,
-    RowImportProgress, RowMutation, SchemaSummary, ScriptRunResult, SqlChunk, SqlImportOutcome,
-    SqlImportProgress, SqlStreamMsg, Value,
+    ReadBatch, ReadSource, ReferencingKey, RoutineDefinition, RoutineInfo, RoutineKind,
+    RowErrorPolicy, RowImportOutcome, RowImportPlan, RowImportProgress, RowMutation, SchemaSummary,
+    ScriptRunResult, SqlChunk, SqlImportOutcome, SqlImportProgress, SqlStreamMsg, Value,
 };
 use manta_core::{MantaError, Result};
 
 use crate::sql_util::{
     batch_row_cap, build_batch_insert_sql_in, build_delete_sql_in, build_edit_sql_in,
     build_insert_sql_in, build_page_sql_in, build_select_sql_in, delete_bind_values,
-    edit_bind_values,
+    edit_bind_values, quote_qualified,
 };
 
 const ENGINE: EngineKind = EngineKind::DuckDb;
@@ -258,6 +258,22 @@ fn text_list(v: DValue) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// `CREATE MACRO <schema>.<name>(<params>) AS <body>` / `… AS TABLE <body>` for table macros.
+fn compose_macro_ddl(
+    schema: &str,
+    name: &str,
+    params: &[String],
+    body: &str,
+    table_macro: bool,
+) -> String {
+    let target = quote_qualified(ENGINE, Some(schema), name);
+    let table = if table_macro { "TABLE " } else { "" };
+    format!(
+        "CREATE MACRO {target}({}) AS {table}{body}",
+        params.join(", ")
+    )
 }
 
 /// A row of `duckdb_constraints()`: type, name, columns, referenced table and columns.
@@ -799,6 +815,147 @@ impl DriverAdapter for DuckDbDriver {
         .await
     }
 
+    async fn list_routines(&self, database: &str) -> Result<Vec<RoutineInfo>> {
+        let database = database.to_string();
+        self.with_conn(move |conn| {
+            let info = |kind, name: String, signature| RoutineInfo {
+                kind,
+                schema: Some(database.clone()),
+                name,
+                signature,
+                table: None,
+            };
+            let mut out = Vec::new();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT sequence_name FROM duckdb_sequences() \
+                     WHERE database_name = current_database() AND schema_name = ? \
+                     AND NOT temporary ORDER BY sequence_name",
+                )
+                .map_err(db_err)?;
+            let names = stmt
+                .query_map([&database], |r| r.get::<_, String>(0))
+                .map_err(db_err)?
+                .collect::<duckdb::Result<Vec<_>>>()
+                .map_err(db_err)?;
+            out.extend(
+                names
+                    .into_iter()
+                    .map(|n| info(RoutineKind::Sequence, n, None)),
+            );
+            let mut stmt = conn
+                .prepare(
+                    "SELECT function_name, parameters FROM duckdb_functions() \
+                     WHERE database_name = current_database() AND schema_name = ? \
+                     AND function_type IN ('macro', 'table_macro') AND NOT internal \
+                     ORDER BY function_name",
+                )
+                .map_err(db_err)?;
+            let mut macros = stmt
+                .query_map([&database], |r| {
+                    Ok((r.get::<_, String>(0)?, text_list(r.get_ref(1)?.to_owned())))
+                })
+                .map_err(db_err)?
+                .collect::<duckdb::Result<Vec<_>>>()
+                .map_err(db_err)?
+                .into_iter()
+                .map(|(n, p)| info(RoutineKind::Macro, n, Some(p.join(", "))))
+                .collect::<Vec<_>>();
+            macros.sort_by(|a, b| (&a.name, &a.signature).cmp(&(&b.name, &b.signature)));
+            out.extend(macros);
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn routine_definition(
+        &self,
+        database: &str,
+        routine: &RoutineInfo,
+    ) -> Result<Option<RoutineDefinition>> {
+        let database = database.to_string();
+        let routine = routine.clone();
+        self.with_conn(move |conn| match routine.kind {
+            RoutineKind::Sequence => {
+                let row = conn
+                    .query_row(
+                        "SELECT sql, start_value, increment_by, last_value FROM duckdb_sequences() \
+                         WHERE database_name = current_database() AND schema_name = ? \
+                         AND sequence_name = ? AND NOT temporary",
+                        [&database, &routine.name],
+                        |r| {
+                            Ok((
+                                r.get::<_, Option<String>>(0)?,
+                                r.get::<_, Option<i64>>(1)?,
+                                r.get::<_, Option<i64>>(2)?,
+                                r.get::<_, Option<i64>>(3)?,
+                            ))
+                        },
+                    )
+                    .map(Some)
+                    .or_else(|e| match e {
+                        duckdb::Error::QueryReturnedNoRows => Ok(None),
+                        e => Err(db_err(e)),
+                    })?;
+                Ok(row.map(|(ddl, start, increment, last)| RoutineDefinition {
+                    ddl,
+                    properties: [
+                        ("start", start),
+                        ("increment", increment),
+                        ("last value", last),
+                    ]
+                    .into_iter()
+                    .filter_map(|(k, v)| Some((k.to_string(), v?.to_string())))
+                    .collect(),
+                }))
+            }
+            RoutineKind::Macro => {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT parameters, macro_definition, function_type = 'table_macro' \
+                         FROM duckdb_functions() \
+                         WHERE database_name = current_database() AND schema_name = ? \
+                         AND function_name = ? AND function_type IN ('macro', 'table_macro') \
+                         AND NOT internal",
+                    )
+                    .map_err(db_err)?;
+                let rows = stmt
+                    .query_map([&database, &routine.name], |r| {
+                        Ok((
+                            text_list(r.get_ref(0)?.to_owned()),
+                            r.get::<_, String>(1)?,
+                            r.get::<_, bool>(2)?,
+                        ))
+                    })
+                    .map_err(db_err)?
+                    .collect::<duckdb::Result<Vec<_>>>()
+                    .map_err(db_err)?;
+                // Overloads share a name; the signature picks one.
+                let row = rows.into_iter().find(|(params, _, _)| {
+                    routine
+                        .signature
+                        .as_ref()
+                        .is_none_or(|s| *s == params.join(", "))
+                });
+                Ok(row.map(|(params, body, table_macro)| RoutineDefinition {
+                    ddl: Some(compose_macro_ddl(
+                        &database,
+                        &routine.name,
+                        &params,
+                        &body,
+                        table_macro,
+                    )),
+                    properties: vec![(
+                        "type".to_string(),
+                        if table_macro { "table macro" } else { "macro" }.to_string(),
+                    )],
+                }))
+            }
+            _ => Ok(None),
+        })
+        .await
+    }
+
     async fn referencing_keys(&self, database: &str, object: &str) -> Result<Vec<ReferencingKey>> {
         let database = database.to_string();
         let object = object.to_string();
@@ -1101,5 +1258,18 @@ impl DriverAdapter for DuckDbDriver {
         })
         .await
         .map_err(|e| MantaError::Driver(format!("close task failed: {e}")))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compose_macro_ddl_table_macro() {
+        assert_eq!(
+            compose_macro_ddl("main", "t", &[], "SELECT 1", true),
+            r#"CREATE MACRO "main"."t"() AS TABLE SELECT 1"#
+        );
     }
 }

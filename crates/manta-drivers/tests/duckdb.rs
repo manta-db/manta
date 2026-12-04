@@ -4,8 +4,8 @@ use manta_core::MantaError;
 use manta_core::connection::{ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets};
 use manta_core::driver::{
     CellEdit, DriverAdapter, ImportBatchMsg, ImportedRow, PageRequest, ReadBatch, ReadSource,
-    RowDelete, RowErrorPolicy, RowImportPlan, RowInsert, RowMutation, SortDirection, SortSpec,
-    SqlChunk, SqlStreamMsg, Value,
+    RoutineInfo, RoutineKind, RowDelete, RowErrorPolicy, RowImportPlan, RowInsert, RowMutation,
+    SortDirection, SortSpec, SqlChunk, SqlStreamMsg, Value,
 };
 use manta_drivers::duckdb::DuckDbDriver;
 use tempfile::TempDir;
@@ -471,4 +471,93 @@ async fn import_creates_the_new_table_in_the_selected_schema() {
         .await
         .unwrap();
     assert_eq!(res.rows, [[Value::Int(9_007_199_254_740_993)]]);
+}
+
+async fn with_routines(dir: &TempDir) -> DuckDbDriver {
+    let d = open(dir).await;
+    d.execute_script(
+        "main",
+        &[
+            "CREATE MACRO add_tax(x, r) AS x * (1 + r)".into(),
+            "CREATE MACRO paid_orders() AS TABLE SELECT * FROM orders WHERE status = 'paid'".into(),
+            "CREATE SEQUENCE seq_orders START 10".into(),
+        ],
+        true,
+        None,
+    )
+    .await
+    .expect("routines");
+    d
+}
+
+fn routine(kind: RoutineKind, name: &str, signature: Option<&str>) -> RoutineInfo {
+    RoutineInfo {
+        kind,
+        schema: Some("main".into()),
+        name: name.into(),
+        signature: signature.map(Into::into),
+        table: None,
+    }
+}
+
+#[tokio::test]
+async fn duckdb_lists_macros_and_sequences() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = with_routines(&dir).await;
+    assert_eq!(
+        d.list_routines("main").await.unwrap(),
+        vec![
+            routine(RoutineKind::Sequence, "seq_orders", None),
+            routine(RoutineKind::Macro, "add_tax", Some("x, r")),
+            routine(RoutineKind::Macro, "paid_orders", Some("")),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn duckdb_macro_definition_roundtrips() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = with_routines(&dir).await;
+    let def = d
+        .routine_definition(
+            "main",
+            &routine(RoutineKind::Macro, "add_tax", Some("x, r")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let ddl = def.ddl.unwrap();
+    assert!(
+        ddl.contains("add_tax\"(x, r)") && ddl.contains("(1 + r)"),
+        "{ddl}"
+    );
+    assert_eq!(
+        def.properties,
+        vec![("type".to_string(), "macro".to_string())]
+    );
+    d.execute_script("main", &["DROP MACRO add_tax".into(), ddl], true, None)
+        .await
+        .expect("recreate");
+    let gone = routine(RoutineKind::Macro, "nope", Some(""));
+    assert!(d.routine_definition("main", &gone).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn duckdb_sequence_definition() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = with_routines(&dir).await;
+    let def = d
+        .routine_definition("main", &routine(RoutineKind::Sequence, "seq_orders", None))
+        .await
+        .unwrap()
+        .unwrap();
+    let ddl = def.ddl.unwrap();
+    assert!(
+        ddl.contains("CREATE SEQUENCE") && ddl.contains("seq_orders"),
+        "{ddl}"
+    );
+    assert!(
+        def.properties
+            .contains(&("start".to_string(), "10".to_string()))
+    );
 }
