@@ -3729,7 +3729,14 @@ impl TableView {
             .child(bar)
     }
 
-    fn render_data(&self, enriched_cols: &[ColumnInfo], cx: &mut Context<Self>) -> Div {
+    /// `inspector_synced`: this render pushed a snapshot into the inspector. Its notify only
+    /// takes effect next frame, so the inspector renders uncached this time.
+    fn render_data(
+        &self,
+        enriched_cols: &[ColumnInfo],
+        inspector_synced: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let p = palette(cx);
         let body = match &self.page {
             Some(page) if page.result.columns.is_empty() => {
@@ -3751,12 +3758,31 @@ impl TableView {
                             .size_range(px(300.)..px(600.))
                             .fixed()
                             .visible(self.detail_open)
-                            .children(self.detail_open.then(|| self.inspector.clone())),
+                            .children(self.detail_open.then(|| {
+                                let inspector = self.inspector.clone();
+                                if inspector_synced {
+                                    inspector.into_any_element()
+                                } else {
+                                    inspector
+                                        .cached(StyleRefinement::default().size_full())
+                                        .into_any_element()
+                                }
+                            })),
                     );
                 div().size_full().child(split).into_any_element()
             }
             None if self.loading => empty_state(p, "Loading rows…").into_any_element(),
             None => div().into_any_element(),
+        };
+        // Cached, the bar is laid out from this style alone; an error line makes its height
+        // depend on the text, so then it renders as a plain child.
+        let filter_bar = match self.filter_bar.read(cx).fixed_height() {
+            Some(height) => self
+                .filter_bar
+                .clone()
+                .cached(StyleRefinement::default().w_full().flex_none().h(height))
+                .into_any_element(),
+            None => self.filter_bar.clone().into_any_element(),
         };
         let toast = self.export.render_toast(cx);
         let strip = self.export.render_strip(cx);
@@ -3770,7 +3796,7 @@ impl TableView {
             .on_action(
                 cx.listener(|this, _: &CloseOverlay, window, cx| this.handle_escape(window, cx)),
             )
-            .child(self.filter_bar.clone())
+            .child(filter_bar)
             .child(
                 div()
                     .flex_1()
@@ -3872,14 +3898,16 @@ impl Render for TableView {
             self.inline_picker_scroll = None;
             self.grid_focus.focus(window, cx);
         }
-        if self.detail_open && self.inspector_dirty {
+        let inspector_synced = self.detail_open && self.inspector_dirty;
+        if inspector_synced {
             self.sync_inspector(window, cx);
         }
         let p = palette(cx);
         let body = match self.mode {
             Mode::Data => {
                 let enriched_cols = self.enriched_columns_rc();
-                self.render_data(&enriched_cols, cx).into_any_element()
+                self.render_data(&enriched_cols, inspector_synced, cx)
+                    .into_any_element()
             }
             // A running export's strip and its toast stay in reach here too.
             Mode::Structure => {

@@ -28,6 +28,7 @@ pub mod plus_menu;
 pub mod query_editor;
 pub mod result_grid;
 pub mod schema_inspector;
+pub mod shell_slot;
 pub mod structure_editor;
 pub mod tabular_grid;
 pub mod title_bar;

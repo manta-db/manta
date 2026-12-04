@@ -296,6 +296,12 @@ impl FilterBar {
         }
     }
 
+    /// The bar's height (the strip and its bottom border) while no error line shows, so a
+    /// parent can lay it out as a cached view without rendering it.
+    pub fn fixed_height(&self) -> Option<Pixels> {
+        (self.filter_error.is_none() && self.page_error.is_none()).then(|| px(STRIP_HEIGHT + 1.))
+    }
+
     /// Closes any open FilterBar popovers; returns `true` if a popover was open (for `Esc` chains).
     pub fn close_popovers(&mut self, cx: &mut Context<Self>) -> bool {
         if self.nested_popover.is_none() && self.active_popover.is_none() {
@@ -2457,7 +2463,10 @@ impl Render for FilterBar {
         };
         let right = self.render_pinned_right(p, mono, cx);
 
+        // `w_full`: as a cached view the bar is laid out as a root, which would otherwise
+        // shrink to its content.
         div()
+            .w_full()
             .flex()
             .flex_none()
             .flex_col()

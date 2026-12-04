@@ -99,6 +99,7 @@ use crate::views::query_editor::{
     DraftChanged, LinkedSaved, OpenQueryTab, QuerySeed, QueryStores, QueryView,
 };
 use crate::views::result_grid::ResultGrid;
+use crate::views::shell_slot::ShellSlot;
 use crate::views::structure_editor::{StructureEditor, StructureEvent};
 use crate::views::tabular_grid::{
     OpenImportData, OpenJump, OpenQueryFromStructure, SchemaDirtyChanged, TableSchemaChanged,
@@ -223,6 +224,10 @@ pub struct Shell {
     cards: HashMap<String, (Entity<ApprovalCard>, Subscription)>,
     /// The approval drawer was opened by hand (it also opens by itself for undocked cards).
     drawer_open: bool,
+    /// The connections and worktree columns as cached views, so a re-render of `Shell` caused
+    /// by a child (a grid scroll) does not rebuild them; they re-render when `Shell` notifies.
+    connections_slot: Entity<ShellSlot>,
+    worktree_slot: Entity<ShellSlot>,
     /// The session history in the drawer is unfolded.
     history_open: bool,
     /// The tab strip's "+" menu.
@@ -351,6 +356,10 @@ impl Shell {
         } else {
             (None, None)
         };
+        let this = cx.entity();
+        let connections_slot =
+            cx.new(|cx| ShellSlot::new(&this, connections_pane::render, cx));
+        let worktree_slot = cx.new(|cx| ShellSlot::new(&this, worktree_pane::render, cx));
         let mut shell = Self {
             state: WorkspaceState::default(),
             connections: Loadable::Loading,
@@ -392,6 +401,8 @@ impl Shell {
             results: HashMap::new(),
             cards: HashMap::new(),
             drawer_open: false,
+            connections_slot,
+            worktree_slot,
             history_open: false,
             plus_menu,
             tab_drag: None,
@@ -732,6 +743,8 @@ impl Shell {
 
     fn load_databases(&mut self, id: String, cx: &mut Context<Self>) {
         self.databases.insert(id.clone(), Loadable::Loading);
+        // The sidebar columns are cached views: show `Loading` now, not on some later notify.
+        cx.notify();
         let manager = self.services.manager.clone();
         let conn = id.clone();
         let job = self.services.runtime.spawn(async move {
@@ -767,6 +780,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.databases.insert(id.clone(), Loadable::Loading);
+        // The sidebar columns are cached views: show `Loading` now, not on some later notify.
+        cx.notify();
         let manager = self.services.manager.clone();
         let conn = id.clone();
         let job = self.services.runtime.spawn(async move {
@@ -813,6 +828,8 @@ impl Shell {
 
     fn load_objects(&mut self, key: WorktreeKey, cx: &mut Context<Self>) {
         self.objects.insert(key.clone(), Loadable::Loading);
+        // The sidebar columns are cached views: show `Loading` now, not on some later notify.
+        cx.notify();
         let manager = self.services.manager.clone();
         let (conn, db) = (key.connection_id.clone(), key.database.clone());
         let job = self.services.runtime.spawn(async move {
@@ -4626,7 +4643,7 @@ impl Render for Shell {
                                 .fixed()
                                 .visible(!connections_collapsed)
                                 .children((!connections_collapsed).then(|| {
-                                    connections_pane::render(self, cx).rounded_bl(bottom_left(0))
+                                    pane_slot(&self.connections_slot, bottom_left(0), cx)
                                 })),
                         )
                         .child(
@@ -4636,7 +4653,7 @@ impl Render for Shell {
                                 .fixed()
                                 .visible(worktree_visible)
                                 .children(worktree_visible.then(|| {
-                                    worktree_pane::render(self, cx).rounded_bl(bottom_left(1))
+                                    pane_slot(&self.worktree_slot, bottom_left(1), cx)
                                 })),
                         )
                         .child(resizable_panel().child(center)),
@@ -4701,6 +4718,20 @@ impl Render for Shell {
                 )
             })
     }
+}
+
+/// A sidebar pane's slot with its bottom-left rounding, as a cached view. When the rounding
+/// changed it renders uncached this frame instead: a notify sent during render only takes
+/// effect next frame, so the cached slot would keep the old corner.
+fn pane_slot(slot: &Entity<ShellSlot>, rounded_bl: Pixels, cx: &mut App) -> AnyElement {
+    if slot.read(cx).rounded_bl == rounded_bl {
+        return slot
+            .clone()
+            .cached(StyleRefinement::default().size_full())
+            .into_any_element();
+    }
+    slot.update(cx, |slot, _| slot.rounded_bl = rounded_bl);
+    slot.clone().into_any_element()
 }
 
 /// The dimmed full-window layer under the connection dialog. It takes every press so the app
