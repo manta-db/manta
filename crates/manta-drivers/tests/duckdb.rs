@@ -473,6 +473,8 @@ async fn import_creates_the_new_table_in_the_selected_schema() {
     assert_eq!(res.rows, [[Value::Int(9_007_199_254_740_993)]]);
 }
 
+const MACRO_NOTE: &str = "DuckDB does not report parameter defaults; check them before re-running";
+
 async fn with_routines(dir: &TempDir) -> DuckDbDriver {
     let d = open(dir).await;
     d.execute_script(
@@ -533,7 +535,10 @@ async fn duckdb_macro_definition_roundtrips() {
     );
     assert_eq!(
         def.properties,
-        vec![("type".to_string(), "macro".to_string())]
+        vec![
+            ("type".to_string(), "macro".to_string()),
+            ("note".to_string(), MACRO_NOTE.to_string())
+        ]
     );
     d.execute_script("main", &["DROP MACRO add_tax".into(), ddl], true, None)
         .await
@@ -578,7 +583,10 @@ async fn duckdb_table_macro_definition_roundtrips() {
     assert!(ddl.contains("AS TABLE"), "{ddl}");
     assert_eq!(
         def.properties,
-        vec![("type".to_string(), "table macro".to_string())]
+        vec![
+            ("type".to_string(), "table macro".to_string()),
+            ("note".to_string(), MACRO_NOTE.to_string())
+        ]
     );
     d.execute_script(
         "main",

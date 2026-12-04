@@ -945,10 +945,13 @@ impl DriverAdapter for DuckDbDriver {
                         &body,
                         table_macro,
                     )),
-                    properties: vec![(
-                        "type".to_string(),
-                        if table_macro { "table macro" } else { "macro" }.to_string(),
-                    )],
+                    properties: vec![
+                        (
+                            "type".to_string(),
+                            if table_macro { "table macro" } else { "macro" }.to_string(),
+                        ),
+                        ("note".to_string(), "DuckDB does not report parameter defaults; check them before re-running".to_string()),
+                    ],
                 }))
             }
             _ => Ok(None),
