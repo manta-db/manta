@@ -176,7 +176,8 @@ impl CompareSyncView {
         cx: &mut Context<Self>,
     ) -> Self {
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter tables…"));
-        let where_input = cx.new(|cx| InputState::new(window, cx).placeholder("id > 0 AND active"));
+        let where_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Optional filter (e.g. id > 0)"));
         let prod_confirm_input = cx.new(|cx| InputState::new(window, cx).placeholder("database"));
 
         let subscriptions = vec![
@@ -2350,7 +2351,13 @@ impl CompareSyncView {
                             .child(
                                 div()
                                     .text_color(rgb(p.muted))
-                                    .child(if col.nullable { "NULL" } else { "NOT NULL" }),
+                                    // PK columns are always created NOT NULL (see `compile_create_table`),
+                                    // even where SQLite metadata reports them nullable.
+                                    .child(if col.nullable && !col.is_primary_key {
+                                        "NULL"
+                                    } else {
+                                        "NOT NULL"
+                                    }),
                             )
                             .when(col.is_primary_key, |d| {
                                 d.child(compact_pill("PK", p.on_accent, p.accent_fill))
