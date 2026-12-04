@@ -24,7 +24,7 @@ use manta_app::grid::{
     visible_columns,
 };
 use manta_app::grid_scroll::{
-    Axis, AxisLock, WheelInput, classify_lines, event_axis, glide_offset, notch_target,
+    AXIS_LOCK_MS, Axis, AxisLock, WheelInput, classify_lines, event_axis, glide_offset, notch_target,
 };
 use manta_app::rich_value::{DetectedImage, RichKind, detect_image_format};
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
@@ -552,6 +552,8 @@ struct GlideState {
     axis_lock: AxisLock,
     /// Fixed origin of the axis-lock clock.
     epoch: Option<Instant>,
+    /// When the previous wheel event arrived, to re-base `epoch` between gestures.
+    last_event: Option<Instant>,
 }
 
 /// Captures every wheel event over the grid (body and gutter): notches glide 3 rows with
@@ -598,6 +600,15 @@ fn wheel_driver(wheel: &WheelGlide, list_scroll: &UniformListScrollHandle) -> im
                     return;
                 };
                 let mut s = state_paint.borrow_mut();
+                // Re-base the clock at each new gesture so f32 ms stay precise after long uptime.
+                let new_gesture = s
+                    .last_event
+                    .is_none_or(|t| t.elapsed().as_secs_f32() * 1000. >= AXIS_LOCK_MS);
+                if new_gesture {
+                    s.epoch = Some(Instant::now());
+                    s.axis_lock = AxisLock::default();
+                }
+                s.last_event = Some(Instant::now());
                 let epoch = *s.epoch.get_or_insert_with(Instant::now);
                 let now_ms = epoch.elapsed().as_secs_f32() * 1000.;
                 if !s.axis_lock.accept(axis, now_ms) {
@@ -615,13 +626,18 @@ fn wheel_driver(wheel: &WheelGlide, list_scroll: &UniformListScrollHandle) -> im
                     // Moved by something else since the last glide frame: start from here.
                     s.target = None;
                 }
+                let mut moved = false;
                 let direct = match ev.delta {
                     ScrollDelta::Lines(lines) => match classify_lines(lines.y, ROW_HEIGHT) {
                         WheelInput::Notch(n) => {
-                            s.target = Some(notch_target(s.target, cur_y, n, ROW_HEIGHT, max_y));
-                            s.from = cur_y;
-                            s.started = Some(Instant::now());
-                            s.last_set = cur_y;
+                            let t = notch_target(s.target, cur_y, n, ROW_HEIGHT, max_y);
+                            if t != cur_y {
+                                s.target = Some(t);
+                                s.from = cur_y;
+                                s.started = Some(Instant::now());
+                                s.last_set = cur_y;
+                                moved = true;
+                            }
                             None
                         }
                         WheelInput::Direct(dy) => Some(dy),
@@ -631,11 +647,14 @@ fn wheel_driver(wheel: &WheelGlide, list_scroll: &UniformListScrollHandle) -> im
                 if let Some(dy) = direct {
                     s.target = None;
                     let y = (cur_y + dy).clamp(-max_y.max(0.), 0.);
-                    base.set_offset(point(cur.x, px(y)));
-                    s.last_set = y;
+                    if y != cur_y {
+                        base.set_offset(point(cur.x, px(y)));
+                        s.last_set = y;
+                        moved = true;
+                    }
                 }
                 cx.stop_propagation();
-                if let Some(owner) = s.owner {
+                if moved && let Some(owner) = s.owner {
                     cx.notify(owner);
                 }
             });

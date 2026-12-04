@@ -253,9 +253,6 @@ pub struct Shell {
     /// `MANTA_GRID_TIMING=1`: when this frame's render began, taken by a paint-time canvas
     /// that prints `frame_ms` to stderr.
     frame_timer: Option<Rc<Cell<Option<Instant>>>>,
-    // TEMP(grid-scroll): removed in Task 8
-    /// `MANTA_SCROLL_LOG=1`: app start, for the `scroll_raw` stderr lines.
-    scroll_log_start: Option<Instant>,
     /// Bridge event forwarding and the once-a-second card refresh.
     _tasks: Vec<Task<()>>,
     /// Search-field watches of the "+" menu and the palette, and the focus fallback.
@@ -416,9 +413,6 @@ impl Shell {
             services,
             frame_timer: (std::env::var("MANTA_GRID_TIMING").as_deref() == Ok("1"))
                 .then(|| Rc::new(Cell::new(None))),
-            // TEMP(grid-scroll): removed in Task 8
-            scroll_log_start: (std::env::var("MANTA_SCROLL_LOG").as_deref() == Ok("1"))
-                .then(Instant::now),
             _tasks: Vec::new(),
             _watches: watches,
         };
@@ -4686,21 +4680,6 @@ impl Render for Shell {
             })
             .when_some(self.backup_dialog.as_ref(), |d, (dialog, _)| {
                 d.child(dialog.clone())
-            })
-            // TEMP(grid-scroll): removed in Task 8
-            .when_some(self.scroll_log_start, |d, start| {
-                d.on_scroll(move |event, _, _| {
-                    let (dx, dy, kind) = match event.delta {
-                        ScrollDelta::Lines(l) => (l.x, l.y, "lines"),
-                        ScrollDelta::Pixels(p) => (p.x.as_f32(), p.y.as_f32(), "pixels"),
-                    };
-                    eprintln!(
-                        "scroll_raw dx={dx} dy={dy} kind={kind} precise={} phase={:?} t_ms={}",
-                        event.delta.precise(),
-                        event.touch_phase,
-                        start.elapsed().as_millis()
-                    );
-                })
             })
             // Last child, so it paints after the rest of the frame.
             .when_some(self.frame_timer.clone(), |d, timer| {

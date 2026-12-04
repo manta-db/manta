@@ -3638,6 +3638,7 @@ impl CellInspector {
                                         .on_click(cx.listener(
                                             move |this, _: &ClickEvent, _, cx| {
                                                 this.row_popover_col = None;
+                                                cx.notify();
                                                 cx.emit(CellInspectorEvent::StageValue {
                                                     col: col_t.clone(),
                                                     value: Value::Text(chosen.clone()),
@@ -3746,6 +3747,7 @@ impl CellInspector {
                                                         &this.row_set_selected,
                                                     );
                                                     this.row_popover_col = None;
+                                                    cx.notify();
                                                     cx.emit(CellInspectorEvent::StageValue {
                                                         col: col_name.clone(),
                                                         value: Value::Text(joined),
