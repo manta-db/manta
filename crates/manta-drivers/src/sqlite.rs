@@ -10,10 +10,10 @@ use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_core::driver::{
     CellEdit, ColumnInfo, ColumnOrigin, DataModel, DriverAdapter, DriverCapabilities, FailedRow,
     FailedStatement, ForeignKeyInfo, ImportBatchMsg, ImportedRow, IndexInfo, ObjectSchema,
-    PageRequest, QueryResult, ReadBatch, ReadSource, ReferencingKey, RowErrorPolicy,
-    RowImportOutcome, RowImportPlan, RowImportProgress, RowMutation, SQLITE_ROWID_COL,
-    SchemaSummary, ScriptRunResult, SqlChunk, SqlImportOutcome, SqlImportProgress, SqlStreamMsg,
-    Value,
+    PageRequest, QueryResult, ReadBatch, ReadSource, ReferencingKey, RoutineDefinition,
+    RoutineInfo, RoutineKind, RowErrorPolicy, RowImportOutcome, RowImportPlan, RowImportProgress,
+    RowMutation, SQLITE_ROWID_COL, SchemaSummary, ScriptRunResult, SqlChunk, SqlImportOutcome,
+    SqlImportProgress, SqlStreamMsg, Value,
 };
 use manta_core::{MantaError, Result};
 use regex::RegexBuilder;
@@ -507,6 +507,60 @@ impl DriverAdapter for SqliteDriver {
         .await
     }
 
+    async fn list_routines(&self, database: &str) -> Result<Vec<RoutineInfo>> {
+        let database = database.to_string();
+        self.with_conn(move |conn| {
+            let master = format!("{}.sqlite_master", quote_ident(ENGINE, &database));
+            let sql =
+                format!("SELECT name, tbl_name FROM {master} WHERE type = 'trigger' ORDER BY name");
+            let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(db_err)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(db_err)?;
+            Ok(rows
+                .into_iter()
+                .map(|(name, table)| RoutineInfo {
+                    kind: RoutineKind::Trigger,
+                    schema: Some(database.clone()),
+                    name,
+                    signature: None,
+                    table: Some(table),
+                })
+                .collect())
+        })
+        .await
+    }
+
+    async fn routine_definition(
+        &self,
+        database: &str,
+        routine: &RoutineInfo,
+    ) -> Result<Option<RoutineDefinition>> {
+        let database = database.to_string();
+        let name = routine.name.clone();
+        self.with_conn(move |conn| {
+            let master = format!("{}.sqlite_master", quote_ident(ENGINE, &database));
+            let sql =
+                format!("SELECT tbl_name, sql FROM {master} WHERE type = 'trigger' AND name = ?1");
+            let row = conn
+                .query_row(&sql, [&name], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })
+                .map(Some)
+                .or_else(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    e => Err(db_err(e)),
+                })?;
+            Ok(row.map(|(table, ddl)| RoutineDefinition {
+                ddl,
+                properties: vec![("table".to_string(), table)],
+            }))
+        })
+        .await
+    }
+
     async fn referencing_keys(&self, database: &str, object: &str) -> Result<Vec<ReferencingKey>> {
         let database = database.to_string();
         let object = object.to_string();
@@ -733,7 +787,8 @@ impl DriverAdapter for SqliteDriver {
                             rows.push(out);
                         }
                         Ok(())
-                    })();
+                    })(
+                    );
                     drop(stmt);
                     if let Err(e) = query_res {
                         rollback_if_in_tx(conn);
@@ -957,7 +1012,8 @@ fn sqlite_import_rows(
 ) -> Result<RowImportOutcome> {
     let schema = schema_of(database);
     let cap = batch_row_cap(ENGINE, plan.columns.len(), 500);
-    let single_sql = build_batch_insert_sql_in(ENGINE, schema, &plan.target_table, &plan.columns, 1)?;
+    let single_sql =
+        build_batch_insert_sql_in(ENGINE, schema, &plan.target_table, &plan.columns, 1)?;
 
     if plan.single_transaction {
         conn.execute_batch("BEGIN IMMEDIATE").map_err(db_err)?;
