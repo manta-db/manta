@@ -25,7 +25,7 @@ pub struct DraftRow {
 }
 
 /// Unified staged mutations for one Table tab.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct StagedChanges {
     pub edits: StagedEdits,
     pub inserts: Vec<DraftRow>,

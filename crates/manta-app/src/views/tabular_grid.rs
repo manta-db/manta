@@ -48,7 +48,7 @@ use manta_app::ui::components::{
 use manta_app::ui::shortcuts::{
     COPY_SHORTCUT_LABEL, CloseOverlay, CommitStaged, CopyGridCell, DELETE_SHORTCUT_LABEL,
     DeleteGridRows, FIND_TOOLTIP, FindInGrid, PEEK_SHORTCUT_LABEL, PeekReference, SelectCellDown,
-    SelectCellLeft, SelectCellRight, SelectCellUp, TABLE_GRID, ToggleInspector,
+    SelectCellLeft, SelectCellRight, SelectCellUp, TABLE_GRID, ToggleInspector, UndoStaged,
     swallow_app_shortcuts,
 };
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
@@ -183,8 +183,13 @@ pub struct TableView {
     manager: Arc<ConnectionManager>,
     /// Find & Replace bar; `None` while closed.
     find: Option<FindBar>,
+    /// Staged states before each change, newest last; Ctrl+Z restores them.
+    undo: Vec<StagedChanges>,
     _subscriptions: Vec<Subscription>,
 }
+
+/// Most undo steps a Table tab keeps.
+const UNDO_LIMIT: usize = 100;
 
 /// Find & Replace over the loaded page's rows. Draft rows are not searched.
 struct FindBar {
@@ -365,6 +370,7 @@ impl TableView {
             runtime: services.runtime.clone(),
             manager: services.manager.clone(),
             find: None,
+            undo: Vec::new(),
             _subscriptions: subscriptions,
         };
         view.load_schema(cx);
@@ -456,6 +462,7 @@ impl TableView {
 
     fn clear_staged_data_state(&mut self) {
         self.staged.discard();
+        self.undo.clear();
         self.selection.clear();
         self.selected_draft = None;
         self.selected_cell = None;
@@ -1217,6 +1224,47 @@ impl TableView {
         }
     }
 
+    /// Remembers `before` as an undo step when the staged changes differ from it.
+    fn record_undo(&mut self, before: StagedChanges) {
+        if before != self.staged {
+            if self.undo.len() == UNDO_LIMIT {
+                self.undo.remove(0);
+            }
+            self.undo.push(before);
+        }
+    }
+
+    /// Restores the staged changes as they were before the last change.
+    fn undo_staged(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.committing || self.editing.is_some() {
+            return;
+        }
+        let Some(prev) = self.undo.pop() else {
+            return;
+        };
+        self.staged.restore(prev);
+        if self
+            .selected_draft
+            .is_some_and(|id| self.staged.draft(id).is_none())
+        {
+            self.selected_draft = None;
+        }
+        if matches!(self.selected_cell, Some((GridRow::Draft(id), _)) if self.staged.draft(id).is_none())
+        {
+            self.selected_cell = None;
+        }
+        if self.staged.is_empty() {
+            self.show_preview = false;
+            self.confirm_delete_commit = false;
+        }
+        self.commit_status = None;
+        self.clear_peeks();
+        self.inspector_dirty = true;
+        self.refresh_find(cx);
+        self.sync_inspector(window, cx);
+        cx.notify();
+    }
+
     fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.mode != Mode::Data || self.page.is_none() {
             return;
@@ -1340,6 +1388,7 @@ impl TableView {
                 .into_iter()
                 .collect()
         };
+        let before = self.staged.clone();
         let (mut replaced, mut skipped, mut reason) = (0usize, 0usize, None::<String>);
         for &(r, c) in &targets {
             if let Some(why) = self.cell_edit_block_reason(GridRow::Loaded(r), c) {
@@ -1372,6 +1421,7 @@ impl TableView {
                 }
             }
         }
+        self.record_undo(before);
         if replaced > 0 {
             self.commit_status = None;
             self.clear_peeks();
@@ -1642,8 +1692,10 @@ impl TableView {
                 if self.insert_blocked().is_some() || self.committing {
                     return;
                 }
+                let before = self.staged.clone();
                 self.staged
                     .set_draft_value(draft_id, col_name.to_string(), value);
+                self.record_undo(before);
                 self.commit_status = None;
                 self.clear_peeks();
                 self.sync_inspector(window, cx);
@@ -1670,9 +1722,11 @@ impl TableView {
                 };
                 let original = page.result.rows[r][col_idx].clone();
                 let canonical_name = page.result.columns[col_idx].name.clone();
+                let before = self.staged.clone();
                 self.staged
                     .edits
                     .stage_against_original(pk, canonical_name, value, &original);
+                self.record_undo(before);
                 self.commit_status = None;
                 self.clear_peeks();
                 self.sync_inspector(window, cx);
@@ -1708,7 +1762,9 @@ impl TableView {
                     && !self.committing
                     && self.insert_blocked().is_none()
                 {
+                    let before = self.staged.clone();
                     self.staged.clear_draft_value(draft_id, col);
+                    self.record_undo(before);
                     self.commit_status = None;
                     self.sync_inspector(window, cx);
                     cx.notify();
@@ -1721,12 +1777,14 @@ impl TableView {
                     && let Some(col_idx) = page.result.columns.iter().position(|c| c.name == *col)
                 {
                     let original = page.result.rows[r][col_idx].clone();
+                    let before = self.staged.clone();
                     self.staged.edits.stage_against_original(
                         pk,
                         col.clone(),
                         original.clone(),
                         &original,
                     );
+                    self.record_undo(before);
                     self.commit_status = None;
                     self.clear_peeks();
                     self.sync_inspector(window, cx);
@@ -1893,7 +1951,9 @@ impl TableView {
         if self.insert_blocked().is_some() || self.committing || self.page.is_none() {
             return;
         }
+        let before = self.staged.clone();
         let id = self.staged.add_empty_draft();
+        self.record_undo(before);
         self.commit_status = None;
         self.detail_open = true;
         self.inspector
@@ -1912,9 +1972,11 @@ impl TableView {
         let (Some(page), Loadable::Ready(schema)) = (&self.page, &self.schema) else {
             return;
         };
+        let before = self.staged.clone();
         let id =
             self.staged
                 .add_duplicate_draft(self.engine, schema, &page.result.columns, &shown_row);
+        self.record_undo(before);
         self.commit_status = None;
         self.detail_open = true;
         self.inspector
@@ -1927,7 +1989,9 @@ impl TableView {
         if self.committing {
             return;
         }
+        let before = self.staged.clone();
         self.staged.remove_draft(draft_id);
+        self.record_undo(before);
         if self.selected_draft == Some(draft_id) {
             self.selected_draft = None;
         }
@@ -1963,6 +2027,7 @@ impl TableView {
             return;
         }
         let all_deleted = pks.iter().all(|pk| self.staged.is_deleted(pk));
+        let before = self.staged.clone();
         if all_deleted {
             for pk in &pks {
                 self.staged.unmark_deleted(pk);
@@ -1978,6 +2043,7 @@ impl TableView {
                 self.edit_error = None;
             }
         }
+        self.record_undo(before);
         if self.staged.is_empty() {
             self.show_preview = false;
             self.confirm_delete_commit = false;
@@ -2196,6 +2262,7 @@ impl TableView {
             return;
         };
         let text = self.edit_input.read(cx).value().to_string();
+        let before = self.staged.clone();
         let result = match row {
             GridRow::Draft(draft_id) => {
                 let Some(page) = &self.page else {
@@ -2247,6 +2314,7 @@ impl TableView {
                 )
             }
         };
+        self.record_undo(before);
         match result {
             Ok(()) => {
                 self.commit_status = None;
@@ -2270,7 +2338,9 @@ impl TableView {
         if self.committing {
             return;
         }
+        let before = self.staged.clone();
         self.staged.discard();
+        self.record_undo(before);
         self.selected_draft = None;
         if matches!(self.selected_cell, Some((GridRow::Draft(_), _))) {
             self.selected_cell = None;
@@ -2401,6 +2471,7 @@ impl TableView {
             match result {
                 Ok(affected) => {
                     view.staged.discard();
+                    view.undo.clear();
                     view.selection.clear();
                     view.selected_draft = None;
                     view.selected_cell = None;
@@ -2774,6 +2845,7 @@ impl TableView {
         }))
         .on_action(cx.listener(|this, _: &CopyGridCell, _, cx| this.copy_selected_cell(cx)))
         .on_action(cx.listener(|this, _: &FindInGrid, window, cx| this.open_find(window, cx)))
+        .on_action(cx.listener(|this, _: &UndoStaged, window, cx| this.undo_staged(window, cx)))
         .on_action(cx.listener(|this, _: &SelectCellUp, window, cx| {
             this.move_selected_cell(-1, 0, window, cx)
         }))
