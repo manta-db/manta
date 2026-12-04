@@ -396,6 +396,53 @@ pub fn parse_cell_input(original: &Value, text: &str) -> Result<Value, String> {
     }
 }
 
+/// Byte range of the first case-insensitive occurrence of `needle` in `hay`.
+fn find_ignore_case(hay: &str, needle: &str) -> Option<(usize, usize)> {
+    if needle.is_empty() {
+        return None;
+    }
+    hay.char_indices().find_map(|(start, _)| {
+        let mut rest = hay[start..].char_indices();
+        for n in needle.chars() {
+            let (_, h) = rest.next()?;
+            if !h.to_lowercase().eq(n.to_lowercase()) {
+                return None;
+            }
+        }
+        let end = rest.next().map_or(hay.len(), |(i, _)| start + i);
+        Some((start, end))
+    })
+}
+
+/// Cells whose editable text contains `needle` (ignoring case), in reading order. Binary
+/// and NULL cells never match.
+pub fn find_cells(rows: &[Vec<Value>], needle: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for (r, row) in rows.iter().enumerate() {
+        for (c, value) in row.iter().enumerate() {
+            if !matches!(value, Value::Bytes(_) | Value::Null)
+                && find_ignore_case(&edit_text(value), needle).is_some()
+            {
+                out.push((r, c));
+            }
+        }
+    }
+    out
+}
+
+/// `text` with every case-insensitive occurrence of `needle` replaced by `with`.
+pub fn replace_ignore_case(text: &str, needle: &str, with: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((start, end)) = find_ignore_case(rest, needle) {
+        out.push_str(&rest[..start]);
+        out.push_str(with);
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Initial text of the cell editor: empty for NULL.
 pub fn edit_text(value: &Value) -> String {
     match value {

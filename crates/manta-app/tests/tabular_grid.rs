@@ -1,8 +1,9 @@
 use manta_app::grid::{
     CellKind, GRID_CELL_PADDING_PX, GRID_CHAR_PX, GRID_GAP_PX, GRID_KEY_ICON_PX, GRID_MAX_COL_PX,
     GRID_SORT_ICON_PX, PAGE_SIZE, cell_preview, cell_style_kind, column_editable, column_width,
-    edit_block_reason, edit_text, has_next_page, header_name_budget, next_sort, object_ref,
-    page_label, parse_cell_input, reconstruct_ddl, row_is_zebra, row_pk, unmatched_edits_warning,
+    edit_block_reason, edit_text, find_cells, has_next_page, header_name_budget, next_sort,
+    object_ref, page_label, parse_cell_input, reconstruct_ddl, replace_ignore_case, row_is_zebra,
+    row_pk, unmatched_edits_warning,
 };
 use manta_core::connection::{AccessMode, EngineKind};
 use manta_core::driver::{
@@ -382,4 +383,28 @@ fn cell_preview_truncates_long_text_and_json_at_200_chars() {
 #[test]
 fn cell_preview_exactly_200_chars_has_no_ellipsis() {
     assert_eq!(cell_preview(&Value::Text("z".repeat(200))), "z".repeat(200));
+}
+
+#[test]
+fn find_cells_matches_text_ignoring_case_in_reading_order() {
+    let rows = vec![
+        vec![Value::Int(10), Value::Text("Paid".into()), Value::Null],
+        vec![
+            Value::Int(2),
+            Value::Text("unpaid".into()),
+            Value::Bytes(vec![b'p']),
+        ],
+    ];
+    assert_eq!(find_cells(&rows, "PAID"), vec![(0, 1), (1, 1)]);
+    assert_eq!(find_cells(&rows, "10"), vec![(0, 0)]);
+    assert_eq!(find_cells(&rows, ""), vec![]);
+    assert_eq!(find_cells(&rows, "p"), vec![(0, 1), (1, 1)]);
+}
+
+#[test]
+fn replace_ignore_case_replaces_every_occurrence() {
+    assert_eq!(replace_ignore_case("Paid / PAID", "paid", "ok"), "ok / ok");
+    assert_eq!(replace_ignore_case("Đã Trả", "trả", "nhận"), "Đã nhận");
+    assert_eq!(replace_ignore_case("aaa", "aa", "b"), "ba");
+    assert_eq!(replace_ignore_case("none", "x", "y"), "none");
 }

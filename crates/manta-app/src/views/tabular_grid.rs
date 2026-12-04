@@ -29,14 +29,15 @@ use manta_app::fk_nav::{
 use manta_app::form::engine_label;
 use manta_app::grid::{
     PAGE_SIZE, RowIdentityMode, column_editable, column_editable_for_mode, edit_block_reason_for,
-    edit_text, has_next_page, insert_block_reason, key_columns, next_sort, page_label,
-    parse_cell_input, row_identity_key, row_identity_mode, row_identity_notice,
-    row_identity_tooltip, scroll_x_to_reveal, split_object_ref, unmatched_edits_warning,
+    edit_text, find_cells, has_next_page, insert_block_reason, key_columns, next_sort, page_label,
+    parse_cell_input, replace_ignore_case, row_identity_key, row_identity_mode,
+    row_identity_notice, row_identity_tooltip, scroll_x_to_reveal, split_object_ref,
+    unmatched_edits_warning,
 };
 use manta_app::grid_copy::{
     CopyFormat, format_cell, format_draft_row, format_in_list, format_rows_with_col,
 };
-use manta_app::grid_filter::CompiledHighlights;
+use manta_app::grid_filter::{CompiledHighlights, HighlightColor};
 use manta_app::rich_value::{RichKind, classify_column};
 use manta_app::row_ops::{RowSelection, StagedChanges, parse_new_cell_input};
 use manta_app::table_prefs::table_prefs_key;
@@ -46,8 +47,9 @@ use manta_app::ui::components::{
 };
 use manta_app::ui::shortcuts::{
     COPY_SHORTCUT_LABEL, CloseOverlay, CommitStaged, CopyGridCell, DELETE_SHORTCUT_LABEL,
-    DeleteGridRows, PEEK_SHORTCUT_LABEL, PeekReference, SelectCellDown, SelectCellLeft,
-    SelectCellRight, SelectCellUp, TABLE_GRID, ToggleInspector, swallow_app_shortcuts,
+    DeleteGridRows, FIND_TOOLTIP, FindInGrid, PEEK_SHORTCUT_LABEL, PeekReference, SelectCellDown,
+    SelectCellLeft, SelectCellRight, SelectCellUp, TABLE_GRID, ToggleInspector,
+    swallow_app_shortcuts,
 };
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_app::ui::tokens::{Palette, highlight_tint};
@@ -179,7 +181,21 @@ pub struct TableView {
     export: ExportController<Self>,
     runtime: Handle,
     manager: Arc<ConnectionManager>,
+    /// Find & Replace bar; `None` while closed.
+    find: Option<FindBar>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Find & Replace over the loaded page's rows. Draft rows are not searched.
+struct FindBar {
+    query: Entity<InputState>,
+    replace: Entity<InputState>,
+    /// Matching loaded cells `(row, column)` in reading order.
+    matches: Vec<(usize, usize)>,
+    current: usize,
+    /// Outcome of the last Replace.
+    status: Option<String>,
+    _subscriptions: [Subscription; 2],
 }
 
 /// Emitted when the user jumps to a referenced or referencing table from an FK affordance.
@@ -348,6 +364,7 @@ impl TableView {
             export: ExportController::new(|view: &mut Self| &mut view.export, Self::export_source),
             runtime: services.runtime.clone(),
             manager: services.manager.clone(),
+            find: None,
             _subscriptions: subscriptions,
         };
         view.load_schema(cx);
@@ -747,6 +764,7 @@ impl TableView {
                     let widths = column_widths(&result);
                     view.page = Some(Page { result, widths });
                     view.enriched_cache = None;
+                    view.refresh_find(cx);
                     view.selection.clear();
                     if view
                         .selected_draft
@@ -1182,16 +1200,281 @@ impl TableView {
             Some(&id) => self.select_draft_cell(id, col, window, cx),
             None => self.select_loaded_cell(display - drafts.len(), col, window, cx),
         }
+        self.reveal_cell(display, col, &widths);
+    }
+
+    /// Scrolls so the cell at display row `display` (drafts first) and `col` is in view.
+    fn reveal_cell(&mut self, display: usize, col: usize, widths: &[f32]) {
         self.wheel.cancel();
         self.list_scroll
             .scroll_to_item(display, ScrollStrategy::Nearest);
         let offset = self.h_scroll.offset();
         let viewport = f32::from(self.h_scroll.bounds().size.width);
         let scrolled = -f32::from(offset.x);
-        let target = scroll_x_to_reveal(&widths, col, scrolled, viewport);
+        let target = scroll_x_to_reveal(widths, col, scrolled, viewport);
         if target != scrolled {
             self.h_scroll.set_offset(point(px(-target), offset.y));
         }
+    }
+
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != Mode::Data || self.page.is_none() {
+            return;
+        }
+        if self.find.is_none() {
+            let query = cx.new(|cx| InputState::new(window, cx).placeholder("Find in page…"));
+            let replace = cx.new(|cx| InputState::new(window, cx).placeholder("Replace with…"));
+            let subscriptions = [
+                cx.subscribe_in(
+                    &query,
+                    window,
+                    |this: &mut Self, _, e: &InputEvent, window, cx| match e {
+                        InputEvent::Change => {
+                            this.refresh_find(cx);
+                            if let Some(find) = &mut this.find {
+                                find.current = 0;
+                                find.status = None;
+                            }
+                            this.reveal_find_match(window, cx);
+                        }
+                        InputEvent::PressEnter { shift, .. } => {
+                            this.step_find(if *shift { -1 } else { 1 }, window, cx)
+                        }
+                        _ => {}
+                    },
+                ),
+                cx.subscribe_in(
+                    &replace,
+                    window,
+                    |this: &mut Self, _, e: &InputEvent, window, cx| {
+                        if matches!(e, InputEvent::PressEnter { .. }) {
+                            this.replace_found(false, window, cx);
+                        }
+                    },
+                ),
+            ];
+            self.find = Some(FindBar {
+                query,
+                replace,
+                matches: Vec::new(),
+                current: 0,
+                status: None,
+                _subscriptions: subscriptions,
+            });
+        }
+        if let Some(find) = &self.find {
+            find.query.update(cx, |input, cx| input.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find = None;
+        self.grid_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Recomputes the matches over the loaded rows as currently shown (staged edits applied).
+    fn refresh_find(&mut self, cx: &App) {
+        let Some(find) = &self.find else {
+            return;
+        };
+        let needle = find.query.read(cx).value().to_string();
+        let shown = self.page.as_ref().map_or(0, |p| p.result.rows.len());
+        let rows: Vec<Vec<Value>> = (0..shown).filter_map(|r| self.row_values(r)).collect();
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        find.matches = find_cells(&rows, &needle);
+        if find.current >= find.matches.len() {
+            find.current = 0;
+        }
+    }
+
+    fn step_find(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        let len = find.matches.len() as isize;
+        if len == 0 {
+            return;
+        }
+        find.current = (find.current as isize + delta).rem_euclid(len) as usize;
+        self.reveal_find_match(window, cx);
+    }
+
+    /// Selects and scrolls to the current match, keeping the keyboard in the find box.
+    fn reveal_find_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(find) = &self.find else {
+            return;
+        };
+        let query = find.query.clone();
+        if let Some(&(r, c)) = find.matches.get(find.current) {
+            self.select_loaded_cell(r, c, window, cx);
+            if let Some(page) = &self.page {
+                let widths: Vec<f32> = page.widths.iter().map(|w| f32::from(*w)).collect();
+                self.reveal_cell(self.staged.inserts.len() + r, c, &widths);
+            }
+            query.update(cx, |input, cx| input.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Stages the replacement in the current match (or every match) as ordinary cell edits.
+    /// Cells that cannot be edited are skipped and counted.
+    fn replace_found(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(find) = &self.find else {
+            return;
+        };
+        let needle = find.query.read(cx).value().to_string();
+        let with = find.replace.read(cx).value().to_string();
+        if needle.is_empty() || self.committing {
+            return;
+        }
+        let targets: Vec<(usize, usize)> = if all {
+            find.matches.clone()
+        } else {
+            find.matches
+                .get(find.current)
+                .copied()
+                .into_iter()
+                .collect()
+        };
+        let (mut replaced, mut skipped, mut reason) = (0usize, 0usize, None::<String>);
+        for &(r, c) in &targets {
+            if let Some(why) = self.cell_edit_block_reason(GridRow::Loaded(r), c) {
+                skipped += 1;
+                reason.get_or_insert_with(|| why.to_string());
+                continue;
+            }
+            let (Some(pk), Some(page)) = (self.editable_row_pk(r), &self.page) else {
+                skipped += 1;
+                continue;
+            };
+            let col_name = page.result.columns[c].name.clone();
+            let original = page.result.rows[r][c].clone();
+            let text = edit_text(self.staged.edits.get(&pk, &col_name).unwrap_or(&original));
+            let new_text = replace_ignore_case(&text, &needle, &with);
+            if new_text == text {
+                continue;
+            }
+            let edit = PendingInlineEdit::Loaded {
+                pk,
+                col_name,
+                original: &original,
+                text: &new_text,
+            };
+            match apply_inline_edit_to_staged(&mut self.staged, edit) {
+                Ok(()) => replaced += 1,
+                Err(err) => {
+                    skipped += 1;
+                    reason.get_or_insert(err);
+                }
+            }
+        }
+        if replaced > 0 {
+            self.commit_status = None;
+            self.clear_peeks();
+            self.inspector_dirty = true;
+        }
+        self.refresh_find(cx);
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        let mut status = format!("Replaced {replaced}");
+        if skipped > 0 {
+            status.push_str(&format!(" · skipped {skipped}"));
+            if let Some(why) = reason {
+                status.push_str(&format!(": {why}"));
+            }
+        }
+        find.status = Some(status);
+        // A single Replace moves on to the next match after the cell it changed.
+        if let (false, Some(&last)) = (all, targets.first()) {
+            if !find.matches.is_empty() {
+                find.current = find.matches.partition_point(|m| *m <= last) % find.matches.len();
+            }
+            self.reveal_find_match(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn render_find_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let find = self.find.as_ref()?;
+        let p = palette(cx);
+        let has_query = !find.query.read(cx).value().is_empty();
+        let count = match find.matches.len() {
+            _ if !has_query => String::new(),
+            0 => "No matches".to_string(),
+            n => format!("{} of {n}", find.current + 1),
+        };
+        let can_replace = has_query
+            && !find.matches.is_empty()
+            && self.edit_blocked().is_none()
+            && !self.committing;
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .border_b_1()
+                .border_color(rgb(p.border))
+                .text_xs()
+                .child(div().w(px(200.)).child(Input::new(&find.query).xsmall()))
+                .child(div().min_w(px(64.)).text_color(rgb(p.muted)).child(count))
+                .child(
+                    icon_button(
+                        "find-prev",
+                        IconName::ArrowUp,
+                        "Previous match (Shift+Enter)",
+                    )
+                    .on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| this.step_find(-1, window, cx),
+                    )),
+                )
+                .child(
+                    icon_button("find-next", IconName::ArrowDown, "Next match (Enter)").on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.step_find(1, window, cx)
+                        }),
+                    ),
+                )
+                .child(div().w(px(200.)).child(Input::new(&find.replace).xsmall()))
+                .child(
+                    ghost_button("find-replace", "Replace", None)
+                        .xsmall()
+                        .disabled(!can_replace)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.replace_found(false, window, cx)
+                        })),
+                )
+                .child(
+                    ghost_button("find-replace-all", "Replace All", None)
+                        .xsmall()
+                        .disabled(!can_replace)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.replace_found(true, window, cx)
+                        })),
+                )
+                .when_some(find.status.clone(), |d, status| {
+                    d.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(p.muted))
+                            .child(status),
+                    )
+                })
+                .child(div().flex_1())
+                .child(
+                    icon_button("find-close", IconName::X, "Close (Esc)").on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.close_find(window, cx)),
+                    ),
+                ),
+        )
     }
 
     fn open_inspector(
@@ -2057,6 +2340,8 @@ impl TableView {
             self.close_inline_picker(window, cx);
         } else if self.filter_bar.update(cx, |fb, cx| fb.close_popovers(cx)) {
             self.grid_focus.focus(window, cx);
+        } else if self.find.is_some() {
+            self.close_find(window, cx);
         } else if self.detail_open {
             self.detail_open = false;
             self.clear_peeks();
@@ -2329,34 +2614,49 @@ impl TableView {
             )
             .when(self.mode == Mode::Data, |d| {
                 d.child(add_row_btn)
-                .child(v_sep(p))
-                .child(
-                    ghost_button("table-refresh", "Refresh", Some(IconName::RefreshCw))
-                        .flex_none()
-                        .disabled(self.committing)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.load_page(cx))),
-                )
-                .child(copy_menu)
-                .child(
-                    ghost_button("table-import", "Import", Some(IconName::Upload))
-                        .flex_none()
-                        .disabled(!self.can_import())
-                        .tooltip(self.import_tooltip())
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            cx.emit(OpenImportData(this.object.clone()));
-                        })),
-                )
-                .child(
-                    ghost_button("table-export", "Export", Some(IconName::Download))
-                        .flex_none()
-                        .disabled(!self.can_export())
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.open_export(window, cx)
-                        })),
-                )
-                .child(v_sep(p))
-                .child(inspector_toggle)
-                .child(v_sep(p))
+                    .child(v_sep(p))
+                    .child(
+                        ghost_button("table-refresh", "Refresh", Some(IconName::RefreshCw))
+                            .flex_none()
+                            .disabled(self.committing)
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.load_page(cx)),
+                            ),
+                    )
+                    .child(copy_menu)
+                    .child(
+                        ghost_button("table-import", "Import", Some(IconName::Upload))
+                            .flex_none()
+                            .disabled(!self.can_import())
+                            .tooltip(self.import_tooltip())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                cx.emit(OpenImportData(this.object.clone()));
+                            })),
+                    )
+                    .child(
+                        ghost_button("table-export", "Export", Some(IconName::Download))
+                            .flex_none()
+                            .disabled(!self.can_export())
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.open_export(window, cx)
+                            })),
+                    )
+                    .child(v_sep(p))
+                    .child(
+                        icon_button("table-find", IconName::Search, FIND_TOOLTIP)
+                            .flex_none()
+                            .selected(self.find.is_some())
+                            .disabled(self.page.is_none())
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                if this.find.is_some() {
+                                    this.close_find(window, cx)
+                                } else {
+                                    this.open_find(window, cx)
+                                }
+                            })),
+                    )
+                    .child(inspector_toggle)
+                    .child(v_sep(p))
             })
             .child(access_pill(self.access, cx))
     }
@@ -2473,6 +2773,7 @@ impl TableView {
             this.handle_commit_staged(window, cx)
         }))
         .on_action(cx.listener(|this, _: &CopyGridCell, _, cx| this.copy_selected_cell(cx)))
+        .on_action(cx.listener(|this, _: &FindInGrid, window, cx| this.open_find(window, cx)))
         .on_action(cx.listener(|this, _: &SelectCellUp, window, cx| {
             this.move_selected_cell(-1, 0, window, cx)
         }))
@@ -3157,13 +3458,21 @@ impl TableView {
                     let jump = cell_targets.first().cloned();
                     let is_selected_cell = self.selected_cell == Some((grid_row, c));
                     let trigger_info = self.cell_trigger_info(grid_row, c, kind);
-                    let highlight_bg = (!is_deleted)
-                        .then(|| {
-                            self.compiled_highlights
-                                .resolve(&enriched_cols, &shown_row, c)
-                                .map(|color| highlight_tint(p, color))
-                        })
-                        .flatten();
+                    // Find matches win over highlight rules; the current one is the selected cell.
+                    let found = self
+                        .find
+                        .as_ref()
+                        .is_some_and(|f| f.matches.binary_search(&(r, c)).is_ok());
+                    let highlight_bg = match found {
+                        true => Some(highlight_tint(p, HighlightColor::Amber)),
+                        false => (!is_deleted)
+                            .then(|| {
+                                self.compiled_highlights
+                                    .resolve(&enriched_cols, &shown_row, c)
+                                    .map(|color| highlight_tint(p, color))
+                            })
+                            .flatten(),
+                    };
                     let has_fk = jump.is_some();
                     let right_pad = match (has_fk, trigger_info.is_some() && is_selected_cell) {
                         (true, true) => Some(px(38.)),
@@ -3818,6 +4127,7 @@ impl TableView {
                 cx.listener(|this, _: &CloseOverlay, window, cx| this.handle_escape(window, cx)),
             )
             .child(filter_bar)
+            .children(self.render_find_bar(cx))
             .child(
                 div()
                     .flex_1()

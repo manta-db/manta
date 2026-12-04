@@ -70,6 +70,8 @@ gpui_kit::actions!(
         CommitStaged,
         /// Copies the selected cell in the Table grid (Ctrl+C, Cmd+C on macOS).
         CopyGridCell,
+        /// Opens Find & Replace over the Table grid's loaded rows (Ctrl+F, Cmd+F on macOS).
+        FindInGrid,
         /// Stages deletion of selected row(s) or removes selected draft in the Table grid (Delete, Cmd+Backspace on macOS).
         DeleteGridRows,
         /// Moves the selected cell of the Table grid one row up (Up).
@@ -203,6 +205,16 @@ const SAVE_QUERY_KEYS: &str = if cfg!(target_os = "macos") {
     "ctrl-s"
 };
 /// Commit-staged chord of a Table grid and Cell Inspector.
+const FIND_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-f"
+} else {
+    "ctrl-f"
+};
+pub const FIND_TOOLTIP: &str = if cfg!(target_os = "macos") {
+    "Find & Replace (⌘F)"
+} else {
+    "Find & Replace (Ctrl+F)"
+};
 const COMMIT_STAGED_KEYS: &str = if cfg!(target_os = "macos") {
     "cmd-s"
 } else {
@@ -290,6 +302,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(COMMIT_STAGED_KEYS, CommitStaged, Some(TABLE_GRID)),
         KeyBinding::new(COMMIT_STAGED_KEYS, CommitStaged, Some(CELL_INSPECTOR)),
         KeyBinding::new(COPY_KEYS, CopyGridCell, Some(TABLE_GRID)),
+        KeyBinding::new(FIND_KEYS, FindInGrid, Some(TABLE_GRID)),
         KeyBinding::new("delete", DeleteGridRows, Some(TABLE_GRID)),
         KeyBinding::new("up", SelectCellUp, Some(TABLE_GRID)),
         KeyBinding::new("down", SelectCellDown, Some(TABLE_GRID)),
