@@ -62,6 +62,7 @@ impl Render for ResultGrid {
             &self.list_scroll,
             &self.h_scroll,
             data_grid::RowNumberGutter::simple(self.result.rows.len()),
+            None,
         )
         .into_any_element()
     }

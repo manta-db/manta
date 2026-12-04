@@ -13,7 +13,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
@@ -131,6 +131,8 @@ pub struct TableView {
     /// Selected draft row id (mutually exclusive with loaded-row `selection`).
     selected_draft: Option<u64>,
     selected_cell: Option<(GridRow, usize)>,
+    /// Cell the grid body's context menu is for, set by the right-click that opens it.
+    context_cell: Option<(GridRow, usize)>,
     /// Whether the collapsible right inspector is open.
     detail_open: bool,
     inspector: Entity<CellInspector>,
@@ -307,6 +309,7 @@ impl TableView {
             selection: RowSelection::default(),
             selected_draft: None,
             selected_cell: None,
+            context_cell: None,
             detail_open: false,
             inspector,
             inspector_dirty: false,
@@ -1817,6 +1820,7 @@ impl TableView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.context_cell = Some((GridRow::Loaded(row), col));
         self.inline_picker = None;
         self.inline_picker_scroll = None;
         if self.selection.contains(row) && self.selection.len() > 1 {
@@ -2410,6 +2414,31 @@ impl TableView {
                 this.render_rows(range, window, cx)
             }),
         );
+        let menu_view = cx.entity().downgrade();
+        let body_menu: data_grid::BodyMenu = Rc::new(move |menu, window, cx| {
+            let Some(view) = menu_view.upgrade() else {
+                return menu;
+            };
+            let context_cell = view.read(cx).context_cell;
+            match context_cell {
+                Some((GridRow::Loaded(r), c)) => {
+                    Self::loaded_cell_menu(&view, r, c, menu, window, cx)
+                }
+                Some((GridRow::Draft(draft_id), c)) => {
+                    Self::draft_cell_menu(&view, draft_id, c, menu, window, cx)
+                }
+                // Outside the cells: close the empty menu and give the grid the focus that the
+                // right-click would have given it without a menu.
+                None => {
+                    let grid_focus = view.read(cx).grid_focus.clone();
+                    cx.defer_in(window, move |_, window, cx| {
+                        cx.emit(DismissEvent);
+                        grid_focus.focus(window, cx);
+                    });
+                    menu
+                }
+            }
+        });
         data_grid::frame(
             cx,
             header,
@@ -2418,7 +2447,15 @@ impl TableView {
             &self.list_scroll,
             &self.h_scroll,
             gutter,
+            Some(body_menu),
         )
+        // Clears the cell before a cell's right-click handler sets it, so a right-click
+        // outside the cells opens no menu.
+        .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, _| {
+            if event.button == MouseButton::Right {
+                this.context_cell = None;
+            }
+        }))
         .key_context(TABLE_GRID)
         .track_focus(&self.grid_focus)
         .on_action(cx.listener(|this, _: &PeekReference, _, cx| this.peek_selected_cell(cx)))
@@ -2566,6 +2603,341 @@ impl TableView {
             .into_any_element()
     }
 
+    /// Context menu of loaded cell (`r`, `c`), built from the current state when it opens.
+    fn loaded_cell_menu(
+        view: &Entity<Self>,
+        r: usize,
+        c: usize,
+        mut menu: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let this = view.read(cx);
+        let Some(page) = &this.page else {
+            return menu;
+        };
+        let Some(shown_row) = this.shown_row(r) else {
+            return menu;
+        };
+        let columns = &page.result.columns;
+        let Some(column) = columns.get(c) else {
+            return menu;
+        };
+        let grid_row = GridRow::Loaded(r);
+        let can_delete = this.edit_blocked().is_none() && !this.committing;
+        let can_insert = this.insert_blocked().is_none() && !this.committing;
+        let selected = this.selection.contains(r);
+        let target_rows: Vec<usize> = if selected && this.selection.len() > 1 {
+            this.selection.rows()
+        } else {
+            vec![r]
+        };
+        let can_duplicate = can_insert && target_rows.len() == 1;
+        let all_targets_deleted = can_delete
+            && target_rows.iter().all(|&tr| {
+                this.row_identity_for(tr)
+                    .is_some_and(|pk| this.staged.is_deleted(&pk))
+            });
+        let ref_entries: Vec<(String, FkTarget)> = match &this.referencing {
+            Loadable::Ready(keys) => keys
+                .iter()
+                .filter_map(|key| {
+                    let target = referencing_target(
+                        this.engine,
+                        this.access,
+                        &this.key.database,
+                        key,
+                        columns,
+                        &shown_row,
+                    )?;
+                    let label = format!("{} ({})", target.table, key.columns.join(", "));
+                    Some((label, target))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let menu_targets: Vec<FkTarget> = if this.editing == Some((grid_row, c)) {
+            Vec::new()
+        } else {
+            match &this.schema {
+                Loadable::Ready(s) => keys_for_column(s, &column.name)
+                    .into_iter()
+                    .filter_map(|fk| {
+                        fk_target(
+                            this.engine,
+                            this.access,
+                            &this.key.database,
+                            fk,
+                            columns,
+                            &shown_row,
+                        )
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+        let col_name = column.name.clone();
+        let menu_refs = ref_entries;
+        let menu_rows = target_rows;
+        let weak_menu = view.downgrade();
+        let has_fk = !menu_targets.is_empty() || !menu_refs.is_empty();
+        for target in &menu_targets {
+            let preview_target = target.clone();
+            let w_preview = weak_menu.clone();
+            menu = menu.item(
+                PopupMenuItem::new(format!(
+                    "Preview {} row  {PEEK_SHORTCUT_LABEL}",
+                    target.table
+                ))
+                .on_click(
+                    move |_, _, cx| {
+                        w_preview
+                            .update(cx, |this, cx| {
+                                this.open_popover(
+                                    r,
+                                    c,
+                                    preview_target.clone(),
+                                    cx,
+                                )
+                            })
+                            .ok();
+                    },
+                ),
+            );
+            let open_target = target.clone();
+            let w_open = weak_menu.clone();
+            menu = menu.item(
+                PopupMenuItem::new(format!("Open {} in new tab", target.table))
+                    .on_click(move |_, _, cx| {
+                        w_open
+                            .update(cx, |_, cx| {
+                                cx.emit(OpenJump(open_target.clone()))
+                            })
+                            .ok();
+                    }),
+            );
+        }
+        if !menu_refs.is_empty() {
+            if !menu_targets.is_empty() {
+                menu = menu.separator();
+            }
+            let sub_refs = menu_refs.clone();
+            let w_sub = weak_menu.clone();
+            menu = menu.submenu(
+                "Referenced by",
+                window,
+                cx,
+                move |mut sub, _, _| {
+                    for (label, target) in &sub_refs {
+                        let t = target.clone();
+                        let w = w_sub.clone();
+                        sub = sub.item(
+                            PopupMenuItem::new(label.clone()).on_click(
+                                move |_, _, cx| {
+                                    w.update(cx, |_, cx| {
+                                        cx.emit(OpenJump(t.clone()))
+                                    })
+                                    .ok();
+                                },
+                            ),
+                        );
+                    }
+                    sub
+                },
+            );
+        }
+        if has_fk {
+            menu = menu.separator();
+        }
+        let w_inspect = weak_menu.clone();
+        let w_detail = weak_menu.clone();
+        menu = menu
+            .item(PopupMenuItem::new("Inspect cell  Space").on_click(
+                move |_, window, cx| {
+                    w_inspect
+                        .update(cx, |this, cx| {
+                            this.open_inspector(InspectorTab::Cell, window, cx)
+                        })
+                        .ok();
+                },
+            ))
+            .item(PopupMenuItem::new("Row detail").on_click(
+                move |_, window, cx| {
+                    w_detail
+                        .update(cx, |this, cx| {
+                            this.open_inspector(InspectorTab::Row, window, cx)
+                        })
+                        .ok();
+                },
+            ))
+            .separator();
+        let w_cell = weak_menu.clone();
+        menu = menu.item(
+            PopupMenuItem::new(format!("Copy cell  {COPY_SHORTCUT_LABEL}"))
+                .on_click(move |_, _, cx| {
+                    w_cell
+                        .update(cx, |this, cx| {
+                            this.copy_cell(grid_row, c, cx)
+                        })
+                        .ok();
+                }),
+        );
+        let copy_rows_label = if menu_rows.len() > 1 {
+            format!("Copy {} rows", menu_rows.len())
+        } else {
+            "Copy row".to_string()
+        };
+        let rows_for_copy = menu_rows.clone();
+        let w_copy_rows = weak_menu.clone();
+        let col_for_in = col_name.clone();
+        menu = menu.submenu(copy_rows_label, window, cx, move |sub, _, _| {
+            full_copy_menu_entries(Some(&col_for_in))
+                .into_iter()
+                .fold(sub, |sub, (label, fmt)| {
+                    let w = w_copy_rows.clone();
+                    let rows_vec = rows_for_copy.clone();
+                    sub.item(PopupMenuItem::new(label).on_click(
+                        move |_, _, cx| {
+                            w.update(cx, |this, cx| {
+                                this.copy_loaded_rows(
+                                    &rows_vec,
+                                    fmt,
+                                    Some(c),
+                                    cx,
+                                )
+                            })
+                            .ok();
+                        },
+                    ))
+                })
+        });
+        if can_duplicate || can_delete {
+            menu = menu.separator();
+        }
+        if can_duplicate {
+            let w_dup = weak_menu.clone();
+            menu = menu.item(PopupMenuItem::new("Duplicate row").on_click(
+                move |_, window, cx| {
+                    w_dup
+                        .update(cx, |this, cx| {
+                            this.duplicate_loaded_row(r, window, cx)
+                        })
+                        .ok();
+                },
+            ));
+        }
+        if can_delete {
+            let delete_label = match (all_targets_deleted, menu_rows.len()) {
+                (true, 1) => "Restore row".to_string(),
+                (true, n) => format!("Restore {n} rows"),
+                (false, 1) => format!("Delete row  {DELETE_SHORTCUT_LABEL}"),
+                (false, n) => {
+                    format!("Delete {n} rows  {DELETE_SHORTCUT_LABEL}")
+                }
+            };
+            let w_del = weak_menu.clone();
+            let rows_for_del = menu_rows.clone();
+            menu = menu.item(PopupMenuItem::new(delete_label).on_click(
+                move |_, _, cx| {
+                    w_del
+                        .update(cx, |this, cx| {
+                            this.delete_or_toggle_loaded_rows(&rows_for_del, cx)
+                        })
+                        .ok();
+                },
+            ));
+        }
+        menu
+    }
+
+    /// Context menu of draft cell (`draft_id`, `c`), built when it opens.
+    fn draft_cell_menu(
+        view: &Entity<Self>,
+        draft_id: u64,
+        c: usize,
+        menu: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let Some(column) = view
+            .read(cx)
+            .page
+            .as_ref()
+            .and_then(|page| page.result.columns.get(c))
+        else {
+            return menu;
+        };
+        let grid_row = GridRow::Draft(draft_id);
+        let col_name = column.name.clone();
+        let weak_menu = view.downgrade();
+        let w_inspect = weak_menu.clone();
+        let w_detail = weak_menu.clone();
+        let w_cell = weak_menu.clone();
+        let w_sub = weak_menu.clone();
+        let w_rem = weak_menu.clone();
+        let col_for_in = col_name.clone();
+        menu.item(PopupMenuItem::new("Inspect cell  Space").on_click(
+            move |_, window, cx| {
+                w_inspect
+                    .update(cx, |this, cx| {
+                        this.open_inspector(InspectorTab::Cell, window, cx)
+                    })
+                    .ok();
+            },
+        ))
+        .item(PopupMenuItem::new("Row detail").on_click(
+            move |_, window, cx| {
+                w_detail
+                    .update(cx, |this, cx| {
+                        this.open_inspector(InspectorTab::Row, window, cx)
+                    })
+                    .ok();
+            },
+        ))
+        .separator()
+        .item(
+            PopupMenuItem::new(format!("Copy cell  {COPY_SHORTCUT_LABEL}"))
+                .on_click(move |_, _, cx| {
+                    w_cell
+                        .update(cx, |this, cx| {
+                            this.copy_cell(grid_row, c, cx)
+                        })
+                        .ok();
+                }),
+        )
+        .submenu("Copy row", window, cx, move |sub, _, _| {
+            full_copy_menu_entries(Some(&col_for_in))
+                .into_iter()
+                .fold(sub, |sub, (label, fmt)| {
+                    let w = w_sub.clone();
+                    sub.item(PopupMenuItem::new(label).on_click(
+                        move |_, _, cx| {
+                            w.update(cx, |this, cx| {
+                                this.copy_draft_row(
+                                    draft_id,
+                                    fmt,
+                                    Some(c),
+                                    cx,
+                                )
+                            })
+                            .ok();
+                        },
+                    ))
+                })
+        })
+        .separator()
+        .item(
+            PopupMenuItem::new(format!(
+                "Remove draft  {DELETE_SHORTCUT_LABEL}"
+            ))
+            .on_click(move |_, _, cx| {
+                w_rem
+                    .update(cx, |this, cx| this.remove_draft(draft_id, cx))
+                    .ok();
+            }),
+        )
+    }
+
     /// Builds only the rows in `range` (the visible ones): pinned draft rows at
     /// `0..draft_count`, followed by loaded page rows at `draft_count..`.
     /// Only the columns in view are built (see [`data_grid::columns_in_view`]).
@@ -2580,7 +2952,6 @@ impl TableView {
         visible_tones.borrow_mut().clear();
         let enriched_cols = self.enriched_columns_rc();
         let can_delete = self.edit_blocked().is_none() && !self.committing;
-        let can_insert = self.insert_blocked().is_none() && !self.committing;
         let Some(page) = &self.page else {
             return Vec::new();
         };
@@ -2679,83 +3050,14 @@ impl TableView {
                                 )
                             })
                         };
-                        let col_name = column.name.clone();
-                        let weak_menu = weak_self.clone();
                         let cell_el: AnyElement = cell
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, _, window, cx| {
+                                    this.context_cell = Some((grid_row, c));
                                     this.select_draft_cell(draft_id, c, window, cx)
                                 }),
                             )
-                            .context_menu(move |menu, window, cx| {
-                                let w_inspect = weak_menu.clone();
-                                let w_detail = weak_menu.clone();
-                                let w_cell = weak_menu.clone();
-                                let w_sub = weak_menu.clone();
-                                let w_rem = weak_menu.clone();
-                                let col_for_in = col_name.clone();
-                                menu.item(PopupMenuItem::new("Inspect cell  Space").on_click(
-                                    move |_, window, cx| {
-                                        w_inspect
-                                            .update(cx, |this, cx| {
-                                                this.open_inspector(InspectorTab::Cell, window, cx)
-                                            })
-                                            .ok();
-                                    },
-                                ))
-                                .item(PopupMenuItem::new("Row detail").on_click(
-                                    move |_, window, cx| {
-                                        w_detail
-                                            .update(cx, |this, cx| {
-                                                this.open_inspector(InspectorTab::Row, window, cx)
-                                            })
-                                            .ok();
-                                    },
-                                ))
-                                .separator()
-                                .item(
-                                    PopupMenuItem::new(format!("Copy cell  {COPY_SHORTCUT_LABEL}"))
-                                        .on_click(move |_, _, cx| {
-                                            w_cell
-                                                .update(cx, |this, cx| {
-                                                    this.copy_cell(grid_row, c, cx)
-                                                })
-                                                .ok();
-                                        }),
-                                )
-                                .submenu("Copy row", window, cx, move |sub, _, _| {
-                                    full_copy_menu_entries(Some(&col_for_in))
-                                        .into_iter()
-                                        .fold(sub, |sub, (label, fmt)| {
-                                            let w = w_sub.clone();
-                                            sub.item(PopupMenuItem::new(label).on_click(
-                                                move |_, _, cx| {
-                                                    w.update(cx, |this, cx| {
-                                                        this.copy_draft_row(
-                                                            draft_id,
-                                                            fmt,
-                                                            Some(c),
-                                                            cx,
-                                                        )
-                                                    })
-                                                    .ok();
-                                                },
-                                            ))
-                                        })
-                                })
-                                .separator()
-                                .item(
-                                    PopupMenuItem::new(format!(
-                                        "Remove draft  {DELETE_SHORTCUT_LABEL}"
-                                    ))
-                                    .on_click(move |_, _, cx| {
-                                        w_rem
-                                            .update(cx, |this, cx| this.remove_draft(draft_id, cx))
-                                            .ok();
-                                    }),
-                                )
-                            })
                             .into_any_element();
                         self.wrap_inline_picker(cell_el, cell_id, grid_row, c, &weak_self)
                     });
@@ -2793,35 +3095,6 @@ impl TableView {
                     tone
                 };
                 visible_tones.borrow_mut().insert(display_index, gutter_tone);
-                let target_rows: Vec<usize> = if selected && self.selection.len() > 1 {
-                    self.selection.rows()
-                } else {
-                    vec![r]
-                };
-                let can_duplicate = can_insert && target_rows.len() == 1;
-                let all_targets_deleted = can_delete
-                    && target_rows.iter().all(|&tr| {
-                        self.row_identity_for(tr)
-                            .is_some_and(|pk| self.staged.is_deleted(&pk))
-                    });
-                let ref_entries: Vec<(String, FkTarget)> = match &self.referencing {
-                    Loadable::Ready(keys) => keys
-                        .iter()
-                        .filter_map(|key| {
-                            let target = referencing_target(
-                                self.engine,
-                                self.access,
-                                &self.key.database,
-                                key,
-                                columns,
-                                &shown_row,
-                            )?;
-                            let label = format!("{} ({})", target.table, key.columns.join(", "));
-                            Some((label, target))
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                };
                 let in_view = columns
                     .iter()
                     .enumerate()
@@ -2938,11 +3211,6 @@ impl TableView {
                                 )))
                             })
                     };
-                    let col_name = column.name.clone();
-                    let menu_targets = cell_targets;
-                    let menu_refs = ref_entries.clone();
-                    let menu_rows = target_rows.clone();
-                    let weak_menu = weak_self.clone();
                     let cell_el: AnyElement = cell
                         .on_mouse_down(
                             MouseButton::Right,
@@ -2950,176 +3218,6 @@ impl TableView {
                                 this.right_click_loaded_cell(r, c, window, cx)
                             }),
                         )
-                        .context_menu(move |mut menu, window, cx| {
-                            let has_fk = !menu_targets.is_empty() || !menu_refs.is_empty();
-                            for target in &menu_targets {
-                                let preview_target = target.clone();
-                                let w_preview = weak_menu.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(format!(
-                                        "Preview {} row  {PEEK_SHORTCUT_LABEL}",
-                                        target.table
-                                    ))
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            w_preview
-                                                .update(cx, |this, cx| {
-                                                    this.open_popover(
-                                                        r,
-                                                        c,
-                                                        preview_target.clone(),
-                                                        cx,
-                                                    )
-                                                })
-                                                .ok();
-                                        },
-                                    ),
-                                );
-                                let open_target = target.clone();
-                                let w_open = weak_menu.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(format!("Open {} in new tab", target.table))
-                                        .on_click(move |_, _, cx| {
-                                            w_open
-                                                .update(cx, |_, cx| {
-                                                    cx.emit(OpenJump(open_target.clone()))
-                                                })
-                                                .ok();
-                                        }),
-                                );
-                            }
-                            if !menu_refs.is_empty() {
-                                if !menu_targets.is_empty() {
-                                    menu = menu.separator();
-                                }
-                                let sub_refs = menu_refs.clone();
-                                let w_sub = weak_menu.clone();
-                                menu = menu.submenu(
-                                    "Referenced by",
-                                    window,
-                                    cx,
-                                    move |mut sub, _, _| {
-                                        for (label, target) in &sub_refs {
-                                            let t = target.clone();
-                                            let w = w_sub.clone();
-                                            sub = sub.item(
-                                                PopupMenuItem::new(label.clone()).on_click(
-                                                    move |_, _, cx| {
-                                                        w.update(cx, |_, cx| {
-                                                            cx.emit(OpenJump(t.clone()))
-                                                        })
-                                                        .ok();
-                                                    },
-                                                ),
-                                            );
-                                        }
-                                        sub
-                                    },
-                                );
-                            }
-                            if has_fk {
-                                menu = menu.separator();
-                            }
-                            let w_inspect = weak_menu.clone();
-                            let w_detail = weak_menu.clone();
-                            menu = menu
-                                .item(PopupMenuItem::new("Inspect cell  Space").on_click(
-                                    move |_, window, cx| {
-                                        w_inspect
-                                            .update(cx, |this, cx| {
-                                                this.open_inspector(InspectorTab::Cell, window, cx)
-                                            })
-                                            .ok();
-                                    },
-                                ))
-                                .item(PopupMenuItem::new("Row detail").on_click(
-                                    move |_, window, cx| {
-                                        w_detail
-                                            .update(cx, |this, cx| {
-                                                this.open_inspector(InspectorTab::Row, window, cx)
-                                            })
-                                            .ok();
-                                    },
-                                ))
-                                .separator();
-                            let w_cell = weak_menu.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(format!("Copy cell  {COPY_SHORTCUT_LABEL}"))
-                                    .on_click(move |_, _, cx| {
-                                        w_cell
-                                            .update(cx, |this, cx| {
-                                                this.copy_cell(grid_row, c, cx)
-                                            })
-                                            .ok();
-                                    }),
-                            );
-                            let copy_rows_label = if menu_rows.len() > 1 {
-                                format!("Copy {} rows", menu_rows.len())
-                            } else {
-                                "Copy row".to_string()
-                            };
-                            let rows_for_copy = menu_rows.clone();
-                            let w_copy_rows = weak_menu.clone();
-                            let col_for_in = col_name.clone();
-                            menu = menu.submenu(copy_rows_label, window, cx, move |sub, _, _| {
-                                full_copy_menu_entries(Some(&col_for_in))
-                                    .into_iter()
-                                    .fold(sub, |sub, (label, fmt)| {
-                                        let w = w_copy_rows.clone();
-                                        let rows_vec = rows_for_copy.clone();
-                                        sub.item(PopupMenuItem::new(label).on_click(
-                                            move |_, _, cx| {
-                                                w.update(cx, |this, cx| {
-                                                    this.copy_loaded_rows(
-                                                        &rows_vec,
-                                                        fmt,
-                                                        Some(c),
-                                                        cx,
-                                                    )
-                                                })
-                                                .ok();
-                                            },
-                                        ))
-                                    })
-                            });
-                            if can_duplicate || can_delete {
-                                menu = menu.separator();
-                            }
-                            if can_duplicate {
-                                let w_dup = weak_menu.clone();
-                                menu = menu.item(PopupMenuItem::new("Duplicate row").on_click(
-                                    move |_, window, cx| {
-                                        w_dup
-                                            .update(cx, |this, cx| {
-                                                this.duplicate_loaded_row(r, window, cx)
-                                            })
-                                            .ok();
-                                    },
-                                ));
-                            }
-                            if can_delete {
-                                let delete_label = match (all_targets_deleted, menu_rows.len()) {
-                                    (true, 1) => "Restore row".to_string(),
-                                    (true, n) => format!("Restore {n} rows"),
-                                    (false, 1) => format!("Delete row  {DELETE_SHORTCUT_LABEL}"),
-                                    (false, n) => {
-                                        format!("Delete {n} rows  {DELETE_SHORTCUT_LABEL}")
-                                    }
-                                };
-                                let w_del = weak_menu.clone();
-                                let rows_for_del = menu_rows.clone();
-                                menu = menu.item(PopupMenuItem::new(delete_label).on_click(
-                                    move |_, _, cx| {
-                                        w_del
-                                            .update(cx, |this, cx| {
-                                                this.delete_or_toggle_loaded_rows(&rows_for_del, cx)
-                                            })
-                                            .ok();
-                                    },
-                                ));
-                            }
-                            menu
-                        })
                         .into_any_element();
                     if let Some(((pr, pc), ref target)) = self.popover
                         && (pr, pc) == (r, c)

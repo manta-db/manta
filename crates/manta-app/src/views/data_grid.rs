@@ -12,6 +12,7 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -33,6 +34,9 @@ pub const MONO_SIZE: f32 = 11.5;
 const TYPE_SIZE: f32 = 10.;
 /// Rows sampled when sizing columns.
 const WIDTH_SAMPLE: usize = 50;
+
+/// Builds the context menu of the grid body when it opens.
+pub type BodyMenu = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
 /// Column widths fitted to the header (name, type and icons) and a sample of the cells.
 pub fn column_widths(result: &QueryResult) -> Vec<Pixels> {
@@ -530,7 +534,8 @@ impl RowNumberGutter {
 /// `header` above the virtualized `rows`, in the mono font, with a fixed left `#` row-number
 /// gutter column that stays pinned during horizontal scrolling and tracks `list_scroll`
 /// vertically in lockstep. The horizontal scrollbar sits in its own strip below the scrollable
-/// columns and stays visible whenever the columns overflow.
+/// columns and stays visible whenever the columns overflow. With `body_menu`, a right-click
+/// under the header opens the menu it builds.
 pub fn frame(
     cx: &App,
     header: Div,
@@ -539,6 +544,7 @@ pub fn frame(
     list_scroll: &UniformListScrollHandle,
     h_scroll: &ScrollHandle,
     gutter: RowNumberGutter,
+    body_menu: Option<BodyMenu>,
 ) -> Div {
     let p = *palette(cx);
     let font_family = mono_font(cx);
@@ -552,6 +558,18 @@ pub fn frame(
         list.style().restrict_scroll_to_axis = Some(true);
         list
     });
+    let rows = match body_menu {
+        Some(body_menu) => div()
+            .id("grid-body")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .context_menu(move |menu, window, cx| body_menu(menu, window, cx))
+            .child(rows)
+            .into_any_element(),
+        None => rows.into_any_element(),
+    };
 
     let gutter_bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
     let gutter_bounds_prepaint = gutter_bounds.clone();

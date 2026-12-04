@@ -1653,6 +1653,7 @@ impl QueryView {
                     &self.list_scroll,
                     &self.h_scroll,
                     data_grid::RowNumberGutter::simple(result.rows.len()),
+                    None,
                 )
                 .into_any_element()
             }

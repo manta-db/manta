@@ -805,6 +805,7 @@ impl PlanPanel {
                 &self.raw_list,
                 &self.raw_h,
                 data_grid::RowNumberGutter::simple(table.rows.len()),
+                None,
             )
             .into_any_element();
         }
