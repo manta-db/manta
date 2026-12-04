@@ -46,7 +46,7 @@ pub struct EngineProfile {
 }
 
 /// Engines the app can connect to (those with a built-in driver), in picker order.
-pub const PROFILES: [EngineProfile; 4] = [
+pub const PROFILES: [EngineProfile; 5] = [
     EngineProfile {
         engine: EngineKind::Sqlite,
         category: Category::Relational,
@@ -66,6 +66,11 @@ pub const PROFILES: [EngineProfile; 4] = [
         engine: EngineKind::MariaDb,
         category: Category::Relational,
         aliases: &["maria", "mariadb"],
+    },
+    EngineProfile {
+        engine: EngineKind::DuckDb,
+        category: Category::Analytics,
+        aliases: &["duckdb", "duck"],
     },
 ];
 

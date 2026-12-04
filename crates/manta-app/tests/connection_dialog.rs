@@ -38,19 +38,25 @@ fn step_clamps_in_list_order() {
     p.step(1);
     assert_eq!(p.current(), Some(EngineKind::MariaDb));
     p.step(1);
-    assert_eq!(p.current(), Some(EngineKind::MariaDb));
+    assert_eq!(p.current(), Some(EngineKind::DuckDb));
+    p.step(1);
+    assert_eq!(p.current(), Some(EngineKind::DuckDb));
 }
 
 #[test]
 fn step_from_nothing_backwards_picks_last() {
     let mut p = Picker::default();
     p.step(-1);
-    assert_eq!(p.current(), Some(EngineKind::MariaDb));
+    assert_eq!(p.current(), Some(EngineKind::DuckDb));
 }
 
 #[test]
-fn no_headings_with_one_category() {
-    assert!(!Picker::default().show_headings());
+fn headings_only_when_categories_mix() {
+    // DuckDB (Analytics) joins the relational engines.
+    assert!(Picker::default().show_headings());
+    let mut p = Picker::default();
+    p.set_query("sql");
+    assert!(!p.show_headings());
 }
 
 #[test]

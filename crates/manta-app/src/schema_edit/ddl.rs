@@ -130,7 +130,11 @@ fn dialect_note(engine: EngineKind) -> &'static str {
 fn is_supported_sql_engine(engine: EngineKind) -> bool {
     matches!(
         engine,
-        EngineKind::Postgres | EngineKind::MySql | EngineKind::MariaDb | EngineKind::Sqlite
+        EngineKind::Postgres
+            | EngineKind::MySql
+            | EngineKind::MariaDb
+            | EngineKind::Sqlite
+            | EngineKind::DuckDb
     )
 }
 

@@ -317,7 +317,11 @@ impl SchemaCapabilities {
     pub fn for_engine(engine: EngineKind, is_create: bool) -> Self {
         if !matches!(
             engine,
-            EngineKind::Postgres | EngineKind::MySql | EngineKind::MariaDb | EngineKind::Sqlite
+            EngineKind::Postgres
+                | EngineKind::MySql
+                | EngineKind::MariaDb
+                | EngineKind::Sqlite
+                | EngineKind::DuckDb
         ) {
             return Self::default();
         }
@@ -328,7 +332,8 @@ impl SchemaCapabilities {
                 can_drop_column: true,
                 can_alter_column_def: true,
                 can_edit_pk: true,
-                can_edit_auto: true,
+                // DuckDB has no auto-increment column clause (it needs a sequence).
+                can_edit_auto: engine != EngineKind::DuckDb,
                 can_alter_indexes: true,
                 can_alter_foreign_keys: true,
             };
@@ -506,7 +511,7 @@ impl SchemaEditorState {
             nullable: false,
             default_value: None,
             is_primary_key: true,
-            is_auto_generated: true,
+            is_auto_generated: self.engine != EngineKind::DuckDb,
             is_generated: false,
             on_update_expr: None,
             dropped: false,
@@ -1059,6 +1064,18 @@ pub fn type_presets(engine: EngineKind) -> &'static [&'static str] {
             "blob",
         ],
         EngineKind::Sqlite => &["INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC"],
+        EngineKind::DuckDb => &[
+            "INTEGER",
+            "BIGINT",
+            "DOUBLE",
+            "DECIMAL(10,2)",
+            "VARCHAR",
+            "BOOLEAN",
+            "DATE",
+            "TIMESTAMP",
+            "UUID",
+            "BLOB",
+        ],
         _ => &[],
     }
 }

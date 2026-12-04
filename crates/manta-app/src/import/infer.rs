@@ -95,6 +95,15 @@ fn dialect_type(engine: EngineKind, kind: Kind) -> &'static str {
             Kind::Json => "JSON",
             Kind::Empty | Kind::Text => "TEXT",
         },
+        // DuckDB's TIMESTAMP silently drops a UTC offset and JSON needs an extension: keep both
+        // as text. INTEGER/REAL would be 32-bit here, so widen.
+        EngineKind::DuckDb => match kind {
+            Kind::Bool => "BOOLEAN",
+            Kind::Int => "BIGINT",
+            Kind::Float => "DOUBLE",
+            Kind::Date => "DATE",
+            Kind::Timestamp | Kind::Json | Kind::Empty | Kind::Text => "TEXT",
+        },
         _ => match kind {
             Kind::Bool | Kind::Int => "INTEGER",
             Kind::Float => "REAL",
@@ -252,6 +261,16 @@ mod tests {
             sq_types,
             vec!["INTEGER", "INTEGER", "REAL", "TEXT", "TEXT", "TEXT", "TEXT"]
         );
+
+        let duck = infer_columns(EngineKind::DuckDb, &sample);
+        let duck_types: Vec<&str> = duck.iter().map(|c| c.data_type.as_str()).collect();
+        assert_eq!(
+            duck_types,
+            vec!["BOOLEAN", "BIGINT", "DOUBLE", "DATE", "TEXT", "TEXT", "TEXT"]
+        );
+        let duck_ddl = build_create_table_sql(EngineKind::DuckDb, Some("analytics"), "ev", &duck);
+        assert!(duck_ddl.contains("CREATE TABLE \"ev\""), "{duck_ddl}");
+        assert!(duck_ddl.contains("\"cnt\" BIGINT"), "{duck_ddl}");
 
         let ddl = build_create_table_sql(EngineKind::Postgres, Some("public"), "orders_new", &pg);
         assert!(ddl.contains("CREATE TABLE \"public\".\"orders_new\""));

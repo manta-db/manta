@@ -1,6 +1,6 @@
 use manta_app::schema_edit::{
-    build_ddl, type_presets, ColumnState, EditorMode, FkAction, RowState, SchemaEditorState,
-    SubTab, ValidationTarget,
+    build_ddl, build_live_create_ddl, type_presets, ColumnState, EditorMode, FkAction, RowState,
+    SchemaEditorState, SubTab, ValidationTarget,
 };
 use manta_core::connection::{AccessMode, EngineKind};
 use manta_core::driver::{ColumnInfo, ForeignKeyInfo, IndexInfo, ObjectSchema};
@@ -96,6 +96,20 @@ fn new_create_preseeds_id_and_enforces_pk_and_auto_rules() {
     assert_eq!(sqlite.columns[0].data_type, "INTEGER");
     assert!(sqlite.columns[0].is_primary_key);
     assert!(sqlite.columns[0].is_auto_generated);
+
+    // DuckDB has no auto-increment clause: a plain BIGINT key, and the toggle is off.
+    let mut duck = SchemaEditorState::new_create(EngineKind::DuckDb, Some("main".into()));
+    duck.mode = EditorMode::Create {
+        schema: Some("main".into()),
+        table_name: "t".into(),
+    };
+    assert!(duck.columns[0].is_primary_key);
+    assert!(!duck.columns[0].is_auto_generated);
+    assert!(!duck.capabilities().can_edit_auto);
+    let ddl = build_live_create_ddl(&duck);
+    assert!(ddl.contains("CREATE TABLE \"t\""), "{ddl}");
+    assert!(ddl.contains("\"id\" bigint"), "{ddl}");
+    assert!(!ddl.contains("AUTO"), "{ddl}");
 
     // Toggling PK forces nullable = false and prevents toggling nullable true while PK is true.
     let mut state = SchemaEditorState::new_create(EngineKind::Postgres, None);

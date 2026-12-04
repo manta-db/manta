@@ -14,7 +14,8 @@ fn profiles_list_only_engines_with_drivers() {
             EngineKind::Sqlite,
             EngineKind::Postgres,
             EngineKind::MySql,
-            EngineKind::MariaDb
+            EngineKind::MariaDb,
+            EngineKind::DuckDb
         ]
     );
 }
@@ -28,7 +29,8 @@ fn filter_matches_label_and_alias() {
         engines(filter_profiles("sql")),
         [EngineKind::Sqlite, EngineKind::Postgres, EngineKind::MySql]
     );
-    assert_eq!(filter_profiles("  ").len(), 4);
+    assert_eq!(filter_profiles("  ").len(), 5);
+    assert_eq!(engines(filter_profiles("duck")), [EngineKind::DuckDb]);
     assert!(filter_profiles("mongo").is_empty());
 }
 
