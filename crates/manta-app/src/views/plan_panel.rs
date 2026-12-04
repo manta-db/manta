@@ -22,7 +22,7 @@ use manta_app::ui::shortcuts::CloseOverlay;
 use manta_app::ui::theme_runtime::{mono_font, palette};
 use manta_app::ui::tokens::Palette;
 
-use crate::views::data_grid::{self, column_widths};
+use crate::views::data_grid::{self, WheelGlide, column_widths};
 
 /// The plan was copied to the clipboard; the Query tab says so in its status line.
 pub struct PlanCopied;
@@ -44,6 +44,7 @@ pub struct PlanPanel {
     zoom: f32,
     scroll: ScrollHandle,
     raw_list: UniformListScrollHandle,
+    raw_wheel: WheelGlide,
     raw_h: ScrollHandle,
     /// The card whose details show on the right, as an index into `Plan::rows()` order (the
     /// diagram places cards in that order too).
@@ -110,6 +111,7 @@ impl PlanPanel {
             zoom: 1.0,
             scroll: ScrollHandle::new(),
             raw_list: UniformListScrollHandle::new(),
+            raw_wheel: WheelGlide::default(),
             raw_h: ScrollHandle::new(),
             selected: None,
             focus: cx.focus_handle(),
@@ -804,6 +806,7 @@ impl PlanPanel {
                 &widths,
                 &self.raw_list,
                 &self.raw_h,
+                &self.raw_wheel,
                 data_grid::RowNumberGutter::simple(table.rows.len()),
                 None,
             )

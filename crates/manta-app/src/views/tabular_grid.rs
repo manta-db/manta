@@ -66,7 +66,7 @@ use crate::views::cell_inspector::{
     CellInspector, CellInspectorEvent, FieldState, InspectorSnapshot, InspectorTab,
     InspectorTarget, ReferencingSnapshot,
 };
-use crate::views::data_grid::{self, column_widths};
+use crate::views::data_grid::{self, WheelGlide, column_widths};
 use crate::views::export_controller::{ExportController, ExportSource};
 use crate::views::filter_bar::{FilterBar, FilterBarEvent};
 use crate::views::fk_peek;
@@ -163,6 +163,7 @@ pub struct TableView {
     /// Gutter tone of each row `render_rows` built this frame, keyed by display index.
     visible_tones: Rc<RefCell<HashMap<usize, data_grid::RowTone>>>,
     list_scroll: UniformListScrollHandle,
+    wheel: WheelGlide,
     h_scroll: ScrollHandle,
     /// The running page fetch; aborting it drops the driver future, which cancels the query.
     in_flight: Option<AbortHandle>,
@@ -332,6 +333,7 @@ impl TableView {
             enriched_cache: None,
             visible_tones: Rc::default(),
             list_scroll: UniformListScrollHandle::new(),
+            wheel: WheelGlide::default(),
             h_scroll: ScrollHandle::new(),
             in_flight: None,
             peeks: PeekSet::default(),
@@ -2446,6 +2448,7 @@ impl TableView {
             &page.widths,
             &self.list_scroll,
             &self.h_scroll,
+            &self.wheel,
             gutter,
             Some(body_menu),
         )

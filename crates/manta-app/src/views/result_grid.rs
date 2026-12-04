@@ -8,12 +8,13 @@ use manta_app::ui::chrome::empty_state;
 use manta_app::ui::theme_runtime::palette;
 use manta_core::driver::QueryResult;
 
-use crate::views::data_grid::{self, column_widths};
+use crate::views::data_grid::{self, WheelGlide, column_widths};
 
 pub struct ResultGrid {
     result: QueryResult,
     widths: Vec<Pixels>,
     list_scroll: UniformListScrollHandle,
+    wheel: WheelGlide,
     h_scroll: ScrollHandle,
 }
 
@@ -23,6 +24,7 @@ impl ResultGrid {
             widths: column_widths(&result),
             result,
             list_scroll: UniformListScrollHandle::new(),
+            wheel: WheelGlide::default(),
             h_scroll: ScrollHandle::new(),
         }
     }
@@ -61,6 +63,7 @@ impl Render for ResultGrid {
             &self.widths,
             &self.list_scroll,
             &self.h_scroll,
+            &self.wheel,
             data_grid::RowNumberGutter::simple(self.result.rows.len()),
             None,
         )

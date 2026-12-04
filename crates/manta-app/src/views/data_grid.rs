@@ -6,9 +6,10 @@
 //! zebra rows; cells in the mono font with numbers right-aligned and NULL italic muted;
 //! staged cells get the accent tint with an inset border; the selected row is `selected`.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -21,6 +22,9 @@ use manta_app::grid::{
     CellKind, ColumnSpan, GRID_KEY_ICON_PX, cell_preview, cell_style_kind, column_width,
     gutter_row_at_y, header_name_budget, row_is_zebra, row_number_column_width, row_number_label,
     visible_columns,
+};
+use manta_app::grid_scroll::{
+    Axis, AxisLock, WheelInput, classify_lines, event_axis, glide_offset, notch_target,
 };
 use manta_app::rich_value::{DetectedImage, RichKind, detect_image_format};
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
@@ -531,6 +535,118 @@ impl RowNumberGutter {
     }
 }
 
+/// Wheel-glide state of one grid, owned by the view next to its `list_scroll`.
+#[derive(Clone, Default)]
+pub struct WheelGlide(Rc<RefCell<GlideState>>);
+
+#[derive(Default)]
+struct GlideState {
+    from: f32,
+    /// `Some` only while a glide is in flight.
+    target: Option<f32>,
+    started: Option<Instant>,
+    /// Offset the glide last set; any other offset means something else scrolled the list.
+    last_set: f32,
+    /// The view that renders the frame, notified so the glide gets its next frame.
+    owner: Option<EntityId>,
+    axis_lock: AxisLock,
+    /// Fixed origin of the axis-lock clock.
+    epoch: Option<Instant>,
+}
+
+/// Captures every wheel event over the grid (body and gutter): notches glide 3 rows with
+/// ease-out, other vertical deltas apply directly, horizontal ones pass to `grid-scroll-x`, and
+/// the axis lock drops off-axis events within one gesture. Drawn first, so it prepaints (and
+/// sets the glide offset) before the list.
+fn wheel_driver(wheel: &WheelGlide, list_scroll: &UniformListScrollHandle) -> impl IntoElement {
+    let state = wheel.0.clone();
+    let state_paint = wheel.0.clone();
+    let list_scroll = list_scroll.clone();
+    let list_scroll_paint = list_scroll.clone();
+    canvas(
+        move |bounds, window, _cx| {
+            let mut s = state.borrow_mut();
+            s.owner = Some(window.current_view());
+            let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+            if let (Some(target), Some(started)) = (s.target, s.started) {
+                let base = list_scroll.0.borrow().base_handle.clone();
+                let cur = base.offset();
+                if (f32::from(cur.y) - s.last_set).abs() > 0.5 {
+                    // Keyboard scroll_to_item, a page reload or a scrollbar drag moved the list.
+                    s.target = None;
+                } else {
+                    let elapsed = started.elapsed().as_secs_f32() * 1000.;
+                    let (y, done) = glide_offset(s.from, target, elapsed);
+                    base.set_offset(point(cur.x, px(y)));
+                    s.last_set = y;
+                    if done {
+                        s.target = None;
+                    } else {
+                        window.request_animation_frame();
+                    }
+                }
+            }
+            hitbox
+        },
+        move |_, hitbox, window, _cx| {
+            window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
+                    return;
+                }
+                let d = ev.delta.pixel_delta(px(ROW_HEIGHT));
+                let Some(axis) = event_axis(f32::from(d.x), f32::from(d.y)) else {
+                    return;
+                };
+                let mut s = state_paint.borrow_mut();
+                let epoch = *s.epoch.get_or_insert_with(Instant::now);
+                let now_ms = epoch.elapsed().as_secs_f32() * 1000.;
+                if !s.axis_lock.accept(axis, now_ms) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if axis == Axis::Horizontal {
+                    return;
+                }
+                let base = list_scroll_paint.0.borrow().base_handle.clone();
+                let cur = base.offset();
+                let cur_y = f32::from(cur.y);
+                let max_y = f32::from(base.max_offset().y);
+                if (cur_y - s.last_set).abs() > 0.5 {
+                    // Moved by something else since the last glide frame: start from here.
+                    s.target = None;
+                }
+                let direct = match ev.delta {
+                    ScrollDelta::Lines(lines) => match classify_lines(lines.y, ROW_HEIGHT) {
+                        WheelInput::Notch(n) => {
+                            s.target = Some(notch_target(s.target, cur_y, n, ROW_HEIGHT, max_y));
+                            s.from = cur_y;
+                            s.started = Some(Instant::now());
+                            s.last_set = cur_y;
+                            None
+                        }
+                        WheelInput::Direct(dy) => Some(dy),
+                    },
+                    ScrollDelta::Pixels(p) => Some(f32::from(p.y)),
+                };
+                if let Some(dy) = direct {
+                    s.target = None;
+                    let y = (cur_y + dy).clamp(-max_y.max(0.), 0.);
+                    base.set_offset(point(cur.x, px(y)));
+                    s.last_set = y;
+                }
+                cx.stop_propagation();
+                if let Some(owner) = s.owner {
+                    cx.notify(owner);
+                }
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 /// `header` above the virtualized `rows`, in the mono font, with a fixed left `#` row-number
 /// gutter column that stays pinned during horizontal scrolling and tracks `list_scroll`
 /// vertically in lockstep. The horizontal scrollbar sits in its own strip below the scrollable
@@ -543,6 +659,7 @@ pub fn frame(
     widths: &[Pixels],
     list_scroll: &UniformListScrollHandle,
     h_scroll: &ScrollHandle,
+    wheel: &WheelGlide,
     gutter: RowNumberGutter,
     body_menu: Option<BodyMenu>,
 ) -> Div {
@@ -575,7 +692,6 @@ pub fn frame(
     let gutter_bounds_prepaint = gutter_bounds.clone();
     let gutter_bounds_click = gutter_bounds;
     let list_scroll_paint = list_scroll.clone();
-    let list_scroll_wheel = list_scroll.clone();
     let list_scroll_click = list_scroll.clone();
 
     let RowNumberGutter {
@@ -604,6 +720,7 @@ pub fn frame(
             );
             let content_w = (bounds.size.width - px(1.)).max(px(0.));
 
+            // Must stay equal to the uniform_list's visible range (gutter tones exist only there).
             let first = (f32::from(-scroll_y) / ROW_HEIGHT).floor().max(0.) as usize;
             let last = ((f32::from(-scroll_y) + f32::from(bounds.size.height)) / ROW_HEIGHT)
                 .ceil()
@@ -696,20 +813,6 @@ pub fn frame(
         .w_full()
         .overflow_hidden()
         .when(has_click, |d| d.cursor_pointer())
-        .on_scroll(move |ev: &ScrollEvent, window, _cx| {
-            let dy = ev.delta.pixel_delta(px(ROW_HEIGHT)).y;
-            if dy == px(0.) {
-                return;
-            }
-            let base = list_scroll_wheel.0.borrow().base_handle.clone();
-            let cur = base.offset();
-            let max_y = base.max_offset().y.max(px(0.));
-            let next_y = (cur.y + dy).clamp(-max_y, px(0.));
-            if next_y != cur.y {
-                base.set_offset(point(cur.x, next_y));
-                window.refresh();
-            }
-        })
         .when_some(on_click, move |d, on_click| {
             d.on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
                 let bounds = gutter_bounds_click.get();
@@ -763,6 +866,7 @@ pub fn frame(
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                .child(wheel_driver(wheel, list_scroll))
                 .child(
                     div().size_full().pl(gutter_w).child(
                         div()

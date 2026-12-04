@@ -70,7 +70,7 @@ use tokio::task::AbortHandle;
 use crate::Services;
 use crate::library::Library;
 use crate::run_history::RunHistory;
-use crate::views::data_grid::{self, column_widths};
+use crate::views::data_grid::{self, WheelGlide, column_widths};
 use crate::views::export_controller::{ExportController, ExportSource};
 use crate::views::fk_peek;
 use crate::views::history_drawer::{DrawerEvent, HistoryDrawer};
@@ -222,6 +222,7 @@ pub struct QueryView {
     /// The last Explain's plan (shown instead of rows), with its copy notice subscription.
     plan: Option<(Entity<PlanPanel>, Subscription)>,
     list_scroll: UniformListScrollHandle,
+    wheel: WheelGlide,
     h_scroll: ScrollHandle,
     runtime: Handle,
     manager: Arc<ConnectionManager>,
@@ -344,6 +345,7 @@ impl QueryView {
             shown_sql: None,
             plan: None,
             list_scroll: UniformListScrollHandle::new(),
+            wheel: WheelGlide::default(),
             h_scroll: ScrollHandle::new(),
             runtime: services.runtime.clone(),
             manager: services.manager.clone(),
@@ -1652,6 +1654,7 @@ impl QueryView {
                     widths,
                     &self.list_scroll,
                     &self.h_scroll,
+                    &self.wheel,
                     data_grid::RowNumberGutter::simple(result.rows.len()),
                     None,
                 )
