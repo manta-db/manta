@@ -67,7 +67,7 @@ use manta_core::agent::{AgentKind, AgentLaunchSpec};
 use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalState};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{
-    DriverProvider as _, ObjectSchema, RoutineDefinition, RoutineInfo, RoutineKind, routine_matches,
+    DriverProvider as _, ObjectSchema, RoutineDefinition, RoutineInfo, RoutineKind,
 };
 use manta_core::ipc::UiEvent;
 use manta_terminal::pty::PtySession;
@@ -1265,18 +1265,30 @@ impl Shell {
     }
 
     /// Opens the function a trigger calls (`[schema.]name(args)`, as PostgreSQL prints it)
-    /// when `key`'s loaded routines hold it. Trigger functions take no arguments.
-    fn open_trigger_function(&mut self, key: &WorktreeKey, function: &str, cx: &mut Context<Self>) {
-        let name = function.split('(').next().unwrap_or(function);
+    /// when `key`'s loaded routines hold it. Trigger functions take no arguments. `trigger_schema`
+    /// breaks the tie when the printed name has no schema.
+    fn open_trigger_function(
+        &mut self,
+        key: &WorktreeKey,
+        function: &str,
+        trigger_schema: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let (schema, name) = parse_function_ref(function);
         let found = match self.routines.get(key) {
-            Some(Loadable::Ready(list)) => list
-                .iter()
-                .find(|r| {
+            Some(Loadable::Ready(list)) => {
+                let mut matches = list.iter().filter(|r| {
                     r.kind == RoutineKind::Function
                         && r.signature.as_deref().unwrap_or_default().is_empty()
-                        && routine_matches(r, name)
-                })
-                .cloned(),
+                        && r.name == name
+                        && (schema.is_none() || r.schema == schema)
+                });
+                let first = matches.clone().next();
+                matches
+                    .find(|r| r.schema.as_deref() == trigger_schema)
+                    .or(first)
+                    .cloned()
+            }
             _ => None,
         };
         if let Some(routine) = found {
@@ -1302,8 +1314,10 @@ impl Shell {
             .filter(|(id, _)| !self.routine_views.contains_key(&(key.clone(), *id)))
             .collect();
         for (id, routine) in missing {
+            let routine_schema = routine.schema.clone();
             let view = cx.new(|cx| RoutineView::new(key.clone(), routine, &self.services, cx));
             let wk = key.clone();
+            let trigger_schema = routine_schema;
             cx.subscribe(
                 &view,
                 move |this, _, event: &RoutineEvent, cx| match event {
@@ -1312,7 +1326,7 @@ impl Shell {
                     }
                     RoutineEvent::OpenTable(object) => this.open_object(&wk, object.clone(), cx),
                     RoutineEvent::OpenFunction(function) => {
-                        this.open_trigger_function(&wk, function, cx);
+                        this.open_trigger_function(&wk, function, trigger_schema.as_deref(), cx);
                     }
                     RoutineEvent::Close => this.close_tab(&wk, id, cx),
                 },
@@ -4898,6 +4912,51 @@ fn connection_dialog_backdrop(form: Entity<ConnectionFormView>) -> Stateful<Div>
             cx.stop_propagation();
         })
         .child(form)
+}
+
+/// Splits a PostgreSQL-printed function reference (`[schema.]name(args)`, identifiers possibly
+/// double-quoted) into its optional schema and unquoted name.
+fn parse_function_ref(s: &str) -> (Option<String>, String) {
+    let mut parts = vec![String::new()];
+    let mut quoted = false;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                chars.next();
+                parts.last_mut().unwrap().push('"');
+            }
+            '"' => quoted = !quoted,
+            '(' if !quoted => break,
+            '.' if !quoted => parts.push(String::new()),
+            c => parts.last_mut().unwrap().push(c),
+        }
+    }
+    let name = parts.pop().unwrap_or_default();
+    (parts.pop(), name)
+}
+
+#[cfg(test)]
+mod function_ref_tests {
+    use super::parse_function_ref;
+
+    #[test]
+    fn parses_pg_function_refs() {
+        let got = |s| parse_function_ref(s);
+        assert_eq!(got("audit_fn()"), (None, "audit_fn".into()));
+        assert_eq!(
+            got("rv_check.\"Audit Fn\"()"),
+            (Some("rv_check".into()), "Audit Fn".into())
+        );
+        assert_eq!(
+            got("archive.audit_fn()"),
+            (Some("archive".into()), "audit_fn".into())
+        );
+        assert_eq!(
+            got("\"a\"\"b.c\".\"x(y\"()"),
+            (Some("a\"b.c".into()), "x(y".into())
+        );
+    }
 }
 
 /// Black at about 55 %: the app behind the connection dialog.

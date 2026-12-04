@@ -116,9 +116,13 @@ impl RoutineView {
             Loadable::Ready(Some(def)) => def.properties.as_slice(),
             _ => &[],
         };
-        let title = match props.iter().find(|(k, _)| k == "returns") {
-            Some((_, returns)) => format!("{} → {returns}", self.routine.display_name()),
+        let name = match &self.routine.schema {
+            Some(schema) => format!("{schema}.{}", self.routine.display_name()),
             None => self.routine.display_name(),
+        };
+        let title = match props.iter().find(|(k, _)| k == "returns") {
+            Some((_, returns)) => format!("{name} → {returns}"),
+            None => name,
         };
         let pill_bg = rgb(composite(p.muted, COUNT_CHIP_ALPHA, p.panel));
         let meta = props.iter().map(|(k, v)| {

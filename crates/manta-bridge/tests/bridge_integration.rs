@@ -40,6 +40,7 @@ struct Mock {
     with_table: bool,
     with_routine: bool,
     fail_list_routines: bool,
+    fail_get_schema: bool,
 }
 
 #[async_trait]
@@ -54,6 +55,9 @@ impl DriverAdapter for Mock {
         Ok(vec!["app".into(), "analytics".into()])
     }
     async fn get_schema(&self, database: &str, object: Option<&str>) -> Result<SchemaSummary> {
+        if self.fail_get_schema {
+            return Err(MantaError::Driver("connection reset".into()));
+        }
         if let Some(o) = object {
             return Err(MantaError::Driver(format!("object not found: {o}")));
         }
@@ -1365,4 +1369,21 @@ async fn schema_routine_failure_keeps_tables() {
     let d = r.data.unwrap();
     assert_eq!(d["objects"].as_array().unwrap().len(), 1);
     assert!(d.get("routines").is_none());
+}
+
+#[tokio::test]
+async fn schema_real_error_not_hidden_by_routine_match() {
+    let h = harness_mock(
+        Mock {
+            with_routine: true,
+            fail_get_schema: true,
+            ..Default::default()
+        },
+        Duration::from_secs(30),
+    )
+    .await;
+    let t = h.handle.issue_token(scope("s1", AccessMode::ReadOnly));
+    let r = call(&h, &t, schema_call(Some("calc"))).await;
+    assert_eq!(code(&r), "driver");
+    assert!(r.error.unwrap().message.contains("connection reset"));
 }

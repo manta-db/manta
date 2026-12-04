@@ -126,4 +126,5 @@ fn skill_mentions_wait_flow() {
     assert!(MANTA_SKILL_MD.contains("exit code 3"));
     assert!(MANTA_SKILL_MD.contains("do not re-send"));
     assert!(MANTA_SKILL_MD.contains("background command"));
+    assert!(MANTA_SKILL_MD.contains("triggers and functions on the affected tables"));
 }

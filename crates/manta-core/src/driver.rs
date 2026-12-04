@@ -239,7 +239,8 @@ impl RoutineInfo {
     }
 }
 
-/// `name` is bare, `schema.name`, or (triggers) `<table ref>.name`. Case-sensitive.
+/// `name` is bare, `schema.name`, or (triggers) `<table ref>.name` / `<bare table>.name`.
+/// Case-sensitive.
 pub fn routine_matches(r: &RoutineInfo, name: &str) -> bool {
     if name == r.name {
         return true;
@@ -250,7 +251,10 @@ pub fn routine_matches(r: &RoutineInfo, name: &str) -> bool {
     else {
         return false;
     };
-    r.schema.as_deref() == Some(prefix) || r.table.as_deref() == Some(prefix)
+    let table = r.table.as_deref();
+    r.schema.as_deref() == Some(prefix)
+        || table == Some(prefix)
+        || table.and_then(|t| t.rsplit('.').next()) == Some(prefix)
 }
 
 /// A routine's definition text and engine-specific properties.
@@ -951,7 +955,8 @@ mod tests {
         assert!(routine_matches(&t, "audit"));
         assert!(routine_matches(&t, "public.audit"));
         assert!(routine_matches(&t, "public.orders.audit"));
-        assert!(!routine_matches(&t, "orders.audit"));
+        assert!(routine_matches(&t, "orders.audit"));
+        assert!(!routine_matches(&t, "Audit"));
         assert!(!routine_matches(&t, "other.orders.audit"));
     }
 

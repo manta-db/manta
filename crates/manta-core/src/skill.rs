@@ -6,7 +6,7 @@ pub const MANTA_SKILL_MD: &str = r#"# Manta database access
 You are connected to a database through the `manta` CLI. It is the only way to reach the database; never look for credentials or connect directly.
 
 1. Run `manta status` first to see the connection, engine, database and access mode.
-2. Run `manta schema [object]` before writing queries; do not guess table or column names.
+2. Run `manta schema [object]` before writing queries; do not guess table or column names. `manta schema` also lists functions, procedures, triggers, sequences, events and macros; before writing migrations or bulk writes, check the triggers and functions on the affected tables (`manta schema <name>` shows the DDL).
 3. Read with `manta query "<SELECT ...>"`. Add `--open-tab` to show the result to the user in the app. Use `--limit N` to cap rows. `manta open <table>` opens an object tab for the user.
 4. Every write goes through `manta mutate "<statement>" --reason "<why>" --preview "<read query>"`. The reason is shown to a human reviewer; the preview is a read-only query showing the rows affected. `manta query` refuses writes.
 5. A write needs human approval. `manta mutate` waits a limited time for the decision.

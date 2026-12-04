@@ -278,10 +278,14 @@ async fn dispatch(
             }
             let summary = match summary {
                 Ok(s) => s,
-                Err(_) if !routines.is_empty() => SchemaSummary {
-                    database: live.database.clone(),
-                    objects: vec![],
-                },
+                Err(MantaError::Driver(m))
+                    if !routines.is_empty() && m.starts_with("object not found") =>
+                {
+                    SchemaSummary {
+                        database: live.database.clone(),
+                        objects: vec![],
+                    }
+                }
                 Err(e) => return Err(e),
             };
             json(&SchemaResponse { summary, routines })

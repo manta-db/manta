@@ -272,7 +272,13 @@ async fn live_pg_routines() {
              CREATE PROCEDURE {s}.refresh() LANGUAGE sql AS $$ SELECT 1 $$; \
              CREATE FUNCTION {s}.audit_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$; \
              CREATE TRIGGER \"Order Audit\" AFTER INSERT OR UPDATE ON {s}.orders \
-               FOR EACH ROW EXECUTE FUNCTION {s}.audit_fn();"
+               FOR EACH ROW EXECUTE FUNCTION {s}.audit_fn(); \
+             CREATE TABLE {s}.m (id int) PARTITION BY RANGE (id); \
+             CREATE TABLE {s}.m1 PARTITION OF {s}.m FOR VALUES FROM (0) TO (10); \
+             CREATE TABLE {s}.m2 PARTITION OF {s}.m FOR VALUES FROM (10) TO (20); \
+             CREATE TRIGGER aud AFTER INSERT ON {s}.m \
+               FOR EACH ROW EXECUTE FUNCTION {s}.audit_fn(); \
+             CREATE TABLE {s}.ident (id bigint GENERATED ALWAYS AS IDENTITY);"
         ),
     )
     .await
@@ -299,8 +305,24 @@ async fn live_pg_routines() {
         trg[0].table.as_deref(),
         Some(format!("{s}.orders").as_str())
     );
+    let aud = find(RoutineKind::Trigger, "aud");
+    assert_eq!(aud.len(), 1, "partition copies listed: {aud:?}");
+    assert_eq!(aud[0].table.as_deref(), Some(format!("{s}.m").as_str()));
     let seq = find(RoutineKind::Sequence, "orders_id_seq");
     assert_eq!(seq.len(), 1);
+    let iseq = find(RoutineKind::Sequence, "ident_id_seq");
+    assert_eq!(iseq.len(), 1);
+    let idef = d
+        .routine_definition("postgres", iseq[0])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        idef.properties
+            .contains(&("owned by".into(), "ident.id".into())),
+        "{:?}",
+        idef.properties
+    );
 
     let def = d
         .routine_definition("postgres", slug[1])

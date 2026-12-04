@@ -1018,7 +1018,10 @@ impl DriverAdapter for PostgresDriver {
                    AND n.nspname NOT IN ('pg_catalog','information_schema') \
                    AND n.nspname NOT LIKE 'pg\\_toast%' \
                    AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = t.oid \
-                                   AND d.classid = 'pg_trigger'::regclass AND d.deptype = 'e')",
+                                   AND d.classid = 'pg_trigger'::regclass AND d.deptype = 'e') \
+                   AND NOT (c.relispartition AND EXISTS (SELECT 1 FROM pg_inherits i \
+                        JOIN pg_trigger pt ON pt.tgrelid = i.inhparent AND pt.tgname = t.tgname \
+                        WHERE i.inhrelid = c.oid))",
                 &[],
             )
             .await
@@ -1168,7 +1171,7 @@ impl DriverAdapter for PostgresDriver {
                                    JOIN pg_attribute a ON a.attrelid = d.refobjid \
                                                       AND a.attnum = d.refobjsubid \
                                   WHERE d.objid = c.oid AND d.classid = 'pg_class'::regclass \
-                                    AND d.deptype = 'a' LIMIT 1) \
+                                    AND d.deptype IN ('a','i') LIMIT 1) \
                          FROM pg_sequences s \
                          JOIN pg_namespace n ON n.nspname = s.schemaname \
                          JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = s.sequencename \
