@@ -7,8 +7,8 @@
 use std::path::PathBuf;
 
 use manta_core::connection::{
-    AccessMode, ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets, SshConfig, TlsConfig,
-    normalize_group, parse_tags_csv,
+    AccessMode, ConnectionConfig, DEFAULT_AGENT_QUERY_TIMEOUT_SECS, EngineKind, EnvTag,
+    ResolvedSecrets, SshConfig, TlsConfig, normalize_group, parse_tags_csv,
 };
 use manta_drivers::store::{SecretEdit, SecretEdits};
 
@@ -166,6 +166,7 @@ pub enum Field {
     SshKeyPath,
     TlsClientCert,
     TlsClientKey,
+    AgentQueryTimeout,
 }
 
 /// A validation problem on one field.
@@ -229,6 +230,8 @@ pub struct ConnectionForm {
     pub group: String,
     pub tags: String,
     pub favorite: bool,
+    /// Seconds an agent read may run (`0` = no limit), as typed.
+    pub agent_query_timeout: String,
 }
 
 fn trimmed(s: &str) -> Option<String> {
@@ -256,6 +259,10 @@ fn user_path(s: &str) -> Option<PathBuf> {
 
 fn path_text(p: Option<&std::path::Path>) -> String {
     p.map(|p| p.display().to_string()).unwrap_or_default()
+}
+
+fn agent_query_timeout(s: &str) -> Option<u32> {
+    s.trim().parse::<u32>().ok()
 }
 
 fn port(s: &str) -> Option<u16> {
@@ -296,6 +303,7 @@ impl ConnectionForm {
             group: String::new(),
             tags: String::new(),
             favorite: false,
+            agent_query_timeout: DEFAULT_AGENT_QUERY_TIMEOUT_SECS.to_string(),
         }
     }
 
@@ -335,6 +343,12 @@ impl ConnectionForm {
         let mut errors = Vec::new();
         if trimmed(&self.name).is_none() {
             errors.push(FieldError::new(Field::Name, "Name is required"));
+        }
+        if agent_query_timeout(&self.agent_query_timeout).is_none() {
+            errors.push(FieldError::new(
+                Field::AgentQueryTimeout,
+                "Agent query timeout must be a whole number of seconds (0 = no limit)",
+            ));
         }
         if self.is_file_engine() {
             if trimmed(&self.file_path).is_none() {
@@ -422,6 +436,7 @@ impl ConnectionForm {
         f.group = cfg.group.clone().unwrap_or_default();
         f.tags = cfg.tags.join(", ");
         f.favorite = cfg.favorite;
+        f.agent_query_timeout = cfg.agent_query_timeout_secs.to_string();
         f
     }
 
@@ -486,6 +501,8 @@ impl ConnectionForm {
         cfg.group = normalize_group(&self.group);
         cfg.tags = parse_tags_csv(&self.tags);
         cfg.favorite = self.favorite;
+        cfg.agent_query_timeout_secs = agent_query_timeout(&self.agent_query_timeout)
+            .unwrap_or(DEFAULT_AGENT_QUERY_TIMEOUT_SECS);
         let mut secrets = ResolvedSecrets::default();
 
         if self.is_file_engine() {

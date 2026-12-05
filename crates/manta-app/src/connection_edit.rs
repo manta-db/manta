@@ -5,7 +5,8 @@ use manta_core::connection::{AccessMode, ConnectionConfig};
 /// What differs between the saved config and the edited one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ConnectionChange {
-    /// Name, environment tag or access mode changed: live scopes and labels need updating.
+    /// Name, environment tag, access mode or agent query timeout changed: live scopes and
+    /// labels need updating.
     pub scope: bool,
     /// Anything that affects how the connection is made (or a secret): drop the cached driver.
     pub details: bool,
@@ -24,7 +25,8 @@ pub fn classify_change(
     ConnectionChange {
         scope: old.name != new.name
             || old.env_tag != new.env_tag
-            || old.access_mode != new.access_mode,
+            || old.access_mode != new.access_mode
+            || old.agent_query_timeout_secs != new.agent_query_timeout_secs,
         details: old.host != new.host
             || old.port != new.port
             || old.username != new.username
@@ -47,7 +49,8 @@ pub const SETTINGS_CHANGED_NOTE: &str = "Connection settings changed — please 
 /// One thing the shell does, in order, after an edit was saved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplyStep {
-    /// Rewrite the live agent scopes of the connection (name, env tag, access mode).
+    /// Rewrite the live agent scopes of the connection (name, env tag, access mode, agent
+    /// query timeout).
     UpdateScopes,
     /// Reject the connection's pending approvals with this note.
     RejectPending(&'static str),

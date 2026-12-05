@@ -162,3 +162,13 @@ fn sub_millisecond_test_reads_under_one() {
         TestResult::Line(ResultTone::Success, "✓ Connected · <1 ms".into())
     );
 }
+
+#[test]
+fn agent_query_timeout_error_lives_on_the_safety_tab() {
+    for kind in [FormKind::Server, FormKind::File] {
+        assert_eq!(
+            first_error_tab(kind, &[error(Field::AgentQueryTimeout)]),
+            Some(FormTab::Safety)
+        );
+    }
+}

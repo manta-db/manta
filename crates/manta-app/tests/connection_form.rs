@@ -356,3 +356,43 @@ mod edit_mode {
         assert!(sq_cfg.favorite);
     }
 }
+
+#[test]
+fn form_round_trips_agent_query_timeout() {
+    let mut sqlite = ConnectionForm::new(EngineKind::Sqlite);
+    sqlite.name = "local".into();
+    sqlite.file_path = "/tmp/app.db".into();
+    let (cfg, _) = sqlite.to_config_and_secrets().expect("valid form");
+    assert_eq!(cfg.agent_query_timeout_secs, 30);
+
+    let mut saved = cfg.clone();
+    saved.agent_query_timeout_secs = 45;
+    let mut form = ConnectionForm::from_config(&saved);
+    assert_eq!(form.agent_query_timeout, "45");
+    let (cfg, _) = form.to_config_and_secrets().expect("valid form");
+    assert_eq!(cfg.agent_query_timeout_secs, 45);
+
+    form.agent_query_timeout = " 0 ".into();
+    let (cfg, _) = form.to_config_and_secrets().expect("valid form");
+    assert_eq!(cfg.agent_query_timeout_secs, 0);
+}
+
+#[test]
+fn form_rejects_bad_agent_query_timeout() {
+    let mut form = ConnectionForm::new(EngineKind::Sqlite);
+    form.name = "local".into();
+    form.file_path = "/tmp/app.db".into();
+    for bad in ["-1", "abc", "1.5", "", "99999999999"] {
+        form.agent_query_timeout = bad.into();
+        assert_eq!(
+            form.validate(),
+            vec![manta_app::form::FieldError {
+                field: Field::AgentQueryTimeout,
+                message: "Agent query timeout must be a whole number of seconds (0 = no limit)"
+                    .into(),
+            }],
+            "input {bad:?}"
+        );
+        assert!(form.to_config_and_secrets().is_err());
+    }
+}

@@ -158,6 +158,7 @@ struct Inputs {
     repo_path: Entity<InputState>,
     group: Entity<InputState>,
     tags: Entity<InputState>,
+    agent_query_timeout: Entity<InputState>,
 }
 
 /// What the dialog saves and tests through.
@@ -170,7 +171,7 @@ pub struct FormServices {
 
 impl Inputs {
     /// Every input of the form.
-    fn all(&self) -> [Entity<InputState>; 20] {
+    fn all(&self) -> [Entity<InputState>; 21] {
         [
             self.name.clone(),
             self.host.clone(),
@@ -192,6 +193,7 @@ impl Inputs {
             self.repo_path.clone(),
             self.group.clone(),
             self.tags.clone(),
+            self.agent_query_timeout.clone(),
         ]
     }
 }
@@ -366,6 +368,7 @@ impl ConnectionFormView {
                 false,
                 &model.tags,
             ),
+            agent_query_timeout: text_input(window, cx, "30", false, &model.agent_query_timeout),
         };
         let search = text_input(window, cx, "Search engines…", false, "");
         let search_sub = cx.subscribe_in(&search, window, |this, search, event, _, cx| {
@@ -720,6 +723,7 @@ impl ConnectionFormView {
         form.project_repo_path = (!repo.trim().is_empty()).then(|| PathBuf::from(repo.trim()));
         form.group = v(&i.group);
         form.tags = v(&i.tags);
+        form.agent_query_timeout = v(&i.agent_query_timeout);
         form
     }
 
@@ -1331,6 +1335,21 @@ impl ConnectionFormView {
                         };
                         this.input_changed(cx);
                     })),
+            )
+            .child(
+                self.field(
+                    p,
+                    "Agent query timeout (seconds)",
+                    &self.inputs.agent_query_timeout,
+                    Some(Field::AgentQueryTimeout),
+                )
+                .w(px(220.))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.muted))
+                        .child("0 = no limit"),
+                ),
             )
             .when(self.model.shows_prod_warning(), |d| {
                 // Too long for one line: the text gets its own shrinkable box so it wraps

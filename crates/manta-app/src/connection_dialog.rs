@@ -107,6 +107,7 @@ pub fn field_tab(field: Field) -> FormTab {
         Field::Name | Field::Host | Field::Port | Field::FilePath => FormTab::General,
         Field::SshHost | Field::SshPort | Field::SshUsername | Field::SshKeyPath => FormTab::Ssh,
         Field::TlsClientCert | Field::TlsClientKey => FormTab::Tls,
+        Field::AgentQueryTimeout => FormTab::Safety,
     }
 }
 

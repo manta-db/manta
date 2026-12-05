@@ -246,3 +246,19 @@ fn org_metadata_changes_do_not_trigger_reconnect_or_scope_updates() {
     assert_eq!(change, ConnectionChange::default());
     assert!(apply_steps(change).is_empty());
 }
+
+#[test]
+fn timeout_only_change_updates_scopes_only() {
+    let old = cfg();
+    let mut new = old.clone();
+    new.agent_query_timeout_secs = 5;
+    let change = classify_change(&old, &new, false);
+    assert_eq!(
+        change,
+        ConnectionChange {
+            scope: true,
+            ..Default::default()
+        }
+    );
+    assert_eq!(apply_steps(change), vec![ApplyStep::UpdateScopes]);
+}
