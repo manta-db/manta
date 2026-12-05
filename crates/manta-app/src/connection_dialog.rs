@@ -5,7 +5,9 @@ use manta_core::MantaError;
 use manta_core::connection::{AccessMode, EngineKind};
 use manta_drivers::manager::TestOutcome;
 
-use crate::form::{ConnectionForm, EngineProfile, Field, FieldError, FormKind, filter_profiles};
+use crate::form::{
+    ConnectionForm, EngineProfile, Field, FieldError, FormKind, TunnelMode, filter_profiles,
+};
 
 /// Step 1: the search text and the current tile (typing, arrows and clicks all move it).
 #[derive(Debug, Default)]
@@ -81,7 +83,7 @@ impl FormTab {
     pub fn label(self) -> &'static str {
         match self {
             Self::General => "General",
-            Self::Ssh => "SSH",
+            Self::Ssh => "Tunnel",
             Self::Tls => "TLS",
             Self::Safety => "Safety",
         }
@@ -105,7 +107,17 @@ pub fn tabs_for(kind: FormKind) -> &'static [FormTab] {
 pub fn field_tab(field: Field) -> FormTab {
     match field {
         Field::Name | Field::Host | Field::Port | Field::FilePath => FormTab::General,
-        Field::SshHost | Field::SshPort | Field::SshUsername | Field::SshKeyPath => FormTab::Ssh,
+        Field::SshHost
+        | Field::SshPort
+        | Field::SshUsername
+        | Field::SshKeyPath
+        | Field::JumpHost
+        | Field::JumpPort
+        | Field::JumpUsername
+        | Field::JumpKeyPath
+        | Field::TunnelCommand
+        | Field::TunnelLocalPort
+        | Field::TunnelReadyTimeout => FormTab::Ssh,
         Field::TlsClientCert | Field::TlsClientKey => FormTab::Tls,
         Field::AgentQueryTimeout => FormTab::Safety,
     }
@@ -125,7 +137,7 @@ pub fn tab_marker(form: &ConnectionForm, errors: &[FieldError], tab: FormTab) ->
     }
     let on = match tab {
         FormTab::General => false,
-        FormTab::Ssh => form.ssh_enabled,
+        FormTab::Ssh => form.tunnel_mode != TunnelMode::Off,
         FormTab::Tls => form.tls_enabled,
         FormTab::Safety => {
             form.access_mode != AccessMode::ApprovalRequired || form.project_repo_path.is_some()

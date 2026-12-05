@@ -103,10 +103,11 @@ fn errors_never_echo_password() {
 
 #[test]
 fn apply_url_merges() {
+    use manta_app::form::TunnelMode;
     let mut form = ConnectionForm::new(EngineKind::Postgres);
     form.name = "keep".into();
     form.password = "typed".into();
-    form.ssh_enabled = true;
+    form.tunnel_mode = TunnelMode::Ssh;
     form.tls_enabled = true;
     form.apply_url(&ok("mysql://u@h"));
     assert_eq!(form.engine, EngineKind::MySql);
@@ -115,7 +116,7 @@ fn apply_url_merges() {
     assert_eq!(form.host, "h");
     assert_eq!(form.name, "keep");
     assert_eq!(form.password, "typed");
-    assert!(form.ssh_enabled);
+    assert_eq!(form.tunnel_mode, TunnelMode::Ssh);
     assert!(form.tls_enabled);
 }
 

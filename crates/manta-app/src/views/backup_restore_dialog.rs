@@ -1729,6 +1729,14 @@ impl Render for BackupRestoreDialog {
                                 with_alpha(p.success, 0.14),
                             ))
                         })
+                        .when(self.conn.tunnel_command.is_some(), |d| {
+                            d.child(pill(
+                                "Tunnel cmd",
+                                None,
+                                p.success,
+                                with_alpha(p.success, 0.14),
+                            ))
+                        })
                         .when(self.conn.tls.enabled, |d| {
                             d.child(pill("TLS", None, p.success, with_alpha(p.success, 0.14)))
                         })

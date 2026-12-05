@@ -12,6 +12,9 @@ use std::time::Duration;
 use gpui_kit::*;
 use manta_app::er::store::{ErLayoutHandle, default_er_layouts_path};
 use manta_app::mcp::{load_or_create_mcp_token, workspace_connection_info};
+use manta_app::rewind::crypto::RewindKey;
+use manta_app::rewind::store::RewindStore;
+use manta_app::state::now_ms;
 use manta_app::table_prefs::{TablePrefsHandle, default_table_prefs_path};
 use manta_app::ui::assets::{MantaAssets, register_fonts};
 use manta_app::ui::prefs::{UiPrefs, default_ui_prefs_path};
@@ -50,6 +53,8 @@ pub struct Services {
     pub table_prefs: TablePrefsHandle,
     /// Persisted ER diagram card positions and display preferences.
     pub er_layouts: ErLayoutHandle,
+    /// Encrypted local 7-day Data Rewind snapshot store.
+    pub rewind: Arc<RewindStore>,
 }
 
 pub struct Bridge {
@@ -190,6 +195,17 @@ fn main() {
         }
     }
 
+    let rewind_key = RewindKey::load_or_create(&app_data_dir, Some(&KeyringSecretStore))
+        .unwrap_or_else(|err| {
+            eprintln!("manta: rewind key unavailable, using ephemeral key: {err}");
+            RewindKey::generate().expect("system randomness for rewind key")
+        });
+    let rewind = Arc::new(RewindStore::open(
+        &app_data_dir.join("rewind.db"),
+        rewind_key,
+        now_ms(),
+    ));
+
     let services = Services {
         runtime: runtime.handle().clone(),
         store,
@@ -202,6 +218,7 @@ fn main() {
         cli_bin_dir,
         table_prefs: TablePrefsHandle::load(default_table_prefs_path()),
         er_layouts: ErLayoutHandle::load(default_er_layouts_path()),
+        rewind,
     };
     gpui_kit::application()
         .with_assets(MantaAssets)

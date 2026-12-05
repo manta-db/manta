@@ -287,11 +287,13 @@ fn database_row(
         .context_menu(move |menu, _, _| {
             let weak_er = weak_shell.clone();
             let weak_compare = weak_shell.clone();
+            let weak_dashboard = weak_shell.clone();
             let weak_import = weak_shell.clone();
             let weak_backup = weak_shell.clone();
             let weak_restore = weak_shell.clone();
             let wk_er = import_key.clone();
             let wk_compare = import_key.clone();
+            let wk_dashboard = import_key.clone();
             let wk_import = import_key.clone();
             let wk_backup = import_key.clone();
             let wk_restore = import_key.clone();
@@ -315,6 +317,18 @@ fn database_row(
                             .update(cx, |this, cx| {
                                 this.focus.focus(window, cx);
                                 this.open_compare_sync(wk_compare.clone(), None, window, cx);
+                            })
+                            .ok();
+                    }),
+            )
+            .item(
+                PopupMenuItem::new("Server Dashboard")
+                    .icon(IconName::Server)
+                    .on_click(move |_, window, cx| {
+                        weak_dashboard
+                            .update(cx, |this, cx| {
+                                this.focus.focus(window, cx);
+                                this.open_server_dashboard(wk_dashboard.clone(), window, cx);
                             })
                             .ok();
                     }),

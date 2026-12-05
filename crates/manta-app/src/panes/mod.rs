@@ -86,6 +86,8 @@ use crate::views::backup_restore_dialog::{
 };
 use crate::views::command_palette::{self, PaletteState};
 use crate::views::compare_sync::{CompareSyncEvent, CompareSyncView};
+use crate::views::data_rewind_dialog::{DataRewindDialog, DataRewindEvent};
+use crate::views::server_dashboard::{ServerDashboardEvent, ServerDashboardView};
 use crate::views::confirm_dialog::{self, CloseExportConfirm, DeleteConfirm, TableOpConfirm};
 use crate::views::connection_form::{ConnectionFormView, FormEvent, FormServices};
 use crate::views::connection_import_dialog::{
@@ -106,8 +108,8 @@ use crate::views::routine_view::{RoutineEvent, RoutineView};
 use crate::views::shell_slot::ShellSlot;
 use crate::views::structure_editor::{StructureEditor, StructureEvent};
 use crate::views::tabular_grid::{
-    OpenImportData, OpenJump, OpenQueryFromStructure, SchemaDirtyChanged, TableSchemaChanged,
-    TableView,
+    OpenDataRewind, OpenImportData, OpenJump, OpenQueryFromStructure, SchemaDirtyChanged,
+    TableSchemaChanged, TableView,
 };
 use crate::views::title_bar;
 use workspace_pane::{DraggedTab, TabDrag};
@@ -180,6 +182,10 @@ pub struct Shell {
     backup_dialog: Option<(Entity<BackupRestoreDialog>, Subscription)>,
     /// Where keyboard focus returns when `backup_dialog` closes.
     backup_restore_focus: Option<FocusHandle>,
+    /// Active Data Rewind modal, when open.
+    rewind_dialog: Option<(Entity<DataRewindDialog>, Subscription)>,
+    /// Where keyboard focus returns when `rewind_dialog` closes.
+    rewind_restore_focus: Option<FocusHandle>,
     /// Connection row whose menu (Favorite, Edit…, Delete…) is open.
     row_menu: Option<RowMenuKey>,
     /// The open "delete connection" confirm dialog.
@@ -199,9 +205,9 @@ pub struct Shell {
     /// switching databases never drops a PTY.
     agents: HashMap<String, AgentTab>,
     /// Views of Table and Schema tabs, with subscriptions for FK jumps, schema changes,
-    /// SQLite `Open Query` requests, tab dirty indicators, and table import requests.
+    /// SQLite `Open Query` requests, tab dirty indicators, table import, and Data Rewind.
     /// Tab ids are only unique per worktree.
-    tables: HashMap<(WorktreeKey, TabId), (Entity<TableView>, [Subscription; 5])>,
+    tables: HashMap<(WorktreeKey, TabId), (Entity<TableView>, [Subscription; 6])>,
     /// Per-worktree active or recently completed import state.
     imports: HashMap<WorktreeKey, ActiveImport>,
     /// Currently open Import Data or Import SQL modal, if any.
@@ -217,6 +223,8 @@ pub struct Shell {
     compare_syncs: HashMap<(WorktreeKey, TabId), (Entity<CompareSyncView>, Subscription)>,
     /// Pre-filled source endpoint for a newly opened Compare & Sync tab until its view exists.
     pending_compare_source: HashMap<(WorktreeKey, TabId), EndpointSpec>,
+    /// Views of Server Dashboard tabs (`TabKind::ServerDashboard`), with their event subscription.
+    server_dashboards: HashMap<(WorktreeKey, TabId), (Entity<ServerDashboardView>, Subscription)>,
     /// Views of Query tabs, with subscriptions for drafts, links, opens, FK jumps and file links.
     queries: HashMap<(WorktreeKey, TabId), (Entity<QueryView>, [Subscription; 5])>,
     /// What a Query tab opened from the History drawer starts with, until its view exists.
@@ -387,6 +395,8 @@ impl Shell {
             connection_import_restore_focus: None,
             backup_dialog: None,
             backup_restore_focus: None,
+            rewind_dialog: None,
+            rewind_restore_focus: None,
             row_menu: None,
             delete_confirm: None,
             close_export_confirm: None,
@@ -403,6 +413,7 @@ impl Shell {
             routine_views: HashMap::new(),
             compare_syncs: HashMap::new(),
             pending_compare_source: HashMap::new(),
+            server_dashboards: HashMap::new(),
             queries: HashMap::new(),
             pending_starts: HashMap::new(),
             pending_files: HashMap::new(),
@@ -979,6 +990,13 @@ impl Shell {
             let connections = connections.clone();
             view.update(cx, |view, cx| view.set_connections(connections, cx));
         }
+        for ((key, _), (view, _)) in &self.server_dashboards {
+            if let Some(conn) = connections.iter().find(|c| c.id == key.connection_id) {
+                let name = conn.name.clone();
+                let access = conn.access_mode;
+                view.update(cx, |view, cx| view.set_connection_meta(name, access, cx));
+            }
+        }
     }
 
     /// Records the presented SSH host key in Manta's trust store, then reconnects.
@@ -1431,9 +1449,19 @@ impl Shell {
                         cx,
                     );
                 });
+            let wk = key.clone();
+            let rewind_sub =
+                cx.subscribe_in(&view, window, move |this, _, event: &OpenDataRewind, window, cx| {
+                    this.open_data_rewind_dialog(wk.clone(), event.0.clone(), window, cx);
+                });
             self.tables.insert(
                 (key.clone(), id),
-                (view, [jump_sub, schema_sub, query_sub, dirty_sub, import_sub]),
+                (
+                    view,
+                    [
+                        jump_sub, schema_sub, query_sub, dirty_sub, import_sub, rewind_sub,
+                    ],
+                ),
             );
         }
     }
@@ -1808,6 +1836,7 @@ impl Shell {
         }
         if self.state.active_worktree_key() == Some(&key) {
             self.ensure_compare_views(window, cx);
+        self.ensure_server_dashboard_views(window, cx);
         }
         if let Some((view, _)) = self.compare_syncs.get(&(key, tab_id)) {
             view.focus_handle(cx).focus(window, cx);
@@ -1819,6 +1848,106 @@ impl Shell {
     fn open_compare_sync_in_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(key) = self.state.active_worktree_key().cloned() {
             self.open_compare_sync(key, None, window, cx);
+        }
+    }
+
+    /// Creates the views of the active worktree's `ServerDashboard` tabs that have none yet.
+    fn ensure_server_dashboard_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.state.active_worktree_key().cloned() else {
+            return;
+        };
+        let (Some(conn), Some(worktree)) = (
+            self.connection(&key.connection_id).cloned(),
+            self.state.worktree(&key),
+        ) else {
+            return;
+        };
+        let missing: Vec<TabId> = worktree
+            .tabs
+            .iter()
+            .filter_map(|t| match t.kind {
+                TabKind::ServerDashboard => Some(t.id),
+                _ => None,
+            })
+            .filter(|id| !self.server_dashboards.contains_key(&(key.clone(), *id)))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let tables: Vec<String> = self
+            .schemas
+            .get(&key)
+            .map(|objs| {
+                objs.iter()
+                    .filter(|o| {
+                        o.kind.eq_ignore_ascii_case("table")
+                            || o.kind.eq_ignore_ascii_case("base table")
+                    })
+                    .map(|o| match &o.schema {
+                        Some(s) if !s.is_empty() => format!("{s}.{}", o.name),
+                        _ => o.name.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in missing {
+            let tab_key = key.clone();
+            let view = cx.new(|cx| {
+                ServerDashboardView::new(
+                    tab_key.clone(),
+                    &conn,
+                    tables.clone(),
+                    &self.services,
+                    window,
+                    cx,
+                )
+            });
+            let sub = cx.subscribe_in(
+                &view,
+                window,
+                move |this, _, event: &ServerDashboardEvent, _, cx| match event {
+                    ServerDashboardEvent::OpenInQuery(sql) => {
+                        this.open_query_with(&tab_key, sql.clone(), None, None, cx);
+                    }
+                },
+            );
+            self.server_dashboards.insert((key.clone(), id), (view, sub));
+        }
+    }
+
+    /// Opens or focuses the Server Dashboard & Maintenance tab for `key`.
+    pub(crate) fn open_server_dashboard(
+        &mut self,
+        key: WorktreeKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connection(&key.connection_id).is_none() {
+            return;
+        }
+        if self.state.active_worktree_key() != Some(&key) {
+            self.collapsed.remove(&key);
+            self.state.select_worktree(key.clone());
+        }
+        if !matches!(
+            self.objects.get(&key),
+            Some(Loadable::Loading | Loadable::Ready(_))
+        ) {
+            self.load_objects(key.clone(), cx);
+        }
+        let tab_id = self.state.worktree_mut(&key).open_server_dashboard();
+        if self.state.active_worktree_key() == Some(&key) {
+            self.ensure_server_dashboard_views(window, cx);
+        }
+        if let Some((view, _)) = self.server_dashboards.get(&(key, tab_id)) {
+            view.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_server_dashboard_in_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(key) = self.state.active_worktree_key().cloned() {
+            self.open_server_dashboard(key, window, cx);
         }
     }
 
@@ -2196,6 +2325,7 @@ impl Shell {
         self.routine_views.remove(&(key.clone(), tab));
         self.compare_syncs.remove(&(key.clone(), tab));
         self.pending_compare_source.remove(&(key.clone(), tab));
+        self.server_dashboards.remove(&(key.clone(), tab));
         self.queries.remove(&(key.clone(), tab));
         self.results.remove(&(key.clone(), tab));
         if let Some(session_id) = self.state.worktree_mut(key).close_tab(tab)
@@ -2227,6 +2357,8 @@ impl Shell {
             er.focus_handle(cx).focus(window, cx);
         } else if let Some((cs, _)) = self.compare_syncs.get(&(key.clone(), tab)) {
             cs.focus_handle(cx).focus(window, cx);
+        } else if let Some((sd, _)) = self.server_dashboards.get(&(key.clone(), tab)) {
+            sd.focus_handle(cx).focus(window, cx);
         }
         cx.notify();
     }
@@ -2459,6 +2591,7 @@ impl Shell {
             }
             AppAction::OpenErDiagram => self.open_er_diagram_in_active(window, cx),
             AppAction::OpenCompareSync => self.open_compare_sync_in_active(window, cx),
+            AppAction::OpenServerDashboard => self.open_server_dashboard_in_active(window, cx),
         }
         cx.notify();
     }
@@ -2508,6 +2641,11 @@ impl Shell {
                 "Compare & Sync Databases…",
                 active_location.clone(),
                 AppAction::OpenCompareSync,
+            ));
+            items.push(action(
+                "Server Dashboard & Maintenance",
+                active_location.clone(),
+                AppAction::OpenServerDashboard,
             ));
         }
         items.push(action("New Connection…", None, AppAction::NewConnection));
@@ -2754,6 +2892,7 @@ impl Shell {
         self.form.is_some()
             || self.connection_import_dialog.is_some()
             || self.backup_dialog.is_some()
+            || self.rewind_dialog.is_some()
             || self.mcp_dialog.is_some()
             || self.import_modal.is_some()
             || self.delete_confirm.is_some()
@@ -2762,7 +2901,11 @@ impl Shell {
     }
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((dialog, _)) = &self.backup_dialog {
+        if let Some((dialog, _)) = &self.rewind_dialog {
+            if !dialog.read(cx).is_restoring() {
+                self.close_data_rewind_dialog(window, cx);
+            }
+        } else if let Some((dialog, _)) = &self.backup_dialog {
             if !dialog.read(cx).is_running() {
                 self.close_backup_restore_dialog(window, cx);
             }
@@ -2834,6 +2977,8 @@ impl Shell {
                     sqlcipher_key: s.sqlcipher_key.is_some(),
                     ssh_password: s.ssh_password.is_some(),
                     ssh_passphrase: s.ssh_passphrase.is_some(),
+                    jump_ssh_password: s.jump_ssh_password.is_some(),
+                    jump_ssh_passphrase: s.jump_ssh_passphrase.is_some(),
                     tls_client_key: s.tls_client_key_pem.is_some(),
                 })
             });
@@ -3166,6 +3311,56 @@ impl Shell {
         }
     }
 
+    fn open_data_rewind_dialog(
+        &mut self,
+        worktree: WorktreeKey,
+        object: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_modal_open() {
+            return;
+        }
+        let Some(conn) = self.connection(&worktree.connection_id).cloned() else {
+            return;
+        };
+        let dialog = cx.new(|cx| {
+            DataRewindDialog::new(worktree, object, &conn, &self.services, cx)
+        });
+        let sub = cx.subscribe_in(
+            &dialog,
+            window,
+            |shell, _, event: &DataRewindEvent, window, cx| match event {
+                DataRewindEvent::Restored { worktree, object } => {
+                    for ((wk, _), (view, _)) in &shell.tables {
+                        if wk == worktree && view.read(cx).object() == object {
+                            view.update(cx, |tv, cx| tv.reload_after_rewind(cx));
+                        }
+                    }
+                    cx.notify();
+                }
+                DataRewindEvent::Closed => {
+                    shell.close_data_rewind_dialog(window, cx);
+                }
+            },
+        );
+        self.rewind_restore_focus = window.focused(cx);
+        dialog.update(cx, |d, cx| d.focus_initial(window, cx));
+        self.rewind_dialog = Some((dialog, sub));
+        cx.notify();
+    }
+
+    fn close_data_rewind_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rewind_dialog.take().is_some() {
+            let restore = self
+                .rewind_restore_focus
+                .take()
+                .unwrap_or_else(|| self.focus.clone());
+            restore.focus(window, cx);
+            cx.notify();
+        }
+    }
+
     /// Opens (`open`) or closes the menu of a rendered connection row. Closing only affects that
     /// row's menu, so another row's menu opened meanwhile stays open.
     pub(crate) fn set_row_menu(&mut self, key: RowMenuKey, open: bool, cx: &mut Context<Self>) {
@@ -3189,6 +3384,7 @@ impl Shell {
             || self.table_confirm.is_some()
             || self.connection_import_dialog.is_some()
             || self.backup_dialog.is_some()
+            || self.rewind_dialog.is_some()
             || self.edit_saving(&id, cx)
         {
             return;
@@ -3653,6 +3849,8 @@ impl Shell {
             .retain(|(key, _), _| key.connection_id != id);
         self.pending_compare_source
             .retain(|(key, _), _| key.connection_id != id);
+        self.server_dashboards
+            .retain(|(key, _), _| key.connection_id != id);
         self.state.forget_connection(id);
         self.drop_stale_cards();
         cx.notify();
@@ -3713,10 +3911,19 @@ impl Shell {
                     self.backup_dialog = None;
                     self.backup_restore_focus = None;
                 }
+                if self
+                    .rewind_dialog
+                    .as_ref()
+                    .is_some_and(|(d, _)| d.read(cx).targets_connection(&id))
+                {
+                    self.rewind_dialog = None;
+                    self.rewind_restore_focus = None;
+                }
                 // Again: rejection events that landed after the teardown recreate worktrees.
                 self.state.forget_connection(&id);
                 self.services.table_prefs.prune_connection(&id);
                 self.services.er_layouts.prune_connection(&id);
+                self.services.rewind.forget_connection(&id);
                 self.drop_stale_cards();
                 self.reload_connections(cx);
             }
@@ -4703,6 +4910,7 @@ impl Render for Shell {
         self.ensure_er_views(window, cx);
         self.ensure_routine_views(cx);
         self.ensure_compare_views(window, cx);
+        self.ensure_server_dashboard_views(window, cx);
         self.ensure_query_views(window, cx);
         self.ensure_result_views(cx);
         self.ensure_cards(window, cx);
@@ -4861,6 +5069,9 @@ impl Render for Shell {
                 d.child(dialog.clone())
             })
             .when_some(self.backup_dialog.as_ref(), |d, (dialog, _)| {
+                d.child(dialog.clone())
+            })
+            .when_some(self.rewind_dialog.as_ref(), |d, (dialog, _)| {
                 d.child(dialog.clone())
             })
             // Last child, so it paints after the rest of the frame.

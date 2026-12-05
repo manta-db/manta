@@ -38,8 +38,11 @@ use manta_app::grid_copy::{
     CopyFormat, format_cell, format_draft_row, format_in_list, format_rows_with_col,
 };
 use manta_app::grid_filter::{CompiledHighlights, HighlightColor};
+use manta_app::rewind::store::RewindStore;
+use manta_app::rewind::{capture_commit_snapshot, schema_supports_rewind};
 use manta_app::rich_value::{RichKind, classify_column};
 use manta_app::row_ops::{RowSelection, StagedChanges, parse_new_cell_input};
+use manta_app::state::now_ms;
 use manta_app::table_prefs::table_prefs_key;
 use manta_app::ui::chrome::empty_state;
 use manta_app::ui::components::{
@@ -181,6 +184,8 @@ pub struct TableView {
     export: ExportController<Self>,
     runtime: Handle,
     manager: Arc<ConnectionManager>,
+    rewind: Arc<RewindStore>,
+    rewind_count: usize,
     /// Find & Replace bar; `None` while closed.
     find: Option<FindBar>,
     /// Staged states before each change, newest last; Ctrl+Z restores them.
@@ -226,6 +231,11 @@ impl EventEmitter<OpenQueryFromStructure> for TableView {}
 pub struct OpenImportData(pub String);
 
 impl EventEmitter<OpenImportData> for TableView {}
+
+/// Emitted when the user clicks "Rewind" in the Table tab toolbar.
+pub struct OpenDataRewind(pub String);
+
+impl EventEmitter<OpenDataRewind> for TableView {}
 
 /// Emitted when the embedded [`StructureEditor`]'s uncommitted dirty state changes.
 pub struct SchemaDirtyChanged;
@@ -369,11 +379,14 @@ impl TableView {
             export: ExportController::new(|view: &mut Self| &mut view.export, Self::export_source),
             runtime: services.runtime.clone(),
             manager: services.manager.clone(),
+            rewind: services.rewind.clone(),
+            rewind_count: 0,
             find: None,
             undo: Vec::new(),
             _subscriptions: subscriptions,
         };
         view.load_schema(cx);
+        view.refresh_rewind_count(cx);
         if !inspector_only {
             view.load_page(cx);
         }
@@ -2453,6 +2466,12 @@ impl TableView {
         self.filter_bar.update(cx, |fb, cx| fb.set_busy(true, cx));
         self.inspector_dirty = true;
         let mutations = self.staged.mutations_with_limit(self.uses_limit_one());
+        let rewind_payload = match (&self.schema, &self.page) {
+            (Loadable::Ready(schema), Some(page)) => {
+                capture_commit_snapshot(self.engine, schema, &page.result, &self.staged)
+            }
+            _ => None,
+        };
         let count = mutations.len();
         let manager = self.manager.clone();
         let (conn, db, object) = (
@@ -2470,6 +2489,27 @@ impl TableView {
             view.inspector_dirty = true;
             match result {
                 Ok(affected) => {
+                    if let Some(payload) = rewind_payload {
+                        let rewind = view.rewind.clone();
+                        let wk = view.key.clone();
+                        let obj = view.object.clone();
+                        let engine = view.engine;
+                        let rec = view.runtime.spawn_blocking(move || {
+                            let ts = now_ms();
+                            let _ = rewind.record(&wk, &obj, engine, &payload, ts);
+                            rewind.count_for_table(&wk, &obj, ts)
+                        });
+                        cx.spawn(async move |this, cx| {
+                            if let Ok(n) = rec.await {
+                                this.update(cx, |v, cx| {
+                                    v.rewind_count = n;
+                                    cx.notify();
+                                })
+                                .ok();
+                            }
+                        })
+                        .detach();
+                    }
                     view.staged.discard();
                     view.undo.clear();
                     view.selection.clear();
@@ -2497,6 +2537,45 @@ impl TableView {
     /// Reloads the current page after an external import commits into this table.
     pub fn reload_after_import(&mut self, cx: &mut Context<Self>) {
         self.load_page(cx);
+    }
+
+    /// Reloads the current page and refreshes snapshot count after a Data Rewind restore.
+    pub fn reload_after_rewind(&mut self, cx: &mut Context<Self>) {
+        self.refresh_rewind_count(cx);
+        self.load_page(cx);
+    }
+
+    fn refresh_rewind_count(&mut self, cx: &mut Context<Self>) {
+        let rewind = self.rewind.clone();
+        let wk = self.key.clone();
+        let obj = self.object.clone();
+        let job = self
+            .runtime
+            .spawn_blocking(move || rewind.count_for_table(&wk, &obj, now_ms()));
+        cx.spawn(async move |this, cx| {
+            if let Ok(n) = job.await {
+                this.update(cx, |v, cx| {
+                    v.rewind_count = n;
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn can_rewind(&self) -> bool {
+        !self.committing
+            && matches!(&self.schema, Loadable::Ready(s) if schema_supports_rewind(s))
+    }
+
+    fn rewind_tooltip(&self) -> &'static str {
+        match &self.schema {
+            Loadable::Ready(s) if !schema_supports_rewind(s) => {
+                "Data Rewind requires a table with a primary key"
+            }
+            _ => "Review and restore previous values from the last 7 days",
+        }
     }
 
     fn can_import(&self) -> bool {
@@ -2695,6 +2774,20 @@ impl TableView {
                             ),
                     )
                     .child(copy_menu)
+                    .child({
+                        let label = if self.rewind_count > 0 {
+                            format!("Rewind ({})", self.rewind_count)
+                        } else {
+                            "Rewind".to_string()
+                        };
+                        ghost_button("table-rewind", label, Some(IconName::Clock))
+                            .flex_none()
+                            .disabled(!self.can_rewind())
+                            .tooltip(self.rewind_tooltip())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                cx.emit(OpenDataRewind(this.object.clone()));
+                            }))
+                    })
                     .child(
                         ghost_button("table-import", "Import", Some(IconName::Upload))
                             .flex_none()

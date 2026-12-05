@@ -82,6 +82,39 @@ pub struct TlsConfig {
     pub danger_accept_invalid_certs: bool,
 }
 
+/// SSH authentication method derived from a hop's configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SshAuthMethod {
+    #[default]
+    Password,
+    PrivateKey,
+    Agent,
+}
+
+/// First-hop SSH jump host (ProxyJump / bastion) reached before the target SSH server.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SshJumpConfig {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub private_key_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_agent: bool,
+}
+
+impl SshJumpConfig {
+    /// Returns the authentication method configured for this jump host.
+    pub fn auth_method(&self) -> SshAuthMethod {
+        if self.use_agent {
+            SshAuthMethod::Agent
+        } else if self.private_key_path.is_some() {
+            SshAuthMethod::PrivateKey
+        } else {
+            SshAuthMethod::Password
+        }
+    }
+}
+
 /// SSH bastion/tunnel configuration for remote database connections.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SshConfig {
@@ -90,6 +123,42 @@ pub struct SshConfig {
     pub username: String,
     pub private_key_path: Option<PathBuf>,
     pub secret_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_agent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump_host: Option<SshJumpConfig>,
+}
+
+impl SshConfig {
+    /// Returns the authentication method configured for the target SSH host.
+    pub fn auth_method(&self) -> SshAuthMethod {
+        if self.use_agent {
+            SshAuthMethod::Agent
+        } else if self.private_key_path.is_some() {
+            SshAuthMethod::PrivateKey
+        } else {
+            SshAuthMethod::Password
+        }
+    }
+}
+
+/// Default seconds to wait for a custom tunnel command to open its loopback port.
+pub const DEFAULT_TUNNEL_READY_TIMEOUT_SECS: u32 = 15;
+
+/// Serde default for `TunnelCommandConfig::ready_timeout_secs`.
+pub fn default_tunnel_ready_timeout_secs() -> u32 {
+    DEFAULT_TUNNEL_READY_TIMEOUT_SECS
+}
+
+/// Local command spawned to forward a loopback port to a remote database
+/// (e.g. `kubectl port-forward`, `cloud-sql-proxy`, `cloudflared`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelCommandConfig {
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_port: Option<u16>,
+    #[serde(default = "default_tunnel_ready_timeout_secs")]
+    pub ready_timeout_secs: u32,
 }
 
 /// Persistent connection metadata (excluding raw secret material).
@@ -107,6 +176,8 @@ pub struct ConnectionConfig {
     pub secret_ref: Option<String>,
     pub tls: TlsConfig,
     pub ssh: Option<SshConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_command: Option<TunnelCommandConfig>,
     pub project_repo_path: Option<PathBuf>,
     pub access_mode: AccessMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -196,6 +267,7 @@ impl ConnectionConfig {
             secret_ref: None,
             tls: TlsConfig::default(),
             ssh: None,
+            tunnel_command: None,
             project_repo_path: None,
             access_mode: AccessMode::ApprovalRequired,
             group: None,
@@ -239,6 +311,8 @@ pub struct ResolvedSecrets {
     pub password: Option<String>,
     pub ssh_password: Option<String>,
     pub ssh_passphrase: Option<String>,
+    pub jump_ssh_password: Option<String>,
+    pub jump_ssh_passphrase: Option<String>,
     pub tls_client_key_pem: Option<String>,
     pub sqlcipher_key: Option<String>,
 }
@@ -256,6 +330,8 @@ impl fmt::Debug for ResolvedSecrets {
             .field("password", &redacted(&self.password))
             .field("ssh_password", &redacted(&self.ssh_password))
             .field("ssh_passphrase", &redacted(&self.ssh_passphrase))
+            .field("jump_ssh_password", &redacted(&self.jump_ssh_password))
+            .field("jump_ssh_passphrase", &redacted(&self.jump_ssh_passphrase))
             .field("tls_client_key_pem", &redacted(&self.tls_client_key_pem))
             .field("sqlcipher_key", &redacted(&self.sqlcipher_key))
             .finish()
@@ -284,15 +360,51 @@ mod tests {
             password: Some("super-secret-pw".into()),
             ssh_password: None,
             ssh_passphrase: Some("passphrase-123".into()),
+            jump_ssh_password: Some("jump-secret-pw".into()),
+            jump_ssh_passphrase: Some("jump-passphrase-456".into()),
             tls_client_key_pem: None,
             sqlcipher_key: Some("cipher-key".into()),
         };
         let debug = format!("{secrets:?}");
         assert!(!debug.contains("super-secret-pw"));
         assert!(!debug.contains("passphrase-123"));
+        assert!(!debug.contains("jump-secret-pw"));
+        assert!(!debug.contains("jump-passphrase-456"));
         assert!(!debug.contains("cipher-key"));
         assert!(debug.contains("<redacted>"));
         assert!(debug.contains("<none>"));
+    }
+
+    #[test]
+    fn legacy_ssh_and_tunnel_command_json_deserialize_with_defaults() {
+        let legacy_ssh = r#"{
+            "host": "bastion",
+            "port": 22,
+            "username": "ops",
+            "private_key_path": "/home/ops/.ssh/id_ed25519",
+            "secret_ref": null
+        }"#;
+        let ssh: SshConfig = serde_json::from_str(legacy_ssh).unwrap();
+        assert!(!ssh.use_agent);
+        assert_eq!(ssh.jump_host, None);
+        assert_eq!(ssh.auth_method(), SshAuthMethod::PrivateKey);
+        let reserialized = serde_json::to_string(&ssh).unwrap();
+        assert!(!reserialized.contains("use_agent"));
+        assert!(!reserialized.contains("jump_host"));
+
+        let agent_ssh = SshConfig {
+            host: "bastion".into(),
+            port: 22,
+            username: "ops".into(),
+            use_agent: true,
+            ..Default::default()
+        };
+        assert_eq!(agent_ssh.auth_method(), SshAuthMethod::Agent);
+
+        let cmd_json = r#"{"command": "kubectl port-forward svc/pg {local_port}:5432"}"#;
+        let cmd: TunnelCommandConfig = serde_json::from_str(cmd_json).unwrap();
+        assert_eq!(cmd.local_port, None);
+        assert_eq!(cmd.ready_timeout_secs, DEFAULT_TUNNEL_READY_TIMEOUT_SECS);
     }
 
     #[test]

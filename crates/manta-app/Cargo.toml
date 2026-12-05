@@ -23,6 +23,7 @@ notify-rust = "4"
 percent-encoding = "2"
 regex = "1"
 resvg = "0.46"
+ring = "0.17"
 rusqlite = "0.37"
 rust-sugiyama = "0.4"
 serde = { workspace = true, features = ["derive"] }

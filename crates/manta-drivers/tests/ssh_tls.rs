@@ -4,9 +4,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use manta_core::connection::{ResolvedSecrets, SshConfig, TlsConfig};
+use manta_core::connection::{
+    ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets, SshConfig, SshJumpConfig, TlsConfig,
+    TunnelCommandConfig,
+};
 use manta_core::error::MantaError;
-use manta_drivers::ssh::SshTunnelManager;
+use manta_drivers::ssh::{SshTunnelManager, open_command_tunnel, render_tunnel_command};
 use manta_drivers::tls::build_rustls_config;
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::{Algorithm, EcdsaCurve, PrivateKey};
@@ -175,6 +178,8 @@ fn ssh_cfg(port: u16) -> SshConfig {
         username: "u".into(),
         private_key_path: None,
         secret_ref: None,
+        use_agent: false,
+        jump_host: None,
     }
 }
 
@@ -637,4 +642,477 @@ mod tls {
             "{e}"
         );
     }
+}
+
+// ------------------------------------------------ SSH agent, jump host & command tunnel tests
+
+#[cfg(unix)]
+mod ssh_agent_tests {
+    use super::*;
+    use russh::keys::signature::Signer as _;
+    use tokio::net::UnixListener;
+
+    /// Minimal in-process RFC SSH agent server over a Unix domain socket supporting
+    /// `REQUEST_IDENTITIES (11)` and `SIGN_REQUEST (13)` for deterministic agent tests.
+    fn start_mock_agent(sock_path: &Path, keys: Vec<PrivateKey>) {
+        let listener = UnixListener::bind(sock_path).unwrap();
+        let keys = Arc::new(keys);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let keys = keys.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let mut len_buf = [0u8; 4];
+                        if stream.read_exact(&mut len_buf).await.is_err() {
+                            break;
+                        }
+                        let len = u32::from_be_bytes(len_buf) as usize;
+                        let mut req = vec![0u8; len];
+                        if stream.read_exact(&mut req).await.is_err() {
+                            break;
+                        }
+                        let resp = handle_agent_frame(&req, &keys);
+                        let mut frame = Vec::with_capacity(4 + resp.len());
+                        frame.extend_from_slice(&(resp.len() as u32).to_be_bytes());
+                        frame.extend_from_slice(&resp);
+                        if stream.write_all(&frame).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    fn read_ssh_bytes<'a>(buf: &mut &'a [u8]) -> Option<&'a [u8]> {
+        if buf.len() < 4 {
+            return None;
+        }
+        let len = u32::from_be_bytes(buf[..4].try_into().ok()?) as usize;
+        *buf = &buf[4..];
+        if buf.len() < len {
+            return None;
+        }
+        let out = &buf[..len];
+        *buf = &buf[len..];
+        Some(out)
+    }
+
+    fn push_ssh_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        out.extend_from_slice(bytes);
+    }
+
+    fn handle_agent_frame(req: &[u8], keys: &[PrivateKey]) -> Vec<u8> {
+        let Some((&msg_type, mut body)) = req.split_first() else {
+            return vec![5]; // SSH_AGENT_FAILURE
+        };
+        match msg_type {
+            11 => {
+                // SSH_AGENTC_REQUEST_IDENTITIES -> SSH_AGENT_IDENTITIES_ANSWER (12)
+                let mut out = Vec::new();
+                out.push(12);
+                out.extend_from_slice(&(keys.len() as u32).to_be_bytes());
+                for k in keys {
+                    let blob = k.public_key().to_bytes().unwrap();
+                    push_ssh_bytes(&mut out, &blob);
+                    push_ssh_bytes(&mut out, b"test-key");
+                }
+                out
+            }
+            13 => {
+                // SSH_AGENTC_SIGN_REQUEST -> SSH_AGENT_SIGN_RESPONSE (14)
+                let Some(key_blob) = read_ssh_bytes(&mut body) else {
+                    return vec![5];
+                };
+                let Some(data) = read_ssh_bytes(&mut body) else {
+                    return vec![5];
+                };
+                let Some(key) = keys
+                    .iter()
+                    .find(|k| k.public_key().to_bytes().ok().as_deref() == Some(key_blob))
+                else {
+                    return vec![5];
+                };
+                let sig = key.try_sign(data).unwrap();
+                let mut sig_blob = Vec::new();
+                push_ssh_bytes(&mut sig_blob, sig.algorithm().as_str().as_bytes());
+                push_ssh_bytes(&mut sig_blob, sig.as_bytes());
+                let mut out = vec![14];
+                push_ssh_bytes(&mut out, &sig_blob);
+                out
+            }
+            _ => vec![5],
+        }
+    }
+
+    #[tokio::test]
+    async fn ssh_agent_authenticates_and_forwards() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("agent.sock");
+        let agent_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        start_mock_agent(&sock, vec![agent_key]);
+
+        let echo = start_echo_server().await;
+        let ssh = start_ssh_server(&KEYS.host1).await;
+        let m = trusted_manager(dir.path(), ssh).await.with_agent_socket(&sock);
+
+        let mut cfg = ssh_cfg(ssh);
+        cfg.use_agent = true;
+        let t = m
+            .open(&cfg, &ResolvedSecrets::default(), "127.0.0.1", echo)
+            .await
+            .unwrap();
+        echo_roundtrip(t.local_port()).await;
+    }
+
+    #[tokio::test]
+    async fn ssh_agent_errors_when_empty_or_missing_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let echo = start_echo_server().await;
+        let ssh = start_ssh_server(&KEYS.host1).await;
+
+        let empty_sock = dir.path().join("empty.sock");
+        start_mock_agent(&empty_sock, vec![]);
+        let m = trusted_manager(dir.path(), ssh)
+            .await
+            .with_agent_socket(&empty_sock);
+        let mut cfg = ssh_cfg(ssh);
+        cfg.use_agent = true;
+        let err = m
+            .open(&cfg, &ResolvedSecrets::default(), "127.0.0.1", echo)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MantaError::Auth(_)), "{err}");
+        assert!(err.to_string().contains("no loaded identities"), "{err}");
+
+        let missing = dir.path().join("nope.sock");
+        let m2 = trusted_manager(dir.path(), ssh)
+            .await
+            .with_agent_socket(&missing);
+        let err = m2
+            .open(&cfg, &ResolvedSecrets::default(), "127.0.0.1", echo)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MantaError::Auth(_)), "{err}");
+        assert!(err.to_string().contains("SSH agent"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn ssh_jump_host_with_agent_and_sequential_host_key_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("agent.sock");
+        let agent_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        start_mock_agent(&sock, vec![agent_key]);
+
+        let echo = start_echo_server().await;
+        let jump_port = start_ssh_server(&KEYS.host1).await;
+        let target_port = start_ssh_server(&KEYS.host_ecdsa).await;
+
+        let m = manager(dir.path()).with_agent_socket(&sock);
+        let mut cfg = ssh_cfg(target_port);
+        cfg.use_agent = true;
+        cfg.jump_host = Some(SshJumpConfig {
+            host: "127.0.0.1".into(),
+            port: jump_port,
+            username: "u".into(),
+            private_key_path: None,
+            use_agent: true,
+        });
+
+        // First attempt surfaces unknown host key for the jump host.
+        let err = m
+            .open(&cfg, &ResolvedSecrets::default(), "127.0.0.1", echo)
+            .await
+            .unwrap_err();
+        let MantaError::SshHostKeyUnknown {
+            host,
+            port,
+            public_key_openssh,
+            ..
+        } = err
+        else {
+            panic!("expected unknown host key for jump host, got {err:?}");
+        };
+        assert_eq!((host.as_str(), port), ("127.0.0.1", jump_port));
+        m.trust_host_key(&host, port, &public_key_openssh).unwrap();
+
+        // Second attempt passes jump host and surfaces unknown host key for target SSH host.
+        let err = m
+            .open(&cfg, &ResolvedSecrets::default(), "127.0.0.1", echo)
+            .await
+            .unwrap_err();
+        let MantaError::SshHostKeyUnknown {
+            host,
+            port,
+            public_key_openssh,
+            ..
+        } = err
+        else {
+            panic!("expected unknown host key for target host, got {err:?}");
+        };
+        assert_eq!((host.as_str(), port), ("127.0.0.1", target_port));
+        m.trust_host_key(&host, port, &public_key_openssh).unwrap();
+
+        // Third attempt succeeds end-to-end through jump -> target -> echo.
+        let t = m
+            .open(&cfg, &ResolvedSecrets::default(), "127.0.0.1", echo)
+            .await
+            .unwrap();
+        echo_roundtrip(t.local_port()).await;
+    }
+}
+
+#[tokio::test]
+async fn ssh_jump_host_with_password_and_key_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let echo = start_echo_server().await;
+    let jump_port = start_ssh_server(&KEYS.host1).await;
+    let target_port = start_ssh_server(&KEYS.host_ecdsa).await;
+    let key_file = user_key_file(dir.path(), "id_enc", &KEYS.user_encrypted);
+
+    let m = manager(dir.path());
+    m.trust_host_key("127.0.0.1", jump_port, &KEYS.host1_pub)
+        .unwrap();
+    let target_pub = KEYS.host_ecdsa.public_key().to_openssh().unwrap();
+    m.trust_host_key("127.0.0.1", target_port, &target_pub)
+        .unwrap();
+
+    let mut cfg = ssh_cfg(target_port);
+    cfg.private_key_path = Some(key_file);
+    cfg.jump_host = Some(SshJumpConfig {
+        host: "127.0.0.1".into(),
+        port: jump_port,
+        username: "u".into(),
+        private_key_path: None,
+        use_agent: false,
+    });
+    let secrets = ResolvedSecrets {
+        jump_ssh_password: Some("pw".into()),
+        ssh_passphrase: Some(USER_KEY_ENCRYPTED_PASSPHRASE.into()),
+        ..Default::default()
+    };
+    let t = m.open(&cfg, &secrets, "127.0.0.1", echo).await.unwrap();
+    echo_roundtrip(t.local_port()).await;
+}
+
+#[tokio::test]
+async fn ssh_jump_host_rejects_mismatched_target_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let echo = start_echo_server().await;
+    let jump_port = start_ssh_server(&KEYS.host1).await;
+    let target_port = start_ssh_server(&KEYS.host_ecdsa).await;
+
+    let m = manager(dir.path());
+    m.trust_host_key("127.0.0.1", jump_port, &KEYS.host1_pub)
+        .unwrap();
+    // Trust the WRONG key for target_port.
+    m.trust_host_key("127.0.0.1", target_port, &KEYS.host2_pub)
+        .unwrap();
+
+    let mut cfg = ssh_cfg(target_port);
+    cfg.jump_host = Some(SshJumpConfig {
+        host: "127.0.0.1".into(),
+        port: jump_port,
+        username: "u".into(),
+        private_key_path: None,
+        use_agent: false,
+    });
+    let secrets = ResolvedSecrets {
+        jump_ssh_password: Some("pw".into()),
+        ssh_password: Some("pw".into()),
+        ..Default::default()
+    };
+    let err = m.open(&cfg, &secrets, "127.0.0.1", echo).await.unwrap_err();
+    assert!(
+        matches!(err, MantaError::SshHostKeyMismatch { port, .. } if port == target_port),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn render_tunnel_command_replaces_all_placeholders() {
+    assert_eq!(
+        render_tunnel_command(
+            "kubectl port-forward svc/{remote_host} {local_port}:{remote_port}",
+            15432,
+            "postgres",
+            5432
+        ),
+        "kubectl port-forward svc/postgres 15432:5432"
+    );
+}
+
+#[tokio::test]
+async fn open_for_connection_rejects_both_ssh_and_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path());
+    let mut cfg = ConnectionConfig::new("both", EngineKind::Postgres, EnvTag::Local);
+    cfg.ssh = Some(ssh_cfg(22));
+    cfg.tunnel_command = Some(TunnelCommandConfig {
+        command: "echo {local_port}".into(),
+        local_port: None,
+        ready_timeout_secs: 2,
+    });
+    let err = m
+        .open_for_connection(&cfg, &ResolvedSecrets::default(), "db", 5432)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("both"), "{err}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn custom_command_tunnel_ephemeral_port_forwards_and_cleans_up_on_drop() {
+    let echo = start_echo_server().await;
+    // Python TCP forwarder reading placeholders, spawned via `sh -c`.
+    let py = "python3 -c 'import socket,sys,threading
+s=socket.socket()
+s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+s.bind((\"127.0.0.1\",int(sys.argv[1])))
+s.listen(8)
+def pipe(a,b):
+ try:
+  while True:
+   d=a.recv(4096)
+   if not d: break
+   b.sendall(d)
+ except Exception: pass
+ finally: a.close(); b.close()
+while True:
+ c,_=s.accept()
+ u=socket.create_connection((sys.argv[2],int(sys.argv[3])))
+ threading.Thread(target=pipe,args=(c,u),daemon=True).start()
+ threading.Thread(target=pipe,args=(u,c),daemon=True).start()' {local_port} {remote_host} {remote_port}";
+
+    let cmd = TunnelCommandConfig {
+        command: py.into(),
+        local_port: None,
+        ready_timeout_secs: 5,
+    };
+    let tunnel = open_command_tunnel(&cmd, "127.0.0.1", echo).await.unwrap();
+    let port = tunnel.local_port();
+    echo_roundtrip(port).await;
+
+    drop(tunnel);
+    // Process group kill should release the port quickly.
+    let closed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "command tunnel port {port} stayed open after drop");
+
+    // Fixed local_port + MANTA_* environment variables work without `{local_port}` placeholder.
+    let fixed_probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let fixed_port = fixed_probe.local_addr().unwrap().port();
+    drop(fixed_probe);
+    let env_py = "python3 -c 'import os,socket,threading
+s=socket.socket()
+s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+s.bind((\"127.0.0.1\",int(os.environ[\"MANTA_LOCAL_PORT\"])))
+s.listen(8)
+def pipe(a,b):
+ try:
+  while True:
+   d=a.recv(4096)
+   if not d: break
+   b.sendall(d)
+ except Exception: pass
+ finally: a.close(); b.close()
+while True:
+ c,_=s.accept()
+ u=socket.create_connection((os.environ[\"MANTA_REMOTE_HOST\"],int(os.environ[\"MANTA_REMOTE_PORT\"])))
+ threading.Thread(target=pipe,args=(c,u),daemon=True).start()
+ threading.Thread(target=pipe,args=(u,c),daemon=True).start()'";
+    let fixed_cmd = TunnelCommandConfig {
+        command: env_py.into(),
+        local_port: Some(fixed_port),
+        ready_timeout_secs: 5,
+    };
+    let tunnel = open_command_tunnel(&fixed_cmd, "127.0.0.1", echo)
+        .await
+        .unwrap();
+    assert_eq!(tunnel.local_port(), fixed_port);
+    echo_roundtrip(fixed_port).await;
+    drop(tunnel);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn custom_command_tunnel_early_exit_and_timeout_and_validation() {
+    // Empty command.
+    let err = open_command_tunnel(
+        &TunnelCommandConfig {
+            command: "   ".into(),
+            local_port: Some(15432),
+            ready_timeout_secs: 2,
+        },
+        "db",
+        5432,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("empty"), "{err}");
+
+    // Missing both fixed port and {local_port}.
+    let err = open_command_tunnel(
+        &TunnelCommandConfig {
+            command: "sleep 1".into(),
+            local_port: None,
+            ready_timeout_secs: 2,
+        },
+        "db",
+        5432,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("{local_port}"), "{err}");
+
+    // Early exit reports stderr.
+    let err = open_command_tunnel(
+        &TunnelCommandConfig {
+            command: "echo 'boom from tunnel' >&2; exit 7".into(),
+            local_port: None,
+            ready_timeout_secs: 5,
+        },
+        "db",
+        5432,
+    )
+    .await
+    .unwrap_err();
+    // Wait: needs {local_port} placeholder since local_port is None.
+    assert!(err.to_string().contains("{local_port}"), "{err}");
+
+    let err = open_command_tunnel(
+        &TunnelCommandConfig {
+            command: "echo 'boom from tunnel {local_port}' >&2; exit 7".into(),
+            local_port: None,
+            ready_timeout_secs: 5,
+        },
+        "db",
+        5432,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("boom from tunnel"), "{err}");
+
+    // Timeout when command never opens the port.
+    let err = open_command_tunnel(
+        &TunnelCommandConfig {
+            command: "echo 'still starting {local_port}' >&2; sleep 30".into(),
+            local_port: None,
+            ready_timeout_secs: 1,
+        },
+        "db",
+        5432,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("within 1s"), "{err}");
+    assert!(err.to_string().contains("still starting"), "{err}");
 }

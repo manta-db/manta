@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
+use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets, SshAuthMethod};
 use manta_core::{MantaError, Result};
 use serde::{Deserialize, Serialize};
 
@@ -92,6 +92,10 @@ struct SecretBlob {
     password: Option<String>,
     ssh_password: Option<String>,
     ssh_passphrase: Option<String>,
+    #[serde(default)]
+    jump_ssh_password: Option<String>,
+    #[serde(default)]
+    jump_ssh_passphrase: Option<String>,
     tls_client_key_pem: Option<String>,
     sqlcipher_key: Option<String>,
 }
@@ -102,6 +106,8 @@ impl From<ResolvedSecrets> for SecretBlob {
             password: s.password,
             ssh_password: s.ssh_password,
             ssh_passphrase: s.ssh_passphrase,
+            jump_ssh_password: s.jump_ssh_password,
+            jump_ssh_passphrase: s.jump_ssh_passphrase,
             tls_client_key_pem: s.tls_client_key_pem,
             sqlcipher_key: s.sqlcipher_key,
         }
@@ -114,6 +120,8 @@ impl From<SecretBlob> for ResolvedSecrets {
             password: b.password,
             ssh_password: b.ssh_password,
             ssh_passphrase: b.ssh_passphrase,
+            jump_ssh_password: b.jump_ssh_password,
+            jump_ssh_passphrase: b.jump_ssh_passphrase,
             tls_client_key_pem: b.tls_client_key_pem,
             sqlcipher_key: b.sqlcipher_key,
         }
@@ -124,6 +132,8 @@ fn is_empty(s: &ResolvedSecrets) -> bool {
     s.password.is_none()
         && s.ssh_password.is_none()
         && s.ssh_passphrase.is_none()
+        && s.jump_ssh_password.is_none()
+        && s.jump_ssh_passphrase.is_none()
         && s.tls_client_key_pem.is_none()
         && s.sqlcipher_key.is_none()
 }
@@ -167,6 +177,8 @@ pub struct SecretEdits {
     pub sqlcipher_key: SecretEdit,
     pub ssh_password: SecretEdit,
     pub ssh_passphrase: SecretEdit,
+    pub jump_ssh_password: SecretEdit,
+    pub jump_ssh_passphrase: SecretEdit,
     pub tls_client_key_pem: SecretEdit,
 }
 
@@ -178,6 +190,8 @@ impl SecretEdits {
             &self.sqlcipher_key,
             &self.ssh_password,
             &self.ssh_passphrase,
+            &self.jump_ssh_password,
+            &self.jump_ssh_passphrase,
             &self.tls_client_key_pem,
         ]
         .into_iter()
@@ -195,10 +209,17 @@ pub fn applicable_secrets(cfg: &ConnectionConfig, s: ResolvedSecrets) -> Resolve
     }
     out.password = s.password;
     if let Some(ssh) = &cfg.ssh {
-        if ssh.private_key_path.is_some() {
-            out.ssh_passphrase = s.ssh_passphrase;
-        } else {
-            out.ssh_password = s.ssh_password;
+        match ssh.auth_method() {
+            SshAuthMethod::Password => out.ssh_password = s.ssh_password,
+            SshAuthMethod::PrivateKey => out.ssh_passphrase = s.ssh_passphrase,
+            SshAuthMethod::Agent => {}
+        }
+        if let Some(jump) = &ssh.jump_host {
+            match jump.auth_method() {
+                SshAuthMethod::Password => out.jump_ssh_password = s.jump_ssh_password,
+                SshAuthMethod::PrivateKey => out.jump_ssh_passphrase = s.jump_ssh_passphrase,
+                SshAuthMethod::Agent => {}
+            }
         }
     }
     if cfg.tls.enabled && cfg.tls.client_cert_path.is_some() {
@@ -286,6 +307,8 @@ impl ConnectionStore {
             sqlcipher_key: edits.sqlcipher_key.apply(stored.sqlcipher_key),
             ssh_password: edits.ssh_password.apply(stored.ssh_password),
             ssh_passphrase: edits.ssh_passphrase.apply(stored.ssh_passphrase),
+            jump_ssh_password: edits.jump_ssh_password.apply(stored.jump_ssh_password),
+            jump_ssh_passphrase: edits.jump_ssh_passphrase.apply(stored.jump_ssh_passphrase),
             tls_client_key_pem: edits.tls_client_key_pem.apply(stored.tls_client_key_pem),
         };
         Ok(applicable_secrets(cfg, merged))

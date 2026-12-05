@@ -20,7 +20,7 @@ use manta_app::connection_dialog::{
 };
 use manta_app::connection_url::{connection_url, parse_for_engine};
 use manta_app::form::{
-    ConnectionForm, Field, FieldError, FormKind, SshAuth, StoredSecrets, default_port,
+    ConnectionForm, Field, FieldError, FormKind, SshAuth, StoredSecrets, TunnelMode, default_port,
     engine_label, form_kind,
 };
 use manta_app::ui::components::{
@@ -71,6 +71,8 @@ enum Secret {
     SqlcipherKey,
     SshPassword,
     SshPassphrase,
+    JumpSshPassword,
+    JumpSshPassphrase,
     TlsClientKey,
 }
 
@@ -81,6 +83,8 @@ impl Secret {
             Self::SqlcipherKey => s.sqlcipher_key,
             Self::SshPassword => s.ssh_password,
             Self::SshPassphrase => s.ssh_passphrase,
+            Self::JumpSshPassword => s.jump_ssh_password,
+            Self::JumpSshPassphrase => s.jump_ssh_passphrase,
             Self::TlsClientKey => s.tls_client_key,
         }
     }
@@ -91,6 +95,8 @@ impl Secret {
             Self::SqlcipherKey => &mut s.sqlcipher_key,
             Self::SshPassword => &mut s.ssh_password,
             Self::SshPassphrase => &mut s.ssh_passphrase,
+            Self::JumpSshPassword => &mut s.jump_ssh_password,
+            Self::JumpSshPassphrase => &mut s.jump_ssh_passphrase,
             Self::TlsClientKey => &mut s.tls_client_key,
         };
         *flag = true;
@@ -103,6 +109,8 @@ impl Secret {
             Self::SqlcipherKey => "SQLCipher key (optional)",
             Self::SshPassword => "SSH password",
             Self::SshPassphrase => "Key passphrase (optional)",
+            Self::JumpSshPassword => "Jump host password",
+            Self::JumpSshPassphrase => "Jump key passphrase (optional)",
             Self::TlsClientKey => "Client key path (mTLS)",
         }
     }
@@ -113,6 +121,8 @@ impl Secret {
             Self::SqlcipherKey => "sqlcipher-key",
             Self::SshPassword => "ssh-password",
             Self::SshPassphrase => "ssh-passphrase",
+            Self::JumpSshPassword => "jump-ssh-password",
+            Self::JumpSshPassphrase => "jump-ssh-passphrase",
             Self::TlsClientKey => "tls-client-key",
         }
     }
@@ -123,6 +133,8 @@ impl Secret {
             Self::SqlcipherKey => &inputs.sqlcipher_key,
             Self::SshPassword => &inputs.ssh_password,
             Self::SshPassphrase => &inputs.ssh_passphrase,
+            Self::JumpSshPassword => &inputs.jump_password,
+            Self::JumpSshPassphrase => &inputs.jump_passphrase,
             Self::TlsClientKey => &inputs.tls_client_key,
         }
     }
@@ -151,6 +163,15 @@ struct Inputs {
     ssh_password: Entity<InputState>,
     ssh_key_path: Entity<InputState>,
     ssh_passphrase: Entity<InputState>,
+    jump_host: Entity<InputState>,
+    jump_port: Entity<InputState>,
+    jump_username: Entity<InputState>,
+    jump_password: Entity<InputState>,
+    jump_key_path: Entity<InputState>,
+    jump_passphrase: Entity<InputState>,
+    tunnel_command: Entity<InputState>,
+    tunnel_local_port: Entity<InputState>,
+    tunnel_ready_timeout: Entity<InputState>,
     tls_ca_cert: Entity<InputState>,
     tls_client_cert: Entity<InputState>,
     tls_client_key: Entity<InputState>,
@@ -171,7 +192,7 @@ pub struct FormServices {
 
 impl Inputs {
     /// Every input of the form.
-    fn all(&self) -> [Entity<InputState>; 21] {
+    fn all(&self) -> [Entity<InputState>; 30] {
         [
             self.name.clone(),
             self.host.clone(),
@@ -187,6 +208,15 @@ impl Inputs {
             self.ssh_password.clone(),
             self.ssh_key_path.clone(),
             self.ssh_passphrase.clone(),
+            self.jump_host.clone(),
+            self.jump_port.clone(),
+            self.jump_username.clone(),
+            self.jump_password.clone(),
+            self.jump_key_path.clone(),
+            self.jump_passphrase.clone(),
+            self.tunnel_command.clone(),
+            self.tunnel_local_port.clone(),
+            self.tunnel_ready_timeout.clone(),
             self.tls_ca_cert.clone(),
             self.tls_client_cert.clone(),
             self.tls_client_key.clone(),
@@ -311,11 +341,21 @@ impl ConnectionFormView {
             let masked = !matches!(which, Secret::TlsClientKey);
             text_input(window, cx, placeholder, masked, "")
         };
-        let (password, sqlcipher_key, ssh_password, ssh_passphrase, tls_client_key) = (
+        let (
+            password,
+            sqlcipher_key,
+            ssh_password,
+            ssh_passphrase,
+            jump_password,
+            jump_passphrase,
+            tls_client_key,
+        ) = (
             secret(Secret::Password),
             secret(Secret::SqlcipherKey),
             secret(Secret::SshPassword),
             secret(Secret::SshPassphrase),
+            secret(Secret::JumpSshPassword),
+            secret(Secret::JumpSshPassphrase),
             secret(Secret::TlsClientKey),
         );
         let repo = model
@@ -344,6 +384,39 @@ impl ConnectionFormView {
             ssh_password,
             ssh_key_path: text_input(window, cx, "~/.ssh/id_ed25519", false, &model.ssh_key_path),
             ssh_passphrase,
+            jump_host: text_input(window, cx, "jump.example.com", false, &model.jump_host),
+            jump_port: text_input(window, cx, "22", false, &model.jump_port),
+            jump_username: text_input(window, cx, "Jump username", false, &model.jump_username),
+            jump_password,
+            jump_key_path: text_input(
+                window,
+                cx,
+                "~/.ssh/id_ed25519",
+                false,
+                &model.jump_key_path,
+            ),
+            jump_passphrase,
+            tunnel_command: text_input(
+                window,
+                cx,
+                "kubectl port-forward svc/postgres {local_port}:5432",
+                false,
+                &model.tunnel_command,
+            ),
+            tunnel_local_port: text_input(
+                window,
+                cx,
+                "Auto (uses {local_port})",
+                false,
+                &model.tunnel_local_port,
+            ),
+            tunnel_ready_timeout: text_input(
+                window,
+                cx,
+                "15",
+                false,
+                &model.tunnel_ready_timeout,
+            ),
             tls_ca_cert: text_input(
                 window,
                 cx,
@@ -716,6 +789,15 @@ impl ConnectionFormView {
         form.ssh_password = v(&i.ssh_password);
         form.ssh_key_path = v(&i.ssh_key_path);
         form.ssh_passphrase = v(&i.ssh_passphrase);
+        form.jump_host = v(&i.jump_host);
+        form.jump_port = v(&i.jump_port);
+        form.jump_username = v(&i.jump_username);
+        form.jump_password = v(&i.jump_password);
+        form.jump_key_path = v(&i.jump_key_path);
+        form.jump_passphrase = v(&i.jump_passphrase);
+        form.tunnel_command = v(&i.tunnel_command);
+        form.tunnel_local_port = v(&i.tunnel_local_port);
+        form.tunnel_ready_timeout = v(&i.tunnel_ready_timeout);
         form.tls_ca_cert_path = v(&i.tls_ca_cert);
         form.tls_client_cert_path = v(&i.tls_client_cert);
         form.tls_client_key_path = v(&i.tls_client_key);
@@ -1144,19 +1226,36 @@ impl ConnectionFormView {
 
     fn render_ssh_section(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
-        let enabled = self.model.ssh_enabled;
-        let key_auth = self.model.ssh_auth == SshAuth::PrivateKey;
+        let mode = self.model.tunnel_mode;
+        let ssh_auth = self.model.ssh_auth;
+        let jump_enabled = self.model.jump_enabled;
+        let jump_auth = self.model.jump_auth;
         tab_body()
             .child(
-                Switch::new("ssh-enabled")
-                    .checked(enabled)
-                    .label("Connect through an SSH tunnel")
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.model.ssh_enabled = *checked;
-                        this.input_changed(cx);
-                    })),
+                div().flex().child(
+                    segmented(p).children(
+                        [
+                            ("Off", TunnelMode::Off),
+                            ("SSH", TunnelMode::Ssh),
+                            ("Command", TunnelMode::Command),
+                        ]
+                        .map(|(label, m)| {
+                            segment(
+                                SharedString::from(format!("tunnel-mode-{label}")),
+                                mode == m,
+                                p,
+                            )
+                            .text_sm()
+                            .child(label)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.model.tunnel_mode = m;
+                                this.input_changed(cx);
+                            }))
+                        }),
+                    ),
+                ),
             )
-            .when(enabled, |d| {
+            .when(mode == TunnelMode::Ssh, |d| {
                 d.child(
                     div()
                         .flex()
@@ -1182,11 +1281,12 @@ impl ConnectionFormView {
                             [
                                 ("Password", SshAuth::Password),
                                 ("Private key", SshAuth::PrivateKey),
+                                ("SSH Agent", SshAuth::Agent),
                             ]
                             .map(|(label, auth)| {
                                 segment(
                                     SharedString::from(format!("ssh-auth-{label}")),
-                                    self.model.ssh_auth == auth,
+                                    ssh_auth == auth,
                                     p,
                                 )
                                 .text_sm()
@@ -1201,10 +1301,10 @@ impl ConnectionFormView {
                         ),
                     ),
                 )
-                .when(!key_auth, |d| {
+                .when(ssh_auth == SshAuth::Password, |d| {
                     d.child(self.secret_field(p, "SSH password", Secret::SshPassword, None, cx))
                 })
-                .when(key_auth, |d| {
+                .when(ssh_auth == SshAuth::PrivateKey, |d| {
                     d.child(self.field(
                         p,
                         "Private key path",
@@ -1219,6 +1319,158 @@ impl ConnectionFormView {
                         cx,
                     ))
                 })
+                .when(ssh_auth == SshAuth::Agent, |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .child("Authenticates using keys loaded in your local ssh-agent."),
+                    )
+                })
+                .child(
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(rgb(p.border))
+                        .child(
+                            Switch::new("ssh-jump-enabled")
+                                .checked(jump_enabled)
+                                .label("Connect via jump host (bastion)")
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.model.jump_enabled = *checked;
+                                    this.input_changed(cx);
+                                })),
+                        ),
+                )
+                .when(jump_enabled, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                self.field(
+                                    p,
+                                    "Jump host",
+                                    &self.inputs.jump_host,
+                                    Some(Field::JumpHost),
+                                )
+                                .flex_1(),
+                            )
+                            .child(
+                                self.field(
+                                    p,
+                                    "Port",
+                                    &self.inputs.jump_port,
+                                    Some(Field::JumpPort),
+                                )
+                                .w(px(96.)),
+                            ),
+                    )
+                    .child(self.field(
+                        p,
+                        "Jump username",
+                        &self.inputs.jump_username,
+                        Some(Field::JumpUsername),
+                    ))
+                    .child(
+                        div().flex().child(
+                            segmented(p).children(
+                                [
+                                    ("Password", SshAuth::Password),
+                                    ("Private key", SshAuth::PrivateKey),
+                                    ("SSH Agent", SshAuth::Agent),
+                                ]
+                                .map(|(label, auth)| {
+                                    segment(
+                                        SharedString::from(format!("jump-auth-{label}")),
+                                        jump_auth == auth,
+                                        p,
+                                    )
+                                    .text_sm()
+                                    .child(label)
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, _, cx| {
+                                            this.model.jump_auth = auth;
+                                            this.input_changed(cx);
+                                        },
+                                    ))
+                                }),
+                            ),
+                        ),
+                    )
+                    .when(jump_auth == SshAuth::Password, |d| {
+                        d.child(self.secret_field(
+                            p,
+                            "Jump password",
+                            Secret::JumpSshPassword,
+                            None,
+                            cx,
+                        ))
+                    })
+                    .when(jump_auth == SshAuth::PrivateKey, |d| {
+                        d.child(self.field(
+                            p,
+                            "Jump private key path",
+                            &self.inputs.jump_key_path,
+                            Some(Field::JumpKeyPath),
+                        ))
+                        .child(self.secret_field(
+                            p,
+                            "Jump key passphrase",
+                            Secret::JumpSshPassphrase,
+                            None,
+                            cx,
+                        ))
+                    })
+                    .when(jump_auth == SshAuth::Agent, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(p.muted))
+                                .child("Uses keys loaded in your local ssh-agent for the jump host."),
+                        )
+                    })
+                })
+            })
+            .when(mode == TunnelMode::Command, |d| {
+                d.child(self.field(
+                    p,
+                    "Tunnel command",
+                    &self.inputs.tunnel_command,
+                    Some(Field::TunnelCommand),
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.muted))
+                        .child(
+                            "Runs locally before connecting. Supports {local_port}, {remote_host}, \
+                             {remote_port} placeholders and MANTA_* env vars.",
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            self.field(
+                                p,
+                                "Fixed local port (optional)",
+                                &self.inputs.tunnel_local_port,
+                                Some(Field::TunnelLocalPort),
+                            )
+                            .flex_1(),
+                        )
+                        .child(
+                            self.field(
+                                p,
+                                "Ready timeout (s)",
+                                &self.inputs.tunnel_ready_timeout,
+                                Some(Field::TunnelReadyTimeout),
+                            )
+                            .w(px(140.)),
+                        ),
+                )
             })
     }
 

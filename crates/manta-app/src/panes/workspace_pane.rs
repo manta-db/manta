@@ -216,6 +216,7 @@ fn tab_icon(shell: &Shell, tab: &TabState) -> IconName {
         TabKind::ErDiagram { .. } => IconName::Network,
         TabKind::Routine { routine } => routine_icon(routine.kind),
         TabKind::CompareSync => IconName::GitCompare,
+        TabKind::ServerDashboard => IconName::Server,
     }
 }
 
@@ -911,6 +912,10 @@ fn pane(
             None => empty_state(p, "Loading…").into_any_element(),
         },
         TabKind::CompareSync => match shell.compare_syncs.get(&(key.clone(), id)) {
+            Some((view, _)) => view.clone().into_any_element(),
+            None => empty_state(p, "Loading…").into_any_element(),
+        },
+        TabKind::ServerDashboard => match shell.server_dashboards.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
             None => empty_state(p, "Loading…").into_any_element(),
         },

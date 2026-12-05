@@ -157,7 +157,10 @@ fn read_only<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> 
                 );
                 // These are read-only only when queried, not set.
                 let query_only = pragma_value.is_none()
-                    && matches!(name.as_str(), "journal_mode" | "foreign_keys");
+                    && matches!(
+                        name.as_str(),
+                        "journal_mode" | "foreign_keys" | "integrity_check"
+                    );
                 if introspection || query_only {
                     Authorization::Allow
                 } else {

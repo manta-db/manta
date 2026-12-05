@@ -35,7 +35,7 @@ use crate::sql_util::{
     build_insert_sql_in, build_page_sql_in, build_select_sql_in, delete_bind_values,
     edit_bind_values, quote_qualified, strip_hidden_row_id,
 };
-use crate::ssh::{SshTunnel, SshTunnelManager};
+use crate::ssh::{ActiveTunnel, SshTunnelManager};
 use crate::tls::build_rustls_config;
 
 const ENGINE: EngineKind = EngineKind::Postgres;
@@ -271,7 +271,7 @@ pub struct PostgresDriver {
     execs: Arc<Executions>,
     /// Where a cancel request connects: `(tls server name, connect host, connect port)`.
     cancel_target: (String, String, u16),
-    tunnel: Mutex<Option<SshTunnel>>,
+    tunnel: Mutex<Option<ActiveTunnel>>,
     closed: std::sync::atomic::AtomicBool,
 }
 
@@ -294,9 +294,8 @@ impl PostgresDriver {
         base.application_name("manta");
 
         let mut cancel_target = (host.clone(), host.clone(), port);
-        let tunnel = match &cfg.ssh {
-            Some(ssh_cfg) => {
-                let t = ssh.open(ssh_cfg, secrets, &host, port).await?;
+        let tunnel = match ssh.open_for_connection(cfg, secrets, &host, port).await? {
+            Some(t) => {
                 // Connect through the tunnel but keep `host` for TLS name verification.
                 base.host(&host)
                     .hostaddr(std::net::IpAddr::from([127, 0, 0, 1]))

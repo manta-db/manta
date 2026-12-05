@@ -186,6 +186,7 @@ fn walk_nodes(nodes: &[PlistValue], folders: &mut Vec<String>, report: &mut Scan
                 username: ssh_user,
                 private_key_path: ssh_key,
                 secret_ref: None,
+                ..Default::default()
             });
         }
 

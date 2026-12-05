@@ -231,6 +231,7 @@ pub fn parse_str(xml: &str, project_dir: Option<&Path>) -> Result<ScanReport, St
                 username: ssh_user,
                 private_key_path: ssh_key,
                 secret_ref: None,
+                ..Default::default()
             });
         }
 

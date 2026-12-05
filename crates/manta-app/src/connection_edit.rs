@@ -33,6 +33,7 @@ pub fn classify_change(
             || old.default_database != new.default_database
             || old.file_path != new.file_path
             || old.ssh != new.ssh
+            || old.tunnel_command != new.tunnel_command
             || old.tls != new.tls
             || secrets_edited,
         became_read_only: new.access_mode == AccessMode::ReadOnly

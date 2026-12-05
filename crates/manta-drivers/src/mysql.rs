@@ -32,7 +32,7 @@ use crate::sql_util::{
     build_insert_sql_in, build_page_sql_in, build_select_sql_in, delete_bind_values,
     edit_bind_values, quote_ident, quote_qualified,
 };
-use crate::ssh::{SshTunnel, SshTunnelManager};
+use crate::ssh::{ActiveTunnel, SshTunnelManager};
 
 /// MySQL error `ER_CANT_CHANGE_TX_CHARACTERISTICS` (same code on MariaDB).
 const ER_CANT_CHANGE_TX_CHARACTERISTICS: u16 = 1568;
@@ -169,7 +169,7 @@ pub struct MySqlDriver {
     opts: Opts,
     default_db: Option<String>,
     execs: Arc<Executions>,
-    tunnel: Mutex<Option<SshTunnel>>,
+    tunnel: Mutex<Option<ActiveTunnel>>,
 }
 
 /// Builds mysql_async's TLS options with the same trust policy as
@@ -251,14 +251,14 @@ impl MySqlDriver {
     ) -> Result<Self> {
         let host = cfg.host.clone().unwrap_or_else(|| "localhost".into());
         let port = cfg.port.unwrap_or(3306);
-        let (tunnel, connect_host, connect_port) = match &cfg.ssh {
-            Some(ssh_cfg) => {
-                let t = ssh.open(ssh_cfg, secrets, &host, port).await?;
-                let p = t.local_port();
-                (Some(t), "127.0.0.1".to_string(), p)
-            }
-            None => (None, host.clone(), port),
-        };
+        let (tunnel, connect_host, connect_port) =
+            match ssh.open_for_connection(cfg, secrets, &host, port).await? {
+                Some(t) => {
+                    let p = t.local_port();
+                    (Some(t), "127.0.0.1".to_string(), p)
+                }
+                None => (None, host.clone(), port),
+            };
         let mut builder = OptsBuilder::default()
             .ip_or_hostname(connect_host)
             .tcp_port(connect_port)

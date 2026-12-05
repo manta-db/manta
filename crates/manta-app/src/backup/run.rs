@@ -16,7 +16,7 @@ use manta_core::connection::{
     AccessMode, ConnectionConfig, EngineKind, ResolvedSecrets, WorktreeKey,
 };
 use manta_drivers::manager::ConnectionManager;
-use manta_drivers::ssh::SshTunnelManager;
+use manta_drivers::ssh::{ActiveTunnel, SshTunnelManager};
 use manta_drivers::store::ConnectionStore;
 
 use super::sqlite::{backup_sqlite, restore_sqlite};
@@ -50,6 +50,8 @@ fn secret_redactions(secrets: &ResolvedSecrets) -> Vec<String> {
         &secrets.password,
         &secrets.ssh_password,
         &secrets.ssh_passphrase,
+        &secrets.jump_ssh_password,
+        &secrets.jump_ssh_passphrase,
         &secrets.sqlcipher_key,
     ]
     .into_iter()
@@ -62,6 +64,37 @@ fn secret_redactions(secrets: &ResolvedSecrets) -> Vec<String> {
     // Longest first so a shorter secret never partially redacts a longer one.
     out.sort_by_key(|s| std::cmp::Reverse(s.len()));
     out
+}
+
+async fn open_backup_tunnel(
+    ctx: &BackupContext,
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+) -> Result<Option<ActiveTunnel>, BackupError> {
+    if cfg.ssh.is_none() && cfg.tunnel_command.is_none() {
+        return Ok(None);
+    }
+    let remote_host = cfg.host.as_deref().unwrap_or("localhost");
+    let remote_port = cfg
+        .port
+        .or_else(|| default_port(cfg.engine))
+        .unwrap_or(5432);
+    if let Some(ssh_cfg) = &cfg.ssh {
+        let msg = match &ssh_cfg.jump_host {
+            Some(j) => format!(
+                "Opening SSH tunnel via {}:{} (jump {}:{})…",
+                ssh_cfg.host, ssh_cfg.port, j.host, j.port
+            ),
+            None => format!("Opening SSH tunnel via {}:{}…", ssh_cfg.host, ssh_cfg.port),
+        };
+        ctx.progress.push_log(&msg, &[]);
+    } else if cfg.tunnel_command.is_some() {
+        ctx.progress.push_log("Starting custom tunnel command…", &[]);
+    }
+    ctx.ssh
+        .open_for_connection(cfg, secrets, remote_host, remote_port)
+        .await
+        .map_err(|e| BackupError::SshOrAuth(e.to_string()))
 }
 
 async fn load_config_and_secrets(
@@ -120,25 +153,7 @@ pub async fn run_backup(
 
     // Open SSH tunnel if configured on the connection (moved into spawn_blocking so aborting the
     // outer future never tears down the tunnel while the CLI process is still running).
-    let tunnel = if let Some(ssh_cfg) = &cfg.ssh {
-        let remote_host = cfg.host.as_deref().unwrap_or("localhost");
-        let remote_port = cfg
-            .port
-            .or_else(|| default_port(cfg.engine))
-            .unwrap_or(5432);
-        ctx.progress.push_log(
-            &format!("Opening SSH tunnel via {}:{}…", ssh_cfg.host, ssh_cfg.port),
-            &[],
-        );
-        let tunnel = ctx
-            .ssh
-            .open(ssh_cfg, &secrets, remote_host, remote_port)
-            .await
-            .map_err(|e| BackupError::SshOrAuth(e.to_string()))?;
-        Some(tunnel)
-    } else {
-        None
-    };
+    let tunnel = open_backup_tunnel(&ctx, &cfg, &secrets).await?;
     if ctx.cancel.load(Ordering::Relaxed) {
         return Err(BackupError::Cancelled);
     }
@@ -244,25 +259,7 @@ pub async fn run_restore(
         return Err(BackupError::Cancelled);
     }
 
-    let tunnel = if let Some(ssh_cfg) = &cfg.ssh {
-        let remote_host = cfg.host.as_deref().unwrap_or("localhost");
-        let remote_port = cfg
-            .port
-            .or_else(|| default_port(cfg.engine))
-            .unwrap_or(5432);
-        ctx.progress.push_log(
-            &format!("Opening SSH tunnel via {}:{}…", ssh_cfg.host, ssh_cfg.port),
-            &[],
-        );
-        let tunnel = ctx
-            .ssh
-            .open(ssh_cfg, &secrets, remote_host, remote_port)
-            .await
-            .map_err(|e| BackupError::SshOrAuth(e.to_string()))?;
-        Some(tunnel)
-    } else {
-        None
-    };
+    let tunnel = open_backup_tunnel(&ctx, &cfg, &secrets).await?;
     if ctx.cancel.load(Ordering::Relaxed) {
         return Err(BackupError::Cancelled);
     }

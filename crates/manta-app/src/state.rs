@@ -70,6 +70,7 @@ pub enum TabKind {
         routine: RoutineInfo,
     },
     CompareSync,
+    ServerDashboard,
 }
 
 impl TabKind {
@@ -84,6 +85,7 @@ impl TabKind {
             Self::ErDiagram { schema: None } => "ER Diagram".into(),
             Self::Routine { routine } => routine.name.clone(),
             Self::CompareSync => "Compare & Sync".into(),
+            Self::ServerDashboard => "Server Dashboard".into(),
         }
     }
 }
@@ -830,6 +832,18 @@ impl WorktreeState {
         self.open_tab(TabKind::CompareSync)
     }
 
+    /// Shows the Server Dashboard tab, opening one unless one is already open in this worktree.
+    pub fn open_server_dashboard(&mut self) -> TabId {
+        if let Some(id) = self.tabs.iter().find_map(|t| match &t.kind {
+            TabKind::ServerDashboard => Some(t.id),
+            _ => None,
+        }) {
+            self.activate_tab(id);
+            return id;
+        }
+        self.open_tab(TabKind::ServerDashboard)
+    }
+
     /// Converts a `NewTable` tab in place into a plain `Table` tab for `object`, keeping its
     /// exact `TabId`, group, and strip position. Returns `false` when `tab` is missing or not
     /// a `NewTable` tab.
@@ -1568,6 +1582,16 @@ mod tests {
         assert_eq!(wt.tabs[0].title, "Compare & Sync");
         assert_eq!(wt.tabs[0].kind, TabKind::CompareSync);
         assert_eq!(wt.open_compare_sync(), id);
+        assert_eq!(wt.tabs.len(), 1);
+    }
+
+    #[test]
+    fn open_server_dashboard_is_singleton_per_worktree() {
+        let mut wt = WorktreeState::default();
+        let id = wt.open_server_dashboard();
+        assert_eq!(wt.tabs[0].title, "Server Dashboard");
+        assert_eq!(wt.tabs[0].kind, TabKind::ServerDashboard);
+        assert_eq!(wt.open_server_dashboard(), id);
         assert_eq!(wt.tabs.len(), 1);
     }
 }

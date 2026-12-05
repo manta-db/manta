@@ -56,6 +56,8 @@ pub enum AppAction {
     OpenErDiagram,
     /// Opens the Compare & Sync tab for the active database.
     OpenCompareSync,
+    /// Opens the Server Dashboard & Maintenance tab for the active database.
+    OpenServerDashboard,
 }
 
 impl AppAction {

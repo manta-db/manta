@@ -2,7 +2,7 @@ use manta_app::connection_dialog::{
     FormTab, Picker, ResultTone, TabMarker, TestResult, TestState, first_error_tab, tab_marker,
     tabs_for, test_result,
 };
-use manta_app::form::{ConnectionForm, Field, FieldError, FormKind};
+use manta_app::form::{ConnectionForm, Field, FieldError, FormKind, TunnelMode};
 use manta_core::MantaError;
 use manta_core::connection::{AccessMode, EngineKind};
 use manta_drivers::manager::TestOutcome;
@@ -79,12 +79,19 @@ fn tabs_per_kind() {
 #[test]
 fn error_marker_beats_on() {
     let mut form = ConnectionForm::new(EngineKind::Postgres);
-    form.ssh_enabled = true;
+    form.tunnel_mode = TunnelMode::Ssh;
     assert_eq!(
         tab_marker(&form, &[error(Field::SshHost)], FormTab::Ssh),
         TabMarker::Error
     );
     assert_eq!(tab_marker(&form, &[], FormTab::Ssh), TabMarker::On);
+    form.tunnel_mode = TunnelMode::Command;
+    assert_eq!(tab_marker(&form, &[], FormTab::Ssh), TabMarker::On);
+    assert_eq!(
+        tab_marker(&form, &[error(Field::TunnelCommand)], FormTab::Ssh),
+        TabMarker::Error
+    );
+    assert_eq!(FormTab::Ssh.label(), "Tunnel");
     assert_eq!(tab_marker(&form, &[], FormTab::Tls), TabMarker::None);
     assert_eq!(tab_marker(&form, &[], FormTab::Safety), TabMarker::None);
     form.access_mode = AccessMode::ReadOnly;
@@ -169,6 +176,25 @@ fn agent_query_timeout_error_lives_on_the_safety_tab() {
         assert_eq!(
             first_error_tab(kind, &[error(Field::AgentQueryTimeout)]),
             Some(FormTab::Safety)
+        );
+    }
+}
+
+#[test]
+fn jump_and_command_tunnel_errors_live_on_tunnel_tab() {
+    for field in [
+        Field::JumpHost,
+        Field::JumpPort,
+        Field::JumpUsername,
+        Field::JumpKeyPath,
+        Field::TunnelCommand,
+        Field::TunnelLocalPort,
+        Field::TunnelReadyTimeout,
+    ] {
+        assert_eq!(
+            first_error_tab(FormKind::Server, &[error(field)]),
+            Some(FormTab::Ssh),
+            "{field:?}"
         );
     }
 }

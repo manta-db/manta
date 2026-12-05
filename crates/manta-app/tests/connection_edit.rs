@@ -71,6 +71,20 @@ fn host_change_is_details() {
             ..Default::default()
         }
     );
+
+    let mut cmd_cfg = old.clone();
+    cmd_cfg.tunnel_command = Some(manta_core::connection::TunnelCommandConfig {
+        command: "kubectl port-forward svc/pg {local_port}:5432".into(),
+        local_port: None,
+        ready_timeout_secs: 15,
+    });
+    assert_eq!(
+        classify_change(&old, &cmd_cfg, false),
+        ConnectionChange {
+            details: true,
+            ..Default::default()
+        }
+    );
 }
 
 #[test]

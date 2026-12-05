@@ -1,4 +1,4 @@
-use manta_app::form::{ConnectionForm, Field, SshAuth};
+use manta_app::form::{ConnectionForm, Field, SshAuth, TunnelMode};
 use manta_core::connection::{AccessMode, EngineKind, EnvTag};
 
 fn fields(form: &ConnectionForm) -> Vec<Field> {
@@ -27,7 +27,7 @@ fn form_validation() {
     assert!(pg.validate().is_empty());
 
     // SSH needs host/port/user, and a key path for key auth.
-    pg.ssh_enabled = true;
+    pg.tunnel_mode = TunnelMode::Ssh;
     pg.ssh_auth = SshAuth::PrivateKey;
     pg.ssh_port.clear();
     assert_eq!(
@@ -39,7 +39,7 @@ fn form_validation() {
             Field::SshKeyPath
         ]
     );
-    pg.ssh_enabled = false;
+    pg.tunnel_mode = TunnelMode::Off;
 
     // mTLS needs both the client certificate and its key.
     pg.tls_enabled = true;
@@ -74,7 +74,7 @@ fn form_to_config_keeps_secret_out_of_config() {
     pg.username = "app".into();
     pg.password = "pw-hunter2".into();
     pg.database = "orders".into();
-    pg.ssh_enabled = true;
+    pg.tunnel_mode = TunnelMode::Ssh;
     pg.ssh_host = "bastion".into();
     pg.ssh_username = "ops".into();
     pg.ssh_auth = SshAuth::PrivateKey;
@@ -179,7 +179,7 @@ fn form_expands_tilde_in_ssh_key_and_tls_paths() {
     let mut pg = ConnectionForm::new(EngineKind::Postgres);
     pg.name = "pg".into();
     pg.host = "db".into();
-    pg.ssh_enabled = true;
+    pg.tunnel_mode = TunnelMode::Ssh;
     pg.ssh_host = "bastion".into();
     pg.ssh_username = "ops".into();
     pg.ssh_auth = SshAuth::PrivateKey;
@@ -234,6 +234,7 @@ mod edit_mode {
             username: "jump".into(),
             private_key_path: Some(PathBuf::from("/home/u/.ssh/id")),
             secret_ref: None,
+            ..Default::default()
         });
         cfg.tls = TlsConfig {
             enabled: true,
@@ -395,4 +396,110 @@ fn form_rejects_bad_agent_query_timeout() {
         );
         assert!(form.to_config_and_secrets().is_err());
     }
+}
+
+#[test]
+fn form_ssh_agent_and_jump_host_validation_and_roundtrip() {
+    let mut pg = ConnectionForm::new(EngineKind::Postgres);
+    pg.name = "prod".into();
+    pg.host = "db.internal".into();
+    pg.tunnel_mode = TunnelMode::Ssh;
+    pg.ssh_host = "target-ssh".into();
+    pg.ssh_username = "ops".into();
+    pg.ssh_auth = SshAuth::Agent;
+    pg.ssh_password = "ignored".into();
+    pg.ssh_passphrase = "ignored".into();
+    // Agent auth does not require a key path or secrets.
+    assert!(pg.validate().is_empty());
+
+    // Jump host enabled requires jump host/port/user (and key path for key auth).
+    pg.jump_enabled = true;
+    pg.jump_port.clear();
+    pg.jump_auth = SshAuth::PrivateKey;
+    assert_eq!(
+        fields(&pg),
+        vec![
+            Field::JumpHost,
+            Field::JumpPort,
+            Field::JumpUsername,
+            Field::JumpKeyPath
+        ]
+    );
+
+    pg.jump_host = "bastion.corp".into();
+    pg.jump_port = "2222".into();
+    pg.jump_username = "jumpuser".into();
+    pg.jump_key_path = "~/.ssh/jump_key".into();
+    pg.jump_passphrase = "jump-pp".into();
+    pg.jump_password = "ignored-jump-pw".into();
+
+    let (cfg, secrets) = pg.to_config_and_secrets().expect("valid jump config");
+    assert_eq!(secrets.ssh_password, None);
+    assert_eq!(secrets.ssh_passphrase, None);
+    assert_eq!(secrets.jump_ssh_password, None);
+    assert_eq!(secrets.jump_ssh_passphrase.as_deref(), Some("jump-pp"));
+
+    let ssh = cfg.ssh.as_ref().expect("ssh");
+    assert!(ssh.use_agent);
+    assert_eq!(ssh.private_key_path, None);
+    let jump = ssh.jump_host.as_ref().expect("jump");
+    assert_eq!((jump.host.as_str(), jump.port), ("bastion.corp", 2222));
+    assert_eq!(jump.username, "jumpuser");
+    assert!(!jump.use_agent);
+    assert!(jump.private_key_path.as_ref().unwrap().ends_with(".ssh/jump_key"));
+
+    let back = ConnectionForm::from_config(&cfg);
+    assert_eq!(back.tunnel_mode, TunnelMode::Ssh);
+    assert_eq!(back.ssh_auth, SshAuth::Agent);
+    assert!(back.jump_enabled);
+    assert_eq!(back.jump_auth, SshAuth::PrivateKey);
+    assert_eq!(back.jump_host, "bastion.corp");
+    assert_eq!(back.jump_port, "2222");
+    assert_eq!(back.jump_username, "jumpuser");
+
+    let (roundtrip, _) = back
+        .to_config_and_edits(&cfg, &manta_app::form::StoredSecrets::default())
+        .expect("roundtrip");
+    assert_eq!(roundtrip, cfg);
+}
+
+#[test]
+fn form_custom_tunnel_command_validation_and_roundtrip() {
+    let mut pg = ConnectionForm::new(EngineKind::Postgres);
+    pg.name = "k8s-pg".into();
+    pg.host = "postgres.svc".into();
+    pg.tunnel_mode = TunnelMode::Command;
+    assert_eq!(fields(&pg), vec![Field::TunnelCommand]);
+
+    // Without fixed local port, command must reference {local_port} or MANTA_LOCAL_PORT.
+    pg.tunnel_command = "kubectl port-forward svc/postgres 5432:5432".into();
+    assert_eq!(fields(&pg), vec![Field::TunnelCommand]);
+
+    // Adding a fixed local port makes it valid.
+    pg.tunnel_local_port = "0".into();
+    assert_eq!(fields(&pg), vec![Field::TunnelLocalPort]);
+    pg.tunnel_local_port = "15432".into();
+    pg.tunnel_ready_timeout = "0".into();
+    assert_eq!(fields(&pg), vec![Field::TunnelReadyTimeout]);
+    pg.tunnel_ready_timeout = "20".into();
+    assert!(pg.validate().is_empty());
+
+    let (cfg, _) = pg.to_config_and_secrets().expect("valid fixed port");
+    assert_eq!(cfg.ssh, None);
+    let cmd = cfg.tunnel_command.as_ref().expect("tunnel_command");
+    assert_eq!(cmd.local_port, Some(15432));
+    assert_eq!(cmd.ready_timeout_secs, 20);
+
+    // Ephemeral port works with {local_port}.
+    pg.tunnel_local_port.clear();
+    pg.tunnel_command = "kubectl port-forward svc/postgres {local_port}:5432".into();
+    let (cfg, _) = pg.to_config_and_secrets().expect("valid ephemeral port");
+    let back = ConnectionForm::from_config(&cfg);
+    assert_eq!(back.tunnel_mode, TunnelMode::Command);
+    assert_eq!(back.tunnel_local_port, "");
+    assert_eq!(back.tunnel_ready_timeout, "20");
+    let (roundtrip, _) = back
+        .to_config_and_edits(&cfg, &manta_app::form::StoredSecrets::default())
+        .expect("roundtrip");
+    assert_eq!(roundtrip, cfg);
 }

@@ -360,6 +360,7 @@ pub fn parse_bytes_with_credentials(
                         username: ssh_user,
                         private_key_path: ssh_key,
                         secret_ref: None,
+                        ..Default::default()
                     });
                 }
             }

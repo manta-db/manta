@@ -1,9 +1,10 @@
-//! SSH local-port-forward tunnel built on `russh`.
+//! SSH local-port-forward tunnels (built on `russh`, with password, private key,
+//! SSH agent, and single-hop jump host support) and custom local tunnel commands.
 //!
-//! Host-key verification is mandatory: a server key is accepted only when it
-//! matches an entry in one of the configured known_hosts files (read-only,
-//! e.g. `~/.ssh/known_hosts`) or in Manta's own trust store. Unknown and
-//! mismatching keys surface as typed errors carrying the SHA256 fingerprint so
+//! Host-key verification is mandatory for every SSH hop: a server key is accepted
+//! only when it matches an entry in one of the configured known_hosts files
+//! (read-only, e.g. `~/.ssh/known_hosts`) or in Manta's own trust store. Unknown
+//! and mismatching keys surface as typed errors carrying the SHA256 fingerprint so
 //! the UI can ask the user to trust the host via
 //! [`SshTunnelManager::trust_host_key`]. Manta never writes to `~/.ssh`.
 //!
@@ -14,27 +15,38 @@
 //! an accept).
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use manta_core::connection::{ResolvedSecrets, SshConfig};
+use manta_core::connection::{
+    ConnectionConfig, ResolvedSecrets, SshAuthMethod, SshConfig, TunnelCommandConfig,
+};
 use manta_core::error::{MantaError, Result};
 use russh::Disconnect;
 use russh::client::{self, Handle, Handler};
+use russh::keys::agent::AgentIdentity;
+use russh::keys::agent::client::{AgentClient, AgentStream};
 use russh::keys::known_hosts::{known_host_keys_path, learn_known_hosts_path};
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const COMMAND_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
+const MAX_STDERR_BYTES: usize = 4096;
 
-/// Opens SSH tunnels, verifying server host keys against known_hosts files
-/// and a Manta-owned trust store.
+/// Opens SSH tunnels (direct or via a jump host) and custom tunnel commands,
+/// verifying SSH server host keys against known_hosts files and a Manta-owned trust store.
 #[derive(Debug, Clone)]
 pub struct SshTunnelManager {
     known_hosts_files: Vec<PathBuf>,
     trust_store: PathBuf,
+    agent_socket: Option<PathBuf>,
 }
 
 impl SshTunnelManager {
@@ -44,7 +56,14 @@ impl SshTunnelManager {
         Self {
             known_hosts_files,
             trust_store,
+            agent_socket: None,
         }
+    }
+
+    /// Overrides the SSH agent Unix socket path instead of reading `SSH_AUTH_SOCK`.
+    pub fn with_agent_socket(mut self, path: impl Into<PathBuf>) -> Self {
+        self.agent_socket = Some(path.into());
+        self
     }
 
     /// Reads `~/.ssh/known_hosts` (when present) and trusts into `<data_dir>/known_hosts`.
@@ -68,8 +87,32 @@ impl SshTunnelManager {
             .map_err(|e| MantaError::Connection(format!("cannot record SSH host key: {e}")))
     }
 
-    /// Connects, verifies the host key, authenticates and starts a loopback
-    /// listener forwarding to `remote_host:remote_port` through the server.
+    /// Opens whichever tunnel `cfg` configures (`ssh` or `tunnel_command`), or `None` for a
+    /// direct connection. Rejects configs that specify both at once.
+    pub async fn open_for_connection(
+        &self,
+        cfg: &ConnectionConfig,
+        secrets: &ResolvedSecrets,
+        remote_host: &str,
+        remote_port: u16,
+    ) -> Result<Option<ActiveTunnel>> {
+        match (&cfg.ssh, &cfg.tunnel_command) {
+            (Some(_), Some(_)) => Err(MantaError::Connection(
+                "connection cannot enable both an SSH tunnel and a custom tunnel command".into(),
+            )),
+            (Some(ssh_cfg), None) => self
+                .open(ssh_cfg, secrets, remote_host, remote_port)
+                .await
+                .map(|t| Some(ActiveTunnel::Ssh(t))),
+            (None, Some(cmd_cfg)) => open_command_tunnel(cmd_cfg, remote_host, remote_port)
+                .await
+                .map(|t| Some(ActiveTunnel::Command(t))),
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// Connects, verifies the host key (on both hops when a jump host is configured),
+    /// authenticates and starts a loopback listener forwarding to `remote_host:remote_port`.
     pub async fn open(
         &self,
         cfg: &SshConfig,
@@ -79,41 +122,120 @@ impl SshTunnelManager {
     ) -> Result<SshTunnel> {
         let mut files = self.known_hosts_files.clone();
         files.push(self.trust_store.clone());
-        let (alive, session_closed) = oneshot::channel();
-        let handler = HostKeyVerifier {
-            host: cfg.host.clone(),
-            port: cfg.port,
-            files,
-            _alive: alive,
+
+        let (mut session, session_closed, jump_state) = if let Some(jump) = &cfg.jump_host {
+            let (mut jump_session, jump_closed) =
+                connect_direct(&jump.host, jump.port, files.clone()).await?;
+            let jump_hop = HopAuth {
+                username: &jump.username,
+                method: jump.auth_method(),
+                private_key_path: jump.private_key_path.as_deref(),
+                password: secrets.jump_ssh_password.as_deref(),
+                passphrase: secrets.jump_ssh_passphrase.as_deref(),
+                agent_socket: self.agent_socket.as_deref(),
+            };
+            if let Err(err) = authenticate_hop(&mut jump_session, &jump_hop).await {
+                let _ = jump_session
+                    .disconnect(Disconnect::ByApplication, "jump auth failed", "en")
+                    .await;
+                return Err(err);
+            }
+
+            let channel = match tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                jump_session.channel_open_direct_tcpip(&cfg.host, cfg.port.into(), "127.0.0.1", 0),
+            )
+            .await
+            {
+                Ok(Ok(ch)) => ch,
+                Ok(Err(e)) => {
+                    let _ = jump_session
+                        .disconnect(Disconnect::ByApplication, "jump forward failed", "en")
+                        .await;
+                    return Err(MantaError::Connection(format!(
+                        "SSH jump host {}:{} could not reach {}:{}: {e}",
+                        jump.host, jump.port, cfg.host, cfg.port
+                    )));
+                }
+                Err(_) => {
+                    let _ = jump_session
+                        .disconnect(Disconnect::ByApplication, "jump forward timed out", "en")
+                        .await;
+                    return Err(MantaError::Connection(format!(
+                        "SSH jump channel to {}:{} timed out",
+                        cfg.host, cfg.port
+                    )));
+                }
+            };
+
+            let (alive, target_closed) = oneshot::channel();
+            let target_handler = HostKeyVerifier {
+                host: cfg.host.clone(),
+                port: cfg.port,
+                files,
+                _alive: alive,
+            };
+            let target_session = match tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                client::connect_stream(ssh_client_config(), channel.into_stream(), target_handler),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    let _ = jump_session
+                        .disconnect(Disconnect::ByApplication, "target connect failed", "en")
+                        .await;
+                    return Err(e.into_manta_hop(&cfg.host, cfg.port));
+                }
+                Err(_) => {
+                    let _ = jump_session
+                        .disconnect(Disconnect::ByApplication, "target connect timed out", "en")
+                        .await;
+                    return Err(MantaError::Connection(format!(
+                        "SSH connect to {}:{} via jump host timed out",
+                        cfg.host, cfg.port
+                    )));
+                }
+            };
+            (
+                target_session,
+                target_closed,
+                Some((Arc::new(jump_session), jump_closed)),
+            )
+        } else {
+            let (session, session_closed) = connect_direct(&cfg.host, cfg.port, files).await?;
+            (session, session_closed, None)
         };
-        let config = Arc::new(client::Config {
-            nodelay: true,
-            keepalive_interval: Some(Duration::from_secs(30)),
-            ..Default::default()
-        });
 
-        let mut session = tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            client::connect(config, (cfg.host.as_str(), cfg.port), handler),
-        )
-        .await
-        .map_err(|_| {
-            MantaError::Connection(format!(
-                "SSH connect to {}:{} timed out",
-                cfg.host, cfg.port
-            ))
-        })?
-        .map_err(|e| e.into_manta(cfg))?;
+        let target_hop = HopAuth {
+            username: &cfg.username,
+            method: cfg.auth_method(),
+            private_key_path: cfg.private_key_path.as_deref(),
+            password: secrets.ssh_password.as_deref(),
+            passphrase: secrets.ssh_passphrase.as_deref(),
+            agent_socket: self.agent_socket.as_deref(),
+        };
+        if let Err(err) = authenticate_hop(&mut session, &target_hop).await {
+            let _ = session
+                .disconnect(Disconnect::ByApplication, "auth failed", "en")
+                .await;
+            if let Some((jump_handle, _)) = jump_state {
+                let _ = jump_handle
+                    .disconnect(Disconnect::ByApplication, "target auth failed", "en")
+                    .await;
+            }
+            return Err(err);
+        }
 
-        authenticate(&mut session, cfg, secrets).await?;
-
-        // Bind only after the host key and credentials were accepted.
+        // Bind only after host keys and credentials were accepted.
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let local_port = listener.local_addr()?.port();
         let (shutdown, stop) = oneshot::channel();
         tokio::spawn(accept_loop(
             listener,
             Arc::new(session),
+            jump_state,
             remote_host.to_string(),
             remote_port,
             stop,
@@ -126,8 +248,25 @@ impl SshTunnelManager {
     }
 }
 
-/// A live tunnel. Dropping it stops the accept loop, closes the listener,
-/// aborts in-flight forwards and disconnects the SSH session.
+/// A live database tunnel, either SSH or a spawned local tunnel command.
+#[derive(Debug)]
+pub enum ActiveTunnel {
+    Ssh(SshTunnel),
+    Command(CommandTunnel),
+}
+
+impl ActiveTunnel {
+    /// Loopback port that forwards to the remote database through the tunnel.
+    pub fn local_port(&self) -> u16 {
+        match self {
+            Self::Ssh(t) => t.local_port(),
+            Self::Command(t) => t.local_port(),
+        }
+    }
+}
+
+/// A live SSH tunnel. Dropping it stops the accept loop, closes the listener,
+/// aborts in-flight forwards and disconnects the SSH session(s).
 #[derive(Debug)]
 pub struct SshTunnel {
     local_port: u16,
@@ -141,51 +280,433 @@ impl SshTunnel {
     }
 }
 
-async fn authenticate(
-    session: &mut Handle<HostKeyVerifier>,
-    cfg: &SshConfig,
-    secrets: &ResolvedSecrets,
-) -> Result<()> {
-    let result = if let Some(path) = &cfg.private_key_path {
-        let key =
-            russh::keys::load_secret_key(path, secrets.ssh_passphrase.as_deref()).map_err(|e| {
-                MantaError::Auth(format!("cannot load SSH key {}: {e}", path.display()))
-            })?;
-        let hash = session
-            .best_supported_rsa_hash()
-            .await
-            .map_err(|e| MantaError::Connection(format!("SSH negotiation failed: {e}")))?
-            .flatten();
-        session
-            .authenticate_publickey(
-                cfg.username.clone(),
-                PrivateKeyWithHashAlg::new(Arc::new(key), hash),
-            )
-            .await
-    } else if let Some(pw) = &secrets.ssh_password {
-        session
-            .authenticate_password(cfg.username.clone(), pw.clone())
-            .await
-    } else {
-        return Err(MantaError::Auth(
-            "no SSH password or private key configured".into(),
+/// A live local command tunnel (e.g. `kubectl port-forward`, `cloud-sql-proxy`).
+/// Dropping it terminates the spawned process (and its process group on Unix).
+#[derive(Debug)]
+pub struct CommandTunnel {
+    local_port: u16,
+    child: Option<Child>,
+    pid: Option<u32>,
+}
+
+impl CommandTunnel {
+    /// Loopback port opened by the command.
+    pub fn local_port(&self) -> u16 {
+        self.local_port
+    }
+}
+
+impl Drop for CommandTunnel {
+    fn drop(&mut self) {
+        terminate_child(self.pid, &mut self.child);
+    }
+}
+
+fn terminate_child(pid: Option<u32>, child: &mut Option<Child>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid
+        && let Ok(pgid) = libc::pid_t::try_from(pid)
+        && pgid > 0
+    {
+        // Kill the entire process group created via `process_group(0)` so children spawned by
+        // `sh -c` (e.g. `kubectl`, `cloud-sql-proxy`) never leak as orphans.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+
+    if let Some(child) = child.as_mut() {
+        let _ = child.start_kill();
+        let _ = child.try_wait();
+    }
+}
+
+/// Renders `{local_port}`, `{remote_host}`, and `{remote_port}` placeholders in a custom tunnel
+/// command template.
+pub fn render_tunnel_command(
+    template: &str,
+    local_port: u16,
+    remote_host: &str,
+    remote_port: u16,
+) -> String {
+    template
+        .replace("{local_port}", &local_port.to_string())
+        .replace("{remote_host}", remote_host)
+        .replace("{remote_port}", &remote_port.to_string())
+}
+
+/// Spawns a custom local tunnel command and waits until `127.0.0.1:<local_port>` accepts TCP
+/// connections, or fails early with captured stderr if the process exits or times out.
+pub async fn open_command_tunnel(
+    cmd_cfg: &TunnelCommandConfig,
+    remote_host: &str,
+    remote_port: u16,
+) -> Result<CommandTunnel> {
+    let template = cmd_cfg.command.trim();
+    if template.is_empty() {
+        return Err(MantaError::Connection(
+            "custom tunnel command is empty".into(),
         ));
     }
-    .map_err(|e| MantaError::Connection(format!("SSH authentication failed: {e}")))?;
 
-    if result.success() {
-        Ok(())
+    let local_port = match cmd_cfg.local_port {
+        Some(0) => {
+            return Err(MantaError::Connection(
+                "custom tunnel local port must be 1-65535".into(),
+            ));
+        }
+        Some(p) => p,
+        None => {
+            if !template.contains("{local_port}") && !template.contains("MANTA_LOCAL_PORT") {
+                return Err(MantaError::Connection(
+                    "custom tunnel command must set a fixed local port or use {local_port} / MANTA_LOCAL_PORT"
+                        .into(),
+                ));
+            }
+            let probe = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+            probe.local_addr()?.port()
+        }
+    };
+
+    let rendered = render_tunnel_command(template, local_port, remote_host, remote_port);
+
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut c = Command::new("sh");
+        c.args(["-c", &rendered]);
+        c.process_group(0);
+        c
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", &rendered]);
+        c
+    };
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env("MANTA_LOCAL_PORT", local_port.to_string())
+        .env("MANTA_REMOTE_HOST", remote_host)
+        .env("MANTA_REMOTE_PORT", remote_port.to_string());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| MantaError::Connection(format!("cannot start tunnel command: {e}")))?;
+    let pid = child.id();
+
+    // Drain stderr continuously in the background so long-running tools (e.g. `kubectl
+    // port-forward`) never stall on a full pipe buffer while we still retain startup diagnostics.
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stderr_done = if let Some(mut stderr) = child.stderr.take() {
+        let buf = stderr_buf.clone();
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let mut chunk = [0u8; 1024];
+            loop {
+                match stderr.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+                        let rem = MAX_STDERR_BYTES.saturating_sub(guard.len());
+                        if rem > 0 {
+                            guard.extend_from_slice(&chunk[..n.min(rem)]);
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(());
+        });
+        Some(rx)
     } else {
-        Err(MantaError::Auth(format!(
-            "SSH authentication rejected for user {}",
-            cfg.username
-        )))
+        None
+    };
+
+    // Guard ensures future cancellation during readiness probing still kills the process group.
+    let mut guard = CommandTunnel {
+        local_port,
+        child: Some(child),
+        pid,
+    };
+
+    let timeout_secs = cmd_cfg.ready_timeout_secs.max(1);
+    let deadline = Instant::now() + Duration::from_secs(u64::from(timeout_secs));
+    let mut stderr_done = stderr_done;
+
+    loop {
+        if let Some(status) = guard
+            .child
+            .as_mut()
+            .and_then(|c| c.try_wait().transpose())
+            .transpose()
+            .map_err(|e| MantaError::Connection(format!("tunnel command status failed: {e}")))?
+        {
+            if let Some(rx) = stderr_done.take() {
+                let _ = tokio::time::timeout(Duration::from_millis(100), rx).await;
+            }
+            let snippet = stderr_snippet(&stderr_buf);
+            let suffix = if snippet.is_empty() {
+                String::new()
+            } else {
+                format!(": {snippet}")
+            };
+            return Err(MantaError::Connection(format!(
+                "tunnel command exited ({status}){suffix}"
+            )));
+        }
+
+        if let Ok(Ok(stream)) = tokio::time::timeout(
+            COMMAND_PROBE_TIMEOUT,
+            TcpStream::connect(("127.0.0.1", local_port)),
+        )
+        .await
+        {
+            drop(stream);
+            if let Some(status) = guard
+                .child
+                .as_mut()
+                .and_then(|c| c.try_wait().transpose())
+                .transpose()
+                .map_err(|e| MantaError::Connection(format!("tunnel command status failed: {e}")))?
+            {
+                if let Some(rx) = stderr_done.take() {
+                    let _ = tokio::time::timeout(Duration::from_millis(100), rx).await;
+                }
+                let snippet = stderr_snippet(&stderr_buf);
+                let suffix = if snippet.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {snippet}")
+                };
+                return Err(MantaError::Connection(format!(
+                    "tunnel command exited ({status}){suffix}"
+                )));
+            }
+            return Ok(guard);
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            drop(guard);
+            if let Some(rx) = stderr_done.take() {
+                let _ = tokio::time::timeout(Duration::from_millis(100), rx).await;
+            }
+            let snippet = stderr_snippet(&stderr_buf);
+            let suffix = if snippet.is_empty() {
+                String::new()
+            } else {
+                format!(": {snippet}")
+            };
+            return Err(MantaError::Connection(format!(
+                "tunnel command did not open 127.0.0.1:{local_port} within {timeout_secs}s{suffix}"
+            )));
+        }
+
+        tokio::time::sleep(COMMAND_POLL_INTERVAL.min(deadline - now)).await;
     }
+}
+
+fn stderr_snippet(buf: &Mutex<Vec<u8>>) -> String {
+    let raw = buf.lock().unwrap_or_else(|e| e.into_inner());
+    String::from_utf8_lossy(&raw).trim().to_string()
+}
+
+// ------------------------------------------------------------ SSH connect & auth
+
+fn ssh_client_config() -> Arc<client::Config> {
+    Arc::new(client::Config {
+        nodelay: true,
+        keepalive_interval: Some(Duration::from_secs(30)),
+        ..Default::default()
+    })
+}
+
+async fn connect_direct(
+    host: &str,
+    port: u16,
+    files: Vec<PathBuf>,
+) -> Result<(Handle<HostKeyVerifier>, oneshot::Receiver<()>)> {
+    let (alive, session_closed) = oneshot::channel();
+    let handler = HostKeyVerifier {
+        host: host.to_string(),
+        port,
+        files,
+        _alive: alive,
+    };
+    let session = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        client::connect(ssh_client_config(), (host, port), handler),
+    )
+    .await
+    .map_err(|_| MantaError::Connection(format!("SSH connect to {host}:{port} timed out")))?
+    .map_err(|e| e.into_manta_hop(host, port))?;
+    Ok((session, session_closed))
+}
+
+struct HopAuth<'a> {
+    username: &'a str,
+    method: SshAuthMethod,
+    private_key_path: Option<&'a Path>,
+    password: Option<&'a str>,
+    passphrase: Option<&'a str>,
+    agent_socket: Option<&'a Path>,
+}
+
+async fn authenticate_hop(session: &mut Handle<HostKeyVerifier>, hop: &HopAuth<'_>) -> Result<()> {
+    match hop.method {
+        SshAuthMethod::Agent => {
+            authenticate_with_agent(session, hop.username, hop.agent_socket).await
+        }
+        SshAuthMethod::PrivateKey => {
+            let Some(path) = hop.private_key_path else {
+                return Err(MantaError::Auth(
+                    "no SSH private key path configured".into(),
+                ));
+            };
+            let key = russh::keys::load_secret_key(path, hop.passphrase).map_err(|e| {
+                MantaError::Auth(format!("cannot load SSH key {}: {e}", path.display()))
+            })?;
+            let hash = session
+                .best_supported_rsa_hash()
+                .await
+                .map_err(|e| MantaError::Connection(format!("SSH negotiation failed: {e}")))?
+                .flatten();
+            let result = session
+                .authenticate_publickey(
+                    hop.username.to_string(),
+                    PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+                )
+                .await
+                .map_err(|e| MantaError::Connection(format!("SSH authentication failed: {e}")))?;
+            if result.success() {
+                Ok(())
+            } else {
+                Err(MantaError::Auth(format!(
+                    "SSH authentication rejected for user {}",
+                    hop.username
+                )))
+            }
+        }
+        SshAuthMethod::Password => {
+            let Some(pw) = hop.password else {
+                return Err(MantaError::Auth(
+                    "no SSH password or private key configured".into(),
+                ));
+            };
+            let result = session
+                .authenticate_password(hop.username.to_string(), pw.to_string())
+                .await
+                .map_err(|e| MantaError::Connection(format!("SSH authentication failed: {e}")))?;
+            if result.success() {
+                Ok(())
+            } else {
+                Err(MantaError::Auth(format!(
+                    "SSH authentication rejected for user {}",
+                    hop.username
+                )))
+            }
+        }
+    }
+}
+
+async fn authenticate_with_agent(
+    session: &mut Handle<HostKeyVerifier>,
+    username: &str,
+    agent_socket: Option<&Path>,
+) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let agent = match agent_socket {
+            Some(path) => AgentClient::connect_uds(path).await,
+            None => AgentClient::connect_env().await,
+        }
+        .map_err(|e| {
+            MantaError::Auth(format!(
+                "cannot connect to SSH agent (is SSH_AUTH_SOCK set and ssh-agent running?): {e}"
+            ))
+        })?;
+        authenticate_with_agent_client(session, username, agent).await
+    }
+    #[cfg(windows)]
+    {
+        let _ = agent_socket;
+        match AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await {
+            Ok(agent) => authenticate_with_agent_client(session, username, agent).await,
+            Err(pipe_err) => match AgentClient::connect_pageant().await {
+                Ok(agent) => authenticate_with_agent_client(session, username, agent).await,
+                Err(pageant_err) => Err(MantaError::Auth(format!(
+                    "cannot connect to SSH agent (OpenSSH pipe: {pipe_err}; Pageant: {pageant_err})"
+                ))),
+            },
+        }
+    }
+}
+
+async fn authenticate_with_agent_client<S>(
+    session: &mut Handle<HostKeyVerifier>,
+    username: &str,
+    mut agent: AgentClient<S>,
+) -> Result<()>
+where
+    S: AgentStream + Send + Unpin,
+{
+    let identities = agent
+        .request_identities()
+        .await
+        .map_err(|e| MantaError::Auth(format!("SSH agent failed to list identities: {e}")))?;
+    if identities.is_empty() {
+        return Err(MantaError::Auth(
+            "SSH agent has no loaded identities (run ssh-add)".into(),
+        ));
+    }
+
+    let rsa_hash = session
+        .best_supported_rsa_hash()
+        .await
+        .map_err(|e| MantaError::Connection(format!("SSH negotiation failed: {e}")))?
+        .flatten();
+
+    let mut tried = 0usize;
+    let mut last_err: Option<String> = None;
+    for identity in identities {
+        let AgentIdentity::PublicKey { key, .. } = identity else {
+            continue;
+        };
+        tried += 1;
+        let hash = if key.algorithm().is_rsa() {
+            rsa_hash
+        } else {
+            None
+        };
+        match session
+            .authenticate_publickey_with(username, key, hash, &mut agent)
+            .await
+        {
+            Ok(res) if res.success() => return Ok(()),
+            Ok(_) => {}
+            Err(e) => last_err = Some(e.to_string()),
+        }
+    }
+
+    if tried == 0 {
+        return Err(MantaError::Auth(
+            "SSH agent has no supported public keys".into(),
+        ));
+    }
+    let detail = last_err.map(|e| format!(" ({e})")).unwrap_or_default();
+    Err(MantaError::Auth(format!(
+        "SSH agent authentication rejected for user {username} after trying {tried} key(s){detail}"
+    )))
 }
 
 async fn accept_loop(
     listener: TcpListener,
     session: Arc<Handle<HostKeyVerifier>>,
+    mut jump: Option<(Arc<Handle<HostKeyVerifier>>, oneshot::Receiver<()>)>,
     remote_host: String,
     remote_port: u16,
     mut stop: oneshot::Receiver<()>,
@@ -196,9 +717,15 @@ async fn accept_loop(
     loop {
         tokio::select! {
             _ = &mut stop => break,
-            // A dead SSH session closes the listener, so new connects fail fast instead of
-            // being accepted into a tunnel that can never forward them.
+            // A dead target or jump SSH session closes the listener, so new connects fail fast
+            // instead of being accepted into a tunnel that can never forward them.
             _ = &mut session_closed => break,
+            _ = async {
+                match &mut jump {
+                    Some((_, rx)) => { let _ = rx.await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => break,
             Some(_) = forwards.join_next(), if !forwards.is_empty() => {}
             accepted = listener.accept() => {
                 let Ok((stream, peer)) = accepted else { break };
@@ -215,6 +742,11 @@ async fn accept_loop(
     let _ = session
         .disconnect(Disconnect::ByApplication, "tunnel closed", "en")
         .await;
+    if let Some((jump_session, _)) = jump {
+        let _ = jump_session
+            .disconnect(Disconnect::ByApplication, "tunnel closed", "en")
+            .await;
+    }
 }
 
 async fn forward(
@@ -276,8 +808,8 @@ impl From<russh::Error> for HandlerError {
 }
 
 impl HandlerError {
-    fn into_manta(self, cfg: &SshConfig) -> MantaError {
-        let (host, port) = (cfg.host.clone(), cfg.port);
+    fn into_manta_hop(self, host: &str, port: u16) -> MantaError {
+        let host = host.to_string();
         match self {
             Self::Unknown {
                 fingerprint,

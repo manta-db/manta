@@ -725,6 +725,8 @@ mod secret_edit {
             username: "u".into(),
             private_key_path: Some(PathBuf::from("/k")),
             secret_ref: None,
+            use_agent: false,
+            jump_host: None,
         });
         cfg
     }
@@ -850,6 +852,8 @@ mod secret_edit {
             sqlcipher_key: Some("k".into()),
             ssh_password: Some("b".into()),
             ssh_passphrase: Some("c".into()),
+            jump_ssh_password: Some("j1".into()),
+            jump_ssh_passphrase: Some("j2".into()),
             tls_client_key_pem: Some("d".into()),
         };
         let got = applicable_secrets(&cfg, all);
@@ -874,6 +878,47 @@ mod secret_edit {
             }
         );
         assert!(!s.contains("hunter2"));
+    }
+
+    #[test]
+    fn jump_and_agent_applicable_secrets_cleanup() {
+        use manta_core::connection::SshJumpConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        let mut cfg = pg_key_auth();
+        cfg.ssh.as_mut().unwrap().jump_host = Some(SshJumpConfig {
+            host: "hop1".into(),
+            port: 22,
+            username: "bastion".into(),
+            private_key_path: None,
+            use_agent: false,
+        });
+        let saved = store
+            .save(
+                cfg,
+                ResolvedSecrets {
+                    password: Some("dbpw".into()),
+                    ssh_passphrase: Some("pp".into()),
+                    jump_ssh_password: Some("jpw".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let got = store.resolve_secrets(&saved.id).unwrap();
+        assert_eq!(got.jump_ssh_password.as_deref(), Some("jpw"));
+
+        // Switch both hops to SSH agent: target passphrase and jump password are dropped.
+        let mut agent_cfg = saved.clone();
+        let ssh = agent_cfg.ssh.as_mut().unwrap();
+        ssh.use_agent = true;
+        ssh.private_key_path = None;
+        ssh.jump_host.as_mut().unwrap().use_agent = true;
+        store.update(agent_cfg, SecretEdits::default()).unwrap();
+        let got = store.resolve_secrets(&saved.id).unwrap();
+        assert_eq!(got.password.as_deref(), Some("dbpw"));
+        assert_eq!(got.ssh_passphrase, None);
+        assert_eq!(got.jump_ssh_password, None);
     }
 }
 

@@ -7,8 +7,9 @@
 use std::path::PathBuf;
 
 use manta_core::connection::{
-    AccessMode, ConnectionConfig, DEFAULT_AGENT_QUERY_TIMEOUT_SECS, EngineKind, EnvTag,
-    ResolvedSecrets, SshConfig, TlsConfig, normalize_group, parse_tags_csv,
+    AccessMode, ConnectionConfig, DEFAULT_AGENT_QUERY_TIMEOUT_SECS,
+    DEFAULT_TUNNEL_READY_TIMEOUT_SECS, EngineKind, EnvTag, ResolvedSecrets, SshAuthMethod,
+    SshConfig, SshJumpConfig, TlsConfig, TunnelCommandConfig, normalize_group, parse_tags_csv,
 };
 use manta_drivers::store::{SecretEdit, SecretEdits};
 
@@ -145,12 +146,32 @@ pub fn engine_label(engine: EngineKind) -> &'static str {
     }
 }
 
+/// Tunnel transport selected on a server connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TunnelMode {
+    #[default]
+    Off,
+    Ssh,
+    Command,
+}
+
 /// SSH tunnel authentication method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SshAuth {
     #[default]
     Password,
     PrivateKey,
+    Agent,
+}
+
+impl From<SshAuthMethod> for SshAuth {
+    fn from(m: SshAuthMethod) -> Self {
+        match m {
+            SshAuthMethod::Password => Self::Password,
+            SshAuthMethod::PrivateKey => Self::PrivateKey,
+            SshAuthMethod::Agent => Self::Agent,
+        }
+    }
 }
 
 /// A form field that can carry a validation error.
@@ -164,6 +185,13 @@ pub enum Field {
     SshPort,
     SshUsername,
     SshKeyPath,
+    JumpHost,
+    JumpPort,
+    JumpUsername,
+    JumpKeyPath,
+    TunnelCommand,
+    TunnelLocalPort,
+    TunnelReadyTimeout,
     TlsClientCert,
     TlsClientKey,
     AgentQueryTimeout,
@@ -193,6 +221,8 @@ pub struct StoredSecrets {
     pub sqlcipher_key: bool,
     pub ssh_password: bool,
     pub ssh_passphrase: bool,
+    pub jump_ssh_password: bool,
+    pub jump_ssh_passphrase: bool,
     pub tls_client_key: bool,
 }
 
@@ -212,7 +242,7 @@ pub struct ConnectionForm {
     pub database: String,
     pub file_path: String,
     pub sqlcipher_key: String,
-    pub ssh_enabled: bool,
+    pub tunnel_mode: TunnelMode,
     pub ssh_host: String,
     pub ssh_port: String,
     pub ssh_username: String,
@@ -220,6 +250,17 @@ pub struct ConnectionForm {
     pub ssh_password: String,
     pub ssh_key_path: String,
     pub ssh_passphrase: String,
+    pub jump_enabled: bool,
+    pub jump_host: String,
+    pub jump_port: String,
+    pub jump_username: String,
+    pub jump_auth: SshAuth,
+    pub jump_password: String,
+    pub jump_key_path: String,
+    pub jump_passphrase: String,
+    pub tunnel_command: String,
+    pub tunnel_local_port: String,
+    pub tunnel_ready_timeout: String,
     pub tls_enabled: bool,
     pub tls_ca_cert_path: String,
     pub tls_client_cert_path: String,
@@ -265,6 +306,10 @@ fn agent_query_timeout(s: &str) -> Option<u32> {
     s.trim().parse::<u32>().ok()
 }
 
+fn tunnel_ready_timeout(s: &str) -> Option<u32> {
+    s.trim().parse::<u32>().ok().filter(|v| *v >= 1)
+}
+
 fn port(s: &str) -> Option<u16> {
     s.trim().parse::<u16>().ok().filter(|p| *p != 0)
 }
@@ -286,7 +331,7 @@ impl ConnectionForm {
             database: String::new(),
             file_path: String::new(),
             sqlcipher_key: String::new(),
-            ssh_enabled: false,
+            tunnel_mode: TunnelMode::Off,
             ssh_host: String::new(),
             ssh_port: DEFAULT_SSH_PORT.into(),
             ssh_username: String::new(),
@@ -294,6 +339,17 @@ impl ConnectionForm {
             ssh_password: String::new(),
             ssh_key_path: String::new(),
             ssh_passphrase: String::new(),
+            jump_enabled: false,
+            jump_host: String::new(),
+            jump_port: DEFAULT_SSH_PORT.into(),
+            jump_username: String::new(),
+            jump_auth: SshAuth::Password,
+            jump_password: String::new(),
+            jump_key_path: String::new(),
+            jump_passphrase: String::new(),
+            tunnel_command: String::new(),
+            tunnel_local_port: String::new(),
+            tunnel_ready_timeout: DEFAULT_TUNNEL_READY_TIMEOUT_SECS.to_string(),
             tls_enabled: false,
             tls_ca_cert_path: String::new(),
             tls_client_cert_path: String::new(),
@@ -365,24 +421,92 @@ impl ConnectionForm {
         if port(&self.port).is_none() {
             errors.push(FieldError::new(Field::Port, "Port must be 1-65535"));
         }
-        if self.ssh_enabled {
-            if trimmed(&self.ssh_host).is_none() {
-                errors.push(FieldError::new(Field::SshHost, "SSH host is required"));
+        match self.tunnel_mode {
+            TunnelMode::Off => {}
+            TunnelMode::Ssh => {
+                if trimmed(&self.ssh_host).is_none() {
+                    errors.push(FieldError::new(Field::SshHost, "SSH host is required"));
+                }
+                if port(&self.ssh_port).is_none() {
+                    errors.push(FieldError::new(Field::SshPort, "SSH port must be 1-65535"));
+                }
+                if trimmed(&self.ssh_username).is_none() {
+                    errors.push(FieldError::new(
+                        Field::SshUsername,
+                        "SSH username is required",
+                    ));
+                }
+                if self.ssh_auth == SshAuth::PrivateKey && trimmed(&self.ssh_key_path).is_none() {
+                    errors.push(FieldError::new(
+                        Field::SshKeyPath,
+                        "Private key path is required",
+                    ));
+                }
+                if self.jump_enabled {
+                    if trimmed(&self.jump_host).is_none() {
+                        errors.push(FieldError::new(
+                            Field::JumpHost,
+                            "Jump host is required",
+                        ));
+                    }
+                    if port(&self.jump_port).is_none() {
+                        errors.push(FieldError::new(
+                            Field::JumpPort,
+                            "Jump port must be 1-65535",
+                        ));
+                    }
+                    if trimmed(&self.jump_username).is_none() {
+                        errors.push(FieldError::new(
+                            Field::JumpUsername,
+                            "Jump username is required",
+                        ));
+                    }
+                    if self.jump_auth == SshAuth::PrivateKey
+                        && trimmed(&self.jump_key_path).is_none()
+                    {
+                        errors.push(FieldError::new(
+                            Field::JumpKeyPath,
+                            "Jump private key path is required",
+                        ));
+                    }
+                }
             }
-            if port(&self.ssh_port).is_none() {
-                errors.push(FieldError::new(Field::SshPort, "SSH port must be 1-65535"));
-            }
-            if trimmed(&self.ssh_username).is_none() {
-                errors.push(FieldError::new(
-                    Field::SshUsername,
-                    "SSH username is required",
-                ));
-            }
-            if self.ssh_auth == SshAuth::PrivateKey && trimmed(&self.ssh_key_path).is_none() {
-                errors.push(FieldError::new(
-                    Field::SshKeyPath,
-                    "Private key path is required",
-                ));
+            TunnelMode::Command => {
+                let cmd = trimmed(&self.tunnel_command);
+                if cmd.is_none() {
+                    errors.push(FieldError::new(
+                        Field::TunnelCommand,
+                        "Tunnel command is required",
+                    ));
+                }
+                let local_port_str = self.tunnel_local_port.trim();
+                let has_fixed_port = if local_port_str.is_empty() {
+                    false
+                } else if port(local_port_str).is_none() {
+                    errors.push(FieldError::new(
+                        Field::TunnelLocalPort,
+                        "Local port must be 1-65535",
+                    ));
+                    true
+                } else {
+                    true
+                };
+                if let Some(cmd) = cmd
+                    && !has_fixed_port
+                    && !cmd.contains("{local_port}")
+                    && !cmd.contains("MANTA_LOCAL_PORT")
+                {
+                    errors.push(FieldError::new(
+                        Field::TunnelCommand,
+                        "Include {local_port} in the command or set a fixed local port",
+                    ));
+                }
+                if tunnel_ready_timeout(&self.tunnel_ready_timeout).is_none() {
+                    errors.push(FieldError::new(
+                        Field::TunnelReadyTimeout,
+                        "Ready timeout must be at least 1 second",
+                    ));
+                }
             }
         }
         if self.tls_enabled {
@@ -417,16 +541,25 @@ impl ConnectionForm {
         f.database = cfg.default_database.clone().unwrap_or_default();
         f.file_path = path_text(cfg.file_path.as_deref());
         if let Some(ssh) = &cfg.ssh {
-            f.ssh_enabled = true;
+            f.tunnel_mode = TunnelMode::Ssh;
             f.ssh_host = ssh.host.clone();
             f.ssh_port = ssh.port.to_string();
             f.ssh_username = ssh.username.clone();
-            f.ssh_auth = if ssh.private_key_path.is_some() {
-                SshAuth::PrivateKey
-            } else {
-                SshAuth::Password
-            };
+            f.ssh_auth = ssh.auth_method().into();
             f.ssh_key_path = path_text(ssh.private_key_path.as_deref());
+            if let Some(jump) = &ssh.jump_host {
+                f.jump_enabled = true;
+                f.jump_host = jump.host.clone();
+                f.jump_port = jump.port.to_string();
+                f.jump_username = jump.username.clone();
+                f.jump_auth = jump.auth_method().into();
+                f.jump_key_path = path_text(jump.private_key_path.as_deref());
+            }
+        } else if let Some(cmd) = &cfg.tunnel_command {
+            f.tunnel_mode = TunnelMode::Command;
+            f.tunnel_command = cmd.command.clone();
+            f.tunnel_local_port = cmd.local_port.map(|p| p.to_string()).unwrap_or_default();
+            f.tunnel_ready_timeout = cmd.ready_timeout_secs.to_string();
         }
         f.tls_enabled = cfg.tls.enabled;
         f.tls_ca_cert_path = path_text(cfg.tls.ca_cert_path.as_deref());
@@ -473,6 +606,8 @@ impl ConnectionForm {
             sqlcipher_key: edit(typed.sqlcipher_key, cleared.sqlcipher_key),
             ssh_password: edit(typed.ssh_password, cleared.ssh_password),
             ssh_passphrase: edit(typed.ssh_passphrase, cleared.ssh_passphrase),
+            jump_ssh_password: edit(typed.jump_ssh_password, cleared.jump_ssh_password),
+            jump_ssh_passphrase: edit(typed.jump_ssh_passphrase, cleared.jump_ssh_passphrase),
             tls_client_key_pem: edit(typed.tls_client_key_pem, cleared.tls_client_key),
         };
         Ok((cfg, edits))
@@ -517,19 +652,56 @@ impl ConnectionForm {
         cfg.default_database = trimmed(&self.database);
         secrets.password = secret(&self.password);
 
-        if self.ssh_enabled {
-            let key_auth = self.ssh_auth == SshAuth::PrivateKey;
-            cfg.ssh = Some(SshConfig {
-                host: trimmed(&self.ssh_host).unwrap_or_default(),
-                port: port(&self.ssh_port).unwrap_or(22),
-                username: trimmed(&self.ssh_username).unwrap_or_default(),
-                private_key_path: key_auth.then(|| user_path(&self.ssh_key_path)).flatten(),
-                secret_ref: None,
-            });
-            if key_auth {
-                secrets.ssh_passphrase = secret(&self.ssh_passphrase);
-            } else {
-                secrets.ssh_password = secret(&self.ssh_password);
+        match self.tunnel_mode {
+            TunnelMode::Off => {}
+            TunnelMode::Ssh => {
+                let jump_host = if self.jump_enabled {
+                    let jump_key_auth = self.jump_auth == SshAuth::PrivateKey;
+                    match self.jump_auth {
+                        SshAuth::PrivateKey => {
+                            secrets.jump_ssh_passphrase = secret(&self.jump_passphrase);
+                        }
+                        SshAuth::Password => {
+                            secrets.jump_ssh_password = secret(&self.jump_password);
+                        }
+                        SshAuth::Agent => {}
+                    }
+                    Some(SshJumpConfig {
+                        host: trimmed(&self.jump_host).unwrap_or_default(),
+                        port: port(&self.jump_port).unwrap_or(22),
+                        username: trimmed(&self.jump_username).unwrap_or_default(),
+                        private_key_path: jump_key_auth
+                            .then(|| user_path(&self.jump_key_path))
+                            .flatten(),
+                        use_agent: self.jump_auth == SshAuth::Agent,
+                    })
+                } else {
+                    None
+                };
+
+                let key_auth = self.ssh_auth == SshAuth::PrivateKey;
+                cfg.ssh = Some(SshConfig {
+                    host: trimmed(&self.ssh_host).unwrap_or_default(),
+                    port: port(&self.ssh_port).unwrap_or(22),
+                    username: trimmed(&self.ssh_username).unwrap_or_default(),
+                    private_key_path: key_auth.then(|| user_path(&self.ssh_key_path)).flatten(),
+                    secret_ref: None,
+                    use_agent: self.ssh_auth == SshAuth::Agent,
+                    jump_host,
+                });
+                match self.ssh_auth {
+                    SshAuth::PrivateKey => secrets.ssh_passphrase = secret(&self.ssh_passphrase),
+                    SshAuth::Password => secrets.ssh_password = secret(&self.ssh_password),
+                    SshAuth::Agent => {}
+                }
+            }
+            TunnelMode::Command => {
+                cfg.tunnel_command = Some(TunnelCommandConfig {
+                    command: trimmed(&self.tunnel_command).unwrap_or_default(),
+                    local_port: port(&self.tunnel_local_port),
+                    ready_timeout_secs: tunnel_ready_timeout(&self.tunnel_ready_timeout)
+                        .unwrap_or(DEFAULT_TUNNEL_READY_TIMEOUT_SECS),
+                });
             }
         }
 

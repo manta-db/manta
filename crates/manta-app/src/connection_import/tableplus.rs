@@ -222,6 +222,7 @@ pub fn parse_bytes(
                 username: ssh_user,
                 private_key_path: ssh_key,
                 secret_ref: None,
+                ..Default::default()
             });
         }
 

@@ -343,6 +343,7 @@ fn push_beekeeper_row(raw: RawBeekeeperRow, report: &mut ScanReport) {
             username: raw.ssh_username.unwrap_or_default(),
             private_key_path: raw.ssh_keyfile.as_deref().and_then(expand_tilde),
             secret_ref: None,
+            ..Default::default()
         });
     }
 

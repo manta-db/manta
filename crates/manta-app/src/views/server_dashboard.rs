@@ -1,0 +1,1361 @@
+//! Server Dashboard & Maintenance tab (`TabKind::ServerDashboard`):
+//! - Sessions & Metrics (PostgreSQL, MySQL, MariaDB): live session table, server summary cards,
+//!   active/search filtering, optional 5 s auto-refresh, inline Cancel/Terminate confirmation with
+//!   exact SQL preview, and full-query inspector.
+//! - Maintenance (PostgreSQL, MySQL, MariaDB, SQLite, DuckDB): engine-appropriate maintenance
+//!   commands with database/table scope, live SQL preview, Read-Only safety gates, Open in Query,
+//!   and inline output display.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use manta_app::explorer::{LoadError, Loadable};
+use manta_app::server_dashboard::{
+    DashboardSubTab, MaintenanceOp, MaintenanceScope, OpScopeKind, ServerMetrics, ServerSession,
+    SessionAction, available_ops, build_maintenance_sql, build_session_action_sql,
+    check_maintenance_access, check_session_action, default_sub_tab, filter_sessions,
+    format_duration, format_uptime, metrics_query, optional_status_query, parse_metrics,
+    parse_sessions, preview_sql, sessions_query, supports_sessions,
+};
+use manta_app::ui::chrome::empty_state;
+use manta_app::ui::components::{
+    COUNT_CHIP_ALPHA, composite, danger_button, error_state, ghost_button, pill, primary_button,
+};
+use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
+use manta_app::ui::tokens::Palette;
+use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
+use manta_core::driver::DriverProvider as _;
+use manta_drivers::manager::ConnectionManager;
+use tokio::runtime::Handle;
+
+use crate::Services;
+use crate::views::data_grid::MONO_SIZE;
+use crate::views::schema_inspector::highlighted_sql;
+
+const AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_PREVIEW_CHARS: usize = 90;
+const MAX_OUTPUT_ROWS: usize = 100;
+
+/// Events emitted by [`ServerDashboardView`] to its host pane (`Shell`).
+pub enum ServerDashboardEvent {
+    /// Opens a Query tab for this worktree prefilled with `sql`.
+    OpenInQuery(String),
+}
+
+struct MaintenanceResult {
+    sql: String,
+    elapsed_ms: u64,
+    rows: Vec<String>,
+}
+
+pub struct ServerDashboardView {
+    key: WorktreeKey,
+    engine: EngineKind,
+    access_mode: AccessMode,
+    connection_name: String,
+    manager: Arc<ConnectionManager>,
+    runtime: Handle,
+    focus: FocusHandle,
+    sub_tab: DashboardSubTab,
+
+    // Sessions & metrics state.
+    sessions: Loadable<(Vec<ServerSession>, ServerMetrics)>,
+    active_only: bool,
+    auto_refresh: bool,
+    search_input: Entity<InputState>,
+    selected_session: Option<i64>,
+    pending_action: Option<(i64, SessionAction, String)>,
+    action_busy: bool,
+    action_status: Option<(bool, String)>,
+    load_task: Task<()>,
+    action_task: Task<()>,
+    refresh_timer: Task<()>,
+
+    // Maintenance state.
+    tables: Vec<String>,
+    selected_op: Option<MaintenanceOp>,
+    scope_table: Option<String>,
+    confirm_maintenance: bool,
+    maint_busy: bool,
+    maint_output: Option<Result<MaintenanceResult, String>>,
+    maint_task: Task<()>,
+    tables_task: Task<()>,
+
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<ServerDashboardEvent> for ServerDashboardView {}
+
+impl Focusable for ServerDashboardView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl ServerDashboardView {
+    pub fn new(
+        key: WorktreeKey,
+        conn: &ConnectionConfig,
+        initial_tables: Vec<String>,
+        services: &Services,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let engine = conn.engine;
+        let access_mode = conn.access_mode;
+        let connection_name = conn.name.clone();
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter by user, db, state, host or SQL…")
+        });
+        let search_sub = cx.subscribe_in(&search_input, window, |_, _, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let sub_tab = default_sub_tab(engine);
+        let selected_op = available_ops(engine).first().copied();
+        let initial_scope_table = selected_op
+            .filter(|op| op.scope_kind(engine) == OpScopeKind::TableOnly)
+            .and_then(|_| initial_tables.first().cloned());
+        let needs_tables = initial_tables.is_empty();
+
+        let mut view = Self {
+            key,
+            engine,
+            access_mode,
+            connection_name,
+            manager: services.manager.clone(),
+            runtime: services.runtime.clone(),
+            focus: cx.focus_handle(),
+            sub_tab,
+            sessions: if supports_sessions(engine) {
+                Loadable::Loading
+            } else {
+                Loadable::Ready((Vec::new(), ServerMetrics::default()))
+            },
+            active_only: false,
+            auto_refresh: false,
+            search_input,
+            selected_session: None,
+            pending_action: None,
+            action_busy: false,
+            action_status: None,
+            load_task: Task::ready(()),
+            action_task: Task::ready(()),
+            refresh_timer: Task::ready(()),
+            tables: initial_tables,
+            selected_op,
+            scope_table: initial_scope_table,
+            confirm_maintenance: false,
+            maint_busy: false,
+            maint_output: None,
+            maint_task: Task::ready(()),
+            tables_task: Task::ready(()),
+            _subscriptions: vec![search_sub],
+        };
+        if supports_sessions(engine) {
+            view.refresh_sessions(cx);
+        }
+        if needs_tables {
+            view.load_tables(cx);
+        }
+        view
+    }
+
+    /// Updates live connection metadata (e.g., if the connection becomes Read-Only).
+    pub fn set_connection_meta(
+        &mut self,
+        name: String,
+        access_mode: AccessMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.connection_name = name;
+        self.access_mode = access_mode;
+        if access_mode == AccessMode::ReadOnly {
+            self.pending_action = None;
+            self.confirm_maintenance = false;
+        }
+        cx.notify();
+    }
+
+    /// Updates the cached table list used by the Maintenance scope picker.
+    pub fn set_tables(&mut self, tables: Vec<String>, cx: &mut Context<Self>) {
+        self.tables = tables;
+        if let Some(op) = self.selected_op
+            && op.scope_kind(self.engine) == OpScopeKind::TableOnly
+            && self.scope_table.is_none()
+        {
+            self.scope_table = self.tables.first().cloned();
+        }
+        cx.notify();
+    }
+
+    fn load_tables(&mut self, cx: &mut Context<Self>) {
+        let manager = self.manager.clone();
+        let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
+        let job = self.runtime.spawn(async move {
+            let driver = manager.driver(&conn).await?;
+            let schema = driver.get_schema(&db, None).await?;
+            let tables: Vec<String> = schema
+                .objects
+                .into_iter()
+                .filter(|o| {
+                    o.kind.eq_ignore_ascii_case("table")
+                        || o.kind.eq_ignore_ascii_case("base table")
+                })
+                .map(|o| match o.schema {
+                    Some(s) if !s.is_empty() => format!("{s}.{}", o.name),
+                    _ => o.name,
+                })
+                .collect();
+            Ok::<_, LoadError>(tables)
+        });
+        self.tables_task = cx.spawn(async move |this, cx| {
+            if let Ok(Ok(tables)) = job.await {
+                this.update(cx, |view, cx| view.set_tables(tables, cx)).ok();
+            }
+        });
+    }
+
+    /// Refreshes active sessions and summary metrics off the UI thread.
+    pub fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
+        let Some(sess_sql) = sessions_query(self.engine) else {
+            return;
+        };
+        let metrics_sql = metrics_query(self.engine);
+        let status_sql = optional_status_query(self.engine);
+        let engine = self.engine;
+        let manager = self.manager.clone();
+        let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
+        if matches!(self.sessions, Loadable::Failed(_)) {
+            self.sessions = Loadable::Loading;
+            cx.notify();
+        }
+        let job = self.runtime.spawn(async move {
+            let driver = manager.driver(&conn).await?;
+            let sess_res = driver.execute_read(&db, sess_sql, Some(200)).await?;
+            let sessions = parse_sessions(engine, &sess_res);
+            let primary = match metrics_sql {
+                Some(sql) => driver.execute_read(&db, sql, Some(1)).await.ok(),
+                None => None,
+            };
+            let status = match status_sql {
+                Some(sql) => driver.execute_read(&db, sql, Some(16)).await.ok(),
+                None => None,
+            };
+            let metrics = parse_metrics(engine, &sessions, primary.as_ref(), status.as_ref());
+            Ok::<_, LoadError>((sessions, metrics))
+        });
+        self.load_task = cx.spawn(async move |this, cx| {
+            let result = job
+                .await
+                .unwrap_or_else(|e| Err(LoadError::Other(format!("background task failed: {e}"))));
+            this.update(cx, |view, cx| {
+                if result.is_err() && view.auto_refresh {
+                    // Stop polling on error instead of hammering a failing server.
+                    view.auto_refresh = false;
+                    view.refresh_timer = Task::ready(());
+                }
+                view.sessions = result.into();
+                cx.notify();
+            })
+            .ok();
+        });
+    }
+
+    fn set_auto_refresh(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.auto_refresh = enabled;
+        if !enabled {
+            self.refresh_timer = Task::ready(());
+            cx.notify();
+            return;
+        }
+        self.refresh_sessions(cx);
+        self.refresh_timer = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(AUTO_REFRESH_INTERVAL).await;
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        if !view.auto_refresh {
+                            return false;
+                        }
+                        if view.sub_tab == DashboardSubTab::Sessions && !view.action_busy {
+                            view.refresh_sessions(cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    fn request_session_action(
+        &mut self,
+        id: i64,
+        is_self: bool,
+        action: SessionAction,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(msg) = check_session_action(self.access_mode, is_self) {
+            self.action_status = Some((false, msg.into()));
+            self.pending_action = None;
+            cx.notify();
+            return;
+        }
+        let Some(sql) = build_session_action_sql(self.engine, action, id) else {
+            return;
+        };
+        self.pending_action = Some((id, action, sql));
+        self.action_status = None;
+        cx.notify();
+    }
+
+    fn execute_pending_session_action(&mut self, cx: &mut Context<Self>) {
+        if self.action_busy {
+            return;
+        }
+        let Some((id, action, sql)) = self.pending_action.take() else {
+            return;
+        };
+        if let Err(msg) = check_session_action(self.access_mode, false) {
+            self.action_status = Some((false, msg.into()));
+            cx.notify();
+            return;
+        }
+        self.action_busy = true;
+        self.action_status = None;
+        let manager = self.manager.clone();
+        let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
+        let sql_run = sql.clone();
+        let job = self.runtime.spawn(async move {
+            let driver = manager.driver(&conn).await?;
+            driver.execute_write(&db, &sql_run).await?;
+            Ok::<_, LoadError>(())
+        });
+        self.action_task = cx.spawn(async move |this, cx| {
+            let result = job
+                .await
+                .unwrap_or_else(|e| Err(LoadError::Other(format!("background task failed: {e}"))));
+            this.update(cx, |view, cx| {
+                view.action_busy = false;
+                match result {
+                    Ok(()) => {
+                        view.action_status =
+                            Some((true, format!("{} sent for session {id}.", action.label())));
+                        view.refresh_sessions(cx);
+                    }
+                    Err(e) => {
+                        view.action_status = Some((false, e.to_string()));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        cx.notify();
+    }
+
+    fn current_maintenance_scope(&self) -> MaintenanceScope {
+        let Some(op) = self.selected_op else {
+            return MaintenanceScope::Database;
+        };
+        match op.scope_kind(self.engine) {
+            OpScopeKind::DatabaseOnly => MaintenanceScope::Database,
+            OpScopeKind::TableOnly | OpScopeKind::DatabaseOrTable => match &self.scope_table {
+                Some(t) if !t.trim().is_empty() => MaintenanceScope::Table(t.clone()),
+                _ => MaintenanceScope::Database,
+            },
+        }
+    }
+
+    fn current_maintenance_sql(&self) -> Result<String, String> {
+        let Some(op) = self.selected_op else {
+            return Err("No maintenance operations available for this engine.".into());
+        };
+        build_maintenance_sql(
+            self.engine,
+            op,
+            &self.current_maintenance_scope(),
+            &self.key.database,
+        )
+    }
+
+    fn select_maintenance_op(&mut self, op: MaintenanceOp, cx: &mut Context<Self>) {
+        self.selected_op = Some(op);
+        self.confirm_maintenance = false;
+        self.maint_output = None;
+        match op.scope_kind(self.engine) {
+            OpScopeKind::DatabaseOnly => self.scope_table = None,
+            OpScopeKind::TableOnly => {
+                if self.scope_table.is_none() {
+                    self.scope_table = self.tables.first().cloned();
+                }
+            }
+            OpScopeKind::DatabaseOrTable => {}
+        }
+        cx.notify();
+    }
+
+    fn run_maintenance(&mut self, cx: &mut Context<Self>) {
+        if self.maint_busy {
+            return;
+        }
+        let Some(op) = self.selected_op else {
+            return;
+        };
+        if let Err(msg) = check_maintenance_access(self.access_mode, op) {
+            self.maint_output = Some(Err(msg.into()));
+            self.confirm_maintenance = false;
+            cx.notify();
+            return;
+        }
+        let sql = match self.current_maintenance_sql() {
+            Ok(s) => s,
+            Err(e) => {
+                self.maint_output = Some(Err(e));
+                self.confirm_maintenance = false;
+                cx.notify();
+                return;
+            }
+        };
+        self.confirm_maintenance = false;
+        self.maint_busy = true;
+        self.maint_output = None;
+        let read_only = op.is_read_only();
+        let manager = self.manager.clone();
+        let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
+        let sql_run = sql.clone();
+        let job = self.runtime.spawn(async move {
+            let started = Instant::now();
+            let driver = manager.driver(&conn).await?;
+            let rows = if read_only {
+                let res = driver
+                    .execute_read(&db, &sql_run, Some(MAX_OUTPUT_ROWS))
+                    .await?;
+                res.rows
+                    .into_iter()
+                    .map(|r| {
+                        r.into_iter()
+                            .map(|v| v.to_string())
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    })
+                    .collect()
+            } else {
+                driver.execute_write(&db, &sql_run).await?;
+                Vec::new()
+            };
+            Ok::<_, LoadError>(MaintenanceResult {
+                sql: sql_run,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                rows,
+            })
+        });
+        self.maint_task = cx.spawn(async move |this, cx| {
+            let result = job
+                .await
+                .unwrap_or_else(|e| Err(LoadError::Other(format!("background task failed: {e}"))));
+            this.update(cx, |view, cx| {
+                view.maint_busy = false;
+                view.maint_output = Some(result.map_err(|e| e.to_string()));
+                cx.notify();
+            })
+            .ok();
+        });
+        cx.notify();
+    }
+
+    // ---------------------------------------------------------------- rendering
+
+    fn render_header(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let has_sessions = supports_sessions(self.engine);
+        let sub_tab = self.sub_tab;
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::Server)
+                            .size(px(15.))
+                            .text_color(rgb(p.accent)),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.text))
+                            .child(format!("{} · {}", self.connection_name, self.key.database)),
+                    ),
+            )
+            .when(self.access_mode == AccessMode::ReadOnly, |d| {
+                d.child(pill(
+                    "Read-only",
+                    None,
+                    p.warning,
+                    with_alpha(p.warning, 0.14),
+                ))
+            })
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .p(px(2.))
+                    .rounded(px(6.))
+                    .bg(rgb(p.panel))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .when(has_sessions, |d| {
+                        d.child(sub_tab_button(
+                            "sd-tab-sessions",
+                            "Sessions",
+                            sub_tab == DashboardSubTab::Sessions,
+                            p,
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.sub_tab = DashboardSubTab::Sessions;
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .child(sub_tab_button(
+                        "sd-tab-maintenance",
+                        "Maintenance",
+                        sub_tab == DashboardSubTab::Maintenance,
+                        p,
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.sub_tab = DashboardSubTab::Maintenance;
+                            cx.notify();
+                        }),
+                    )),
+            )
+    }
+
+    fn render_sessions(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let search = self.search_input.read(cx).value().to_string();
+        let read_only = self.access_mode == AccessMode::ReadOnly;
+        let is_loading = matches!(self.sessions, Loadable::Loading);
+
+        let toolbar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .child(
+                div()
+                    .flex_1()
+                    .max_w(px(340.))
+                    .child(Input::new(&self.search_input).small()),
+            )
+            .child(
+                Switch::new("sd-active-only")
+                    .checked(self.active_only)
+                    .label("Active only")
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.active_only = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Switch::new("sd-auto-refresh")
+                    .checked(self.auto_refresh)
+                    .label("Auto 5s")
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.set_auto_refresh(*checked, cx);
+                    })),
+            )
+            .child(div().flex_1())
+            .child(
+                ghost_button("sd-refresh", "Refresh", Some(IconName::RefreshCw))
+                    .loading(is_loading)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.refresh_sessions(cx);
+                    })),
+            );
+
+        let mut root = div().flex().flex_col().flex_1().min_h_0().child(toolbar);
+
+        if let Some((id, action, sql)) = &self.pending_action {
+            let sql_text = sql.clone();
+            let title = format!("{} #{id}?", action.label());
+            let confirm_bar = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_3()
+                .px_4()
+                .py_2()
+                .bg(rgb(composite(p.danger, 0.10, p.bg)))
+                .border_b_1()
+                .border_color(rgb(p.danger))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.danger))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono_font(cx))
+                                .text_size(px(MONO_SIZE))
+                                .text_color(rgb(p.text))
+                                .truncate()
+                                .child(sql_text),
+                        ),
+                )
+                .child(
+                    ghost_button("sd-cancel-confirm", "Cancel", None).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.pending_action = None;
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    danger_button("sd-exec-confirm", action.verb(), None)
+                        .loading(self.action_busy)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.execute_pending_session_action(cx);
+                        })),
+                );
+            root = root.child(confirm_bar);
+        } else if let Some((ok, msg)) = &self.action_status {
+            let tone = if *ok { p.success } else { p.danger };
+            root = root.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_1()
+                    .bg(rgb(composite(tone, 0.10, p.bg)))
+                    .border_b_1()
+                    .border_color(rgb(p.border))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(rgb(tone))
+                            .child(msg.clone()),
+                    )
+                    .child(ghost_button("sd-dismiss-status", "Dismiss", None).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.action_status = None;
+                            cx.notify();
+                        }),
+                    )),
+            );
+        }
+
+        match &self.sessions {
+            Loadable::Loading => root.child(empty_state(p, "Loading sessions…")),
+            Loadable::Failed(err) => root.child(error_state(
+                format!("Could not load server sessions: {err}"),
+                "sd-retry-sessions",
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.refresh_sessions(cx);
+                }),
+                cx,
+            )),
+            Loadable::Ready((all, metrics)) => {
+                let filtered = filter_sessions(all, self.active_only, &search);
+                let selected_row = self
+                    .selected_session
+                    .and_then(|sid| all.iter().find(|s| s.id == sid).cloned());
+
+                let mut cards = div()
+                    .flex()
+                    .flex_none()
+                    .flex_wrap()
+                    .gap_2()
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(rgb(p.border))
+                    .child(metric_card(
+                        "Active",
+                        metrics.active_connections.to_string(),
+                        p.accent,
+                        p,
+                    ))
+                    .child(metric_card(
+                        "Connections",
+                        match metrics.max_connections {
+                            Some(max) => format!("{} / {max}", metrics.total_connections),
+                            None => metrics.total_connections.to_string(),
+                        },
+                        p.text,
+                        p,
+                    ));
+                if let Some(up) = metrics.uptime_secs {
+                    cards = cards.child(metric_card("Uptime", format_uptime(up), p.text, p));
+                }
+                for (label, value) in &metrics.extra {
+                    cards = cards.child(metric_card(label, value.clone(), p.text, p));
+                }
+                if let Some(ver) = &metrics.server_version {
+                    cards = cards.child(metric_card("Version", ver.clone(), p.muted, p));
+                }
+
+                let table_header = div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_1()
+                    .bg(rgb(p.panel))
+                    .border_b_1()
+                    .border_color(rgb(p.border))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(p.muted))
+                    .child(div().w(px(72.)).child("ID"))
+                    .child(div().w(px(110.)).child("User"))
+                    .child(div().w(px(110.)).child("Database"))
+                    .child(div().w(px(110.)).child("State"))
+                    .child(div().w(px(76.)).child("Duration"))
+                    .child(div().flex_1().min_w_0().child("Query"))
+                    .child(div().w(px(152.)).text_right().child("Actions"));
+
+                let mut rows_col = div()
+                    .id("sd-session-rows")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll();
+
+                if filtered.is_empty() {
+                    rows_col = rows_col.child(empty_state(p, "No matching sessions."));
+                } else {
+                    for s in filtered {
+                        let sid = s.id;
+                        let is_self = s.is_self;
+                        let is_selected = self.selected_session == Some(sid);
+                        let state_text = if !s.state.is_empty() {
+                            s.state.clone()
+                        } else {
+                            s.command.clone()
+                        };
+                        let state_color = if s.is_active { p.success } else { p.muted };
+                        let row_bg = if is_selected {
+                            rgb(composite(p.accent, 0.12, p.bg))
+                        } else {
+                            rgb(p.bg)
+                        };
+                        let query_preview = if s.query.trim().is_empty() {
+                            "—".to_string()
+                        } else {
+                            preview_sql(&s.query, MAX_PREVIEW_CHARS)
+                        };
+                        let id_label = if is_self {
+                            format!("{sid} (self)")
+                        } else {
+                            sid.to_string()
+                        };
+                        let disable_actions = read_only || is_self || self.action_busy;
+
+                        rows_col = rows_col.child(
+                            div()
+                                .id(SharedString::from(format!("sd-row-{sid}")))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_4()
+                                .py_1()
+                                .border_b_1()
+                                .border_color(rgb(p.border))
+                                .bg(row_bg)
+                                .hover(|st| st.bg(rgb(p.panel)))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.selected_session = if this.selected_session == Some(sid) {
+                                        None
+                                    } else {
+                                        Some(sid)
+                                    };
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(72.))
+                                        .font_family(mono_font(cx))
+                                        .text_xs()
+                                        .text_color(rgb(if is_self { p.accent } else { p.text }))
+                                        .truncate()
+                                        .child(id_label),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(110.))
+                                        .text_xs()
+                                        .text_color(rgb(p.text))
+                                        .truncate()
+                                        .child(s.user.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(110.))
+                                        .text_xs()
+                                        .text_color(rgb(p.muted))
+                                        .truncate()
+                                        .child(s.database.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(110.))
+                                        .text_xs()
+                                        .text_color(rgb(state_color))
+                                        .truncate()
+                                        .child(state_text),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(76.))
+                                        .font_family(mono_font(cx))
+                                        .text_xs()
+                                        .text_color(rgb(p.muted))
+                                        .child(format_duration(s.duration_secs)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .font_family(mono_font(cx))
+                                        .text_size(px(MONO_SIZE))
+                                        .text_color(rgb(p.text))
+                                        .truncate()
+                                        .child(query_preview),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(152.))
+                                        .flex()
+                                        .justify_end()
+                                        .gap_1()
+                                        .child(
+                                            ghost_button(
+                                                SharedString::from(format!("sd-cancel-{sid}")),
+                                                "Cancel",
+                                                None,
+                                            )
+                                            .disabled(disable_actions)
+                                            .on_click(cx.listener(
+                                                move |this, _: &ClickEvent, _, cx| {
+                                                    this.request_session_action(
+                                                        sid,
+                                                        is_self,
+                                                        SessionAction::CancelQuery,
+                                                        cx,
+                                                    );
+                                                },
+                                            )),
+                                        )
+                                        .child(
+                                            danger_button(
+                                                SharedString::from(format!("sd-kill-{sid}")),
+                                                "Kill",
+                                                None,
+                                            )
+                                            .disabled(disable_actions)
+                                            .on_click(cx.listener(
+                                                move |this, _: &ClickEvent, _, cx| {
+                                                    this.request_session_action(
+                                                        sid,
+                                                        is_self,
+                                                        SessionAction::TerminateSession,
+                                                        cx,
+                                                    );
+                                                },
+                                            )),
+                                        ),
+                                ),
+                        );
+                    }
+                }
+
+                let mut body = root.child(cards).child(table_header).child(rows_col);
+
+                if let Some(sel) = selected_row {
+                    let full_sql = sel.query.clone();
+                    let open_sql = full_sql.clone();
+                    let mut meta_bits = Vec::new();
+                    if let Some(addr) = sel.client_addr {
+                        meta_bits.push(format!("Client: {addr}"));
+                    }
+                    if let Some(wait) = sel.wait_event {
+                        meta_bits.push(format!("Wait: {wait}"));
+                    }
+                    if !sel.command.is_empty() {
+                        meta_bits.push(format!("Command: {}", sel.command));
+                    }
+                    body = body.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .max_h(px(180.))
+                            .border_t_1()
+                            .border_color(rgb(p.border))
+                            .bg(rgb(p.panel))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_4()
+                                    .py_1()
+                                    .border_b_1()
+                                    .border_color(rgb(p.border))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(p.text))
+                                            .child(format!("Session #{}", sel.id)),
+                                    )
+                                    .when(!meta_bits.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(p.muted))
+                                                .child(meta_bits.join(" · ")),
+                                        )
+                                    })
+                                    .child(div().flex_1())
+                                    .when(!open_sql.trim().is_empty(), |d| {
+                                        d.child(
+                                            ghost_button(
+                                                "sd-open-session-sql",
+                                                "Open in Query",
+                                                Some(IconName::SquareCode),
+                                            )
+                                            .on_click(cx.listener(
+                                                move |_, _: &ClickEvent, _, cx| {
+                                                    cx.emit(ServerDashboardEvent::OpenInQuery(
+                                                        open_sql.clone(),
+                                                    ));
+                                                },
+                                            )),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("sd-selected-sql")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .px_4()
+                                    .py_2()
+                                    .font_family(mono_font(cx))
+                                    .text_size(px(MONO_SIZE))
+                                    .child(if full_sql.trim().is_empty() {
+                                        div()
+                                            .text_color(rgb(p.muted))
+                                            .child("(no active query text)")
+                                            .into_any_element()
+                                    } else {
+                                        highlighted_sql(full_sql, cx).into_any_element()
+                                    }),
+                            ),
+                    );
+                }
+
+                body
+            }
+        }
+    }
+
+    fn render_maintenance(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let ops = available_ops(self.engine);
+        let Some(op) = self.selected_op else {
+            return div()
+                .flex()
+                .flex_1()
+                .child(empty_state(
+                    p,
+                    "No maintenance operations are available for this engine.",
+                ))
+                .into_any_element();
+        };
+
+        let scope_kind = op.scope_kind(self.engine);
+        let sql_preview = self.current_maintenance_sql();
+        let access_err = check_maintenance_access(self.access_mode, op).err();
+
+        let mut op_pills = div().flex().flex_wrap().gap_2();
+        for &candidate in ops {
+            let active = candidate == op;
+            op_pills = op_pills.child(sub_tab_button(
+                SharedString::from(format!("sd-op-{}", candidate.label())),
+                candidate.label(),
+                active,
+                p,
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.select_maintenance_op(candidate, cx);
+                }),
+            ));
+        }
+
+        let mut content = div()
+            .id("sd-maintenance-body")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_4()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.muted))
+                            .child("Operation"),
+                    )
+                    .child(op_pills)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .child(op.description()),
+                    ),
+            );
+
+        if scope_kind != OpScopeKind::DatabaseOnly {
+            let mut scope_chips = div()
+                .id("sd-table-chips")
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .max_h(px(140.))
+                .overflow_y_scroll();
+            if scope_kind == OpScopeKind::DatabaseOrTable {
+                scope_chips = scope_chips.child(sub_tab_button(
+                    "sd-scope-database",
+                    "Whole database",
+                    self.scope_table.is_none(),
+                    p,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.scope_table = None;
+                        this.confirm_maintenance = false;
+                        cx.notify();
+                    }),
+                ));
+            }
+            for table in &self.tables {
+                let t = table.clone();
+                let selected = self.scope_table.as_deref() == Some(table.as_str());
+                scope_chips = scope_chips.child(sub_tab_button(
+                    SharedString::from(format!("sd-scope-tbl-{table}")),
+                    table.clone(),
+                    selected,
+                    p,
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.scope_table = Some(t.clone());
+                        this.confirm_maintenance = false;
+                        cx.notify();
+                    }),
+                ));
+            }
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.muted))
+                                    .child(if scope_kind == OpScopeKind::TableOnly {
+                                        "Target table"
+                                    } else {
+                                        "Scope (database or table)"
+                                    }),
+                            )
+                            .child(
+                                ghost_button("sd-reload-tables", "Reload tables", Some(IconName::RefreshCw))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.load_tables(cx);
+                                    })),
+                            ),
+                    )
+                    .child(if self.tables.is_empty() && scope_kind == OpScopeKind::TableOnly {
+                        div()
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .child("No tables found in this database.")
+                            .into_any_element()
+                    } else {
+                        scope_chips.into_any_element()
+                    }),
+            );
+        }
+
+        // SQL Preview + actions
+        let preview_card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(px(8.))
+            .bg(rgb(p.panel))
+            .border_1()
+            .border_color(rgb(p.border))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.muted))
+                            .child("SQL preview"),
+                    )
+                    .child(div().flex_1())
+                    .when_some(sql_preview.clone().ok(), |d, sql| {
+                        d.child(
+                            ghost_button("sd-maint-open-query", "Open in Query", Some(IconName::SquareCode))
+                                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                    cx.emit(ServerDashboardEvent::OpenInQuery(sql.clone()));
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .font_family(mono_font(cx))
+                    .text_size(px(MONO_SIZE))
+                    .child(match &sql_preview {
+                        Ok(sql) => highlighted_sql(sql.clone(), cx).into_any_element(),
+                        Err(msg) => div()
+                            .text_color(rgb(p.warning))
+                            .child(msg.clone())
+                            .into_any_element(),
+                    }),
+            );
+
+        let can_run = sql_preview.is_ok() && access_err.is_none() && !self.maint_busy;
+        let action_row = if let Some(msg) = access_err {
+            div()
+                .text_xs()
+                .text_color(rgb(p.warning))
+                .child(msg)
+        } else if self.confirm_maintenance {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .p_2()
+                .rounded(px(6.))
+                .bg(rgb(composite(p.warning, 0.12, p.bg)))
+                .border_1()
+                .border_color(rgb(p.warning))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(rgb(p.text))
+                        .child("Run this maintenance command against the live database?"),
+                )
+                .child(
+                    ghost_button("sd-maint-cancel", "Cancel", None).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.confirm_maintenance = false;
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    primary_button("sd-maint-confirm-run", "Confirm & run", None)
+                        .loading(self.maint_busy)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.run_maintenance(cx);
+                        })),
+                )
+        } else {
+            div().flex().items_center().gap_2().child(
+                primary_button("sd-maint-run", format!("Run {}", op.label()), Some(IconName::Play))
+                    .disabled(!can_run)
+                    .loading(self.maint_busy)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if op.is_read_only() {
+                            this.run_maintenance(cx);
+                        } else {
+                            this.confirm_maintenance = true;
+                            cx.notify();
+                        }
+                    })),
+            )
+        };
+
+        content = content.child(preview_card).child(action_row);
+
+        if let Some(output) = &self.maint_output {
+            let result_box = match output {
+                Ok(res) => {
+                    let mut box_div = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_3()
+                        .rounded(px(8.))
+                        .bg(rgb(composite(p.success, 0.08, p.bg)))
+                        .border_1()
+                        .border_color(rgb(p.success))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.success))
+                                .child(format!("Completed in {} ms", res.elapsed_ms)),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono_font(cx))
+                                .text_xs()
+                                .text_color(rgb(p.muted))
+                                .child(res.sql.clone()),
+                        );
+                    for line in &res.rows {
+                        box_div = box_div.child(
+                            div()
+                                .font_family(mono_font(cx))
+                                .text_size(px(MONO_SIZE))
+                                .text_color(rgb(p.text))
+                                .child(line.clone()),
+                        );
+                    }
+                    box_div
+                }
+                Err(err) => div()
+                    .p_3()
+                    .rounded(px(8.))
+                    .bg(rgb(composite(p.danger, 0.08, p.bg)))
+                    .border_1()
+                    .border_color(rgb(p.danger))
+                    .text_xs()
+                    .text_color(rgb(p.danger))
+                    .child(err.clone()),
+            };
+            content = content.child(result_box);
+        }
+
+        content.into_any_element()
+    }
+}
+
+impl Render for ServerDashboardView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        div()
+            .track_focus(&self.focus)
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(p.bg))
+            .text_color(rgb(p.text))
+            .child(self.render_header(p, cx))
+            .child(match self.sub_tab {
+                DashboardSubTab::Sessions => self.render_sessions(p, cx).into_any_element(),
+                DashboardSubTab::Maintenance => self.render_maintenance(p, cx),
+            })
+    }
+}
+
+fn sub_tab_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    p: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_2()
+        .py_1()
+        .rounded(px(5.))
+        .text_xs()
+        .cursor_pointer()
+        .when(active, |d| {
+            d.bg(rgb(composite(p.accent, COUNT_CHIP_ALPHA, p.panel)))
+                .text_color(rgb(p.accent))
+                .font_weight(FontWeight::MEDIUM)
+        })
+        .when(!active, |d| {
+            d.text_color(rgb(p.muted))
+                .hover(|s| s.bg(rgb(p.panel)).text_color(rgb(p.text)))
+        })
+        .on_click(on_click)
+        .child(label.into())
+}
+
+fn metric_card(label: &str, value: String, value_color: u32, p: &Palette) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .px_3()
+        .py_2()
+        .min_w(px(110.))
+        .rounded(px(8.))
+        .bg(rgb(p.panel))
+        .border_1()
+        .border_color(rgb(p.border))
+        .child(div().text_xs().text_color(rgb(p.muted)).child(label.to_string()))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(value_color))
+                .child(value),
+        )
+}
