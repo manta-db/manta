@@ -97,6 +97,7 @@ async fn agent_flow_with_resumable_approval() {
         access_mode: AccessMode::ApprovalRequired,
         agent_session_id: "s1".into(),
         agent_name: "claude".into(),
+        agent_query_timeout_secs: cfg.agent_query_timeout_secs,
     });
     let vars: HashMap<String, String> = [
         ("MANTA_SOCKET", socket.to_string_lossy().into_owned()),

@@ -110,6 +110,7 @@ async fn harness(ttl: Duration) -> H {
         access_mode: AccessMode::ApprovalRequired,
         agent_session_id: "s1".into(),
         agent_name: "claude".into(),
+        agent_query_timeout_secs: 30,
     });
     H {
         _dir: dir,

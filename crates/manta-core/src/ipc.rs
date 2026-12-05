@@ -137,6 +137,8 @@ pub struct WorkspaceConnectionInfo {
     pub env_tag: EnvTag,
     pub access_mode: AccessMode,
     pub default_database: Option<String>,
+    #[serde(default = "crate::connection::default_agent_query_timeout_secs")]
+    pub agent_query_timeout_secs: u32,
 }
 
 /// Payload of a `capabilities` response describing the authenticated token's scope.
@@ -207,11 +209,19 @@ mod tests {
                 env_tag: EnvTag::Local,
                 access_mode: AccessMode::ApprovalRequired,
                 default_database: Some("app".into()),
+                agent_query_timeout_secs: 30,
             }],
         };
         let raw = serde_json::to_string(&caps).unwrap();
         assert!(raw.contains("\"mode\":\"workspace\""), "{raw}");
         let back: BridgeCapabilities = serde_json::from_str(&raw).unwrap();
         assert_eq!(back, caps);
+    }
+
+    #[test]
+    fn workspace_info_without_timeout_field_loads_default() {
+        let raw = r#"{"id":"c1","name":"pg","engine":"Postgres","env_tag":"Local","access_mode":"ApprovalRequired","default_database":null}"#;
+        let info: WorkspaceConnectionInfo = serde_json::from_str(raw).unwrap();
+        assert_eq!(info.agent_query_timeout_secs, 30);
     }
 }

@@ -3787,14 +3787,19 @@ impl Shell {
         let bridge = self.services.bridge.as_ref().ok().map(|b| b.handle.clone());
         let approvals = self.services.approvals.clone();
         let manager = self.services.manager.clone();
-        let (conn, name, env_tag, access) =
-            (id.clone(), new.name.clone(), new.env_tag, new.access_mode);
+        let (conn, name, env_tag, access, timeout) = (
+            id.clone(),
+            new.name.clone(),
+            new.env_tag,
+            new.access_mode,
+            new.agent_query_timeout_secs,
+        );
         let apply = async move {
             for step in steps {
                 match step {
                     ApplyStep::UpdateScopes => {
                         if let Some(bridge) = &bridge {
-                            bridge.update_connection(&conn, &name, env_tag, access);
+                            bridge.update_connection(&conn, &name, env_tag, access, timeout);
                         }
                     }
                     ApplyStep::RejectPending(note) => {

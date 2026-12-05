@@ -74,6 +74,7 @@ fn map_error(e: &MantaError) -> (&'static str, String) {
     match e {
         MantaError::Auth(_) => ("auth", e.to_string()),
         MantaError::QueryRejected(_) => ("query_rejected", e.to_string()),
+        MantaError::QueryTimedOut { .. } => ("query_timeout", e.to_string()),
         MantaError::SessionSwitchBlocked(_) => ("session_switch_blocked", e.to_string()),
         MantaError::ReadOnlyBlocked(_) => ("read_only_blocked", e.to_string()),
         MantaError::SshHostKeyUnknown { .. } => ("ssh_host_key_unknown", e.to_string()),
@@ -118,7 +119,26 @@ fn scope_from_workspace(
         access_mode: conn.access_mode,
         agent_session_id: MCP_WORKSPACE_SESSION_ID.to_string(),
         agent_name: client_name.to_string(),
+        agent_query_timeout_secs: conn.agent_query_timeout_secs,
     }
+}
+
+/// Runs an agent read under the scope's agent query timeout (0 = no limit). On expiry the
+/// read future is dropped, which cancels the query server-side.
+async fn with_agent_timeout<T>(
+    scope: &SessionScope,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let secs = scope.agent_query_timeout_secs;
+    if secs == 0 {
+        return fut.await;
+    }
+    tokio::time::timeout(Duration::from_secs(secs.into()), fut)
+        .await
+        .map_err(|_| MantaError::QueryTimedOut {
+            secs,
+            connection: scope.connection_name.clone(),
+        })?
 }
 
 fn resolve_target_scope(
@@ -308,9 +328,11 @@ async fn dispatch(
             let driver = shared.drivers.driver(&scope.connection_id).await?;
             let live = reverify_live_scope(shared, is_workspace, token, &scope)?;
             check_execution(live.engine, live.access_mode, ExecutionIntent::Read, &query)?;
-            let result = driver
-                .execute_read(&live.database, &query, limit.or(Some(DEFAULT_QUERY_LIMIT)))
-                .await?;
+            let result = with_agent_timeout(
+                &live,
+                driver.execute_read(&live.database, &query, limit.or(Some(DEFAULT_QUERY_LIMIT))),
+            )
+            .await?;
             if open_tab {
                 let _ = shared.events.send(UiEvent::OpenQueryResultTab {
                     worktree: worktree(&live),
@@ -418,9 +440,11 @@ async fn mutate(
                 ExecutionIntent::Read,
                 &query,
             )?;
-            let result = driver
-                .execute_read(&live.database, &query, Some(PREVIEW_LIMIT))
-                .await?;
+            let result = with_agent_timeout(
+                &live,
+                driver.execute_read(&live.database, &query, Some(PREVIEW_LIMIT)),
+            )
+            .await?;
             Some(ApprovalPreview::new(query, result))
         }
         None => None,

@@ -86,6 +86,7 @@ pub fn workspace_connection_info(c: &ConnectionConfig) -> WorkspaceConnectionInf
         env_tag: c.env_tag,
         access_mode: c.access_mode,
         default_database: c.default_database.clone(),
+        agent_query_timeout_secs: c.agent_query_timeout_secs,
     }
 }
 

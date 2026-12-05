@@ -65,7 +65,7 @@ impl SessionTokenStore {
             .remove(token)
     }
 
-    /// Rewrites name, env tag and access mode of every scope bound to `connection_id`.
+    /// Rewrites name, env tag, access mode and agent query timeout of every scope bound to `connection_id`.
     /// Returns the number of scopes changed.
     pub fn update_connection(
         &self,
@@ -73,6 +73,7 @@ impl SessionTokenStore {
         name: &str,
         env_tag: EnvTag,
         access_mode: AccessMode,
+        agent_query_timeout_secs: u32,
     ) -> usize {
         let mut tokens = self.tokens.write().unwrap_or_else(|e| e.into_inner());
         let mut changed = 0;
@@ -83,6 +84,7 @@ impl SessionTokenStore {
             scope.connection_name = name.to_string();
             scope.env_tag = env_tag;
             scope.access_mode = access_mode;
+            scope.agent_query_timeout_secs = agent_query_timeout_secs;
             changed += 1;
         }
         changed
@@ -132,6 +134,7 @@ impl WorkspaceCatalogStore {
         name: &str,
         env_tag: EnvTag,
         access_mode: AccessMode,
+        agent_query_timeout_secs: u32,
     ) {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         for conn in guard
@@ -142,6 +145,7 @@ impl WorkspaceCatalogStore {
             conn.name = name.to_string();
             conn.env_tag = env_tag;
             conn.access_mode = access_mode;
+            conn.agent_query_timeout_secs = agent_query_timeout_secs;
         }
     }
 

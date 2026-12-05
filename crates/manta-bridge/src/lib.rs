@@ -39,6 +39,8 @@ pub struct SessionScope {
     pub access_mode: AccessMode,
     pub agent_session_id: String,
     pub agent_name: String,
+    /// Seconds an agent read may run before it is cancelled; 0 means no limit.
+    pub agent_query_timeout_secs: u32,
 }
 
 /// Bridge settings.
@@ -138,7 +140,7 @@ impl BridgeHandle {
         }
     }
 
-    /// Applies an edited connection's name, env tag and access mode to every live worktree
+    /// Applies an edited connection's name, env tag, access mode and agent query timeout to every live worktree
     /// session AND the workspace MCP catalog; the next bridge request (and any write not yet
     /// executed) is checked against them. Returns the number of worktree sessions updated.
     pub fn update_connection(
@@ -147,13 +149,22 @@ impl BridgeHandle {
         name: &str,
         env_tag: EnvTag,
         access_mode: AccessMode,
+        agent_query_timeout_secs: u32,
     ) -> usize {
-        self.shared
-            .workspace
-            .update_connection(connection_id, name, env_tag, access_mode);
-        self.shared
-            .tokens
-            .update_connection(connection_id, name, env_tag, access_mode)
+        self.shared.workspace.update_connection(
+            connection_id,
+            name,
+            env_tag,
+            access_mode,
+            agent_query_timeout_secs,
+        );
+        self.shared.tokens.update_connection(
+            connection_id,
+            name,
+            env_tag,
+            access_mode,
+            agent_query_timeout_secs,
+        )
     }
 
     /// Updates workspace MCP enablement, active token, and disabled connection IDs.

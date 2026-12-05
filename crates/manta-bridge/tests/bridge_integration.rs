@@ -41,6 +41,18 @@ struct Mock {
     with_routine: bool,
     fail_list_routines: bool,
     fail_get_schema: bool,
+    reads_dropped: AtomicUsize,
+}
+
+/// Counts a blocked read whose future was dropped before it returned.
+struct DropCount<'a>(Option<&'a AtomicUsize>);
+
+impl Drop for DropCount<'_> {
+    fn drop(&mut self) {
+        if let Some(c) = self.0 {
+            c.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 }
 
 #[async_trait]
@@ -110,8 +122,10 @@ impl DriverAdapter for Mock {
     async fn execute_read(&self, _d: &str, _q: &str, _l: Option<usize>) -> Result<QueryResult> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         if self.block_reads {
+            let mut dropped = DropCount(Some(&self.reads_dropped));
             self.read_started.notify_one();
             self.read_gate.notified().await;
+            dropped.0 = None;
         }
         Ok(QueryResult {
             execution_time_ms: 7,
@@ -219,7 +233,124 @@ fn scope(session: &str, access: AccessMode) -> SessionScope {
         access_mode: access,
         agent_session_id: session.into(),
         agent_name: "claude".into(),
+        agent_query_timeout_secs: 30,
     }
+}
+
+fn scope_with_timeout(session: &str, access: AccessMode, secs: u32) -> SessionScope {
+    SessionScope {
+        agent_query_timeout_secs: secs,
+        ..scope(session, access)
+    }
+}
+
+fn blocking_reads() -> Mock {
+    Mock {
+        block_reads: true,
+        ..Default::default()
+    }
+}
+
+fn select_one() -> BridgeMethod {
+    BridgeMethod::Query {
+        query: "SELECT 1".into(),
+        limit: None,
+        open_tab: false,
+        connection: None,
+        database: None,
+    }
+}
+
+fn timeout_message(secs: u32) -> String {
+    format!(
+        "query timed out after {secs}s (agent query timeout for connection \"local\"; change it in the connection settings)"
+    )
+}
+
+#[tokio::test]
+async fn query_times_out_and_drops_the_read() {
+    let h = harness_mock(blocking_reads(), Duration::from_secs(30)).await;
+    let t = h
+        .handle
+        .issue_token(scope_with_timeout("s1", AccessMode::ReadOnly, 1));
+    let r = call(&h, &t, select_one()).await;
+    assert_eq!(code(&r), "query_timeout");
+    assert_eq!(r.error.as_ref().unwrap().message, timeout_message(1));
+    eventually(|| async { h.mock.reads_dropped.load(Ordering::SeqCst) == 1 }).await;
+}
+
+#[tokio::test]
+async fn zero_timeout_means_no_limit() {
+    let h = harness_mock(blocking_reads(), Duration::from_secs(30)).await;
+    let t = h
+        .handle
+        .issue_token(scope_with_timeout("s1", AccessMode::ReadOnly, 0));
+    let mut c = Client::connect(&h.path).await;
+    c.send(&t, select_one()).await;
+    h.mock.read_started.notified().await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    h.mock.read_gate.notify_one();
+    let r = tokio::time::timeout(Duration::from_secs(5), c.recv())
+        .await
+        .unwrap();
+    assert!(r.ok, "{r:?}");
+    assert_eq!(h.mock.reads_dropped.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn mutate_preview_times_out() {
+    let h = harness_mock(blocking_reads(), Duration::from_secs(30)).await;
+    let t = h
+        .handle
+        .issue_token(scope_with_timeout("s1", AccessMode::ApprovalRequired, 1));
+    let r = call(
+        &h,
+        &t,
+        mutate("DELETE FROM x", Some("SELECT * FROM x"), None),
+    )
+    .await;
+    assert_eq!(code(&r), "query_timeout");
+    assert_eq!(r.error.as_ref().unwrap().message, timeout_message(1));
+    assert!(h.approvals.all_pending().await.is_empty());
+    assert_eq!(h.mock.writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn update_connection_changes_timeout_for_live_session() {
+    let h = harness_mock(blocking_reads(), Duration::from_secs(30)).await;
+    let t = h
+        .handle
+        .issue_token(scope("s1", AccessMode::ApprovalRequired));
+    h.handle.update_connection(
+        "c1",
+        "local",
+        EnvTag::Local,
+        AccessMode::ApprovalRequired,
+        1,
+    );
+    let r = call(&h, &t, select_one()).await;
+    assert_eq!(code(&r), "query_timeout");
+    assert_eq!(r.error.as_ref().unwrap().message, timeout_message(1));
+}
+
+#[tokio::test]
+async fn auto_approved_write_is_not_timed_out() {
+    let h = harness_mock(blocking_writes(), Duration::from_secs(30)).await;
+    let t = h
+        .handle
+        .issue_token(scope_with_timeout("s1", AccessMode::AutoApprove, 1));
+    let mut c = Client::connect(&h.path).await;
+    c.send(&t, mutate("DELETE FROM x", None, None)).await;
+    h.mock.write_started.notified().await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    h.mock.write_gate.notify_one();
+    let r = tokio::time::timeout(Duration::from_secs(5), c.recv())
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome(&r).state, ApprovalState::Executed { .. }),
+        "{r:?}"
+    );
 }
 
 struct Client {
@@ -870,7 +1001,7 @@ async fn update_connection_changes_live_scope() {
 
     let n = h
         .handle
-        .update_connection("c1", "renamed", EnvTag::Prod, AccessMode::ReadOnly);
+        .update_connection("c1", "renamed", EnvTag::Prod, AccessMode::ReadOnly, 30);
     assert_eq!(n, 1);
 
     let status = call(&h, &t, BridgeMethod::Status).await.data.unwrap();
@@ -920,7 +1051,7 @@ async fn downgrade_blocks_write_in_flight_request() {
     // Passed the submit-time check; now waiting for the driver.
     provider.entered.notified().await;
     h.handle
-        .update_connection("c1", "local", EnvTag::Local, AccessMode::ReadOnly);
+        .update_connection("c1", "local", EnvTag::Local, AccessMode::ReadOnly, 30);
     provider.gate.notify_one();
     let r = tokio::time::timeout(Duration::from_secs(5), c.recv())
         .await
@@ -939,7 +1070,7 @@ async fn approved_execution_uses_live_mode() {
     c.send(&t, mutate("DELETE FROM x", None, Some(5))).await;
     let id = wait_pending(&h.approvals).await;
     h.handle
-        .update_connection("c1", "local", EnvTag::Local, AccessMode::ReadOnly);
+        .update_connection("c1", "local", EnvTag::Local, AccessMode::ReadOnly, 30);
     h.approvals
         .decide(&id, ApprovalDecision::Approve)
         .await
@@ -972,6 +1103,7 @@ fn ws_conn(
         env_tag: EnvTag::Local,
         access_mode: access,
         default_database: default_db.map(String::from),
+        agent_query_timeout_secs: 30,
     }
 }
 
@@ -1229,7 +1361,7 @@ async fn workspace_mcp_approval_client_name_targeted_reject_and_live_toctou_guar
         .await;
     let id2 = wait_pending(&h.approvals).await;
     h.handle
-        .update_connection("c1", "Prod", EnvTag::Local, AccessMode::ReadOnly);
+        .update_connection("c1", "Prod", EnvTag::Local, AccessMode::ReadOnly, 30);
     h.approvals
         .decide(&id2, ApprovalDecision::Approve)
         .await

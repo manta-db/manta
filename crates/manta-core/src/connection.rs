@@ -115,6 +115,17 @@ pub struct ConnectionConfig {
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub favorite: bool,
+    /// Seconds an agent read may run before the bridge cancels it; 0 means no limit.
+    #[serde(default = "default_agent_query_timeout_secs")]
+    pub agent_query_timeout_secs: u32,
+}
+
+/// Agent read time limit given to new and pre-existing connections.
+pub const DEFAULT_AGENT_QUERY_TIMEOUT_SECS: u32 = 30;
+
+/// Serde default for `agent_query_timeout_secs`.
+pub fn default_agent_query_timeout_secs() -> u32 {
+    DEFAULT_AGENT_QUERY_TIMEOUT_SECS
 }
 
 /// Maximum number of tags stored on a single connection.
@@ -190,6 +201,7 @@ impl ConnectionConfig {
             group: None,
             tags: Vec::new(),
             favorite: false,
+            agent_query_timeout_secs: DEFAULT_AGENT_QUERY_TIMEOUT_SECS,
         }
     }
 
@@ -253,6 +265,18 @@ impl fmt::Debug for ResolvedSecrets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_without_timeout_field_loads_default() {
+        let cfg = ConnectionConfig::new("x", EngineKind::Sqlite, EnvTag::Local);
+        assert_eq!(cfg.agent_query_timeout_secs, 30);
+        let mut v = serde_json::to_value(&cfg).unwrap();
+        v.as_object_mut()
+            .unwrap()
+            .remove("agent_query_timeout_secs");
+        let back: ConnectionConfig = serde_json::from_value(v).unwrap();
+        assert_eq!(back.agent_query_timeout_secs, 30);
+    }
 
     #[test]
     fn resolved_secrets_debug_output_redacts_secret_values() {

@@ -71,6 +71,7 @@ pub async fn launch_agent(
         access_mode: conn.access_mode,
         agent_session_id: request.agent_session_id.clone(),
         agent_name: provider.display_name().to_string(),
+        agent_query_timeout_secs: conn.agent_query_timeout_secs,
     });
     let ctx = AgentLaunchContext {
         worktree: WorktreeKey::new(conn.id.clone(), request.database.clone()),

@@ -199,6 +199,7 @@ async fn mcp_workspace_protocol_tools_resources_and_jsonrpc_errors() {
         env_tag: EnvTag::Local,
         access_mode: AccessMode::ApprovalRequired,
         default_database: Some("sales/2026".into()),
+        agent_query_timeout_secs: 30,
     }]);
     handle.set_mcp_config(true, Some(token.clone()), Default::default());
 
@@ -311,6 +312,7 @@ async fn mcp_mutate_approval_wait_and_concurrent_ping_plus_worktree_mode() {
         env_tag: EnvTag::Local,
         access_mode: AccessMode::ApprovalRequired,
         default_database: Some("app".into()),
+        agent_query_timeout_secs: 30,
     }]);
     handle.set_mcp_config(true, Some(ws_token.clone()), Default::default());
 
@@ -396,6 +398,7 @@ async fn mcp_mutate_approval_wait_and_concurrent_ping_plus_worktree_mode() {
         access_mode: AccessMode::ReadOnly,
         agent_session_id: "s1".into(),
         agent_name: "Claude Code".into(),
+        agent_query_timeout_secs: 30,
     });
     let wt_cfg = McpConfig {
         socket: sock.to_string_lossy().into_owned(),

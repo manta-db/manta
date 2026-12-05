@@ -84,6 +84,12 @@ pub enum MantaError {
     /// Operation was cancelled before completion.
     #[error("operation cancelled")]
     Cancelled,
+
+    /// An agent read ran past its connection's agent query timeout and was cancelled.
+    #[error(
+        "query timed out after {secs}s (agent query timeout for connection \"{connection}\"; change it in the connection settings)"
+    )]
+    QueryTimedOut { secs: u32, connection: String },
 }
 
 impl fmt::Debug for MantaError {
@@ -126,6 +132,11 @@ impl fmt::Debug for MantaError {
             Self::Driver(m) => tuple(f, "Driver", m),
             Self::Io(e) => tuple(f, "Io", e),
             Self::Cancelled => f.write_str("Cancelled"),
+            Self::QueryTimedOut { secs, connection } => f
+                .debug_struct("QueryTimedOut")
+                .field("secs", secs)
+                .field("connection", connection)
+                .finish(),
         }
     }
 }
