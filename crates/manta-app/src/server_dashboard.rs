@@ -135,7 +135,7 @@ pub fn sessions_query(engine: EngineKind) -> Option<&'static str> {
                 COALESCE(query, '') AS query, \
                 (pid = pg_backend_pid()) AS is_self \
              FROM pg_stat_activity \
-             ORDER BY (state = 'active') DESC, duration_secs DESC NULLS LAST, pid ASC \
+             ORDER BY (COALESCE(state, '') = 'active') DESC, duration_secs DESC NULLS LAST, pid ASC \
              LIMIT 200",
         ),
         EngineKind::MySql | EngineKind::MariaDb => Some(
@@ -150,7 +150,7 @@ pub fn sessions_query(engine: EngineKind) -> Option<&'static str> {
                 COALESCE(INFO, '') AS query, \
                 (ID = CONNECTION_ID()) AS is_self \
              FROM information_schema.PROCESSLIST \
-             ORDER BY (COMMAND <> 'Sleep') DESC, TIME DESC, ID ASC \
+             ORDER BY (COALESCE(COMMAND, '') NOT IN ('Sleep', 'Daemon')) DESC, TIME DESC, ID ASC \
              LIMIT 200",
         ),
         _ => None,
