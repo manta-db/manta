@@ -22,8 +22,8 @@ use manta_app::export::dialog::ExportOrigin;
 use manta_app::fk_nav::FkTarget;
 use manta_app::form::engine_label;
 use manta_app::grid::{
-    ResolvedColumns, resolve_columns, row_number_column_width, scroll_x_to_reveal_resolved,
-    unhide_and_reveal_column,
+    ResolvedColumns, nudge_column_order, reorder_column_layout, resolve_columns,
+    row_number_column_width, scroll_x_to_reveal_resolved, unhide_and_reveal_column,
 };
 use manta_app::grid_copy::{CopyFormat, format_cell, format_in_list, format_rows_with_col};
 use manta_app::rich_value::{RichKind, classify_column};
@@ -348,6 +348,51 @@ pub(crate) fn toggle_column_pin<V: ResultGridHost>(
     cx.notify();
 }
 
+pub(crate) fn reorder_columns<V: ResultGridHost>(
+    host: &mut V,
+    dragged_name: &str,
+    target_name: &str,
+    insert_after: bool,
+    target_in_pinned: bool,
+    cx: &mut Context<V>,
+) {
+    let Some(result) = host.result_data() else {
+        return;
+    };
+    let columns = result.columns.clone();
+    let grid = host.grid_state_mut();
+    if !reorder_column_layout(
+        &mut grid.col_prefs,
+        &columns,
+        dragged_name,
+        target_name,
+        insert_after,
+        target_in_pinned,
+    ) {
+        return;
+    }
+    sync_columns_popover(host, cx);
+    cx.notify();
+}
+
+pub(crate) fn nudge_column<V: ResultGridHost>(
+    host: &mut V,
+    col_name: &str,
+    delta: isize,
+    cx: &mut Context<V>,
+) {
+    let Some(result) = host.result_data() else {
+        return;
+    };
+    let columns = result.columns.clone();
+    let grid = host.grid_state_mut();
+    if !nudge_column_order(&mut grid.col_prefs, &columns, col_name, delta) {
+        return;
+    }
+    sync_columns_popover(host, cx);
+    cx.notify();
+}
+
 pub(crate) fn hide_column<V: ResultGridHost>(
     host: &mut V,
     col_name: &str,
@@ -469,6 +514,8 @@ pub(crate) fn handle_columns_popover_event<V: ResultGridHost>(
     match event {
         ColumnsPopoverEvent::ToggleVisible(name) => toggle_column_visible(host, name, cx),
         ColumnsPopoverEvent::TogglePin(name) => toggle_column_pin(host, name, cx),
+        ColumnsPopoverEvent::MoveColumnUp(name) => nudge_column(host, name, -1, cx),
+        ColumnsPopoverEvent::MoveColumnDown(name) => nudge_column(host, name, 1, cx),
         ColumnsPopoverEvent::ShowAll => {
             let grid = host.grid_state_mut();
             if !grid.col_prefs.hidden.is_empty() {
@@ -1273,8 +1320,9 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
         });
 
     let weak_fit = cx.entity().downgrade();
+    let col_names_fit = col_names.clone();
     let on_auto_fit: data_grid::HeaderAutoFitFn = Rc::new(move |col_idx, _, cx| {
-        let Some(col_name) = col_names.get(col_idx).cloned() else {
+        let Some(col_name) = col_names_fit.get(col_idx).cloned() else {
             return;
         };
         weak_fit
@@ -1297,13 +1345,39 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
         build_header_menu(&view, col_idx, menu, window, cx)
     });
 
+    let weak_reorder = cx.entity().downgrade();
+    let col_names_reorder = col_names;
+    let on_reorder: data_grid::HeaderReorderFn =
+        Rc::new(move |dragged_col, target_col, insert_after, target_in_pinned, _, cx| {
+            let Some(dragged_name) = col_names_reorder.get(dragged_col).cloned() else {
+                return;
+            };
+            let Some(target_name) = col_names_reorder.get(target_col).cloned() else {
+                return;
+            };
+            weak_reorder
+                .update(cx, |this, cx| {
+                    reorder_columns(
+                        this,
+                        &dragged_name,
+                        &target_name,
+                        insert_after,
+                        target_in_pinned,
+                        cx,
+                    );
+                })
+                .ok();
+        });
+
     let callbacks = HeaderResizeCallbacks {
         on_resize,
         on_auto_fit,
         on_header_menu: Some(on_header_menu),
+        on_reorder: Some(on_reorder),
+        on_click: None,
     };
 
-    let make_header_cell = |c: usize| {
+    let make_header_cell = |c: usize, in_pinned: bool| {
         let column = &result.columns[c];
         data_grid::header_cell_interactive(
             p,
@@ -1312,6 +1386,7 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
             px(resolved.effective_widths[c]),
             column,
             None,
+            in_pinned,
             &callbacks,
         )
     };
@@ -1319,7 +1394,11 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
     let scroll_header = data_grid::header_row_with_density(
         p,
         density,
-        resolved.scroll_indices.iter().copied().map(&make_header_cell),
+        resolved
+            .scroll_indices
+            .iter()
+            .copied()
+            .map(|c| make_header_cell(c, false)),
     );
     let total_rows = result.rows.len();
     let resolved_scroll = resolved.clone();
@@ -1334,7 +1413,11 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
         let pinned_header = data_grid::header_row_with_density(
             p,
             density,
-            resolved.pinned_indices.iter().copied().map(&make_header_cell),
+            resolved
+                .pinned_indices
+                .iter()
+                .copied()
+                .map(|c| make_header_cell(c, true)),
         );
         let resolved_pinned = resolved.clone();
         let pinned_rows = uniform_list(

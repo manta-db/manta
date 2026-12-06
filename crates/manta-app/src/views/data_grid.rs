@@ -64,6 +64,53 @@ pub type HeaderAutoFitFn = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 /// Right-click context menu builder for column `col_idx`.
 pub type HeaderMenuFn =
     Rc<dyn Fn(usize, PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+/// Drag-reorder callback `(dragged_col, target_col, insert_after, target_in_pinned, window, cx)`.
+pub type HeaderReorderFn = Rc<dyn Fn(usize, usize, bool, bool, &mut Window, &mut App)>;
+/// Header click callback `(col_idx, event, window, cx)`.
+pub type HeaderClickFn = Rc<dyn Fn(usize, &ClickEvent, &mut Window, &mut App)>;
+
+/// Column header drag payload rendered as a compact pill ghost.
+#[derive(Clone, Debug)]
+pub struct DraggedColumn {
+    pub col: usize,
+    pub name: SharedString,
+}
+
+impl Render for DraggedColumn {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let mono = mono_font(cx);
+        div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .h(px(28.))
+            .px_2p5()
+            .rounded_md()
+            .bg(rgb(p.selected))
+            .border_1()
+            .border_color(rgb(p.popover_border))
+            .shadow_lg()
+            .text_xs()
+            .font_family(mono)
+            .text_color(rgb(p.text))
+            .child(
+                Icon::new(IconName::Columns3)
+                    .size_3()
+                    .text_color(rgb(p.muted)),
+            )
+            .child(self.name.clone())
+    }
+}
+
+#[derive(Default)]
+struct ColumnDropIndicator {
+    source_view: Option<u64>,
+    /// `(view_id, target_col, target_in_pinned, insert_after)`
+    target: Option<(u64, usize, bool, bool)>,
+}
+
+impl Global for ColumnDropIndicator {}
 
 /// Callbacks wired into interactive grid column headers (`header_cell_interactive`).
 pub struct HeaderResizeCallbacks {
@@ -73,6 +120,16 @@ pub struct HeaderResizeCallbacks {
     pub on_auto_fit: HeaderAutoFitFn,
     /// Optional right-click context menu builder for column `col_idx`.
     pub on_header_menu: Option<HeaderMenuFn>,
+    /// Optional drag-reorder callback `(dragged_col, target_col, insert_after, target_in_pinned, window, cx)`.
+    pub on_reorder: Option<HeaderReorderFn>,
+    /// Optional click callback on the header body (isolated from the resize grip and drag-reorder).
+    pub on_click: Option<HeaderClickFn>,
+}
+
+/// Splits a header cell at its horizontal midpoint for drag-and-drop insertion:
+/// `false` on the left half (insert before), `true` on the right half (insert after).
+fn drop_inserts_after(cursor_x: f32, origin_x: f32, width: f32) -> bool {
+    cursor_x > origin_x + width * 0.5
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -248,8 +305,9 @@ pub fn header_cell_with_density(
 }
 
 /// Interactive density-aware header cell for column `c` with a 5px right-edge drag-resize
-/// handle (highlighting 2px `p.accent` on hover/drag), double-click auto-fit, and optional
-/// right-click header context menu.
+/// handle (highlighting 2px `p.accent` on hover/drag), double-click auto-fit, header body
+/// drag-reorder (isolated from the resize grip), and optional right-click header context menu.
+#[allow(clippy::too_many_arguments)]
 pub fn header_cell_interactive(
     p: &Palette,
     density: GridDensity,
@@ -257,6 +315,7 @@ pub fn header_cell_interactive(
     width: Pixels,
     column: &ColumnInfo,
     sort: Option<(IconName, Option<usize>)>,
+    in_pinned: bool,
     callbacks: &HeaderResizeCallbacks,
 ) -> Stateful<Div> {
     let accent = p.accent;
@@ -388,18 +447,171 @@ pub fn header_cell_interactive(
         );
 
     let content = build_header_cell_content(p, density, width, column, column.is_primary_key, sort);
+    let view_id_cell: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
+    let header_bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
+
+    let mut body = content.id(("grid-th-body", c));
+    if let Some(on_click) = callbacks.on_click.clone() {
+        body = body
+            .cursor_pointer()
+            .on_click(move |ev, window, cx| on_click(c, ev, window, cx));
+    }
+    if let Some(on_reorder) = callbacks.on_reorder.clone() {
+        let drag_view_id = view_id_cell.clone();
+        let drag_payload = DraggedColumn {
+            col: c,
+            name: column.name.clone().into(),
+        };
+        let move_view_id = view_id_cell.clone();
+        let drop_view_id = view_id_cell.clone();
+        let drop_bounds = header_bounds_cell.clone();
+
+        body = body
+            .on_drag(drag_payload, move |dragged, _, _, cx| {
+                if let Some(view_id) = drag_view_id.get() {
+                    let indicator = cx.default_global::<ColumnDropIndicator>();
+                    indicator.source_view = Some(view_id);
+                    indicator.target = None;
+                }
+                cx.new(|_| dragged.clone())
+            })
+            .on_drag_move::<DraggedColumn>(move |e, window, cx| {
+                let Some(my_view) = move_view_id.get() else {
+                    return;
+                };
+                if cx
+                    .try_global::<ColumnDropIndicator>()
+                    .is_none_or(|g| g.source_view != Some(my_view))
+                {
+                    return;
+                }
+                let dragged_col = e.drag(cx).col;
+                if e.bounds.contains(&e.event.position) {
+                    let next = (dragged_col != c).then(|| {
+                        let insert_after = drop_inserts_after(
+                            f32::from(e.event.position.x),
+                            f32::from(e.bounds.origin.x),
+                            f32::from(e.bounds.size.width),
+                        );
+                        (my_view, c, in_pinned, insert_after)
+                    });
+                    if cx
+                        .try_global::<ColumnDropIndicator>()
+                        .is_none_or(|g| g.target != next)
+                    {
+                        cx.default_global::<ColumnDropIndicator>().target = next;
+                        window.refresh();
+                    }
+                } else if cx.try_global::<ColumnDropIndicator>().is_some_and(|g| {
+                    matches!(g.target, Some((v, col, pinned, _)) if v == my_view && col == c && pinned == in_pinned)
+                }) {
+                    cx.default_global::<ColumnDropIndicator>().target = None;
+                    window.refresh();
+                }
+            })
+            .on_drop::<DraggedColumn>(move |dragged, window, cx| {
+                let Some(my_view) = drop_view_id.get() else {
+                    return;
+                };
+                let (is_same_view, matched_after) = match cx.try_global::<ColumnDropIndicator>() {
+                    Some(g) => {
+                        let matched = match g.target {
+                            Some((v, col, pinned, after))
+                                if v == my_view && col == c && pinned == in_pinned =>
+                            {
+                                Some(after)
+                            }
+                            _ => None,
+                        };
+                        (g.source_view == Some(my_view), matched)
+                    }
+                    None => (false, None),
+                };
+                if !is_same_view {
+                    return;
+                }
+                {
+                    let indicator = cx.default_global::<ColumnDropIndicator>();
+                    indicator.source_view = None;
+                    indicator.target = None;
+                }
+                if dragged.col != c {
+                    let insert_after = matched_after.unwrap_or_else(|| {
+                        drop_bounds.get().is_some_and(|b| {
+                            drop_inserts_after(
+                                f32::from(window.mouse_position().x),
+                                f32::from(b.origin.x),
+                                f32::from(b.size.width),
+                            )
+                        })
+                    });
+                    on_reorder(dragged.col, c, insert_after, in_pinned, window, cx);
+                }
+            });
+    }
     let body = match callbacks.on_header_menu.clone() {
-        Some(build_menu) => content
-            .id(("grid-th-body", c))
+        Some(build_menu) => body
             .context_menu(move |menu, window, cx| build_menu(c, menu, window, cx))
             .into_any_element(),
-        None => content.into_any_element(),
+        None => body.into_any_element(),
     };
+
+    let drop_bar_overlay = callbacks.on_reorder.is_some().then(|| {
+        let prepaint_view_id = view_id_cell;
+        let prepaint_bounds = header_bounds_cell;
+        canvas(
+            move |bounds, window, _| {
+                let view_id = window.current_view().as_u64();
+                prepaint_view_id.set(Some(view_id));
+                prepaint_bounds.set(Some(bounds));
+                view_id
+            },
+            move |bounds, my_view, window, cx| {
+                if !cx.has_active_drag() {
+                    if cx
+                        .try_global::<ColumnDropIndicator>()
+                        .is_some_and(|g| g.source_view.is_some() || g.target.is_some())
+                    {
+                        let indicator = cx.default_global::<ColumnDropIndicator>();
+                        indicator.source_view = None;
+                        indicator.target = None;
+                    }
+                    return;
+                }
+                let target = cx
+                    .try_global::<ColumnDropIndicator>()
+                    .and_then(|g| g.target);
+                if let Some((v, col, pinned, insert_after)) = target
+                    && v == my_view
+                    && col == c
+                    && pinned == in_pinned
+                {
+                    let x = if insert_after {
+                        bounds.right() - px(HEADER_RESIZE_BAR_PX)
+                    } else {
+                        bounds.origin.x
+                    };
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(x, bounds.origin.y),
+                            size(px(HEADER_RESIZE_BAR_PX), bounds.size.height),
+                        ),
+                        rgb(accent),
+                    ));
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    });
 
     header_cell_shell(p, c, width)
         .hover(|s| s.bg(rgb(p.hover)))
         .child(body)
         .child(grip)
+        .when_some(drop_bar_overlay, |d, overlay| d.child(overlay))
 }
 
 /// Header row styled at [`GridDensity::Standard`] height.
@@ -1512,6 +1724,8 @@ pub fn frame(
 pub enum ColumnsPopoverEvent {
     ToggleVisible(String),
     TogglePin(String),
+    MoveColumnUp(String),
+    MoveColumnDown(String),
     ShowAll,
     PinPrimaryKeys,
     HideAllNullOnPage,
@@ -1530,17 +1744,46 @@ pub struct ColumnPopoverItem {
     pub pinned: bool,
 }
 
-/// Builds a [`ColumnPopoverItem`] list from schema columns, persisted `prefs`, and `resolved`
-/// visibility (ensuring column `0` reflects the zero-visible-columns guard).
+/// Builds a [`ColumnPopoverItem`] list ordered to match the grid (`prefs.pinned` first, then
+/// `prefs.order` and remaining schema columns) with resolved visibility and pin state.
 pub fn column_popover_items(
     columns: &[ColumnInfo],
     prefs: &ColumnLayoutPrefs,
     resolved: &ResolvedColumns,
 ) -> Vec<ColumnPopoverItem> {
-    columns
-        .iter()
-        .enumerate()
-        .map(|(index, col)| {
+    let mut placed = vec![false; columns.len()];
+    let mut ordered_indices = Vec::with_capacity(columns.len());
+
+    for name in &prefs.pinned {
+        if let Some((index, _)) = columns
+            .iter()
+            .enumerate()
+            .find(|(i, col)| !placed[*i] && col.name == *name)
+        {
+            placed[index] = true;
+            ordered_indices.push(index);
+        }
+    }
+    for name in &prefs.order {
+        if let Some((index, _)) = columns
+            .iter()
+            .enumerate()
+            .find(|(i, col)| !placed[*i] && col.name == *name)
+        {
+            placed[index] = true;
+            ordered_indices.push(index);
+        }
+    }
+    for (index, &is_placed) in placed.iter().enumerate() {
+        if !is_placed {
+            ordered_indices.push(index);
+        }
+    }
+
+    ordered_indices
+        .into_iter()
+        .map(|index| {
+            let col = &columns[index];
             let visible = resolved.pinned_indices.contains(&index)
                 || resolved.scroll_indices.contains(&index);
             let pinned = prefs.pinned.iter().any(|p| p == &col.name);
@@ -1554,6 +1797,26 @@ pub fn column_popover_items(
             }
         })
         .collect()
+}
+
+/// Returns `(can_move_up, can_move_down)` for row `idx` within its pinned/unpinned zone,
+/// disabling both when a search filter is active.
+fn popover_row_move_bounds(
+    items: &[ColumnPopoverItem],
+    idx: usize,
+    search_active: bool,
+) -> (bool, bool) {
+    if search_active {
+        return (false, false);
+    }
+    let Some(item) = items.get(idx) else {
+        return (false, false);
+    };
+    let can_up = items[..idx].iter().any(|other| other.pinned == item.pinned);
+    let can_down = items[idx + 1..]
+        .iter()
+        .any(|other| other.pinned == item.pinned);
+    (can_up, can_down)
 }
 
 /// Pure case-insensitive substring filter over `items`, returning matching indices into `items`.
@@ -1643,7 +1906,9 @@ impl Render for ColumnsPopover {
         let visible_count = self.items.iter().filter(|item| item.visible).count();
         let pinned_count = self.items.iter().filter(|item| item.pinned).count();
         let has_pk = self.items.iter().any(|item| item.is_primary_key);
-        let filtered = self.filtered_indices(cx);
+        let query = self.search_input.read(cx).value();
+        let search_active = !query.trim().is_empty();
+        let filtered = filter_popover_columns(&self.items, &query);
 
         let quick_btn = |id: &'static str,
                          label: &'static str,
@@ -1721,10 +1986,24 @@ impl Render for ColumnsPopover {
                 let item = &self.items[idx];
                 let col_idx = item.index;
                 let col_name_vis = item.name.clone();
+                let col_name_up = item.name.clone();
+                let col_name_down = item.name.clone();
                 let col_name_pin = item.name.clone();
                 let disable_hide = item.visible && visible_count <= 1;
                 let pinned = item.pinned;
                 let visible = item.visible;
+                let (can_up, can_down) =
+                    popover_row_move_bounds(&self.items, idx, search_active);
+                let up_tip = if search_active {
+                    "Clear search to reorder"
+                } else {
+                    "Move column up"
+                };
+                let down_tip = if search_active {
+                    "Clear search to reorder"
+                } else {
+                    "Move column down"
+                };
                 let pin_tip = if pinned {
                     "Unpin from left"
                 } else {
@@ -1735,7 +2014,7 @@ impl Render for ColumnsPopover {
                     .id(("col-pop-row", col_idx))
                     .flex()
                     .items_center()
-                    .gap_1p5()
+                    .gap_1()
                     .px_1p5()
                     .py_1()
                     .rounded(px(5.))
@@ -1784,13 +2063,43 @@ impl Render for ColumnsPopover {
                                 d.child(
                                     div()
                                         .flex_none()
-                                        .max_w(px(72.))
+                                        .max_w(px(56.))
                                         .truncate()
                                         .text_size(px(TYPE_SIZE))
                                         .text_color(rgb(p.muted))
                                         .child(item.data_type.to_lowercase()),
                                 )
                             }),
+                    )
+                    .child(
+                        Button::new(("col-up-btn", col_idx))
+                            .icon(Icon::new(IconName::ArrowUp))
+                            .ghost()
+                            .xsmall()
+                            .disabled(!can_up)
+                            .tooltip(up_tip)
+                            .accessibility_label(up_tip)
+                            .text_color(rgb(p.muted))
+                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                cx.emit(ColumnsPopoverEvent::MoveColumnUp(col_name_up.clone()));
+                            })),
+                    )
+                    .child(
+                        Button::new(("col-down-btn", col_idx))
+                            .icon(Icon::new(IconName::ArrowDown))
+                            .ghost()
+                            .xsmall()
+                            .disabled(!can_down)
+                            .tooltip(down_tip)
+                            .accessibility_label(down_tip)
+                            .text_color(rgb(p.muted))
+                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                cx.emit(ColumnsPopoverEvent::MoveColumnDown(
+                                    col_name_down.clone(),
+                                ));
+                            })),
                     )
                     .child(
                         Button::new(("col-pin-btn", col_idx))
@@ -1848,7 +2157,8 @@ mod tests {
 
     use super::{
         ColumnPopoverItem, auto_fit_column_width, column_popover_items, drag_resized_width,
-        filter_popover_columns, should_show_pinned_shadow,
+        drop_inserts_after, filter_popover_columns, popover_row_move_bounds,
+        should_show_pinned_shadow,
     };
 
     fn col(name: &str, data_type: &str, pk: bool) -> ColumnInfo {
@@ -1996,5 +2306,46 @@ mod tests {
             drag_resized_width(120.0, 200.0, 1200.0),
             (GRID_RESIZE_MAX_COL_PX, true)
         );
+    }
+
+    #[test]
+    fn column_drop_side_splits_header_at_midpoint() {
+        assert!(!drop_inserts_after(100.0, 100.0, 80.0));
+        assert!(!drop_inserts_after(139.9, 100.0, 80.0));
+        assert!(!drop_inserts_after(140.0, 100.0, 80.0));
+        assert!(drop_inserts_after(140.1, 100.0, 80.0));
+        assert!(drop_inserts_after(180.0, 100.0, 80.0));
+    }
+
+    #[test]
+    fn column_popover_items_matches_visual_order_and_move_bounds() {
+        let columns = vec![
+            col("id", "integer", true),
+            col("email", "text", false),
+            col("status", "text", false),
+            col("notes", "text", false),
+        ];
+        let prefs = ColumnLayoutPrefs {
+            widths: Default::default(),
+            pinned: vec!["status".into(), "id".into()],
+            hidden: vec!["notes".into()],
+            order: vec!["notes".into(), "email".into()],
+        };
+        let resolved =
+            resolve_columns(&columns, &[80.0, 140.0, 100.0, 140.0], &prefs, 1200.0, 44.0);
+        let items = column_popover_items(&columns, &prefs, &resolved);
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        let indices: Vec<usize> = items.iter().map(|i| i.index).collect();
+        assert_eq!(names, vec!["status", "id", "notes", "email"]);
+        assert_eq!(indices, vec![2, 0, 3, 1]);
+
+        assert_eq!(popover_row_move_bounds(&items, 0, false), (false, true));
+        assert_eq!(popover_row_move_bounds(&items, 1, false), (true, false));
+        assert_eq!(popover_row_move_bounds(&items, 2, false), (false, true));
+        assert_eq!(popover_row_move_bounds(&items, 3, false), (true, false));
+
+        for idx in 0..items.len() {
+            assert_eq!(popover_row_move_bounds(&items, idx, true), (false, false));
+        }
     }
 }

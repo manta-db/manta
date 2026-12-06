@@ -28,8 +28,9 @@ use manta_app::form::engine_label;
 use manta_app::grid::{
     ResolvedColumns, RowIdentityMode, column_editable, column_editable_for_mode,
     edit_block_reason_for, edit_text, find_cells_visible, insert_block_reason, key_columns,
-    next_sort, page_label, parse_cell_input, replace_ignore_case, resolve_columns, row_identity_key,
-    row_identity_mode, row_identity_notice, row_identity_tooltip, row_number_column_width,
+    next_sort, nudge_column_order, page_label, parse_cell_input, reorder_column_layout,
+    replace_ignore_case, resolve_columns, row_identity_key, row_identity_mode,
+    row_identity_notice, row_identity_tooltip, row_number_column_width,
     scroll_x_to_reveal_resolved, split_object_ref, total_pages, unhide_and_reveal_column,
     unmatched_edits_warning,
 };
@@ -1199,6 +1200,68 @@ impl TableView {
         }
     }
 
+    fn cancel_inline_for_moved_column(&mut self, col_name: &str) {
+        let cols = self.page.as_ref().map(|p| p.result.columns.as_slice());
+        let matches_moved = |col: usize| {
+            cols.and_then(|c| c.get(col))
+                .is_some_and(|c| c.name == col_name)
+        };
+        if let Some((_, col)) = self.editing
+            && matches_moved(col)
+        {
+            self.editing = None;
+            self.edit_error = None;
+        }
+        if let Some(((_, col), ..)) = &self.inline_picker
+            && matches_moved(*col)
+        {
+            self.inline_picker = None;
+            self.inline_picker_scroll = None;
+        }
+    }
+
+    fn reorder_columns(
+        &mut self,
+        dragged_name: &str,
+        target_name: &str,
+        insert_after: bool,
+        target_in_pinned: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(page) = &self.page else {
+            return;
+        };
+        if !reorder_column_layout(
+            &mut self.col_prefs,
+            &page.result.columns,
+            dragged_name,
+            target_name,
+            insert_after,
+            target_in_pinned,
+        ) {
+            return;
+        }
+        self.cancel_inline_for_moved_column(dragged_name);
+        self.save_col_prefs();
+        self.refresh_find(cx);
+        self.sync_columns_popover(cx);
+        cx.notify();
+    }
+
+    fn nudge_column(&mut self, col_name: &str, delta: isize, cx: &mut Context<Self>) {
+        let Some(page) = &self.page else {
+            return;
+        };
+        if !nudge_column_order(&mut self.col_prefs, &page.result.columns, col_name, delta) {
+            return;
+        }
+        self.cancel_inline_for_moved_column(col_name);
+        self.save_col_prefs();
+        self.refresh_find(cx);
+        self.sync_columns_popover(cx);
+        cx.notify();
+    }
+
     fn toggle_column_visible(&mut self, col_name: &str, cx: &mut Context<Self>) {
         let Some(resolved) = self.resolve_current_columns_fallback() else {
             return;
@@ -1345,6 +1408,8 @@ impl TableView {
         match event {
             ColumnsPopoverEvent::ToggleVisible(name) => self.toggle_column_visible(name, cx),
             ColumnsPopoverEvent::TogglePin(name) => self.toggle_column_pin(name, cx),
+            ColumnsPopoverEvent::MoveColumnUp(name) => self.nudge_column(name, -1, cx),
+            ColumnsPopoverEvent::MoveColumnDown(name) => self.nudge_column(name, 1, cx),
             ColumnsPopoverEvent::ShowAll => {
                 if !self.col_prefs.hidden.is_empty() {
                     self.col_prefs.hidden.clear();
@@ -3895,8 +3960,9 @@ impl TableView {
                     .ok();
             });
         let weak_fit = cx.entity().downgrade();
+        let col_names_fit = col_names.clone();
         let on_auto_fit: data_grid::HeaderAutoFitFn = Rc::new(move |col_idx, _, cx| {
-            let Some(col_name) = col_names.get(col_idx).cloned() else {
+            let Some(col_name) = col_names_fit.get(col_idx).cloned() else {
                 return;
             };
             weak_fit
@@ -3918,15 +3984,51 @@ impl TableView {
             };
             Self::build_header_menu(&view, col_idx, menu, window, cx)
         });
+        let weak_reorder = cx.entity().downgrade();
+        let col_names_reorder = col_names.clone();
+        let on_reorder: data_grid::HeaderReorderFn =
+            Rc::new(move |dragged_col, target_col, insert_after, target_in_pinned, _, cx| {
+                let Some(dragged_name) = col_names_reorder.get(dragged_col).cloned() else {
+                    return;
+                };
+                let Some(target_name) = col_names_reorder.get(target_col).cloned() else {
+                    return;
+                };
+                weak_reorder
+                    .update(cx, |this, cx| {
+                        this.reorder_columns(
+                            &dragged_name,
+                            &target_name,
+                            insert_after,
+                            target_in_pinned,
+                            cx,
+                        );
+                    })
+                    .ok();
+            });
+        let weak_sort = cx.entity().downgrade();
+        let col_names_sort = col_names;
+        let on_click: data_grid::HeaderClickFn = Rc::new(move |col_idx, ev, _, cx| {
+            let Some(col_name) = col_names_sort.get(col_idx).cloned() else {
+                return;
+            };
+            let shift = ev.modifiers().shift;
+            weak_sort
+                .update(cx, |this, cx| {
+                    this.toggle_sort(&col_name, shift, cx);
+                })
+                .ok();
+        });
         let callbacks = HeaderResizeCallbacks {
             on_resize,
             on_auto_fit,
             on_header_menu: Some(on_header_menu),
+            on_reorder: Some(on_reorder),
+            on_click: Some(on_click),
         };
 
-        let make_header_cell = |c: usize| {
+        let make_header_cell = |c: usize, in_pinned: bool| {
             let column = enriched_cols.get(c).unwrap_or(&page.result.columns[c]);
-            let name = column.name.clone();
             let ranked = self.sort.len() > 1;
             let arrow = self
                 .sort
@@ -3946,18 +4048,19 @@ impl TableView {
                 px(resolved.effective_widths[c]),
                 column,
                 arrow,
+                in_pinned,
                 &callbacks,
             )
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
-                this.toggle_sort(&name, e.modifiers().shift, cx)
-            }))
         };
 
         let scroll_header = data_grid::header_row_with_density(
             p,
             density,
-            resolved.scroll_indices.iter().copied().map(&make_header_cell),
+            resolved
+                .scroll_indices
+                .iter()
+                .copied()
+                .map(|c| make_header_cell(c, false)),
         );
         let draft_count = self.staged.inserts.len();
         let total_rows = draft_count + page.result.rows.len();
@@ -3995,7 +4098,11 @@ impl TableView {
             let pinned_header = data_grid::header_row_with_density(
                 p,
                 density,
-                resolved.pinned_indices.iter().copied().map(&make_header_cell),
+                resolved
+                    .pinned_indices
+                    .iter()
+                    .copied()
+                    .map(|c| make_header_cell(c, true)),
             );
             let resolved_pinned = resolved.clone();
             let pinned_rows = uniform_list(
