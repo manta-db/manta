@@ -10,7 +10,10 @@ use manta_core::{MantaError, Result};
 /// Quotes an identifier for `engine`, doubling embedded quote characters.
 pub fn quote_ident(engine: EngineKind, ident: &str) -> String {
     match engine {
-        EngineKind::MySql | EngineKind::MariaDb => format!("`{}`", ident.replace('`', "``")),
+        EngineKind::MySql | EngineKind::MariaDb | EngineKind::ClickHouse => {
+            format!("`{}`", ident.replace('`', "``"))
+        }
+        EngineKind::MsSql => format!("[{}]", ident.replace(']', "]]")),
         _ => format!("\"{}\"", ident.replace('"', "\"\"")),
     }
 }
@@ -49,10 +52,22 @@ pub fn build_page_sql_in(
         "SELECT COUNT(*) {}",
         from_clause(engine, schema, &req.object, req.filter.as_deref())
     );
-    (
-        format!("{sql} LIMIT {} OFFSET {}", req.limit, req.offset),
-        count,
-    )
+    let page = if engine == EngineKind::MsSql {
+        if req.sort.is_empty() {
+            format!(
+                "{sql} ORDER BY (SELECT NULL) OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
+                req.offset, req.limit
+            )
+        } else {
+            format!(
+                "{sql} OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
+                req.offset, req.limit
+            )
+        }
+    } else {
+        format!("{sql} LIMIT {} OFFSET {}", req.limit, req.offset)
+    };
+    (page, count)
 }
 
 /// Builds `SELECT *` over the object with an optional filter and sort, without a limit.
@@ -178,6 +193,7 @@ fn build_where_clauses(
             param += 1;
             let ph = match engine {
                 EngineKind::Postgres => format!("${p}"),
+                EngineKind::MsSql => format!("@P{p}"),
                 _ => "?".to_string(),
             };
             out.push(format!("{} = {ph}", quote_ident(engine, col)));
@@ -210,6 +226,7 @@ pub fn build_edit_sql_in(
     }
     let placeholder = |n: usize| match engine {
         EngineKind::Postgres => format!("${n}"),
+        EngineKind::MsSql => format!("@P{n}"),
         _ => "?".to_string(),
     };
     let mut sets = Vec::with_capacity(1 + edit.extra_sets.len());
@@ -265,6 +282,7 @@ pub fn build_insert_sql_in(
     let placeholders: Vec<String> = (1..=insert.values.len())
         .map(|n| match engine {
             EngineKind::Postgres => format!("${n}"),
+            EngineKind::MsSql => format!("@P{n}"),
             _ => "?".to_string(),
         })
         .collect();
@@ -306,6 +324,7 @@ pub fn build_delete_sql_in(
 /// Conservative bind-parameter limit per statement for `engine`.
 pub fn max_bind_params(engine: EngineKind) -> usize {
     match engine {
+        EngineKind::MsSql => 2_000,
         EngineKind::Sqlite => 32_000,
         _ => 60_000,
     }

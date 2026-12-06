@@ -5,9 +5,13 @@ compile_error!("features `sqlite` and `sqlcipher` are mutually exclusive");
 
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 mod cancel;
+#[cfg(feature = "clickhouse")]
+pub mod clickhouse;
 #[cfg(feature = "duckdb")]
 pub mod duckdb;
 pub mod manager;
+#[cfg(feature = "mssql")]
+pub mod mssql;
 #[cfg(feature = "mysql")]
 pub mod mysql;
 #[cfg(feature = "postgres")]
@@ -29,7 +33,7 @@ use crate::ssh::SshTunnelManager;
 /// (PostgreSQL, MySQL, MariaDB) share `ssh`; each driver owns its tunnel for its lifetime.
 // Without a tunnelling driver `ssh` (and, with no driver at all, `reg`) goes unused.
 #[cfg_attr(
-    not(any(feature = "postgres", feature = "mysql")),
+    not(any(feature = "postgres", feature = "mysql", feature = "clickhouse", feature = "mssql")),
     allow(unused_variables)
 )]
 pub fn register_builtin_drivers(reg: &mut DriverRegistry, ssh: Arc<SshTunnelManager>) {
@@ -79,6 +83,34 @@ pub fn register_builtin_drivers(reg: &mut DriverRegistry, ssh: Arc<SshTunnelMana
                 let ssh = ssh.clone();
                 Box::pin(async move {
                     let drv = mysql::MySqlDriver::connect(&cfg, &secrets, ssh).await?;
+                    Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
+                })
+            }),
+        );
+    }
+    #[cfg(feature = "clickhouse")]
+    {
+        let ssh = ssh.clone();
+        reg.register(
+            manta_core::connection::EngineKind::ClickHouse,
+            Arc::new(move |(cfg, secrets)| {
+                let ssh = ssh.clone();
+                Box::pin(async move {
+                    let drv = clickhouse::ClickHouseDriver::connect(&cfg, &secrets, ssh).await?;
+                    Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
+                })
+            }),
+        );
+    }
+    #[cfg(feature = "mssql")]
+    {
+        let ssh = ssh.clone();
+        reg.register(
+            manta_core::connection::EngineKind::MsSql,
+            Arc::new(move |(cfg, secrets)| {
+                let ssh = ssh.clone();
+                Box::pin(async move {
+                    let drv = mssql::MsSqlDriver::connect(&cfg, &secrets, ssh).await?;
                     Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
                 })
             }),

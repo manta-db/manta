@@ -47,7 +47,7 @@ pub struct EngineProfile {
 }
 
 /// Engines the app can connect to (those with a built-in driver), in picker order.
-pub const PROFILES: [EngineProfile; 5] = [
+pub const PROFILES: [EngineProfile; 7] = [
     EngineProfile {
         engine: EngineKind::Sqlite,
         category: Category::Relational,
@@ -69,9 +69,19 @@ pub const PROFILES: [EngineProfile; 5] = [
         aliases: &["maria", "mariadb"],
     },
     EngineProfile {
+        engine: EngineKind::MsSql,
+        category: Category::Relational,
+        aliases: &["mssql", "sqlserver", "tsql"],
+    },
+    EngineProfile {
         engine: EngineKind::DuckDb,
         category: Category::Analytics,
         aliases: &["duckdb", "duck"],
+    },
+    EngineProfile {
+        engine: EngineKind::ClickHouse,
+        category: Category::Analytics,
+        aliases: &["clickhouse", "ch"],
     },
 ];
 
@@ -124,7 +134,7 @@ pub fn default_port(engine: EngineKind) -> Option<u16> {
         EngineKind::Postgres => Some(5432),
         EngineKind::MySql | EngineKind::MariaDb => Some(3306),
         EngineKind::MsSql => Some(1433),
-        EngineKind::ClickHouse => Some(9000),
+        EngineKind::ClickHouse => Some(8123),
         EngineKind::MongoDb => Some(27017),
         EngineKind::Redis => Some(6379),
         EngineKind::Sqlite | EngineKind::DuckDb => None,

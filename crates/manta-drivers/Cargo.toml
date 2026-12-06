@@ -4,12 +4,14 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-default = ["sqlite", "postgres", "mysql", "duckdb"]
+default = ["sqlite", "postgres", "mysql", "duckdb", "clickhouse", "mssql"]
 sqlite = ["dep:rusqlite", "rusqlite/bundled"]
 # Mutually exclusive with `sqlite`. Not built or verified in CI of this task.
 postgres = ["dep:bytes", "dep:tokio-postgres", "dep:deadpool-postgres", "dep:tokio-postgres-rustls"]
 mysql = ["dep:mysql_async"]
 duckdb = ["dep:duckdb", "dep:chrono"]
+clickhouse = ["dep:tokio-rustls"]
+mssql = ["dep:tiberius", "dep:tokio-util", "dep:futures-util", "dep:chrono"]
 sqlcipher = ["dep:rusqlite", "rusqlite/bundled-sqlcipher-vendored-openssl"]
 
 [dependencies]
@@ -19,6 +21,7 @@ deadpool-postgres = { version = "0.14", optional = true }
 chrono = { version = "0.4", optional = true }
 dirs = "6"
 duckdb = { version = "1.20001", optional = true, features = ["bundled"] }
+futures-util = { version = "0.3", optional = true }
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 manta-core = { path = "../manta-core" }
 mysql_async = { version = "0.37", optional = true, default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"] }
@@ -30,9 +33,12 @@ rustls-native-certs = "0.8"
 rustls-pemfile = "2"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+tiberius = { version = "0.13", optional = true, default-features = false, features = ["tds73", "rustls", "chrono", "rust_decimal"] }
 tokio = { workspace = true, features = ["sync", "rt", "net", "io-util", "time", "macros", "process"] }
 tokio-postgres = { version = "0.7", optional = true }
 tokio-postgres-rustls = { version = "0.14", optional = true, features = ["ring"] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
+tokio-util = { version = "0.7", optional = true, features = ["compat"] }
 uuid = { workspace = true, features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
