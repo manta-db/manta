@@ -73,7 +73,6 @@ impl RunHistory {
     }
 
     /// Updates the history retention window used on subsequent prunes.
-    #[allow(dead_code)] // Wired by the Settings drawer in Wave 2 Task 2.
     pub fn set_retention_days(&mut self, days: HistoryRetentionDays) {
         self.retention_days = days;
     }

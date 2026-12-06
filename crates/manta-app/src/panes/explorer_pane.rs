@@ -26,13 +26,14 @@ use manta_app::explorer::{
 use manta_app::grid::{object_ref, split_object_ref};
 use manta_app::table_ops::TableOpKind;
 use manta_app::ui::brand::agent_icon;
-use manta_app::ui::chrome::{empty_state, prod_safety_strip};
+use manta_app::ui::chrome::{empty_state, prod_safety_strip, status_footer_frame};
 use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, COUNT_CHIP_ALPHA, composite, empty_view, engine_badge, env_dot,
-    error_state, ghost_button, icon_button, primary_button, section_label,
+    error_state, ghost_button, icon_button, kbd, primary_button, section_label,
 };
+use manta_app::ui::shortcuts::SHORTCUTS_SHORTCUT_LABEL;
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::{Palette, SUB_STRIP_HEIGHT};
+use manta_app::ui::tokens::{Palette, STATUS_FOOTER_HEIGHT, SUB_STRIP_HEIGHT};
 use manta_core::agent::AgentKind;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::RoutineInfo;
@@ -45,9 +46,21 @@ use crate::views::plus_menu::menu_item;
 use crate::views::routine_view::routine_icon;
 
 const MENU_WIDTH: f32 = 184.;
+const HELP_MENU_WIDTH: f32 = 234.;
 const SWITCHER_WIDTH: f32 = 320.;
 const MAX_VISIBLE_TAGS: usize = 3;
 const INDENT: f32 = 12.;
+
+const SETTINGS_TOOLTIP: &str = if cfg!(target_os = "macos") {
+    "Settings (Cmd+,)"
+} else {
+    "Settings (Ctrl+,)"
+};
+
+const DOCS_URL: &str = "https://github.com/manta-db/manta#readme";
+const CHANGELOG_URL: &str = "https://github.com/manta-db/manta/releases";
+const ISSUES_URL: &str = "https://github.com/manta-db/manta/issues";
+const GITHUB_URL: &str = "https://github.com/manta-db/manta";
 
 const ER_DIAGRAM_HEADER_TOOLTIP: &str = if cfg!(target_os = "macos") {
     "View ER Diagram (Cmd+Shift+D)"
@@ -105,9 +118,158 @@ fn pane_shell(p: &Palette) -> Div {
         .size_full()
         .flex()
         .flex_col()
+        .overflow_hidden()
         .bg(rgb(p.sidebar))
         .border_r_1()
         .border_color(rgb(p.border))
+}
+
+fn explorer_footer(shell: &Shell, cx: &mut Context<Shell>) -> Div {
+    let p = palette(cx);
+    let weak_help = cx.entity().downgrade();
+    let help_menu = Popover::new("explorer-help-menu-popover")
+        .anchor(Anchor::BottomLeft)
+        .open(shell.help_menu_open)
+        .on_open_change(move |open, _, cx| {
+            weak_help
+                .update(cx, |this, cx| this.set_help_menu_open(*open, cx))
+                .ok();
+        })
+        .trigger(
+            icon_button(
+                "explorer-help-btn",
+                IconName::CircleQuestionMark,
+                "Help & Shortcuts",
+            )
+            .xsmall()
+            .selected(shell.help_menu_open),
+        )
+        .p_1p5()
+        .when(shell.help_menu_open, |pop| pop.child(render_help_menu(cx)));
+
+    status_footer_frame(p)
+        .h(px(STATUS_FOOTER_HEIGHT))
+        .px_2()
+        .gap_1()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_0p5()
+                .child(
+                    icon_button("explorer-settings-btn", IconName::Settings, SETTINGS_TOOLTIP)
+                        .xsmall()
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.open_settings_dialog(window, cx)
+                        })),
+                )
+                .child(help_menu),
+        )
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(p.muted))
+                .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+        )
+}
+
+fn help_url_item(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    url: &'static str,
+    p: &Palette,
+    cx: &mut Context<Shell>,
+) -> Stateful<Div> {
+    menu_item(id, icon, label, cx)
+        .child(
+            Icon::new(IconName::ArrowUpRight)
+                .size_3()
+                .flex_none()
+                .text_color(rgb(p.muted)),
+        )
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            cx.open_url(url);
+            this.set_help_menu_open(false, cx);
+        }))
+}
+
+fn render_help_menu(cx: &mut Context<Shell>) -> Div {
+    let p = palette(cx);
+    let version_row_label = concat!("Manta v", env!("CARGO_PKG_VERSION"));
+    div()
+        .w(px(HELP_MENU_WIDTH))
+        .flex()
+        .flex_col()
+        .child(
+            menu_item(
+                "help-menu-shortcuts",
+                IconName::Keyboard,
+                "Keyboard Shortcuts",
+                cx,
+            )
+            .child(kbd(SHORTCUTS_SHORTCUT_LABEL, cx).flex_none())
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.set_help_menu_open(false, cx);
+                this.open_shortcuts_dialog(window, cx);
+            })),
+        )
+        .child(div().my_1().h(px(1.)).bg(rgb(p.border)))
+        .child(help_url_item(
+            "help-menu-docs",
+            IconName::BookOpen,
+            "Docs",
+            DOCS_URL,
+            p,
+            cx,
+        ))
+        .child(help_url_item(
+            "help-menu-changelog",
+            IconName::ScrollText,
+            "Changelog",
+            CHANGELOG_URL,
+            p,
+            cx,
+        ))
+        .child(help_url_item(
+            "help-menu-issues",
+            IconName::MessageSquare,
+            "Send Feedback / Issues",
+            ISSUES_URL,
+            p,
+            cx,
+        ))
+        .child(div().my_1().h(px(1.)).bg(rgb(p.border)))
+        .child(help_url_item(
+            "help-menu-github",
+            IconName::Github,
+            "GitHub",
+            GITHUB_URL,
+            p,
+            cx,
+        ))
+        .child(div().my_1().h(px(1.)).bg(rgb(p.border)))
+        .child(
+            menu_item("help-menu-version", IconName::Copy, version_row_label, cx)
+                .child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(rgb(p.muted))
+                        .child("Copy"),
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    let info = format!(
+                        "Manta v{} ({} {})",
+                        env!("CARGO_PKG_VERSION"),
+                        std::env::consts::OS,
+                        std::env::consts::ARCH
+                    );
+                    cx.write_to_clipboard(ClipboardItem::new_string(info));
+                    this.set_help_menu_open(false, cx);
+                })),
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -327,6 +489,7 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
             )
         })
         .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+        .child(explorer_footer(shell, cx))
 }
 
 // ---------------------------------------------------------------------------
@@ -411,6 +574,7 @@ fn render_connected(shell: &Shell, conn: &ConnectionConfig, cx: &mut Context<She
             )
         })
         .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+        .child(explorer_footer(shell, cx))
 }
 
 fn switcher_header(

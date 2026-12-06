@@ -52,21 +52,24 @@ use manta_app::state::{
     WorkspaceState, notification_body, now_ms,
 };
 use manta_app::table_ops::{TableOpKind, TableOpState};
+use manta_app::table_prefs::default_table_prefs_path;
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::env_label;
 use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, PaletteTarget};
-use manta_app::ui::prefs::{ThemePref, UiPrefs};
+use manta_app::ui::prefs::{
+    HistoryRetentionDays, PageSize, ThemePref, UiPrefs, default_ui_prefs_path,
+};
 use manta_app::ui::shortcuts::{
     self, CloseOverlay, ExportData, ImportFile, NewQuery, OpenApprovals, OpenCompareSync,
-    OpenConnectionHub, OpenErDiagram, OpenPalette, OpenTable, ToggleCompactDensity,
-    ToggleExplorer, ToggleRightDock,
+    OpenConnectionHub, OpenErDiagram, OpenPalette, OpenSettings, OpenShortcuts, OpenTable,
+    ToggleCompactDensity, ToggleExplorer, ToggleRightDock,
 };
 use manta_app::ui::theme_runtime::{
     ActiveTheme, current_ui_prefs, palette, save_ui_prefs, set_theme_pref,
 };
 use manta_app::ui::tokens::{
-    EXPLORER_DEFAULT_WIDTH, EXPLORER_MAX_WIDTH, EXPLORER_MIN_WIDTH, RIGHT_DOCK_DEFAULT_WIDTH,
-    RIGHT_DOCK_MAX_WIDTH, RIGHT_DOCK_MIN_WIDTH,
+    EXPLORER_DEFAULT_WIDTH, EXPLORER_MAX_WIDTH, EXPLORER_MIN_WIDTH, GridDensity,
+    RIGHT_DOCK_DEFAULT_WIDTH, RIGHT_DOCK_MAX_WIDTH, RIGHT_DOCK_MIN_WIDTH,
 };
 use manta_core::agent::{AgentKind, AgentLaunchSpec};
 use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalState};
@@ -112,7 +115,9 @@ use crate::views::query_editor::{
 use crate::views::result_grid::ResultGrid;
 use crate::views::right_dock;
 use crate::views::routine_view::{RoutineEvent, RoutineView};
+use crate::views::settings_dialog::{SettingsDialog, SettingsEvent, SettingsPaths};
 use crate::views::shell_slot::ShellSlot;
+use crate::views::shortcuts_dialog::{ShortcutsDialog, ShortcutsDialogEvent};
 use crate::views::structure_editor::{StructureEditor, StructureEvent};
 use crate::views::tabular_grid::{
     OpenDataRewind, OpenImportData, OpenJump, OpenQueryFromStructure, RequestCompactDensity,
@@ -184,6 +189,8 @@ pub struct Shell {
     pub(crate) switcher_filter: Entity<InputState>,
     /// Whether the Explorer header `⋯` actions popover is open.
     pub(crate) explorer_menu_open: bool,
+    /// Whether the bottom-left Explorer Help popover is open.
+    pub(crate) help_menu_open: bool,
     /// Show only favorited connections in the sidebar.
     pub(crate) conn_filter_favorites: bool,
     /// Active sidebar tag filter (set by clicking a tag pill on a connection row).
@@ -293,6 +300,14 @@ pub struct Shell {
     agent_error: Option<String>,
     /// Active MCP Server configuration modal, when open.
     mcp_dialog: Option<(Entity<McpDialog>, Subscription)>,
+    /// Active Settings modal, when open.
+    settings_dialog: Option<(Entity<SettingsDialog>, Subscription)>,
+    /// Where keyboard focus returns when `settings_dialog` closes.
+    settings_restore_focus: Option<FocusHandle>,
+    /// Active Keyboard Shortcuts modal, when open.
+    shortcuts_dialog: Option<(Entity<ShortcutsDialog>, Subscription)>,
+    /// Where keyboard focus returns when `shortcuts_dialog` closes.
+    shortcuts_restore_focus: Option<FocusHandle>,
     /// Loaded workspace MCP token (kept in memory once MCP is enabled or dialog is opened).
     mcp_token: Option<String>,
     mcp_token_error: Option<String>,
@@ -418,6 +433,7 @@ impl Shell {
             switcher_open: false,
             switcher_filter,
             explorer_menu_open: false,
+            help_menu_open: false,
             conn_filter_favorites: false,
             conn_filter_tag: None,
             favorite_in_flight: HashSet::new(),
@@ -468,6 +484,10 @@ impl Shell {
             focus,
             agent_error: None,
             mcp_dialog: None,
+            settings_dialog: None,
+            settings_restore_focus: None,
+            shortcuts_dialog: None,
+            shortcuts_restore_focus: None,
             mcp_token,
             mcp_token_error,
             ui_prefs,
@@ -859,6 +879,7 @@ impl Shell {
         }
         self.switcher_open = false;
         self.explorer_menu_open = false;
+        self.help_menu_open = false;
         self.row_menu = None;
         self.state.select_connection(id.clone());
         match self.databases.get(&id) {
@@ -1003,6 +1024,7 @@ impl Shell {
     ) {
         if open {
             self.explorer_menu_open = false;
+            self.help_menu_open = false;
             self.row_menu = None;
             self.switcher_filter
                 .update(cx, |input, cx| input.set_value("", window, cx));
@@ -1015,9 +1037,20 @@ impl Shell {
     pub(crate) fn set_explorer_menu_open(&mut self, open: bool, cx: &mut Context<Self>) {
         if open {
             self.switcher_open = false;
+            self.help_menu_open = false;
             self.row_menu = None;
         }
         self.explorer_menu_open = open;
+        cx.notify();
+    }
+
+    pub(crate) fn set_help_menu_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.switcher_open = false;
+            self.explorer_menu_open = false;
+            self.row_menu = None;
+        }
+        self.help_menu_open = open;
         cx.notify();
     }
 
@@ -2639,6 +2672,7 @@ impl Shell {
     /// Collapses or reopens the unified Explorer sidebar; saved off the UI thread.
     pub(crate) fn toggle_explorer(&mut self, cx: &mut Context<Self>) {
         self.ui_prefs.toggle_explorer();
+        self.help_menu_open = false;
         let collapsed = self.ui_prefs.explorer_collapsed;
         save_ui_prefs(cx, |prefs| prefs.explorer_collapsed = collapsed);
         cx.notify();
@@ -2830,6 +2864,7 @@ impl Shell {
         }
         self.switcher_open = false;
         self.explorer_menu_open = false;
+        self.help_menu_open = false;
         self.row_menu = None;
         self.state.open_connection_hub();
         self.sync_inspector_flags(cx);
@@ -2912,6 +2947,7 @@ impl Shell {
         self.plus_menu.open = false;
         self.switcher_open = false;
         self.explorer_menu_open = false;
+        self.help_menu_open = false;
         self.row_menu = None;
         self.palette.items = self.palette_items(cx);
         self.palette.filter = filter;
@@ -2988,6 +3024,7 @@ impl Shell {
         }
         self.switcher_open = false;
         self.explorer_menu_open = false;
+        self.help_menu_open = false;
         self.row_menu = None;
         if self.state.active_worktree_key() != Some(&key) {
             let conn_id = key.connection_id.clone();
@@ -3047,7 +3084,8 @@ impl Shell {
             AppAction::OpenErDiagram => self.open_er_diagram_in_active(window, cx),
             AppAction::OpenCompareSync => self.open_compare_sync_in_active(window, cx),
             AppAction::OpenServerDashboard => self.open_server_dashboard_in_active(window, cx),
-            AppAction::OpenSettings | AppAction::OpenShortcuts => {}
+            AppAction::OpenSettings => self.open_settings_dialog(window, cx),
+            AppAction::OpenShortcuts => self.open_shortcuts_dialog(window, cx),
         }
         cx.notify();
     }
@@ -3202,6 +3240,12 @@ impl Shell {
             "Toggle Compact Grid Density",
             None,
             AppAction::ToggleCompactDensity,
+        ));
+        items.push(action("Settings…", None, AppAction::OpenSettings));
+        items.push(action(
+            "Keyboard Shortcuts",
+            None,
+            AppAction::OpenShortcuts,
         ));
 
         // Open tabs and agents, active worktree first, then the others by key.
@@ -3370,6 +3414,8 @@ impl Shell {
             || self.backup_dialog.is_some()
             || self.rewind_dialog.is_some()
             || self.mcp_dialog.is_some()
+            || self.settings_dialog.is_some()
+            || self.shortcuts_dialog.is_some()
             || self.import_modal.is_some()
             || self.delete_confirm.is_some()
             || self.close_export_confirm.is_some()
@@ -3403,6 +3449,14 @@ impl Shell {
             return;
         }
         if let Some((dialog, _)) = &self.mcp_dialog {
+            dialog.update(cx, |d, cx| d.focus_initial(window, cx));
+            return;
+        }
+        if let Some((dialog, _)) = &self.settings_dialog {
+            dialog.update(cx, |d, cx| d.focus_initial(window, cx));
+            return;
+        }
+        if let Some((dialog, _)) = &self.shortcuts_dialog {
             dialog.update(cx, |d, cx| d.focus_initial(window, cx));
             return;
         }
@@ -3486,6 +3540,10 @@ impl Shell {
             }
         } else if self.mcp_dialog.is_some() {
             self.close_mcp_dialog(window, cx);
+        } else if self.settings_dialog.is_some() {
+            self.close_settings_dialog(window, cx);
+        } else if self.shortcuts_dialog.is_some() {
+            self.close_shortcuts_dialog(window, cx);
         } else if let Some(confirm) = &self.table_confirm {
             if !confirm.running {
                 self.cancel_table_op(window, cx);
@@ -3498,6 +3556,8 @@ impl Shell {
             self.set_explorer_switcher_open(false, window, cx);
         } else if self.explorer_menu_open {
             self.set_explorer_menu_open(false, cx);
+        } else if self.help_menu_open {
+            self.set_help_menu_open(false, cx);
         } else if self.row_menu.is_some() {
             self.row_menu = None;
             cx.notify();
@@ -3527,6 +3587,7 @@ impl Shell {
         }
         self.switcher_open = false;
         self.explorer_menu_open = false;
+        self.help_menu_open = false;
         self.row_menu = None;
         let services = self.form_services();
         let form = cx.new(|cx| ConnectionFormView::new(services, window, cx));
@@ -3547,6 +3608,7 @@ impl Shell {
         }
         self.switcher_open = false;
         self.explorer_menu_open = false;
+        self.help_menu_open = false;
         self.row_menu = None;
         let store = self.services.store.clone();
         let job = self.services.runtime.spawn_blocking(move || {
@@ -3947,6 +4009,7 @@ impl Shell {
         if open {
             self.switcher_open = false;
             self.explorer_menu_open = false;
+            self.help_menu_open = false;
             self.row_menu = Some(key);
         } else if self.row_menu.as_ref() == Some(&key) {
             self.row_menu = None;
@@ -3967,6 +4030,8 @@ impl Shell {
             || self.table_confirm.is_some()
             || self.import_modal.is_some()
             || self.mcp_dialog.is_some()
+            || self.settings_dialog.is_some()
+            || self.shortcuts_dialog.is_some()
             || self.connection_import_dialog.is_some()
             || self.backup_dialog.is_some()
             || self.rewind_dialog.is_some()
@@ -5395,6 +5460,146 @@ impl Shell {
         }
     }
 
+    pub(crate) fn open_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_modal_open(cx) {
+            return;
+        }
+        if self.palette.open {
+            self.close_palette(window, cx);
+        }
+        if self.plus_menu.open {
+            self.set_plus_menu_open(self.plus_menu.group, false, window, cx);
+        }
+        self.switcher_open = false;
+        self.explorer_menu_open = false;
+        self.help_menu_open = false;
+        self.row_menu = None;
+
+        let prefs = current_ui_prefs(cx);
+        let paths = SettingsPaths {
+            ui_prefs: default_ui_prefs_path(),
+            table_prefs: default_table_prefs_path(),
+            history_db: self.services.data_dir.join("history.db"),
+        };
+        let dialog = cx.new(|cx| SettingsDialog::new(&prefs, paths, cx));
+        let sub = cx.subscribe_in(&dialog, window, |shell, _, ev: &SettingsEvent, window, cx| {
+            shell.handle_settings_event(ev, window, cx);
+        });
+        self.settings_restore_focus = window.focused(cx);
+        dialog.update(cx, |d, cx| d.focus_initial(window, cx));
+        self.settings_dialog = Some((dialog, sub));
+        cx.notify();
+    }
+
+    fn close_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_dialog.take().is_some() {
+            let restore = self
+                .settings_restore_focus
+                .take()
+                .unwrap_or_else(|| self.focus.clone());
+            restore.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn handle_settings_event(
+        &mut self,
+        ev: &SettingsEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            SettingsEvent::SetTheme(pref) => {
+                self.ui_prefs.theme = *pref;
+                set_theme_pref(*pref, window, cx);
+            }
+            SettingsEvent::SetGridDensity(density) => {
+                if self.ui_prefs.grid_density != *density {
+                    self.ui_prefs.grid_density = *density;
+                    let d: GridDensity = *density;
+                    save_ui_prefs(cx, move |prefs| prefs.grid_density = d);
+                    cx.refresh_windows();
+                    cx.notify();
+                }
+            }
+            SettingsEvent::SetDefaultPageSize(page_size) => {
+                if self.ui_prefs.default_page_size != *page_size {
+                    self.ui_prefs.default_page_size = *page_size;
+                    let ps: PageSize = *page_size;
+                    save_ui_prefs(cx, move |prefs| prefs.default_page_size = ps);
+                    cx.notify();
+                }
+            }
+            SettingsEvent::SetExplorerPinConnections(pinned) => {
+                if self.ui_prefs.explorer_pin_connections != *pinned {
+                    self.ui_prefs.explorer_pin_connections = *pinned;
+                    let p = *pinned;
+                    save_ui_prefs(cx, move |prefs| prefs.explorer_pin_connections = p);
+                    cx.notify();
+                }
+            }
+            SettingsEvent::SetHistoryPaused(paused) => {
+                let p = *paused;
+                self.ui_prefs.history_paused = p;
+                self.run_history.update(cx, |rh, cx| rh.set_paused(p, cx));
+                cx.notify();
+            }
+            SettingsEvent::SetHistoryRetentionDays(days) => {
+                let d: HistoryRetentionDays = *days;
+                self.ui_prefs.history_retention_days = d;
+                self.run_history.update(cx, |rh, _| rh.set_retention_days(d));
+                save_ui_prefs(cx, move |prefs| prefs.history_retention_days = d);
+                cx.notify();
+            }
+            SettingsEvent::ResetAllColumnLayouts => {
+                self.services.table_prefs.reset_all_column_layouts();
+                for (view, _) in self.tables.values() {
+                    view.update(cx, |tv, cx| tv.reload_column_prefs(cx));
+                }
+                cx.notify();
+            }
+            SettingsEvent::Closed => self.close_settings_dialog(window, cx),
+        }
+    }
+
+    pub(crate) fn open_shortcuts_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_modal_open(cx) {
+            return;
+        }
+        if self.palette.open {
+            self.close_palette(window, cx);
+        }
+        if self.plus_menu.open {
+            self.set_plus_menu_open(self.plus_menu.group, false, window, cx);
+        }
+        self.switcher_open = false;
+        self.explorer_menu_open = false;
+        self.help_menu_open = false;
+        self.row_menu = None;
+
+        let dialog = cx.new(|cx| ShortcutsDialog::new(window, cx));
+        let sub = cx.subscribe_in(&dialog, window, |shell, _, ev: &ShortcutsDialogEvent, window, cx| {
+            match ev {
+                ShortcutsDialogEvent::Closed => shell.close_shortcuts_dialog(window, cx),
+            }
+        });
+        self.shortcuts_restore_focus = window.focused(cx);
+        dialog.update(cx, |d, cx| d.focus_initial(window, cx));
+        self.shortcuts_dialog = Some((dialog, sub));
+        cx.notify();
+    }
+
+    fn close_shortcuts_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shortcuts_dialog.take().is_some() {
+            let restore = self
+                .shortcuts_restore_focus
+                .take()
+                .unwrap_or_else(|| self.focus.clone());
+            restore.focus(window, cx);
+            cx.notify();
+        }
+    }
+
     fn set_mcp_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if enabled {
             match load_or_create_mcp_token(&self.services.data_dir) {
@@ -5690,6 +5895,12 @@ impl Render for Shell {
                     this.toggle_compact_density(cx)
                 }),
             )
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.open_settings_dialog(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenShortcuts, window, cx| {
+                this.open_shortcuts_dialog(window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &CloseOverlay, window, cx| this.close_overlay(window, cx)),
             )
@@ -5775,6 +5986,12 @@ impl Render for Shell {
                 ImportModal::Sql { view, .. } => d.child(view.clone()),
             })
             .when_some(self.mcp_dialog.as_ref(), |d, (dialog, _)| {
+                d.child(dialog.clone())
+            })
+            .when_some(self.settings_dialog.as_ref(), |d, (dialog, _)| {
+                d.child(dialog.clone())
+            })
+            .when_some(self.shortcuts_dialog.as_ref(), |d, (dialog, _)| {
                 d.child(dialog.clone())
             })
             .when_some(self.connection_import_dialog.as_ref(), |d, (dialog, _)| {

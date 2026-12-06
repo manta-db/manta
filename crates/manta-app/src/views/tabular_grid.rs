@@ -568,6 +568,16 @@ impl TableView {
         self.load_page(cx);
     }
 
+    /// Reloads persisted column layout preferences (e.g. after a global layout reset).
+    pub fn reload_column_prefs(&mut self, cx: &mut Context<Self>) {
+        self.col_prefs = self.table_prefs.get(&self.prefs_key).columns;
+        self.cancel_inline_for_hidden_columns(true);
+        self.h_scroll.set_offset(point(px(0.), px(0.)));
+        self.refresh_find(cx);
+        self.sync_columns_popover(cx);
+        cx.notify();
+    }
+
     /// Reloads schema and data when another tab for the same object committed DDL changes.
     pub fn refresh_after_external_schema_change(&mut self, cx: &mut Context<Self>) {
         self.load_schema(cx);
