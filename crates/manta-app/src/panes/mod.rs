@@ -231,6 +231,8 @@ pub struct Shell {
     transfer_dialog: Option<(Entity<TransferDialog>, Subscription)>,
     /// Standalone Data Files viewer (CSV/TSV/JSON/JSONL/XLSX without a DB connection).
     pub(crate) data_file_view: Option<(Entity<DataFileView>, Subscription)>,
+    /// Cached `.sql` files + Git status per linked worktree folder (`"<conn>::<db>"`).
+    pub(crate) linked_sql_cache: HashMap<String, Vec<manta_app::workspace_folders::LinkedSqlFile>>,
     /// Where keyboard focus returns when `rewind_dialog` closes.
     rewind_restore_focus: Option<FocusHandle>,
     /// Connection row whose menu (Favorite, Edit…, Delete…) is open.
@@ -468,6 +470,7 @@ impl Shell {
             rewind_dialog: None,
             transfer_dialog: None,
             data_file_view: None,
+            linked_sql_cache: HashMap::new(),
             rewind_restore_focus: None,
             row_menu: None,
             delete_confirm: None,
@@ -1029,8 +1032,9 @@ impl Shell {
             self.objects.get(&key),
             Some(Loadable::Loading | Loadable::Ready(_))
         ) {
-            self.load_objects(key, cx);
+            self.load_objects(key.clone(), cx);
         }
+        self.refresh_linked_sql_folder(&key, cx);
         self.sync_inspector_flags(cx);
         cx.notify();
     }
@@ -4413,6 +4417,185 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn link_sql_folder_picker(
+        &mut self,
+        key: WorktreeKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_modal_open(cx) {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Link local SQL folder".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(dir) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |shell, cx| {
+                let fkey = manta_app::workspace_folders::worktree_folder_key(
+                    &key.connection_id,
+                    &key.database,
+                );
+                shell
+                    .ui_prefs
+                    .linked_sql_folders
+                    .insert(fkey.clone(), dir.clone());
+                save_ui_prefs(cx, move |p| {
+                    p.linked_sql_folders.insert(fkey, dir);
+                });
+                shell.refresh_linked_sql_folder(&key, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn refresh_linked_sql_folder(&mut self, key: &WorktreeKey, cx: &mut Context<Self>) {
+        let fkey = manta_app::workspace_folders::worktree_folder_key(
+            &key.connection_id,
+            &key.database,
+        );
+        let Some(root) = self.ui_prefs.linked_sql_folders.get(&fkey).cloned() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let scanned = cx
+                .background_executor()
+                .spawn(async move { manta_app::workspace_folders::scan_linked_sql_folder(&root) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if let Ok(files) = scanned {
+                    shell.linked_sql_cache.insert(fkey, files);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn unlink_sql_folder(&mut self, key: &WorktreeKey, cx: &mut Context<Self>) {
+        let fkey = manta_app::workspace_folders::worktree_folder_key(
+            &key.connection_id,
+            &key.database,
+        );
+        self.ui_prefs.linked_sql_folders.remove(&fkey);
+        self.linked_sql_cache.remove(&fkey);
+        save_ui_prefs(cx, move |p| {
+            p.linked_sql_folders.remove(&fkey);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_linked_sql_file(
+        &mut self,
+        key: &WorktreeKey,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let key = key.clone();
+        cx.spawn(async move |this, cx| {
+            let read_res = cx
+                .background_executor()
+                .spawn({
+                    let p = path.clone();
+                    async move { std::fs::read_to_string(&p).map_err(|e| e.to_string()) }
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| match read_res {
+                Ok(sql) => {
+                    shell.open_query_with(&key, sql, None, Some(path), cx);
+                }
+                Err(err) => {
+                    shell.agent_error = Some(format!("Could not read SQL file: {err}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn assign_table_folder(
+        &mut self,
+        key: &WorktreeKey,
+        folder: String,
+        object: String,
+        cx: &mut Context<Self>,
+    ) {
+        let fkey = manta_app::workspace_folders::worktree_folder_key(
+            &key.connection_id,
+            &key.database,
+        );
+        manta_app::workspace_folders::assign_object_to_folder(
+            &mut self.ui_prefs.table_folders,
+            &fkey,
+            &folder,
+            &object,
+        );
+        save_ui_prefs(cx, move |p| {
+            manta_app::workspace_folders::assign_object_to_folder(
+                &mut p.table_folders,
+                &fkey,
+                &folder,
+                &object,
+            );
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn remove_table_folder_object(
+        &mut self,
+        key: &WorktreeKey,
+        object: String,
+        cx: &mut Context<Self>,
+    ) {
+        let fkey = manta_app::workspace_folders::worktree_folder_key(
+            &key.connection_id,
+            &key.database,
+        );
+        manta_app::workspace_folders::remove_object_from_folder(
+            &mut self.ui_prefs.table_folders,
+            &fkey,
+            &object,
+        );
+        save_ui_prefs(cx, move |p| {
+            manta_app::workspace_folders::remove_object_from_folder(
+                &mut p.table_folders,
+                &fkey,
+                &object,
+            );
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn delete_table_folder(
+        &mut self,
+        key: &WorktreeKey,
+        folder: String,
+        cx: &mut Context<Self>,
+    ) {
+        let fkey = manta_app::workspace_folders::worktree_folder_key(
+            &key.connection_id,
+            &key.database,
+        );
+        manta_app::workspace_folders::delete_table_folder(
+            &mut self.ui_prefs.table_folders,
+            &fkey,
+            &folder,
+        );
+        save_ui_prefs(cx, move |p| {
+            manta_app::workspace_folders::delete_table_folder(&mut p.table_folders, &fkey, &folder);
+        });
+        cx.notify();
     }
 
     pub(crate) fn open_transfer_dialog(

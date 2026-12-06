@@ -1753,6 +1753,8 @@ fn render_active_database_tree(
         .overflow_y_scroll()
         .pb_2()
         .child(saved_queries(shell, key, &filtered, cx))
+        .child(linked_sql_folder_section(shell, key, tree_query, cx))
+        .child(table_folders_section(shell, key, tree_query, cx))
         .child(object_tree(
             shell,
             conn,
@@ -2573,6 +2575,41 @@ fn object_context_menu(
                         })
                 })
                 .separator();
+            for folder_name in ["Core", "Analytics", "Archive"] {
+                let (shell_f, key_f, obj_f) = (shell.clone(), key.clone(), object.clone());
+                let folder = folder_name.to_string();
+                menu = menu.item(
+                    PopupMenuItem::new(format!("Folder: {folder_name}"))
+                        .icon(IconName::Folder)
+                        .on_click(move |_, _, cx| {
+                            shell_f
+                                .update(cx, |this, cx| {
+                                    this.assign_table_folder(
+                                        &key_f,
+                                        folder.clone(),
+                                        obj_f.clone(),
+                                        cx,
+                                    );
+                                })
+                                .ok();
+                        }),
+                );
+            }
+            {
+                let (shell_rm, key_rm, obj_rm) = (shell.clone(), key.clone(), object.clone());
+                menu = menu.item(
+                    PopupMenuItem::new("Remove from folder")
+                        .icon(IconName::FolderOpen)
+                        .on_click(move |_, _, cx| {
+                            shell_rm
+                                .update(cx, |this, cx| {
+                                    this.remove_table_folder_object(&key_rm, obj_rm.clone(), cx);
+                                })
+                                .ok();
+                        }),
+                );
+            }
+            menu = menu.separator();
             for (label, icon, kind) in [
                 ("Rename table…", IconName::Pencil, TableOpKind::Rename),
                 ("Truncate table…", IconName::Eraser, TableOpKind::Truncate),
@@ -2601,6 +2638,233 @@ fn object_context_menu(
         }
         menu
     }
+}
+
+fn linked_sql_folder_section(
+    shell: &Shell,
+    key: &WorktreeKey,
+    tree_query: &str,
+    cx: &Context<Shell>,
+) -> Div {
+    let p = palette(cx);
+    let fkey =
+        manta_app::workspace_folders::worktree_folder_key(&key.connection_id, &key.database);
+    let Some(root) = shell.ui_prefs.linked_sql_folders.get(&fkey) else {
+        if !tree_query.trim().is_empty() {
+            return div();
+        }
+        let link_key = key.clone();
+        return div().px_3().pt_1().child(
+            ghost_button("explorer-link-sql-folder", "Link SQL folder…", Some(IconName::Folder))
+                .xsmall()
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.link_sql_folder_picker(link_key.clone(), window, cx);
+                })),
+        );
+    };
+
+    let folder_title = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("SQL Folder");
+    let q = tree_query.trim().to_ascii_lowercase();
+    let files = shell
+        .linked_sql_cache
+        .get(&fkey)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let visible: Vec<_> = files
+        .iter()
+        .filter(|f| q.is_empty() || f.rel_path.to_ascii_lowercase().contains(&q))
+        .collect();
+    if !q.is_empty() && visible.is_empty() {
+        return div();
+    }
+
+    let refresh_key = key.clone();
+    let unlink_key = key.clone();
+    let header = div()
+        .flex()
+        .items_center()
+        .pl(px(14.))
+        .pr_2()
+        .pt_2()
+        .pb(px(3.))
+        .gap_1()
+        .child(section_label(&format!("SQL · {folder_title}"), Some(visible.len()), cx))
+        .child(div().flex_1())
+        .child(
+            icon_button(
+                "linked-sql-refresh",
+                IconName::RefreshCw,
+                "Refresh linked SQL folder",
+            )
+            .xsmall()
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.refresh_linked_sql_folder(&refresh_key, cx);
+            })),
+        )
+        .child(
+            icon_button("linked-sql-unlink", IconName::Close, "Unlink SQL folder")
+                .xsmall()
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.unlink_sql_folder(&unlink_key, cx);
+                })),
+        );
+
+    let rows: Vec<_> = visible
+        .into_iter()
+        .enumerate()
+        .map(|(idx, f)| {
+            let open_key = key.clone();
+            let open_path = f.abs_path.clone();
+            let status_color = match f.git_status {
+                Some(manta_app::workspace_folders::GitFileStatus::Modified) => p.warning,
+                Some(
+                    manta_app::workspace_folders::GitFileStatus::Added
+                    | manta_app::workspace_folders::GitFileStatus::Untracked,
+                ) => p.success,
+                Some(manta_app::workspace_folders::GitFileStatus::Deleted) => p.danger,
+                None => p.muted,
+            };
+            row(0)
+                .id(SharedString::from(format!("linked-sql-{idx}")))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(p.hover)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.open_linked_sql_file(&open_key, open_path.clone(), cx);
+                }))
+                .child(
+                    Icon::new(IconName::SquareCode)
+                        .size(px(13.))
+                        .text_color(rgb(p.muted)),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(f.rel_path.clone()))
+                .when_some(f.git_status, |d, st| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(status_color))
+                            .child(st.badge()),
+                    )
+                })
+        })
+        .collect();
+
+    div()
+        .child(header)
+        .when(rows.is_empty(), |d| {
+            d.child(
+                row(0)
+                    .text_color(rgb(p.muted))
+                    .child("No .sql files in folder"),
+            )
+        })
+        .children(rows)
+}
+
+fn table_folders_section(
+    shell: &Shell,
+    key: &WorktreeKey,
+    tree_query: &str,
+    cx: &Context<Shell>,
+) -> Div {
+    let p = palette(cx);
+    let fkey =
+        manta_app::workspace_folders::worktree_folder_key(&key.connection_id, &key.database);
+    let Some(folders) = shell.ui_prefs.table_folders.get(&fkey) else {
+        return div();
+    };
+    if folders.is_empty() {
+        return div();
+    }
+    let q = tree_query.trim().to_ascii_lowercase();
+    let mut blocks = Vec::new();
+    for (folder_name, objects) in folders {
+        let matched: Vec<&String> = objects
+            .iter()
+            .filter(|o| {
+                q.is_empty()
+                    || o.to_ascii_lowercase().contains(&q)
+                    || folder_name.to_ascii_lowercase().contains(&q)
+            })
+            .collect();
+        if matched.is_empty() {
+            continue;
+        }
+        let del_key = key.clone();
+        let del_folder = folder_name.clone();
+        let header = row(0)
+            .id(SharedString::from(format!("table-folder-{folder_name}")))
+            .child(
+                Icon::new(IconName::Folder)
+                    .size(px(13.))
+                    .text_color(rgb(p.accent)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(folder_name.clone()),
+            )
+            .child(
+                icon_button(
+                    SharedString::from(format!("del-table-folder-{folder_name}")),
+                    IconName::Close,
+                    "Delete virtual folder",
+                )
+                .xsmall()
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.delete_table_folder(&del_key, del_folder.clone(), cx);
+                })),
+            );
+
+        let obj_rows: Vec<_> = matched
+            .into_iter()
+            .enumerate()
+            .map(|(i, obj)| {
+                let open_key = key.clone();
+                let open_obj = obj.clone();
+                row(1)
+                    .id(SharedString::from(format!(
+                        "folder-obj-{folder_name}-{i}"
+                    )))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(p.hover)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.focus.focus(window, cx);
+                        this.open_object(&open_key, open_obj.clone(), cx);
+                    }))
+                    .child(
+                        Icon::new(IconName::Table)
+                            .size(px(12.))
+                            .text_color(rgb(p.muted)),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(obj.clone()))
+            })
+            .collect();
+
+        blocks.push(div().child(header).children(obj_rows));
+    }
+
+    if blocks.is_empty() {
+        return div();
+    }
+    div()
+        .child(section_count_heading(
+            0,
+            "Folders",
+            blocks.len(),
+            folders.len(),
+            !q.is_empty(),
+            None,
+            cx,
+        ))
+        .children(blocks)
 }
 
 fn retry_button(

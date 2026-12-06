@@ -122,6 +122,10 @@ pub struct UiPrefs {
     pub collapsed_connection_groups: Vec<String>,
     /// Saved import column mappings keyed by `"<database>::<table>"` -> (`source_col` -> `target_col`).
     pub import_mappings: BTreeMap<String, BTreeMap<String, Option<String>>>,
+    /// Linked local SQL folders keyed by `"<connection_id>::<database>"`.
+    pub linked_sql_folders: BTreeMap<String, PathBuf>,
+    /// Virtual sidebar table folders: `"<connection_id>::<database>"` -> `folder_name` -> `[object_ref]`.
+    pub table_folders: BTreeMap<String, BTreeMap<String, Vec<String>>>,
 }
 
 impl Default for UiPrefs {
@@ -146,6 +150,8 @@ impl Default for UiPrefs {
             mcp: McpSettings::default(),
             collapsed_connection_groups: Vec::new(),
             import_mappings: BTreeMap::new(),
+            linked_sql_folders: BTreeMap::new(),
+            table_folders: BTreeMap::new(),
         }
     }
 }
@@ -333,6 +339,37 @@ impl UiPrefs {
                 }
                 if !cols.is_empty() {
                     prefs.import_mappings.insert(table_key.clone(), cols);
+                }
+            }
+        }
+        if let Some(obj) = value.get("linked_sql_folders").and_then(|v| v.as_object()) {
+            for (k, v) in obj {
+                if let Some(path) = v.as_str().filter(|s| !s.is_empty()) {
+                    prefs
+                        .linked_sql_folders
+                        .insert(k.clone(), PathBuf::from(path));
+                }
+            }
+        }
+        if let Some(obj) = value.get("table_folders").and_then(|v| v.as_object()) {
+            for (wt_key, folders_val) in obj {
+                let Some(folders_obj) = folders_val.as_object() else {
+                    continue;
+                };
+                let mut folder_map = BTreeMap::new();
+                for (fname, arr_val) in folders_obj {
+                    if let Some(arr) = arr_val.as_array() {
+                        let items: Vec<String> = arr
+                            .iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect();
+                        if !items.is_empty() {
+                            folder_map.insert(fname.clone(), items);
+                        }
+                    }
+                }
+                if !folder_map.is_empty() {
+                    prefs.table_folders.insert(wt_key.clone(), folder_map);
                 }
             }
         }
