@@ -35,6 +35,7 @@ use manta_app::er::store::{ErLayoutHandle, ErLayoutPrefs, er_layout_key};
 use manta_app::er::{FOOTER_H, HEADER_H, ROW_H};
 use manta_app::explain::layout::{WheelDelta, is_click, wheel_zoom_steps};
 use manta_app::grid::object_ref;
+use manta_app::ui::chrome::{segmented_switch, view_toolbar_frame};
 use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, composite, ghost_button, icon_button, primary_button,
 };
@@ -49,7 +50,7 @@ use tokio::task::AbortHandle;
 
 use crate::views::er_diagram::helpers::*;
 
-const TOOLBAR_H: f32 = 36.0;
+#[cfg_attr(not(test), allow(dead_code))]
 const INSPECTOR_W: f32 = 260.0;
 const ZOOM_STEP: f32 = 0.1;
 const DOT_GRID_STEP: f32 = 24.0;
@@ -76,6 +77,8 @@ pub enum ErDiagramEvent {
     OpenStructure(String),
     RefreshRequested,
     SchemaChanged(Option<String>),
+    ToggleInspector,
+    InspectorChanged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +176,7 @@ pub struct ErDiagramView {
     search_cursor: usize,
 
     focus: FocusHandle,
+    inspector_open: bool,
     toast: Option<ErToast>,
     toast_gen: u64,
     toast_timer: Option<Task<()>>,
@@ -263,6 +267,7 @@ impl ErDiagramView {
             search_matches: Vec::new(),
             search_cursor: 0,
             focus: cx.focus_handle(),
+            inspector_open: false,
             toast: None,
             toast_gen: 0,
             toast_timer: None,
@@ -335,7 +340,25 @@ impl ErDiagramView {
 
         self.rebuild_layout(cx);
         self.refresh_search_matches(cx);
+        cx.emit(ErDiagramEvent::InspectorChanged);
         cx.notify();
+    }
+
+    pub fn is_inspector_open(&self) -> bool {
+        self.inspector_open
+    }
+
+    pub fn set_inspector_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.inspector_open != open {
+            self.inspector_open = open;
+            cx.notify();
+        }
+    }
+
+    /// Returns the selected table or relation inspector element for `RightDock`.
+    pub fn inspector_element(&self, entity: &Entity<Self>, cx: &App) -> Option<AnyElement> {
+        self.render_inspector(&entity.downgrade(), cx)
+            .map(|el| el.into_any_element())
     }
 
     fn layout_key(&self) -> String {
@@ -439,8 +462,12 @@ impl ErDiagramView {
     }
 
     fn select(&mut self, sel: Option<ErSelection>, window: &mut Window, cx: &mut Context<Self>) {
+        let changed = self.selected != sel;
         self.selected = sel;
         self.take_focus(window, cx);
+        if changed {
+            cx.emit(ErDiagramEvent::InspectorChanged);
+        }
         cx.notify();
     }
 
@@ -591,6 +618,7 @@ impl ErDiagramView {
         self.rebuild_layout(cx);
         self.refresh_search_matches(cx);
         cx.emit(ErDiagramEvent::SchemaChanged(self.schema_filter.clone()));
+        cx.emit(ErDiagramEvent::InspectorChanged);
         cx.notify();
     }
 
@@ -619,6 +647,7 @@ impl ErDiagramView {
         self.cluster_colors = !self.cluster_colors;
         let cc = self.cluster_colors;
         self.persist_prefs(|p| p.cluster_colors = cc);
+        cx.emit(ErDiagramEvent::InspectorChanged);
         cx.notify();
     }
 
@@ -631,6 +660,7 @@ impl ErDiagramView {
         self.rebuild_layout(cx);
         self.auto_fit = true;
         self.scroll.set_offset(point(px(0.0), px(0.0)));
+        cx.emit(ErDiagramEvent::InspectorChanged);
         cx.notify();
     }
 
@@ -643,6 +673,7 @@ impl ErDiagramView {
         self.rebuild_layout(cx);
         self.auto_fit = true;
         self.scroll.set_offset(point(px(0.0), px(0.0)));
+        cx.emit(ErDiagramEvent::InspectorChanged);
         cx.notify();
     }
 
@@ -691,7 +722,6 @@ impl ErDiagramView {
 
     fn navigate_to_search_match(&mut self, table_id: String, cx: &mut Context<Self>) {
         self.drag_mode = None;
-        let inspector_opening = self.selected.is_none();
         let mut need_rebuild = false;
         if let Some(table) = self.graph.table(&table_id)
             && table.isolated
@@ -711,17 +741,18 @@ impl ErDiagramView {
             self.rebuild_layout(cx);
         }
         self.selected = Some(ErSelection::Table(table_id.clone()));
-        self.center_on_table(&table_id, inspector_opening, cx);
+        self.center_on_table(&table_id, false, cx);
+        cx.emit(ErDiagramEvent::InspectorChanged);
     }
 
     fn navigate_to_table(&mut self, table_id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.layout.card(&table_id).is_none() {
             return;
         }
-        let inspector_opening = self.selected.is_none();
         self.selected = Some(ErSelection::Table(table_id.clone()));
         self.take_focus(window, cx);
-        self.center_on_table(&table_id, inspector_opening, cx);
+        self.center_on_table(&table_id, false, cx);
+        cx.emit(ErDiagramEvent::InspectorChanged);
     }
 
     fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -740,6 +771,7 @@ impl ErDiagramView {
         }
         if self.selected.is_some() {
             self.selected = None;
+            cx.emit(ErDiagramEvent::InspectorChanged);
             cx.notify();
             return;
         }
@@ -1139,41 +1171,22 @@ impl ErDiagramView {
 
         let detail_seg = {
             let seg = |id: &'static str, label: &'static str, level: DetailLevel| {
-                let active = self.detail_level == level;
-                div()
-                    .id(id)
-                    .px_1p5()
-                    .py(px(2.))
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .text_xs()
-                    .whitespace_nowrap()
-                    .when(active, |d| {
-                        d.bg(rgb(p.selected))
-                            .text_color(rgb(p.text))
-                            .font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .when(!active, |d| {
-                        d.text_color(rgb(p.muted))
-                            .hover(|s| s.text_color(rgb(p.text)))
-                    })
+                Button::new(id)
+                    .label(label)
+                    .xsmall()
+                    .ghost()
+                    .selected(self.detail_level == level)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.set_detail_level(level, cx);
                     }))
-                    .child(label)
             };
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(2.))
-                .p(px(2.))
-                .rounded(px(6.))
-                .bg(rgb(p.bg))
-                .border_1()
-                .border_color(rgb(p.border))
-                .child(seg("er-detail-all", "All cols", DetailLevel::AllColumns))
-                .child(seg("er-detail-keys", "Keys", DetailLevel::KeysOnly))
+            segmented_switch(
+                p,
+                [
+                    seg("er-detail-all", "All cols", DetailLevel::AllColumns),
+                    seg("er-detail-keys", "Keys", DetailLevel::KeysOnly),
+                ],
+            )
         };
 
         let weak_export = cx.entity().downgrade();
@@ -1211,18 +1224,12 @@ impl ErDiagramView {
                 )
             });
 
-        div()
+        view_toolbar_frame(p)
             .w_full()
-            .h(px(TOOLBAR_H))
+            .min_w_0()
             .overflow_hidden()
-            .flex()
-            .flex_none()
-            .items_center()
             .gap_1()
             .px_2()
-            .bg(rgb(p.tabbar))
-            .border_b_1()
-            .border_color(rgb(p.border))
             .text_xs()
             .child(self.render_schema_control(p, cx))
             .child(
@@ -1370,6 +1377,15 @@ impl ErDiagramView {
                     .flex_none()
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                         cx.emit(ErDiagramEvent::RefreshRequested);
+                    })),
+            )
+            .child(
+                icon_button("er-toggle-inspector", IconName::PanelRight, "Toggle Inspector")
+                    .xsmall()
+                    .flex_none()
+                    .selected(self.inspector_open)
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                        cx.emit(ErDiagramEvent::ToggleInspector);
                     })),
             )
             .child(export_menu)
@@ -2214,16 +2230,16 @@ impl ErDiagramView {
         )
     }
 
-    fn render_inspector(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    fn render_inspector(&self, weak: &WeakEntity<Self>, cx: &App) -> Option<Stateful<Div>> {
         let sel = self.selected.as_ref()?;
         match sel {
             ErSelection::Table(table_id) => {
                 let table = self.graph.table(table_id)?;
-                Some(self.render_table_inspector(table, cx))
+                Some(self.render_table_inspector(table, weak, cx))
             }
             ErSelection::Relation(rel_id) => {
                 let rel = self.graph.relation(rel_id)?;
-                Some(self.render_relation_inspector(rel, cx))
+                Some(self.render_relation_inspector(rel, weak, cx))
             }
         }
     }
@@ -2235,8 +2251,10 @@ impl ErDiagramView {
         body: Stateful<Div>,
         footer: Option<Div>,
         p: &Palette,
-        cx: &mut Context<Self>,
+        weak: &WeakEntity<Self>,
     ) -> Stateful<Div> {
+        let w_close = weak.clone();
+        let w_focus = weak.clone();
         let header = div()
             .flex()
             .flex_none()
@@ -2271,33 +2289,29 @@ impl ErDiagramView {
                     .children(subtitle),
             )
             .child(
-                icon_button("er-inspector-close", IconName::Close, "Close (Esc)")
+                icon_button("er-inspector-close", IconName::Close, "Clear selection (Esc)")
                     .xsmall()
                     .flex_none()
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.select(None, window, cx);
-                    })),
+                    .on_click(move |_, window, cx| {
+                        w_close
+                            .update(cx, |this, cx| this.select(None, window, cx))
+                            .ok();
+                    }),
             );
 
         div()
             .id("er-inspector")
-            .flex_none()
-            .w(px(INSPECTOR_W))
-            .h_full()
+            .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(p.sidebar2))
-            .border_l_1()
-            .border_color(rgb(p.border))
             .text_xs()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                    if !window.default_prevented() {
-                        this.take_focus(window, cx);
-                    }
-                }),
-            )
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                if !window.default_prevented() {
+                    w_focus
+                        .update(cx, |this, cx| this.take_focus(window, cx))
+                        .ok();
+                }
+            })
             .child(header)
             .child(body)
             .children(footer)
@@ -2314,7 +2328,7 @@ impl ErDiagramView {
         target_id: String,
         p: &Palette,
         mono: SharedString,
-        cx: &mut Context<Self>,
+        weak: &WeakEntity<Self>,
     ) -> Stateful<Div> {
         let in_view = self.layout.card(&target_id).is_some();
         let top = match badge_or_sublabel {
@@ -2368,11 +2382,16 @@ impl ErDiagramView {
             .flex_col()
             .gap_1()
             .when(in_view, |d| {
+                let w = weak.clone();
                 d.cursor_pointer()
                     .hover(|s| s.bg(rgb(p.hover)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.navigate_to_table(target_id.clone(), window, cx);
-                    }))
+                    .on_click(move |_, window, cx| {
+                        let target = target_id.clone();
+                        w.update(cx, |this, cx| {
+                            this.navigate_to_table(target, window, cx);
+                        })
+                        .ok();
+                    })
             })
             .child(top)
             .children(render_fk_rule_badges(
@@ -2390,7 +2409,12 @@ impl ErDiagramView {
             })
     }
 
-    fn render_table_inspector(&self, table: &ErTable, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_table_inspector(
+        &self,
+        table: &ErTable,
+        weak: &WeakEntity<Self>,
+        cx: &App,
+    ) -> Stateful<Div> {
         let p = palette(cx);
         let mono = mono_font(cx);
 
@@ -2461,7 +2485,7 @@ impl ErDiagramView {
                     rel.parent_table.clone(),
                     p,
                     mono.clone(),
-                    cx,
+                    weak,
                 )
             })
             .collect();
@@ -2505,7 +2529,7 @@ impl ErDiagramView {
                     rel.child_table.clone(),
                     p,
                     mono.clone(),
-                    cx,
+                    weak,
                 )
             })
             .collect();
@@ -2587,6 +2611,9 @@ impl ErDiagramView {
                 },
             );
 
+        let w_data = weak.clone();
+        let w_struct = weak.clone();
+        let w_focus = weak.clone();
         let footer = div()
             .flex_none()
             .px_3()
@@ -2605,9 +2632,14 @@ impl ErDiagramView {
                         primary_button("er-ins-open-data", "Open Data", Some(IconName::Table))
                             .xsmall()
                             .flex_1()
-                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                cx.emit(ErDiagramEvent::OpenTable(table_id_data.clone()));
-                            })),
+                            .on_click(move |_, _, cx| {
+                                let id = table_id_data.clone();
+                                w_data
+                                    .update(cx, |_, cx| {
+                                        cx.emit(ErDiagramEvent::OpenTable(id));
+                                    })
+                                    .ok();
+                            }),
                     )
                     .child(
                         ghost_button(
@@ -2618,11 +2650,14 @@ impl ErDiagramView {
                         .xsmall()
                         .outline()
                         .flex_1()
-                        .on_click(cx.listener(
-                            move |_, _: &ClickEvent, _, cx| {
-                                cx.emit(ErDiagramEvent::OpenStructure(table_id_struct.clone()));
-                            },
-                        )),
+                        .on_click(move |_, _, cx| {
+                            let id = table_id_struct.clone();
+                            w_struct
+                                .update(cx, |_, cx| {
+                                    cx.emit(ErDiagramEvent::OpenStructure(id));
+                                })
+                                .ok();
+                        }),
                     ),
             )
             .child(
@@ -2639,13 +2674,18 @@ impl ErDiagramView {
                 .outline()
                 .w_full()
                 .selected(is_focus_anchor)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if is_focus_anchor {
-                        this.set_focus_anchor(None, cx);
-                    } else {
-                        this.set_focus_anchor(Some(table_id_focus.clone()), cx);
-                    }
-                })),
+                .on_click(move |_, _, cx| {
+                    let id = table_id_focus.clone();
+                    w_focus
+                        .update(cx, |this, cx| {
+                            if is_focus_anchor {
+                                this.set_focus_anchor(None, cx);
+                            } else {
+                                this.set_focus_anchor(Some(id), cx);
+                            }
+                        })
+                        .ok();
+                }),
             );
 
         Self::inspector_shell(
@@ -2655,11 +2695,16 @@ impl ErDiagramView {
             body,
             Some(footer),
             p,
-            cx,
+            weak,
         )
     }
 
-    fn render_relation_inspector(&self, rel: &ErRelation, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_relation_inspector(
+        &self,
+        rel: &ErRelation,
+        weak: &WeakEntity<Self>,
+        cx: &App,
+    ) -> Stateful<Div> {
         let p = palette(cx);
         let mono = mono_font(cx);
 
@@ -2691,6 +2736,8 @@ impl ErDiagramView {
         let child_in_view = self.layout.card(&child_id).is_some();
         let parent_in_view = self.layout.card(&parent_id).is_some();
 
+        let w_child = weak.clone();
+        let w_parent = weak.clone();
         let body = div()
             .id("er-inspector-scroll")
             .flex_1()
@@ -2779,11 +2826,14 @@ impl ErDiagramView {
                         .outline()
                         .w_full()
                         .disabled(!child_in_view)
-                        .on_click(cx.listener(
-                            move |this, _: &ClickEvent, window, cx| {
-                                this.navigate_to_table(child_id.clone(), window, cx);
-                            },
-                        )),
+                        .on_click(move |_, window, cx| {
+                            let id = child_id.clone();
+                            w_child
+                                .update(cx, |this, cx| {
+                                    this.navigate_to_table(id, window, cx);
+                                })
+                                .ok();
+                        }),
                     )
                     .child(
                         ghost_button(
@@ -2795,15 +2845,18 @@ impl ErDiagramView {
                         .outline()
                         .w_full()
                         .disabled(!parent_in_view)
-                        .on_click(cx.listener(
-                            move |this, _: &ClickEvent, window, cx| {
-                                this.navigate_to_table(parent_id.clone(), window, cx);
-                            },
-                        )),
+                        .on_click(move |_, window, cx| {
+                            let id = parent_id.clone();
+                            w_parent
+                                .update(cx, |this, cx| {
+                                    this.navigate_to_table(id, window, cx);
+                                })
+                                .ok();
+                        }),
                     ),
             );
 
-        Self::inspector_shell(p.accent, title, None, body, None, p, cx)
+        Self::inspector_shell(p.accent, title, None, body, None, p, weak)
     }
 
     fn table_display_name(&self, table_id: &str) -> String {
@@ -2860,8 +2913,7 @@ impl Render for ErDiagramView {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(self.render_canvas(cx))
-                    .children(self.render_inspector(cx)),
+                    .child(self.render_canvas(cx)),
             )
     }
 }
@@ -3317,10 +3369,11 @@ pub(crate) mod helpers {
         available_schemas: &[String],
         schema_filter: Option<&str>,
     ) -> String {
-        let active = schema_filter.or_else(|| match available_schemas {
+        let only = match available_schemas {
             [only] => Some(only.as_str()),
             _ => None,
-        });
+        };
+        let active = schema_filter.or(only);
         match active {
             Some(schema) if schema != database => format!("{database} · {schema}"),
             _ => database.to_string(),

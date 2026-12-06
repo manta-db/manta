@@ -10,12 +10,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
+use manta_app::grid::row_is_zebra;
 use manta_app::server_dashboard::{
     DashboardSubTab, MaintenanceOp, MaintenanceScope, OpScopeKind, ServerMetrics, ServerSession,
     SessionAction, available_ops, build_maintenance_sql, build_session_action_sql,
@@ -23,11 +25,12 @@ use manta_app::server_dashboard::{
     format_duration, format_uptime, metrics_query, optional_status_query, parse_metrics,
     parse_sessions, preview_sql, sessions_query, supports_sessions,
 };
-use manta_app::ui::chrome::empty_state;
+use manta_app::ui::chrome::{empty_state, segmented_switch, sub_strip_frame, view_toolbar_frame};
 use manta_app::ui::components::{
-    COUNT_CHIP_ALPHA, composite, danger_button, error_state, ghost_button, pill, primary_button,
+    COUNT_CHIP_ALPHA, composite, danger_button, error_state, ghost_button, icon_button, pill,
+    primary_button,
 };
-use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
+use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette, with_alpha};
 use manta_app::ui::tokens::Palette;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::DriverProvider as _;
@@ -46,6 +49,10 @@ const MAX_OUTPUT_ROWS: usize = 100;
 pub enum ServerDashboardEvent {
     /// Opens a Query tab for this worktree prefilled with `sql`.
     OpenInQuery(String),
+    /// Toggles `RightDock` on the `Inspector` tab.
+    ToggleInspector,
+    /// Notifies `Shell` that the selected session or its SQL changed so `RightDock` can refresh.
+    InspectorChanged,
 }
 
 struct MaintenanceResult {
@@ -63,6 +70,7 @@ pub struct ServerDashboardView {
     runtime: Handle,
     focus: FocusHandle,
     sub_tab: DashboardSubTab,
+    inspector_open: bool,
 
     // Sessions & metrics state.
     sessions: Loadable<(Vec<ServerSession>, ServerMetrics)>,
@@ -134,6 +142,7 @@ impl ServerDashboardView {
             runtime: services.runtime.clone(),
             focus: cx.focus_handle(),
             sub_tab,
+            inspector_open: false,
             sessions: if supports_sessions(engine) {
                 Loadable::Loading
             } else {
@@ -194,6 +203,178 @@ impl ServerDashboardView {
             self.scope_table = self.tables.first().cloned();
         }
         cx.notify();
+    }
+
+    pub fn is_inspector_open(&self) -> bool {
+        self.inspector_open
+    }
+
+    pub fn set_inspector_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.inspector_open != open {
+            self.inspector_open = open;
+            cx.notify();
+        }
+    }
+
+    /// Returns the selected session's SQL inspector element for `RightDock`.
+    pub fn inspector_element(&self, entity: &Entity<Self>, cx: &App) -> Option<AnyElement> {
+        if self.sub_tab != DashboardSubTab::Sessions {
+            return None;
+        }
+        let sid = self.selected_session?;
+        let Loadable::Ready((all, _)) = &self.sessions else {
+            return None;
+        };
+        let sel = all.iter().find(|s| s.id == sid)?;
+        let p = palette(cx);
+        let mono = mono_font(cx);
+        let full_sql = sel.query.clone();
+        let copy_sql = full_sql.clone();
+        let open_sql = full_sql.clone();
+        let weak = entity.downgrade();
+
+        let mut meta_bits = Vec::new();
+        if !sel.user.is_empty() {
+            meta_bits.push(sel.user.clone());
+        }
+        if !sel.database.is_empty() {
+            meta_bits.push(sel.database.clone());
+        }
+        let state_text = if !sel.state.is_empty() {
+            &sel.state
+        } else {
+            &sel.command
+        };
+        if !state_text.is_empty() {
+            meta_bits.push(state_text.clone());
+        }
+        if let Some(addr) = &sel.client_addr {
+            meta_bits.push(format!("Client: {addr}"));
+        }
+        if let Some(wait) = &sel.wait_event {
+            meta_bits.push(format!("Wait: {wait}"));
+        }
+
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2p5()
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.text))
+                                    .child(format!("Session #{}", sel.id)),
+                            )
+                            .when(sel.is_self, |d| {
+                                d.child(pill(
+                                    "self",
+                                    None,
+                                    p.accent,
+                                    with_alpha(p.accent, COUNT_CHIP_ALPHA),
+                                ))
+                            }),
+                    )
+                    .when(!meta_bits.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .truncate()
+                                .text_size(px(10.5))
+                                .text_color(rgb(p.muted))
+                                .child(meta_bits.join(" · ")),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .font_family(mono.clone())
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .flex_none()
+                    .child(format_duration(sel.duration_secs)),
+            );
+
+        let body = div()
+            .id("sd-inspector-sql")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_3()
+            .py_2p5()
+            .font_family(mono)
+            .text_size(px(MONO_SIZE))
+            .child(if full_sql.trim().is_empty() {
+                div()
+                    .text_color(rgb(p.muted))
+                    .child("(no active query text)")
+                    .into_any_element()
+            } else {
+                highlighted_sql(full_sql, cx).into_any_element()
+            });
+
+        let has_sql = !open_sql.trim().is_empty();
+        let footer = div()
+            .flex_none()
+            .px_3()
+            .py_2p5()
+            .border_t_1()
+            .border_color(rgb(p.border))
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(
+                ghost_button("sd-ins-copy-sql", "Copy SQL", Some(IconName::Copy))
+                    .xsmall()
+                    .flex_1()
+                    .disabled(!has_sql)
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_sql.clone()));
+                    }),
+            )
+            .child(
+                primary_button("sd-ins-open-query", "Open in Query", Some(IconName::SquareCode))
+                    .xsmall()
+                    .flex_1()
+                    .disabled(!has_sql)
+                    .on_click(move |_, _, cx| {
+                        let sql = open_sql.clone();
+                        weak.update(cx, |_, cx| {
+                            cx.emit(ServerDashboardEvent::OpenInQuery(sql));
+                        })
+                        .ok();
+                    }),
+            );
+
+        Some(
+            div()
+                .id("sd-inspector")
+                .size_full()
+                .flex()
+                .flex_col()
+                .text_xs()
+                .child(header)
+                .child(body)
+                .child(footer)
+                .into_any_element(),
+        )
     }
 
     fn load_tables(&mut self, cx: &mut Context<Self>) {
@@ -263,6 +444,7 @@ impl ServerDashboardView {
                     view.refresh_timer = Task::ready(());
                 }
                 view.sessions = result.into();
+                cx.emit(ServerDashboardEvent::InspectorChanged);
                 cx.notify();
             })
             .ok();
@@ -480,124 +662,134 @@ impl ServerDashboardView {
     fn render_header(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let has_sessions = supports_sessions(self.engine);
         let sub_tab = self.sub_tab;
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_3()
-            .px_4()
-            .py_2()
-            .border_b_1()
-            .border_color(rgb(p.border))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Icon::new(IconName::Server)
-                            .size(px(15.))
-                            .text_color(rgb(p.accent)),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(p.text))
-                            .child(format!("{} · {}", self.connection_name, self.key.database)),
-                    ),
-            )
-            .when(self.access_mode == AccessMode::ReadOnly, |d| {
-                d.child(pill(
-                    "Read-only",
-                    None,
-                    p.warning,
-                    with_alpha(p.warning, 0.14),
-                ))
-            })
-            .child(div().flex_1())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .p(px(2.))
-                    .rounded(px(6.))
-                    .bg(rgb(p.panel))
-                    .border_1()
-                    .border_color(rgb(p.border))
-                    .when(has_sessions, |d| {
-                        d.child(sub_tab_button(
-                            "sd-tab-sessions",
-                            "Sessions",
-                            sub_tab == DashboardSubTab::Sessions,
-                            p,
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.sub_tab = DashboardSubTab::Sessions;
-                                cx.notify();
-                            }),
-                        ))
-                    })
-                    .child(sub_tab_button(
-                        "sd-tab-maintenance",
-                        "Maintenance",
-                        sub_tab == DashboardSubTab::Maintenance,
-                        p,
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.sub_tab = DashboardSubTab::Maintenance;
+        let is_loading = matches!(self.sessions, Loadable::Loading);
+
+        let seg = |id: &'static str, label: &'static str, tab: DashboardSubTab| {
+            Button::new(id)
+                .label(label)
+                .xsmall()
+                .ghost()
+                .selected(sub_tab == tab)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if this.sub_tab != tab {
+                        this.sub_tab = tab;
+                        cx.emit(ServerDashboardEvent::InspectorChanged);
+                        cx.notify();
+                    }
+                }))
+        };
+        let mut switch_items = Vec::new();
+        if has_sessions {
+            switch_items.push(seg("sd-tab-sessions", "Sessions", DashboardSubTab::Sessions));
+        }
+        switch_items.push(seg(
+            "sd-tab-maintenance",
+            "Maintenance",
+            DashboardSubTab::Maintenance,
+        ));
+
+        view_toolbar_frame(p)
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .child(segmented_switch(p, switch_items))
+            .when(sub_tab == DashboardSubTab::Sessions, |d| {
+                d.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(120.))
+                        .max_w(px(300.))
+                        .child(Input::new(&self.search_input).xsmall()),
+                )
+                .child(
+                    Switch::new("sd-active-only")
+                        .small()
+                        .checked(self.active_only)
+                        .label("Active only")
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.active_only = *checked;
                             cx.notify();
-                        }),
-                    )),
-            )
+                        })),
+                )
+                .child(
+                    Switch::new("sd-auto-refresh")
+                        .small()
+                        .checked(self.auto_refresh)
+                        .label("Auto 5s")
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.set_auto_refresh(*checked, cx);
+                        })),
+                )
+                .child(div().flex_1().min_w_0())
+                .when(self.access_mode == AccessMode::ReadOnly, |d| {
+                    d.child(pill(
+                        "Read-only",
+                        None,
+                        p.warning,
+                        with_alpha(p.warning, 0.14),
+                    ))
+                })
+                .child(
+                    icon_button("sd-refresh", IconName::RefreshCw, "Refresh sessions")
+                        .xsmall()
+                        .flex_none()
+                        .loading(is_loading)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.refresh_sessions(cx);
+                        })),
+                )
+                .child(
+                    icon_button("sd-toggle-inspector", IconName::PanelRight, "Toggle Inspector")
+                        .xsmall()
+                        .flex_none()
+                        .selected(self.inspector_open)
+                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                            cx.emit(ServerDashboardEvent::ToggleInspector);
+                        })),
+                )
+            })
+            .when(sub_tab == DashboardSubTab::Maintenance, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            Icon::new(IconName::Server)
+                                .size(px(14.))
+                                .flex_none()
+                                .text_color(rgb(p.accent)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(p.text))
+                                .truncate()
+                                .child(format!("{} · {}", self.connection_name, self.key.database)),
+                        ),
+                )
+                .child(div().flex_1().min_w_0())
+                .when(self.access_mode == AccessMode::ReadOnly, |d| {
+                    d.child(pill(
+                        "Read-only",
+                        None,
+                        p.warning,
+                        with_alpha(p.warning, 0.14),
+                    ))
+                })
+            })
     }
 
     fn render_sessions(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let search = self.search_input.read(cx).value().to_string();
         let read_only = self.access_mode == AccessMode::ReadOnly;
-        let is_loading = matches!(self.sessions, Loadable::Loading);
+        let density = current_ui_prefs(cx).grid_density;
+        let row_h = density.row_height();
+        let mono_sz = density.mono_size();
 
-        let toolbar = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_3()
-            .px_4()
-            .py_2()
-            .border_b_1()
-            .border_color(rgb(p.border))
-            .child(
-                div()
-                    .flex_1()
-                    .max_w(px(340.))
-                    .child(Input::new(&self.search_input).small()),
-            )
-            .child(
-                Switch::new("sd-active-only")
-                    .checked(self.active_only)
-                    .label("Active only")
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.active_only = *checked;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Switch::new("sd-auto-refresh")
-                    .checked(self.auto_refresh)
-                    .label("Auto 5s")
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.set_auto_refresh(*checked, cx);
-                    })),
-            )
-            .child(div().flex_1())
-            .child(
-                ghost_button("sd-refresh", "Refresh", Some(IconName::RefreshCw))
-                    .loading(is_loading)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.refresh_sessions(cx);
-                    })),
-            );
-
-        let mut root = div().flex().flex_col().flex_1().min_h_0().child(toolbar);
+        let mut root = div().flex().flex_col().flex_1().min_h_0();
 
         if let Some((id, action, sql)) = &self.pending_action {
             let sql_text = sql.clone();
@@ -692,52 +884,81 @@ impl ServerDashboardView {
             )),
             Loadable::Ready((all, metrics)) => {
                 let filtered = filter_sessions(all, self.active_only, &search);
-                let selected_row = self
-                    .selected_session
-                    .and_then(|sid| all.iter().find(|s| s.id == sid).cloned());
+                let mono = mono_font(cx);
 
-                let mut cards = div()
-                    .flex()
-                    .flex_none()
-                    .flex_wrap()
-                    .gap_2()
-                    .px_4()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(rgb(p.border))
-                    .child(metric_card(
+                let metric_item = |label: &str, value: String, value_color: u32| {
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .child(div().text_color(rgb(p.muted)).child(format!("{label}:")))
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(value_color))
+                                .child(value),
+                        )
+                };
+
+                let mut metrics_strip = sub_strip_frame(p)
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .gap_4()
+                    .child(metric_item(
                         "Active",
                         metrics.active_connections.to_string(),
                         p.accent,
-                        p,
                     ))
-                    .child(metric_card(
+                    .child(metric_item(
                         "Connections",
                         match metrics.max_connections {
                             Some(max) => format!("{} / {max}", metrics.total_connections),
                             None => metrics.total_connections.to_string(),
                         },
                         p.text,
-                        p,
                     ));
                 if let Some(up) = metrics.uptime_secs {
-                    cards = cards.child(metric_card("Uptime", format_uptime(up), p.text, p));
+                    metrics_strip = metrics_strip.child(metric_item(
+                        "Uptime",
+                        format_uptime(up),
+                        p.text,
+                    ));
                 }
                 for (label, value) in &metrics.extra {
-                    cards = cards.child(metric_card(label, value.clone(), p.text, p));
+                    metrics_strip =
+                        metrics_strip.child(metric_item(label, value.clone(), p.text));
                 }
                 if let Some(ver) = &metrics.server_version {
-                    cards = cards.child(metric_card("Version", ver.clone(), p.muted, p));
+                    metrics_strip = metrics_strip.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(rgb(p.muted))
+                                    .child(ver.clone()),
+                            ),
+                    );
                 }
 
                 let table_header = div()
+                    .h(px(row_h))
                     .flex()
                     .flex_none()
                     .items_center()
                     .gap_2()
-                    .px_4()
-                    .py_1()
-                    .bg(rgb(p.panel))
+                    .px_3()
+                    .bg(rgb(p.thead))
                     .border_b_1()
                     .border_color(rgb(p.border))
                     .text_xs()
@@ -762,7 +983,7 @@ impl ServerDashboardView {
                 if filtered.is_empty() {
                     rows_col = rows_col.child(empty_state(p, "No matching sessions."));
                 } else {
-                    for s in filtered {
+                    for (idx, s) in filtered.into_iter().enumerate() {
                         let sid = s.id;
                         let is_self = s.is_self;
                         let is_selected = self.selected_session == Some(sid);
@@ -773,7 +994,9 @@ impl ServerDashboardView {
                         };
                         let state_color = if s.is_active { p.success } else { p.muted };
                         let row_bg = if is_selected {
-                            rgb(composite(p.accent, 0.12, p.bg))
+                            rgb(p.selected)
+                        } else if row_is_zebra(idx) {
+                            rgb(p.zebra)
                         } else {
                             rgb(p.bg)
                         };
@@ -792,15 +1015,16 @@ impl ServerDashboardView {
                         rows_col = rows_col.child(
                             div()
                                 .id(SharedString::from(format!("sd-row-{sid}")))
+                                .h(px(row_h))
                                 .flex()
+                                .flex_none()
                                 .items_center()
                                 .gap_2()
-                                .px_4()
-                                .py_1()
+                                .px_3()
                                 .border_b_1()
-                                .border_color(rgb(p.border))
+                                .border_color(rgb(p.grid_line))
                                 .bg(row_bg)
-                                .hover(|st| st.bg(rgb(p.panel)))
+                                .hover(|st| st.bg(rgb(p.hover)))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.selected_session = if this.selected_session == Some(sid) {
@@ -808,13 +1032,14 @@ impl ServerDashboardView {
                                     } else {
                                         Some(sid)
                                     };
+                                    cx.emit(ServerDashboardEvent::InspectorChanged);
                                     cx.notify();
                                 }))
                                 .child(
                                     div()
                                         .w(px(72.))
-                                        .font_family(mono_font(cx))
-                                        .text_xs()
+                                        .font_family(mono.clone())
+                                        .text_size(px(mono_sz))
                                         .text_color(rgb(if is_self { p.accent } else { p.text }))
                                         .truncate()
                                         .child(id_label),
@@ -846,8 +1071,8 @@ impl ServerDashboardView {
                                 .child(
                                     div()
                                         .w(px(76.))
-                                        .font_family(mono_font(cx))
-                                        .text_xs()
+                                        .font_family(mono.clone())
+                                        .text_size(px(mono_sz))
                                         .text_color(rgb(p.muted))
                                         .child(format_duration(s.duration_secs)),
                                 )
@@ -855,8 +1080,8 @@ impl ServerDashboardView {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .font_family(mono_font(cx))
-                                        .text_size(px(MONO_SIZE))
+                                        .font_family(mono.clone())
+                                        .text_size(px(mono_sz))
                                         .text_color(rgb(p.text))
                                         .truncate()
                                         .child(query_preview),
@@ -873,6 +1098,7 @@ impl ServerDashboardView {
                                                 "Cancel",
                                                 None,
                                             )
+                                            .xsmall()
                                             .disabled(disable_actions)
                                             .on_click(cx.listener(
                                                 move |this, _: &ClickEvent, _, cx| {
@@ -891,6 +1117,7 @@ impl ServerDashboardView {
                                                 "Kill",
                                                 None,
                                             )
+                                            .xsmall()
                                             .disabled(disable_actions)
                                             .on_click(cx.listener(
                                                 move |this, _: &ClickEvent, _, cx| {
@@ -908,95 +1135,7 @@ impl ServerDashboardView {
                     }
                 }
 
-                let mut body = root.child(cards).child(table_header).child(rows_col);
-
-                if let Some(sel) = selected_row {
-                    let full_sql = sel.query.clone();
-                    let open_sql = full_sql.clone();
-                    let mut meta_bits = Vec::new();
-                    if let Some(addr) = sel.client_addr {
-                        meta_bits.push(format!("Client: {addr}"));
-                    }
-                    if let Some(wait) = sel.wait_event {
-                        meta_bits.push(format!("Wait: {wait}"));
-                    }
-                    if !sel.command.is_empty() {
-                        meta_bits.push(format!("Command: {}", sel.command));
-                    }
-                    body = body.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_none()
-                            .max_h(px(180.))
-                            .border_t_1()
-                            .border_color(rgb(p.border))
-                            .bg(rgb(p.panel))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .px_4()
-                                    .py_1()
-                                    .border_b_1()
-                                    .border_color(rgb(p.border))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(p.text))
-                                            .child(format!("Session #{}", sel.id)),
-                                    )
-                                    .when(!meta_bits.is_empty(), |d| {
-                                        d.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(rgb(p.muted))
-                                                .child(meta_bits.join(" · ")),
-                                        )
-                                    })
-                                    .child(div().flex_1())
-                                    .when(!open_sql.trim().is_empty(), |d| {
-                                        d.child(
-                                            ghost_button(
-                                                "sd-open-session-sql",
-                                                "Open in Query",
-                                                Some(IconName::SquareCode),
-                                            )
-                                            .on_click(cx.listener(
-                                                move |_, _: &ClickEvent, _, cx| {
-                                                    cx.emit(ServerDashboardEvent::OpenInQuery(
-                                                        open_sql.clone(),
-                                                    ));
-                                                },
-                                            )),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("sd-selected-sql")
-                                    .flex_1()
-                                    .min_h_0()
-                                    .overflow_y_scroll()
-                                    .px_4()
-                                    .py_2()
-                                    .font_family(mono_font(cx))
-                                    .text_size(px(MONO_SIZE))
-                                    .child(if full_sql.trim().is_empty() {
-                                        div()
-                                            .text_color(rgb(p.muted))
-                                            .child("(no active query text)")
-                                            .into_any_element()
-                                    } else {
-                                        highlighted_sql(full_sql, cx).into_any_element()
-                                    }),
-                            ),
-                    );
-                }
-
-                body
+                root.child(metrics_strip).child(table_header).child(rows_col)
             }
         }
     }
@@ -1336,26 +1475,4 @@ fn sub_tab_button(
         })
         .on_click(on_click)
         .child(label.into())
-}
-
-fn metric_card(label: &str, value: String, value_color: u32, p: &Palette) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .px_3()
-        .py_2()
-        .min_w(px(110.))
-        .rounded(px(8.))
-        .bg(rgb(p.panel))
-        .border_1()
-        .border_color(rgb(p.border))
-        .child(div().text_xs().text_color(rgb(p.muted)).child(label.to_string()))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(value_color))
-                .child(value),
-        )
 }

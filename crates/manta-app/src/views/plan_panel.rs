@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Icon, Sizable as _, Theme};
+use gpui_kit::component::{Icon, Selectable as _, Sizable as _, Theme};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explain::format::{card_lines, fmt_cost, fmt_ms, fmt_rows, fmt_share};
@@ -17,6 +17,7 @@ use manta_app::explain::layout::{
     step_zoom, wheel_zoom_steps,
 };
 use manta_app::explain::{Plan, Severity};
+use manta_app::ui::chrome::{segmented_switch, sub_strip_frame};
 use manta_app::ui::components::{composite, icon_button};
 use manta_app::ui::shortcuts::CloseOverlay;
 use manta_app::ui::theme_runtime::{mono_font, palette};
@@ -250,46 +251,26 @@ impl PlanPanel {
     fn render_tabs(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let segment = |id: &'static str, label: &'static str, tab: PlanTab| {
-            let active = self.tab == tab;
-            div()
-                .id(id)
-                .px_2p5()
-                .py(px(2.))
-                .rounded(px(5.))
-                .cursor_pointer()
-                .when(active, |d| d.bg(rgb(p.selected)).text_color(rgb(p.text)))
-                .when(!active, |d| {
-                    d.text_color(rgb(p.muted))
-                        .hover(|s| s.text_color(rgb(p.text)))
-                })
+            Button::new(id)
+                .label(label)
+                .xsmall()
+                .ghost()
+                .selected(self.tab == tab)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_tab(tab, cx)))
-                .child(label)
         };
-        div()
-            .flex()
-            .flex_none()
-            .gap(px(2.))
-            .p(px(2.))
-            .rounded(px(7.))
-            .bg(rgb(p.bg))
-            .border_1()
-            .border_color(rgb(p.border))
-            .child(segment("plan-tab-diagram", "Diagram", PlanTab::Diagram))
-            .child(segment("plan-tab-tree", "Tree", PlanTab::Tree))
-            .child(segment("plan-tab-raw", "Raw", PlanTab::Raw))
+        segmented_switch(
+            p,
+            [
+                segment("plan-tab-diagram", "Diagram", PlanTab::Diagram),
+                segment("plan-tab-tree", "Tree", PlanTab::Tree),
+                segment("plan-tab-raw", "Raw", PlanTab::Raw),
+            ],
+        )
     }
 
     fn render_bar(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .py_1()
-            .border_b_1()
-            .border_color(rgb(p.border))
+        sub_strip_frame(p)
             .text_xs()
             .child(self.render_tabs(cx))
             .when_some(self.plan.summary.clone(), |d, summary| {

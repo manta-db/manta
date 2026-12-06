@@ -4,10 +4,11 @@
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Disableable as _;
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
-use manta_app::ui::chrome::empty_state;
+use manta_app::ui::chrome::{empty_state, sub_strip_frame, view_toolbar_frame};
 use manta_app::ui::components::{
     COUNT_CHIP_ALPHA, composite, error_state, ghost_button, icon_button, pill, primary_button,
 };
@@ -109,8 +110,8 @@ impl RoutineView {
         }
     }
 
-    /// Name (`→ returns` when known), property pills and links, and the actions.
-    fn header(&self, cx: &mut Context<Self>) -> Div {
+    /// Primary 36px toolbar: routine icon, qualified name (`→ returns` when known), and actions.
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let props = match &self.state {
             Loadable::Ready(Some(def)) => def.properties.as_slice(),
@@ -124,7 +125,79 @@ impl RoutineView {
             Some((_, returns)) => format!("{name} → {returns}"),
             None => name,
         };
+        let ddl = self.ddl().map(str::to_string);
+        let copy = ddl.clone();
+
+        view_toolbar_frame(p)
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Icon::new(routine_icon(self.routine.kind))
+                            .size_4()
+                            .flex_none()
+                            .text_color(rgb(p.accent)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono_font(cx))
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.text))
+                            .child(title),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        ghost_button("routine-copy", "Copy", Some(IconName::Copy))
+                            .xsmall()
+                            .disabled(copy.is_none())
+                            .on_click(move |_, _, cx| {
+                                if let Some(ddl) = &copy {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(ddl.clone()));
+                                }
+                            }),
+                    )
+                    .child(
+                        primary_button("routine-open-query", "Open in Query", None)
+                            .xsmall()
+                            .disabled(ddl.is_none())
+                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                if let Some(ddl) = &ddl {
+                                    cx.emit(RoutineEvent::OpenInQuery(ddl.clone()));
+                                }
+                            })),
+                    )
+                    .child(
+                        icon_button("routine-refresh", IconName::RefreshCw, "Refresh")
+                            .xsmall()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh(cx))),
+                    ),
+            )
+    }
+
+    /// Secondary 32px properties sub-strip: property pills, clickable table/function links, and
+    /// read-only indicator.
+    fn render_properties_strip(&self, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
+        let props = match &self.state {
+            Loadable::Ready(Some(def)) => def.properties.as_slice(),
+            _ => &[],
+        };
         let pill_bg = rgb(composite(p.muted, COUNT_CHIP_ALPHA, p.panel));
+        let has_props = !props.is_empty();
         let meta = props.iter().map(|(k, v)| {
             let is_table = match k.as_str() {
                 "table" => true,
@@ -134,6 +207,7 @@ impl RoutineView {
             let target = v.clone();
             div()
                 .flex()
+                .flex_none()
                 .gap_1()
                 .text_xs()
                 .text_color(rgb(p.muted))
@@ -155,69 +229,38 @@ impl RoutineView {
                 )
                 .into_any_element()
         });
-        let ddl = self.ddl().map(str::to_string);
-        let copy = ddl.clone();
-        div()
-            .flex()
-            .items_start()
-            .gap_3()
-            .px_3()
-            .py_2p5()
-            .border_b_1()
-            .border_color(rgb(p.border))
+
+        sub_strip_frame(p)
+            .justify_between()
+            .overflow_hidden()
             .child(
                 div()
+                    .id("routine-props")
                     .flex()
-                    .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .gap_1()
-                    .child(
-                        div()
-                            .truncate()
-                            .font_family(mono_font(cx))
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_1p5()
-                            .children(meta),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
+                    .overflow_x_scroll()
                     .items_center()
                     .gap_1p5()
-                    .child(
-                        ghost_button("routine-copy", "Copy", Some(IconName::Copy))
-                            .disabled(copy.is_none())
-                            .on_click(move |_, _, cx| {
-                                if let Some(ddl) = &copy {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(ddl.clone()));
-                                }
-                            }),
-                    )
-                    .child(
-                        primary_button("routine-open-query", "Open in Query", None)
-                            .disabled(ddl.is_none())
-                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                if let Some(ddl) = &ddl {
-                                    cx.emit(RoutineEvent::OpenInQuery(ddl.clone()));
-                                }
-                            })),
-                    )
-                    .child(
-                        icon_button("routine-refresh", IconName::RefreshCw, "Refresh")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh(cx))),
-                    ),
+                    .children(meta)
+                    .when(!has_props, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(p.muted))
+                                .child("Definition"),
+                        )
+                    }),
             )
+            .when(self.ddl().is_some(), |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(rgb(p.muted))
+                        .child("read-only"),
+                )
+            })
     }
 }
 
@@ -258,7 +301,6 @@ impl Render for RoutineView {
                 Loadable::Ready(Some(RoutineDefinition { ddl: Some(ddl), .. })) => div()
                     .flex_1()
                     .min_h_0()
-                    .relative()
                     .child(
                         div()
                             .id("routine-ddl")
@@ -274,15 +316,6 @@ impl Render for RoutineView {
                                     .child(highlighted_sql(ddl.clone(), cx)),
                             ),
                     )
-                    .child(
-                        div()
-                            .absolute()
-                            .top_2()
-                            .right_3()
-                            .text_xs()
-                            .text_color(rgb(p.muted))
-                            .child("read-only"),
-                    )
                     .into_any_element(),
             };
         div()
@@ -290,7 +323,8 @@ impl Render for RoutineView {
             .flex()
             .flex_col()
             .bg(rgb(p.panel))
-            .child(self.header(cx))
+            .child(self.render_toolbar(cx))
+            .child(self.render_properties_strip(cx))
             .child(body)
     }
 }

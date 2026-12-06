@@ -17,13 +17,16 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::compare::row_diff::{ROW_COMPARE_CAP, RowDiffResult, fetch_and_diff_rows};
@@ -38,14 +41,17 @@ use manta_app::compare::{
 };
 use manta_app::form::engine_label;
 use manta_app::grid::{cell_preview, check_filter, column_width, object_ref};
-use manta_app::ui::chrome::{access_mode_label, env_label};
+use manta_app::ui::chrome::{
+    access_mode_label, env_label, segmented_switch, status_footer_frame, sub_strip_frame,
+    view_toolbar_frame,
+};
 use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, access_pill_colors, composite, danger_button, empty_view, ghost_button,
     icon_button, primary_button, section_label,
 };
 use manta_app::ui::shortcuts::{COMPARE_SYNC, CloseOverlay, swallow_app_shortcuts};
 use manta_app::ui::theme_runtime::{mono_font, palette};
-use manta_app::ui::tokens::{Palette, env_color};
+use manta_app::ui::tokens::{Palette, STATUS_FOOTER_HEIGHT, env_color};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
 use manta_core::driver::{
     DriverAdapter, DriverProvider as _, ObjectSchema, QueryResult, ScriptRunResult, Value,
@@ -58,10 +64,7 @@ use crate::views::compare_sync::helpers::*;
 use crate::views::data_grid::MONO_SIZE;
 use crate::views::schema_inspector::highlighted_sql;
 
-const TOP_BAR_H: f32 = 40.0;
-const FILTER_STRIP_H: f32 = 30.0;
 const ROWS_SUB_BAR_H: f32 = 32.0;
-const FOOTER_H: f32 = 36.0;
 const SQL_HEADER_H: f32 = 28.0;
 const SQL_PANE_MIN_H: f32 = 96.0;
 const SQL_PANE_MAX_H: f32 = 380.0;
@@ -1101,41 +1104,22 @@ impl CompareSyncView {
     fn render_top_bar(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let mode_seg = {
             let seg = |id: &'static str, label: &'static str, mode: CompareMode| {
-                let active = self.session.mode == mode;
-                div()
-                    .id(id)
-                    .px_2()
-                    .py(px(2.5))
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .text_xs()
-                    .whitespace_nowrap()
-                    .when(active, |d| {
-                        d.bg(rgb(p.selected))
-                            .text_color(rgb(p.text))
-                            .font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .when(!active, |d| {
-                        d.text_color(rgb(p.muted))
-                            .hover(|s| s.text_color(rgb(p.text)))
-                    })
+                Button::new(id)
+                    .label(label)
+                    .xsmall()
+                    .ghost()
+                    .selected(self.session.mode == mode)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.switch_mode(mode, window, cx);
                     }))
-                    .child(label)
             };
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(2.))
-                .p(px(2.))
-                .rounded(px(6.))
-                .bg(rgb(p.bg))
-                .border_1()
-                .border_color(rgb(p.border))
-                .child(seg("compare-mode-schema", "Schema", CompareMode::Schema))
-                .child(seg("compare-mode-rows", "Rows", CompareMode::Rows))
+            segmented_switch(
+                p,
+                [
+                    seg("compare-mode-schema", "Schema", CompareMode::Schema),
+                    seg("compare-mode-rows", "Rows", CompareMode::Rows),
+                ],
+            )
         };
 
         let swap_disabled = self.session.applying
@@ -1164,18 +1148,11 @@ impl CompareSyncView {
                 .into_any_element()
         };
 
-        div()
+        view_toolbar_frame(p)
             .w_full()
-            .h(px(TOP_BAR_H))
+            .min_w_0()
             .overflow_hidden()
-            .flex()
-            .flex_none()
-            .items_center()
             .gap_1p5()
-            .px_2p5()
-            .bg(rgb(p.tabbar))
-            .border_b_1()
-            .border_color(rgb(p.border))
             .text_xs()
             .child(mode_seg)
             .child(
@@ -1534,18 +1511,10 @@ impl CompareSyncView {
         let bulk_disabled = self.session.bulk_selection_disabled();
         let has_search = !self.search_input.read(cx).value().trim().is_empty();
 
-        div()
+        sub_strip_frame(p)
             .w_full()
-            .h(px(FILTER_STRIP_H))
-            .flex()
-            .flex_none()
-            .items_center()
+            .min_w_0()
             .justify_between()
-            .gap_2()
-            .px_2p5()
-            .bg(rgb(p.sidebar2))
-            .border_b_1()
-            .border_color(rgb(p.border))
             .overflow_hidden()
             .child(
                 div()
@@ -3487,7 +3456,7 @@ impl CompareSyncView {
         } else {
             primary_button("compare-apply-sync", apply_label, Some(IconName::Play))
         }
-        .small()
+        .xsmall()
         .disabled(block_reason.is_some())
         .when_some(block_reason, |b, reason| {
             b.tooltip(apply_block_message(reason))
@@ -3496,19 +3465,9 @@ impl CompareSyncView {
             this.open_confirm_overlay(window, cx);
         }));
 
-        div()
+        status_footer_frame(p)
             .w_full()
-            .h(px(FOOTER_H))
-            .flex()
-            .flex_none()
-            .items_center()
             .justify_between()
-            .gap_2()
-            .px_3()
-            .bg(rgb(p.tabbar))
-            .border_t_1()
-            .border_color(rgb(p.border))
-            .text_xs()
             .child(
                 div()
                     .flex()
@@ -3547,7 +3506,7 @@ impl CompareSyncView {
                     .gap_2()
                     .child(
                         ghost_button("compare-open-query", "Open in Query", Some(IconName::Code))
-                            .small()
+                            .xsmall()
                             .disabled(!open_enabled)
                             .tooltip("Open generated SQL in a Query tab on Target")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -3831,7 +3790,7 @@ impl CompareSyncView {
                 .occlude()
                 .absolute()
                 .left(px(12.))
-                .bottom(px(FOOTER_H + 10.0))
+                .bottom(px(STATUS_FOOTER_HEIGHT + 10.0))
                 .w(px(360.))
                 .max_w(relative(0.88))
                 .px_3()

@@ -30,6 +30,9 @@ use manta_app::schema_edit::{
     SubTab, ValidationIssue, ValidationTarget, type_presets,
 };
 use manta_app::state::now_ms;
+use manta_app::ui::chrome::{
+    section_tab_item, status_footer_frame, sub_strip_frame, view_toolbar_frame,
+};
 use manta_app::ui::components::{
     composite, danger_button, engine_badge, ghost_button, icon_button, primary_button,
 };
@@ -123,8 +126,24 @@ enum CommitStatus {
     Cancelled,
 }
 
+/// Controls whether [`StructureEditor`] owns the top 36px toolbar band or sits embedded under
+/// `TableView`'s `Data | Structure` toolbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorChrome {
+    StandaloneTab,
+    EmbeddedInTable,
+}
+
+impl EditorChrome {
+    /// Returns `true` when [`StructureEditor`] renders its own top 36px toolbar.
+    pub const fn shows_standalone_toolbar(self) -> bool {
+        matches!(self, Self::StandaloneTab)
+    }
+}
+
 /// Interactive schema editor for Create Table and Alter Table workflows.
 pub struct StructureEditor {
+    chrome: EditorChrome,
     key: WorktreeKey,
     connection_name: String,
     access: AccessMode,
@@ -200,6 +219,7 @@ impl StructureEditor {
         let schemas = normalize_schemas(available_schemas, initial_schema.as_deref());
         let state = SchemaEditorState::new_create(engine, initial_schema);
         let editor = Self::build_entity(
+            EditorChrome::StandaloneTab,
             key,
             connection_name,
             access,
@@ -233,6 +253,7 @@ impl StructureEditor {
     ) -> Self {
         let state = SchemaEditorState::new_alter(engine, schema);
         Self::build_entity(
+            EditorChrome::EmbeddedInTable,
             key,
             connection_name,
             access,
@@ -294,6 +315,7 @@ impl StructureEditor {
 
     #[allow(clippy::too_many_arguments)]
     fn build_entity(
+        chrome: EditorChrome,
         key: WorktreeKey,
         connection_name: String,
         access: AccessMode,
@@ -362,6 +384,7 @@ impl StructureEditor {
 
         let last_dirty = state.has_changes();
         Self {
+            chrome,
             key,
             connection_name,
             access,
@@ -941,6 +964,37 @@ impl StructureEditor {
         cx.notify();
     }
 
+    fn render_standalone_toolbar(
+        &self,
+        p: &Palette,
+        issues: &[ValidationIssue],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        if self.state.is_create() {
+            return self.render_create_header(p, issues, cx);
+        }
+        let name = self.state.table_name().to_string();
+        view_toolbar_frame(p)
+            .min_w_0()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1p5()
+                    .child(engine_badge(self.state.engine, px(18.), cx))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .child(name),
+                    ),
+            )
+            .child(div().flex_1())
+    }
+
     fn render_create_header(&self, p: &Palette, issues: &[ValidationIssue], cx: &mut Context<Self>) -> Div {
         let engine = self.state.engine;
         let current_schema = self.state.schema_name().unwrap_or("public").to_string();
@@ -953,17 +1007,9 @@ impl StructureEditor {
         let schema_open = self.active_popover == Some(ActivePopover::Schema);
         let read_only = self.is_read_only() || self.committing;
 
-        div()
-            .flex()
-            .flex_none()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .px_4()
-            .py_2()
-            .bg(rgb(p.panel))
-            .border_b_1()
-            .border_color(rgb(p.border))
+        view_toolbar_frame(p)
+            .min_w_0()
+            .overflow_hidden()
             .child(
                 div()
                     .flex()
@@ -984,7 +1030,7 @@ impl StructureEditor {
                 let trigger = Button::new("new-table-schema-btn")
                     .label(current_schema.clone())
                     .dropdown_caret(true)
-                    .small()
+                    .xsmall()
                     .outline()
                     .disabled(read_only);
                 let picker: AnyElement = if read_only {
@@ -1063,18 +1109,19 @@ impl StructureEditor {
                     .when(show_err_ring, |d| {
                         d.border_1().border_color(with_alpha(p.danger, 0.7))
                     })
-                    .child(Input::new(&self.table_name_input).small().disabled(read_only)),
+                    .child(Input::new(&self.table_name_input).xsmall().disabled(read_only)),
             )
             .when_some(header_err.filter(|_| show_err_ring), |d, msg| {
                 d.child(
                     div()
                         .flex()
+                        .min_w_0()
                         .items_center()
                         .gap_1()
                         .text_xs()
                         .text_color(rgb(p.danger))
-                        .child(Icon::new(IconName::CircleAlert).size_3())
-                        .child(msg),
+                        .child(Icon::new(IconName::CircleAlert).size_3().flex_none())
+                        .child(div().min_w_0().truncate().child(msg)),
                 )
             })
     }
@@ -1147,71 +1194,31 @@ impl StructureEditor {
             }
         };
 
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
+        sub_strip_frame(p)
             .justify_between()
-            .gap_2()
-            .px(px(14.))
-            .bg(rgb(p.sidebar2))
-            .border_b_1()
-            .border_color(rgb(p.border))
             .child(
                 div()
                     .id("structure-subtabs")
+                    .h_full()
                     .flex()
                     .flex_1()
                     .min_w_0()
                     .overflow_x_scroll()
                     .items_center()
-                    .gap_0p5()
+                    .gap_1()
                     .children(tabs.into_iter().map(|(tab, label, count, is_dirty)| {
-                        let is_active = tab == active;
-                        div()
-                            .id(("structure-subtab", tab as usize))
-                            .relative()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap_1p5()
-                            .px_3()
-                            .py_2()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(if is_active { p.text } else { p.muted }))
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(rgb(p.text)))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.set_sub_tab(tab, cx);
-                            }))
-                            .child(label)
-                            .when_some(count, |d, n| {
-                                d.child(
-                                    div()
-                                        .px(px(5.))
-                                        .rounded_full()
-                                        .bg(rgb(p.selected))
-                                        .text_size(px(10.5))
-                                        .text_color(rgb(p.muted))
-                                        .child(n.to_string()),
-                                )
-                            })
-                            .when(is_dirty, |d| {
-                                d.child(div().size(px(6.)).rounded_full().bg(rgb(p.accent)))
-                            })
-                            .when(is_active, |d| {
-                                d.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(8.))
-                                        .right(px(8.))
-                                        .bottom_0()
-                                        .h(px(2.))
-                                        .rounded_t(px(1.))
-                                        .bg(rgb(p.accent)),
-                                )
-                            })
+                        section_tab_item(
+                            ("structure-subtab", tab as usize),
+                            label,
+                            count,
+                            is_dirty,
+                            tab == active,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.set_sub_tab(tab, cx);
+                        }))
                     })),
             )
             .when_some(add_btn, |d, btn| d.child(btn.flex_none()))
@@ -2914,6 +2921,7 @@ impl StructureEditor {
 
         let primary_action: AnyElement = if self.committing {
             danger_button("structure-cancel", "Cancel", Some(IconName::X))
+                .xsmall()
                 .flex_none()
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.cancel_commit(cx);
@@ -2922,17 +2930,17 @@ impl StructureEditor {
         } else {
             let drops = summary.dropped();
             let btn = if is_create {
-                primary_button("structure-commit", "Create Table", None)
+                primary_button("structure-commit", "Create Table", None).xsmall()
             } else if drops > 0 {
                 Button::new("structure-commit")
                     .label(format!(
                         "Commit ({drops} {})",
                         if drops == 1 { "drop" } else { "drops" }
                     ))
-                    .small()
+                    .xsmall()
                     .danger()
             } else {
-                primary_button("structure-commit", "Commit", None)
+                primary_button("structure-commit", "Commit", None).xsmall()
             };
             btn.flex_none()
                 .disabled(read_only || commit_disabled_reason.is_some())
@@ -3002,17 +3010,10 @@ impl StructureEditor {
                 .children(preview_drawer)
                 .children(error_banner)
                 .child(
-                    div()
-                        .flex()
+                    status_footer_frame(p)
                         .flex_wrap()
-                        .items_center()
+                        .py_0p5()
                         .justify_between()
-                        .gap_2()
-                        .px(px(14.))
-                        .py_2()
-                        .bg(rgb(p.tabbar))
-                        .border_t_1()
-                        .border_color(rgb(p.border))
                         .child(left_summary)
                         .child(
                             div()
@@ -3027,7 +3028,7 @@ impl StructureEditor {
                                         } else {
                                             "Preview SQL"
                                         })
-                                        .small()
+                                        .xsmall()
                                         .outline()
                                         .selected(self.show_preview)
                                         .disabled(preview_disabled)
@@ -3040,6 +3041,7 @@ impl StructureEditor {
                                 .when(!is_create && !summary.is_empty(), |d| {
                                     d.child(
                                         ghost_button("structure-discard", "Discard", None)
+                                            .xsmall()
                                             .disabled(self.committing)
                                             .on_click(cx.listener(
                                                 |this, _: &ClickEvent, window, cx| {
@@ -3076,8 +3078,8 @@ impl Render for StructureEditor {
             .flex_col()
             .bg(rgb(p.panel))
             .text_color(rgb(p.text))
-            .when(self.state.is_create(), |d| {
-                d.child(self.render_create_header(p, &issues, cx))
+            .when(self.chrome.shows_standalone_toolbar(), |d| {
+                d.child(self.render_standalone_toolbar(p, &issues, cx))
             })
             .child(self.render_subtab_bar(p, cx))
             .children(self.render_sqlite_banner(p, cx))
@@ -4139,5 +4141,11 @@ mod tests {
         pg.update_column_type(pg_id, "bigint");
         let pg_col = pg.columns.iter().find(|c| c.id == pg_id).unwrap();
         assert!(auto_lock_reason(&pg, pg_col).is_none());
+    }
+
+    #[test]
+    fn embedded_structure_editor_suppresses_standalone_toolbar() {
+        assert!(super::EditorChrome::StandaloneTab.shows_standalone_toolbar());
+        assert!(!super::EditorChrome::EmbeddedInTable.shows_standalone_toolbar());
     }
 }

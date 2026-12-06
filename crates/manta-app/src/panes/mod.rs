@@ -157,12 +157,16 @@ enum ActiveInspectorKind {
     Table,
     Query,
     Result,
+    ErDiagram,
+    ServerDashboard,
 }
 
 pub(crate) enum WeakInspectorHost {
     Table(WeakEntity<TableView>),
     Query(WeakEntity<QueryView>),
     Result(WeakEntity<ResultGrid>),
+    ErDiagram(WeakEntity<ErDiagramView>),
+    ServerDashboard(WeakEntity<ServerDashboardView>),
 }
 
 pub struct Shell {
@@ -1854,6 +1858,17 @@ impl Shell {
                             .set_er_diagram_schema(id, new_schema.clone());
                         cx.notify();
                     }
+                    ErDiagramEvent::ToggleInspector => {
+                        if this.right_dock.open && this.right_dock.tab == RightDockTab::Inspector {
+                            this.close_right_dock(cx);
+                        } else {
+                            this.open_right_dock_tab(RightDockTab::Inspector, cx);
+                        }
+                    }
+                    ErDiagramEvent::InspectorChanged => {
+                        this.sync_inspector_flags(cx);
+                        cx.notify();
+                    }
                 },
             );
             self.er_diagrams.insert((key.clone(), id), (view, sub));
@@ -2095,6 +2110,17 @@ impl Shell {
                 move |this, _, event: &ServerDashboardEvent, _, cx| match event {
                     ServerDashboardEvent::OpenInQuery(sql) => {
                         this.open_query_with(&tab_key, sql.clone(), None, None, cx);
+                    }
+                    ServerDashboardEvent::ToggleInspector => {
+                        if this.right_dock.open && this.right_dock.tab == RightDockTab::Inspector {
+                            this.close_right_dock(cx);
+                        } else {
+                            this.open_right_dock_tab(RightDockTab::Inspector, cx);
+                        }
+                    }
+                    ServerDashboardEvent::InspectorChanged => {
+                        this.sync_inspector_flags(cx);
+                        cx.notify();
                     }
                 },
             );
@@ -2618,6 +2644,8 @@ impl Shell {
             TabKind::Table { .. } => ActiveInspectorKind::Table,
             TabKind::Query { .. } => ActiveInspectorKind::Query,
             TabKind::Result { .. } => ActiveInspectorKind::Result,
+            TabKind::ErDiagram { .. } => ActiveInspectorKind::ErDiagram,
+            TabKind::ServerDashboard => ActiveInspectorKind::ServerDashboard,
             _ => return None,
         };
         Some((key.clone(), tab_id, kind))
@@ -2651,6 +2679,14 @@ impl Shell {
             .as_ref()
             .filter(|(_, _, k)| *k == ActiveInspectorKind::Result)
             .map(|(wk, id, _)| (wk.clone(), *id));
+        let active_er = active
+            .as_ref()
+            .filter(|(_, _, k)| *k == ActiveInspectorKind::ErDiagram)
+            .map(|(wk, id, _)| (wk.clone(), *id));
+        let active_sd = active
+            .as_ref()
+            .filter(|(_, _, k)| *k == ActiveInspectorKind::ServerDashboard)
+            .map(|(wk, id, _)| (wk.clone(), *id));
 
         let mut changed = Vec::new();
         for (slot, (view, _)) in &self.tables {
@@ -2672,6 +2708,20 @@ impl Shell {
             if view.read(cx).is_inspector_open() != open {
                 view.update(cx, |rg, cx| rg.set_inspector_open(open, cx));
                 changed.push(WeakInspectorHost::Result(view.downgrade()));
+            }
+        }
+        for (slot, (view, _)) in &self.er_diagrams {
+            let open = active_er.as_ref() == Some(slot);
+            if view.read(cx).is_inspector_open() != open {
+                view.update(cx, |er, cx| er.set_inspector_open(open, cx));
+                changed.push(WeakInspectorHost::ErDiagram(view.downgrade()));
+            }
+        }
+        for (slot, (view, _)) in &self.server_dashboards {
+            let open = active_sd.as_ref() == Some(slot);
+            if view.read(cx).is_inspector_open() != open {
+                view.update(cx, |sd, cx| sd.set_inspector_open(open, cx));
+                changed.push(WeakInspectorHost::ServerDashboard(view.downgrade()));
             }
         }
         changed
@@ -2700,6 +2750,7 @@ impl Shell {
                     view.update(cx, |rg, cx| rg.sync_inspector_if_needed(window, cx));
                 }
             }
+            ActiveInspectorKind::ErDiagram | ActiveInspectorKind::ServerDashboard => {}
         }
     }
 
@@ -2723,6 +2774,14 @@ impl Shell {
                 view.read(cx)
                     .inspector()
                     .map(|insp| insp.clone().into_any_element())
+            }
+            ActiveInspectorKind::ErDiagram => {
+                let (view, _) = self.er_diagrams.get(&slot)?;
+                view.read(cx).inspector_element(view, cx)
+            }
+            ActiveInspectorKind::ServerDashboard => {
+                let (view, _) = self.server_dashboards.get(&slot)?;
+                view.read(cx).inspector_element(view, cx)
             }
         }
     }
@@ -5285,6 +5344,12 @@ impl Render for Shell {
                             w.update(cx, |_, cx| cx.notify()).ok();
                         }
                         WeakInspectorHost::Result(w) => {
+                            w.update(cx, |_, cx| cx.notify()).ok();
+                        }
+                        WeakInspectorHost::ErDiagram(w) => {
+                            w.update(cx, |_, cx| cx.notify()).ok();
+                        }
+                        WeakInspectorHost::ServerDashboard(w) => {
                             w.update(cx, |_, cx| cx.notify()).ok();
                         }
                     }

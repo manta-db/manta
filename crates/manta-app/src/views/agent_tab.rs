@@ -10,6 +10,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::state::TabId;
+use manta_app::ui::chrome::sub_strip_frame;
 use manta_app::ui::components::{access_pill, engine_badge, env_dot};
 use manta_app::ui::theme_runtime::{mono_font, palette, terminal_font};
 use manta_app::ui::tokens::{LIGHT, Palette};
@@ -166,15 +167,5 @@ impl AgentTab {
 }
 
 fn strip(p: &Palette) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap_3()
-        .px_3()
-        .py_1()
-        .bg(rgb(p.tabbar))
-        .border_b_1()
-        .border_color(rgb(p.border))
-        .text_xs()
+    sub_strip_frame(p).gap_3().text_xs()
 }
