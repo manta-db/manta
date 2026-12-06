@@ -1,48 +1,36 @@
-//! Center pane: the active worktree's panes laid out by the split tree, each a tab group with
-//! its own tab strip and "+" menu (new query, new table, approvals, agents). Agent tabs host a
-//! terminal, Table and Schema tabs a [`TableView`](crate::views::tabular_grid::TableView), New
-//! Table tabs a [`StructureEditor`](crate::views::structure_editor::StructureEditor), Query tabs
-//! a [`QueryView`](crate::views::query_editor::QueryView), Result tabs a
-//! [`ResultGrid`](crate::views::result_grid::ResultGrid), ER Diagram tabs an
-//! [`ErDiagramView`](crate::views::er_diagram::ErDiagramView).
+//! Center pane: `ConnectionHub` when no connection is selected, connecting / SSH host-key /
+//! error state while a selected connection has no active database, or the active worktree's
+//! panes laid out by the split tree (`Agent`, `Table`, `Schema`, `NewTable`, `Query`, `Result`,
+//! `ErDiagram`, `Routine`, `CompareSync`, `ServerDashboard`).
 //!
-//! Approval cards dock under their agent's pane while it is visible; the others open the
-//! approval drawer on the right, which also holds the session history.
+//! Approval cards dock directly under their agent's pane while it is visible; undocked cards
+//! live in `RightDock` (`Approvals` tab).
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use manta_app::explorer::{LoadError, Loadable};
 use manta_app::state::{
     DropTarget, GroupId, PaneDrop, SplitAxis, SplitNode, SplitSide, TabGroup, TabId, TabKind,
-    TabState, WorktreeState, drawer_empty_text, pane_drop_zone, waiting_count,
+    TabState, WorktreeState, pane_drop_zone,
 };
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::empty_state;
-use manta_app::ui::components::{empty_view, focus_on_press, icon_button, primary_button};
-use manta_app::ui::theme_runtime::palette;
-use manta_core::connection::WorktreeKey;
+use manta_app::ui::components::{
+    card, empty_view, engine_badge, env_dot, focus_on_press, ghost_button, icon_button,
+    outline_button, primary_button,
+};
+use manta_app::ui::theme_runtime::{mono_font, palette};
+use manta_core::connection::{ConnectionConfig, WorktreeKey};
 
 use super::Shell;
-use crate::views::approval_drawer::{self, ApprovalCard};
+use crate::views::approval_drawer::{ApprovalCard, card_stack};
+use crate::views::connection_hub;
 use crate::views::import_status::{self, ImportToastActions};
 use crate::views::plus_menu::plus_menu;
 use crate::views::routine_view::routine_icon;
-
-/// Agent sessions whose tab is visible in the worktree's layout.
-fn visible_sessions(worktree: &WorktreeState) -> Vec<&str> {
-    let shown = worktree.shown_tabs();
-    worktree
-        .tabs
-        .iter()
-        .filter(|t| shown.contains(&t.id))
-        .filter_map(|t| match &t.kind {
-            TabKind::Agent { agent_session_id } => Some(agent_session_id.as_str()),
-            _ => None,
-        })
-        .collect()
-}
 
 /// Card views of the worktree's approvals for which `keep(agent_session_id)` holds.
 fn card_views(
@@ -60,24 +48,26 @@ fn card_views(
 pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     let p = palette(cx);
     let pane = div().size_full().flex().flex_col().bg(rgb(p.panel));
+    let Some(conn) = shell
+        .state
+        .selected_connection()
+        .and_then(|id| shell.connection(id))
+    else {
+        return connection_hub::render(shell, cx);
+    };
     let (Some(key), Some(worktree)) = (
-        shell.state.active_worktree_key(),
+        shell
+            .state
+            .active_worktree_key()
+            .filter(|k| k.connection_id == conn.id),
         shell.state.active_worktree(),
     ) else {
-        let message = if shell.has_selected_connection() {
-            "Select a database to open its workspace"
-        } else {
-            "Select a connection to get started"
-        };
-        return pane.child(empty_view(IconName::Database, message, cx));
+        return pane.child(render_pending_connection(shell, conn, cx));
     };
     let body = if worktree.tabs.is_empty() {
-        let connection = shell
-            .connection(&key.connection_id)
-            .map_or(key.connection_id.as_str(), |c| c.name.as_str());
         empty_view(
             IconName::SquareCode,
-            format!("No open tabs in {connection} / {}", key.database),
+            format!("No open tabs in {} / {}", conn.name, key.database),
             cx,
         )
         .child(
@@ -88,47 +78,6 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     } else {
         layout(shell, key, worktree, &worktree.split_root, &[], cx)
     };
-    let docked = visible_sessions(worktree);
-    let undocked = card_views(shell, worktree, |s| !docked.contains(&s));
-    let drawer = (!undocked.is_empty() || shell.drawer_open).then(|| {
-        let flashing: Vec<&str> = worktree
-            .finished_cards
-            .iter()
-            .map(|c| c.record.request.id.as_str())
-            .collect();
-        let history = worktree
-            .session_history
-            .iter()
-            .filter(|h| {
-                h.approval_id
-                    .as_deref()
-                    .is_none_or(|id| !flashing.contains(&id))
-            })
-            .collect();
-        let toggle_history = cx.listener(|this, _: &ClickEvent, _, cx| {
-            this.history_open = !this.history_open;
-            cx.notify();
-        });
-        let docked_waiting = waiting_count(
-            worktree
-                .cards()
-                .filter(|r| docked.contains(&r.request.agent_session_id.as_str())),
-        );
-        let waiting = waiting_count(
-            worktree
-                .cards()
-                .filter(|r| !docked.contains(&r.request.agent_session_id.as_str())),
-        );
-        approval_drawer::drawer(
-            cx,
-            undocked,
-            waiting,
-            drawer_empty_text(docked_waiting),
-            history,
-            shell.history_open,
-            toggle_history,
-        )
-    });
     let import_state = shell.import_state(key);
     let cancel_key = key.clone();
     let import_strip = import_state.and_then(|st| {
@@ -188,10 +137,270 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
             .min_h_0()
             .flex()
             .child(div().flex_1().min_w_0().h_full().child(body))
-            .children(drawer)
             .children(import_toast),
     )
     .children(import_strip)
+}
+
+fn render_pending_connection(
+    shell: &Shell,
+    conn: &ConnectionConfig,
+    cx: &mut Context<Shell>,
+) -> Div {
+    let p = palette(cx);
+    let conn_id = conn.id.clone();
+    let header = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(engine_badge(conn.engine, px(24.), cx))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .truncate()
+                .child(conn.name.clone()),
+        )
+        .child(env_dot(conn.env_tag, cx).flex_none());
+
+    let hub_btn = |id: &'static str| {
+        ghost_button(id, "Connection Hub", Some(IconName::Server))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_connection_hub(cx)))
+    };
+
+    let body = match shell.databases.get(&conn.id) {
+        None | Some(Loadable::Loading) => card(cx)
+            .w_full()
+            .max_w(px(460.))
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(header)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .child("Connecting and resolving databases…"),
+            )
+            .child(div().flex().justify_end().child(hub_btn("center-loading-hub")))
+            .into_any_element(),
+        Some(Loadable::Failed(err)) => {
+            let mut panel = card(cx)
+                .w_full()
+                .max_w(px(520.))
+                .p_5()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(header);
+            panel = match err {
+                LoadError::HostKeyUnknown {
+                    host,
+                    port,
+                    fingerprint,
+                    public_key_openssh,
+                } => {
+                    let (id_trust, h, k) = (
+                        conn_id.clone(),
+                        host.clone(),
+                        public_key_openssh.clone(),
+                    );
+                    let port = *port;
+                    let id_cancel = conn_id.clone();
+                    panel
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(format!("First connection to SSH host {host}:{port}")),
+                        )
+                        .child(div().text_xs().text_color(rgb(p.muted)).child(
+                            "Its host key is not known yet. Verify that this fingerprint matches the server before trusting it:",
+                        ))
+                        .child(
+                            div()
+                                .p_2p5()
+                                .rounded(px(6.))
+                                .bg(rgb(p.bg))
+                                .border_1()
+                                .border_color(rgb(p.border))
+                                .font_family(mono_font(cx))
+                                .text_xs()
+                                .child(fingerprint.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap_2()
+                                .child(hub_btn("center-ssh-hub"))
+                                .child(
+                                    ghost_button("center-cancel-host-key", "Cancel", None)
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            this.cancel_host_key(id_cancel.clone(), cx);
+                                        })),
+                                )
+                                .child(
+                                    primary_button(
+                                        "center-trust-host-key",
+                                        "Trust and connect",
+                                        None,
+                                    )
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.trust_host_key(
+                                            id_trust.clone(),
+                                            h.clone(),
+                                            port,
+                                            k.clone(),
+                                            cx,
+                                        );
+                                    })),
+                                ),
+                        )
+                }
+                LoadError::HostKeyMismatch {
+                    host,
+                    port,
+                    fingerprint,
+                } => {
+                    let id_retry = conn_id.clone();
+                    panel
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(p.warning))
+                                .child(format!("SSH host key changed for {host}:{port}")),
+                        )
+                        .child(div().text_xs().text_color(rgb(p.muted)).child(
+                            "The server's host key does not match the one on record. Verify the fingerprint with your administrator before retrying.",
+                        ))
+                        .child(
+                            div()
+                                .p_2p5()
+                                .rounded(px(6.))
+                                .bg(rgb(p.bg))
+                                .border_1()
+                                .border_color(rgb(p.border))
+                                .font_family(mono_font(cx))
+                                .text_xs()
+                                .child(fingerprint.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap_2()
+                                .child(hub_btn("center-mismatch-hub"))
+                                .child(
+                                    ghost_button(
+                                        SharedString::from(format!(
+                                            "center-retry-databases-{conn_id}"
+                                        )),
+                                        "Retry",
+                                        Some(IconName::RefreshCw),
+                                    )
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.reconnect(id_retry.clone(), cx);
+                                    })),
+                                ),
+                        )
+                }
+                LoadError::Other(msg) => {
+                    let id_retry = conn_id.clone();
+                    let id_edit = conn_id.clone();
+                    panel
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(p.danger))
+                                .child(msg.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap_2()
+                                .child(hub_btn("center-err-hub"))
+                                .child(
+                                    outline_button(
+                                        SharedString::from(format!(
+                                            "center-edit-connection-{conn_id}"
+                                        )),
+                                        "Edit Connection…",
+                                        Some(IconName::Pencil),
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, window, cx| {
+                                            this.open_edit_form(id_edit.clone(), window, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    ghost_button(
+                                        SharedString::from(format!(
+                                            "center-retry-databases-{conn_id}"
+                                        )),
+                                        "Retry",
+                                        Some(IconName::RefreshCw),
+                                    )
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.reconnect(id_retry.clone(), cx);
+                                    })),
+                                ),
+                        )
+                }
+            };
+            panel.into_any_element()
+        }
+        Some(Loadable::Ready(dbs)) if dbs.is_empty() => {
+            let id_retry = conn_id.clone();
+            empty_view(
+                IconName::Database,
+                format!("No databases found in {}", conn.name),
+                cx,
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(hub_btn("center-empty-hub"))
+                    .child(
+                        ghost_button(
+                            SharedString::from(format!("center-reconnect-{conn_id}")),
+                            "Reconnect",
+                            Some(IconName::RefreshCw),
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.reconnect(id_retry.clone(), cx);
+                        })),
+                    ),
+            )
+            .into_any_element()
+        }
+        Some(Loadable::Ready(_)) => empty_view(
+            IconName::Database,
+            "Select a database to open its workspace",
+            cx,
+        )
+        .into_any_element(),
+    };
+
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .child(body)
 }
 
 fn tab_label(shell: &Shell, tab: &TabState) -> String {
@@ -872,7 +1081,7 @@ fn pane(
                     .flex_col()
                     .child(div().flex_1().min_h_0().child(agent))
                     .child(
-                        approval_drawer::card_stack(
+                        card_stack(
                             SharedString::from(format!("docked-cards-{}", id.0)),
                             cards,
                         )

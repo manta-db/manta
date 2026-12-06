@@ -409,6 +409,19 @@ impl WorktreeState {
         self.groups().into_iter().map(|g| g.active).collect()
     }
 
+    /// Agent session IDs whose tab is currently shown in one of this worktree's split panes.
+    pub fn visible_agent_sessions(&self) -> Vec<&str> {
+        let shown = self.shown_tabs();
+        self.tabs
+            .iter()
+            .filter(|t| shown.contains(&t.id))
+            .filter_map(|t| match &t.kind {
+                TabKind::Agent { agent_session_id } => Some(agent_session_id.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Opens `kind` at the end of the active group's strip, shows and focuses it. Never
     /// splits; in an empty worktree it becomes the single root group.
     pub fn open_tab(&mut self, kind: TabKind) -> TabId {
@@ -1280,6 +1293,36 @@ impl WorkspaceState {
         let ApprovalEvent::Changed(record) = event;
         let key = record.request.worktree.clone();
         self.worktree_mut(&key).apply_approval(record, now_ms)
+    }
+
+    /// Returns true iff `worktree` is currently active and `agent_session_id` has a shown
+    /// `Agent` tab in its split layout (so cards dock directly beneath its terminal).
+    pub fn is_approval_docked(&self, worktree: &WorktreeKey, agent_session_id: &str) -> bool {
+        if self.active_worktree.as_ref() != Some(worktree) {
+            return false;
+        }
+        self.worktrees
+            .get(worktree)
+            .is_some_and(|wt| wt.visible_agent_sessions().contains(&agent_session_id))
+    }
+
+    /// Applies `event` and auto-opens `right_dock` to `Approvals` iff a new `Pending` approval
+    /// arrived that is not docked under a visible agent pane. Returns true when a new
+    /// `Pending` approval arrived.
+    pub fn receive_approval_event(
+        &mut self,
+        event: ApprovalEvent,
+        now_ms: u64,
+        right_dock: &mut RightDockState,
+    ) -> bool {
+        let ApprovalEvent::Changed(ref record) = event;
+        let worktree = record.request.worktree.clone();
+        let session_id = record.request.agent_session_id.clone();
+        let new_pending = self.apply_approval_event(event, now_ms);
+        if new_pending && !self.is_approval_docked(&worktree, &session_id) {
+            right_dock.on_undocked_approval_arrived();
+        }
+        new_pending
     }
 
     /// Replaces every worktree's undecided and running cards with `pending` (all pending

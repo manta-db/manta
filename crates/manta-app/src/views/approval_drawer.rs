@@ -19,7 +19,7 @@ use manta_app::state::{
 };
 use manta_app::ui::components::{
     card, danger_button, empty_view, ghost_button, icon_button, kind_pill_colors, pill,
-    primary_button, section_label,
+    primary_button,
 };
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_app::ui::tokens::Palette;
@@ -30,9 +30,6 @@ use manta_core::policy::{ExecutionIntent, check_execution};
 use tokio::runtime::Handle;
 
 use crate::views::result_grid::ResultGrid;
-
-/// Width of the drawer on the right of the workspace.
-pub const DRAWER_WIDTH: f32 = 380.;
 
 /// The user dismissed a finished (expired) card.
 pub struct DismissCard;
@@ -498,12 +495,12 @@ pub fn card_stack(id: impl Into<ElementId>, cards: Vec<Entity<ApprovalCard>>) ->
         .children(cards)
 }
 
-/// The drawer: cards that are not docked, then the collapsible session history (newest
-/// first; entries still shown on a card are left out).
-pub fn drawer(
+/// Approvals body hosted inside `RightDock`: cards that are not docked under a visible agent
+/// pane, then the collapsible session history (newest first; entries still shown on a card are
+/// left out).
+pub fn content(
     cx: &App,
     cards: Vec<Entity<ApprovalCard>>,
-    waiting: usize,
     empty_text: &'static str,
     history: Vec<&HistoryEntry>,
     history_open: bool,
@@ -546,28 +543,10 @@ pub fn drawer(
             .into_any_element()
     };
     div()
-        .w(px(DRAWER_WIDTH))
-        .flex_none()
-        .h_full()
+        .flex_1()
+        .min_h_0()
         .flex()
         .flex_col()
-        .bg(rgb(p.sidebar2))
-        .border_l_1()
-        .border_color(rgb(p.border))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .h(px(34.))
-                .px_3()
-                .border_b_1()
-                .border_color(rgb(p.border))
-                .child(section_label(
-                    "Approvals",
-                    (waiting > 0).then_some(waiting),
-                    cx,
-                )),
-        )
         .child(body)
         .child(toggle)
         .when(history_open, |d| {

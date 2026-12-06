@@ -1,0 +1,395 @@
+//! Center welcome workspace shown when no connection is active: Favorites and Saved
+//! connection cards with 1-click connect (auto-resolving the initial database), plus
+//! `+ New Connection` and `Import / Detect…` actions.
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use manta_app::explorer::Loadable;
+use manta_app::form::{engine_label, is_file_engine};
+use manta_app::ui::assets::APP_LOGO_ASSET;
+use manta_app::ui::chrome::empty_state;
+use manta_app::ui::components::{
+    ACCESS_PILL_ALPHA, access_pill, card, composite, empty_view, engine_badge, env_dot,
+    error_state, ghost_button, icon_button, outline_button, primary_button, section_label,
+};
+use manta_app::ui::theme_runtime::{mono_font, palette};
+use manta_core::connection::ConnectionConfig;
+
+use crate::panes::Shell;
+use crate::views::connection_import_dialog::ImportTab;
+
+const MAX_HUB_WIDTH: f32 = 720.;
+const MAX_CARD_TAGS: usize = 3;
+
+pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
+    let p = palette(cx);
+    let has_connections = matches!(&shell.connections, Loadable::Ready(list) if !list.is_empty());
+
+    let header = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(img(APP_LOGO_ASSET).size(px(28.)).flex_none())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.text))
+                                .child("Connection Hub"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(p.muted))
+                                .child("Select a saved database connection or add a new one"),
+                        ),
+                ),
+        )
+        .when(has_connections, |d| {
+            d.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        outline_button(
+                            "hub-import-connections",
+                            "Import / Detect…",
+                            Some(IconName::Import),
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.open_import_connections_dialog(ImportTab::Client, window, cx);
+                        })),
+                    )
+                    .child(
+                        primary_button(
+                            "hub-new-connection",
+                            "New Connection",
+                            Some(IconName::Plus),
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.open_form(window, cx);
+                        })),
+                    ),
+            )
+        });
+
+    let body = match &shell.connections {
+        Loadable::Loading => empty_state(p, "Loading connections…").into_any_element(),
+        Loadable::Failed(err) => error_state(
+            format!("Could not read connections: {err}"),
+            "hub-retry-connections",
+            cx.listener(|this, _: &ClickEvent, _, cx| this.reload_connections(cx)),
+            cx,
+        )
+        .into_any_element(),
+        Loadable::Ready(list) if list.is_empty() => empty_view(
+            IconName::Database,
+            "No saved connections yet — create one or import from TablePlus, DBeaver, DataGrip, or local project files",
+            cx,
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(
+                    primary_button(
+                        "hub-empty-new-connection",
+                        "New Connection",
+                        Some(IconName::Plus),
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.open_form(window, cx);
+                    })),
+                )
+                .child(
+                    ghost_button(
+                        "hub-empty-import-connections",
+                        "Import / Detect…",
+                        Some(IconName::Import),
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.open_import_connections_dialog(ImportTab::Client, window, cx);
+                    })),
+                ),
+        )
+        .into_any_element(),
+        Loadable::Ready(list) => {
+            let favorites: Vec<&ConnectionConfig> = list.iter().filter(|c| c.favorite).collect();
+            let others: Vec<&ConnectionConfig> = list.iter().filter(|c| !c.favorite).collect();
+            let saved_heading = if favorites.is_empty() {
+                "Saved Connections"
+            } else {
+                "Other Connections"
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap_5()
+                .when(!favorites.is_empty(), |d| {
+                    d.child(connection_section(shell, "Favorites", &favorites, cx))
+                })
+                .when(!others.is_empty(), |d| {
+                    d.child(connection_section(shell, saved_heading, &others, cx))
+                })
+                .into_any_element()
+        }
+    };
+
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .bg(rgb(p.panel))
+        .child(
+            div()
+                .id("connection-hub")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(MAX_HUB_WIDTH))
+                        .mx_auto()
+                        .px_6()
+                        .py_8()
+                        .flex()
+                        .flex_col()
+                        .gap_6()
+                        .child(header)
+                        .child(body),
+                ),
+        )
+}
+
+fn connection_section(
+    shell: &Shell,
+    title: &str,
+    items: &[&ConnectionConfig],
+    cx: &Context<Shell>,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2p5()
+        .child(section_label(title, Some(items.len()), cx))
+        .child(
+            div()
+                .grid()
+                .grid_cols(2)
+                .gap_2p5()
+                .children(items.iter().map(|conn| connection_card(shell, conn, cx))),
+        )
+}
+
+fn connection_card(
+    shell: &Shell,
+    conn: &ConnectionConfig,
+    cx: &Context<Shell>,
+) -> Stateful<Div> {
+    let p = palette(cx);
+    let id = conn.id.clone();
+    let star_id = conn.id.clone();
+    let edit_id = conn.id.clone();
+    let is_fav = conn.favorite;
+    let pending = shell.state.connection_badge_count(&conn.id);
+    let subtitle = connection_subtitle(conn);
+    let visible_tags = conn.tags.len().min(MAX_CARD_TAGS);
+    let overflow_tags = conn.tags.len().saturating_sub(MAX_CARD_TAGS);
+    let group_name = SharedString::from(format!("hub-card-{}", conn.id));
+
+    card(cx)
+        .id(group_name.clone())
+        .group(group_name.clone())
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(p.hover)))
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            this.focus.focus(window, cx);
+            this.select_connection(id.clone(), cx);
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(engine_badge(conn.engine, px(24.), cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .truncate()
+                                .child(conn.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(mono_font(cx))
+                                .text_color(rgb(p.muted))
+                                .truncate()
+                                .child(subtitle),
+                        ),
+                )
+                .when(pending > 0, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(p.warning))
+                            .child(format!("⚠ {pending}")),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .when(!is_fav, |d| {
+                                    d.opacity(0.)
+                                        .group_hover(group_name.clone(), |s| s.opacity(1.))
+                                })
+                                .child(
+                                    icon_button(
+                                        SharedString::from(format!("hub-star-{}", conn.id)),
+                                        if is_fav {
+                                            IconName::StarFill
+                                        } else {
+                                            IconName::Star
+                                        },
+                                        if is_fav {
+                                            "Remove from Favorites"
+                                        } else {
+                                            "Add to Favorites"
+                                        },
+                                    )
+                                    .xsmall()
+                                    .when(is_fav, |b| b.text_color(rgb(p.warning)))
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_favorite(star_id.clone(), cx);
+                                        },
+                                    )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .opacity(0.)
+                                .group_hover(group_name, |s| s.opacity(1.))
+                                .child(
+                                    icon_button(
+                                        SharedString::from(format!("hub-edit-{}", conn.id)),
+                                        IconName::Pencil,
+                                        "Edit connection…",
+                                    )
+                                    .xsmall()
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            this.open_edit_form(edit_id.clone(), window, cx);
+                                        },
+                                    )),
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .child(env_dot(conn.env_tag, cx))
+                .child(access_pill(conn.access_mode, cx))
+                .when_some(
+                    conn.group.as_deref().map(str::trim).filter(|g| !g.is_empty()),
+                    |d, group| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .px_1p5()
+                                .py(px(1.))
+                                .rounded(px(5.))
+                                .bg(rgb(p.sidebar))
+                                .text_size(px(10.))
+                                .text_color(rgb(p.muted))
+                                .child(Icon::new(IconName::FolderClosed).size(px(10.)))
+                                .child(div().max_w(px(90.)).truncate().child(group.to_string())),
+                        )
+                    },
+                )
+                .children(conn.tags.iter().take(visible_tags).map(|tag| {
+                    div()
+                        .max_w(px(72.))
+                        .truncate()
+                        .px_1()
+                        .py(px(0.5))
+                        .rounded(px(4.))
+                        .text_size(px(10.))
+                        .bg(rgb(composite(p.accent, ACCESS_PILL_ALPHA, p.panel)))
+                        .text_color(rgb(p.accent))
+                        .child(tag.clone())
+                }))
+                .when(overflow_tags > 0, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(p.muted))
+                            .child(format!("+{overflow_tags}")),
+                    )
+                }),
+        )
+}
+
+fn connection_subtitle(conn: &ConnectionConfig) -> String {
+    if is_file_engine(conn.engine) {
+        return conn
+            .file_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| engine_label(conn.engine).to_string());
+    }
+    let host = conn.host.as_deref().unwrap_or("localhost");
+    let mut base = match conn.port {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    if let Some(db) = conn.default_database.as_deref().filter(|d| !d.is_empty()) {
+        base.push_str(&format!(" / {db}"));
+    }
+    base
+}

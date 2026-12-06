@@ -1,7 +1,6 @@
-//! Title bar (38px), merged with the window's own title bar (client-side decorations): column
-//! collapse toggles and the app mark on the left, the search field that opens the command
-//! palette in the centre, the approvals button and the window controls on the right.
-//! Settings has no screen yet, so its icon is not shown.
+//! Title bar (36px), merged with the window's own title bar (client-side decorations):
+//! Explorer toggle, app mark, collapsed connection/database breadcrumb, command palette
+//! search field, MCP status, Right Dock toggle, approvals shield badge, and window controls.
 //!
 //! Empty bar area moves the window (double-click maximizes or restores, right-click opens the
 //! window menu). The frame, its shadow and the resize edges come from gpui-component's
@@ -13,10 +12,13 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::ui::assets::APP_LOGO_ASSET;
-use manta_app::ui::components::{icon_button, kbd};
+use manta_app::ui::components::{env_dot, icon_button, kbd};
 use manta_app::ui::theme_runtime::palette;
-use manta_app::ui::tokens::contrast;
-use manta_app::ui::window_chrome::{ChromeLayout, ChromeOs, chrome_layout};
+use manta_app::ui::tokens::{TITLE_BAR_HEIGHT, contrast};
+use manta_app::ui::window_chrome::{
+    ChromeLayout, ChromeOs, chrome_layout, title_bar_breadcrumb,
+};
+use manta_core::connection::EnvTag;
 
 use crate::panes::Shell;
 
@@ -34,72 +36,111 @@ pub fn chrome(window: &Window) -> ChromeLayout {
     chrome_layout(ChromeOs::current(), server, window.is_maximized(), tiling)
 }
 
+/// Dynamic state rendered inside the title bar.
+pub struct TitleBarProps<'a> {
+    pub explorer_collapsed: bool,
+    pub right_dock_open: bool,
+    pub connection_name: Option<&'a str>,
+    pub database: Option<&'a str>,
+    pub env_tag: Option<EnvTag>,
+    /// Approvals waiting for a decision across all worktrees (shown as a count badge).
+    pub pending: usize,
+    /// True when Built-in MCP Server is enabled and the local bridge is running.
+    pub mcp_active: bool,
+    pub chrome: ChromeLayout,
+}
+
 /// Whether a left press on the bar may still turn into a window move.
 struct DragArmed(bool);
 
-/// `pending`: approvals waiting for a decision in any worktree (shown as a count badge).
-/// `mcp_active`: true when Built-in MCP Server is enabled and the local bridge is running.
 pub fn render(
-    connections_collapsed: bool,
-    worktree_collapsed: bool,
-    show_worktree_toggle: bool,
-    pending: usize,
-    mcp_active: bool,
-    chrome: ChromeLayout,
+    props: TitleBarProps<'_>,
     window: &mut Window,
     cx: &mut Context<Shell>,
 ) -> Stateful<Div> {
     let p = palette(cx);
-    let (connections_icon, connections_tip) = if connections_collapsed {
-        (IconName::PanelLeftOpen, "Show connections (Ctrl+B)")
+    let (explorer_icon, explorer_tip) = if props.explorer_collapsed {
+        (IconName::PanelLeftOpen, "Show Explorer (Ctrl+B)")
     } else {
-        (IconName::PanelLeftClose, "Hide connections (Ctrl+B)")
+        (IconName::PanelLeftClose, "Hide Explorer (Ctrl+B)")
     };
-    let (worktree_icon, worktree_tip) = if worktree_collapsed {
-        (
-            IconName::PanelRightOpen,
-            "Show database tree (Ctrl+Shift+B)",
-        )
+    let (dock_icon, dock_tip) = if props.right_dock_open {
+        (IconName::PanelRightClose, "Hide Right Dock (Ctrl+Shift+B)")
     } else {
-        (
-            IconName::PanelRightClose,
-            "Hide database tree (Ctrl+Shift+B)",
-        )
+        (IconName::PanelRightOpen, "Show Right Dock (Ctrl+Shift+B)")
     };
+    let breadcrumb = title_bar_breadcrumb(
+        props.explorer_collapsed,
+        props.connection_name,
+        props.database,
+        props.env_tag,
+    );
+
     let left = div()
         .flex_1()
+        .min_w_0()
         .flex()
         .items_center()
         .gap_1()
         .child(
-            icon_button("toggle-connections", connections_icon, connections_tip)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_connections(cx))),
+            icon_button("toggle-explorer", explorer_icon, explorer_tip)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_explorer(cx))),
         )
-        .when(show_worktree_toggle, |d| {
-            d.child(
-                icon_button("toggle-worktree", worktree_icon, worktree_tip)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_worktree(cx))),
-            )
-        })
         .child(
             div()
                 .ml_2()
                 .flex()
+                .flex_none()
                 .items_center()
                 .gap_1p5()
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(img(APP_LOGO_ASSET).size(px(20.)).flex_none())
                 .child("Manta"),
-        );
+        )
+        .when_some(breadcrumb, |d, crumb| {
+            d.child(
+                div()
+                    .id("title-breadcrumb")
+                    .ml_2()
+                    .min_w_0()
+                    .max_w(px(260.))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2()
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .bg(rgb(p.panel))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(p.hover)))
+                    .tooltip(|window, cx| Tooltip::new("Show Explorer (Ctrl+B)").build(window, cx))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_explorer(cx)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(p.text))
+                            .child(crumb.label()),
+                    )
+                    .child(env_dot(crumb.env_tag, cx).flex_none()),
+            )
+        });
+
     let search = div()
         .id("title-search")
-        .flex_none()
+        .flex_initial()
         .w(px(320.))
+        .min_w(px(200.))
+        .max_w(px(360.))
         .flex()
         .items_center()
         .gap_1p5()
         .px(px(10.))
-        .py(px(5.))
+        .py(px(4.))
         .rounded(px(7.))
         .border_1()
         .border_color(rgb(p.border))
@@ -120,6 +161,7 @@ pub fn render(
                 .child("Search tables, queries, agents…"),
         )
         .child(kbd("Ctrl+K", cx));
+
     #[cfg(unix)]
     let mcp_button = div()
         .relative()
@@ -127,7 +169,7 @@ pub fn render(
             icon_button(
                 "title-mcp",
                 IconName::Plug,
-                if mcp_active {
+                if props.mcp_active {
                     "MCP Server (Active)"
                 } else {
                     "MCP Server"
@@ -137,7 +179,7 @@ pub fn render(
                 this.open_mcp_dialog(window, cx)
             })),
         )
-        .when(mcp_active, |d| {
+        .when(props.mcp_active, |d| {
             d.child(
                 div()
                     .absolute()
@@ -152,7 +194,10 @@ pub fn render(
             )
         });
     #[cfg(not(unix))]
-    let _ = mcp_active;
+    let _ = props.mcp_active;
+
+    let right_dock_btn = icon_button("toggle-right-dock", dock_icon, dock_tip)
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_right_dock(cx)));
 
     let approvals = div()
         .relative()
@@ -162,9 +207,10 @@ pub fn render(
                 IconName::Shield,
                 "Approvals (Ctrl+Shift+A)",
             )
+            .when(props.pending > 0, |b| b.text_color(rgb(p.accent)))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_approvals(cx))),
         )
-        .when(pending > 0, |d| {
+        .when(props.pending > 0, |d| {
             d.child(
                 div()
                     .absolute()
@@ -182,17 +228,18 @@ pub fn render(
                     .text_size(px(9.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .child(pending.to_string()),
+                    .child(props.pending.to_string()),
             )
         });
+
     let drag = window.use_keyed_state("title-bar-drag", cx, |_, _| DragArmed(false));
-    let corners = chrome.corners;
+    let corners = props.chrome.corners;
     div()
         .id("title-bar")
         .flex_none()
-        .h(px(38.))
+        .h(px(TITLE_BAR_HEIGHT))
         .pl(px(if IS_MACOS { TRAFFIC_LIGHTS_WIDTH } else { 12. }))
-        .when(!chrome.show_controls, |d| d.pr_3())
+        .when(!props.chrome.show_controls, |d| d.pr_3())
         .flex()
         .items_center()
         .gap_2()
@@ -251,6 +298,7 @@ pub fn render(
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .h_full()
                 .flex()
                 .items_center()
@@ -266,14 +314,15 @@ pub fn render(
                         d
                     }
                 })
+                .child(right_dock_btn)
                 .child(approvals)
-                .when(chrome.show_controls, |d| {
-                    d.child(window_controls(chrome, window, cx))
+                .when(props.chrome.show_controls, |d| {
+                    d.child(window_controls(props.chrome, window, cx))
                 }),
         )
 }
 
-/// Minimize, maximize/restore and close, 38px tall, at the bar's right edge.
+/// Minimize, maximize/restore and close, 36px tall, at the bar's right edge.
 fn window_controls(chrome: ChromeLayout, window: &Window, cx: &App) -> Div {
     let p = palette(cx);
     let supported = window.window_controls();

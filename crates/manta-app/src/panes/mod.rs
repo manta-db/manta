@@ -1,8 +1,7 @@
-//! Root view: connections | worktrees | workspace, in resizable panes.
+//! Root view: Explorer | Workspace (or ConnectionHub) | RightDock, in resizable panes.
 
-mod connections_pane;
+mod explorer_pane;
 mod workspace_pane;
-mod worktree_pane;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -48,8 +47,8 @@ use manta_app::mcp::{
 use manta_app::sql_complete::CompletionSchema;
 use manta_app::query_library::QueryLibrary;
 use manta_app::state::{
-    DropTarget, GroupId, PaneDrop, SplitSide, TabId, TabKind, WorkspaceState, notification_body,
-    now_ms,
+    DropTarget, GroupId, PaneDrop, RightDockState, RightDockTab, SplitSide, TabId, TabKind,
+    WorkspaceState, notification_body, now_ms,
 };
 use manta_app::table_ops::{TableOpKind, TableOpState};
 use manta_app::ui::brand::agent_icon;
@@ -63,6 +62,10 @@ use manta_app::ui::shortcuts::{
 };
 use manta_app::ui::theme_runtime::{
     ActiveTheme, current_ui_prefs, palette, save_ui_prefs, set_theme_pref,
+};
+use manta_app::ui::tokens::{
+    EXPLORER_DEFAULT_WIDTH, EXPLORER_MAX_WIDTH, EXPLORER_MIN_WIDTH, RIGHT_DOCK_DEFAULT_WIDTH,
+    RIGHT_DOCK_MAX_WIDTH, RIGHT_DOCK_MIN_WIDTH,
 };
 use manta_core::agent::{AgentKind, AgentLaunchSpec};
 use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalState};
@@ -105,6 +108,7 @@ use crate::views::query_editor::{
     file_label,
 };
 use crate::views::result_grid::ResultGrid;
+use crate::views::right_dock;
 use crate::views::routine_view::{RoutineEvent, RoutineView};
 use crate::views::shell_slot::ShellSlot;
 use crate::views::structure_editor::{StructureEditor, StructureEvent};
@@ -112,7 +116,7 @@ use crate::views::tabular_grid::{
     OpenDataRewind, OpenImportData, OpenJump, OpenQueryFromStructure, SchemaDirtyChanged,
     TableSchemaChanged, TableView,
 };
-use crate::views::title_bar;
+use crate::views::title_bar::{self, TitleBarProps};
 use workspace_pane::{DraggedTab, TabDrag};
 
 /// Size of a new agent PTY until the terminal view lays out and resizes it.
@@ -148,11 +152,19 @@ pub(crate) struct RowMenuKey {
 }
 
 pub struct Shell {
-    state: WorkspaceState,
+    pub(crate) state: WorkspaceState,
     /// Saved connections, read from the store off the UI thread.
-    connections: Loadable<Vec<ConnectionConfig>>,
+    pub(crate) connections: Loadable<Vec<ConnectionConfig>>,
     /// Sidebar search input for filtering saved connections.
     pub(crate) conn_filter: Entity<InputState>,
+    /// Inline Explorer filter across saved queries, tables, views, routines, and agents.
+    pub(crate) tree_filter: Entity<InputState>,
+    /// Whether the Explorer Connection / Database Switcher popover is open.
+    pub(crate) switcher_open: bool,
+    /// Search input inside the Explorer Switcher popover.
+    pub(crate) switcher_filter: Entity<InputState>,
+    /// Whether the Explorer header `⋯` actions popover is open.
+    pub(crate) explorer_menu_open: bool,
     /// Show only favorited connections in the sidebar.
     pub(crate) conn_filter_favorites: bool,
     /// Active sidebar tag filter (set by clicking a tag pill on a connection row).
@@ -169,8 +181,6 @@ pub struct Shell {
     schemas: HashMap<WorktreeKey, Arc<Vec<ObjectSchema>>>,
     /// Routines, triggers, sequences, events and macros per database, reloaded with `objects`.
     routines: HashMap<WorktreeKey, Loadable<Vec<RoutineInfo>>>,
-    /// Databases whose object tree the user folded.
-    collapsed: HashSet<WorktreeKey>,
     /// The open "new connection" or "edit connection" form, shown in place of the workspace.
     form: Option<(Entity<ConnectionFormView>, Subscription)>,
     /// Where keyboard focus goes back to when the connection dialog closes.
@@ -241,15 +251,14 @@ pub struct Shell {
     /// Views of Result tabs (`manta query --open-tab`).
     results: HashMap<(WorktreeKey, TabId), Entity<ResultGrid>>,
     /// Approval card views by approval id, with the subscription that dismisses them.
-    cards: HashMap<String, (Entity<ApprovalCard>, Subscription)>,
-    /// The approval drawer was opened by hand (it also opens by itself for undocked cards).
-    drawer_open: bool,
-    /// The connections and worktree columns as cached views, so a re-render of `Shell` caused
-    /// by a child (a grid scroll) does not rebuild them; they re-render when `Shell` notifies.
-    connections_slot: Entity<ShellSlot>,
-    worktree_slot: Entity<ShellSlot>,
+    pub(crate) cards: HashMap<String, (Entity<ApprovalCard>, Subscription)>,
+    /// Unified right dock visibility and active tab (`Inspector` | `Approvals`).
+    pub(crate) right_dock: RightDockState,
+    /// Unified left Explorer sidebar as a cached view, so a re-render of `Shell` caused by a
+    /// child (a grid scroll) does not rebuild it; it re-renders when `Shell` notifies.
+    explorer_slot: Entity<ShellSlot>,
     /// The session history in the drawer is unfolded.
-    history_open: bool,
+    pub(crate) history_open: bool,
     /// The tab strip's "+" menu.
     plus_menu: PlusMenuState,
     /// The tab being dragged and where it would land (set by drag-move handlers).
@@ -258,7 +267,7 @@ pub struct Shell {
     palette: PaletteState,
     /// Keyboard focus of the shell itself, so the app shortcuts work while no control has
     /// focus; it takes focus back whenever the focused element leaves the screen.
-    focus: FocusHandle,
+    pub(crate) focus: FocusHandle,
     /// Why the last agent launch failed, shown above the workspace.
     agent_error: Option<String>,
     /// Active MCP Server configuration modal, when open.
@@ -291,6 +300,16 @@ impl Shell {
         let conn_filter = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Filter…")
+                .clean_on_escape()
+        });
+        let tree_filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter tables, views, queries…")
+                .clean_on_escape()
+        });
+        let switcher_filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter connections or databases…")
                 .clean_on_escape()
         });
         let focus = cx.focus_handle();
@@ -328,6 +347,16 @@ impl Shell {
                 }
             }),
             cx.subscribe(&conn_filter, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&tree_filter, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&switcher_filter, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
@@ -374,13 +403,19 @@ impl Shell {
             (None, None)
         };
         let this = cx.entity();
-        let connections_slot =
-            cx.new(|cx| ShellSlot::new(&this, connections_pane::render, cx));
-        let worktree_slot = cx.new(|cx| ShellSlot::new(&this, worktree_pane::render, cx));
+        let explorer_slot = cx.new(|cx| ShellSlot::new(&this, explorer_pane::render, cx));
+        let right_dock = RightDockState {
+            open: ui_prefs.right_dock_open,
+            tab: RightDockTab::default(),
+        };
         let mut shell = Self {
             state: WorkspaceState::default(),
             connections: Loadable::Loading,
             conn_filter,
+            tree_filter,
+            switcher_open: false,
+            switcher_filter,
+            explorer_menu_open: false,
             conn_filter_favorites: false,
             conn_filter_tag: None,
             favorite_in_flight: HashSet::new(),
@@ -389,7 +424,6 @@ impl Shell {
             completion_schemas: HashMap::new(),
             schemas: HashMap::new(),
             routines: HashMap::new(),
-            collapsed: HashSet::new(),
             form: None,
             form_restore_focus: None,
             connection_import_dialog: None,
@@ -423,9 +457,8 @@ impl Shell {
             saved_delete: None,
             results: HashMap::new(),
             cards: HashMap::new(),
-            drawer_open: false,
-            connections_slot,
-            worktree_slot,
+            right_dock,
+            explorer_slot,
             history_open: false,
             plus_menu,
             tab_drag: None,
@@ -522,8 +555,8 @@ impl Shell {
         cx.notify();
     }
 
-    /// Applies one approval change; a new pending approval raises an OS notification while
-    /// the window is in the background.
+    /// Applies one approval change; a new pending approval opens `RightDock` to `Approvals`
+    /// when undocked and raises an OS notification while the window is in the background.
     fn on_approval_changed(
         &mut self,
         record: ApprovalRecord,
@@ -534,9 +567,12 @@ impl Shell {
             let record = record.clone();
             card.update(cx, |card, cx| card.set_record(record, cx));
         }
-        let new = self
-            .state
-            .apply_approval_event(ApprovalEvent::Changed(record.clone()), now_ms());
+        let new = self.state.receive_approval_event(
+            ApprovalEvent::Changed(record.clone()),
+            now_ms(),
+            &mut self.right_dock,
+        );
+        self.sync_right_dock_pref(cx);
         if new && !window.is_window_active() {
             self.notify_os(&record);
         }
@@ -589,28 +625,26 @@ impl Shell {
         self.cards.retain(|id, _| live.contains(id.as_str()));
     }
 
-    /// Creates the views of the active worktree's cards that have none yet.
+    /// Creates the views of any worktree's approval cards that have none yet.
     fn ensure_cards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(key) = self.state.active_worktree_key().cloned() else {
-            return;
-        };
-        let conn = self.connection(&key.connection_id);
-        let access = conn.map_or(AccessMode::ApprovalRequired, |c| c.access_mode);
-        let location: SharedString = format!(
-            "{}/{}",
-            conn.map_or(key.connection_id.as_str(), |c| c.name.as_str()),
-            key.database
-        )
-        .into();
-        let missing: Vec<ApprovalRecord> = self
+        let missing: Vec<(WorktreeKey, ApprovalRecord)> = self
             .state
-            .worktree(&key)
-            .into_iter()
-            .flat_map(|wt| wt.cards())
-            .filter(|r| !self.cards.contains_key(&r.request.id))
-            .cloned()
+            .worktrees()
+            .flat_map(|(key, wt)| {
+                wt.cards()
+                    .filter(|r| !self.cards.contains_key(&r.request.id))
+                    .map(|r| (key.clone(), r.clone()))
+            })
             .collect();
-        for record in missing {
+        for (key, record) in missing {
+            let conn = self.connection(&key.connection_id);
+            let access = conn.map_or(AccessMode::ApprovalRequired, |c| c.access_mode);
+            let location: SharedString = format!(
+                "{}/{}",
+                conn.map_or(key.connection_id.as_str(), |c| c.name.as_str()),
+                key.database
+            )
+            .into();
             let id = record.request.id.clone();
             let (approvals, runtime) = (
                 self.services.approvals.clone(),
@@ -622,7 +656,7 @@ impl Shell {
                     .agents
                     .get(&record.request.agent_session_id)
                     .map_or(IconName::Bot, |a| agent_icon(a.kind)),
-                location: location.clone(),
+                location,
             };
             let card = cx.new(|cx| ApprovalCard::new(record, meta, approvals, runtime, window, cx));
             let target = key.clone();
@@ -736,7 +770,7 @@ impl Shell {
         .detach();
     }
 
-    fn reload_connections(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reload_connections(&mut self, cx: &mut Context<Self>) {
         let store = self.services.store.clone();
         let job = self
             .services
@@ -747,16 +781,39 @@ impl Shell {
             shell.sync_history_names(cx);
             shell.sync_mcp_workspace_connections(cx);
             shell.sync_compare_connections(cx);
+            shell.sync_card_connections(cx);
         });
     }
 
-    fn select_connection(&mut self, id: String, cx: &mut Context<Self>) {
+    fn sync_card_connections(&self, cx: &mut App) {
+        let cards_to_sync: Vec<_> = self
+            .state
+            .all_cards()
+            .filter_map(|r| {
+                let conn = self.connection(&r.request.worktree.connection_id)?;
+                let (card, _) = self.cards.get(&r.request.id)?;
+                Some((card.clone(), conn.clone()))
+            })
+            .collect();
+        for (card, conn) in cards_to_sync {
+            card.update(cx, |card, cx| card.set_connection(&conn, cx));
+        }
+    }
+
+    pub(crate) fn select_connection(&mut self, id: String, cx: &mut Context<Self>) {
+        self.switcher_open = false;
+        self.explorer_menu_open = false;
+        self.row_menu = None;
         self.state.select_connection(id.clone());
-        if !matches!(
-            self.databases.get(&id),
-            Some(Loadable::Loading | Loadable::Ready(_))
-        ) {
-            self.load_databases(id, cx);
+        match self.databases.get(&id) {
+            Some(Loadable::Ready(dbs)) => {
+                let dbs = dbs.clone();
+                self.maybe_activate_initial_worktree(&id, &dbs, cx);
+            }
+            Some(Loadable::Loading) => {}
+            None | Some(Loadable::Failed(_)) => {
+                self.load_databases(id, cx);
+            }
         }
         cx.notify();
     }
@@ -771,9 +828,41 @@ impl Shell {
             let driver = manager.driver(&conn).await?;
             Ok::<_, LoadError>(driver.list_databases().await?)
         });
-        Self::on_done(cx, job, move |shell, result, _| {
-            shell.databases.insert(id, result.into());
+        Self::on_done(cx, job, move |shell, result, cx| {
+            shell.finish_load_databases(id, result, cx);
         });
+    }
+
+    fn finish_load_databases(
+        &mut self,
+        id: String,
+        result: Result<Vec<String>, LoadError>,
+        cx: &mut Context<Self>,
+    ) {
+        let ready = result.as_ref().ok().cloned();
+        self.databases.insert(id.clone(), result.into());
+        if let Some(dbs) = ready {
+            self.maybe_activate_initial_worktree(&id, &dbs, cx);
+        }
+    }
+
+    fn maybe_activate_initial_worktree(
+        &mut self,
+        id: &str,
+        dbs: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.selected_connection() != Some(id)
+            || self.state.active_worktree_key().is_some()
+        {
+            return;
+        }
+        let default_db = self
+            .connection(id)
+            .and_then(|c| c.default_database.as_deref());
+        if let Some(key) = self.state.resolve_initial_worktree(id, default_db, dbs) {
+            self.select_worktree(key, cx);
+        }
     }
 
     /// Drops the connection's cached driver (closing it and any SSH tunnel), then connects
@@ -810,9 +899,10 @@ impl Shell {
             Ok::<_, LoadError>(driver.list_databases().await?)
         });
         Self::on_done(cx, job, move |shell, result, cx| {
-            let ok = result.is_ok();
+            let ready = result.as_ref().ok().cloned();
             shell.databases.insert(id.clone(), result.into());
-            if ok {
+            if let Some(dbs) = ready {
+                shell.maybe_activate_initial_worktree(&id, &dbs, cx);
                 let trees: Vec<WorktreeKey> = shell
                     .objects
                     .keys()
@@ -827,14 +917,9 @@ impl Shell {
         cx.notify();
     }
 
-    /// Selects a database, or folds/unfolds its tree when it is already active.
-    fn select_worktree(&mut self, key: WorktreeKey, cx: &mut Context<Self>) {
-        if self.state.active_worktree_key() == Some(&key) {
-            if !self.collapsed.remove(&key) {
-                self.collapsed.insert(key.clone());
-            }
-        } else {
-            self.collapsed.remove(&key);
+    /// Selects a database and loads its objects when not yet loaded.
+    pub(crate) fn select_worktree(&mut self, key: WorktreeKey, cx: &mut Context<Self>) {
+        if self.state.active_worktree_key() != Some(&key) {
             self.state.select_worktree(key.clone());
         }
         if !matches!(
@@ -843,6 +928,39 @@ impl Shell {
         ) {
             self.load_objects(key, cx);
         }
+        cx.notify();
+    }
+
+    pub(crate) fn set_explorer_switcher_open(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if open {
+            self.explorer_menu_open = false;
+            self.row_menu = None;
+            self.switcher_filter
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.switcher_filter.focus_handle(cx).focus(window, cx);
+        }
+        self.switcher_open = open;
+        cx.notify();
+    }
+
+    pub(crate) fn set_explorer_menu_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.switcher_open = false;
+            self.row_menu = None;
+        }
+        self.explorer_menu_open = open;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_pin_connections(&mut self, cx: &mut Context<Self>) {
+        self.ui_prefs.explorer_pin_connections = !self.ui_prefs.explorer_pin_connections;
+        let pinned = self.ui_prefs.explorer_pin_connections;
+        save_ui_prefs(cx, move |prefs| prefs.explorer_pin_connections = pinned);
         cx.notify();
     }
 
@@ -1686,7 +1804,6 @@ impl Shell {
             return;
         };
         if self.state.active_worktree_key() != Some(&key) {
-            self.collapsed.remove(&key);
             self.state.select_worktree(key.clone());
         }
         if !matches!(
@@ -1820,7 +1937,6 @@ impl Shell {
             return;
         };
         if self.state.active_worktree_key() != Some(&key) {
-            self.collapsed.remove(&key);
             self.state.select_worktree(key.clone());
         }
         if !matches!(
@@ -1927,7 +2043,6 @@ impl Shell {
             return;
         }
         if self.state.active_worktree_key() != Some(&key) {
-            self.collapsed.remove(&key);
             self.state.select_worktree(key.clone());
         }
         if !matches!(
@@ -2364,7 +2479,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// From the worktree pane's live-agent list: selects the agent's database, shows its tab
+    /// From the explorer's live-agent list: selects the agent's database, shows its tab
     /// and focuses its terminal.
     fn focus_agent(&mut self, session_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(agent) = self.agents.get(session_id) else {
@@ -2377,34 +2492,6 @@ impl Shell {
         self.activate_tab(&key, tab, window, cx);
     }
 
-    /// Collapses or reopens the Connections column; saved off the UI thread.
-    pub(crate) fn toggle_connections(&mut self, cx: &mut Context<Self>) {
-        self.ui_prefs.toggle_connections();
-        let collapsed = self.ui_prefs.connections_collapsed;
-        save_ui_prefs(cx, |prefs| prefs.connections_collapsed = collapsed);
-        cx.notify();
-    }
-
-    /// Whether a saved connection is currently selected and present in the loaded list.
-    pub(crate) fn has_selected_connection(&self) -> bool {
-        self.state
-            .selected_connection()
-            .and_then(|id| self.connection(id))
-            .is_some()
-    }
-
-    /// Collapses or reopens the worktree (database tree) column; saved off the UI thread.
-    /// No-op while no connection is selected (the column is auto-hidden in that state).
-    pub(crate) fn toggle_worktree(&mut self, cx: &mut Context<Self>) {
-        if !self.has_selected_connection() {
-            return;
-        }
-        self.ui_prefs.toggle_worktree();
-        let collapsed = self.ui_prefs.worktree_collapsed;
-        save_ui_prefs(cx, |prefs| prefs.worktree_collapsed = collapsed);
-        cx.notify();
-    }
-
     /// Collapses or reopens the unified Explorer sidebar; saved off the UI thread.
     pub(crate) fn toggle_explorer(&mut self, cx: &mut Context<Self>) {
         self.ui_prefs.toggle_explorer();
@@ -2413,16 +2500,44 @@ impl Shell {
         cx.notify();
     }
 
+    fn sync_right_dock_pref(&mut self, cx: &mut Context<Self>) {
+        if self.ui_prefs.right_dock_open != self.right_dock.open {
+            let open = self.right_dock.open;
+            self.ui_prefs.right_dock_open = open;
+            save_ui_prefs(cx, move |prefs| prefs.right_dock_open = open);
+        }
+    }
+
     /// Opens or closes the unified right dock; saved off the UI thread.
     pub(crate) fn toggle_right_dock(&mut self, cx: &mut Context<Self>) {
-        self.ui_prefs.toggle_right_dock();
-        let open = self.ui_prefs.right_dock_open;
-        save_ui_prefs(cx, |prefs| prefs.right_dock_open = open);
+        self.right_dock.toggle();
+        self.sync_right_dock_pref(cx);
         cx.notify();
+    }
+
+    pub(crate) fn open_right_dock_tab(&mut self, tab: RightDockTab, cx: &mut Context<Self>) {
+        self.right_dock.open_tab(tab);
+        self.sync_right_dock_pref(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_right_dock(&mut self, cx: &mut Context<Self>) {
+        self.right_dock.close();
+        self.sync_right_dock_pref(cx);
+        cx.notify();
+    }
+
+    /// Returns the active tab's inspector view for `RightDock` (`Inspector` tab).
+    /// Initially returns `None` while Tasks 8–10 migrate tab-local inspectors into `RightDock`.
+    pub(crate) fn active_inspector_element(&self, _cx: &App) -> Option<AnyElement> {
+        None
     }
 
     /// Returns to the Connection Hub without closing open worktrees or agent sessions.
     pub(crate) fn open_connection_hub(&mut self, cx: &mut Context<Self>) {
+        self.switcher_open = false;
+        self.explorer_menu_open = false;
+        self.row_menu = None;
         self.state.open_connection_hub();
         cx.notify();
     }
@@ -2500,6 +2615,9 @@ impl Shell {
             self.palette.restore_focus = window.focused(cx);
         }
         self.plus_menu.open = false;
+        self.switcher_open = false;
+        self.explorer_menu_open = false;
+        self.row_menu = None;
         self.palette.items = self.palette_items(cx);
         self.palette.filter = filter;
         self.palette.highlight = 0;
@@ -2597,10 +2715,8 @@ impl Shell {
             AppAction::ThemeLight => set_theme_pref(ThemePref::Light, window, cx),
             AppAction::ThemeDark => set_theme_pref(ThemePref::Dark, window, cx),
             AppAction::ThemeSystem => set_theme_pref(ThemePref::System, window, cx),
-            AppAction::ToggleConnections => self.toggle_connections(cx),
-            AppAction::ToggleWorktree => self.toggle_worktree(cx),
-            AppAction::ToggleExplorer => self.toggle_explorer(cx),
-            AppAction::ToggleRightDock => self.toggle_right_dock(cx),
+            AppAction::ToggleConnections | AppAction::ToggleExplorer => self.toggle_explorer(cx),
+            AppAction::ToggleWorktree | AppAction::ToggleRightDock => self.toggle_right_dock(cx),
             AppAction::OpenConnectionHub => self.open_connection_hub(cx),
             AppAction::ToggleCompactDensity => self.toggle_compact_density(cx),
             AppAction::Export => self.export_active(window, cx),
@@ -2950,23 +3066,22 @@ impl Shell {
             self.close_palette(window, cx);
         } else if self.plus_menu.open {
             self.set_plus_menu_open(self.plus_menu.group, false, window, cx);
+        } else if self.switcher_open {
+            self.set_explorer_switcher_open(false, window, cx);
+        } else if self.explorer_menu_open {
+            self.set_explorer_menu_open(false, cx);
+        } else if self.row_menu.is_some() {
+            self.row_menu = None;
+            cx.notify();
         } else {
             cx.propagate();
         }
     }
 
-    /// Shows or hides the approval drawer of the active worktree. When the active worktree
-    /// has no pending approvals (or none is active) but another one has, that worktree is
-    /// selected and its drawer opened instead.
+    /// Toggles `RightDock` on the `Approvals` tab (`Ctrl+Shift+A` or Title Bar shield).
     pub(crate) fn toggle_approvals(&mut self, cx: &mut Context<Self>) {
-        match self.state.approvals_target() {
-            Some(key) => {
-                self.select_connection(key.connection_id.clone(), cx);
-                self.select_worktree(key, cx);
-                self.drawer_open = true;
-            }
-            None => self.drawer_open = !self.drawer_open,
-        }
+        self.right_dock.toggle_tab(RightDockTab::Approvals);
+        self.sync_right_dock_pref(cx);
         cx.notify();
     }
 
@@ -2978,10 +3093,13 @@ impl Shell {
             .count()
     }
 
-    fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_modal_open() {
             return;
         }
+        self.switcher_open = false;
+        self.explorer_menu_open = false;
+        self.row_menu = None;
         let services = self.form_services();
         let form = cx.new(|cx| ConnectionFormView::new(services, window, cx));
         self.show_form(form, window, cx);
@@ -2999,6 +3117,9 @@ impl Shell {
         if self.has_modal_open() {
             return;
         }
+        self.switcher_open = false;
+        self.explorer_menu_open = false;
+        self.row_menu = None;
         let store = self.services.store.clone();
         let job = self.services.runtime.spawn_blocking(move || {
             let cfg = store.get(&id)?;
@@ -3919,7 +4040,6 @@ impl Shell {
                 {
                     self.saved_delete = None;
                 }
-                self.collapsed.retain(|key| key.connection_id != id);
                 if self.row_menu.as_ref().is_some_and(|k| k.id == id) {
                     self.row_menu = None;
                 }
@@ -4946,13 +5066,21 @@ impl Render for Shell {
         self.ensure_result_views(cx);
         self.ensure_cards(window, cx);
         let bridge_error = self.services.bridge.as_ref().err().cloned();
-        let UiPrefs {
-            connections_collapsed,
-            worktree_collapsed,
-            ..
-        } = self.ui_prefs;
-        let has_selected_connection = self.has_selected_connection();
-        let worktree_visible = self.ui_prefs.worktree_visible(has_selected_connection);
+        let explorer_collapsed = self.ui_prefs.explorer_collapsed;
+        let explorer_visible = !explorer_collapsed;
+        let right_dock_visible = self.right_dock.open;
+        let selected_conn = self
+            .state
+            .selected_connection()
+            .and_then(|id| self.connection(id));
+        let connection_name = selected_conn.map(|c| c.name.as_str());
+        let env_tag = selected_conn.map(|c| c.env_tag);
+        let active_db = selected_conn.and_then(|conn| {
+            self.state
+                .active_worktree_key()
+                .filter(|k| k.connection_id == conn.id)
+                .map(|k| k.database.as_str())
+        });
         let pending = self.pending_approvals();
         let mcp_active = cfg!(unix)
             && self.ui_prefs.mcp.enabled
@@ -4962,23 +5090,32 @@ impl Render for Shell {
         let corners = chrome.corners;
         // Surfaces that touch a window corner follow the frame's rounding (GPUI clips to
         // rectangles, so each one rounds its own corner).
-        let first_column = if !connections_collapsed {
-            0
-        } else if worktree_visible {
-            1
+        let explorer_bl = px(if explorer_visible {
+            corners.bottom_left
         } else {
-            2
-        };
-        let bottom_left = |column: usize| {
-            px(if column == first_column {
-                corners.bottom_left
-            } else {
-                0.
-            })
-        };
+            0.
+        });
+        let center_bl = px(if !explorer_visible {
+            corners.bottom_left
+        } else {
+            0.
+        });
+        let center_br = px(if !right_dock_visible {
+            corners.bottom_right
+        } else {
+            0.
+        });
+        let dock_br = px(if right_dock_visible {
+            corners.bottom_right
+        } else {
+            0.
+        });
+        let inspector = (right_dock_visible && self.right_dock.tab == RightDockTab::Inspector)
+            .then(|| self.active_inspector_element(cx))
+            .flatten();
         let center = workspace_pane::render(self, cx)
-            .rounded_bl(bottom_left(2))
-            .rounded_br(px(corners.bottom_right));
+            .rounded_bl(center_bl)
+            .rounded_br(center_br);
         div()
             .id("shell")
             .key_context(shortcuts::WORKSPACE)
@@ -5008,9 +5145,9 @@ impl Render for Shell {
                 cx.listener(|this, _: &ImportFile, window, cx| this.import_active(window, cx)),
             )
             .on_action(
-                cx.listener(|this, _: &ToggleConnections, _, cx| this.toggle_connections(cx)),
+                cx.listener(|this, _: &ToggleConnections, _, cx| this.toggle_explorer(cx)),
             )
-            .on_action(cx.listener(|this, _: &ToggleWorktree, _, cx| this.toggle_worktree(cx)))
+            .on_action(cx.listener(|this, _: &ToggleWorktree, _, cx| this.toggle_right_dock(cx)))
             .on_action(cx.listener(|this, _: &ToggleExplorer, _, cx| this.toggle_explorer(cx)))
             .on_action(cx.listener(|this, _: &ToggleRightDock, _, cx| this.toggle_right_dock(cx)))
             .on_action(
@@ -5035,12 +5172,16 @@ impl Render for Shell {
             .rounded_bl(px(corners.bottom_left))
             .rounded_br(px(corners.bottom_right))
             .child(title_bar::render(
-                connections_collapsed,
-                worktree_collapsed,
-                has_selected_connection,
-                pending,
-                mcp_active,
-                chrome,
+                TitleBarProps {
+                    explorer_collapsed,
+                    right_dock_open: right_dock_visible,
+                    connection_name,
+                    database: active_db,
+                    env_tag,
+                    pending,
+                    mcp_active,
+                    chrome,
+                },
                 window,
                 cx,
             ))
@@ -5063,25 +5204,25 @@ impl Render for Shell {
                     h_resizable("manta-panes")
                         .child(
                             resizable_panel()
-                                .size(px(220.))
-                                .size_range(px(160.)..px(420.))
+                                .size(px(EXPLORER_DEFAULT_WIDTH))
+                                .size_range(px(EXPLORER_MIN_WIDTH)..px(EXPLORER_MAX_WIDTH))
                                 .fixed()
-                                .visible(!connections_collapsed)
-                                .children((!connections_collapsed).then(|| {
-                                    pane_slot(&self.connections_slot, bottom_left(0), cx)
+                                .visible(explorer_visible)
+                                .children(explorer_visible.then(|| {
+                                    pane_slot(&self.explorer_slot, explorer_bl, cx)
                                 })),
                         )
+                        .child(resizable_panel().child(center))
                         .child(
                             resizable_panel()
-                                .size(px(240.))
-                                .size_range(px(160.)..px(420.))
+                                .size(px(RIGHT_DOCK_DEFAULT_WIDTH))
+                                .size_range(px(RIGHT_DOCK_MIN_WIDTH)..px(RIGHT_DOCK_MAX_WIDTH))
                                 .fixed()
-                                .visible(worktree_visible)
-                                .children(worktree_visible.then(|| {
-                                    pane_slot(&self.worktree_slot, bottom_left(1), cx)
+                                .visible(right_dock_visible)
+                                .children(right_dock_visible.then(|| {
+                                    right_dock::render(self, inspector, cx).rounded_br(dock_br)
                                 })),
-                        )
-                        .child(resizable_panel().child(center)),
+                        ),
                 ),
             )
             .when(self.palette.open, |d| {
@@ -5193,6 +5334,9 @@ fn parse_function_ref(s: &str) -> (Option<String>, String) {
     (parts.pop(), name)
 }
 
+/// Black at about 55 %: the app behind the connection dialog.
+const BACKDROP_RGBA: u32 = 0x0000_008c;
+
 #[cfg(test)]
 mod function_ref_tests {
     use super::parse_function_ref;
@@ -5215,6 +5359,3 @@ mod function_ref_tests {
         );
     }
 }
-
-/// Black at about 55 %: the app behind the connection dialog.
-const BACKDROP_RGBA: u32 = 0x0000_008c;

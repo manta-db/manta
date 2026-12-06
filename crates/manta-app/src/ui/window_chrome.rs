@@ -4,6 +4,7 @@
 //! use the theme's `window_radius`, set to [`WINDOW_RADIUS`].
 
 use gpui_kit::Tiling;
+use manta_core::connection::EnvTag;
 
 /// Corner radius of a floating client-decorated window, in px.
 pub const WINDOW_RADIUS: f32 = 10.;
@@ -87,4 +88,47 @@ pub fn chrome_layout(
         show_controls,
         corners,
     }
+}
+
+/// Active connection/database breadcrumb shown in the TitleBar when Explorer is collapsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TitleBarBreadcrumb {
+    pub connection_name: String,
+    pub database: Option<String>,
+    pub env_tag: EnvTag,
+}
+
+impl TitleBarBreadcrumb {
+    /// Formats `connection / database` (or just `connection` while no database is resolved).
+    pub fn label(&self) -> String {
+        match self.database.as_deref().filter(|db| !db.is_empty()) {
+            Some(db) => format!("{} / {db}", self.connection_name),
+            None => self.connection_name.clone(),
+        }
+    }
+}
+
+/// Computes the TitleBar breadcrumb iff Explorer is collapsed and a connection is selected.
+pub fn title_bar_breadcrumb(
+    explorer_collapsed: bool,
+    connection_name: Option<&str>,
+    database: Option<&str>,
+    env_tag: Option<EnvTag>,
+) -> Option<TitleBarBreadcrumb> {
+    if !explorer_collapsed {
+        return None;
+    }
+    let connection_name = connection_name?.trim();
+    if connection_name.is_empty() {
+        return None;
+    }
+    let env_tag = env_tag?;
+    Some(TitleBarBreadcrumb {
+        connection_name: connection_name.to_string(),
+        database: database
+            .map(str::trim)
+            .filter(|db| !db.is_empty())
+            .map(str::to_string),
+        env_tag,
+    })
 }

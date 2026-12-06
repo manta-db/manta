@@ -2,8 +2,8 @@
 //! workspace model, and the approval card's status line.
 
 use manta_app::state::{
-    SQL_MAX_H, SQL_MIN_H, TabKind, WorkspaceState, card_status, drawer_empty_text,
-    notification_body, sql_block_height, waiting_count,
+    RightDockState, RightDockTab, SQL_MAX_H, SQL_MIN_H, TabKind, WorkspaceState, card_status,
+    drawer_empty_text, notification_body, sql_block_height, waiting_count,
 };
 use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalRequest, ApprovalState};
 use manta_core::classifier::StatementKind;
@@ -514,4 +514,62 @@ fn sql_block_height_shows_wrapped_rows() {
         let many = "SELECT 1;\n".repeat(40);
         assert_eq!(sql_block_height(&many, font), SQL_MAX_H);
     }
+}
+
+#[test]
+fn arrival_driven_right_dock_triggers_only_on_new_undocked_approval() {
+    let active = db("a");
+    let inactive = db("b");
+    let mut ws = WorkspaceState::default();
+    ws.select_worktree(active.clone());
+
+    // One agent tab is hidden behind a table tab; a second agent tab is visible in a split.
+    let wt = ws.worktree_mut(&active);
+    let hidden_agent_tab = wt.open_tab(TabKind::Agent {
+        agent_session_id: "sess-hidden".into(),
+    });
+    let _table_tab = wt.open_tab(TabKind::Table {
+        object: "users".into(),
+        jump: None,
+    });
+    let visible_agent_tab = wt.open_tab(TabKind::Agent {
+        agent_session_id: "sess-visible".into(),
+    });
+    let group = wt.group_of(hidden_agent_tab).unwrap();
+    assert!(wt.split_tab(
+        visible_agent_tab,
+        group,
+        manta_app::state::SplitSide::Right
+    ));
+
+    let mut dock = RightDockState::default();
+    assert!(!dock.open);
+
+    // 1. Approval from a visible (docked) agent tab does NOT auto-open RightDock.
+    let docked_req = record("apr-docked", &active, "sess-visible", ApprovalState::Pending);
+    assert!(ws.receive_approval_event(changed(&docked_req), NOW, &mut dock));
+    assert!(
+        !dock.open,
+        "docked agent approvals must not force-open RightDock"
+    );
+
+    // 2. Approval from an agent tab hidden behind another tab IS undocked -> opens RightDock.
+    let hidden_req = record("apr-hidden", &active, "sess-hidden", ApprovalState::Pending);
+    assert!(ws.receive_approval_event(changed(&hidden_req), NOW + 1, &mut dock));
+    assert!(dock.open);
+    assert_eq!(dock.tab, RightDockTab::Approvals);
+
+    // 3. Manual dismiss stays closed on updates to existing cards.
+    dock.close();
+    assert!(!dock.open);
+    let mut waiter_update = hidden_req.clone();
+    waiter_update.active_waiters = 1;
+    assert!(!ws.receive_approval_event(changed(&waiter_update), NOW + 2, &mut dock));
+    assert!(!dock.open);
+
+    // 4. New pending approval in an inactive worktree is undocked -> reopens RightDock to Approvals.
+    let inactive_req = record("apr-other", &inactive, "sess-other", ApprovalState::Pending);
+    assert!(ws.receive_approval_event(changed(&inactive_req), NOW + 3, &mut dock));
+    assert!(dock.open);
+    assert_eq!(dock.tab, RightDockTab::Approvals);
 }
