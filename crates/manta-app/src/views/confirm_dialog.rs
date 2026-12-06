@@ -4,24 +4,21 @@
 //! shortcuts do nothing and a click outside the panel only keeps focus in it.
 
 use gpui_kit::base::FocusTrapElement as _;
-use gpui_kit::component::input::{Escape, Input, InputState};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_edit::{DeleteImpact, delete_message};
 use manta_app::state::TabId;
 use manta_app::table_ops::{TableOpKind, TableOpState};
+use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec};
 use manta_app::ui::components::{composite, danger_button, env_dot, ghost_button, primary_button};
-use manta_app::ui::shortcuts::{CloseOverlay, swallow_app_shortcuts};
 use manta_app::ui::theme_runtime::{mono_font, palette};
 use manta_core::connection::{EnvTag, WorktreeKey};
 
 use crate::panes::Shell;
 use crate::views::data_grid::MONO_SIZE;
 use crate::views::schema_inspector::highlighted_sql;
-
-const WIDTH: f32 = 420.;
-const TABLE_OP_WIDTH: f32 = 440.;
 
 /// The open dialog; owned by the shell. Holds no secret, only what it shows.
 pub struct DeleteConfirm {
@@ -37,72 +34,54 @@ pub struct DeleteConfirm {
 }
 
 /// The dialog over the whole window; the backdrop takes every press.
-pub fn render(state: &DeleteConfirm, cx: &mut Context<Shell>) -> Stateful<Div> {
-    let p = palette(cx);
-    let cancel_focus = state.cancel_focus.clone();
-    let panel = swallow_app_shortcuts(div().id("delete-connection-dialog"))
-        .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| this.cancel_delete(window, cx)))
-        .w(px(WIDTH))
-        .max_w(relative(0.9))
+pub fn render(
+    state: &DeleteConfirm,
+    window: &Window,
+    cx: &mut Context<Shell>,
+) -> Stateful<Div> {
+    let (size, policy, allow_esc) = modal_spec(ModalKind::Confirm, false, false);
+    let shell = cx.entity().downgrade();
+    let body = div()
+        .px_4()
+        .py_3()
+        .text_sm()
+        .child(delete_message(state.impact));
+    let footer_right = div()
         .flex()
-        .flex_col()
-        .gap_3()
-        .p_4()
-        .rounded(px(12.))
-        .border_1()
-        .border_color(rgb(p.popover_border))
-        .bg(rgb(p.popover))
-        .shadow_lg()
-        .text_color(rgb(p.text))
+        .items_center()
+        .gap_2()
         .child(
-            div()
-                .text_base()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(format!("Delete \"{}\"?", state.name)),
+            ghost_button("delete-connection-cancel", "Cancel", None)
+                .track_focus(&state.cancel_focus)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.cancel_delete(window, cx)
+                })),
         )
-        .child(env_dot(state.env_tag, cx))
-        .child(div().text_sm().child(delete_message(state.impact)))
         .child(
-            div()
-                .flex()
-                .justify_end()
-                .gap_2()
-                .child(
-                    ghost_button("delete-connection-cancel", "Cancel", None)
-                        .track_focus(&state.cancel_focus)
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.cancel_delete(window, cx)
-                        })),
-                )
-                .child(
-                    danger_button("delete-connection-confirm", "Delete", None).on_click(
-                        cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.confirm_delete(window, cx)
-                        }),
-                    ),
-                ),
+            danger_button("delete-connection-confirm", "Delete", None).on_click(cx.listener(
+                |this, _: &ClickEvent, window, cx| this.confirm_delete(window, cx),
+            )),
         );
 
-    div()
-        .id("delete-connection-backdrop")
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .occlude()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        // A press anywhere but on a button keeps keyboard focus in the dialog.
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            if !window.default_prevented() {
-                cancel_focus.focus(window, cx);
-                window.prevent_default();
+    modal_shell(
+        "delete-connection-dialog",
+        size,
+        window.viewport_size(),
+        policy,
+        move |window, cx| {
+            if allow_esc {
+                shell
+                    .update(cx, |this, cx| this.cancel_delete(window, cx))
+                    .ok();
             }
-            cx.stop_propagation();
-        })
-        .child(panel)
+        },
+        format!("Delete \"{}\"?", state.name),
+        Some(env_dot(state.env_tag, cx).into_any_element()),
+        body,
+        None,
+        footer_right,
+        cx,
+    )
 }
 
 /// The open "close tab while exporting" dialog; owned by the shell.
@@ -116,70 +95,56 @@ pub struct CloseExportConfirm {
 }
 
 /// The dialog over the whole window; the backdrop takes every press.
-pub fn render_close_export(state: &CloseExportConfirm, cx: &mut Context<Shell>) -> Stateful<Div> {
-    let p = palette(cx);
-    let keep_focus = state.keep_focus.clone();
-    let panel = swallow_app_shortcuts(div().id("close-export-dialog"))
-        .on_action(
-            cx.listener(|this, _: &CloseOverlay, window, cx| this.keep_exporting(window, cx)),
-        )
-        .w(px(WIDTH))
-        .max_w(relative(0.9))
+pub fn render_close_export(
+    state: &CloseExportConfirm,
+    window: &Window,
+    cx: &mut Context<Shell>,
+) -> Stateful<Div> {
+    let (size, policy, allow_esc) = modal_spec(ModalKind::Confirm, false, false);
+    let shell = cx.entity().downgrade();
+    let body = div()
+        .px_4()
+        .py_3()
+        .text_sm()
+        .child("An export is running. Cancel it and close?");
+    let footer_right = div()
         .flex()
-        .flex_col()
-        .gap_3()
-        .p_4()
-        .rounded(px(12.))
-        .border_1()
-        .border_color(rgb(p.popover_border))
-        .bg(rgb(p.popover))
-        .shadow_lg()
-        .text_color(rgb(p.text))
+        .items_center()
+        .gap_2()
         .child(
-            div()
-                .text_sm()
-                .child("An export is running. Cancel it and close?"),
+            ghost_button("close-export-keep", "Keep exporting", None)
+                .track_focus(&state.keep_focus)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.keep_exporting(window, cx)
+                })),
         )
         .child(
-            div()
-                .flex()
-                .justify_end()
-                .gap_2()
-                .child(
-                    ghost_button("close-export-keep", "Keep exporting", None)
-                        .track_focus(&state.keep_focus)
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.keep_exporting(window, cx)
-                        })),
-                )
-                .child(
-                    danger_button("close-export-confirm", "Cancel export and close", None)
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.confirm_close_export(window, cx)
-                        })),
-                ),
+            danger_button("close-export-confirm", "Cancel export and close", None).on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.confirm_close_export(window, cx)
+                }),
+            ),
         );
 
-    div()
-        .id("close-export-backdrop")
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .occlude()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        // A press anywhere but on a button keeps keyboard focus in the dialog.
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            if !window.default_prevented() {
-                keep_focus.focus(window, cx);
-                window.prevent_default();
+    modal_shell(
+        "close-export-dialog",
+        size,
+        window.viewport_size(),
+        policy,
+        move |window, cx| {
+            if allow_esc {
+                shell
+                    .update(cx, |this, cx| this.keep_exporting(window, cx))
+                    .ok();
             }
-            cx.stop_propagation();
-        })
-        .child(panel)
+        },
+        "Cancel running export?",
+        None,
+        body,
+        None,
+        footer_right,
+        cx,
+    )
 }
 
 /// The open table lifecycle dialog (`Rename`, `Truncate`, or `Drop`); owned by the shell.
@@ -202,9 +167,13 @@ pub struct TableOpConfirm {
 }
 
 /// Table lifecycle modal (`Rename`, `Truncate`, `Drop`) over the whole window.
-pub fn render_table_op(state: &TableOpConfirm, cx: &mut Context<Shell>) -> Stateful<Div> {
+pub fn render_table_op(
+    state: &TableOpConfirm,
+    window: &Window,
+    cx: &mut Context<Shell>,
+) -> impl IntoElement {
     let p = palette(cx);
-    let cancel_focus = state.cancel_focus.clone();
+    let (size, policy, allow_esc) = modal_spec(ModalKind::Confirm, state.running, false);
     let bare_name = state.state.bare_name();
     let input_val = state.input.read(cx).value().to_string();
     let validation = state.state.validation_error(&input_val);
@@ -252,50 +221,27 @@ pub fn render_table_op(state: &TableOpConfirm, cx: &mut Context<Shell>) -> State
         this.confirm_table_op(window, cx);
     }));
 
-    let panel = swallow_app_shortcuts(div().id("table-op-dialog"))
-        .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
-            this.cancel_table_op(window, cx);
-        }))
-        .on_action(cx.listener(|this, _: &Escape, window, cx| {
-            this.cancel_table_op(window, cx);
-        }))
-        .w(px(TABLE_OP_WIDTH))
-        .max_w(relative(0.9))
+    let body = div()
+        .id("table-op-body")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .px_4()
+        .py_3()
         .flex()
         .flex_col()
         .gap_3()
-        .p_4()
-        .rounded(px(12.))
-        .border_1()
-        .border_color(rgb(p.popover_border))
-        .bg(rgb(p.popover))
-        .shadow_lg()
-        .text_color(rgb(p.text))
-        .child(
-            div()
-                .text_base()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(env_dot(state.state.env_tag, cx).flex_none())
-                .when(state.state.object != bare_name, |d| {
-                    d.child(
-                        div()
-                            .min_w_0()
-                            .font_family(mono_font(cx))
-                            .text_xs()
-                            .text_color(rgb(p.muted))
-                            .truncate()
-                            .child(state.state.object.clone()),
-                    )
-                }),
-        )
+        .when(state.state.object != bare_name, |d| {
+            d.child(
+                div()
+                    .min_w_0()
+                    .font_family(mono_font(cx))
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .truncate()
+                    .child(state.state.object.clone()),
+            )
+        })
         .child(div().text_sm().child(consequence))
         .when(shows_input, |d| {
             let prompt = if state.state.kind == TableOpKind::Rename {
@@ -360,41 +306,41 @@ pub fn render_table_op(state: &TableOpConfirm, cx: &mut Context<Shell>) -> State
                     .text_color(rgb(p.danger))
                     .child(err.clone()),
             )
-        })
-        .child(
-            div()
-                .flex()
-                .justify_end()
-                .gap_2()
-                .child(
-                    ghost_button("table-op-cancel", "Cancel", None)
-                        .track_focus(&state.cancel_focus)
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.cancel_table_op(window, cx);
-                        })),
-                )
-                .child(confirm_btn),
-        )
-        .focus_trap("table-op-dialog-trap", &state.focus);
+        });
 
-    div()
-        .id("table-op-backdrop")
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .occlude()
+    let footer_right = div()
         .flex()
-        .flex_col()
         .items_center()
-        .justify_center()
-        // A press anywhere outside an input/button keeps keyboard focus in the dialog.
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            if !window.default_prevented() {
-                cancel_focus.focus(window, cx);
-                window.prevent_default();
+        .gap_2()
+        .child(
+            ghost_button("table-op-cancel", "Cancel", None)
+                .disabled(state.running)
+                .track_focus(&state.cancel_focus)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.cancel_table_op(window, cx);
+                })),
+        )
+        .child(confirm_btn);
+
+    let shell = cx.entity().downgrade();
+    modal_shell(
+        "table-op-dialog",
+        size,
+        window.viewport_size(),
+        policy,
+        move |window, cx| {
+            if allow_esc {
+                shell
+                    .update(cx, |this, cx| this.cancel_table_op(window, cx))
+                    .ok();
             }
-            cx.stop_propagation();
-        })
-        .child(panel)
+        },
+        title,
+        Some(env_dot(state.state.env_tag, cx).flex_none().into_any_element()),
+        body,
+        None,
+        footer_right,
+        cx,
+    )
+    .focus_trap("table-op-dialog-trap", &state.focus)
 }

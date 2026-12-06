@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
@@ -24,11 +24,11 @@ use manta_app::backup::{
     rewrite_extension,
 };
 use manta_app::grid::object_ref;
+use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec};
 use manta_app::ui::components::{
-    ACCESS_PILL_ALPHA, composite, danger_button, engine_badge, env_dot, ghost_button, icon_button,
-    pill, primary_button,
+    ACCESS_PILL_ALPHA, composite, danger_button, engine_badge, env_dot, ghost_button, pill,
+    primary_button,
 };
-use manta_app::ui::shortcuts::{CloseOverlay, swallow_app_shortcuts};
 use manta_app::ui::theme_runtime::{
     current_ui_prefs, mono_font, palette, save_ui_prefs, with_alpha,
 };
@@ -39,7 +39,6 @@ use manta_drivers::ssh::SshTunnelManager;
 use manta_drivers::store::ConnectionStore;
 use tokio::runtime::Handle;
 
-const WIDTH: f32 = 660.;
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
 
 /// Which tab the Backup & Restore modal opens on.
@@ -831,9 +830,9 @@ impl BackupRestoreDialog {
 }
 
 impl Render for BackupRestoreDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
-        let scrim = with_alpha(p.bg, 0.65);
+        let (size, policy, allow_esc) = modal_spec(ModalKind::BackupRestore, self.running, false);
         let tab_idx = match self.tab {
             BackupRestoreTab::Backup => 0,
             BackupRestoreTab::Restore => 1,
@@ -1624,236 +1623,197 @@ impl Render for BackupRestoreDialog {
         let can_backup = self.can_start_backup(cx);
         let can_restore = self.can_start_restore(cx);
 
-        swallow_app_shortcuts(
-            div()
-                .id("backup-restore-backdrop")
-                .track_focus(&self.focus)
-                .focus_trap("backup-restore-dialog", &self.focus)
-                .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| this.close(cx)))
-                .on_action(cx.listener(|this, _: &Escape, _, cx| this.close(cx)))
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .occlude()
-                .bg(scrim)
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _: &MouseDownEvent, _, cx| this.close(cx)),
-                ),
-        )
-        .child(
-            div()
-                .id("backup-restore-panel")
-                .w(px(WIDTH))
-                .max_w_full()
-                .rounded(px(12.))
-                .border_1()
-                .border_color(rgb(p.border))
-                .bg(rgb(p.popover))
-                .shadow_lg()
-                .text_color(rgb(p.text))
-                .flex()
-                .flex_col()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                // Header
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .h(px(42.))
-                        .pl_4()
-                        .pr_2()
-                        .border_b_1()
-                        .border_color(rgb(p.border))
-                        .child(
-                            Icon::new(IconName::DatabaseBackup)
-                                .size(px(15.))
-                                .text_color(rgb(p.accent)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Backup & Restore"),
-                        )
-                        .child(
-                            icon_button("close-backup-restore", IconName::Close, "Close")
-                                .disabled(self.running)
-                                .on_click(
-                                    cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx)),
-                                ),
-                        ),
-                )
-                // Target banner
-                .child(
-                    div()
-                        .mx_4()
-                        .mt_3()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(rgb(p.border))
-                        .bg(rgb(p.sidebar))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(engine_badge(self.conn.engine, px(18.), cx))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(self.conn.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(rgb(p.muted))
-                                .child(target_subtitle),
-                        )
-                        .child(env_dot(self.conn.env_tag, cx).flex_none())
-                        .when(self.conn.ssh.is_some(), |d| {
-                            d.child(pill(
-                                "SSH tunnel",
-                                None,
-                                p.success,
-                                with_alpha(p.success, 0.14),
-                            ))
-                        })
-                        .when(self.conn.tunnel_command.is_some(), |d| {
-                            d.child(pill(
-                                "Tunnel cmd",
-                                None,
-                                p.success,
-                                with_alpha(p.success, 0.14),
-                            ))
-                        })
-                        .when(self.conn.tls.enabled, |d| {
-                            d.child(pill("TLS", None, p.success, with_alpha(p.success, 0.14)))
-                        })
-                        .when(read_only, |d| {
-                            d.child(pill(
-                                "Read-only",
-                                None,
-                                p.warning,
-                                with_alpha(p.warning, 0.14),
-                            ))
-                        }),
-                )
-                // Mode tabs
-                .child(
-                    div()
-                        .mt_2()
-                        .border_b_1()
-                        .border_color(rgb(p.border))
-                        .child(
-                            TabBar::new("backup-restore-tabs")
-                                .underline()
-                                .small()
-                                .px_4()
-                                .selected_index(tab_idx)
-                                .child(Tab::new().label("Backup").disabled(self.running))
-                                .child(Tab::new().label("Restore").disabled(self.running))
-                                .on_click(cx.listener(|this, idx: &usize, window, cx| {
-                                    let next = if *idx == 1 {
-                                        BackupRestoreTab::Restore
-                                    } else {
-                                        BackupRestoreTab::Backup
-                                    };
-                                    this.switch_tab(next, window, cx);
-                                })),
-                        ),
-                )
-                // Body
-                .child(
-                    div()
-                        .id("backup-restore-body")
-                        .max_h(px(420.))
-                        .overflow_y_scroll()
-                        .p_4()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .child(body_content)
-                        .when_some(outcome_banner, |d, b| d.child(b)),
-                )
-                // Footer
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_4()
-                        .py_2p5()
-                        .border_t_1()
-                        .border_color(rgb(p.border))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(rgb(if self.status_error.is_some() {
-                                    p.danger
+        let header_extra = div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(
+                Icon::new(IconName::DatabaseBackup)
+                    .size(px(15.))
+                    .text_color(rgb(p.accent)),
+            )
+            .child(env_dot(self.conn.env_tag, cx).flex_none())
+            .when(read_only, |d| {
+                d.child(pill(
+                    "Read-only",
+                    None,
+                    p.warning,
+                    with_alpha(p.warning, 0.14),
+                ))
+            })
+            .into_any_element();
+
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            // Target banner
+            .child(
+                div()
+                    .flex_none()
+                    .mx_4()
+                    .mt_3()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .bg(rgb(p.sidebar))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(engine_badge(self.conn.engine, px(18.), cx))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(self.conn.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .child(target_subtitle),
+                    )
+                    .when(self.conn.ssh.is_some(), |d| {
+                        d.child(pill(
+                            "SSH tunnel",
+                            None,
+                            p.success,
+                            with_alpha(p.success, 0.14),
+                        ))
+                    })
+                    .when(self.conn.tunnel_command.is_some(), |d| {
+                        d.child(pill(
+                            "Tunnel cmd",
+                            None,
+                            p.success,
+                            with_alpha(p.success, 0.14),
+                        ))
+                    })
+                    .when(self.conn.tls.enabled, |d| {
+                        d.child(pill("TLS", None, p.success, with_alpha(p.success, 0.14)))
+                    }),
+            )
+            // Mode tabs
+            .child(
+                div()
+                    .flex_none()
+                    .mt_2()
+                    .border_b_1()
+                    .border_color(rgb(p.border))
+                    .child(
+                        TabBar::new("backup-restore-tabs")
+                            .underline()
+                            .small()
+                            .px_4()
+                            .selected_index(tab_idx)
+                            .child(Tab::new().label("Backup").disabled(self.running))
+                            .child(Tab::new().label("Restore").disabled(self.running))
+                            .on_click(cx.listener(|this, idx: &usize, window, cx| {
+                                let next = if *idx == 1 {
+                                    BackupRestoreTab::Restore
                                 } else {
-                                    p.muted
-                                }))
-                                .child(self.status_error.clone().unwrap_or_else(|| {
-                                    "Reuses saved SSH tunnel, TLS settings & keyring credentials"
-                                        .to_string()
-                                })),
+                                    BackupRestoreTab::Backup
+                                };
+                                this.switch_tab(next, window, cx);
+                            })),
+                    ),
+            )
+            // Scrollable form body
+            .child(
+                div()
+                    .id("backup-restore-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(body_content)
+                    .when_some(outcome_banner, |d, b| d.child(b)),
+            );
+
+        let footer_left = div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_xs()
+            .text_color(rgb(if self.status_error.is_some() {
+                p.danger
+            } else {
+                p.muted
+            }))
+            .child(self.status_error.clone().unwrap_or_else(|| {
+                "Reuses saved SSH tunnel, TLS settings & keyring credentials".to_string()
+            }))
+            .into_any_element();
+
+        let footer_right = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when(self.running, |d| {
+                d.child(
+                    danger_button("cancel-backup-op", "Cancel operation", None)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.cancel_running(cx)
+                        })),
+                )
+            })
+            .when(!self.running, |d| {
+                d.child(
+                    ghost_button("close-backup-footer", "Close", None)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx))),
+                )
+                .when(self.tab == BackupRestoreTab::Backup, |d| {
+                    d.child(
+                        primary_button(
+                            "start-backup",
+                            "Start backup",
+                            Some(IconName::HardDriveDownload),
                         )
-                        .when(self.running, |d| {
-                            d.child(
-                                danger_button("cancel-backup-op", "Cancel operation", None)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.cancel_running(cx)
-                                    })),
-                            )
-                        })
-                        .when(!self.running, |d| {
-                            d.child(
-                                ghost_button("close-backup-footer", "Close", None).on_click(
-                                    cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx)),
-                                ),
-                            )
-                            .when(self.tab == BackupRestoreTab::Backup, |d| {
-                                d.child(
-                                    primary_button(
-                                        "start-backup",
-                                        "Start backup",
-                                        Some(IconName::HardDriveDownload),
-                                    )
-                                    .disabled(!can_backup)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.start_backup(cx)
-                                    })),
-                                )
-                            })
-                            .when(self.tab == BackupRestoreTab::Restore, |d| {
-                                d.child(
-                                    danger_button(
-                                        "start-restore",
-                                        "Start restore",
-                                        Some(IconName::HardDriveUpload),
-                                    )
-                                    .disabled(!can_restore)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.start_restore(cx)
-                                    })),
-                                )
-                            })
-                        }),
-                ),
+                        .disabled(!can_backup)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_backup(cx))),
+                    )
+                })
+                .when(self.tab == BackupRestoreTab::Restore, |d| {
+                    d.child(
+                        danger_button(
+                            "start-restore",
+                            "Start restore",
+                            Some(IconName::HardDriveUpload),
+                        )
+                        .disabled(!can_restore)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_restore(cx))),
+                    )
+                })
+            });
+
+        let weak = cx.entity().downgrade();
+        modal_shell(
+            "backup-restore-dialog",
+            size,
+            window.viewport_size(),
+            policy,
+            move |_, cx| {
+                if allow_esc {
+                    weak.update(cx, |this, cx| this.close(cx)).ok();
+                }
+            },
+            "Backup & Restore",
+            Some(header_extra),
+            body,
+            Some(footer_left),
+            footer_right,
+            cx,
         )
+        .track_focus(&self.focus)
+        .focus_trap("backup-restore-dialog", &self.focus)
     }
 }

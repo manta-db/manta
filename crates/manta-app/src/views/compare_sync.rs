@@ -25,7 +25,7 @@ use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
+    Disableable as _, Icon, Selectable as _, Sizable as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -42,14 +42,14 @@ use manta_app::compare::{
 use manta_app::form::engine_label;
 use manta_app::grid::{cell_preview, check_filter, column_width, object_ref};
 use manta_app::ui::chrome::{
-    access_mode_label, env_label, segmented_switch, status_footer_frame, sub_strip_frame,
-    view_toolbar_frame,
+    ModalKind, access_mode_label, env_label, modal_shell, modal_spec, segmented_switch,
+    status_footer_frame, sub_strip_frame, view_toolbar_frame,
 };
 use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, access_pill_colors, composite, danger_button, empty_view, ghost_button,
     icon_button, primary_button, section_label,
 };
-use manta_app::ui::shortcuts::{COMPARE_SYNC, CloseOverlay, swallow_app_shortcuts};
+use manta_app::ui::shortcuts::{COMPARE_SYNC, CloseOverlay};
 use manta_app::ui::theme_runtime::{mono_font, palette};
 use manta_app::ui::tokens::{Palette, STATUS_FOOTER_HEIGHT, env_color};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
@@ -60,6 +60,7 @@ use manta_core::policy::{ExecutionIntent, check_execution};
 use manta_drivers::manager::ConnectionManager;
 use tokio::task::AbortHandle;
 
+use crate::views::HoistedModalChanged;
 use crate::views::compare_sync::helpers::*;
 use crate::views::data_grid::MONO_SIZE;
 use crate::views::schema_inspector::highlighted_sql;
@@ -87,6 +88,7 @@ pub enum CompareSyncEvent {
 }
 
 impl EventEmitter<CompareSyncEvent> for CompareSyncView {}
+impl EventEmitter<HoistedModalChanged> for CompareSyncView {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EndpointSide {
@@ -400,9 +402,13 @@ impl CompareSyncView {
         if self.session.applying {
             return;
         }
+        let had_confirm = self.session.confirm_open;
         self.keys_popover_open = false;
         self.where_error = None;
         self.session.swap_endpoints();
+        if had_confirm && !self.session.confirm_open {
+            cx.emit(HoistedModalChanged);
+        }
         self.row_col_widths.clear();
         self.row_display_order.clear();
         self.row_filter_cache.clear();
@@ -442,7 +448,7 @@ impl CompareSyncView {
         self.keys_popover_open = false;
         self.where_error = None;
         self.session.compare_error = None;
-        self.session.confirm_open = false;
+        self.set_confirm_open(false, cx);
         let placeholder = match mode {
             CompareMode::Schema => "Filter tables…",
             CompareMode::Rows => "Filter keys/values…",
@@ -631,7 +637,7 @@ impl CompareSyncView {
         self.session.cancel_compare();
         self.session.comparing = true;
         self.session.compare_error = None;
-        self.session.confirm_open = false;
+        self.set_confirm_open(false, cx);
         let generation = self.session.compare_gen;
         let manager = self.manager.clone();
 
@@ -706,7 +712,7 @@ impl CompareSyncView {
         self.session.cancel_compare();
         self.session.comparing = true;
         self.session.compare_error = None;
-        self.session.confirm_open = false;
+        self.set_confirm_open(false, cx);
         let generation = self.session.compare_gen;
         let key_columns = self.session.selected_key_columns.clone();
         let manager = self.manager.clone();
@@ -931,6 +937,13 @@ impl CompareSyncView {
         });
     }
 
+    fn set_confirm_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.session.confirm_open != open {
+            self.session.confirm_open = open;
+            cx.emit(HoistedModalChanged);
+        }
+    }
+
     fn open_confirm_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.apply_block().is_some() {
             return;
@@ -938,7 +951,7 @@ impl CompareSyncView {
         self.keys_popover_open = false;
         self.prod_confirm_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
-        self.session.confirm_open = true;
+        self.set_confirm_open(true, cx);
         self.confirm_cancel_focus.focus(window, cx);
         cx.notify();
     }
@@ -947,7 +960,7 @@ impl CompareSyncView {
         if self.session.applying {
             return;
         }
-        self.session.confirm_open = false;
+        self.set_confirm_open(false, cx);
         self.focus.focus(window, cx);
         cx.notify();
     }
@@ -967,7 +980,7 @@ impl CompareSyncView {
             return;
         };
 
-        self.session.confirm_open = false;
+        self.set_confirm_open(false, cx);
         self.session.applying = true;
         self.focus.focus(window, cx);
         let manager = self.manager.clone();
@@ -3535,13 +3548,23 @@ impl CompareSyncView {
         }
     }
 
-    fn render_confirm_overlay(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    /// Renders the Apply-Sync confirmation modal for hoisting at `Shell::render` root.
+    pub fn render_confirm_overlay(
+        &self,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<AnyElement> {
         if !self.session.confirm_open {
             return None;
         }
+        let p = palette(cx);
         let tgt = self.session.target.spec.as_ref()?;
         let script = self.session.cached_script.as_ref()?;
         let is_prod = tgt.env_tag == EnvTag::Prod;
+        let has_sql_preview = is_prod && script.statements.len() > 1;
+        let (size, policy, allow_esc) =
+            modal_spec(ModalKind::CompareSyncConfirm, self.session.applying, has_sql_preview);
         let expected_db = expected_prod_confirm_name(tgt);
         let typed = self.prod_confirm_input.read(cx).value().to_string();
         let can_confirm = !self.session.applying && can_confirm_prod_apply(tgt, &typed);
@@ -3553,45 +3576,31 @@ impl CompareSyncView {
         };
         let mono = mono_font(cx);
 
+        let weak_close = entity.downgrade();
+        let weak_cancel = entity.downgrade();
+        let weak_apply = entity.downgrade();
+
         let confirm_btn = if is_prod || script.destructive_count > 0 {
             danger_button("compare-confirm-apply", "Apply Sync", Some(IconName::Play))
         } else {
             primary_button("compare-confirm-apply", "Apply Sync", Some(IconName::Play))
         }
         .disabled(!can_confirm)
-        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-            this.execute_apply_sync(window, cx);
-        }));
+        .on_click(move |_, window, cx| {
+            weak_apply
+                .update(cx, |this, cx| this.execute_apply_sync(window, cx))
+                .ok();
+        });
 
-        let panel = swallow_app_shortcuts(div().id("compare-confirm-panel"))
-            .focus_trap("compare-confirm-trap", &self.confirm_trap_focus)
-            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
-                this.close_confirm_overlay(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &Escape, window, cx| {
-                this.close_confirm_overlay(window, cx);
-            }))
-            .w(px(460.))
-            .max_w(relative(0.92))
+        let body = div()
+            .id("compare-confirm-body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
             .p_4()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(rgb(p.popover_border))
-            .bg(rgb(p.popover))
-            .shadow_lg()
-            .text_color(rgb(p.text))
             .flex()
             .flex_col()
             .gap_3()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .child(
-                div()
-                    .text_base()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Apply Sync to Target?"),
-            )
             .child(
                 div()
                     .p_2p5()
@@ -3644,6 +3653,23 @@ impl CompareSyncView {
                     )
                     .child(div().text_color(rgb(p.muted)).child(script.note)),
             )
+            .when(has_sql_preview, |d| {
+                d.child(
+                    div()
+                        .id("compare-confirm-sql-preview")
+                        .max_h(px(160.))
+                        .overflow_y_scroll()
+                        .overflow_x_scroll()
+                        .p_2p5()
+                        .rounded(px(7.))
+                        .bg(rgb(p.bg))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .font_family(mono.clone())
+                        .text_size(px(MONO_SIZE))
+                        .child(highlighted_sql(script.sql.clone(), cx)),
+                )
+            })
             .when(script.destructive_count > 0, |d| {
                 let (fg, border, bg) = danger_banner_colors(p);
                 d.child(
@@ -3700,41 +3726,46 @@ impl CompareSyncView {
                                 .child(Input::new(&self.prod_confirm_input).small()),
                         ),
                 )
-            })
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        ghost_button("compare-confirm-cancel", "Cancel", None)
-                            .track_focus(&self.confirm_cancel_focus)
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.close_confirm_overlay(window, cx);
-                            })),
-                    )
-                    .child(confirm_btn),
-            );
+            });
 
-        let cancel_focus = self.confirm_cancel_focus.clone();
+        let footer_right = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                ghost_button("compare-confirm-cancel", "Cancel", None)
+                    .disabled(self.session.applying)
+                    .track_focus(&self.confirm_cancel_focus)
+                    .on_click(move |_, window, cx| {
+                        weak_cancel
+                            .update(cx, |this, cx| this.close_confirm_overlay(window, cx))
+                            .ok();
+                    }),
+            )
+            .child(confirm_btn);
+
         Some(
-            div()
-                .id("compare-confirm-backdrop")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .bg(cx.theme().overlay)
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    if !window.default_prevented() {
-                        cancel_focus.focus(window, cx);
-                        window.prevent_default();
+            modal_shell(
+                "compare-confirm-panel",
+                size,
+                window.viewport_size(),
+                policy,
+                move |window, cx| {
+                    if allow_esc {
+                        weak_close
+                            .update(cx, |this, cx| this.close_confirm_overlay(window, cx))
+                            .ok();
                     }
-                    cx.stop_propagation();
-                })
-                .child(panel),
+                },
+                "Apply Sync to Target?",
+                None,
+                body,
+                None,
+                footer_right,
+                cx,
+            )
+            .focus_trap("compare-confirm-trap", &self.confirm_trap_focus)
+            .into_any_element(),
         )
     }
 
@@ -3882,7 +3913,6 @@ impl Render for CompareSyncView {
             .child(self.render_bottom_sql_pane(&p, cx))
             .child(self.render_footer(&p, cx))
             .children(self.render_toast(&p, cx))
-            .children(self.render_confirm_overlay(&p, cx))
     }
 }
 

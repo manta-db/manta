@@ -3,7 +3,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -15,14 +15,13 @@ use manta_app::import::dialog::{ImportDataModel, TargetMode};
 use manta_app::import::run::DataImportRequest;
 use manta_app::import::tabular::sample_file;
 use manta_app::import::{CsvImportDefaults, ImportFileKind};
+use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec};
 use manta_app::ui::components::{danger_button, ghost_button, kbd, primary_button};
-use manta_app::ui::shortcuts::{CloseOverlay, swallow_app_shortcuts};
 use manta_app::ui::theme_runtime::{mono_font, palette, save_ui_prefs, with_alpha};
 use manta_app::ui::tokens::Palette;
 use manta_core::connection::{EngineKind, EnvTag};
 use manta_core::driver::RowErrorPolicy;
 
-const WIDTH: f32 = 700.;
 const LABEL_W: f32 = 86.;
 const SAMPLE_ROWS: usize = 200;
 const PREVIEW_ROWS: usize = 4;
@@ -1047,8 +1046,9 @@ impl ImportDialog {
 }
 
 impl Render for ImportDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
+        let (size, policy, allow_esc) = modal_spec(ModalKind::ImportData, false, false);
         let title = match self.model.target_mode {
             TargetMode::Existing => format!("Import data into {}", self.model.target_display_name()),
             TargetMode::New => "Import data into new table".to_string(),
@@ -1067,147 +1067,112 @@ impl Render for ImportDialog {
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.confirm(cx)))
         };
 
-        let scrim = with_alpha(
-            if p.bg < 0x808080 { 0x000000 } else { 0x14141e },
-            if p.bg < 0x808080 { 0.50 } else { 0.28 },
-        );
+        let header_extra = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .truncate()
+                    .child(self.subtitle.clone()),
+            )
+            .when(is_prod, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px_2()
+                        .py(px(1.))
+                        .rounded(px(99.))
+                        .border_1()
+                        .border_color(with_alpha(p.danger, 0.55))
+                        .bg(with_alpha(p.danger, 0.12))
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.danger))
+                        .child("PROD"),
+                )
+            })
+            .into_any_element();
 
-        swallow_app_shortcuts(
-            div()
-                .id("import-data-scrim")
-                .occlude()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_start()
-                .justify_center()
-                .pt(px(28.))
-                .pb(px(24.))
-                .bg(scrim)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
+        let body = div()
+            .id("import-data-body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .px_4()
+            .py_3()
+            .text_size(px(12.))
+            .child(self.render_file_row(p, cx))
+            .child(self.render_target_row(p, cx))
+            .children(self.render_csv_options(p, cx))
+            .child(match self.model.target_mode {
+                TargetMode::Existing => self.render_mapping_section(p, cx),
+                TargetMode::New => self.render_new_table_section(p, cx),
+            })
+            .child(self.render_data_preview(p, cx))
+            .child(self.render_safety_row(p, cx))
+            .children(self.render_prod_guard(p));
+
+        let footer_left = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(if validation.is_some() {
+                        p.warning
+                    } else {
+                        p.muted
+                    }))
+                    .child(validation.unwrap_or_else(|| "Ready to import".to_string())),
+            )
+            .child(kbd("Esc", cx))
+            .into_any_element();
+
+        let footer_right = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                ghost_button("import-cancel-btn", "Cancel", None)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
+            )
+            .child(submit_btn);
+
+        let weak = cx.entity().downgrade();
+        modal_shell(
+            "import-data-dialog",
+            size,
+            window.viewport_size(),
+            policy,
+            move |_, cx| {
+                if allow_esc {
+                    weak.update(cx, |this, cx| this.cancel(cx)).ok();
+                }
+            },
+            title,
+            Some(header_extra),
+            body,
+            Some(footer_left),
+            footer_right,
+            cx,
         )
-        .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| this.cancel(cx)))
-        .on_action(cx.listener(|this, _: &Escape, _, cx| this.cancel(cx)))
-        .child(
-            div()
-                .id("import-data-dialog")
-                .track_focus(&self.focus)
-                .focus_trap("import-data-dialog", &self.focus)
-                .w(px(WIDTH))
-                .max_w(relative(0.94))
-                .max_h(relative(0.88))
-                .flex()
-                .flex_col()
-                .rounded(px(10.))
-                .border_1()
-                .border_color(rgb(p.popover_border))
-                .bg(rgb(p.popover))
-                .shadow_xl()
-                .text_size(px(12.))
-                .text_color(rgb(p.text))
-                .on_click(|_, _, cx| cx.stop_propagation())
-                // Header
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px_4()
-                        .py_3()
-                        .border_b_1()
-                        .border_color(rgb(p.border))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .truncate()
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(p.muted))
-                                        .truncate()
-                                        .child(self.subtitle.clone()),
-                                ),
-                        )
-                        .when(is_prod, |d| {
-                            d.child(
-                                div()
-                                    .px_2()
-                                    .py(px(1.))
-                                    .rounded(px(99.))
-                                    .border_1()
-                                    .border_color(with_alpha(p.danger, 0.55))
-                                    .bg(with_alpha(p.danger, 0.12))
-                                    .text_size(px(10.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(p.danger))
-                                    .child("PROD"),
-                            )
-                        }),
-                )
-                // Scrollable body
-                .child(
-                    div()
-                        .id("import-data-body")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .px_4()
-                        .py_3()
-                        .child(self.render_file_row(p, cx))
-                        .child(self.render_target_row(p, cx))
-                        .children(self.render_csv_options(p, cx))
-                        .child(match self.model.target_mode {
-                            TargetMode::Existing => self.render_mapping_section(p, cx),
-                            TargetMode::New => self.render_new_table_section(p, cx),
-                        })
-                        .child(self.render_data_preview(p, cx))
-                        .child(self.render_safety_row(p, cx))
-                        .children(self.render_prod_guard(p)),
-                )
-                // Footer
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_4()
-                        .py_2p5()
-                        .border_t_1()
-                        .border_color(rgb(p.border))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(rgb(if validation.is_some() {
-                                    p.warning
-                                } else {
-                                    p.muted
-                                }))
-                                .child(
-                                    validation.unwrap_or_else(|| "Ready to import".to_string()),
-                                ),
-                        )
-                        .child(kbd("Esc", cx))
-                        .child(
-                            ghost_button("import-cancel-btn", "Cancel", None)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
-                        )
-                        .child(submit_btn),
-                ),
-        )
+        .track_focus(&self.focus)
+        .focus_trap("import-data-dialog", &self.focus)
     }
 }
 

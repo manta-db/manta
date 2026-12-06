@@ -7,19 +7,16 @@ use std::path::PathBuf;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::Escape;
 use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::mcp::{McpClientPreset, client_snippet};
+use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec};
 use manta_app::ui::components::{
     access_pill, danger_button, engine_badge, env_dot, ghost_button, pill, primary_button,
 };
-use manta_app::ui::shortcuts::{CloseOverlay, swallow_app_shortcuts};
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_core::connection::ConnectionConfig;
-
-const WIDTH: f32 = 640.;
 
 pub enum McpDialogEvent {
     ToggleEnabled(bool),
@@ -123,9 +120,10 @@ impl McpDialog {
 }
 
 impl Render for McpDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         let mono = mono_font(cx);
+        let (size, policy, allow_esc) = modal_spec(ModalKind::Mcp, false, false);
         let active = self.enabled && self.bridge_error.is_none() && self.token.is_some();
 
         let status_pill = if active {
@@ -160,82 +158,35 @@ impl Render for McpDialog {
         };
 
         let snippet = self.current_snippet();
-        let scrim = with_alpha(p.bg, 0.65);
+        let header_extra = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Icon::new(IconName::Plug).size_4().text_color(rgb(p.accent)))
+                    .child(status_pill),
+            )
+            .child(toggle_btn)
+            .into_any_element();
 
-        swallow_app_shortcuts(
-            div()
-                .id("mcp-dialog-scrim")
-                .occlude()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_start()
-                .justify_center()
-                .pt(px(36.))
-                .pb(px(24.))
-                .bg(scrim)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx))),
-        )
-        .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| this.close(cx)))
-        .on_action(cx.listener(|this, _: &Escape, _, cx| this.close(cx)))
-        .child(
-            div()
-                .id("mcp-dialog")
-                .track_focus(&self.focus)
-                .focus_trap("mcp-dialog", &self.focus)
-                .w(px(WIDTH))
-                .max_w(relative(0.94))
-                .max_h(relative(0.86))
-                .flex()
-                .flex_col()
-                .rounded(px(10.))
-                .border_1()
-                .border_color(rgb(p.popover_border))
-                .bg(rgb(p.popover))
-                .shadow_xl()
-                .text_size(px(12.))
-                .text_color(rgb(p.text))
-                .on_click(|_, _, cx| cx.stop_propagation())
-                // Header
-                .child(
-                    div()
-                        .flex_none()
-                        .px_4()
-                        .py_3()
-                        .border_b_1()
-                        .border_color(rgb(p.border))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(Icon::new(IconName::Plug).size_4().text_color(rgb(p.accent)))
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("Built-in MCP Server"),
-                                )
-                                .child(status_pill),
-                        )
-                        .child(toggle_btn),
-                )
-                // Body
-                .child(
-                    div()
-                        .id("mcp-dialog-body")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .px_4()
-                        .py_3()
-                        .flex()
-                        .flex_col()
-                        .gap_4()
+        let body = div()
+            .id("mcp-dialog-body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_4()
+            .py_3()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .text_size(px(12.))
                         // Intro + socket status
                         .child(
                             div()
@@ -527,31 +478,37 @@ impl Render for McpDialog {
                                         ))
                                         .into_any_element()
                                 }),
-                        ),
-                )
-                // Footer
-                .child(
-                    div()
-                        .flex_none()
-                        .px_4()
-                        .py_2p5()
-                        .border_t_1()
-                        .border_color(rgb(p.border))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(p.muted))
-                                .child("Token is stored locally (0600) and never sent to databases"),
-                        )
-                        .child(
-                            ghost_button("mcp-close", "Done", None)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx))),
-                        ),
-                ),
+                        );
+
+        let footer_left = div()
+            .text_size(px(11.))
+            .text_color(rgb(p.muted))
+            .truncate()
+            .child("Token is stored locally (0600) and never sent to databases")
+            .into_any_element();
+        let footer_right = ghost_button("mcp-close", "Done", None)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx)));
+
+        let weak = cx.entity().downgrade();
+        modal_shell(
+            "mcp-dialog",
+            size,
+            window.viewport_size(),
+            policy,
+            move |_, cx| {
+                if allow_esc {
+                    weak.update(cx, |this, cx| this.close(cx)).ok();
+                }
+            },
+            "Built-in MCP Server",
+            Some(header_extra),
+            body,
+            Some(footer_left),
+            footer_right,
+            cx,
         )
+        .track_focus(&self.focus)
+        .focus_trap("mcp-dialog", &self.focus)
     }
 }
 

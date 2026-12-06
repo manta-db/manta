@@ -2354,9 +2354,26 @@ fn object_context_menu(
                     }),
             );
         if *is_table {
+            let (shell_exp, key_exp, obj_exp) = (shell.clone(), key.clone(), object.clone());
             let (shell_imp, key_imp, obj_imp) = (shell.clone(), key.clone(), object.clone());
             menu = menu
                 .separator()
+                .item(
+                    PopupMenuItem::new("Export Table…")
+                        .icon(IconName::Download)
+                        .on_click(move |_, window, cx| {
+                            shell_exp
+                                .update(cx, |this, cx| {
+                                    this.export_table(
+                                        key_exp.clone(),
+                                        obj_exp.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .ok();
+                        }),
+                )
                 .item(
                     PopupMenuItem::new("Import data…")
                         .icon(IconName::Upload)

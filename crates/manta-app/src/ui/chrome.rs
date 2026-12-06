@@ -49,6 +49,61 @@ pub enum ModalBackdropPolicy {
     RetainFocus,
 }
 
+/// Canonical modal dialog families, used by [`modal_spec`] to classify width,
+/// backdrop click behavior, and Esc dismissal safety.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModalKind {
+    Confirm,
+    CompareSyncConfirm,
+    Export,
+    ImportSql,
+    Mcp,
+    ConnectionForm,
+    ConnectionImport,
+    ImportData,
+    BackupRestore,
+    DataRewind,
+}
+
+/// Returns `(size, backdrop_policy, allow_esc)` for a modal dialog.
+///
+/// - Only idle `Mcp` and idle `Export` dismiss on backdrop click.
+/// - Any running job (`is_running == true`) retains focus and disallows Esc.
+/// - `CompareSyncConfirm` steps up from `Small` to `Medium` when `has_sql_preview` is true.
+pub const fn modal_spec(
+    kind: ModalKind,
+    is_running: bool,
+    has_sql_preview: bool,
+) -> (ModalSize, ModalBackdropPolicy, bool) {
+    let size = match kind {
+        ModalKind::Confirm => ModalSize::Small,
+        ModalKind::CompareSyncConfirm => {
+            if has_sql_preview {
+                ModalSize::Medium
+            } else {
+                ModalSize::Small
+            }
+        }
+        ModalKind::Export | ModalKind::ImportSql | ModalKind::Mcp => ModalSize::Medium,
+        ModalKind::ConnectionForm
+        | ModalKind::ConnectionImport
+        | ModalKind::ImportData
+        | ModalKind::BackupRestore
+        | ModalKind::DataRewind => ModalSize::Large,
+    };
+
+    let policy = if is_running {
+        ModalBackdropPolicy::RetainFocus
+    } else {
+        match kind {
+            ModalKind::Mcp | ModalKind::Export => ModalBackdropPolicy::DismissOnClick,
+            _ => ModalBackdropPolicy::RetainFocus,
+        }
+    };
+
+    (size, policy, !is_running)
+}
+
 /// Given `available_px` for right-side actions, item `(width_px, pinned)` pairs, `gap_px`,
 /// and `overflow_btn_px` (28.0), returns `(inline_indices, overflow_indices)` preserving order.
 /// Pinned items always stay inline; unpinned items fold from the right/lowest-priority end

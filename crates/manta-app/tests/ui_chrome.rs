@@ -1,7 +1,8 @@
 use gpui_kit::{App, IntoElement, ParentElement as _, Pixels, Size, div};
 use manta_app::ui::chrome::{
-    ModalBackdropPolicy, ModalSize, modal_shell, partition_toolbar_actions, prod_safety_strip,
-    section_tab_item, segmented_switch, status_footer_frame, sub_strip_frame, view_toolbar_frame,
+    ModalBackdropPolicy, ModalKind, ModalSize, modal_shell, modal_spec,
+    partition_toolbar_actions, prod_safety_strip, section_tab_item, segmented_switch,
+    status_footer_frame, sub_strip_frame, view_toolbar_frame,
 };
 use manta_app::ui::tokens::{DARK, LIGHT};
 use manta_core::connection::EnvTag;
@@ -101,6 +102,69 @@ fn chrome_builders_construct_for_dark_and_light() {
         let _ = section_tab_item("tab-cols", "Columns", Some(4), false, true, false, p);
         let _ = section_tab_item("tab-fk", "Foreign Keys", Some(2), true, false, true, p);
         let _ = section_tab_item("tab-sql", "SQL", None, false, false, false, p);
+    }
+}
+
+#[test]
+fn modal_policy_classification() {
+    // Idle Mcp and idle Export are the only DismissOnClick modals.
+    assert_eq!(
+        modal_spec(ModalKind::Mcp, false, false),
+        (ModalSize::Medium, ModalBackdropPolicy::DismissOnClick, true)
+    );
+    assert_eq!(
+        modal_spec(ModalKind::Export, false, false),
+        (ModalSize::Medium, ModalBackdropPolicy::DismissOnClick, true)
+    );
+
+    // Running jobs force RetainFocus and disable Esc regardless of modal kind.
+    for kind in [
+        ModalKind::Confirm,
+        ModalKind::CompareSyncConfirm,
+        ModalKind::Export,
+        ModalKind::ImportSql,
+        ModalKind::Mcp,
+        ModalKind::ConnectionForm,
+        ModalKind::ConnectionImport,
+        ModalKind::ImportData,
+        ModalKind::BackupRestore,
+        ModalKind::DataRewind,
+    ] {
+        let (_size, policy, allow_esc) = modal_spec(kind, true, false);
+        assert_eq!(policy, ModalBackdropPolicy::RetainFocus);
+        assert!(!allow_esc, "{kind:?} must disallow Esc while running");
+    }
+
+    // CompareSyncConfirm steps up from Small to Medium when SQL preview is present.
+    assert_eq!(
+        modal_spec(ModalKind::CompareSyncConfirm, false, false),
+        (ModalSize::Small, ModalBackdropPolicy::RetainFocus, true)
+    );
+    assert_eq!(
+        modal_spec(ModalKind::CompareSyncConfirm, false, true),
+        (ModalSize::Medium, ModalBackdropPolicy::RetainFocus, true)
+    );
+
+    // Remaining size & policy tiers when idle.
+    assert_eq!(
+        modal_spec(ModalKind::Confirm, false, false),
+        (ModalSize::Small, ModalBackdropPolicy::RetainFocus, true)
+    );
+    assert_eq!(
+        modal_spec(ModalKind::ImportSql, false, false),
+        (ModalSize::Medium, ModalBackdropPolicy::RetainFocus, true)
+    );
+    for large in [
+        ModalKind::ConnectionForm,
+        ModalKind::ConnectionImport,
+        ModalKind::ImportData,
+        ModalKind::BackupRestore,
+        ModalKind::DataRewind,
+    ] {
+        assert_eq!(
+            modal_spec(large, false, false),
+            (ModalSize::Large, ModalBackdropPolicy::RetainFocus, true)
+        );
     }
 }
 

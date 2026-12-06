@@ -9,7 +9,7 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -18,17 +18,15 @@ use manta_app::connection_import::{
     ClientKind, ImportCandidate, ScanReport, import_from_file, scan_client_default_paths,
 };
 use manta_app::project_detect::detect_project_connections;
+use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec};
 use manta_app::ui::components::{
-    ACCESS_PILL_ALPHA, composite, engine_badge, env_dot, ghost_button, icon_button, pill,
-    primary_button,
+    ACCESS_PILL_ALPHA, composite, engine_badge, env_dot, ghost_button, pill, primary_button,
 };
-use manta_app::ui::shortcuts::{CloseOverlay, swallow_app_shortcuts};
-use manta_app::ui::theme_runtime::{palette, with_alpha};
+use manta_app::ui::theme_runtime::palette;
 use manta_core::connection::{ConnectionConfig, EngineKind, normalize_group};
 use manta_drivers::store::ConnectionStore;
 use tokio::runtime::Handle;
 
-const WIDTH: f32 = 660.;
 const LIST_HEIGHT: f32 = 280.;
 
 /// Which tab the Import & Detect dialog opens on.
@@ -571,8 +569,9 @@ fn target_summary(cfg: &ConnectionConfig) -> String {
 }
 
 impl Render for ImportConnectionsDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
+        let (size, policy, allow_esc) = modal_spec(ModalKind::ConnectionImport, self.saving, false);
         let selected = self.selected_count();
         let tab_idx = match self.tab {
             ImportTab::Client => 0,
@@ -583,8 +582,6 @@ impl Render for ImportConnectionsDialog {
         } else {
             format!("Import {selected} connections").into()
         };
-
-        let backdrop_bg = with_alpha(p.bg, 0.65);
 
         let body_controls: AnyElement = match self.tab {
             ImportTab::Client => {
@@ -855,147 +852,54 @@ impl Render for ImportConnectionsDialog {
                 .into_any_element()
         };
 
-        swallow_app_shortcuts(
-            div()
-                .id("import-connections-backdrop")
-                .track_focus(&self.focus)
-                .focus_trap("import-connections-dialog", &self.focus)
-                .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| this.cancel(cx)))
-                .on_action(cx.listener(|this, _: &Escape, _, cx| this.cancel(cx)))
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .occlude()
-                .bg(backdrop_bg)
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _: &MouseDownEvent, _, cx| this.cancel(cx)),
-                ),
-        )
-        .child(
-            div()
-                .id("import-connections-panel")
-                .w(px(WIDTH))
-                .max_w_full()
-                .rounded(px(12.))
-                .border_1()
-                .border_color(rgb(p.border))
-                .bg(rgb(p.popover))
-                .shadow_lg()
-                .text_color(rgb(p.text))
-                .flex()
-                .flex_col()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                // Header
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .h(px(42.))
-                        .pl_4()
-                        .pr_2()
-                        .border_b_1()
-                        .border_color(rgb(p.border))
-                        .child(
-                            Icon::new(IconName::Import)
-                                .size(px(15.))
-                                .text_color(rgb(p.accent)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Import & Detect Connections"),
-                        )
-                        .child(
-                            icon_button("close-import-connections", IconName::Close, "Close")
-                                .disabled(self.saving)
-                                .on_click(
-                                    cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx)),
-                                ),
-                        ),
-                )
-                // Mode tabs
-                .child(
-                    div()
-                        .border_b_1()
-                        .border_color(rgb(p.border))
-                        .child(
-                            TabBar::new("import-conn-tabs")
-                                .underline()
-                                .small()
-                                .px_4()
-                                .selected_index(tab_idx)
-                                .child(Tab::new().label("From Database Client"))
-                                .child(Tab::new().label("Detect from Project"))
-                                .on_click(cx.listener(|this, index: &usize, window, cx| {
-                                    let tab = if *index == 1 {
-                                        ImportTab::Project
-                                    } else {
-                                        ImportTab::Client
-                                    };
-                                    this.switch_tab(tab, window, cx);
-                                })),
-                        ),
-                )
-                // Body
-                .child(
-                    div()
-                        .p_4()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .child(body_controls)
-                        .when(!self.rows.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(p.muted))
-                                            .child(format!(
-                                                "{} found · {} selected",
-                                                self.rows.len(),
-                                                selected
-                                            )),
-                                    )
-                                    .child(div().flex_1())
-                                    .child(
-                                        ghost_button("import-select-all", "Select all", None)
-                                            .xsmall()
-                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                                this.set_all_selected(true, cx)
-                                            })),
-                                    )
-                                    .child(
-                                        ghost_button("import-select-none", "Select none", None)
-                                            .xsmall()
-                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                                this.set_all_selected(false, cx)
-                                            })),
-                                    ),
-                            )
-                        })
-                        .child(
-                            div()
-                                .rounded(px(8.))
-                                .border_1()
-                                .border_color(rgb(p.border))
-                                .bg(rgb(p.sidebar))
-                                .p_2()
-                                .child(list_view),
-                        )
-                        .child(
+        let header_extra = Icon::new(IconName::Import)
+            .size(px(15.))
+            .text_color(rgb(p.accent))
+            .into_any_element();
+
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            // Mode tabs
+            .child(
+                div()
+                    .flex_none()
+                    .border_b_1()
+                    .border_color(rgb(p.border))
+                    .child(
+                        TabBar::new("import-conn-tabs")
+                            .underline()
+                            .small()
+                            .px_4()
+                            .selected_index(tab_idx)
+                            .child(Tab::new().label("From Database Client"))
+                            .child(Tab::new().label("Detect from Project"))
+                            .on_click(cx.listener(|this, index: &usize, window, cx| {
+                                let tab = if *index == 1 {
+                                    ImportTab::Project
+                                } else {
+                                    ImportTab::Client
+                                };
+                                this.switch_tab(tab, window, cx);
+                            })),
+                    ),
+            )
+            // Body
+            .child(
+                div()
+                    .id("import-connections-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(body_controls)
+                    .when(!self.rows.is_empty(), |d| {
+                        d.child(
                             div()
                                 .flex()
                                 .items_center()
@@ -1003,66 +907,120 @@ impl Render for ImportConnectionsDialog {
                                 .child(
                                     div()
                                         .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(p.muted))
-                                        .child("Group:"),
+                                        .child(format!(
+                                            "{} found · {} selected",
+                                            self.rows.len(),
+                                            selected
+                                        )),
+                                )
+                                .child(div().flex_1())
+                                .child(
+                                    ghost_button("import-select-all", "Select all", None)
+                                        .xsmall()
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.set_all_selected(true, cx)
+                                        })),
                                 )
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(Input::new(&self.group_override).small()),
+                                    ghost_button("import-select-none", "Select none", None)
+                                        .xsmall()
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.set_all_selected(false, cx)
+                                        })),
                                 ),
                         )
-                        .when_some(self.skipped_summary.clone(), |d, summary| {
-                            d.child(div().text_xs().text_color(rgb(p.muted)).child(summary))
-                        })
-                        .when(!self.warnings.is_empty(), |d| {
-                            d.child(
+                    })
+                    .child(
+                        div()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .bg(rgb(p.sidebar))
+                            .p_2()
+                            .child(list_view),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .children(self.warnings.iter().take(3).cloned().map(|w| {
-                                        div().text_xs().text_color(rgb(p.warning)).child(w)
-                                    })),
+                                    .text_xs()
+                                    .text_color(rgb(p.muted))
+                                    .child("Group:"),
                             )
-                        }),
-                )
-                // Footer
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_4()
-                        .py_2p5()
-                        .border_t_1()
-                        .border_color(rgb(p.border))
-                        .child(
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.group_override).small()),
+                            ),
+                    )
+                    .when_some(self.skipped_summary.clone(), |d, summary| {
+                        d.child(div().text_xs().text_color(rgb(p.muted)).child(summary))
+                    })
+                    .when(!self.warnings.is_empty(), |d| {
+                        d.child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(rgb(p.danger))
-                                .children(self.status.clone()),
-                        )
-                        .child(
-                            ghost_button("cancel-import-connections", "Cancel", None)
-                                .disabled(self.saving)
-                                .on_click(
-                                    cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx)),
-                                ),
-                        )
-                        .child(
-                            primary_button("confirm-import-connections", import_label, None)
-                                .loading(self.saving)
-                                .disabled(selected == 0 || self.scanning || self.saving)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.import_selected(cx)
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .children(self.warnings.iter().take(3).cloned().map(|w| {
+                                    div().text_xs().text_color(rgb(p.warning)).child(w)
                                 })),
-                        ),
-                ),
+                        )
+                    }),
+            );
+
+        let footer_left = self.status.clone().map(|status| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(rgb(p.danger))
+                .child(status)
+                .into_any_element()
+        });
+
+        let footer_right = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                ghost_button("cancel-import-connections", "Cancel", None)
+                    .disabled(self.saving)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
+            )
+            .child(
+                primary_button("confirm-import-connections", import_label, None)
+                    .loading(self.saving)
+                    .disabled(selected == 0 || self.scanning || self.saving)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.import_selected(cx))),
+            );
+
+        let weak = cx.entity().downgrade();
+        modal_shell(
+            "import-connections-dialog",
+            size,
+            window.viewport_size(),
+            policy,
+            move |_, cx| {
+                if allow_esc {
+                    weak.update(cx, |this, cx| this.cancel(cx)).ok();
+                }
+            },
+            "Import & Detect Connections",
+            Some(header_extra),
+            body,
+            footer_left,
+            footer_right,
+            cx,
         )
+        .track_focus(&self.focus)
+        .focus_trap("import-connections-dialog", &self.focus)
     }
 }

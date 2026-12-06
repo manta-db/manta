@@ -55,7 +55,9 @@ use crate::views::data_grid::{
     HeaderResizeCallbacks, PinnedGridZone, WheelGlide, auto_fit_column_width, column_popover_items,
     column_widths,
 };
+use crate::views::HoistedModalChanged;
 use crate::views::export_controller::{ExportController, ExportSource};
+use crate::views::export_dialog::ExportDialog;
 use crate::views::tabular_grid::{RequestCompactDensity, RequestInspectorToggle};
 
 /// Display mode of a [`ResultGrid`].
@@ -1476,6 +1478,7 @@ pub struct ResultGrid {
 
 impl EventEmitter<RequestInspectorToggle> for ResultGrid {}
 impl EventEmitter<RequestCompactDensity> for ResultGrid {}
+impl EventEmitter<HoistedModalChanged> for ResultGrid {}
 
 impl ResultGrid {
     /// Creates a bare grid with zero toolbar/footer chrome for [`ApprovalCard`] `--preview` tables.
@@ -1624,6 +1627,14 @@ impl ResultGrid {
         let source = self.export_source();
         if let ResultGridInner::Tab(tab) = &mut self.inner {
             tab.export.open(source, window, cx);
+        }
+    }
+
+    /// Open Export dialog entity, hoisted by `Shell::render`.
+    pub fn export_dialog(&self) -> Option<Entity<ExportDialog>> {
+        match &self.inner {
+            ResultGridInner::Tab(tab) => tab.export.dialog(),
+            ResultGridInner::Compact(_) => None,
         }
     }
 
@@ -2044,7 +2055,6 @@ impl Render for ResultGrid {
                 let toast = tab.export.render_toast(cx);
                 let strip = tab.export.render_strip(cx);
                 let footer = self.render_status_footer(tab, cx);
-                let dialog = tab.export.render_dialog();
                 div()
                     .size_full()
                     .min_w_0()
@@ -2065,7 +2075,6 @@ impl Render for ResultGrid {
                     )
                     .children(strip)
                     .child(footer)
-                    .children(dialog)
                     .into_any_element()
             }
         }

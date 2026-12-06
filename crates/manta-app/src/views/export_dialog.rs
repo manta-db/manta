@@ -12,7 +12,7 @@ use std::rc::Rc;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Checkbox, CheckboxState, FocusTrapElement as _, Radio};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     Disableable as _, Icon, Selectable as _, Sizable as _, ThemeStyled as _,
@@ -22,13 +22,12 @@ use gpui_kit::*;
 use manta_app::export::dialog::{ExportDialogModel, ExportOrigin, RowsChoice, thousands};
 use manta_app::export::writer::preview;
 use manta_app::export::{Delimiter, ExportFormat, ExportSettings};
+use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec};
 use manta_app::ui::components::{composite, ghost_button, kbd, primary_button};
-use manta_app::ui::shortcuts::{CloseOverlay, swallow_app_shortcuts};
 use manta_app::ui::theme_runtime::{mono_font, palette, save_ui_prefs};
 use manta_app::ui::tokens::Palette;
 use manta_core::driver::{ColumnInfo, ObjectSchema, Value};
 
-const WIDTH: f32 = 500.;
 const LABEL_WIDTH: f32 = 96.;
 /// Rows shown in the preview (the writer's `preview` takes at most this many).
 const PREVIEW_ROWS: usize = 3;
@@ -462,8 +461,9 @@ fn section(label: &'static str, content: impl IntoElement, p: &Palette) -> Div {
 }
 
 impl Render for ExportDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
+        let (size, policy, allow_esc) = modal_spec(ModalKind::Export, false, false);
         let can_export = self.model.can_export();
         let title = SharedString::from(self.model.title());
         let subtitle = SharedString::from(self.subtitle.clone());
@@ -493,115 +493,98 @@ impl Render for ExportDialog {
                 )
                 .child(hint)
         });
-        swallow_app_shortcuts(div().id("export-dialog"))
-            .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| this.cancel(cx)))
-            .on_action(cx.listener(|this, _: &Escape, _, cx| this.cancel(cx)))
-            // Enter exports from any control but the table-name field (which keeps it) and
-            // Cancel (where it cancels), before a focused button or checkbox would take it.
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let ks = &event.keystroke;
-                let in_table_input = this.table_input.focus_handle(cx).is_focused(window);
-                if ks.key == "enter" && !ks.modifiers.modified() && !in_table_input {
-                    cx.stop_propagation();
-                    if this.cancel_focus.is_focused(window) {
-                        this.cancel(cx);
-                    } else {
-                        this.confirm(cx);
-                    }
-                }
-            }))
-            .w(px(WIDTH))
-            .max_w(relative(0.9))
+
+        let header_extra = div()
+            .id("export-dialog-subtitle")
+            .flex_1()
+            .min_w_0()
+            .text_xs()
+            .text_color(rgb(p.muted))
+            .truncate()
+            .child(subtitle.clone())
+            .tooltip(move |window, cx| Tooltip::new(subtitle.clone()).build(window, cx))
+            .into_any_element();
+
+        let body = div()
+            .id("export-dialog-body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
-            .rounded(px(10.))
-            .border_1()
-            .border_color(rgb(p.popover_border))
-            .bg(rgb(p.popover))
-            .shadow_lg()
+            .gap_3()
+            .px(px(18.))
+            .py_3()
             .text_sm()
-            .text_color(rgb(p.text))
+            .child(section("Format", format, p))
+            .when_some(self.render_rows(p, cx), |d, rows| {
+                d.child(section("Rows", rows, p))
+            })
+            .child(section("Options", self.render_options(p, cx), p))
+            .children(staged)
+            .child(self.render_preview(p, cx));
+
+        let footer_left = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .text_color(rgb(p.muted))
+            .child(kbd("Enter", cx))
+            .child("Export ·")
+            .child(kbd("Esc", cx))
+            .child("Cancel")
+            .into_any_element();
+
+        let footer_right = div()
+            .flex()
+            .items_center()
+            .gap_2()
             .child(
-                div()
-                    .px(px(18.))
-                    .pt(px(14.))
-                    .pb(px(10.))
-                    .border_b_1()
-                    .border_color(rgb(p.border))
-                    // A long name truncates; hover shows it whole.
-                    .child(
-                        div()
-                            .id("export-dialog-title")
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .truncate()
-                            .child(title.clone())
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(title.clone()).build(window, cx)
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("export-dialog-subtitle")
-                            .text_xs()
-                            .text_color(rgb(p.muted))
-                            .truncate()
-                            .child(subtitle.clone())
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(subtitle.clone()).build(window, cx)
-                            }),
-                    ),
+                ghost_button("export-dialog-cancel", "Cancel", None)
+                    .track_focus(&self.cancel_focus)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .px(px(18.))
-                    .py_3()
-                    .child(section("Format", format, p))
-                    .when_some(self.render_rows(p, cx), |d, rows| {
-                        d.child(section("Rows", rows, p))
-                    })
-                    .child(section("Options", self.render_options(p, cx), p))
-                    .children(staged)
-                    .child(self.render_preview(p, cx)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px(px(18.))
-                    .py_2p5()
-                    .border_t_1()
-                    .border_color(rgb(p.border))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .items_center()
-                            .gap_1()
-                            .text_xs()
-                            .text_color(rgb(p.muted))
-                            .child(kbd("Enter", cx))
-                            .child("Export ·")
-                            .child(kbd("Esc", cx))
-                            .child("Cancel"),
-                    )
-                    .child(
-                        ghost_button("export-dialog-cancel", "Cancel", None)
-                            .track_focus(&self.cancel_focus)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
-                    )
-                    .child(
-                        primary_button("export-dialog-confirm", "Export…", None)
-                            .disabled(can_export.is_err())
-                            .when_some(can_export.err(), |b, reason| b.tooltip(reason))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.confirm(cx))),
-                    ),
-            )
-            .focus_trap("export-dialog-trap", &self.focus)
+                primary_button("export-dialog-confirm", "Export…", None)
+                    .disabled(can_export.is_err())
+                    .when_some(can_export.err(), |b, reason| b.tooltip(reason))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.confirm(cx))),
+            );
+
+        let weak = cx.entity().downgrade();
+        modal_shell(
+            "export-dialog",
+            size,
+            window.viewport_size(),
+            policy,
+            move |_, cx| {
+                if allow_esc {
+                    weak.update(cx, |this, cx| this.cancel(cx)).ok();
+                }
+            },
+            title,
+            Some(header_extra),
+            body,
+            Some(footer_left),
+            footer_right,
+            cx,
+        )
+        // Enter exports from any control but the table-name field (which keeps it) and
+        // Cancel (where it cancels), before a focused button or checkbox would take it.
+        .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            let ks = &event.keystroke;
+            let in_table_input = this.table_input.focus_handle(cx).is_focused(window);
+            if ks.key == "enter" && !ks.modifiers.modified() && !in_table_input {
+                cx.stop_propagation();
+                if this.cancel_focus.is_focused(window) {
+                    this.cancel(cx);
+                } else {
+                    this.confirm(cx);
+                }
+            }
+        }))
+        .focus_trap("export-dialog-trap", &self.focus)
     }
 }
 
@@ -728,31 +711,4 @@ impl RenderOnce for Choice {
             self.dress(check, focused, window, cx).into_any_element()
         }
     }
-}
-
-/// Black at about 45 %: the tab behind the dialog.
-const BACKDROP_RGBA: u32 = 0x0000_0073;
-
-/// The dimmed layer over the tab, with the dialog near its top. It takes every press, and a
-/// press on it leaves keyboard focus in the dialog.
-pub fn backdrop(dialog: Entity<ExportDialog>) -> Stateful<Div> {
-    div()
-        .id("export-dialog-backdrop")
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .occlude()
-        .bg(rgba(BACKDROP_RGBA))
-        .flex()
-        .flex_col()
-        .items_center()
-        .pt(px(44.))
-        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-            if !window.default_prevented() {
-                window.prevent_default();
-            }
-            cx.stop_propagation();
-        })
-        .child(dialog)
 }

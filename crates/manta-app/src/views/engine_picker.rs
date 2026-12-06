@@ -102,18 +102,12 @@ fn tile(
         }))
 }
 
-/// The picker footer: Cancel and Next.
+/// The picker footer buttons: Cancel and Next.
 pub fn render_footer(view: &ConnectionFormView, cx: &mut Context<ConnectionFormView>) -> Div {
-    let p = palette(cx);
     div()
         .flex()
         .items_center()
         .gap_2()
-        .px_4()
-        .py_2()
-        .border_t_1()
-        .border_color(rgb(p.border))
-        .child(div().flex_1())
         .child(
             ghost_button("cancel-connection", "Cancel", None)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),

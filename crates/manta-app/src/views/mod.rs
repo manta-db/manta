@@ -1,5 +1,9 @@
 //! Views shown inside the panes.
 
+/// Emitted by views whose modals are hoisted to [`crate::panes::Shell`] when a
+/// hoisted dialog opens, closes, or changes running state.
+pub struct HoistedModalChanged;
+
 pub mod agent_tab;
 pub mod approval_drawer;
 pub mod backup_restore_dialog;

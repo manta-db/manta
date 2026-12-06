@@ -23,13 +23,12 @@ use manta_app::form::{
     ConnectionForm, Field, FieldError, FormKind, SshAuth, StoredSecrets, TunnelMode, default_port,
     engine_label, form_kind,
 };
+use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec};
 use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, composite, danger_button, engine_badge, env_dot, ghost_button, icon_button,
     primary_button,
 };
-use manta_app::ui::shortcuts::{
-    CloseOverlay, ConfirmSelection, ENGINE_PICKER, SelectNext, SelectPrev, swallow_app_shortcuts,
-};
+use manta_app::ui::shortcuts::{ConfirmSelection, ENGINE_PICKER, SelectNext, SelectPrev};
 use manta_app::ui::theme_runtime::palette;
 use manta_app::ui::tokens::Palette;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag};
@@ -56,8 +55,6 @@ pub enum FormEvent {
     Cancelled,
 }
 
-/// Width of the dialog panel.
-const DIALOG_WIDTH: f32 = 560.;
 /// Height of the dialog body, fixed so switching steps or tabs does not resize the panel.
 const BODY_HEIGHT: f32 = 420.;
 
@@ -1739,7 +1736,7 @@ impl ConnectionFormView {
         edit_saving: bool,
         save_label: &'static str,
         cx: &mut Context<Self>,
-    ) -> (TabBar, Div, Div) {
+    ) -> (TabBar, Div, AnyElement, Div) {
         let p = palette(cx);
         let kind = form_kind(self.model.engine);
         let tabs = tabs_for(kind);
@@ -1777,14 +1774,12 @@ impl ConnectionFormView {
             (FormTab::Tls, _) => self.render_tls_section(cx),
             (FormTab::Safety, _) => self.render_workspace_section(cx),
         };
-        let footer = div()
+        let footer_left = div()
             .flex()
             .items_center()
             .gap_2()
-            .px_4()
-            .py_2()
-            .border_t_1()
-            .border_color(rgb(p.border))
+            .flex_1()
+            .min_w_0()
             .when_some(delete_id, |d, id| {
                 d.child(
                     danger_button("delete-connection", "Delete", None)
@@ -1801,6 +1796,11 @@ impl ConnectionFormView {
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.test_connection(cx))),
             )
             .child(self.render_footer_note(cx))
+            .into_any_element();
+        let footer_right = div()
+            .flex()
+            .items_center()
+            .gap_2()
             .child(
                 ghost_button("cancel-connection", "Cancel", None)
                     .disabled(edit_saving)
@@ -1811,16 +1811,17 @@ impl ConnectionFormView {
                     .loading(self.saving)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx))),
             );
-        (tab_bar, body, footer)
+        (tab_bar, body, footer_left, footer_right)
     }
 }
 
 impl Render for ConnectionFormView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         let delete_id = self.editing.as_ref().map(|e| e.original.id.clone());
         // An edit closing mid-save would be stored but never applied live.
         let edit_saving = self.saving && self.editing.is_some();
+        let (size, policy, allow_esc) = modal_spec(ModalKind::ConnectionForm, edit_saving, false);
         let picking = self.step == Step::Picker;
         let save_label = if self.editing.is_some() {
             "Save changes"
@@ -1833,90 +1834,50 @@ impl Render for ConnectionFormView {
             (None, Step::Form) => format!("New {} connection", engine_label(self.model.engine)),
         };
         // Step 2's parts are only built when shown.
-        let (tab_bar, body, footer) = if picking {
+        let (tab_bar, body_inner, footer_left, footer_right) = if picking {
             (
                 None,
                 engine_picker::render_body(self, cx),
+                None,
                 engine_picker::render_footer(self, cx),
             )
         } else {
-            let (tab_bar, body, footer) =
+            let (tab_bar, body, footer_left, footer_right) =
                 self.render_form_parts(delete_id, edit_saving, save_label, cx);
-            (Some(tab_bar), body, footer)
+            (Some(tab_bar), body, Some(footer_left), footer_right)
         };
         let back = !picking && self.editing.is_none();
-        swallow_app_shortcuts(div().id("connection-dialog"))
+
+        let header_extra = div()
+            .flex()
+            .items_center()
+            .gap_1p5()
             .when(picking, |d| {
-                d.key_context(ENGINE_PICKER)
-                    .on_action(cx.listener(|this, _: &SelectPrev, _, cx| {
-                        this.picker.step(-1);
-                        cx.notify();
-                    }))
-                    .on_action(cx.listener(|this, _: &SelectNext, _, cx| {
-                        this.picker.step(1);
-                        cx.notify();
-                    }))
-                    .on_action(cx.listener(|this, _: &ConfirmSelection, window, cx| {
-                        this.go_to_form(window, cx)
-                    }))
+                d.child(
+                    Icon::new(IconName::PlugZap)
+                        .size(px(14.))
+                        .text_color(rgb(p.accent)),
+                )
             })
-            .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| this.cancel(cx)))
-            .w(px(DIALOG_WIDTH))
-            .max_w(relative(0.9))
-            .max_h(relative(0.9))
+            .when(!picking, |d| {
+                d.child(engine_badge(self.model.engine, px(18.), cx))
+            })
+            .when(back, |d| {
+                d.child(
+                    icon_button("connection-back", IconName::ChevronLeft, "Back").on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.back_to_picker(window, cx)
+                        }),
+                    ),
+                )
+            })
+            .into_any_element();
+
+        let body = div()
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
-            .overflow_hidden()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(rgb(p.popover_border))
-            .bg(rgb(p.popover))
-            .shadow_lg()
-            .text_color(rgb(p.text))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .h(px(40.))
-                    .pl_4()
-                    .pr_2()
-                    .border_b_1()
-                    .border_color(rgb(p.border))
-                    .when(back, |d| {
-                        d.child(
-                            icon_button("connection-back", IconName::ChevronLeft, "Back").on_click(
-                                cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.back_to_picker(window, cx)
-                                }),
-                            ),
-                        )
-                    })
-                    .when(picking, |d| {
-                        d.child(
-                            Icon::new(IconName::PlugZap)
-                                .size(px(14.))
-                                .text_color(rgb(p.accent)),
-                        )
-                    })
-                    .when(!picking, |d| {
-                        d.child(engine_badge(self.model.engine, px(18.), cx))
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .child(
-                        icon_button("close-connection-dialog", IconName::Close, "Close")
-                            .disabled(edit_saving)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
-                    ),
-            )
             .when_some(tab_bar, |d, tab_bar| {
                 d.child(
                     div()
@@ -1935,8 +1896,40 @@ impl Render for ConnectionFormView {
                     .overflow_y_scroll()
                     .px_4()
                     .py_3()
-                    .child(body),
-            )
-            .child(footer.flex_none())
+                    .child(body_inner),
+            );
+
+        let weak = cx.entity().downgrade();
+        modal_shell(
+            "connection-dialog",
+            size,
+            window.viewport_size(),
+            policy,
+            move |_, cx| {
+                if allow_esc {
+                    weak.update(cx, |this, cx| this.cancel(cx)).ok();
+                }
+            },
+            title,
+            Some(header_extra),
+            body,
+            footer_left,
+            footer_right,
+            cx,
+        )
+        .when(picking, |d| {
+            d.key_context(ENGINE_PICKER)
+                .on_action(cx.listener(|this, _: &SelectPrev, _, cx| {
+                    this.picker.step(-1);
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|this, _: &SelectNext, _, cx| {
+                    this.picker.step(1);
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|this, _: &ConfirmSelection, window, cx| {
+                    this.go_to_form(window, cx)
+                }))
+        })
     }
 }

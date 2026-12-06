@@ -44,8 +44,8 @@ use manta_app::row_ops::{CellEdits, RowSelection, StagedChanges, parse_new_cell_
 use manta_app::state::now_ms;
 use manta_app::table_prefs::{ColumnLayoutPrefs, TablePrefsHandle, table_prefs_key};
 use manta_app::ui::chrome::{
-    empty_state, partition_toolbar_actions, segmented_switch, status_footer_frame,
-    view_toolbar_frame,
+    ModalKind, empty_state, modal_shell, modal_spec, partition_toolbar_actions, segmented_switch,
+    status_footer_frame, view_toolbar_frame,
 };
 use manta_app::ui::components::{
     access_pill, composite, danger_button, ghost_button, icon_button, outline_button,
@@ -56,7 +56,6 @@ use manta_app::ui::shortcuts::{
     COPY_SHORTCUT_LABEL, CloseOverlay, CommitStaged, CopyGridCell, DELETE_SHORTCUT_LABEL,
     DeleteGridRows, FIND_TOOLTIP, FindInGrid, PEEK_SHORTCUT_LABEL, PeekReference, SelectCellDown,
     SelectCellLeft, SelectCellRight, SelectCellUp, TABLE_GRID, ToggleInspector, UndoStaged,
-    swallow_app_shortcuts,
 };
 use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette, with_alpha};
 use manta_app::ui::tokens::{GridDensity, Palette, highlight_tint};
@@ -80,7 +79,9 @@ use crate::views::data_grid::{
     HeaderResizeCallbacks, PinnedGridZone, WheelGlide, auto_fit_column_width, column_popover_items,
     column_widths,
 };
+use crate::views::HoistedModalChanged;
 use crate::views::export_controller::{ExportController, ExportSource};
+use crate::views::export_dialog::ExportDialog;
 use crate::views::filter_bar::{FilterBar, FilterBarEvent};
 use crate::views::fk_peek;
 use crate::views::inline_picker::{InlinePicker, InlinePickerEvent, supports_inline_picker};
@@ -202,6 +203,7 @@ pub struct TableView {
     available_tables: Vec<String>,
     history: Entity<RunHistory>,
     export: ExportController<Self>,
+    pending_export: bool,
     runtime: Handle,
     manager: Arc<ConnectionManager>,
     rewind: Arc<RewindStore>,
@@ -278,6 +280,7 @@ impl EventEmitter<RequestInspectorToggle> for TableView {}
 pub struct RequestCompactDensity;
 
 impl EventEmitter<RequestCompactDensity> for TableView {}
+impl EventEmitter<HoistedModalChanged> for TableView {}
 
 impl Drop for TableView {
     fn drop(&mut self) {
@@ -452,6 +455,7 @@ impl TableView {
             available_tables,
             history,
             export: ExportController::new(|view: &mut Self| &mut view.export, Self::export_source),
+            pending_export: false,
             runtime: services.runtime.clone(),
             manager: services.manager.clone(),
             rewind: services.rewind.clone(),
@@ -535,7 +539,7 @@ impl TableView {
         self.col_prefs = self.table_prefs.get(&prefs_key).columns;
         self.filter_bar
             .update(cx, |fb, cx| fb.set_object(new_object, prefs_key, cx));
-        self.clear_staged_data_state();
+        self.clear_staged_data_state(cx);
         self.page_error = None;
         self.offset = 0;
         self.page_input_dirty = true;
@@ -558,7 +562,7 @@ impl TableView {
         if self.inspector_only {
             return;
         }
-        self.clear_staged_data_state();
+        self.clear_staged_data_state(cx);
         self.offset = 0;
         self.page_input_dirty = true;
         self.load_page(cx);
@@ -588,7 +592,7 @@ impl TableView {
         cx.notify();
     }
 
-    fn clear_staged_data_state(&mut self) {
+    fn clear_staged_data_state(&mut self, cx: &mut Context<Self>) {
         self.staged.discard();
         self.undo.clear();
         self.selection.clear();
@@ -600,7 +604,7 @@ impl TableView {
         self.inline_picker = None;
         self.inline_picker_scroll = None;
         self.show_preview = false;
-        self.confirm_delete_commit = false;
+        self.set_confirm_delete_commit(false, cx);
         self.commit_status = None;
         self.inspector_dirty = true;
         self.clear_peeks();
@@ -626,6 +630,29 @@ impl TableView {
     pub fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let source = self.export_source();
         self.export.open(source, window, cx);
+    }
+
+    /// Opens the Export dialog now if loaded, or as soon as the initial page arrives.
+    pub fn request_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_export() {
+            self.pending_export = false;
+            self.open_export(window, cx);
+        } else {
+            self.pending_export = true;
+            cx.notify();
+        }
+    }
+
+    /// Open Export dialog entity, hoisted by `Shell::render`.
+    pub fn export_dialog(&self) -> Option<Entity<ExportDialog>> {
+        self.export.dialog()
+    }
+
+    fn set_confirm_delete_commit(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.confirm_delete_commit != open {
+            self.confirm_delete_commit = open;
+            cx.emit(HoistedModalChanged);
+        }
     }
 
     /// What the Export dialog exports: the applied filter and sort, the shown page, and the
@@ -924,6 +951,7 @@ impl TableView {
                 }
                 Err(err) => {
                     let msg = err.to_string();
+                    view.pending_export = false;
                     view.page_error = Some(msg.clone());
                     view.filter_bar
                         .update(cx, |fb, cx| fb.set_page_error(Some(msg), cx));
@@ -1803,7 +1831,7 @@ impl TableView {
         }
         if self.staged.is_empty() {
             self.show_preview = false;
-            self.confirm_delete_commit = false;
+            self.set_confirm_delete_commit(false, cx);
         }
         self.commit_status = None;
         self.clear_peeks();
@@ -2630,7 +2658,7 @@ impl TableView {
         }
         if self.staged.is_empty() {
             self.show_preview = false;
-            self.confirm_delete_commit = false;
+            self.set_confirm_delete_commit(false, cx);
         }
         self.commit_status = None;
         self.inspector_dirty = true;
@@ -2668,7 +2696,7 @@ impl TableView {
         self.record_undo(before);
         if self.staged.is_empty() {
             self.show_preview = false;
-            self.confirm_delete_commit = false;
+            self.set_confirm_delete_commit(false, cx);
         }
         self.clear_peeks();
         self.commit_status = None;
@@ -2976,7 +3004,7 @@ impl TableView {
             self.inline_picker_scroll = None;
         }
         self.show_preview = false;
-        self.confirm_delete_commit = false;
+        self.set_confirm_delete_commit(false, cx);
         self.commit_status = None;
         self.clear_peeks();
         self.inspector_dirty = true;
@@ -3004,7 +3032,7 @@ impl TableView {
         ) {
             CommitPlan::Nothing | CommitPlan::Blocked => {}
             CommitPlan::ConfirmDeletes => {
-                self.confirm_delete_commit = true;
+                self.set_confirm_delete_commit(true, cx);
                 self.confirm_cancel_focus.focus(window, cx);
                 cx.notify();
             }
@@ -3015,8 +3043,11 @@ impl TableView {
     }
 
     fn cancel_delete_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.committing {
+            return;
+        }
         if self.confirm_delete_commit {
-            self.confirm_delete_commit = false;
+            self.set_confirm_delete_commit(false, cx);
             self.grid_focus.focus(window, cx);
             cx.notify();
         }
@@ -3071,7 +3102,7 @@ impl TableView {
             return;
         }
         self.committing = true;
-        self.confirm_delete_commit = false;
+        self.set_confirm_delete_commit(false, cx);
         self.editing = None;
         self.inline_picker = None;
         self.inline_picker_scroll = None;
@@ -4981,8 +5012,18 @@ impl TableView {
             )
     }
 
-    fn render_delete_commit_dialog(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// Renders the delete-commit confirmation modal for hoisting at `Shell::render` root.
+    pub fn render_delete_commit_dialog(
+        &self,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        if !self.confirm_delete_commit {
+            return None;
+        }
         let p = palette(cx);
+        let (size, policy, allow_esc) = modal_spec(ModalKind::Confirm, self.committing, false);
         let deletes = self.staged.delete_count();
         let total = self.staged.len();
         let sql_lines =
@@ -4996,52 +5037,26 @@ impl TableView {
             "Commit ({deletes} {})",
             if deletes == 1 { "delete" } else { "deletes" }
         );
-        let cancel_focus = self.confirm_cancel_focus.clone();
 
-        let panel = swallow_app_shortcuts(div().id("delete-commit-dialog"))
-            .on_action(|_: &CommitStaged, _, _| {})
-            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
-                this.cancel_delete_commit(window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &Escape, window, cx| {
-                this.cancel_delete_commit(window, cx)
-            }))
-            .w(px(520.))
-            .max_w(relative(0.9))
+        let header_extra = div()
+            .min_w_0()
+            .truncate()
+            .font_family(mono_font(cx))
+            .text_xs()
+            .text_color(rgb(p.muted))
+            .child(format!(
+                "{} · {total} staged {}",
+                self.object,
+                if total == 1 { "change" } else { "changes" }
+            ))
+            .into_any_element();
+
+        let body = div()
+            .px_4()
+            .py_3()
             .flex()
             .flex_col()
             .gap_3()
-            .p_4()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(rgb(p.popover_border))
-            .bg(rgb(p.popover))
-            .shadow_lg()
-            .text_color(rgb(p.text))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .font_family(mono_font(cx))
-                            .text_xs()
-                            .text_color(rgb(p.muted))
-                            .child(format!(
-                                "{} · {total} staged {}",
-                                self.object,
-                                if total == 1 { "change" } else { "changes" }
-                            )),
-                    ),
-            )
             .child(
                 div()
                     .px_3()
@@ -5075,49 +5090,63 @@ impl TableView {
                             .into_iter()
                             .map(|line| div().whitespace_nowrap().child(line)),
                     ),
+            );
+
+        let weak_close = entity.downgrade();
+        let weak_cancel = entity.downgrade();
+        let weak_confirm = entity.downgrade();
+
+        let footer_right = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                ghost_button("delete-commit-cancel", "Cancel", None)
+                    .disabled(self.committing)
+                    .track_focus(&self.confirm_cancel_focus)
+                    .on_click(move |_, window, cx| {
+                        weak_cancel
+                            .update(cx, |this, cx| this.cancel_delete_commit(window, cx))
+                            .ok();
+                    }),
             )
             .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        ghost_button("delete-commit-cancel", "Cancel", None)
-                            .track_focus(&self.confirm_cancel_focus)
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.cancel_delete_commit(window, cx)
-                            })),
-                    )
-                    .child(
-                        danger_button("delete-commit-confirm", confirm_label, None)
-                            .disabled(self.committing)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.confirm_delete_commit = false;
+                danger_button("delete-commit-confirm", confirm_label, None)
+                    .disabled(self.committing)
+                    .on_click(move |_, _, cx| {
+                        weak_confirm
+                            .update(cx, |this, cx| {
+                                this.set_confirm_delete_commit(false, cx);
                                 this.commit(cx);
-                            })),
-                    ),
-            )
-            .focus_trap("delete-commit-dialog-trap", &self.confirm_trap_focus);
+                            })
+                            .ok();
+                    }),
+            );
 
-        div()
-            .id("delete-commit-backdrop")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .occlude()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                if !window.default_prevented() {
-                    cancel_focus.focus(window, cx);
-                    window.prevent_default();
-                }
-                cx.stop_propagation();
-            })
-            .child(panel)
+        Some(
+            modal_shell(
+                "delete-commit-dialog",
+                size,
+                window.viewport_size(),
+                policy,
+                move |window, cx| {
+                    if allow_esc {
+                        weak_close
+                            .update(cx, |this, cx| this.cancel_delete_commit(window, cx))
+                            .ok();
+                    }
+                },
+                title,
+                Some(header_extra),
+                body,
+                None,
+                footer_right,
+                cx,
+            )
+            .on_action(|_: &CommitStaged, _, _| {})
+            .focus_trap("delete-commit-dialog-trap", &self.confirm_trap_focus)
+            .into_any_element(),
+        )
     }
 
     /// Edit hint and parse error while a cell is being edited, or why a double-clicked
@@ -5512,6 +5541,10 @@ impl Render for TableView {
         if self.inspector_open && self.inspector_dirty {
             self.sync_inspector_if_needed(window, cx);
         }
+        if self.pending_export && self.can_export() {
+            self.pending_export = false;
+            self.open_export(window, cx);
+        }
         let p = palette(cx);
         let body = match self.mode {
             Mode::Data => {
@@ -5549,10 +5582,6 @@ impl Render for TableView {
             .bg(rgb(p.panel))
             .child(self.render_toolbar(window, cx))
             .child(div().flex_1().min_h_0().min_w_0().child(body))
-            .children(self.export.render_dialog())
-            .when(self.confirm_delete_commit, |d| {
-                d.child(self.render_delete_commit_dialog(cx))
-            })
     }
 }
 

@@ -84,6 +84,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use crate::Services;
 use crate::library::Library;
 use crate::run_history::RunHistory;
+use crate::views::HoistedModalChanged;
 use crate::views::agent_tab::{AgentStatus, AgentTab, style_terminal};
 use crate::views::approval_drawer::{ApprovalCard, CardMeta, DismissCard};
 use crate::views::backup_restore_dialog::{
@@ -249,8 +250,8 @@ pub struct Shell {
     /// Views of Routine tabs (`TabKind::Routine`); their `RoutineEvent` subscriptions are
     /// detached and end when the view is dropped.
     routine_views: HashMap<(WorktreeKey, TabId), Entity<RoutineView>>,
-    /// Views of Compare & Sync tabs (`TabKind::CompareSync`), with their `CompareSyncEvent` subscription.
-    compare_syncs: HashMap<(WorktreeKey, TabId), (Entity<CompareSyncView>, Subscription)>,
+    /// Views of Compare & Sync tabs (`TabKind::CompareSync`), with their event subscriptions.
+    compare_syncs: HashMap<(WorktreeKey, TabId), (Entity<CompareSyncView>, Vec<Subscription>)>,
     /// Pre-filled source endpoint for a newly opened Compare & Sync tab until its view exists.
     pending_compare_source: HashMap<(WorktreeKey, TabId), EndpointSpec>,
     /// Views of Server Dashboard tabs (`TabKind::ServerDashboard`), with their event subscription.
@@ -712,9 +713,20 @@ impl Shell {
             view.update(cx, |rg, cx| {
                 rg.set_export_context(key.clone(), conn.as_ref(), &self.services, cx);
             });
-            let subs = Vec::from(self.subscribe_inspector_and_density(&view, cx));
-            self.results.insert((key.clone(), id), (view, subs));
+            let [insp_sub, density_sub] = self.subscribe_inspector_and_density(&view, cx);
+            let modal_sub = self.subscribe_hoisted_modal(&view, cx);
+            self.results
+                .insert((key.clone(), id), (view, vec![insp_sub, density_sub, modal_sub]));
         }
+    }
+
+    fn subscribe_hoisted_modal<V>(&self, view: &Entity<V>, cx: &mut Context<Self>) -> Subscription
+    where
+        V: EventEmitter<HoistedModalChanged> + 'static,
+    {
+        cx.subscribe(view, |_, _, _: &HoistedModalChanged, cx| {
+            cx.notify();
+        })
     }
 
     fn subscribe_inspector_and_density<V>(
@@ -1634,6 +1646,7 @@ impl Shell {
                     this.open_data_rewind_dialog(wk.clone(), event.0.clone(), window, cx);
                 });
             let [insp_sub, density_sub] = self.subscribe_inspector_and_density(&view, cx);
+            let modal_sub = self.subscribe_hoisted_modal(&view, cx);
             self.tables.insert(
                 (key.clone(), id),
                 (
@@ -1647,6 +1660,7 @@ impl Shell {
                         rewind_sub,
                         insp_sub,
                         density_sub,
+                        modal_sub,
                     ],
                 ),
             );
@@ -2004,7 +2018,9 @@ impl Shell {
                     }
                 },
             );
-            self.compare_syncs.insert((key.clone(), id), (view, sub));
+            let modal_sub = self.subscribe_hoisted_modal(&view, cx);
+            self.compare_syncs
+                .insert((key.clone(), id), (view, vec![sub, modal_sub]));
         }
     }
 
@@ -2285,11 +2301,21 @@ impl Shell {
                 shell.open_jump(&target, &event.0, cx);
             });
             let [insp_sub, density_sub] = self.subscribe_inspector_and_density(&view, cx);
+            let modal_sub = self.subscribe_hoisted_modal(&view, cx);
             self.queries.insert(
                 (key.clone(), id),
                 (
                     view,
-                    vec![drafts, links, opens, jumps, files, insp_sub, density_sub],
+                    vec![
+                        drafts,
+                        links,
+                        opens,
+                        jumps,
+                        files,
+                        insp_sub,
+                        density_sub,
+                        modal_sub,
+                    ],
                 ),
             );
         }
@@ -2518,6 +2544,25 @@ impl Shell {
         } else if let Some((view, _)) = self.results.get(&slot) {
             view.update(cx, |v, cx| v.open_export(window, cx));
         }
+    }
+
+    /// Opens the Export dialog for `object` in `key` (activating or opening its Table tab).
+    pub(crate) fn export_table(
+        &mut self,
+        key: WorktreeKey,
+        object: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_id = self.state.worktree_mut(&key).open_object(object);
+        self.sync_inspector_flags(cx);
+        if self.state.active_worktree_key() == Some(&key) {
+            self.ensure_table_views(window, cx);
+        }
+        if let Some((view, _)) = self.tables.get(&(key, tab_id)) {
+            view.update(cx, |tv, cx| tv.request_export(window, cx));
+        }
+        cx.notify();
     }
 
     /// The active tab's key when it is a Table, Query, or Result tab whose Export is enabled.
@@ -3323,6 +3368,10 @@ impl Shell {
             }
         } else if self.mcp_dialog.is_some() {
             self.close_mcp_dialog(window, cx);
+        } else if let Some(confirm) = &self.table_confirm {
+            if !confirm.running {
+                self.cancel_table_op(window, cx);
+            }
         } else if self.palette.open {
             self.close_palette(window, cx);
         } else if self.plus_menu.open {
@@ -5315,6 +5364,52 @@ impl Shell {
             }
         }
     }
+    fn hoisted_view_modals(&self, window: &Window, cx: &App) -> Vec<AnyElement> {
+        let mut out = Vec::new();
+        let Some(active_key) = self.state.active_worktree_key() else {
+            return out;
+        };
+        let active_tab = self.state.worktree(active_key).and_then(|wt| wt.active_tab);
+
+        for ((key, tab_id), (view, _)) in &self.tables {
+            if key == active_key {
+                let tv = view.read(cx);
+                if let Some(dialog) = tv.export_dialog() {
+                    let el = dialog.into_any_element();
+                    if Some(*tab_id) == active_tab {
+                        out.insert(0, el);
+                    } else {
+                        out.push(el);
+                    }
+                }
+                if let Some(confirm) = tv.render_delete_commit_dialog(view, window, cx) {
+                    out.push(confirm);
+                }
+            }
+        }
+        for ((key, _), (view, _)) in &self.queries {
+            if key == active_key
+                && let Some(dialog) = view.read(cx).export_dialog()
+            {
+                out.push(dialog.into_any_element());
+            }
+        }
+        for ((key, _), (view, _)) in &self.results {
+            if key == active_key
+                && let Some(dialog) = view.read(cx).export_dialog()
+            {
+                out.push(dialog.into_any_element());
+            }
+        }
+        for ((key, _), (view, _)) in &self.compare_syncs {
+            if key == active_key
+                && let Some(confirm) = view.read(cx).render_confirm_overlay(view, window, cx)
+            {
+                out.push(confirm);
+            }
+        }
+        out
+    }
 }
 
 impl Render for Shell {
@@ -5407,6 +5502,7 @@ impl Render for Shell {
         let inspector = (right_dock_visible && self.right_dock.tab == RightDockTab::Inspector)
             .then(|| self.active_inspector_element(cx))
             .flatten();
+        let hoisted_modals = self.hoisted_view_modals(window, cx);
         let center = workspace_pane::render(self, cx)
             .rounded_bl(center_bl)
             .rounded_br(center_br);
@@ -5522,17 +5618,15 @@ impl Render for Shell {
             .when(self.palette.open, |d| {
                 d.child(command_palette::render(&self.palette, cx))
             })
-            .when_some(self.form.as_ref(), |d, (form, _)| {
-                d.child(connection_dialog_backdrop(form.clone()))
-            })
+            .when_some(self.form.as_ref(), |d, (form, _)| d.child(form.clone()))
             .when_some(self.delete_confirm.as_ref(), |d, confirm| {
-                d.child(confirm_dialog::render(confirm, cx))
+                d.child(confirm_dialog::render(confirm, window, cx))
             })
             .when_some(self.close_export_confirm.as_ref(), |d, confirm| {
-                d.child(confirm_dialog::render_close_export(confirm, cx))
+                d.child(confirm_dialog::render_close_export(confirm, window, cx))
             })
             .when_some(self.table_confirm.as_ref(), |d, confirm| {
-                d.child(confirm_dialog::render_table_op(confirm, cx))
+                d.child(confirm_dialog::render_table_op(confirm, window, cx))
             })
             .when_some(self.import_modal.as_ref(), |d, modal| match modal {
                 ImportModal::Data { view, .. } => d.child(view.clone()),
@@ -5550,6 +5644,7 @@ impl Render for Shell {
             .when_some(self.rewind_dialog.as_ref(), |d, (dialog, _)| {
                 d.child(dialog.clone())
             })
+            .children(hoisted_modals)
             // Last child, so it paints after the rest of the frame.
             .when_some(self.frame_timer.clone(), |d, timer| {
                 d.child(
@@ -5582,30 +5677,6 @@ fn pane_slot(slot: &Entity<ShellSlot>, rounded_bl: Pixels, cx: &mut App) -> AnyE
     slot.clone().into_any_element()
 }
 
-/// The dimmed full-window layer under the connection dialog. It takes every press so the app
-/// behind stays untouched, and a press on it keeps keyboard focus (and the typed values).
-fn connection_dialog_backdrop(form: Entity<ConnectionFormView>) -> Stateful<Div> {
-    div()
-        .id("connection-dialog-backdrop")
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .occlude()
-        .bg(rgba(BACKDROP_RGBA))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-            if !window.default_prevented() {
-                window.prevent_default();
-            }
-            cx.stop_propagation();
-        })
-        .child(form)
-}
-
 /// Splits a PostgreSQL-printed function reference (`[schema.]name(args)`, identifiers possibly
 /// double-quoted) into its optional schema and unquoted name.
 fn parse_function_ref(s: &str) -> (Option<String>, String) {
@@ -5627,9 +5698,6 @@ fn parse_function_ref(s: &str) -> (Option<String>, String) {
     let name = parts.pop().unwrap_or_default();
     (parts.pop(), name)
 }
-
-/// Black at about 55 %: the app behind the connection dialog.
-const BACKDROP_RGBA: u32 = 0x0000_008c;
 
 #[cfg(test)]
 mod function_ref_tests {

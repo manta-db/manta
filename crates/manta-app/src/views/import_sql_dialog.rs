@@ -3,7 +3,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -11,12 +11,11 @@ use manta_app::export::dialog::size_label;
 use manta_app::import::ImportFileKind;
 use manta_app::import::dialog::ImportSqlModel;
 use manta_app::import::run::SqlImportRequest;
+use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec};
 use manta_app::ui::components::{danger_button, ghost_button, kbd, primary_button};
-use manta_app::ui::shortcuts::{CloseOverlay, swallow_app_shortcuts};
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_core::connection::EnvTag;
 
-const WIDTH: f32 = 600.;
 const LABEL_W: f32 = 86.;
 
 pub enum ImportSqlDialogEvent {
@@ -82,8 +81,9 @@ impl ImportSqlDialog {
 }
 
 impl Render for ImportSqlDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
+        let (size, policy, allow_esc) = modal_spec(ModalKind::ImportSql, false, false);
         let is_prod = self.model.env_tag == EnvTag::Prod;
         let can_submit = self.model.can_submit();
         let gzip = matches!(self.model.probe.kind, ImportFileKind::Sql { gzip: true });
@@ -101,102 +101,51 @@ impl Render for ImportSqlDialog {
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.confirm(cx)))
         };
 
-        let scrim = with_alpha(
-            if p.bg < 0x808080 { 0x000000 } else { 0x14141e },
-            if p.bg < 0x808080 { 0.50 } else { 0.28 },
-        );
-
-        swallow_app_shortcuts(
-            div()
-                .id("import-sql-scrim")
-                .occlude()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_start()
-                .justify_center()
-                .pt(px(36.))
-                .pb(px(24.))
-                .bg(scrim)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
-        )
-        .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| this.cancel(cx)))
-        .on_action(cx.listener(|this, _: &Escape, _, cx| this.cancel(cx)))
-        .child(
-            div()
-                .id("import-sql-dialog")
-                .track_focus(&self.focus)
-                .focus_trap("import-sql-dialog", &self.focus)
-                .w(px(WIDTH))
-                .max_w(relative(0.94))
-                .max_h(relative(0.86))
-                .flex()
-                .flex_col()
-                .rounded(px(10.))
-                .border_1()
-                .border_color(rgb(p.popover_border))
-                .bg(rgb(p.popover))
-                .shadow_xl()
-                .text_size(px(12.))
-                .text_color(rgb(p.text))
-                .on_click(|_, _, cx| cx.stop_propagation())
-                // Header
-                .child(
+        let header_extra = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .truncate()
+                    .child(self.subtitle.clone()),
+            )
+            .when(is_prod, |d| {
+                d.child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px_4()
-                        .py_3()
-                        .border_b_1()
-                        .border_color(rgb(p.border))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("Import SQL file"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(p.muted))
-                                        .truncate()
-                                        .child(self.subtitle.clone()),
-                                ),
-                        )
-                        .when(is_prod, |d| {
-                            d.child(
-                                div()
-                                    .px_2()
-                                    .py(px(1.))
-                                    .rounded(px(99.))
-                                    .border_1()
-                                    .border_color(with_alpha(p.danger, 0.55))
-                                    .bg(with_alpha(p.danger, 0.12))
-                                    .text_size(px(10.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(p.danger))
-                                    .child("PROD"),
-                            )
-                        }),
+                        .flex_none()
+                        .px_2()
+                        .py(px(1.))
+                        .rounded(px(99.))
+                        .border_1()
+                        .border_color(with_alpha(p.danger, 0.55))
+                        .bg(with_alpha(p.danger, 0.12))
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.danger))
+                        .child("PROD"),
                 )
-                // Body
-                .child(
-                    div()
-                        .id("import-sql-body")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .px_4()
-                        .py_3()
+            })
+            .into_any_element();
+
+        let body = div()
+            .id("import-sql-body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .px_4()
+            .py_3()
+            .text_size(px(12.))
                         // Source file chip
                         .child(
                             div()
@@ -447,26 +396,38 @@ impl Render for ImportSqlDialog {
                                             .child(Input::new(&self.prod_input).small()),
                                     ),
                             )
-                        }),
-                )
-                // Footer
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_4()
-                        .py_2p5()
-                        .border_t_1()
-                        .border_color(rgb(p.border))
-                        .child(kbd("Esc", cx))
-                        .child(div().flex_1())
-                        .child(
-                            ghost_button("import-sql-cancel", "Cancel", None)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
-                        )
-                        .child(submit_btn),
-                ),
+                        });
+
+        let footer_left = kbd("Esc", cx).into_any_element();
+        let footer_right = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                ghost_button("import-sql-cancel", "Cancel", None)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
+            )
+            .child(submit_btn);
+
+        let weak = cx.entity().downgrade();
+        modal_shell(
+            "import-sql-dialog",
+            size,
+            window.viewport_size(),
+            policy,
+            move |_, cx| {
+                if allow_esc {
+                    weak.update(cx, |this, cx| this.cancel(cx)).ok();
+                }
+            },
+            "Import SQL file",
+            Some(header_extra),
+            body,
+            Some(footer_left),
+            footer_right,
+            cx,
         )
+        .track_focus(&self.focus)
+        .focus_trap("import-sql-dialog", &self.focus)
     }
 }

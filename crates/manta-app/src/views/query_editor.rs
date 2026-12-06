@@ -77,7 +77,9 @@ use crate::run_history::RunHistory;
 use crate::views::cell_inspector::CellInspector;
 use crate::views::data_grid;
 use crate::views::er_diagram::helpers::atomic_write_bytes;
+use crate::views::HoistedModalChanged;
 use crate::views::export_controller::{ExportController, ExportSource};
+use crate::views::export_dialog::ExportDialog;
 use crate::views::fk_peek;
 use crate::views::history_drawer::{DrawerEvent, HistoryDrawer};
 use crate::views::plan_panel::{PlanCopied, PlanPanel};
@@ -293,6 +295,7 @@ impl EventEmitter<FileLinked> for QueryView {}
 impl EventEmitter<OpenJump> for QueryView {}
 impl EventEmitter<RequestInspectorToggle> for QueryView {}
 impl EventEmitter<RequestCompactDensity> for QueryView {}
+impl EventEmitter<HoistedModalChanged> for QueryView {}
 
 impl Drop for QueryView {
     fn drop(&mut self) {
@@ -498,6 +501,11 @@ impl QueryView {
     pub fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let source = self.export_source();
         self.export.open(source, window, cx);
+    }
+
+    /// Open Export dialog entity, hoisted by `Shell::render`.
+    pub fn export_dialog(&self) -> Option<Entity<ExportDialog>> {
+        self.export.dialog()
     }
 
     /// The bound SQL of the tabular result shown, when the policy still takes it as a read.
@@ -2245,7 +2253,6 @@ impl Render for QueryView {
             .when(!maximized, |d| d.children(self.render_params(cx)))
             .child(div().flex_1().min_h_0().flex().child(main))
             .children(strip)
-            .children(self.export.render_dialog())
     }
 }
 

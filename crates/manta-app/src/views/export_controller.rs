@@ -18,7 +18,8 @@ use manta_drivers::manager::ConnectionManager;
 use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
 
-use crate::views::export_dialog::{self, ExportDialog, ExportDialogEvent};
+use crate::views::HoistedModalChanged;
+use crate::views::export_dialog::{ExportDialog, ExportDialogEvent};
 use crate::views::export_status::{self, ExportState, ToastActions};
 
 /// How long the Done and Cancelled toasts stay.
@@ -69,6 +70,20 @@ impl<V: 'static> Drop for ExportController<V> {
 }
 
 impl<V: 'static> ExportController<V> {
+    /// Stops the running job: the flag stops a write that can no longer be aborted before
+    /// its rename, and the abort drops the read, which cancels it server-side and frees the
+    /// connection at once (SQLite).
+    fn stop_job(&mut self) {
+        if let ExportState::Running { progress, .. } = &self.state {
+            progress.cancel.store(true, Ordering::SeqCst);
+        }
+        if let Some(job) = self.job.take() {
+            job.abort();
+        }
+    }
+}
+
+impl<V: EventEmitter<HoistedModalChanged> + 'static> ExportController<V> {
     pub fn new(
         slot: fn(&mut V) -> &mut ExportController<V>,
         source: fn(&V) -> Option<ExportSource>,
@@ -147,6 +162,7 @@ impl<V: 'static> ExportController<V> {
         dialog.read(cx).first_focus().focus(window, cx);
         self.dialog = Some((dialog, events));
         self.pending = Some(source);
+        cx.emit(HoistedModalChanged);
         cx.notify();
     }
 
@@ -155,6 +171,7 @@ impl<V: 'static> ExportController<V> {
         if let Some(focus) = self.restore_focus.take() {
             focus.focus(window, cx);
         }
+        cx.emit(HoistedModalChanged);
         cx.notify();
     }
 
@@ -334,18 +351,6 @@ impl<V: 'static> ExportController<V> {
         cx.notify();
     }
 
-    /// Stops the running job: the flag stops a write that can no longer be aborted before
-    /// its rename, and the abort drops the read, which cancels it server-side and frees the
-    /// connection at once (SQLite).
-    fn stop_job(&mut self) {
-        if let ExportState::Running { progress, .. } = &self.state {
-            progress.cancel.store(true, Ordering::SeqCst);
-        }
-        if let Some(job) = self.job.take() {
-            job.abort();
-        }
-    }
-
     /// Cancel on the strip: Cancelled at once, without waiting for the job to notice.
     fn cancel(&mut self, cx: &mut Context<V>) {
         if !self.running() {
@@ -396,9 +401,8 @@ impl<V: 'static> ExportController<V> {
         export_status::render_toast(&self.state, actions, cx)
     }
 
-    /// The dimmed dialog layer, for a `relative` host root.
-    pub fn render_dialog(&self) -> Option<Stateful<Div>> {
-        let (dialog, _) = self.dialog.as_ref()?;
-        Some(export_dialog::backdrop(dialog.clone()))
+    /// The open [`ExportDialog`] entity, hoisted by `Shell::render`.
+    pub fn dialog(&self) -> Option<Entity<ExportDialog>> {
+        self.dialog.as_ref().map(|(d, _)| d.clone())
     }
 }

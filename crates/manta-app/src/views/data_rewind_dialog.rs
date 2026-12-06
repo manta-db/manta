@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
-use gpui_kit::component::input::Escape;
 use gpui_kit::component::{Disableable as _, Icon};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -20,11 +19,10 @@ use manta_app::rewind::{
     format_snapshot_time, format_value_short,
 };
 use manta_app::state::now_ms;
-use manta_app::ui::chrome::empty_state;
+use manta_app::ui::chrome::{ModalKind, empty_state, modal_shell, modal_spec};
 use manta_app::ui::components::{
-    COUNT_CHIP_ALPHA, composite, error_state, ghost_button, icon_button, pill, primary_button,
+    COUNT_CHIP_ALPHA, composite, error_state, ghost_button, pill, primary_button,
 };
-use manta_app::ui::shortcuts::{CloseOverlay, swallow_app_shortcuts};
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::DriverProvider as _;
@@ -35,7 +33,6 @@ use crate::Services;
 use crate::views::data_grid::MONO_SIZE;
 use crate::views::schema_inspector::highlighted_sql;
 
-const WIDTH: f32 = 820.;
 const BODY_HEIGHT: f32 = 440.;
 
 /// Events emitted by [`DataRewindDialog`] to its host (`Shell`).
@@ -275,9 +272,9 @@ impl DataRewindDialog {
 }
 
 impl Render for DataRewindDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
-        let scrim = with_alpha(0x000000, 0.50);
+        let (size, policy, allow_esc) = modal_spec(ModalKind::DataRewind, self.restoring, false);
         let now = now_ms();
         let read_only = self.access == AccessMode::ReadOnly;
 
@@ -683,130 +680,85 @@ impl Render for DataRewindDialog {
             format!("Restore {selected_count} rows")
         };
 
-        swallow_app_shortcuts(
-            div()
-                .id("data-rewind-backdrop")
-                .track_focus(&self.focus)
-                .focus_trap("data-rewind-dialog", &self.focus)
-                .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| this.close(cx)))
-                .on_action(cx.listener(|this, _: &Escape, _, cx| this.close(cx)))
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .occlude()
-                .bg(scrim)
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _: &MouseDownEvent, _, cx| this.close(cx)),
-                ),
+        let header_extra = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                Icon::new(IconName::Clock)
+                    .size(px(15.))
+                    .text_color(rgb(p.accent))
+                    .flex_none(),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .child(format!(
+                        "{} · {} · local encrypted",
+                        self.connection_name, self.worktree.database
+                    )),
+            )
+            .when(read_only, |d| {
+                d.child(pill(
+                    "Read-only",
+                    None,
+                    p.warning,
+                    with_alpha(p.warning, 0.14),
+                ))
+            })
+            .into_any_element();
+
+        let body = div()
+            .h(px(BODY_HEIGHT))
+            .flex_shrink_1()
+            .flex()
+            .min_h_0()
+            .child(left_col)
+            .child(right_col);
+
+        let footer_right = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                ghost_button("rewind-cancel", "Cancel", None)
+                    .disabled(self.restoring)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx))),
+            )
+            .child(
+                primary_button("rewind-restore", restore_label, Some(IconName::Clock))
+                    .disabled(read_only || selected_count == 0 || self.restoring)
+                    .loading(self.restoring)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.restore_selected(cx);
+                    })),
+            );
+
+        let weak = cx.entity().downgrade();
+        modal_shell(
+            "data-rewind-dialog",
+            size,
+            window.viewport_size(),
+            policy,
+            move |_, cx| {
+                if allow_esc {
+                    weak.update(cx, |this, cx| this.close(cx)).ok();
+                }
+            },
+            format!("Data Rewind · {}", self.object),
+            Some(header_extra),
+            body,
+            Some(footer_note.into_any_element()),
+            footer_right,
+            cx,
         )
-        .child(
-            div()
-                .id("data-rewind-panel")
-                .w(px(WIDTH))
-                .max_w(relative(0.92))
-                .rounded(px(12.))
-                .border_1()
-                .border_color(rgb(p.border))
-                .bg(rgb(p.popover))
-                .shadow_lg()
-                .text_color(rgb(p.text))
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                // Header
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_2()
-                        .h(px(42.))
-                        .pl_4()
-                        .pr_2()
-                        .border_b_1()
-                        .border_color(rgb(p.border))
-                        .child(
-                            Icon::new(IconName::Clock)
-                                .size(px(15.))
-                                .text_color(rgb(p.accent)),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(format!("Data Rewind · {}", self.object)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(rgb(p.muted))
-                                .child(format!(
-                                    "{} · {} · local encrypted",
-                                    self.connection_name, self.worktree.database
-                                )),
-                        )
-                        .when(read_only, |d| {
-                            d.child(pill(
-                                "Read-only",
-                                None,
-                                p.warning,
-                                with_alpha(p.warning, 0.14),
-                            ))
-                        })
-                        .child(
-                            icon_button("close-data-rewind", IconName::Close, "Close")
-                                .disabled(self.restoring)
-                                .on_click(
-                                    cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx)),
-                                ),
-                        ),
-                )
-                // Two-column body
-                .child(
-                    div()
-                        .h(px(BODY_HEIGHT))
-                        .flex()
-                        .min_h_0()
-                        .child(left_col)
-                        .child(right_col),
-                )
-                // Footer
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_2()
-                        .px_4()
-                        .py_2p5()
-                        .border_t_1()
-                        .border_color(rgb(p.border))
-                        .child(div().flex_1().min_w_0().child(footer_note))
-                        .child(
-                            ghost_button("rewind-cancel", "Cancel", None)
-                                .disabled(self.restoring)
-                                .on_click(
-                                    cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx)),
-                                ),
-                        )
-                        .child(
-                            primary_button("rewind-restore", restore_label, Some(IconName::Clock))
-                                .disabled(read_only || selected_count == 0 || self.restoring)
-                                .loading(self.restoring)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.restore_selected(cx);
-                                })),
-                        ),
-                ),
-        )
+        .track_focus(&self.focus)
+        .focus_trap("data-rewind-dialog", &self.focus)
     }
 }
