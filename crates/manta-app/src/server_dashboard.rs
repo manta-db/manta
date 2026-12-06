@@ -11,6 +11,15 @@ use manta_drivers::sql_util::{quote_ident, quote_qualified};
 pub enum DashboardSubTab {
     Sessions,
     Maintenance,
+    UsersRoles,
+}
+
+/// Returns true when the engine supports inspecting users/roles and building GRANT/REVOKE SQL.
+pub fn supports_users_roles(engine: EngineKind) -> bool {
+    matches!(
+        engine,
+        EngineKind::Postgres | EngineKind::MySql | EngineKind::MariaDb
+    )
 }
 
 /// Returns true when the engine exposes live server sessions and metrics.
@@ -649,6 +658,379 @@ pub fn preview_sql(sql: &str, max_chars: usize) -> String {
     out.trim_end().to_string()
 }
 
+/// One database role (PostgreSQL) or user account (`'user'@'host'` on MySQL/MariaDB).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerRole {
+    pub name: String,
+    pub host: Option<String>,
+    pub can_login: bool,
+    pub is_superuser: bool,
+    pub can_create_db: bool,
+    pub can_create_role: bool,
+    pub connection_limit: Option<i64>,
+}
+
+impl ServerRole {
+    pub fn display_label(&self) -> String {
+        match &self.host {
+            Some(h) => format!("'{}'@'{}'", self.name, h),
+            None => self.name.clone(),
+        }
+    }
+
+    pub fn key(&self) -> String {
+        match &self.host {
+            Some(h) => format!("{}@{h}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// Read-only query listing database roles / users for `engine`.
+pub fn roles_query(engine: EngineKind) -> Option<&'static str> {
+    match engine {
+        EngineKind::Postgres => Some(
+            "SELECT \
+                rolname AS name, \
+                rolcanlogin AS can_login, \
+                rolsuper AS is_superuser, \
+                rolcreatedb AS can_create_db, \
+                rolcreaterole AS can_create_role, \
+                rolconnlimit::bigint AS conn_limit \
+             FROM pg_roles \
+             ORDER BY rolsuper DESC, rolcanlogin DESC, rolname ASC \
+             LIMIT 500",
+        ),
+        EngineKind::MySql | EngineKind::MariaDb => Some(
+            "SELECT \
+                User AS name, \
+                Host AS host, \
+                (Super_priv = 'Y') AS is_superuser, \
+                (Create_priv = 'Y') AS can_create_db, \
+                (Create_user_priv = 'Y') AS can_create_role \
+             FROM mysql.user \
+             ORDER BY User ASC, Host ASC \
+             LIMIT 500",
+        ),
+        _ => None,
+    }
+}
+
+/// Parses [`roles_query`] output into [`ServerRole`] entries.
+pub fn parse_roles(engine: EngineKind, result: &QueryResult) -> Vec<ServerRole> {
+    let idx = |name: &str| {
+        result
+            .columns
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(name))
+    };
+    let i_name = idx("name");
+    let i_host = idx("host");
+    let i_login = idx("can_login");
+    let i_super = idx("is_superuser");
+    let i_cdb = idx("can_create_db");
+    let i_crole = idx("can_create_role");
+    let i_limit = idx("conn_limit");
+
+    result
+        .rows
+        .iter()
+        .filter_map(|row| {
+            let name = i_name.and_then(|i| row.get(i)).map(val_text)?.trim().to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let host = i_host
+                .and_then(|i| row.get(i))
+                .map(val_text)
+                .filter(|s| !s.is_empty());
+            let can_login = i_login
+                .map(|i| val_bool(row, i))
+                .unwrap_or(matches!(engine, EngineKind::MySql | EngineKind::MariaDb));
+            let is_superuser = i_super.is_some_and(|i| val_bool(row, i));
+            let can_create_db = i_cdb.is_some_and(|i| val_bool(row, i));
+            let can_create_role = i_crole.is_some_and(|i| val_bool(row, i));
+            let connection_limit = i_limit.and_then(|i| val_i64(row, i));
+            Some(ServerRole {
+                name,
+                host,
+                can_login,
+                is_superuser,
+                can_create_db,
+                can_create_role,
+                connection_limit,
+            })
+        })
+        .collect()
+}
+
+fn quote_sql_string(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Read-only query listing existing grants for `role`.
+pub fn role_grants_query(engine: EngineKind, role: &ServerRole) -> Option<String> {
+    match engine {
+        EngineKind::Postgres => {
+            let r = quote_sql_string(&role.name);
+            Some(format!(
+                "SELECT \
+                    privilege_type || ' ON TABLE ' || table_schema || '.' || table_name AS grant_line \
+                 FROM information_schema.role_table_grants \
+                 WHERE grantee = {r} \
+                 UNION ALL \
+                 SELECT \
+                    privilege_type || ' (' || column_name || ') ON TABLE ' || table_schema || '.' || table_name AS grant_line \
+                 FROM information_schema.role_column_grants \
+                 WHERE grantee = {r} \
+                 ORDER BY grant_line ASC \
+                 LIMIT 300"
+            ))
+        }
+        EngineKind::MySql | EngineKind::MariaDb => {
+            let host = role.host.as_deref().unwrap_or("%");
+            Some(format!(
+                "SHOW GRANTS FOR {}@{}",
+                quote_sql_string(&role.name),
+                quote_sql_string(host)
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Parses [`role_grants_query`] output into human-readable grant lines.
+pub fn parse_role_grants(result: &QueryResult) -> Vec<String> {
+    result
+        .rows
+        .iter()
+        .filter_map(|row| row.first().map(val_text).filter(|s| !s.trim().is_empty()))
+        .collect()
+}
+
+/// Whether to grant or revoke privileges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantAction {
+    Grant,
+    Revoke,
+}
+
+impl GrantAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Grant => "GRANT",
+            Self::Revoke => "REVOKE",
+        }
+    }
+}
+
+/// Target scope of a prepared GRANT / REVOKE statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantScopeKind {
+    Database,
+    Table,
+    Columns,
+}
+
+impl GrantScopeKind {
+    pub const ALL: [Self; 3] = [Self::Database, Self::Table, Self::Columns];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Database => "Database",
+            Self::Table => "Table",
+            Self::Columns => "Columns",
+        }
+    }
+}
+
+/// Individual SQL privilege offered in the Users & Roles builder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Privilege {
+    All,
+    Select,
+    Insert,
+    Update,
+    Delete,
+    References,
+    Create,
+    Connect,
+}
+
+impl Privilege {
+    pub fn sql_keyword(self) -> &'static str {
+        match self {
+            Self::All => "ALL PRIVILEGES",
+            Self::Select => "SELECT",
+            Self::Insert => "INSERT",
+            Self::Update => "UPDATE",
+            Self::Delete => "DELETE",
+            Self::References => "REFERENCES",
+            Self::Create => "CREATE",
+            Self::Connect => "CONNECT",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "ALL",
+            other => other.sql_keyword(),
+        }
+    }
+}
+
+/// Privileges valid for `(engine, scope)`.
+pub fn available_privileges(engine: EngineKind, scope: GrantScopeKind) -> &'static [Privilege] {
+    match (engine, scope) {
+        (EngineKind::Postgres, GrantScopeKind::Database) => {
+            &[Privilege::All, Privilege::Connect, Privilege::Create]
+        }
+        (EngineKind::MySql | EngineKind::MariaDb, GrantScopeKind::Database) => &[
+            Privilege::All,
+            Privilege::Select,
+            Privilege::Insert,
+            Privilege::Update,
+            Privilege::Delete,
+            Privilege::Create,
+        ],
+        (_, GrantScopeKind::Table) => &[
+            Privilege::All,
+            Privilege::Select,
+            Privilege::Insert,
+            Privilege::Update,
+            Privilege::Delete,
+            Privilege::References,
+        ],
+        (_, GrantScopeKind::Columns) => &[
+            Privilege::Select,
+            Privilege::Insert,
+            Privilege::Update,
+            Privilege::References,
+        ],
+        _ => &[],
+    }
+}
+
+/// Checks whether GRANT/REVOKE execution is allowed for `access`.
+pub fn check_grant_access(access: AccessMode) -> Result<(), &'static str> {
+    if access == AccessMode::ReadOnly {
+        return Err("Connection is read-only; modifying user privileges is disabled.");
+    }
+    Ok(())
+}
+
+/// Builds a quoted GRANT or REVOKE statement for `role` across Database, Table, or Column scope.
+#[allow(clippy::too_many_arguments)]
+pub fn build_grant_sql(
+    engine: EngineKind,
+    action: GrantAction,
+    role: &ServerRole,
+    scope: GrantScopeKind,
+    database: &str,
+    table: Option<&str>,
+    columns_csv: &str,
+    privileges: &[Privilege],
+) -> Result<String, String> {
+    if !supports_users_roles(engine) {
+        return Err(format!("Users & Roles is not supported for {engine:?}."));
+    }
+    let valid = available_privileges(engine, scope);
+    let chosen: Vec<Privilege> = privileges
+        .iter()
+        .copied()
+        .filter(|p| valid.contains(p))
+        .collect();
+    if chosen.is_empty() {
+        return Err("Select at least one privilege.".into());
+    }
+
+    let priv_list = if chosen.contains(&Privilege::All) && scope != GrantScopeKind::Columns {
+        "ALL PRIVILEGES".to_string()
+    } else if scope == GrantScopeKind::Columns {
+        let cols: Vec<String> = columns_csv
+            .split(',')
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(|c| quote_ident(engine, c))
+            .collect();
+        if cols.is_empty() {
+            return Err("Enter one or more comma-separated column names.".into());
+        }
+        let cols_joined = cols.join(", ");
+        chosen
+            .iter()
+            .map(|p| format!("{} ({cols_joined})", p.sql_keyword()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        chosen
+            .iter()
+            .map(|p| p.sql_keyword())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let target = match (engine, scope) {
+        (EngineKind::Postgres, GrantScopeKind::Database) => {
+            if database.trim().is_empty() {
+                return Err("No active database selected.".into());
+            }
+            format!("DATABASE {}", quote_ident(engine, database.trim()))
+        }
+        (EngineKind::MySql | EngineKind::MariaDb, GrantScopeKind::Database) => {
+            if database.trim().is_empty() {
+                return Err("No active database selected.".into());
+            }
+            format!("{}.*", quote_ident(engine, database.trim()))
+        }
+        (EngineKind::Postgres, GrantScopeKind::Table | GrantScopeKind::Columns) => {
+            let tbl = table
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .ok_or_else(|| "Select a target table.".to_string())?;
+            let (schema, name) = split_object_ref(engine, tbl);
+            format!("TABLE {}", quote_qualified(engine, schema, name))
+        }
+        (EngineKind::MySql | EngineKind::MariaDb, GrantScopeKind::Table | GrantScopeKind::Columns) => {
+            let tbl = table
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .ok_or_else(|| "Select a target table.".to_string())?;
+            let (schema, name) = split_object_ref(engine, tbl);
+            let db = schema.or_else(|| (!database.trim().is_empty()).then_some(database.trim()));
+            quote_qualified(engine, db, name)
+        }
+        _ => unreachable!(),
+    };
+
+    let principal = match engine {
+        EngineKind::Postgres => quote_ident(engine, &role.name),
+        EngineKind::MySql | EngineKind::MariaDb => {
+            let host = role.host.as_deref().unwrap_or("%");
+            format!("{}@{}", quote_sql_string(&role.name), quote_sql_string(host))
+        }
+        _ => unreachable!(),
+    };
+
+    let (verb, prep) = match action {
+        GrantAction::Grant => ("GRANT", "TO"),
+        GrantAction::Revoke => ("REVOKE", "FROM"),
+    };
+    Ok(format!("{verb} {priv_list} ON {target} {prep} {principal};"))
+}
+
+fn val_text(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::Text(s) => s.clone(),
+        Value::Bool(b) => b.to_string(),
+        Value::Int(i) => i.to_string(),
+        Value::Float(f) => f.to_string(),
+        Value::Json(j) => j.to_string(),
+        Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -899,5 +1281,88 @@ mod tests {
         assert_eq!(format_bytes(1536), "1.5 KiB");
         assert_eq!(preview_sql("SELECT  *\n  FROM   users", 100), "SELECT * FROM users");
         assert_eq!(preview_sql("SELECT * FROM users", 6), "SELECT…");
+    }
+
+    #[test]
+    fn users_roles_sql_builders_and_guards() {
+        let pg_role = ServerRole {
+            name: "ana\"lyst".into(),
+            host: None,
+            can_login: true,
+            is_superuser: false,
+            can_create_db: false,
+            can_create_role: false,
+            connection_limit: Some(-1),
+        };
+        let col_grant = build_grant_sql(
+            EngineKind::Postgres,
+            GrantAction::Grant,
+            &pg_role,
+            GrantScopeKind::Columns,
+            "app",
+            Some("public.users"),
+            "email, full_name",
+            &[Privilege::Select, Privilege::Update],
+        )
+        .unwrap();
+        assert_eq!(
+            col_grant,
+            r#"GRANT SELECT ("email", "full_name"), UPDATE ("email", "full_name") ON TABLE "public"."users" TO "ana""lyst";"#
+        );
+
+        let my_role = ServerRole {
+            name: "o'brien".into(),
+            host: Some("10.0.%".into()),
+            can_login: true,
+            is_superuser: false,
+            can_create_db: false,
+            can_create_role: false,
+            connection_limit: None,
+        };
+        let my_revoke = build_grant_sql(
+            EngineKind::MySql,
+            GrantAction::Revoke,
+            &my_role,
+            GrantScopeKind::Table,
+            "shop",
+            Some("orders"),
+            "",
+            &[Privilege::Select, Privilege::Delete],
+        )
+        .unwrap();
+        assert_eq!(
+            my_revoke,
+            "REVOKE SELECT, DELETE ON `shop`.`orders` FROM 'o''brien'@'10.0.%';"
+        );
+
+        // Missing column names or empty privilege list errors cleanly.
+        assert!(
+            build_grant_sql(
+                EngineKind::Postgres,
+                GrantAction::Grant,
+                &pg_role,
+                GrantScopeKind::Columns,
+                "app",
+                Some("users"),
+                " , ",
+                &[Privilege::Select],
+            )
+            .is_err()
+        );
+        assert!(
+            build_grant_sql(
+                EngineKind::Postgres,
+                GrantAction::Grant,
+                &pg_role,
+                GrantScopeKind::Database,
+                "app",
+                None,
+                "",
+                &[],
+            )
+            .is_err()
+        );
+        assert!(check_grant_access(AccessMode::ReadOnly).is_err());
+        assert!(check_grant_access(AccessMode::AutoApprove).is_ok());
     }
 }

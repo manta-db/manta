@@ -22,11 +22,13 @@ use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
 use manta_app::grid::row_is_zebra;
 use manta_app::server_dashboard::{
-    DashboardSubTab, MaintenanceOp, MaintenanceScope, OpScopeKind, ServerMetrics, ServerSession,
-    SessionAction, available_ops, build_maintenance_sql, build_session_action_sql,
-    check_maintenance_access, check_session_action, default_sub_tab, filter_sessions,
-    format_duration, format_uptime, metrics_query, optional_status_query, parse_metrics,
-    parse_sessions, preview_sql, sessions_query, supports_sessions,
+    DashboardSubTab, GrantAction, GrantScopeKind, MaintenanceOp, MaintenanceScope, OpScopeKind,
+    Privilege, ServerMetrics, ServerRole, ServerSession, SessionAction, available_ops,
+    available_privileges, build_grant_sql, build_maintenance_sql, build_session_action_sql,
+    check_grant_access, check_maintenance_access, check_session_action, default_sub_tab,
+    filter_sessions, format_duration, format_uptime, metrics_query, optional_status_query,
+    parse_metrics, parse_role_grants, parse_roles, parse_sessions, preview_sql, role_grants_query,
+    roles_query, sessions_query, supports_sessions, supports_users_roles,
 };
 use manta_app::ui::chrome::{
     empty_state, partition_toolbar_actions, segmented_switch, sub_strip_frame, view_toolbar_frame,
@@ -101,6 +103,24 @@ pub struct ServerDashboardView {
     maint_task: Task<()>,
     tables_task: Task<()>,
 
+    // Users & Roles state.
+    roles: Loadable<Vec<ServerRole>>,
+    roles_loaded_once: bool,
+    role_search: Entity<InputState>,
+    selected_role: Option<String>,
+    role_grants: Loadable<Vec<String>>,
+    grant_action: GrantAction,
+    grant_scope: GrantScopeKind,
+    grant_table: Option<String>,
+    grant_columns_input: Entity<InputState>,
+    grant_privileges: Vec<Privilege>,
+    confirm_grant: bool,
+    grant_busy: bool,
+    grant_status: Option<(bool, String)>,
+    roles_task: Task<()>,
+    grants_task: Task<()>,
+    grant_exec_task: Task<()>,
+
     _subscriptions: Vec<Subscription>,
 }
 
@@ -132,6 +152,24 @@ impl ServerDashboardView {
                 cx.notify();
             }
         });
+        let role_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter users & roles…"));
+        let role_search_sub = cx.subscribe_in(&role_search, window, |_, _, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let grant_columns_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("col1, col2 (comma-separated)")
+        });
+        let grant_cols_sub =
+            cx.subscribe_in(&grant_columns_input, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.confirm_grant = false;
+                    cx.notify();
+                }
+            });
+        let initial_grant_table = initial_tables.first().cloned();
         let sub_tab = default_sub_tab(engine);
         let selected_op = available_ops(engine).first().copied();
         let initial_scope_table = selected_op
@@ -173,7 +211,23 @@ impl ServerDashboardView {
             maint_output: None,
             maint_task: Task::ready(()),
             tables_task: Task::ready(()),
-            _subscriptions: vec![search_sub],
+            roles: Loadable::Ready(Vec::new()),
+            roles_loaded_once: false,
+            role_search,
+            selected_role: None,
+            role_grants: Loadable::Ready(Vec::new()),
+            grant_action: GrantAction::Grant,
+            grant_scope: GrantScopeKind::Table,
+            grant_table: initial_grant_table,
+            grant_columns_input,
+            grant_privileges: vec![Privilege::Select],
+            confirm_grant: false,
+            grant_busy: false,
+            grant_status: None,
+            roles_task: Task::ready(()),
+            grants_task: Task::ready(()),
+            grant_exec_task: Task::ready(()),
+            _subscriptions: vec![search_sub, role_search_sub, grant_cols_sub],
         };
         if supports_sessions(engine) {
             view.refresh_sessions(cx);
@@ -664,6 +718,175 @@ impl ServerDashboardView {
         cx.notify();
     }
 
+    // --------------------------------------------------------- users & roles
+
+    fn refresh_roles(&mut self, cx: &mut Context<Self>) {
+        let Some(sql) = roles_query(self.engine) else {
+            return;
+        };
+        self.roles_loaded_once = true;
+        self.roles = Loadable::Loading;
+        let manager = self.manager.clone();
+        let (conn, db, engine) = (
+            self.key.connection_id.clone(),
+            self.key.database.clone(),
+            self.engine,
+        );
+        let job = self.runtime.spawn(async move {
+            let driver = manager.driver(&conn).await?;
+            let res = driver.execute_read(&db, sql, None).await?;
+            Ok::<_, LoadError>(parse_roles(engine, &res))
+        });
+        self.roles_task = cx.spawn(async move |this, cx| {
+            let res = job
+                .await
+                .unwrap_or_else(|e| Err(LoadError::Other(format!("background task failed: {e}"))));
+            this.update(cx, |view, cx| {
+                match res {
+                    Ok(list) => {
+                        let first_role = list.first().cloned();
+                        let keep_selected = view
+                            .selected_role
+                            .as_ref()
+                            .is_some_and(|k| list.iter().any(|r| r.key() == *k));
+                        view.roles = Loadable::Ready(list);
+                        if !keep_selected {
+                            if let Some(first) = first_role {
+                                view.select_role(first, cx);
+                            } else {
+                                view.selected_role = None;
+                                view.role_grants = Loadable::Ready(Vec::new());
+                            }
+                        } else if let Some(role) = view.active_role() {
+                            view.refresh_role_grants(&role, cx);
+                        }
+                    }
+                    Err(e) => view.roles = Loadable::Failed(e),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        cx.notify();
+    }
+
+    fn active_role(&self) -> Option<ServerRole> {
+        let key = self.selected_role.as_deref()?;
+        match &self.roles {
+            Loadable::Ready(list) => list.iter().find(|r| r.key() == key).cloned(),
+            _ => None,
+        }
+    }
+
+    fn select_role(&mut self, role: ServerRole, cx: &mut Context<Self>) {
+        self.selected_role = Some(role.key());
+        self.confirm_grant = false;
+        self.grant_status = None;
+        self.refresh_role_grants(&role, cx);
+        cx.notify();
+    }
+
+    fn refresh_role_grants(&mut self, role: &ServerRole, cx: &mut Context<Self>) {
+        let Some(sql) = role_grants_query(self.engine, role) else {
+            self.role_grants = Loadable::Ready(Vec::new());
+            return;
+        };
+        self.role_grants = Loadable::Loading;
+        let manager = self.manager.clone();
+        let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
+        let job = self.runtime.spawn(async move {
+            let driver = manager.driver(&conn).await?;
+            let res = driver.execute_read(&db, &sql, None).await?;
+            Ok::<_, LoadError>(parse_role_grants(&res))
+        });
+        self.grants_task = cx.spawn(async move |this, cx| {
+            let res = job
+                .await
+                .unwrap_or_else(|e| Err(LoadError::Other(format!("background task failed: {e}"))));
+            this.update(cx, |view, cx| {
+                view.role_grants = match res {
+                    Ok(lines) => Loadable::Ready(lines),
+                    Err(e) => Loadable::Failed(e),
+                };
+                cx.notify();
+            })
+            .ok();
+        });
+    }
+
+    fn current_grant_sql(&self, cx: &App) -> Result<String, String> {
+        let role = self
+            .active_role()
+            .ok_or_else(|| "Select a user or role first.".to_string())?;
+        let table = self
+            .grant_table
+            .as_deref()
+            .or_else(|| self.tables.first().map(String::as_str));
+        let cols = self.grant_columns_input.read(cx).value();
+        build_grant_sql(
+            self.engine,
+            self.grant_action,
+            &role,
+            self.grant_scope,
+            &self.key.database,
+            table,
+            &cols,
+            &self.grant_privileges,
+        )
+    }
+
+    fn run_grant_sql(&mut self, cx: &mut Context<Self>) {
+        if self.grant_busy {
+            return;
+        }
+        if let Err(msg) = check_grant_access(self.access_mode) {
+            self.grant_status = Some((false, msg.into()));
+            self.confirm_grant = false;
+            cx.notify();
+            return;
+        }
+        let sql = match self.current_grant_sql(cx) {
+            Ok(s) => s,
+            Err(e) => {
+                self.grant_status = Some((false, e));
+                self.confirm_grant = false;
+                cx.notify();
+                return;
+            }
+        };
+        self.confirm_grant = false;
+        self.grant_busy = true;
+        self.grant_status = None;
+        let manager = self.manager.clone();
+        let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
+        let sql_run = sql.clone();
+        let job = self.runtime.spawn(async move {
+            let driver = manager.driver(&conn).await?;
+            driver.execute_write(&db, &sql_run).await?;
+            Ok::<_, LoadError>(())
+        });
+        self.grant_exec_task = cx.spawn(async move |this, cx| {
+            let res = job
+                .await
+                .unwrap_or_else(|e| Err(LoadError::Other(format!("background task failed: {e}"))));
+            this.update(cx, |view, cx| {
+                view.grant_busy = false;
+                match res {
+                    Ok(()) => {
+                        view.grant_status = Some((true, format!("Executed: {sql}")));
+                        if let Some(role) = view.active_role() {
+                            view.refresh_role_grants(&role, cx);
+                        }
+                    }
+                    Err(e) => view.grant_status = Some((false, e.to_string())),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        cx.notify();
+    }
+
     // ---------------------------------------------------------------- rendering
 
     fn render_header(&self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -680,6 +903,9 @@ impl ServerDashboardView {
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     if this.sub_tab != tab {
                         this.sub_tab = tab;
+                        if tab == DashboardSubTab::UsersRoles && !this.roles_loaded_once {
+                            this.refresh_roles(cx);
+                        }
                         cx.emit(ServerDashboardEvent::InspectorChanged);
                         cx.notify();
                     }
@@ -694,6 +920,13 @@ impl ServerDashboardView {
             "Maintenance",
             DashboardSubTab::Maintenance,
         ));
+        if supports_users_roles(self.engine) {
+            switch_items.push(seg(
+                "sd-tab-users",
+                "Users & Roles",
+                DashboardSubTab::UsersRoles,
+            ));
+        }
 
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum SessionControl {
@@ -851,6 +1084,34 @@ impl ServerDashboardView {
                         })),
                 )
                 .when(!overflow_indices.is_empty(), |d| d.child(more_menu))
+            })
+            .when(sub_tab == DashboardSubTab::UsersRoles, |d| {
+                let loading_roles = matches!(self.roles, Loadable::Loading);
+                d.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(120.))
+                        .max_w(px(260.))
+                        .child(Input::new(&self.role_search).xsmall()),
+                )
+                .child(div().flex_1().min_w_0())
+                .when(is_read_only, |d| {
+                    d.child(pill(
+                        "Read-only",
+                        None,
+                        p.warning,
+                        with_alpha(p.warning, 0.14),
+                    ))
+                })
+                .child(
+                    icon_button("sd-roles-refresh", IconName::RefreshCw, "Refresh roles")
+                        .xsmall()
+                        .flex_none()
+                        .loading(loading_roles)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.refresh_roles(cx);
+                        })),
+                )
             })
             .when(sub_tab == DashboardSubTab::Maintenance, |d| {
                 d.child(
@@ -1534,6 +1795,418 @@ impl ServerDashboardView {
 
         content.into_any_element()
     }
+
+    fn render_users_roles(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let mono = mono_font(cx);
+        let query = self.role_search.read(cx).value().trim().to_lowercase();
+        let left: AnyElement = match &self.roles {
+            Loadable::Loading => empty_state(p, "Loading users & roles…").into_any_element(),
+            Loadable::Failed(err) => error_state(
+                format!("Could not load users & roles: {err}"),
+                "sd-retry-roles",
+                cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_roles(cx)),
+                cx,
+            )
+            .into_any_element(),
+            Loadable::Ready(list) => {
+                let filtered: Vec<&ServerRole> = list
+                    .iter()
+                    .filter(|r| {
+                        query.is_empty() || r.display_label().to_lowercase().contains(&query)
+                    })
+                    .collect();
+                if filtered.is_empty() {
+                    empty_state(p, "No matching users or roles").into_any_element()
+                } else {
+                    div()
+                        .id("sd-roles-list")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p_2()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(filtered.into_iter().enumerate().map(|(i, role)| {
+                            let selected = self.selected_role.as_deref() == Some(&role.key());
+                            let r_clone = role.clone();
+                            div()
+                                .id(("sd-role-row", i))
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .when(selected, |d| {
+                                    d.bg(rgb(p.selected))
+                                        .border_l_2()
+                                        .border_color(rgb(p.accent))
+                                })
+                                .when(!selected, |d| d.hover(|s| s.bg(rgb(p.hover))))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.select_role(r_clone.clone(), cx);
+                                }))
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(mono.clone())
+                                        .text_xs()
+                                        .child(role.display_label()),
+                                )
+                                .when(role.is_superuser, |d| {
+                                    d.child(pill(
+                                        "SUPER",
+                                        None,
+                                        p.danger,
+                                        with_alpha(p.danger, 0.14),
+                                    ))
+                                })
+                                .when(!role.can_login, |d| {
+                                    d.child(pill(
+                                        "ROLE",
+                                        None,
+                                        p.muted,
+                                        with_alpha(p.muted, 0.14),
+                                    ))
+                                })
+                        }))
+                        .into_any_element()
+                }
+            }
+        };
+
+        let Some(role) = self.active_role() else {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .child(
+                    div()
+                        .w(relative(0.35))
+                        .min_w(px(220.))
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .border_r_1()
+                        .border_color(rgb(p.border))
+                        .child(left),
+                )
+                .child(empty_state(p, "Select a user or role to inspect and manage grants"))
+                .into_any_element();
+        };
+
+        let grants_box: AnyElement = match &self.role_grants {
+            Loadable::Loading => div()
+                .text_xs()
+                .text_color(rgb(p.muted))
+                .child("Loading grants…")
+                .into_any_element(),
+            Loadable::Failed(e) => div()
+                .text_xs()
+                .text_color(rgb(p.danger))
+                .child(e.to_string())
+                .into_any_element(),
+            Loadable::Ready(lines) if lines.is_empty() => div()
+                .text_xs()
+                .text_color(rgb(p.muted))
+                .child("No explicit grants returned for this role.")
+                .into_any_element(),
+            Loadable::Ready(lines) => div()
+                .id("sd-role-grants")
+                .max_h(px(140.))
+                .overflow_y_scroll()
+                .p_2()
+                .rounded(px(6.))
+                .bg(rgb(p.panel))
+                .border_1()
+                .border_color(rgb(p.border))
+                .font_family(mono.clone())
+                .text_size(px(11.))
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .children(lines.iter().map(|line| div().child(line.clone())))
+                .into_any_element(),
+        };
+
+        let avail = available_privileges(self.engine, self.grant_scope);
+        let active_table = self
+            .grant_table
+            .clone()
+            .or_else(|| self.tables.first().cloned())
+            .unwrap_or_else(|| "Select table…".into());
+        let weak = cx.entity().downgrade();
+        let tables_for_menu = self.tables.clone();
+        let table_picker = ghost_button("sd-grant-table", active_table, Some(IconName::ChevronDown))
+            .xsmall()
+            .dropdown_menu(move |mut m, _, _| {
+                for tbl in &tables_for_menu {
+                    let w = weak.clone();
+                    let pick = tbl.clone();
+                    m = m.item(PopupMenuItem::new(tbl.clone()).on_click(move |_, _, cx| {
+                        w.update(cx, |this, cx| {
+                            this.grant_table = Some(pick.clone());
+                            this.confirm_grant = false;
+                            cx.notify();
+                        })
+                        .ok();
+                    }));
+                }
+                m
+            });
+
+        let sql_res = self.current_grant_sql(cx);
+        let access_err = check_grant_access(self.access_mode).err();
+        let can_run = sql_res.is_ok() && access_err.is_none() && !self.grant_busy;
+
+        let right = div()
+            .id("sd-roles-detail")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scroll()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(role.display_label()),
+                    )
+                    .when(role.can_create_db, |d| {
+                        d.child(pill("CREATEDB", None, p.accent, with_alpha(p.accent, 0.14)))
+                    })
+                    .when(role.can_create_role, |d| {
+                        d.child(pill("CREATEROLE", None, p.accent, with_alpha(p.accent, 0.14)))
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.muted))
+                            .child("CURRENT GRANTS"),
+                    )
+                    .child(grants_box),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(8.))
+                    .bg(rgb(p.sidebar2))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.muted))
+                            .child("PREPARE GRANT / REVOKE"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(segmented_switch(
+                                p,
+                                [
+                                    Button::new("sd-grant-act-grant")
+                                        .label("GRANT")
+                                        .xsmall()
+                                        .ghost()
+                                        .selected(self.grant_action == GrantAction::Grant)
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.grant_action = GrantAction::Grant;
+                                            this.confirm_grant = false;
+                                            cx.notify();
+                                        })),
+                                    Button::new("sd-grant-act-revoke")
+                                        .label("REVOKE")
+                                        .xsmall()
+                                        .ghost()
+                                        .selected(self.grant_action == GrantAction::Revoke)
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.grant_action = GrantAction::Revoke;
+                                            this.confirm_grant = false;
+                                            cx.notify();
+                                        })),
+                                ],
+                            ))
+                            .child(segmented_switch(
+                                p,
+                                GrantScopeKind::ALL.into_iter().enumerate().map(|(i, sc)| {
+                                    Button::new(("sd-grant-scope", i))
+                                        .label(sc.label())
+                                        .xsmall()
+                                        .ghost()
+                                        .selected(self.grant_scope == sc)
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            this.grant_scope = sc;
+                                            this.confirm_grant = false;
+                                            cx.notify();
+                                        }))
+                                }),
+                            ))
+                            .when(self.grant_scope != GrantScopeKind::Database, |d| {
+                                d.child(table_picker)
+                            }),
+                    )
+                    .when(self.grant_scope == GrantScopeKind::Columns, |d| {
+                        d.child(
+                            div()
+                                .max_w(px(360.))
+                                .child(Input::new(&self.grant_columns_input).xsmall()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .children(avail.iter().enumerate().map(|(i, &pr)| {
+                                let on = self.grant_privileges.contains(&pr);
+                                Button::new(("sd-priv", i))
+                                    .label(pr.label())
+                                    .xsmall()
+                                    .ghost()
+                                    .selected(on)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        if let Some(pos) =
+                                            this.grant_privileges.iter().position(|x| *x == pr)
+                                        {
+                                            this.grant_privileges.remove(pos);
+                                        } else {
+                                            this.grant_privileges.push(pr);
+                                        }
+                                        this.confirm_grant = false;
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .child(match &sql_res {
+                        Ok(sql) => div()
+                            .p_2()
+                            .rounded(px(6.))
+                            .bg(rgb(p.panel))
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .child(highlighted_sql(sql.clone(), cx))
+                            .into_any_element(),
+                        Err(err) => div()
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .child(err.clone())
+                            .into_any_element(),
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when_some(sql_res.as_ref().ok().cloned(), |d, sql| {
+                                d.child(
+                                    ghost_button(
+                                        "sd-grant-open-query",
+                                        "Open in Query",
+                                        Some(IconName::SquareCode),
+                                    )
+                                    .xsmall()
+                                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                        cx.emit(ServerDashboardEvent::OpenInQuery(sql.clone()));
+                                    })),
+                                )
+                            })
+                            .child(div().flex_1())
+                            .when_some(access_err, |d, msg| {
+                                d.child(div().text_xs().text_color(rgb(p.warning)).child(msg))
+                            })
+                            .when(!self.confirm_grant, |d| {
+                                d.child(
+                                    primary_button(
+                                        "sd-grant-run",
+                                        self.grant_action.label(),
+                                        None,
+                                    )
+                                    .xsmall()
+                                    .disabled(!can_run)
+                                    .loading(self.grant_busy)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.confirm_grant = true;
+                                        cx.notify();
+                                    })),
+                                )
+                            })
+                            .when(self.confirm_grant, |d| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(p.warning))
+                                        .child("Confirm privilege change?"),
+                                )
+                                .child(
+                                    danger_button("sd-grant-confirm-yes", "Execute", None)
+                                        .xsmall()
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.run_grant_sql(cx);
+                                        })),
+                                )
+                                .child(
+                                    ghost_button("sd-grant-confirm-no", "Cancel", None)
+                                        .xsmall()
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.confirm_grant = false;
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+                    .when_some(self.grant_status.as_ref(), |d, (ok, msg)| {
+                        let color = if *ok { p.success } else { p.danger };
+                        d.child(div().text_xs().text_color(rgb(color)).child(msg.clone()))
+                    }),
+            );
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .child(
+                div()
+                    .w(relative(0.35))
+                    .min_w(px(220.))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .border_r_1()
+                    .border_color(rgb(p.border))
+                    .child(left),
+            )
+            .child(right)
+            .into_any_element()
+    }
 }
 
 impl Render for ServerDashboardView {
@@ -1550,6 +2223,7 @@ impl Render for ServerDashboardView {
             .child(match self.sub_tab {
                 DashboardSubTab::Sessions => self.render_sessions(p, cx).into_any_element(),
                 DashboardSubTab::Maintenance => self.render_maintenance(p, cx),
+                DashboardSubTab::UsersRoles => self.render_users_roles(p, cx),
             })
     }
 }
