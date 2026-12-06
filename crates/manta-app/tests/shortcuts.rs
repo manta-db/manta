@@ -358,6 +358,16 @@ fn explorer_and_right_dock_chords_preserve_terminal_gating() {
     assert!(is_chord(right_dock, "ctrl-shift-b"));
     assert_eq!(right_dock.predicate().unwrap().to_string(), WORKSPACE);
 
+    // Legacy dual-sidebar chords must not leave duplicate bindings on ctrl-b / ctrl-shift-b.
+    assert_eq!(bindings.iter().filter(|b| is_chord(b, "ctrl-b")).count(), 1);
+    assert_eq!(
+        bindings
+            .iter()
+            .filter(|b| is_chord(b, "ctrl-shift-b"))
+            .count(),
+        1
+    );
+
     // OpenConnectionHub and ToggleCompactDensity are palette/UI actions with no bound chord.
     assert!(
         bindings

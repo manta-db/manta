@@ -1797,6 +1797,7 @@ impl ResultGrid {
         let weak_copy = cx.entity().downgrade();
         let in_col_inline = in_col.clone();
         let copy_menu = ghost_button("result-copy-menu", "Copy", Some(IconName::Copy))
+            .dropdown_caret(true)
             .flex_none()
             .disabled(!has_rows)
             .tooltip("Copy cell or row")
@@ -2068,6 +2069,11 @@ impl Render for ResultGrid {
                     .flex()
                     .flex_col()
                     .bg(rgb(p.panel))
+                    .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+                        if !this.on_grid_escape(window, cx) {
+                            cx.propagate();
+                        }
+                    }))
                     .child(toolbar)
                     .child(
                         div()

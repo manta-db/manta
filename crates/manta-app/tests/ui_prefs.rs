@@ -25,13 +25,13 @@ fn prefs_fallbacks() {
     );
     let got = UiPrefs::load(&p);
     assert_eq!(got.theme, ThemePref::System);
-    assert!(got.connections_collapsed);
-    assert!(!got.worktree_collapsed);
+    assert!(got.explorer_collapsed);
+    assert!(!got.right_dock_open);
 
     let want = UiPrefs {
         theme: ThemePref::Light,
-        connections_collapsed: true,
-        worktree_collapsed: false,
+        explorer_collapsed: true,
+        right_dock_open: false,
         ..UiPrefs::default()
     };
     let p = d.path().join("sub").join("rt.json");
@@ -61,17 +61,17 @@ fn prefs_toggle_round_trip() {
         theme: ThemePref::Dark,
         ..UiPrefs::default()
     };
-    prefs.toggle_connections();
-    prefs.toggle_worktree();
-    assert!(prefs.connections_collapsed && prefs.worktree_collapsed);
+    prefs.toggle_explorer();
+    prefs.toggle_right_dock();
+    assert!(prefs.explorer_collapsed && prefs.right_dock_open);
     prefs.save(&p).unwrap();
     assert_eq!(UiPrefs::load(&p), prefs);
 
-    prefs.toggle_connections();
+    prefs.toggle_explorer();
     prefs.save(&p).unwrap();
     let back = UiPrefs::load(&p);
-    assert!(!back.connections_collapsed);
-    assert!(back.worktree_collapsed);
+    assert!(!back.explorer_collapsed);
+    assert!(back.right_dock_open);
     assert_eq!(back.theme, ThemePref::Dark);
 }
 
@@ -82,14 +82,14 @@ fn prefs_writer_keeps_every_field_and_writes_the_latest() {
     let writer = PrefsWriter::new(UiPrefs::default());
     // A column toggle and a theme switch update different fields of the same state, so
     // neither save can overwrite the other with a stale value.
-    writer.update(|prefs| prefs.connections_collapsed = true);
+    writer.update(|prefs| prefs.explorer_collapsed = true);
     writer.update(|prefs| prefs.theme = ThemePref::Light);
-    writer.update(|prefs| prefs.worktree_collapsed = true);
+    writer.update(|prefs| prefs.right_dock_open = true);
     writer.flush(&p);
     let want = UiPrefs {
         theme: ThemePref::Light,
-        connections_collapsed: true,
-        worktree_collapsed: true,
+        explorer_collapsed: true,
+        right_dock_open: true,
         ..UiPrefs::default()
     };
     assert_eq!(UiPrefs::load(&p), want);
@@ -106,7 +106,7 @@ fn prefs_writer_update_does_not_wait_for_a_running_save() {
     use std::time::Duration;
 
     let writer = PrefsWriter::new(UiPrefs::default());
-    writer.update(|prefs| prefs.connections_collapsed = true);
+    writer.update(|prefs| prefs.explorer_collapsed = true);
     let (started_tx, started_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let saving = {
@@ -128,7 +128,7 @@ fn prefs_writer_update_does_not_wait_for_a_running_save() {
     {
         let writer = writer.clone();
         std::thread::spawn(move || {
-            writer.update(|prefs| prefs.worktree_collapsed = true);
+            writer.update(|prefs| prefs.right_dock_open = true);
             done_tx.send(()).unwrap();
         });
     }
@@ -138,13 +138,13 @@ fn prefs_writer_update_does_not_wait_for_a_running_save() {
     );
     release_tx.send(()).unwrap();
     let first = saving.join().unwrap().expect("first save ran");
-    assert!(first.connections_collapsed && !first.worktree_collapsed);
+    assert!(first.explorer_collapsed && !first.right_dock_open);
 
     // The change made during the save is written by the next flush.
     let mut second = None;
     writer.flush_with(|prefs| second = Some(prefs.clone()));
     let second = second.expect("second save ran");
-    assert!(second.connections_collapsed && second.worktree_collapsed);
+    assert!(second.explorer_collapsed && second.right_dock_open);
 }
 
 #[test]

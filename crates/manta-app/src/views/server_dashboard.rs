@@ -6,12 +6,15 @@
 //!   commands with database/table scope, live SQL preview, Read-Only safety gates, Open in Query,
 //!   and inline output display.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -25,7 +28,9 @@ use manta_app::server_dashboard::{
     format_duration, format_uptime, metrics_query, optional_status_query, parse_metrics,
     parse_sessions, preview_sql, sessions_query, supports_sessions,
 };
-use manta_app::ui::chrome::{empty_state, segmented_switch, sub_strip_frame, view_toolbar_frame};
+use manta_app::ui::chrome::{
+    empty_state, partition_toolbar_actions, segmented_switch, sub_strip_frame, view_toolbar_frame,
+};
 use manta_app::ui::components::{
     COUNT_CHIP_ALPHA, composite, danger_button, error_state, ghost_button, icon_button, pill,
     primary_button,
@@ -38,7 +43,7 @@ use manta_drivers::manager::ConnectionManager;
 use tokio::runtime::Handle;
 
 use crate::Services;
-use crate::views::data_grid::MONO_SIZE;
+use crate::views::data_grid::{MONO_SIZE, width_probe};
 use crate::views::schema_inspector::highlighted_sql;
 
 const AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
@@ -71,6 +76,7 @@ pub struct ServerDashboardView {
     focus: FocusHandle,
     sub_tab: DashboardSubTab,
     inspector_open: bool,
+    toolbar_width: Rc<Cell<Pixels>>,
 
     // Sessions & metrics state.
     sessions: Loadable<(Vec<ServerSession>, ServerMetrics)>,
@@ -143,6 +149,7 @@ impl ServerDashboardView {
             focus: cx.focus_handle(),
             sub_tab,
             inspector_open: false,
+            toolbar_width: Rc::default(),
             sessions: if supports_sessions(engine) {
                 Loadable::Loading
             } else {
@@ -659,7 +666,7 @@ impl ServerDashboardView {
 
     // ---------------------------------------------------------------- rendering
 
-    fn render_header(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+    fn render_header(&self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> Div {
         let has_sessions = supports_sessions(self.engine);
         let sub_tab = self.sub_tab;
         let is_loading = matches!(self.sessions, Loadable::Loading);
@@ -688,40 +695,136 @@ impl ServerDashboardView {
             DashboardSubTab::Maintenance,
         ));
 
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum SessionControl {
+            ReadOnly,
+            ActiveOnly,
+            AutoRefresh,
+            Refresh,
+            Inspector,
+        }
+
+        let measured = f32::from(self.toolbar_width.get());
+        let toolbar_px = if measured > 0.0 {
+            measured
+        } else {
+            (f32::from(window.viewport_size().width) - 260.0).max(320.0)
+        };
+        let available_right = (toolbar_px - 276.0).max(0.0);
+        let is_read_only = self.access_mode == AccessMode::ReadOnly;
+        let mut controls = Vec::with_capacity(5);
+        if is_read_only {
+            controls.push((SessionControl::ReadOnly, (76.0, false)));
+        }
+        controls.push((SessionControl::ActiveOnly, (104.0, false)));
+        controls.push((SessionControl::AutoRefresh, (88.0, false)));
+        controls.push((SessionControl::Refresh, (28.0, true)));
+        controls.push((SessionControl::Inspector, (28.0, true)));
+        let right_spec: Vec<(f32, bool)> = controls.iter().map(|(_, s)| *s).collect();
+        let (inline_indices, overflow_indices) =
+            partition_toolbar_actions(available_right, &right_spec, 8.0, 28.0);
+        let is_inline = |kind: SessionControl| {
+            inline_indices
+                .iter()
+                .any(|&idx| controls[idx].0 == kind)
+        };
+        let is_overflow = |kind: SessionControl| {
+            overflow_indices
+                .iter()
+                .any(|&idx| controls[idx].0 == kind)
+        };
+        let overflow_active_only = is_overflow(SessionControl::ActiveOnly);
+        let overflow_auto_refresh = is_overflow(SessionControl::AutoRefresh);
+        let overflow_read_only = is_overflow(SessionControl::ReadOnly);
+
+        let active_only = self.active_only;
+        let auto_refresh = self.auto_refresh;
+        let weak_more = cx.entity().downgrade();
+        let more_menu = icon_button("sd-more-actions", IconName::Ellipsis, "More actions")
+            .xsmall()
+            .flex_none()
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                let mut added_toggle = false;
+                if overflow_active_only {
+                    let w = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Active only")
+                            .checked(active_only)
+                            .on_click(move |_, _, cx| {
+                                w.update(cx, |this, cx| {
+                                    this.active_only = !this.active_only;
+                                    cx.notify();
+                                })
+                                .ok();
+                            }),
+                    );
+                    added_toggle = true;
+                }
+                if overflow_auto_refresh {
+                    let w = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Auto-refresh (5s)")
+                            .checked(auto_refresh)
+                            .on_click(move |_, _, cx| {
+                                w.update(cx, |this, cx| {
+                                    this.set_auto_refresh(!this.auto_refresh, cx);
+                                })
+                                .ok();
+                            }),
+                    );
+                    added_toggle = true;
+                }
+                if overflow_read_only {
+                    if added_toggle {
+                        menu = menu.separator();
+                    }
+                    menu = menu.item(PopupMenuItem::new("Read-only connection").disabled(true));
+                }
+                menu
+            });
+
+        let toolbar_probe = width_probe(self.toolbar_width.clone(), cx.entity().downgrade());
+
         view_toolbar_frame(p)
+            .relative()
             .w_full()
             .min_w_0()
             .overflow_hidden()
+            .child(toolbar_probe)
             .child(segmented_switch(p, switch_items))
             .when(sub_tab == DashboardSubTab::Sessions, |d| {
                 d.child(
                     div()
                         .flex_1()
-                        .min_w(px(120.))
+                        .min_w(px(80.))
                         .max_w(px(300.))
                         .child(Input::new(&self.search_input).xsmall()),
                 )
-                .child(
-                    Switch::new("sd-active-only")
-                        .small()
-                        .checked(self.active_only)
-                        .label("Active only")
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            this.active_only = *checked;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Switch::new("sd-auto-refresh")
-                        .small()
-                        .checked(self.auto_refresh)
-                        .label("Auto 5s")
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            this.set_auto_refresh(*checked, cx);
-                        })),
-                )
+                .when(is_inline(SessionControl::ActiveOnly), |d| {
+                    d.child(
+                        Switch::new("sd-active-only")
+                            .small()
+                            .checked(self.active_only)
+                            .label("Active only")
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.active_only = *checked;
+                                cx.notify();
+                            })),
+                    )
+                })
+                .when(is_inline(SessionControl::AutoRefresh), |d| {
+                    d.child(
+                        Switch::new("sd-auto-refresh")
+                            .small()
+                            .checked(self.auto_refresh)
+                            .label("Auto 5s")
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.set_auto_refresh(*checked, cx);
+                            })),
+                    )
+                })
                 .child(div().flex_1().min_w_0())
-                .when(self.access_mode == AccessMode::ReadOnly, |d| {
+                .when(is_inline(SessionControl::ReadOnly), |d| {
                     d.child(pill(
                         "Read-only",
                         None,
@@ -747,6 +850,7 @@ impl ServerDashboardView {
                             cx.emit(ServerDashboardEvent::ToggleInspector);
                         })),
                 )
+                .when(!overflow_indices.is_empty(), |d| d.child(more_menu))
             })
             .when(sub_tab == DashboardSubTab::Maintenance, |d| {
                 d.child(
@@ -1433,7 +1537,7 @@ impl ServerDashboardView {
 }
 
 impl Render for ServerDashboardView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         div()
             .track_focus(&self.focus)
@@ -1442,7 +1546,7 @@ impl Render for ServerDashboardView {
             .flex_col()
             .bg(rgb(p.bg))
             .text_color(rgb(p.text))
-            .child(self.render_header(p, cx))
+            .child(self.render_header(p, window, cx))
             .child(match self.sub_tab {
                 DashboardSubTab::Sessions => self.render_sessions(p, cx).into_any_element(),
                 DashboardSubTab::Maintenance => self.render_maintenance(p, cx),

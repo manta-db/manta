@@ -942,6 +942,11 @@ impl CompareSyncView {
         self.session.confirm_open
     }
 
+    /// Reclaims focus onto the Apply-Sync confirmation modal's Cancel button.
+    pub fn focus_confirm_overlay(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_cancel_focus.focus(window, cx);
+    }
+
     fn set_confirm_open(&mut self, open: bool, cx: &mut Context<Self>) {
         if self.session.confirm_open != open {
             self.session.confirm_open = open;
@@ -3755,6 +3760,7 @@ impl CompareSyncView {
                 size,
                 window.viewport_size(),
                 policy,
+                allow_esc,
                 move |window, cx| {
                     if allow_esc {
                         weak_close

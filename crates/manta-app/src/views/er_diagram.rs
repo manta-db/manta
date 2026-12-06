@@ -13,7 +13,7 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _, Theme};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -35,7 +35,7 @@ use manta_app::er::store::{ErLayoutHandle, ErLayoutPrefs, er_layout_key};
 use manta_app::er::{FOOTER_H, HEADER_H, ROW_H};
 use manta_app::explain::layout::{WheelDelta, is_click, wheel_zoom_steps};
 use manta_app::grid::object_ref;
-use manta_app::ui::chrome::{segmented_switch, view_toolbar_frame};
+use manta_app::ui::chrome::{partition_toolbar_actions, segmented_switch, view_toolbar_frame};
 use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, composite, ghost_button, icon_button, primary_button,
 };
@@ -48,6 +48,7 @@ use manta_core::connection::EngineKind;
 use manta_core::driver::{IndexInfo, ObjectSchema};
 use tokio::task::AbortHandle;
 
+use crate::views::data_grid::width_probe;
 use crate::views::er_diagram::helpers::*;
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -177,6 +178,7 @@ pub struct ErDiagramView {
 
     focus: FocusHandle,
     inspector_open: bool,
+    toolbar_width: Rc<Cell<Pixels>>,
     toast: Option<ErToast>,
     toast_gen: u64,
     toast_timer: Option<Task<()>>,
@@ -268,6 +270,7 @@ impl ErDiagramView {
             search_cursor: 0,
             focus: cx.focus_handle(),
             inspector_open: false,
+            toolbar_width: Rc::default(),
             toast: None,
             toast_gen: 0,
             toast_timer: None,
@@ -639,7 +642,11 @@ impl ErDiagramView {
         self.persisted_show_isolated = self.show_isolated;
         let show = self.persisted_show_isolated;
         self.persist_prefs(|p| p.show_isolated = show);
+        let had_selection = self.selected.is_some();
         self.rebuild_layout(cx);
+        if had_selection && self.selected.is_none() {
+            cx.emit(ErDiagramEvent::InspectorChanged);
+        }
         cx.notify();
     }
 
@@ -1128,7 +1135,7 @@ impl ErDiagramView {
             .into_any_element()
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
+    fn render_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let mono = mono_font(cx);
         let isolated_count = self.graph.tables.iter().filter(|t| t.isolated).count();
@@ -1138,6 +1145,56 @@ impl ErDiagramView {
             self.focus_anchor.is_some() || matches!(self.selected, Some(ErSelection::Table(_)));
         let focus_active = self.focus_anchor.is_some();
         let (focus_fg, focus_bg, focus_border) = focus_pill_colors(p);
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ErToolbarControl {
+            DetailLevel,
+            Export,
+            AutoLayout,
+            Focus,
+            Isolated,
+            ClusterColors,
+            Refresh,
+            Inspector,
+        }
+
+        let measured = f32::from(self.toolbar_width.get());
+        let toolbar_px = if measured > 0.0 {
+            measured
+        } else {
+            (f32::from(window.viewport_size().width) - 260.0).max(320.0)
+        };
+        let available_right = (toolbar_px - 264.0).max(0.0);
+        let mut controls = Vec::with_capacity(8);
+        controls.push((ErToolbarControl::DetailLevel, (112.0, false)));
+        controls.push((ErToolbarControl::Export, (86.0, false)));
+        controls.push((ErToolbarControl::AutoLayout, (100.0, false)));
+        controls.push((ErToolbarControl::Focus, (66.0, false)));
+        if isolated_count > 0 {
+            controls.push((ErToolbarControl::Isolated, (96.0, false)));
+        }
+        controls.push((ErToolbarControl::ClusterColors, (28.0, false)));
+        controls.push((ErToolbarControl::Refresh, (28.0, true)));
+        controls.push((ErToolbarControl::Inspector, (28.0, true)));
+        let right_spec: Vec<(f32, bool)> = controls.iter().map(|(_, s)| *s).collect();
+        let (inline_indices, overflow_indices) =
+            partition_toolbar_actions(available_right, &right_spec, 4.0, 28.0);
+        let is_inline = |kind: ErToolbarControl| {
+            inline_indices
+                .iter()
+                .any(|&idx| controls[idx].0 == kind)
+        };
+        let is_overflow = |kind: ErToolbarControl| {
+            overflow_indices
+                .iter()
+                .any(|&idx| controls[idx].0 == kind)
+        };
+        let overflow_detail = is_overflow(ErToolbarControl::DetailLevel);
+        let overflow_focus = is_overflow(ErToolbarControl::Focus);
+        let overflow_isolated = is_overflow(ErToolbarControl::Isolated);
+        let overflow_cluster = is_overflow(ErToolbarControl::ClusterColors);
+        let overflow_auto_layout = is_overflow(ErToolbarControl::AutoLayout);
+        let overflow_export = is_overflow(ErToolbarControl::Export);
 
         let search_suffix = has_search.then(|| {
             let count_text = if self.search_matches.is_empty() {
@@ -1189,48 +1246,148 @@ impl ErDiagramView {
             )
         };
 
+        let cards_empty = self.layout.cards.is_empty();
+        let detail_level = self.detail_level;
+        let show_isolated = self.show_isolated;
+        let cluster_colors = self.cluster_colors;
+
         let weak_export = cx.entity().downgrade();
         let export_menu = ghost_button("er-export-menu", "Export ▾", Some(IconName::Download))
             .xsmall()
             .flex_none()
-            .disabled(self.layout.cards.is_empty())
+            .disabled(cards_empty)
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                let w_png = weak_export.clone();
-                let w_svg = weak_export.clone();
-                let w_mmd = weak_export.clone();
-                menu.item(
-                    PopupMenuItem::new("Export PNG (2×)…").on_click(move |_, window, cx| {
-                        w_png
-                            .update(cx, |this, cx| {
-                                this.start_export(ExportFormatKind::Png, window, cx)
-                            })
-                            .ok();
-                    }),
-                )
-                .item(
-                    PopupMenuItem::new("Export SVG…").on_click(move |_, window, cx| {
-                        w_svg
-                            .update(cx, |this, cx| {
-                                this.start_export(ExportFormatKind::Svg, window, cx)
-                            })
-                            .ok();
-                    }),
-                )
-                .separator()
-                .item(
-                    PopupMenuItem::new("Copy Mermaid").on_click(move |_, _, cx| {
-                        w_mmd.update(cx, |this, cx| this.copy_mermaid(cx)).ok();
-                    }),
-                )
+                build_er_export_menu(menu, &weak_export)
             });
 
+        let weak_more = cx.entity().downgrade();
+        let more_menu = icon_button("er-more-actions", IconName::Ellipsis, "More actions")
+            .xsmall()
+            .flex_none()
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, window, cx| {
+                let mut added_group = false;
+                if overflow_detail {
+                    let w_all = weak_more.clone();
+                    let w_keys = weak_more.clone();
+                    menu = menu
+                        .item(
+                            PopupMenuItem::new("Detail: All columns")
+                                .checked(detail_level == DetailLevel::AllColumns)
+                                .on_click(move |_, _, cx| {
+                                    w_all
+                                        .update(cx, |this, cx| {
+                                            this.set_detail_level(DetailLevel::AllColumns, cx)
+                                        })
+                                        .ok();
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Detail: Keys only")
+                                .checked(detail_level == DetailLevel::KeysOnly)
+                                .on_click(move |_, _, cx| {
+                                    w_keys
+                                        .update(cx, |this, cx| {
+                                            this.set_detail_level(DetailLevel::KeysOnly, cx)
+                                        })
+                                        .ok();
+                                }),
+                        );
+                    added_group = true;
+                }
+                let has_view_toggles = overflow_focus || overflow_isolated || overflow_cluster;
+                if added_group && has_view_toggles {
+                    menu = menu.separator();
+                }
+                if overflow_focus {
+                    let w_focus = weak_more.clone();
+                    let focus_label = if focus_active {
+                        "Exit Focus Mode"
+                    } else {
+                        "Focus Neighborhood"
+                    };
+                    menu = menu.item(
+                        PopupMenuItem::new(focus_label)
+                            .icon(IconName::Focus)
+                            .checked(focus_active)
+                            .disabled(!can_focus)
+                            .on_click(move |_, _, cx| {
+                                w_focus
+                                    .update(cx, |this, cx| this.toggle_toolbar_focus(cx))
+                                    .ok();
+                            }),
+                    );
+                    added_group = true;
+                }
+                if overflow_isolated {
+                    let w_iso = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("Show Isolated ({isolated_count})"))
+                            .checked(show_isolated)
+                            .on_click(move |_, _, cx| {
+                                w_iso.update(cx, |this, cx| this.toggle_isolated(cx)).ok();
+                            }),
+                    );
+                    added_group = true;
+                }
+                if overflow_cluster {
+                    let w_cluster = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Cluster Tinting")
+                            .icon(IconName::Palette)
+                            .checked(cluster_colors)
+                            .on_click(move |_, _, cx| {
+                                w_cluster
+                                    .update(cx, |this, cx| this.toggle_cluster_colors(cx))
+                                    .ok();
+                            }),
+                    );
+                    added_group = true;
+                }
+                let has_actions = overflow_auto_layout || overflow_export;
+                if added_group && has_actions {
+                    menu = menu.separator();
+                }
+                if overflow_auto_layout {
+                    let w_layout = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Auto-layout")
+                            .icon(IconName::LayoutGrid)
+                            .disabled(cards_empty)
+                            .on_click(move |_, _, cx| {
+                                w_layout
+                                    .update(cx, |this, cx| this.reset_auto_layout(cx))
+                                    .ok();
+                            }),
+                    );
+                }
+                if overflow_export {
+                    if cards_empty {
+                        menu = menu.item(
+                            PopupMenuItem::new("Export")
+                                .icon(IconName::Download)
+                                .disabled(true),
+                        );
+                    } else {
+                        let w_exp = weak_more.clone();
+                        menu = menu.submenu("Export", window, cx, move |sub, _, _| {
+                            build_er_export_menu(sub, &w_exp)
+                        });
+                    }
+                }
+                menu
+            });
+
+        let toolbar_probe = width_probe(self.toolbar_width.clone(), cx.entity().downgrade());
+
         view_toolbar_frame(p)
+            .relative()
             .w_full()
             .min_w_0()
             .overflow_hidden()
             .gap_1()
             .px_2()
             .text_xs()
+            .child(toolbar_probe)
             .child(self.render_schema_control(p, cx))
             .child(
                 div().w(px(164.)).min_w(px(96.)).flex_shrink(1.).child(
@@ -1244,8 +1401,10 @@ impl ErDiagramView {
                         .when_some(search_suffix, |inp, sfx| inp.suffix(sfx)),
                 ),
             )
-            .child(detail_seg)
-            .when(isolated_count > 0, |d| {
+            .when(is_inline(ErToolbarControl::DetailLevel), |d| {
+                d.child(detail_seg)
+            })
+            .when(isolated_count > 0 && is_inline(ErToolbarControl::Isolated), |d| {
                 let active = self.show_isolated;
                 d.child(
                     div()
@@ -1277,56 +1436,58 @@ impl ErDiagramView {
                         .child(format!("Isolated ({isolated_count})")),
                 )
             })
-            .child(
-                div()
-                    .id("er-focus-toggle")
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_1()
-                    .px_1p5()
-                    .py(px(2.5))
-                    .rounded(px(6.))
-                    .border_1()
-                    .whitespace_nowrap()
-                    .when(focus_active, |d| {
-                        d.bg(rgb(focus_bg))
-                            .border_color(rgb(focus_border))
-                            .text_color(rgb(focus_fg))
-                            .font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .when(!focus_active && can_focus, |d| {
-                        d.bg(rgb(p.bg))
-                            .border_color(rgb(p.border))
-                            .text_color(rgb(p.text))
-                            .hover(|s| s.bg(rgb(p.hover)))
-                    })
-                    .when(!focus_active && !can_focus, |d| {
-                        d.bg(rgb(p.bg))
-                            .border_color(rgb(p.border))
-                            .text_color(rgb(p.muted))
-                            .opacity(0.6)
-                    })
-                    .when(can_focus, |d| {
-                        d.cursor_pointer()
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.toggle_toolbar_focus(cx);
-                            }))
-                    })
-                    .tooltip(move |window, cx| {
-                        let msg = if focus_active {
-                            "Exit Focus mode"
-                        } else if can_focus {
-                            "Pin view to selected table + 1-hop neighbors"
-                        } else {
-                            "Select a table to focus its 1-hop neighborhood"
-                        };
-                        Tooltip::new(msg).build(window, cx)
-                    })
-                    .child(Icon::new(IconName::Focus).size(px(12.)))
-                    .child("Focus"),
-            )
-            .when(has_no_fks, |d| {
+            .when(is_inline(ErToolbarControl::Focus), |d| {
+                d.child(
+                    div()
+                        .id("er-focus-toggle")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .px_1p5()
+                        .py(px(2.5))
+                        .rounded(px(6.))
+                        .border_1()
+                        .whitespace_nowrap()
+                        .when(focus_active, |d| {
+                            d.bg(rgb(focus_bg))
+                                .border_color(rgb(focus_border))
+                                .text_color(rgb(focus_fg))
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .when(!focus_active && can_focus, |d| {
+                            d.bg(rgb(p.bg))
+                                .border_color(rgb(p.border))
+                                .text_color(rgb(p.text))
+                                .hover(|s| s.bg(rgb(p.hover)))
+                        })
+                        .when(!focus_active && !can_focus, |d| {
+                            d.bg(rgb(p.bg))
+                                .border_color(rgb(p.border))
+                                .text_color(rgb(p.muted))
+                                .opacity(0.6)
+                        })
+                        .when(can_focus, |d| {
+                            d.cursor_pointer()
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.toggle_toolbar_focus(cx);
+                                }))
+                        })
+                        .tooltip(move |window, cx| {
+                            let msg = if focus_active {
+                                "Exit Focus mode"
+                            } else if can_focus {
+                                "Pin view to selected table + 1-hop neighbors"
+                            } else {
+                                "Select a table to focus its 1-hop neighborhood"
+                            };
+                            Tooltip::new(msg).build(window, cx)
+                        })
+                        .child(Icon::new(IconName::Focus).size(px(12.)))
+                        .child("Focus"),
+                )
+            })
+            .when(has_no_fks && overflow_indices.is_empty(), |d| {
                 d.child(
                     div()
                         .min_w(px(0.))
@@ -1344,33 +1505,37 @@ impl ErDiagramView {
                 )
             })
             .child(div().flex_1().min_w_0())
-            .child(
-                icon_button(
-                    "er-cluster-colors",
-                    IconName::Palette,
-                    if self.cluster_colors {
-                        "Cluster tinting: On"
-                    } else {
-                        "Cluster tinting: Off"
-                    },
-                )
-                .xsmall()
-                .flex_none()
-                .selected(self.cluster_colors)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.toggle_cluster_colors(cx);
-                })),
-            )
-            .child(
-                ghost_button("er-auto-layout", "Auto-layout", Some(IconName::LayoutGrid))
+            .when(is_inline(ErToolbarControl::ClusterColors), |d| {
+                d.child(
+                    icon_button(
+                        "er-cluster-colors",
+                        IconName::Palette,
+                        if self.cluster_colors {
+                            "Cluster tinting: On"
+                        } else {
+                            "Cluster tinting: Off"
+                        },
+                    )
                     .xsmall()
                     .flex_none()
-                    .disabled(self.layout.cards.is_empty())
-                    .tooltip("Reset custom positions and recompute layout")
+                    .selected(self.cluster_colors)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.reset_auto_layout(cx);
+                        this.toggle_cluster_colors(cx);
                     })),
-            )
+                )
+            })
+            .when(is_inline(ErToolbarControl::AutoLayout), |d| {
+                d.child(
+                    ghost_button("er-auto-layout", "Auto-layout", Some(IconName::LayoutGrid))
+                        .xsmall()
+                        .flex_none()
+                        .disabled(cards_empty)
+                        .tooltip("Reset custom positions and recompute layout")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.reset_auto_layout(cx);
+                        })),
+                )
+            })
             .child(
                 icon_button("er-refresh", IconName::RefreshCw, REFRESH_TOOLTIP)
                     .xsmall()
@@ -1388,7 +1553,8 @@ impl ErDiagramView {
                         cx.emit(ErDiagramEvent::ToggleInspector);
                     })),
             )
-            .child(export_menu)
+            .when(is_inline(ErToolbarControl::Export), |d| d.child(export_menu))
+            .when(!overflow_indices.is_empty(), |d| d.child(more_menu))
     }
 
     fn render_dot_canvas(&self, p: &Palette) -> impl IntoElement {
@@ -2907,7 +3073,7 @@ impl Render for ErDiagramView {
             .on_action(cx.listener(|this, _: &Escape, window, cx| {
                 this.handle_escape(window, cx);
             }))
-            .child(self.render_toolbar(cx))
+            .child(self.render_toolbar(window, cx))
             .child(
                 div()
                     .flex_1()
@@ -2916,6 +3082,34 @@ impl Render for ErDiagramView {
                     .child(self.render_canvas(cx)),
             )
     }
+}
+
+fn build_er_export_menu(menu: PopupMenu, weak: &WeakEntity<ErDiagramView>) -> PopupMenu {
+    let w_png = weak.clone();
+    let w_svg = weak.clone();
+    let w_mmd = weak.clone();
+    menu.item(
+        PopupMenuItem::new("Export PNG (2×)…").on_click(move |_, window, cx| {
+            w_png
+                .update(cx, |this, cx| {
+                    this.start_export(ExportFormatKind::Png, window, cx)
+                })
+                .ok();
+        }),
+    )
+    .item(
+        PopupMenuItem::new("Export SVG…").on_click(move |_, window, cx| {
+            w_svg
+                .update(cx, |this, cx| {
+                    this.start_export(ExportFormatKind::Svg, window, cx)
+                })
+                .ok();
+        }),
+    )
+    .separator()
+    .item(PopupMenuItem::new("Copy Mermaid").on_click(move |_, _, cx| {
+        w_mmd.update(cx, |this, cx| this.copy_mermaid(cx)).ok();
+    }))
 }
 
 fn text_width(ts: &TextSystem, font: &Font, size: f32, text: &str) -> f32 {

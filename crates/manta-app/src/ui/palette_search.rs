@@ -36,8 +36,6 @@ pub enum AppAction {
     ThemeLight,
     ThemeDark,
     ThemeSystem,
-    ToggleConnections,
-    ToggleWorktree,
     /// Collapses or reopens the unified Explorer sidebar.
     ToggleExplorer,
     /// Opens or closes the unified right dock.
@@ -74,8 +72,6 @@ impl AppAction {
         match self {
             Self::NewQuery => Some("Ctrl+N"),
             Self::OpenApprovals => Some("Ctrl+Shift+A"),
-            Self::ToggleConnections => Some("Ctrl+B"),
-            Self::ToggleWorktree => Some("Ctrl+Shift+B"),
             Self::ToggleExplorer => Some("Ctrl+B"),
             Self::ToggleRightDock => Some("Ctrl+Shift+B"),
             Self::Export => Some("Ctrl+Shift+X"),

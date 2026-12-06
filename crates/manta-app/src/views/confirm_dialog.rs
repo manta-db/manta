@@ -27,6 +27,8 @@ pub struct DeleteConfirm {
     pub env_tag: EnvTag,
     /// Counted when the dialog opened.
     pub impact: DeleteImpact,
+    /// The dialog panel; it traps Tab.
+    pub focus: FocusHandle,
     /// Focus of the Cancel button, focused when the dialog opens.
     pub cancel_focus: FocusHandle,
     /// Where keyboard focus goes back to when the dialog closes.
@@ -38,7 +40,7 @@ pub fn render(
     state: &DeleteConfirm,
     window: &Window,
     cx: &mut Context<Shell>,
-) -> Stateful<Div> {
+) -> impl IntoElement {
     let (size, policy, allow_esc) = modal_spec(ModalKind::Confirm, false, false);
     let shell = cx.entity().downgrade();
     let body = div()
@@ -68,6 +70,7 @@ pub fn render(
         size,
         window.viewport_size(),
         policy,
+        allow_esc,
         move |window, cx| {
             if allow_esc {
                 shell
@@ -82,12 +85,16 @@ pub fn render(
         footer_right,
         cx,
     )
+    .track_focus(&state.focus)
+    .focus_trap("delete-connection-dialog-trap", &state.focus)
 }
 
 /// The open "close tab while exporting" dialog; owned by the shell.
 pub struct CloseExportConfirm {
     pub key: WorktreeKey,
     pub tab: TabId,
+    /// The dialog panel; it traps Tab.
+    pub focus: FocusHandle,
     /// Focus of the Keep exporting button, focused when the dialog opens.
     pub keep_focus: FocusHandle,
     /// Where keyboard focus goes back to when the dialog closes.
@@ -99,7 +106,7 @@ pub fn render_close_export(
     state: &CloseExportConfirm,
     window: &Window,
     cx: &mut Context<Shell>,
-) -> Stateful<Div> {
+) -> impl IntoElement {
     let (size, policy, allow_esc) = modal_spec(ModalKind::Confirm, false, false);
     let shell = cx.entity().downgrade();
     let body = div()
@@ -131,6 +138,7 @@ pub fn render_close_export(
         size,
         window.viewport_size(),
         policy,
+        allow_esc,
         move |window, cx| {
             if allow_esc {
                 shell
@@ -145,6 +153,8 @@ pub fn render_close_export(
         footer_right,
         cx,
     )
+    .track_focus(&state.focus)
+    .focus_trap("close-export-dialog-trap", &state.focus)
 }
 
 /// The open table lifecycle dialog (`Rename`, `Truncate`, or `Drop`); owned by the shell.
@@ -328,6 +338,7 @@ pub fn render_table_op(
         size,
         window.viewport_size(),
         policy,
+        allow_esc,
         move |window, cx| {
             if allow_esc {
                 shell

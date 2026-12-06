@@ -105,8 +105,8 @@ fn search_caps_results() {
 fn action_shortcut_labels() {
     assert_eq!(AppAction::NewQuery.shortcut(), Some("Ctrl+N"));
     assert_eq!(AppAction::OpenApprovals.shortcut(), Some("Ctrl+Shift+A"));
-    assert_eq!(AppAction::ToggleConnections.shortcut(), Some("Ctrl+B"));
-    assert_eq!(AppAction::ToggleWorktree.shortcut(), Some("Ctrl+Shift+B"));
+    assert_eq!(AppAction::ToggleExplorer.shortcut(), Some("Ctrl+B"));
+    assert_eq!(AppAction::ToggleRightDock.shortcut(), Some("Ctrl+Shift+B"));
     assert_eq!(AppAction::ThemeDark.shortcut(), None);
 }
 

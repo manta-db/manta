@@ -32,7 +32,7 @@ use manta_app::ui::components::{
     error_state, ghost_button, icon_button, primary_button, section_label,
 };
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::Palette;
+use manta_app::ui::tokens::{Palette, SUB_STRIP_HEIGHT};
 use manta_core::agent::AgentKind;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::RoutineInfo;
@@ -378,7 +378,7 @@ fn render_connected(shell: &Shell, conn: &ConnectionConfig, cx: &mut Context<She
         .when(show_filter, |d| {
             d.child(
                 div()
-                    .h(px(32.))
+                    .h(px(SUB_STRIP_HEIGHT))
                     .flex_none()
                     .px_2()
                     .flex()
@@ -1596,7 +1596,7 @@ fn render_active_database_tree(
             &filtered,
             cx,
         ))
-        .child(live_agents(shell, &filtered, cx))
+        .child(live_agents(shell, agent_pairs.len(), &filtered, cx))
         .into_any_element()
 }
 
@@ -1655,20 +1655,17 @@ fn section_count_heading(
         .children(action)
 }
 
-fn live_agents(shell: &Shell, filtered: &FilteredExplorer, cx: &Context<Shell>) -> Div {
+fn live_agents(
+    shell: &Shell,
+    total: usize,
+    filtered: &FilteredExplorer,
+    cx: &Context<Shell>,
+) -> Div {
     let p = palette(cx);
-    let visible: HashSet<&str> = filtered
-        .agent_session_ids
-        .iter()
-        .map(String::as_str)
-        .collect();
     let rows: Vec<_> = filtered
         .agent_session_ids
         .iter()
         .filter_map(|session_id| {
-            if !visible.contains(session_id.as_str()) {
-                return None;
-            }
             let agent = shell.agents.get(session_id)?;
             let name = shell.agent_name(session_id)?;
             let target = session_id.clone();
@@ -1709,8 +1706,8 @@ fn live_agents(shell: &Shell, filtered: &FilteredExplorer, cx: &Context<Shell>) 
             0,
             "Agents",
             rows.len(),
-            rows.len(),
-            false,
+            total,
+            filtered.query_active,
             None,
             cx,
         ))

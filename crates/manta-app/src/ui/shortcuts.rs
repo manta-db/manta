@@ -32,10 +32,6 @@ gpui_kit::actions!(
         RefreshErDiagram,
         /// Opens the Compare & Sync tab for the active database (Ctrl+Shift+Y, Cmd+Shift+Y on macOS).
         OpenCompareSync,
-        /// Collapses or reopens the Connections column (Ctrl+B, legacy until Task 5).
-        ToggleConnections,
-        /// Collapses or reopens the worktree column (Ctrl+Shift+B, legacy until Task 5).
-        ToggleWorktree,
         /// Collapses or reopens the unified Explorer sidebar (Ctrl+B).
         ToggleExplorer,
         /// Opens or closes the unified right dock (Ctrl+Shift+B).
@@ -270,7 +266,7 @@ const FORMAT_QUERY_KEYS: &str = if cfg!(target_os = "macos") {
 };
 
 /// Whether an app chord stays active while a terminal has focus: only Ctrl+Shift+A
-/// (approvals), Ctrl+Shift+B (worktree column) and Ctrl+Shift+P (palette).
+/// (approvals), Ctrl+Shift+B (right dock) and Ctrl+Shift+P (palette).
 pub fn allowed_in_terminal(ks: &Keystroke) -> bool {
     let m = &ks.modifiers;
     m.control
@@ -366,8 +362,6 @@ pub fn swallow_app_shortcuts<E: InteractiveElement>(el: E) -> E {
         .on_action(|_: &OpenTable, _, _| {})
         .on_action(|_: &NewQuery, _, _| {})
         .on_action(|_: &OpenApprovals, _, _| {})
-        .on_action(|_: &ToggleConnections, _, _| {})
-        .on_action(|_: &ToggleWorktree, _, _| {})
         .on_action(|_: &ToggleExplorer, _, _| {})
         .on_action(|_: &ToggleRightDock, _, _| {})
         .on_action(|_: &OpenConnectionHub, _, _| {})

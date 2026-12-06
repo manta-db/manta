@@ -1801,6 +1801,7 @@ impl Render for BackupRestoreDialog {
             size,
             window.viewport_size(),
             policy,
+            allow_esc,
             move |_, cx| {
                 if allow_esc {
                     weak.update(cx, |this, cx| this.close(cx)).ok();

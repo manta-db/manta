@@ -168,6 +168,41 @@ fn modal_policy_classification() {
     }
 }
 
+#[test]
+fn partition_toolbar_keeps_pinned_controls_visible_for_narrow_er_and_dashboard_toolbars() {
+    // ER Diagram toolbar spec: Refresh (6) and Inspector (7) pinned; Detail, Export, Auto-layout,
+    // Focus, Isolated, Cluster tinting fold into Ellipsis on narrow splits.
+    let er_spec = [
+        (112.0, false),
+        (86.0, false),
+        (100.0, false),
+        (66.0, false),
+        (96.0, false),
+        (28.0, false),
+        (28.0, true),
+        (28.0, true),
+    ];
+    let (inline_wide, overflow_wide) = partition_toolbar_actions(640.0, &er_spec, 4.0, 28.0);
+    assert_eq!(inline_wide, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    assert!(overflow_wide.is_empty());
+
+    let (inline_narrow, overflow_narrow) = partition_toolbar_actions(180.0, &er_spec, 4.0, 28.0);
+    assert!(inline_narrow.contains(&6) && inline_narrow.contains(&7));
+    assert!(!overflow_narrow.is_empty());
+
+    // Server Dashboard Sessions toolbar spec: Refresh (3) and Inspector (4) pinned.
+    let sd_spec = [
+        (76.0, false),
+        (104.0, false),
+        (88.0, false),
+        (28.0, true),
+        (28.0, true),
+    ];
+    let (sd_inline, sd_overflow) = partition_toolbar_actions(150.0, &sd_spec, 8.0, 28.0);
+    assert!(sd_inline.contains(&3) && sd_inline.contains(&4));
+    assert!(sd_overflow.contains(&1) && sd_overflow.contains(&2));
+}
+
 #[allow(dead_code)]
 fn typecheck_modal_shell(window_size: Size<Pixels>, cx: &App) {
     let _ = modal_shell(
@@ -175,6 +210,7 @@ fn typecheck_modal_shell(window_size: Size<Pixels>, cx: &App) {
         ModalSize::Medium,
         window_size,
         ModalBackdropPolicy::DismissOnClick,
+        false,
         |_, _| {},
         "Modal Title",
         Some(div().child("extra").into_any_element()),

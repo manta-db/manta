@@ -352,6 +352,7 @@ pub fn header_cell_interactive(
                             if moved {
                                 resize_move(c, next_w, true, window, cx);
                             }
+                            window.refresh();
                         } else if moved {
                             resize_move(c, next_w, false, window, cx);
                         }
@@ -1686,7 +1687,7 @@ impl Render for ColumnsPopover {
                 "cols-pop-hide-null",
                 "Hide NULL",
                 "Hide columns that are all NULL on this page",
-                total_count <= 1,
+                visible_count <= 1,
                 ColumnsPopoverEvent::HideAllNullOnPage,
             ))
             .child(quick_btn(

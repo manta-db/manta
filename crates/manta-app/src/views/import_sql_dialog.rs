@@ -415,6 +415,7 @@ impl Render for ImportSqlDialog {
             size,
             window.viewport_size(),
             policy,
+            allow_esc,
             move |_, cx| {
                 if allow_esc {
                     weak.update(cx, |this, cx| this.cancel(cx)).ok();

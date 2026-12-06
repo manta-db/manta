@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::Icon;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
@@ -269,6 +270,8 @@ pub struct ConnectionFormView {
     url_input: Entity<InputState>,
     /// Why the URL field's text could not fill the form.
     url_error: Option<String>,
+    /// The dialog panel; it traps Tab.
+    focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -494,6 +497,7 @@ impl ConnectionFormView {
             connect_by_url: false,
             url_input,
             url_error: None,
+            focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
     }
@@ -518,6 +522,11 @@ impl ConnectionFormView {
             Step::Picker => self.search.focus_handle(cx),
             Step::Form => self.inputs.name.focus_handle(cx),
         }
+    }
+
+    /// Reclaims keyboard focus onto the dialog panel when focus leaves the active control.
+    pub fn focus_initial(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
     }
 
     /// Next, Enter or a double-click in the picker: the form for the current tile. Typed
@@ -1905,6 +1914,7 @@ impl Render for ConnectionFormView {
             size,
             window.viewport_size(),
             policy,
+            allow_esc,
             move |_, cx| {
                 if allow_esc {
                     weak.update(cx, |this, cx| this.cancel(cx)).ok();
@@ -1931,5 +1941,7 @@ impl Render for ConnectionFormView {
                     this.go_to_form(window, cx)
                 }))
         })
+        .track_focus(&self.focus)
+        .focus_trap("connection-dialog-trap", &self.focus)
     }
 }

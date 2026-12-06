@@ -53,8 +53,6 @@ pub const DEFAULT_EDITOR_SHARE: f32 = 0.45;
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UiPrefs {
     pub theme: ThemePref,
-    pub connections_collapsed: bool,
-    pub worktree_collapsed: bool,
     /// Whether the unified left Explorer sidebar is collapsed.
     pub explorer_collapsed: bool,
     /// Whether the Connections section in the unified Explorer stays pinned open.
@@ -96,8 +94,6 @@ impl Default for UiPrefs {
     fn default() -> Self {
         Self {
             theme: ThemePref::default(),
-            connections_collapsed: false,
-            worktree_collapsed: false,
             explorer_collapsed: false,
             explorer_pin_connections: false,
             right_dock_open: false,
@@ -123,16 +119,6 @@ pub fn default_ui_prefs_path() -> Option<PathBuf> {
 }
 
 impl UiPrefs {
-    /// Collapses or reopens the Connections column.
-    pub fn toggle_connections(&mut self) {
-        self.connections_collapsed = !self.connections_collapsed;
-    }
-
-    /// Collapses or reopens the worktree (database tree) column.
-    pub fn toggle_worktree(&mut self) {
-        self.worktree_collapsed = !self.worktree_collapsed;
-    }
-
     /// Collapses or reopens the unified Explorer sidebar.
     pub fn toggle_explorer(&mut self) {
         self.explorer_collapsed = !self.explorer_collapsed;
@@ -141,12 +127,6 @@ impl UiPrefs {
     /// Opens or closes the unified right dock.
     pub fn toggle_right_dock(&mut self) {
         self.right_dock_open = !self.right_dock_open;
-    }
-
-    /// Whether the worktree (database tree) column should be visible on screen.
-    /// Always hidden while no connection is selected to avoid an empty redundant column.
-    pub fn worktree_visible(&self, has_selected_connection: bool) -> bool {
-        has_selected_connection && !self.worktree_collapsed
     }
 
     /// Never fails: unreadable/invalid input yields defaults, and each field
@@ -164,12 +144,6 @@ impl UiPrefs {
             .and_then(|v| serde_json::from_value(v.clone()).ok())
         {
             prefs.theme = t;
-        }
-        if let Some(b) = value.get("connections_collapsed").and_then(|v| v.as_bool()) {
-            prefs.connections_collapsed = b;
-        }
-        if let Some(b) = value.get("worktree_collapsed").and_then(|v| v.as_bool()) {
-            prefs.worktree_collapsed = b;
         }
         if let Some(b) = value.get("explorer_collapsed").and_then(|v| v.as_bool()) {
             prefs.explorer_collapsed = b;

@@ -666,6 +666,11 @@ impl TableView {
         self.confirm_delete_commit
     }
 
+    /// Reclaims focus onto the delete-commit confirmation modal's Cancel button.
+    pub fn focus_delete_commit_confirm(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_cancel_focus.focus(window, cx);
+    }
+
     fn set_confirm_delete_commit(&mut self, open: bool, cx: &mut Context<Self>) {
         if self.confirm_delete_commit != open {
             self.confirm_delete_commit = open;
@@ -1051,6 +1056,9 @@ impl TableView {
     }
 
     fn commit_page_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.committing || self.loading {
+            return;
+        }
         let current_page = self.current_page_number();
         let raw = self.page_input.read(cx).value().to_string();
         let total = self.page.as_ref().and_then(|p| p.result.total_count);
@@ -1165,6 +1173,22 @@ impl TableView {
             .update(cx, |pop, cx| pop.set_columns(items, cx));
     }
 
+    fn cancel_inline_for_hidden_columns(&mut self, clear_all: bool) {
+        let cols = self.page.as_ref().map(|p| p.result.columns.as_slice());
+        if let Some((_, col)) = self.editing
+            && should_clear_inline_col(col, cols, &self.col_prefs.hidden, clear_all)
+        {
+            self.editing = None;
+            self.edit_error = None;
+        }
+        if let Some(((_, col), ..)) = &self.inline_picker
+            && should_clear_inline_col(*col, cols, &self.col_prefs.hidden, clear_all)
+        {
+            self.inline_picker = None;
+            self.inline_picker_scroll = None;
+        }
+    }
+
     fn toggle_column_visible(&mut self, col_name: &str, cx: &mut Context<Self>) {
         let Some(resolved) = self.resolve_current_columns_fallback() else {
             return;
@@ -1174,6 +1198,7 @@ impl TableView {
             self.col_prefs.hidden.remove(pos);
         } else if visible_count > 1 {
             self.col_prefs.hidden.push(col_name.to_string());
+            self.cancel_inline_for_hidden_columns(false);
         } else {
             return;
         }
@@ -1205,6 +1230,7 @@ impl TableView {
             return;
         }
         self.col_prefs.hidden.push(col_name.to_string());
+        self.cancel_inline_for_hidden_columns(false);
         self.save_col_prefs();
         self.refresh_find(cx);
         self.sync_columns_popover(cx);
@@ -1378,6 +1404,7 @@ impl TableView {
                     next_hidden.retain(|h| h != &first.name);
                 }
                 self.col_prefs.hidden = next_hidden;
+                self.cancel_inline_for_hidden_columns(false);
                 self.save_col_prefs();
                 self.refresh_find(cx);
                 self.sync_columns_popover(cx);
@@ -1385,6 +1412,7 @@ impl TableView {
             }
             ColumnsPopoverEvent::ResetLayout => {
                 self.col_prefs = ColumnLayoutPrefs::default();
+                self.cancel_inline_for_hidden_columns(true);
                 self.save_col_prefs();
                 self.h_scroll.set_offset(point(px(0.), px(0.)));
                 self.refresh_find(cx);
@@ -3079,22 +3107,32 @@ impl TableView {
             self.cancel_delete_commit(window, cx);
         } else if self.popover.is_some() {
             self.close_popover(cx);
-            self.grid_focus.focus(window, cx);
+            if self.mode == Mode::Data {
+                self.grid_focus.focus(window, cx);
+            }
         } else if self.inline_picker.is_some() {
             self.close_inline_picker(window, cx);
         } else if self.columns_popover_open {
             self.columns_popover_open = false;
-            self.grid_focus.focus(window, cx);
+            if self.mode == Mode::Data {
+                self.grid_focus.focus(window, cx);
+            }
             cx.notify();
         } else if self.filter_bar.update(cx, |fb, cx| fb.close_popovers(cx)) {
-            self.grid_focus.focus(window, cx);
+            if self.mode == Mode::Data {
+                self.grid_focus.focus(window, cx);
+            }
         } else if self.find.is_some() {
             self.close_find(window, cx);
         } else if self.inspector_open {
             self.clear_peeks();
-            self.grid_focus.focus(window, cx);
+            if self.mode == Mode::Data {
+                self.grid_focus.focus(window, cx);
+            }
             cx.emit(RequestInspectorToggle::Close);
             cx.notify();
+        } else {
+            cx.propagate();
         }
     }
 
@@ -3403,6 +3441,7 @@ impl TableView {
         let copy_rows_inline = copy_rows.clone();
         let in_col_inline = in_col.clone();
         let copy_menu = ghost_button("table-copy-menu", "Copy", Some(IconName::Copy))
+            .dropdown_caret(true)
             .flex_none()
             .disabled(!has_copy_target)
             .tooltip("Copy selected row(s)")
@@ -4035,9 +4074,6 @@ impl TableView {
         }))
         .on_action(
             cx.listener(|this, _: &DeleteGridRows, _, cx| this.delete_selected_rows_action(cx)),
-        )
-        .on_action(
-            cx.listener(|this, _: &CloseOverlay, window, cx| this.handle_escape(window, cx)),
         )
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
             if this.editing.is_some()
@@ -5150,6 +5186,7 @@ impl TableView {
                 size,
                 window.viewport_size(),
                 policy,
+                allow_esc,
                 move |window, cx| {
                     if allow_esc {
                         weak_close
@@ -5447,9 +5484,6 @@ impl TableView {
             .on_action(cx.listener(|this, _: &CommitStaged, window, cx| {
                 this.handle_commit_staged(window, cx)
             }))
-            .on_action(
-                cx.listener(|this, _: &CloseOverlay, window, cx| this.handle_escape(window, cx)),
-            )
             .child(filter_bar)
             .children(self.render_find_bar(cx))
             .child(
@@ -5609,6 +5643,9 @@ impl Render for TableView {
             .flex()
             .flex_col()
             .bg(rgb(p.panel))
+            .on_action(
+                cx.listener(|this, _: &CloseOverlay, window, cx| this.handle_escape(window, cx)),
+            )
             .child(self.render_toolbar(window, cx))
             .child(div().flex_1().min_h_0().min_w_0().child(body))
     }
@@ -5771,6 +5808,23 @@ fn plan_commit_staged(
     }
 }
 
+fn should_clear_inline_col(
+    col_idx: usize,
+    columns: Option<&[ColumnInfo]>,
+    hidden: &[String],
+    clear_all: bool,
+) -> bool {
+    if clear_all {
+        return true;
+    }
+    let Some(columns) = columns else {
+        return true;
+    };
+    columns
+        .get(col_idx)
+        .is_none_or(|c| hidden.iter().any(|h| h == &c.name))
+}
+
 fn width_probe_changed(prev: Pixels, next: Pixels) -> bool {
     next > px(0.) && (f32::from(next) - f32::from(prev)).abs() > 0.5
 }
@@ -5783,7 +5837,7 @@ mod tests {
 
     use super::{
         CommitPlan, PendingInlineEdit, apply_inline_edit_to_staged, loaded_cell_edit_block_reason,
-        plan_commit_staged, width_probe_changed,
+        plan_commit_staged, should_clear_inline_col, width_probe_changed,
     };
 
     fn col(name: &str, pk: bool, generated: bool) -> ColumnInfo {
@@ -5945,5 +5999,21 @@ mod tests {
         assert!(!width_probe_changed(px(640.5), px(640.)));
         assert!(width_probe_changed(px(640.), px(640.6)));
         assert!(width_probe_changed(px(900.), px(620.)));
+    }
+
+    #[test]
+    fn should_clear_inline_col_clears_hidden_or_reset_columns_only() {
+        let cols = vec![
+            col("id", true, false),
+            col("status", false, false),
+            col("notes", false, false),
+        ];
+        let hidden = vec!["notes".to_string()];
+
+        assert!(!should_clear_inline_col(1, Some(&cols), &hidden, false));
+        assert!(should_clear_inline_col(2, Some(&cols), &hidden, false));
+        assert!(should_clear_inline_col(1, Some(&cols), &[], true));
+        assert!(should_clear_inline_col(5, Some(&cols), &[], false));
+        assert!(should_clear_inline_col(0, None, &[], false));
     }
 }

@@ -59,7 +59,7 @@ use manta_app::ui::prefs::{ThemePref, UiPrefs};
 use manta_app::ui::shortcuts::{
     self, CloseOverlay, ExportData, ImportFile, NewQuery, OpenApprovals, OpenCompareSync,
     OpenConnectionHub, OpenErDiagram, OpenPalette, OpenTable, ToggleCompactDensity,
-    ToggleConnections, ToggleExplorer, ToggleRightDock, ToggleWorktree,
+    ToggleExplorer, ToggleRightDock,
 };
 use manta_app::ui::theme_runtime::{
     ActiveTheme, current_ui_prefs, palette, save_ui_prefs, set_theme_pref,
@@ -383,30 +383,9 @@ impl Shell {
                 }
             }),
             // A closed tab or another worktree's hidden terminal leaves nothing focused. An
-            // open confirm dialog keeps the focus.
+            // open modal keeps keyboard focus before ever falling back to the shell.
             cx.on_focus_lost(window, |shell, window, cx| {
-                if let Some((dialog, _)) = &shell.backup_dialog {
-                    dialog.update(cx, |d, cx| d.focus_initial(window, cx));
-                    return;
-                }
-                if let Some((dialog, _)) = &shell.connection_import_dialog {
-                    dialog.update(cx, |d, cx| d.focus_initial(window, cx));
-                    return;
-                }
-                if let Some((dialog, _)) = &shell.mcp_dialog {
-                    dialog.update(cx, |d, cx| d.focus_initial(window, cx));
-                    return;
-                }
-                match (
-                    &shell.delete_confirm,
-                    &shell.close_export_confirm,
-                    &shell.table_confirm,
-                ) {
-                    (Some(confirm), _, _) => confirm.cancel_focus.focus(window, cx),
-                    (None, Some(confirm), _) => confirm.keep_focus.focus(window, cx),
-                    (None, None, Some(confirm)) => confirm.cancel_focus.focus(window, cx),
-                    (None, None, None) => shell.focus.focus(window, cx),
-                }
+                shell.reclaim_modal_focus(window, cx);
             }),
         ];
         focus.focus(window, cx);
@@ -873,6 +852,9 @@ impl Shell {
     }
 
     pub(crate) fn select_connection(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.has_modal_open(cx) {
+            return;
+        }
         self.switcher_open = false;
         self.explorer_menu_open = false;
         self.row_menu = None;
@@ -933,7 +915,7 @@ impl Shell {
             .connection(id)
             .and_then(|c| c.default_database.as_deref());
         if let Some(key) = self.state.resolve_initial_worktree(id, default_db, dbs) {
-            self.select_worktree(key, cx);
+            self.apply_select_worktree(key, cx);
         }
     }
 
@@ -991,6 +973,13 @@ impl Shell {
 
     /// Selects a database and loads its objects when not yet loaded.
     pub(crate) fn select_worktree(&mut self, key: WorktreeKey, cx: &mut Context<Self>) {
+        if self.has_modal_open(cx) {
+            return;
+        }
+        self.apply_select_worktree(key, cx);
+    }
+
+    fn apply_select_worktree(&mut self, key: WorktreeKey, cx: &mut Context<Self>) {
         if self.state.active_worktree_key() != Some(&key) {
             self.state.select_worktree(key.clone());
         }
@@ -2385,6 +2374,7 @@ impl Shell {
             self.close_export_confirm = Some(CloseExportConfirm {
                 key: key.clone(),
                 tab,
+                focus: cx.focus_handle(),
                 keep_focus,
                 restore_focus,
             });
@@ -2833,6 +2823,9 @@ impl Shell {
 
     /// Returns to the Connection Hub without closing open worktrees or agent sessions.
     pub(crate) fn open_connection_hub(&mut self, cx: &mut Context<Self>) {
+        if self.has_modal_open(cx) {
+            return;
+        }
         self.switcher_open = false;
         self.explorer_menu_open = false;
         self.row_menu = None;
@@ -2988,6 +2981,9 @@ impl Shell {
 
     /// Makes `key` the active worktree (with its connection selected) unless it already is.
     fn show_worktree(&mut self, key: WorktreeKey, cx: &mut Context<Self>) {
+        if self.has_modal_open(cx) {
+            return;
+        }
         self.switcher_open = false;
         self.explorer_menu_open = false;
         self.row_menu = None;
@@ -3021,8 +3017,8 @@ impl Shell {
             AppAction::ThemeLight => set_theme_pref(ThemePref::Light, window, cx),
             AppAction::ThemeDark => set_theme_pref(ThemePref::Dark, window, cx),
             AppAction::ThemeSystem => set_theme_pref(ThemePref::System, window, cx),
-            AppAction::ToggleConnections | AppAction::ToggleExplorer => self.toggle_explorer(cx),
-            AppAction::ToggleWorktree | AppAction::ToggleRightDock => self.toggle_right_dock(cx),
+            AppAction::ToggleExplorer => self.toggle_explorer(cx),
+            AppAction::ToggleRightDock => self.toggle_right_dock(cx),
             AppAction::OpenConnectionHub => self.open_connection_hub(cx),
             AppAction::ToggleCompactDensity => self.toggle_compact_density(cx),
             AppAction::Export => self.export_active(window, cx),
@@ -3340,7 +3336,31 @@ impl Shell {
         items
     }
 
-    /// Returns `true` when any shell-level or hoisted view modal is currently open.
+    /// Returns `true` when any hoisted view modal is open in the active worktree.
+    fn has_active_view_modal_open(&self, cx: &App) -> bool {
+        let Some(active_key) = self.state.active_worktree_key() else {
+            return false;
+        };
+        self.tables.iter().any(|((key, _), (view, _))| {
+            key == active_key && {
+                let tv = view.read(cx);
+                tv.has_export_dialog() || tv.has_delete_commit_confirm()
+            }
+        }) || self
+            .queries
+            .iter()
+            .any(|((key, _), (view, _))| key == active_key && view.read(cx).has_export_dialog())
+            || self
+                .results
+                .iter()
+                .any(|((key, _), (view, _))| key == active_key && view.read(cx).has_export_dialog())
+            || self
+                .compare_syncs
+                .iter()
+                .any(|((key, _), (view, _))| key == active_key && view.read(cx).has_confirm_open())
+    }
+
+    /// Returns `true` when any shell-level or active-worktree hoisted view modal is currently open.
     fn has_modal_open(&self, cx: &App) -> bool {
         self.form.is_some()
             || self.connection_import_dialog.is_some()
@@ -3351,22 +3371,101 @@ impl Shell {
             || self.delete_confirm.is_some()
             || self.close_export_confirm.is_some()
             || self.table_confirm.is_some()
-            || self.tables.values().any(|(view, _)| {
-                let tv = view.read(cx);
-                tv.has_export_dialog() || tv.has_delete_commit_confirm()
-            })
-            || self
-                .queries
-                .values()
-                .any(|(view, _)| view.read(cx).has_export_dialog())
-            || self
-                .results
-                .values()
-                .any(|(view, _)| view.read(cx).has_export_dialog())
-            || self
-                .compare_syncs
-                .values()
-                .any(|(view, _)| view.read(cx).has_confirm_open())
+            || self.has_active_view_modal_open(cx)
+    }
+
+    fn reclaim_modal_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(confirm) = &self.delete_confirm {
+            confirm.cancel_focus.focus(window, cx);
+            return;
+        }
+        if let Some(confirm) = &self.close_export_confirm {
+            confirm.keep_focus.focus(window, cx);
+            return;
+        }
+        if let Some(confirm) = &self.table_confirm {
+            confirm.cancel_focus.focus(window, cx);
+            return;
+        }
+        if let Some((dialog, _)) = &self.rewind_dialog {
+            dialog.update(cx, |d, cx| d.focus_initial(window, cx));
+            return;
+        }
+        if let Some((dialog, _)) = &self.backup_dialog {
+            dialog.update(cx, |d, cx| d.focus_initial(window, cx));
+            return;
+        }
+        if let Some((dialog, _)) = &self.connection_import_dialog {
+            dialog.update(cx, |d, cx| d.focus_initial(window, cx));
+            return;
+        }
+        if let Some((dialog, _)) = &self.mcp_dialog {
+            dialog.update(cx, |d, cx| d.focus_initial(window, cx));
+            return;
+        }
+        if let Some(modal) = &self.import_modal {
+            match modal {
+                ImportModal::Data { view, .. } => view.update(cx, |d, cx| d.focus_initial(window, cx)),
+                ImportModal::Sql { view, .. } => view.update(cx, |d, cx| d.focus_initial(window, cx)),
+            }
+            return;
+        }
+        if let Some((form, _)) = &self.form {
+            form.update(cx, |f, cx| f.focus_initial(window, cx));
+            return;
+        }
+        if self.reclaim_hoisted_modal_focus(window, cx) {
+            return;
+        }
+        self.focus.focus(window, cx);
+    }
+
+    fn reclaim_hoisted_modal_focus(&self, window: &mut Window, cx: &mut App) -> bool {
+        let Some(active_key) = self.state.active_worktree_key() else {
+            return false;
+        };
+        let active_tab = self.state.worktree(active_key).and_then(|wt| wt.active_tab);
+        for want_active in [true, false] {
+            let matches_tab = |tab_id: TabId| (Some(tab_id) == active_tab) == want_active;
+            for ((key, tab_id), (view, _)) in &self.compare_syncs {
+                if key == active_key && matches_tab(*tab_id) && view.read(cx).has_confirm_open() {
+                    view.update(cx, |v, cx| v.focus_confirm_overlay(window, cx));
+                    return true;
+                }
+            }
+            for ((key, tab_id), (view, _)) in &self.results {
+                if key == active_key
+                    && matches_tab(*tab_id)
+                    && let Some(dialog) = view.read(cx).export_dialog()
+                {
+                    dialog.read(cx).first_focus().focus(window, cx);
+                    return true;
+                }
+            }
+            for ((key, tab_id), (view, _)) in &self.queries {
+                if key == active_key
+                    && matches_tab(*tab_id)
+                    && let Some(dialog) = view.read(cx).export_dialog()
+                {
+                    dialog.read(cx).first_focus().focus(window, cx);
+                    return true;
+                }
+            }
+            for ((key, tab_id), (view, _)) in &self.tables {
+                if key == active_key && matches_tab(*tab_id) {
+                    let tv = view.read(cx);
+                    if tv.has_delete_commit_confirm() {
+                        view.update(cx, |tv, cx| tv.focus_delete_commit_confirm(window, cx));
+                        return true;
+                    }
+                    if let Some(dialog) = tv.export_dialog() {
+                        dialog.read(cx).first_focus().focus(window, cx);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3843,6 +3942,8 @@ impl Shell {
     /// row's menu, so another row's menu opened meanwhile stays open.
     pub(crate) fn set_row_menu(&mut self, key: RowMenuKey, open: bool, cx: &mut Context<Self>) {
         if open {
+            self.switcher_open = false;
+            self.explorer_menu_open = false;
             self.row_menu = Some(key);
         } else if self.row_menu.as_ref() == Some(&key) {
             self.row_menu = None;
@@ -3859,10 +3960,18 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if self.delete_confirm.is_some()
+            || self.close_export_confirm.is_some()
             || self.table_confirm.is_some()
+            || self.import_modal.is_some()
+            || self.mcp_dialog.is_some()
             || self.connection_import_dialog.is_some()
             || self.backup_dialog.is_some()
             || self.rewind_dialog.is_some()
+            || self.has_active_view_modal_open(cx)
+            || self
+                .form
+                .as_ref()
+                .is_some_and(|(form, _)| !form.read(cx).edits(&id))
             || self.edit_saving(&id, cx)
         {
             return;
@@ -3901,6 +4010,7 @@ impl Shell {
             name,
             env_tag,
             impact,
+            focus: cx.focus_handle(),
             cancel_focus,
             restore_focus,
         });
@@ -5382,6 +5492,7 @@ impl Shell {
     }
     fn hoisted_view_modals(&self, window: &Window, cx: &App) -> Vec<AnyElement> {
         let mut out = Vec::new();
+        let mut active_out = Vec::new();
         let Some(active_key) = self.state.active_worktree_key() else {
             return out;
         };
@@ -5389,41 +5500,57 @@ impl Shell {
 
         for ((key, tab_id), (view, _)) in &self.tables {
             if key == active_key {
+                let target = if Some(*tab_id) == active_tab {
+                    &mut active_out
+                } else {
+                    &mut out
+                };
                 let tv = view.read(cx);
                 if let Some(dialog) = tv.export_dialog() {
-                    let el = dialog.into_any_element();
-                    if Some(*tab_id) == active_tab {
-                        out.insert(0, el);
-                    } else {
-                        out.push(el);
-                    }
+                    target.push(dialog.into_any_element());
                 }
                 if let Some(confirm) = tv.render_delete_commit_dialog(view, window, cx) {
-                    out.push(confirm);
+                    target.push(confirm);
                 }
             }
         }
-        for ((key, _), (view, _)) in &self.queries {
+        for ((key, tab_id), (view, _)) in &self.queries {
             if key == active_key
                 && let Some(dialog) = view.read(cx).export_dialog()
             {
-                out.push(dialog.into_any_element());
+                let target = if Some(*tab_id) == active_tab {
+                    &mut active_out
+                } else {
+                    &mut out
+                };
+                target.push(dialog.into_any_element());
             }
         }
-        for ((key, _), (view, _)) in &self.results {
+        for ((key, tab_id), (view, _)) in &self.results {
             if key == active_key
                 && let Some(dialog) = view.read(cx).export_dialog()
             {
-                out.push(dialog.into_any_element());
+                let target = if Some(*tab_id) == active_tab {
+                    &mut active_out
+                } else {
+                    &mut out
+                };
+                target.push(dialog.into_any_element());
             }
         }
-        for ((key, _), (view, _)) in &self.compare_syncs {
+        for ((key, tab_id), (view, _)) in &self.compare_syncs {
             if key == active_key
                 && let Some(confirm) = view.read(cx).render_confirm_overlay(view, window, cx)
             {
-                out.push(confirm);
+                let target = if Some(*tab_id) == active_tab {
+                    &mut active_out
+                } else {
+                    &mut out
+                };
+                target.push(confirm);
             }
         }
+        out.extend(active_out);
         out
     }
 }
@@ -5550,10 +5677,6 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|this, _: &ImportFile, window, cx| this.import_active(window, cx)),
             )
-            .on_action(
-                cx.listener(|this, _: &ToggleConnections, _, cx| this.toggle_explorer(cx)),
-            )
-            .on_action(cx.listener(|this, _: &ToggleWorktree, _, cx| this.toggle_right_dock(cx)))
             .on_action(cx.listener(|this, _: &ToggleExplorer, _, cx| this.toggle_explorer(cx)))
             .on_action(cx.listener(|this, _: &ToggleRightDock, _, cx| this.toggle_right_dock(cx)))
             .on_action(

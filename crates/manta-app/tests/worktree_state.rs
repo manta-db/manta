@@ -417,12 +417,12 @@ fn collapse_keeps_workspace_state() {
     let before = snapshot(&ws);
 
     let mut prefs = UiPrefs::default();
-    prefs.toggle_connections();
-    prefs.toggle_worktree();
-    assert!(prefs.connections_collapsed && prefs.worktree_collapsed);
+    prefs.toggle_explorer();
+    prefs.toggle_right_dock();
+    assert!(prefs.explorer_collapsed && prefs.right_dock_open);
     assert_eq!(snapshot(&ws), before);
-    prefs.toggle_connections();
-    prefs.toggle_worktree();
+    prefs.toggle_explorer();
+    prefs.toggle_right_dock();
     assert_eq!(prefs, UiPrefs::default());
 
     assert_eq!(snapshot(&ws), before);
@@ -436,30 +436,27 @@ fn collapse_keeps_workspace_state() {
     assert_eq!(ws.active_worktree_key(), Some(&db_a));
 }
 
-/// The worktree (database tree) column stays hidden when no connection is selected, appears
-/// automatically once a connection is selected, and still honours explicit user collapse.
+/// Explorer collapse and right dock visibility are independent of connection selection.
 #[test]
-fn worktree_column_hidden_until_connection_is_selected() {
+fn explorer_and_right_dock_toggle_independently_of_selection() {
     let mut ws = WorkspaceState::default();
     let mut prefs = UiPrefs::default();
 
-    // Fresh startup: no connection selected -> hidden even though user hasn't collapsed it.
-    assert!(!prefs.worktree_collapsed);
-    assert!(!prefs.worktree_visible(ws.selected_connection().is_some()));
+    assert!(!prefs.explorer_collapsed);
+    assert!(!prefs.right_dock_open);
 
-    // Selecting a connection shows the database tree column.
     ws.select_connection("conn-1");
-    assert!(prefs.worktree_visible(ws.selected_connection().is_some()));
+    assert!(!prefs.explorer_collapsed);
+    assert!(!prefs.right_dock_open);
 
-    // Explicit collapse still hides it while a connection is selected.
-    prefs.toggle_worktree();
-    assert!(!prefs.worktree_visible(ws.selected_connection().is_some()));
+    prefs.toggle_explorer();
+    prefs.toggle_right_dock();
+    assert!(prefs.explorer_collapsed);
+    assert!(prefs.right_dock_open);
 
-    // Reopening shows it again; forgetting the connection hides it once more.
-    prefs.toggle_worktree();
-    assert!(prefs.worktree_visible(ws.selected_connection().is_some()));
     ws.forget_connection("conn-1");
-    assert!(!prefs.worktree_visible(ws.selected_connection().is_some()));
+    assert!(prefs.explorer_collapsed);
+    assert!(prefs.right_dock_open);
 }
 
 /// Deleting a connection forgets its worktrees and, when it was selected, the selection;

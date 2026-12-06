@@ -4,6 +4,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::input::Escape;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -304,6 +305,7 @@ pub fn modal_shell(
     size: ModalSize,
     window_size: Size<Pixels>,
     policy: ModalBackdropPolicy,
+    allow_esc: bool,
     on_close: impl Fn(&mut Window, &mut App) + 'static,
     header_title: impl Into<SharedString>,
     header_extra: Option<AnyElement>,
@@ -328,8 +330,16 @@ pub fn modal_shell(
     let btn_close = on_close;
 
     let backdrop = swallow_app_shortcuts(div().id(id))
-        .on_action(move |_: &CloseOverlay, window, cx| overlay_close(window, cx))
-        .on_action(move |_: &Escape, window, cx| escape_close(window, cx))
+        .on_action(move |_: &CloseOverlay, window, cx| {
+            if allow_esc {
+                overlay_close(window, cx);
+            }
+        })
+        .on_action(move |_: &Escape, window, cx| {
+            if allow_esc {
+                escape_close(window, cx);
+            }
+        })
         .absolute()
         .top_0()
         .left_0()
@@ -399,7 +409,12 @@ pub fn modal_shell(
                 )
                 .child(
                     icon_button(close_id, IconName::Close, "Close")
-                        .on_click(move |_, window, cx| btn_close(window, cx)),
+                        .disabled(!allow_esc)
+                        .on_click(move |_, window, cx| {
+                            if allow_esc {
+                                btn_close(window, cx);
+                            }
+                        }),
                 ),
         )
         .child(div().flex_1().min_h_0().flex().flex_col().child(body))
