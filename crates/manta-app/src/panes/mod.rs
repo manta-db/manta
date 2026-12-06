@@ -1379,7 +1379,7 @@ impl Shell {
             None => worktree.open_tab(kind),
         };
         // A terminal never takes keys from under an open modal dialog.
-        if self.state.active_worktree_key() == Some(&key) && !self.has_modal_open() {
+        if self.state.active_worktree_key() == Some(&key) && !self.has_modal_open(cx) {
             terminal.focus_handle(cx).focus(window, cx);
         }
         let conn = &request.connection;
@@ -3340,8 +3340,8 @@ impl Shell {
         items
     }
 
-    /// Esc outside the palette: closes the "+" menu; otherwise lets the key go on.
-    fn has_modal_open(&self) -> bool {
+    /// Returns `true` when any shell-level or hoisted view modal is currently open.
+    fn has_modal_open(&self, cx: &App) -> bool {
         self.form.is_some()
             || self.connection_import_dialog.is_some()
             || self.backup_dialog.is_some()
@@ -3351,6 +3351,22 @@ impl Shell {
             || self.delete_confirm.is_some()
             || self.close_export_confirm.is_some()
             || self.table_confirm.is_some()
+            || self.tables.values().any(|(view, _)| {
+                let tv = view.read(cx);
+                tv.has_export_dialog() || tv.has_delete_commit_confirm()
+            })
+            || self
+                .queries
+                .values()
+                .any(|(view, _)| view.read(cx).has_export_dialog())
+            || self
+                .results
+                .values()
+                .any(|(view, _)| view.read(cx).has_export_dialog())
+            || self
+                .compare_syncs
+                .values()
+                .any(|(view, _)| view.read(cx).has_confirm_open())
     }
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3404,7 +3420,7 @@ impl Shell {
     }
 
     pub(crate) fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_modal_open() {
+        if self.has_modal_open(cx) {
             return;
         }
         self.switcher_open = false;
@@ -3424,7 +3440,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_modal_open() {
+        if self.has_modal_open(cx) {
             return;
         }
         self.switcher_open = false;
@@ -3462,7 +3478,7 @@ impl Shell {
                 return;
             };
             this.update_in(cx, |shell, window, cx| {
-                if shell.has_modal_open() {
+                if shell.has_modal_open(cx) {
                     return;
                 }
                 let services = shell.form_services();
@@ -3639,7 +3655,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_modal_open() {
+        if self.has_modal_open(cx) {
             return;
         }
         if self.palette.open {
@@ -3708,7 +3724,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_modal_open() {
+        if self.has_modal_open(cx) {
             return;
         }
         let Some(conn) = self.connection(&worktree.connection_id).cloned() else {
@@ -3780,7 +3796,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_modal_open() {
+        if self.has_modal_open(cx) {
             return;
         }
         let Some(conn) = self.connection(&worktree.connection_id).cloned() else {
@@ -3922,7 +3938,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_modal_open() || self.is_read_only(&key) {
+        if self.has_modal_open(cx) || self.is_read_only(&key) {
             return;
         }
         let Some(conn) = self.connection(&key.connection_id).cloned() else {
@@ -5202,7 +5218,7 @@ impl Shell {
     }
 
     pub(crate) fn open_mcp_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_modal_open() {
+        if self.has_modal_open(cx) {
             return;
         }
         if self.palette.open {

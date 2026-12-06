@@ -937,6 +937,11 @@ impl CompareSyncView {
         });
     }
 
+    /// Whether the Apply-Sync confirmation modal is currently open.
+    pub fn has_confirm_open(&self) -> bool {
+        self.session.confirm_open
+    }
+
     fn set_confirm_open(&mut self, open: bool, cx: &mut Context<Self>) {
         if self.session.confirm_open != open {
             self.session.confirm_open = open;

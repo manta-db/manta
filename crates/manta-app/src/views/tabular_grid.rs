@@ -632,20 +632,38 @@ impl TableView {
         self.export.open(source, window, cx);
     }
 
-    /// Opens the Export dialog now if loaded, or as soon as the initial page arrives.
+    /// Opens the Export dialog now if loaded (switching to Data mode if needed), or as soon as
+    /// the initial page arrives.
     pub fn request_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inspector_only {
+            return;
+        }
+        self.set_mode(Mode::Data, cx);
         if self.can_export() {
             self.pending_export = false;
             self.open_export(window, cx);
-        } else {
+        } else if !self.exporting() {
             self.pending_export = true;
+            if !self.loading && self.page.is_none() {
+                self.load_page(cx);
+            }
             cx.notify();
         }
+    }
+
+    /// Whether an Export dialog is currently open on this view.
+    pub fn has_export_dialog(&self) -> bool {
+        self.export.dialog().is_some()
     }
 
     /// Open Export dialog entity, hoisted by `Shell::render`.
     pub fn export_dialog(&self) -> Option<Entity<ExportDialog>> {
         self.export.dialog()
+    }
+
+    /// Whether the delete-commit confirmation modal is currently open.
+    pub fn has_delete_commit_confirm(&self) -> bool {
+        self.confirm_delete_commit
     }
 
     fn set_confirm_delete_commit(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -964,6 +982,9 @@ impl TableView {
     fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         if self.mode != mode {
             self.mode = mode;
+            if mode == Mode::Structure {
+                self.pending_export = false;
+            }
             cx.emit(RequestInspectorToggle::SyncDock);
             cx.notify();
         }
@@ -5543,7 +5564,15 @@ impl Render for TableView {
         }
         if self.pending_export && self.can_export() {
             self.pending_export = false;
-            self.open_export(window, cx);
+            let weak = cx.entity().downgrade();
+            window.on_next_frame(move |window, cx| {
+                weak.update(cx, |tv, cx| {
+                    if tv.can_export() {
+                        tv.open_export(window, cx);
+                    }
+                })
+                .ok();
+            });
         }
         let p = palette(cx);
         let body = match self.mode {

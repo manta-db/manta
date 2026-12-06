@@ -503,6 +503,11 @@ impl QueryView {
         self.export.open(source, window, cx);
     }
 
+    /// Whether an Export dialog is currently open on this view.
+    pub fn has_export_dialog(&self) -> bool {
+        self.export.dialog().is_some()
+    }
+
     /// Open Export dialog entity, hoisted by `Shell::render`.
     pub fn export_dialog(&self) -> Option<Entity<ExportDialog>> {
         self.export.dialog()
