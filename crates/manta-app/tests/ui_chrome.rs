@@ -107,13 +107,21 @@ fn chrome_builders_construct_for_dark_and_light() {
 
 #[test]
 fn modal_policy_classification() {
-    // Idle Mcp and idle Export are the only DismissOnClick modals.
+    // Idle Mcp, Export, Settings, and Shortcuts are the DismissOnClick modals.
     assert_eq!(
         modal_spec(ModalKind::Mcp, false, false),
         (ModalSize::Medium, ModalBackdropPolicy::DismissOnClick, true)
     );
     assert_eq!(
         modal_spec(ModalKind::Export, false, false),
+        (ModalSize::Medium, ModalBackdropPolicy::DismissOnClick, true)
+    );
+    assert_eq!(
+        modal_spec(ModalKind::Settings, false, false),
+        (ModalSize::Large, ModalBackdropPolicy::DismissOnClick, true)
+    );
+    assert_eq!(
+        modal_spec(ModalKind::Shortcuts, false, false),
         (ModalSize::Medium, ModalBackdropPolicy::DismissOnClick, true)
     );
 
@@ -129,6 +137,8 @@ fn modal_policy_classification() {
         ModalKind::ImportData,
         ModalKind::BackupRestore,
         ModalKind::DataRewind,
+        ModalKind::Settings,
+        ModalKind::Shortcuts,
     ] {
         let (_size, policy, allow_esc) = modal_spec(kind, true, false);
         assert_eq!(policy, ModalBackdropPolicy::RetainFocus);

@@ -1,6 +1,7 @@
 //! GPUI-free logic behind the data grid and schema inspector: object references, the WHERE-bar
 //! policy check, paging, sorting, cell parsing and the reconstructed DDL.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use manta_core::connection::{AccessMode, EngineKind};
@@ -124,15 +125,7 @@ pub fn total_pages(total_rows: Option<u64>, page_size: usize) -> Option<u64> {
 }
 
 fn thousands(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
+    insert_thousands(&n.to_string())
 }
 
 /// How rows in an editable base table are addressed by `UPDATE` / `DELETE`.
@@ -748,8 +741,19 @@ pub fn resolve_columns(
         }
     }
 
+    for name in &prefs.order {
+        for (i, col) in columns.iter().enumerate() {
+            if col.name == *name && !is_hidden[i] && !placed[i] {
+                placed[i] = true;
+                scroll_indices.push(i);
+                break;
+            }
+        }
+    }
+
     for i in 0..columns.len() {
         if !is_hidden[i] && !placed[i] {
+            placed[i] = true;
             scroll_indices.push(i);
         }
     }
@@ -818,6 +822,372 @@ pub fn unhide_and_reveal_column(
     );
     let target = scroll_x_to_reveal_resolved(&resolved, col, scrolled, scroll_viewport_px);
     (changed, resolved, target)
+}
+
+fn clean_pinned_names(prefs: &ColumnLayoutPrefs, columns: &[ColumnInfo]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for name in &prefs.pinned {
+        if columns.iter().any(|c| c.name == *name) && seen.insert(name.clone()) {
+            out.push(name.clone());
+        }
+    }
+    out
+}
+
+fn canonical_scroll_order(
+    prefs: &ColumnLayoutPrefs,
+    columns: &[ColumnInfo],
+    pinned: &[String],
+) -> Vec<String> {
+    let pinned_set: HashSet<&str> = pinned.iter().map(String::as_str).collect();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for name in &prefs.order {
+        if !pinned_set.contains(name.as_str())
+            && columns.iter().any(|c| c.name == *name)
+            && seen.insert(name.clone())
+        {
+            out.push(name.clone());
+        }
+    }
+    for col in columns {
+        if !pinned_set.contains(col.name.as_str()) && seen.insert(col.name.clone()) {
+            out.push(col.name.clone());
+        }
+    }
+    out
+}
+
+fn shift_item(list: &mut Vec<String>, pos: usize, delta: isize) -> bool {
+    let Ok(target) = usize::try_from(pos as isize + delta) else {
+        return false;
+    };
+    if target >= list.len() {
+        return false;
+    }
+    let item = list.remove(pos);
+    list.insert(target, item);
+    true
+}
+
+/// Reorders `dragged_name` relative to `target_name` (`insert_after`: place after target vs
+/// before). `target_in_pinned` determines whether `dragged_name` ends up in `prefs.pinned` or
+/// in `prefs.order`. Initializes `prefs.order` from `columns` if empty and prunes unknown names.
+pub fn reorder_column_layout(
+    prefs: &mut ColumnLayoutPrefs,
+    columns: &[ColumnInfo],
+    dragged_name: &str,
+    target_name: &str,
+    insert_after: bool,
+    target_in_pinned: bool,
+) -> bool {
+    if dragged_name == target_name
+        || !columns.iter().any(|c| c.name == dragged_name)
+        || !columns.iter().any(|c| c.name == target_name)
+    {
+        return false;
+    }
+
+    let mut pinned = clean_pinned_names(prefs, columns);
+    let mut order = canonical_scroll_order(prefs, columns, &pinned);
+    let prev_pinned = pinned.clone();
+    let prev_order = order.clone();
+
+    pinned.retain(|n| n != dragged_name);
+    order.retain(|n| n != dragged_name);
+
+    if target_in_pinned {
+        if let Some(pos) = pinned.iter().position(|n| n == target_name) {
+            let idx = if insert_after { pos + 1 } else { pos };
+            pinned.insert(idx, dragged_name.to_string());
+        } else {
+            pinned.push(dragged_name.to_string());
+        }
+    } else if let Some(pos) = order.iter().position(|n| n == target_name) {
+        let idx = if insert_after { pos + 1 } else { pos };
+        order.insert(idx, dragged_name.to_string());
+    } else {
+        // Target is an overflowed pinned column at the start of the scrollable zone.
+        order.insert(0, dragged_name.to_string());
+    }
+
+    if pinned == prev_pinned && order == prev_order {
+        return false;
+    }
+    prefs.pinned = pinned;
+    prefs.order = order;
+    true
+}
+
+/// Moves `col_name` by `delta` steps (`-1` up/left, `+1` down/right) within its current zone
+/// (`prefs.pinned` if pinned, otherwise `prefs.order` among non-pinned schema columns).
+/// Returns `false` if `col_name` is unknown, `delta == 0`, or at a zone boundary.
+pub fn nudge_column_order(
+    prefs: &mut ColumnLayoutPrefs,
+    columns: &[ColumnInfo],
+    col_name: &str,
+    delta: isize,
+) -> bool {
+    if delta == 0 || !columns.iter().any(|c| c.name == col_name) {
+        return false;
+    }
+
+    let mut pinned = clean_pinned_names(prefs, columns);
+    if let Some(pos) = pinned.iter().position(|n| n == col_name) {
+        if !shift_item(&mut pinned, pos, delta) {
+            return false;
+        }
+        prefs.pinned = pinned;
+        return true;
+    }
+
+    let mut order = canonical_scroll_order(prefs, columns, &pinned);
+    let Some(pos) = order.iter().position(|n| n == col_name) else {
+        return false;
+    };
+    if !shift_item(&mut order, pos, delta) {
+        return false;
+    }
+    prefs.order = order;
+    true
+}
+
+/// Numeric summary for a multi-row focused-column selection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NumericStats {
+    pub count: usize,
+    pub non_null: usize,
+    pub null_count: usize,
+    pub sum: f64,
+    pub avg: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+/// Categorical summary for non-numeric, mixed, or all-NULL selections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CategoricalStats {
+    pub count: usize,
+    pub non_null: usize,
+    pub null_count: usize,
+    pub distinct: usize,
+}
+
+/// Classification of [`SelectionStats`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum SelectionStatsKind {
+    Numeric(NumericStats),
+    Categorical(CategoricalStats),
+}
+
+/// Quick Stats summary for a focused column across a multi-row selection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SelectionStats {
+    pub column: String,
+    pub kind: SelectionStatsKind,
+}
+
+fn parse_numeric_value(value: &Value) -> Option<f64> {
+    match value {
+        Value::Int(i) => Some(*i as f64),
+        Value::Float(f) if f.is_finite() => Some(*f),
+        Value::Text(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                trimmed.parse::<f64>().ok().filter(|f| f.is_finite())
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Aggregates `values` for `column`. Returns `None` when fewer than 2 values are provided.
+/// Computes [`NumericStats`] when all non-null values are finite numbers (including numeric
+/// decimal text) and at least one non-null value exists; otherwise falls back to
+/// [`CategoricalStats`].
+pub fn compute_selection_stats<'a>(
+    column: impl Into<String>,
+    values: impl IntoIterator<Item = &'a Value>,
+) -> Option<SelectionStats> {
+    let mut count = 0_usize;
+    let mut non_null = 0_usize;
+    let mut null_count = 0_usize;
+    let mut distinct = HashSet::new();
+    let mut all_numeric = true;
+    let mut sum = 0.0_f64;
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+
+    for value in values {
+        count += 1;
+        if matches!(value, Value::Null) {
+            null_count += 1;
+            continue;
+        }
+        non_null += 1;
+        distinct.insert(cell_preview(value));
+        if all_numeric {
+            if let Some(num) = parse_numeric_value(value) {
+                sum += num;
+                if num < min {
+                    min = num;
+                }
+                if num > max {
+                    max = num;
+                }
+            } else {
+                all_numeric = false;
+            }
+        }
+    }
+
+    if count < 2 {
+        return None;
+    }
+
+    let kind = if all_numeric && non_null > 0 && sum.is_finite() {
+        let normalize = |x: f64| if x == 0.0 { 0.0 } else { x };
+        let sum = normalize(sum);
+        let avg = normalize(sum / non_null as f64);
+        let min = normalize(min);
+        let max = normalize(max);
+        SelectionStatsKind::Numeric(NumericStats {
+            count,
+            non_null,
+            null_count,
+            sum,
+            avg,
+            min,
+            max,
+        })
+    } else {
+        SelectionStatsKind::Categorical(CategoricalStats {
+            count,
+            non_null,
+            null_count,
+            distinct: distinct.len(),
+        })
+    };
+
+    Some(SelectionStats {
+        column: column.into(),
+        kind,
+    })
+}
+
+fn insert_thousands(digits: &str) -> String {
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn format_stat_number(value: f64) -> String {
+    if !value.is_finite() {
+        return "—".into();
+    }
+    let value = if value == 0.0 { 0.0 } else { value };
+    let abs = value.abs();
+    if abs > 0.0 && (abs < 1e-4 || abs >= 1e15) {
+        return format!("{value:.4e}");
+    }
+    let neg = value < 0.0;
+    let formatted = format!("{abs:.4}");
+    let (int_part, frac_part) = formatted.split_once('.').unwrap_or((&formatted, ""));
+    let frac = frac_part.trim_end_matches('0');
+    let int_with_commas = insert_thousands(int_part);
+    let sign = if neg && (int_part != "0" || !frac.is_empty()) {
+        "-"
+    } else {
+        ""
+    };
+    if frac.is_empty() {
+        format!("{sign}{int_with_commas}")
+    } else {
+        format!("{sign}{int_with_commas}.{frac}")
+    }
+}
+
+/// Formats `stats` for the StatusFooter Quick Stats pill.
+pub fn format_stats_pill(stats: &SelectionStats, compact: bool) -> String {
+    match &stats.kind {
+        SelectionStatsKind::Numeric(n) => {
+            if compact {
+                format!(
+                    "Σ {} · Sum {} · Avg {}",
+                    stats.column,
+                    format_stat_number(n.sum),
+                    format_stat_number(n.avg),
+                )
+            } else {
+                format!(
+                    "Σ {} · Sum {} · Avg {} · Min {} · Max {}",
+                    stats.column,
+                    format_stat_number(n.sum),
+                    format_stat_number(n.avg),
+                    format_stat_number(n.min),
+                    format_stat_number(n.max),
+                )
+            }
+        }
+        SelectionStatsKind::Categorical(c) => {
+            if compact {
+                format!("{} · {} distinct", stats.column, thousands(c.distinct as u64))
+            } else if c.null_count > 0 {
+                format!(
+                    "{} · {} non-null · {} distinct · {} NULL",
+                    stats.column,
+                    thousands(c.non_null as u64),
+                    thousands(c.distinct as u64),
+                    thousands(c.null_count as u64),
+                )
+            } else {
+                format!(
+                    "{} · {} non-null · {} distinct",
+                    stats.column,
+                    thousands(c.non_null as u64),
+                    thousands(c.distinct as u64),
+                )
+            }
+        }
+    }
+}
+
+/// Formats `stats` as a full multi-line hover tooltip.
+pub fn format_stats_tooltip(stats: &SelectionStats) -> String {
+    match &stats.kind {
+        SelectionStatsKind::Numeric(n) => format!(
+            "{} ({} selected, {} non-null, {} NULL)\nSum: {}\nAvg: {}\nMin: {}\nMax: {}",
+            stats.column,
+            thousands(n.count as u64),
+            thousands(n.non_null as u64),
+            thousands(n.null_count as u64),
+            format_stat_number(n.sum),
+            format_stat_number(n.avg),
+            format_stat_number(n.min),
+            format_stat_number(n.max),
+        ),
+        SelectionStatsKind::Categorical(c) => format!(
+            "{} ({} selected, {} non-null, {} NULL)\nDistinct: {}",
+            stats.column,
+            thousands(c.count as u64),
+            thousands(c.non_null as u64),
+            thousands(c.null_count as u64),
+            thousands(c.distinct as u64),
+        ),
+    }
+}
+
+/// Formats `stats` for clipboard copy when clicking the Quick Stats pill.
+pub fn format_stats_clipboard(stats: &SelectionStats) -> String {
+    format_stats_tooltip(stats)
 }
 
 /// The columns a grid row builds, and the widths of the ones it skips on either side.

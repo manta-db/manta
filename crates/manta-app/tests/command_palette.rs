@@ -302,3 +302,41 @@ fn palette_lists_connection_hub_and_compact_density_actions() {
         PaletteTarget::Action(AppAction::ToggleCompactDensity)
     );
 }
+
+#[test]
+fn palette_lists_settings_and_shortcuts_actions() {
+    let expected_settings = if cfg!(target_os = "macos") { "Cmd+," } else { "Ctrl+," };
+    let expected_shortcuts = if cfg!(target_os = "macos") { "Cmd+/" } else { "Ctrl+/" };
+    assert_eq!(AppAction::OpenSettings.shortcut(), Some(expected_settings));
+    assert_eq!(AppAction::OpenShortcuts.shortcut(), Some(expected_shortcuts));
+
+    let items = vec![
+        item("orders", PaletteKind::Table),
+        PaletteItem {
+            title: "Settings".into(),
+            subtitle: None,
+            kind: PaletteKind::Action,
+            target: PaletteTarget::Action(AppAction::OpenSettings),
+        },
+        PaletteItem {
+            title: "Keyboard Shortcuts".into(),
+            subtitle: None,
+            kind: PaletteKind::Action,
+            target: PaletteTarget::Action(AppAction::OpenShortcuts),
+        },
+    ];
+
+    let settings_matches = search(&items, "settings", Some(PaletteKind::Action));
+    assert_eq!(settings_matches, [1]);
+    assert_eq!(
+        items[settings_matches[0]].target,
+        PaletteTarget::Action(AppAction::OpenSettings)
+    );
+
+    let shortcuts_matches = search(&items, "shortcuts", Some(PaletteKind::Action));
+    assert_eq!(shortcuts_matches, [2]);
+    assert_eq!(
+        items[shortcuts_matches[0]].target,
+        PaletteTarget::Action(AppAction::OpenShortcuts)
+    );
+}

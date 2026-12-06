@@ -120,6 +120,8 @@ fn item_icon(item: &PaletteItem) -> IconName {
             AppAction::OpenErDiagram => IconName::Network,
             AppAction::OpenCompareSync => IconName::GitCompare,
             AppAction::OpenServerDashboard => IconName::Server,
+            AppAction::OpenSettings => IconName::Settings,
+            AppAction::OpenShortcuts => IconName::Keyboard,
         },
         (PaletteKind::Connection, _) => IconName::Server,
         (PaletteKind::Database, _) => IconName::Database,

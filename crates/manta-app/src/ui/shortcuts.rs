@@ -40,6 +40,10 @@ gpui_kit::actions!(
         OpenConnectionHub,
         /// Toggles compact grid density (Palette / Toolbar menu).
         ToggleCompactDensity,
+        /// Opens the Settings dialog (Ctrl+,, Cmd+, on macOS).
+        OpenSettings,
+        /// Opens the Keyboard Shortcuts reference dialog (Ctrl+/, Cmd+/ on macOS).
+        OpenShortcuts,
         /// Closes the palette or the "+" menu (Esc).
         CloseOverlay,
         /// Moves a list highlight up (palette, "+" menu).
@@ -264,6 +268,30 @@ const FORMAT_QUERY_KEYS: &str = if cfg!(target_os = "macos") {
 } else {
     "ctrl-shift-l"
 };
+/// Settings dialog chord (bound outside terminals).
+const SETTINGS_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-,"
+} else {
+    "ctrl-,"
+};
+/// Display label for [`OpenSettings`].
+pub const SETTINGS_SHORTCUT_LABEL: &str = if cfg!(target_os = "macos") {
+    "Cmd+,"
+} else {
+    "Ctrl+,"
+};
+/// Keyboard Shortcuts dialog chord (bound outside terminals).
+const SHORTCUTS_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-/"
+} else {
+    "ctrl-/"
+};
+/// Display label for [`OpenShortcuts`].
+pub const SHORTCUTS_SHORTCUT_LABEL: &str = if cfg!(target_os = "macos") {
+    "Cmd+/"
+} else {
+    "Ctrl+/"
+};
 
 /// Whether an app chord stays active while a terminal has focus: only Ctrl+Shift+A
 /// (approvals), Ctrl+Shift+B (right dock) and Ctrl+Shift+P (palette).
@@ -305,6 +333,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         app_binding(IMPORT_KEYS, ImportFile),
         app_binding(ER_DIAGRAM_KEYS, OpenErDiagram),
         app_binding(COMPARE_SYNC_KEYS, OpenCompareSync),
+        app_binding(SETTINGS_KEYS, OpenSettings),
+        app_binding(SHORTCUTS_KEYS, OpenShortcuts),
         app_binding("escape", CloseOverlay),
         KeyBinding::new("up", SelectPrev, Some(COMMAND_PALETTE)),
         KeyBinding::new("down", SelectNext, Some(COMMAND_PALETTE)),
@@ -370,6 +400,201 @@ pub fn swallow_app_shortcuts<E: InteractiveElement>(el: E) -> E {
         .on_action(|_: &ImportFile, _, _| {})
         .on_action(|_: &OpenErDiagram, _, _| {})
         .on_action(|_: &OpenCompareSync, _, _| {})
+        .on_action(|_: &OpenSettings, _, _| {})
+        .on_action(|_: &OpenShortcuts, _, _| {})
+}
+
+/// One entry in the Keyboard Shortcuts reference catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortcutEntry {
+    pub action: &'static str,
+    pub keys: &'static str,
+    pub scope: &'static str,
+}
+
+const fn os_chord(macos: &'static str, other: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        macos
+    } else {
+        other
+    }
+}
+
+/// Complete OS-adapted reference list of Manta keyboard shortcuts.
+pub fn shortcut_reference_entries() -> Vec<ShortcutEntry> {
+    vec![
+        ShortcutEntry {
+            action: "Command Palette",
+            keys: "Ctrl+K / Ctrl+Shift+P",
+            scope: "Global",
+        },
+        ShortcutEntry {
+            action: "Open Table",
+            keys: "Ctrl+O",
+            scope: "Global",
+        },
+        ShortcutEntry {
+            action: "New Query",
+            keys: "Ctrl+N",
+            scope: "Global",
+        },
+        ShortcutEntry {
+            action: "Open Approvals",
+            keys: "Ctrl+Shift+A",
+            scope: "Global",
+        },
+        ShortcutEntry {
+            action: "Toggle Explorer",
+            keys: "Ctrl+B",
+            scope: "Global",
+        },
+        ShortcutEntry {
+            action: "Toggle Right Dock",
+            keys: "Ctrl+Shift+B",
+            scope: "Global",
+        },
+        ShortcutEntry {
+            action: "Settings",
+            keys: SETTINGS_SHORTCUT_LABEL,
+            scope: "Global",
+        },
+        ShortcutEntry {
+            action: "Keyboard Shortcuts",
+            keys: SHORTCUTS_SHORTCUT_LABEL,
+            scope: "Global",
+        },
+        ShortcutEntry {
+            action: "Export Data",
+            keys: os_chord("Cmd+Shift+X", "Ctrl+Shift+X"),
+            scope: "Global",
+        },
+        ShortcutEntry {
+            action: "Import File",
+            keys: os_chord("Cmd+Shift+I", "Ctrl+Shift+I"),
+            scope: "Global",
+        },
+        ShortcutEntry {
+            action: "Open ER Diagram",
+            keys: ER_DIAGRAM_SHORTCUT_LABEL,
+            scope: "Global",
+        },
+        ShortcutEntry {
+            action: "Open Compare & Sync",
+            keys: COMPARE_SYNC_SHORTCUT_LABEL,
+            scope: "Global",
+        },
+        ShortcutEntry {
+            action: "Close Overlay / Modal",
+            keys: "Esc",
+            scope: "Global",
+        },
+        ShortcutEntry {
+            action: "Run Query",
+            keys: os_chord("Cmd+Enter", "Ctrl+Enter"),
+            scope: "Query",
+        },
+        ShortcutEntry {
+            action: "Run All Queries",
+            keys: os_chord("Cmd+Shift+Enter", "Ctrl+Shift+Enter"),
+            scope: "Query",
+        },
+        ShortcutEntry {
+            action: "Save Query",
+            keys: os_chord("Cmd+S", "Ctrl+S"),
+            scope: "Query",
+        },
+        ShortcutEntry {
+            action: "Format SQL",
+            keys: os_chord("Cmd+Shift+L", "Ctrl+Shift+L"),
+            scope: "Query",
+        },
+        ShortcutEntry {
+            action: "Explain Query",
+            keys: os_chord("Cmd+E", "Ctrl+E"),
+            scope: "Query",
+        },
+        ShortcutEntry {
+            action: "Explain Analyze",
+            keys: os_chord("Cmd+Shift+E", "Ctrl+Shift+E"),
+            scope: "Query",
+        },
+        ShortcutEntry {
+            action: "Toggle Query History",
+            keys: os_chord("Cmd+Y", "Ctrl+Shift+H"),
+            scope: "Query",
+        },
+        ShortcutEntry {
+            action: "Navigate Grid Cells",
+            keys: "Arrow Keys",
+            scope: "Grid",
+        },
+        ShortcutEntry {
+            action: "Toggle Cell Inspector",
+            keys: "Space",
+            scope: "Grid",
+        },
+        ShortcutEntry {
+            action: "Copy Cell / Selected Rows",
+            keys: COPY_SHORTCUT_LABEL,
+            scope: "Grid",
+        },
+        ShortcutEntry {
+            action: "Find & Replace",
+            keys: os_chord("Cmd+F", "Ctrl+F"),
+            scope: "Grid",
+        },
+        ShortcutEntry {
+            action: "Commit Staged Edits",
+            keys: os_chord("Cmd+S", "Ctrl+S"),
+            scope: "Grid",
+        },
+        ShortcutEntry {
+            action: "Undo Staged Edit",
+            keys: os_chord("Cmd+Z", "Ctrl+Z"),
+            scope: "Grid",
+        },
+        ShortcutEntry {
+            action: "Delete Selected Rows",
+            keys: DELETE_SHORTCUT_LABEL,
+            scope: "Grid",
+        },
+        ShortcutEntry {
+            action: "Peek Foreign Key (Table)",
+            keys: PEEK_SHORTCUT_LABEL,
+            scope: "Grid",
+        },
+        ShortcutEntry {
+            action: "Peek Foreign Key (Query Result)",
+            keys: QUERY_PEEK_SHORTCUT_LABEL,
+            scope: "Grid",
+        },
+        ShortcutEntry {
+            action: "Refresh ER Diagram",
+            keys: os_chord("Cmd+R", "Ctrl+R"),
+            scope: "ER Diagram",
+        },
+    ]
+}
+
+/// Filters [`shortcut_reference_entries`] case-insensitively across `action`, `keys`, and `scope`.
+pub fn filter_shortcut_entries(query: &str) -> Vec<ShortcutEntry> {
+    let trimmed = query.trim().to_lowercase();
+    let entries = shortcut_reference_entries();
+    if trimmed.is_empty() {
+        return entries;
+    }
+    let terms: Vec<&str> = trimmed.split_whitespace().collect();
+    entries
+        .into_iter()
+        .filter(|entry| {
+            let action = entry.action.to_lowercase();
+            let keys = entry.keys.to_lowercase();
+            let scope = entry.scope.to_lowercase();
+            terms
+                .iter()
+                .all(|t| action.contains(t) || keys.contains(t) || scope.contains(t))
+        })
+        .collect()
 }
 
 /// Registers [`key_bindings`]; call once at startup.

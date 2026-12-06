@@ -3047,6 +3047,7 @@ impl Shell {
             AppAction::OpenErDiagram => self.open_er_diagram_in_active(window, cx),
             AppAction::OpenCompareSync => self.open_compare_sync_in_active(window, cx),
             AppAction::OpenServerDashboard => self.open_server_dashboard_in_active(window, cx),
+            AppAction::OpenSettings | AppAction::OpenShortcuts => {}
         }
         cx.notify();
     }

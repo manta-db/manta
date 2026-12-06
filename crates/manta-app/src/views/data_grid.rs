@@ -1963,6 +1963,7 @@ mod tests {
             widths: Default::default(),
             pinned: vec!["id".into()],
             hidden: vec!["notes".into()],
+            ..Default::default()
         };
         let resolved = resolve_columns(&columns, &[80.0, 140.0, 140.0], &prefs, 1200.0, 44.0);
         let items = column_popover_items(&columns, &prefs, &resolved);

@@ -4,9 +4,10 @@ use gpui_kit::{KeyBinding, Keystroke};
 use manta_app::ui::shortcuts::{
     COMPARE_SYNC, COMPARE_SYNC_SHORTCUT_LABEL, CopyGridCell, DeleteGridRows, ENGINE_PICKER,
     ER_DIAGRAM, ER_DIAGRAM_SHORTCUT_LABEL, OpenCompareSync, OpenConnectionHub, OpenErDiagram,
-    PeekReference, QUERY_RESULT_GRID, QUERY_VIEW, RefreshErDiagram, RunQuery, SelectCellDown,
-    SelectCellLeft, SelectCellRight, SelectCellUp, TABLE_GRID, TERMINAL, ToggleCompactDensity,
-    ToggleExplorer, ToggleInspector, ToggleRightDock, WORKSPACE, allowed_in_terminal, key_bindings,
+    OpenSettings, OpenShortcuts, PeekReference, QUERY_RESULT_GRID, QUERY_VIEW, RefreshErDiagram,
+    RunQuery, SelectCellDown, SelectCellLeft, SelectCellRight, SelectCellUp, TABLE_GRID, TERMINAL,
+    ToggleCompactDensity, ToggleExplorer, ToggleInspector, ToggleRightDock, WORKSPACE,
+    allowed_in_terminal, filter_shortcut_entries, key_bindings, shortcut_reference_entries,
 };
 
 fn ks(source: &'static str) -> Keystroke {
@@ -379,4 +380,61 @@ fn explorer_and_right_dock_chords_preserve_terminal_gating() {
             .iter()
             .all(|b| b.action().type_id() != ToggleCompactDensity.type_id())
     );
+}
+
+#[test]
+fn settings_and_shortcuts_chords_respect_terminal_gating() {
+    let (settings_chord, shortcuts_chord) = if cfg!(target_os = "macos") {
+        ("cmd-,", "cmd-/")
+    } else {
+        ("ctrl-,", "ctrl-/")
+    };
+    assert!(!allowed_in_terminal(&ks("ctrl-,")));
+    assert!(!allowed_in_terminal(&ks("ctrl-/")));
+    assert!(!allowed_in_terminal(&ks(settings_chord)));
+    assert!(!allowed_in_terminal(&ks(shortcuts_chord)));
+
+    let bindings = key_bindings();
+
+    let settings_bindings: Vec<_> = bindings
+        .iter()
+        .filter(|b| b.action().type_id() == OpenSettings.type_id())
+        .collect();
+    assert_eq!(settings_bindings.len(), 1);
+    assert!(is_chord(settings_bindings[0], settings_chord));
+    assert_eq!(
+        settings_bindings[0].predicate().unwrap().to_string(),
+        format!("{WORKSPACE} && !{TERMINAL}")
+    );
+
+    let shortcuts_bindings: Vec<_> = bindings
+        .iter()
+        .filter(|b| b.action().type_id() == OpenShortcuts.type_id())
+        .collect();
+    assert_eq!(shortcuts_bindings.len(), 1);
+    assert!(is_chord(shortcuts_bindings[0], shortcuts_chord));
+    assert_eq!(
+        shortcuts_bindings[0].predicate().unwrap().to_string(),
+        format!("{WORKSPACE} && !{TERMINAL}")
+    );
+}
+
+#[test]
+fn filter_shortcut_entries_matches_action_keys_and_scope() {
+    let all = shortcut_reference_entries();
+    assert!(!all.is_empty());
+    assert_eq!(filter_shortcut_entries(""), all);
+    assert_eq!(filter_shortcut_entries("   "), all);
+
+    let by_action = filter_shortcut_entries("settings");
+    assert!(by_action.iter().any(|e| e.action.to_lowercase().contains("settings")));
+
+    let key_query = if cfg!(target_os = "macos") { "cmd+," } else { "ctrl+," };
+    let by_keys = filter_shortcut_entries(key_query);
+    assert!(by_keys.iter().any(|e| e.keys.eq_ignore_ascii_case(key_query)));
+
+    let by_scope = filter_shortcut_entries("query");
+    assert!(by_scope.iter().any(|e| e.scope.eq_ignore_ascii_case("query")));
+
+    assert!(filter_shortcut_entries("zzzz_no_such_shortcut").is_empty());
 }

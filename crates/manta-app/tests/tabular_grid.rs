@@ -426,6 +426,7 @@ fn jump_to_hidden_column_unhides_and_reveals() {
         widths: HashMap::new(),
         pinned: vec!["id".into()],
         hidden: vec!["c".into()],
+        ..Default::default()
     };
 
     // Grid viewport is 460px, gutter is 44px, pinned `id` is 100px -> scroll viewport is 316px.

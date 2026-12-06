@@ -6,6 +6,7 @@ use manta_core::agent::AgentKind;
 use manta_core::connection::WorktreeKey;
 use manta_core::driver::RoutineInfo;
 
+use super::shortcuts::{SETTINGS_SHORTCUT_LABEL, SHORTCUTS_SHORTCUT_LABEL};
 use crate::state::TabId;
 
 /// Most rows the palette shows for one query.
@@ -64,6 +65,10 @@ pub enum AppAction {
     OpenCompareSync,
     /// Opens the Server Dashboard & Maintenance tab for the active database.
     OpenServerDashboard,
+    /// Opens the Settings dialog.
+    OpenSettings,
+    /// Opens the Keyboard Shortcuts reference dialog.
+    OpenShortcuts,
 }
 
 impl AppAction {
@@ -78,6 +83,8 @@ impl AppAction {
             Self::Import => Some("Ctrl+Shift+I"),
             Self::OpenErDiagram => Some("Ctrl+Shift+D"),
             Self::OpenCompareSync => Some("Ctrl+Shift+Y"),
+            Self::OpenSettings => Some(SETTINGS_SHORTCUT_LABEL),
+            Self::OpenShortcuts => Some(SHORTCUTS_SHORTCUT_LABEL),
             _ => None,
         }
     }

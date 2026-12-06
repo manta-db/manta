@@ -64,11 +64,13 @@ pub enum ModalKind {
     ImportData,
     BackupRestore,
     DataRewind,
+    Settings,
+    Shortcuts,
 }
 
 /// Returns `(size, backdrop_policy, allow_esc)` for a modal dialog.
 ///
-/// - Only idle `Mcp` and idle `Export` dismiss on backdrop click.
+/// - Idle `Mcp`, `Export`, `Settings`, and `Shortcuts` dismiss on backdrop click.
 /// - Any running job (`is_running == true`) retains focus and disallows Esc.
 /// - `CompareSyncConfirm` steps up from `Small` to `Medium` when `has_sql_preview` is true.
 pub const fn modal_spec(
@@ -85,19 +87,24 @@ pub const fn modal_spec(
                 ModalSize::Small
             }
         }
-        ModalKind::Export | ModalKind::ImportSql | ModalKind::Mcp => ModalSize::Medium,
+        ModalKind::Export | ModalKind::ImportSql | ModalKind::Mcp | ModalKind::Shortcuts => {
+            ModalSize::Medium
+        }
         ModalKind::ConnectionForm
         | ModalKind::ConnectionImport
         | ModalKind::ImportData
         | ModalKind::BackupRestore
-        | ModalKind::DataRewind => ModalSize::Large,
+        | ModalKind::DataRewind
+        | ModalKind::Settings => ModalSize::Large,
     };
 
     let policy = if is_running {
         ModalBackdropPolicy::RetainFocus
     } else {
         match kind {
-            ModalKind::Mcp | ModalKind::Export => ModalBackdropPolicy::DismissOnClick,
+            ModalKind::Mcp | ModalKind::Export | ModalKind::Settings | ModalKind::Shortcuts => {
+                ModalBackdropPolicy::DismissOnClick
+            }
             _ => ModalBackdropPolicy::RetainFocus,
         }
     };

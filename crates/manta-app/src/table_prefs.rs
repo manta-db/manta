@@ -32,7 +32,7 @@ pub enum SavedFilterBody {
     RawSql { sql: String },
 }
 
-/// Per-table column widths, pinned-left columns, and hidden columns.
+/// Per-table column widths, pinned-left columns, hidden columns, and custom column order.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ColumnLayoutPrefs {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -41,6 +41,8 @@ pub struct ColumnLayoutPrefs {
     pub pinned: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
 }
 
 /// Per-table saved filters, conditional highlight rules, and column layout.
