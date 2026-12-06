@@ -3206,6 +3206,27 @@ impl TableView {
         }
     }
 
+    /// Measures a container's width during prepaint and triggers one follow-up frame when
+    /// it shifts beyond 0.5 px, so responsive layouts converge without infinite refreshes.
+    fn width_probe(slot: Rc<Cell<Pixels>>, weak: WeakEntity<Self>) -> impl IntoElement {
+        canvas(
+            move |b, window, _| {
+                let next = b.size.width;
+                let prev = slot.get();
+                slot.set(next);
+                if width_probe_changed(prev, next) {
+                    let weak = weak.clone();
+                    window.on_next_frame(move |_, cx| {
+                        weak.update(cx, |_, cx| cx.notify()).ok();
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+    }
+
     fn render_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let density = current_ui_prefs(cx).grid_density;
@@ -3462,13 +3483,7 @@ impl TableView {
             this.toggle_inspector_from_ui(window, cx);
         }));
 
-        let toolbar_bounds = self.toolbar_width.clone();
-        let toolbar_probe = canvas(
-            move |b, _, _| toolbar_bounds.set(b.size.width),
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .size_full();
+        let toolbar_probe = Self::width_probe(self.toolbar_width.clone(), cx.entity().downgrade());
 
         let has_inline_foldable = (0..=3).any(is_inline);
 
@@ -3914,13 +3929,10 @@ impl TableView {
                 None => Self::dismiss_empty_menu(&view, menu, window, cx),
             }
         });
-        let grid_bounds = self.grid_viewport_width.clone();
-        let grid_probe = canvas(
-            move |b, _, _| grid_bounds.set(b.size.width),
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .size_full();
+        let grid_probe = Self::width_probe(
+            self.grid_viewport_width.clone(),
+            cx.entity().downgrade(),
+        );
         let frame = data_grid::frame_resolved(
             cx,
             scroll_header,
@@ -5701,14 +5713,19 @@ fn plan_commit_staged(
     }
 }
 
+fn width_probe_changed(prev: Pixels, next: Pixels) -> bool {
+    next > px(0.) && (f32::from(next) - f32::from(prev)).abs() > 0.5
+}
+
 #[cfg(test)]
 mod tests {
+    use gpui_kit::px;
     use manta_app::row_ops::StagedChanges;
     use manta_core::driver::{ColumnInfo, Value};
 
     use super::{
         CommitPlan, PendingInlineEdit, apply_inline_edit_to_staged, loaded_cell_edit_block_reason,
-        plan_commit_staged,
+        plan_commit_staged, width_probe_changed,
     };
 
     fn col(name: &str, pk: bool, generated: bool) -> ColumnInfo {
@@ -5859,5 +5876,16 @@ mod tests {
             plan_commit_staged(false, &staged, Some("Read-only"), None),
             CommitPlan::Blocked
         );
+    }
+
+    #[test]
+    fn width_probe_changed_triggers_only_above_half_pixel_threshold() {
+        assert!(!width_probe_changed(px(0.), px(0.)));
+        assert!(!width_probe_changed(px(800.), px(0.)));
+        assert!(width_probe_changed(px(0.), px(640.)));
+        assert!(!width_probe_changed(px(640.), px(640.5)));
+        assert!(!width_probe_changed(px(640.5), px(640.)));
+        assert!(width_probe_changed(px(640.), px(640.6)));
+        assert!(width_probe_changed(px(900.), px(620.)));
     }
 }

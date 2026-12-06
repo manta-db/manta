@@ -27,6 +27,7 @@ use manta_app::connection_edit::{
 use manta_app::connection_org::ConnectionFilter;
 use manta_app::er::model::{collect_available_schemas, resolve_schema_filter};
 use manta_app::explorer::{LoadError, Loadable, SchemaGroup, group_objects, shows_schema_level};
+use manta_app::fk_nav::FkTarget;
 use manta_app::form::{StoredSecrets, engine_label};
 use manta_app::grid::object_ref;
 use manta_app::history::{HistoryStore, NewRun, Outcome, Source, TabStart, migrate_legacy};
@@ -929,6 +930,7 @@ impl Shell {
         ) {
             self.load_objects(key, cx);
         }
+        self.sync_table_inspector_flags(cx);
         cx.notify();
     }
 
@@ -1171,6 +1173,7 @@ impl Shell {
             // Only the layout focus: the menu's search field keeps the keyboard.
             if let (Some(group), Some(key)) = (group, self.state.active_worktree_key().cloned()) {
                 self.state.worktree_mut(&key).focus_group(group);
+                self.sync_table_inspector_flags(cx);
             }
             self.plus_menu.detected = self
                 .services
@@ -1334,6 +1337,7 @@ impl Shell {
                 _exit_watch: exit_watch,
             },
         );
+        self.sync_table_inspector_flags(cx);
         cx.notify();
     }
 
@@ -1378,6 +1382,7 @@ impl Shell {
     /// Shows `routine` of `key` in its Routine tab, opening one unless it is already open.
     fn open_routine(&mut self, key: &WorktreeKey, routine: RoutineInfo, cx: &mut Context<Self>) {
         self.state.worktree_mut(key).open_routine(routine);
+        self.sync_table_inspector_flags(cx);
         cx.notify();
     }
 
@@ -1490,6 +1495,7 @@ impl Shell {
         if let Some((view, _)) = self.tables.get(&(key, tab_id)) {
             view.update(cx, |v, cx| v.set_mode_structure(cx));
         }
+        self.sync_table_inspector_flags(cx);
         cx.notify();
     }
 
@@ -1537,13 +1543,7 @@ impl Shell {
             });
             let wk = key.clone();
             let jump_sub = cx.subscribe(&view, move |this, _, event: &OpenJump, cx| {
-                let t = &event.0;
-                this.state.worktree_mut(&wk).open_jump(
-                    t.object.clone(),
-                    t.filter.clone(),
-                    t.tab_title(),
-                );
-                cx.notify();
+                this.open_jump(&wk, &event.0, cx);
             });
             let wk = key.clone();
             let schema_sub = cx.subscribe(&view, move |this, _, event: &TableSchemaChanged, cx| {
@@ -1714,6 +1714,7 @@ impl Shell {
         if let Some(start) = start {
             self.pending_starts.insert((key.clone(), id), start);
         }
+        self.sync_table_inspector_flags(cx);
         cx.notify();
     }
 
@@ -1726,6 +1727,7 @@ impl Shell {
             draft: String::new(),
             saved: None,
         });
+        self.sync_table_inspector_flags(cx);
         cx.notify();
     }
 
@@ -1745,6 +1747,7 @@ impl Shell {
         if self.state.active_worktree_key() == Some(&key) {
             self.ensure_new_table_views(window, cx);
         }
+        self.sync_table_inspector_flags(cx);
         cx.notify();
     }
 
@@ -1868,6 +1871,7 @@ impl Shell {
         if let Some((view, _)) = self.er_diagrams.get(&(key, tab_id)) {
             view.focus_handle(cx).focus(window, cx);
         }
+        self.sync_table_inspector_flags(cx);
         cx.notify();
     }
 
@@ -1996,6 +2000,7 @@ impl Shell {
         if let Some((view, _)) = self.compare_syncs.get(&(key, tab_id)) {
             view.focus_handle(cx).focus(window, cx);
         }
+        self.sync_table_inspector_flags(cx);
         cx.notify();
     }
 
@@ -2096,6 +2101,7 @@ impl Shell {
         if let Some((view, _)) = self.server_dashboards.get(&(key, tab_id)) {
             view.focus_handle(cx).focus(window, cx);
         }
+        self.sync_table_inspector_flags(cx);
         cx.notify();
     }
 
@@ -2223,13 +2229,7 @@ impl Shell {
             });
             let target = key.clone();
             let jumps = cx.subscribe(&view, move |shell, _, event: &OpenJump, cx| {
-                let t = &event.0;
-                shell.state.worktree_mut(&target).open_jump(
-                    t.object.clone(),
-                    t.filter.clone(),
-                    t.tab_title(),
-                );
-                cx.notify();
+                shell.open_jump(&target, &event.0, cx);
             });
             self.queries.insert(
                 (key.clone(), id),
@@ -2246,6 +2246,7 @@ impl Shell {
         self.state
             .worktree_mut(key)
             .open_saved_query(&query.id, &query.name, &query.sql);
+        self.sync_table_inspector_flags(cx);
         cx.notify();
     }
 
@@ -2574,16 +2575,29 @@ impl Shell {
         matches!(tab.kind, TabKind::Table { .. }).then(|| (key.clone(), tab_id))
     }
 
-    pub(crate) fn sync_table_inspector_flags(&self, cx: &mut Context<Self>) {
+    fn open_jump(&mut self, key: &WorktreeKey, target: &FkTarget, cx: &mut Context<Self>) {
+        self.state.worktree_mut(key).open_jump(
+            target.object.clone(),
+            target.filter.clone(),
+            target.tab_title(),
+        );
+        self.sync_table_inspector_flags(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn sync_table_inspector_flags(&self, cx: &mut Context<Self>) -> Vec<WeakEntity<TableView>> {
         let dock_inspector =
             self.right_dock.open && self.right_dock.tab == RightDockTab::Inspector;
         let active = dock_inspector.then(|| self.active_table_slot()).flatten();
+        let mut changed = Vec::new();
         for (slot, (view, _)) in &self.tables {
             let open = active.as_ref() == Some(slot);
             if view.read(cx).is_inspector_open() != open {
                 view.update(cx, |tv, cx| tv.set_inspector_open(open, cx));
+                changed.push(view.downgrade());
             }
         }
+        changed
     }
 
     fn sync_active_inspector(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2610,6 +2624,7 @@ impl Shell {
         self.explorer_menu_open = false;
         self.row_menu = None;
         self.state.open_connection_hub();
+        self.sync_table_inspector_flags(cx);
         cx.notify();
     }
 
@@ -3918,6 +3933,7 @@ impl Shell {
                 for tab_id in closed {
                     self.tables.remove(&(state.key.clone(), tab_id));
                 }
+                self.sync_table_inspector_flags(cx);
             }
             TableOpKind::Rename => {
                 let new_ref = state.renamed_object_ref(input_val);
@@ -5135,6 +5151,14 @@ impl Render for Shell {
         }
         let p = palette(cx);
         self.ensure_table_views(window, cx);
+        let synced_inspectors = self.sync_table_inspector_flags(cx);
+        if !synced_inspectors.is_empty() {
+            window.on_next_frame(move |_, cx| {
+                for weak in synced_inspectors {
+                    weak.update(cx, |_, cx| cx.notify()).ok();
+                }
+            });
+        }
         self.ensure_new_table_views(window, cx);
         self.ensure_er_views(window, cx);
         self.ensure_routine_views(cx);
