@@ -15,7 +15,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -27,7 +26,7 @@ use gpui_kit::component::input::{
     CompletionProvider, Editor, EditorState, Escape, Input, InputEvent, InputState, Rope,
     RopeExt as _,
 };
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -40,26 +39,30 @@ use manta_app::explain::{Plan, parse_plan, run_explain, strip_explain, supports_
 use manta_app::export::dialog::ExportOrigin;
 use manta_app::fk_nav::{FkTarget, PeekSet, PeekState, fk_target, origin_key};
 use manta_app::form::engine_label;
-use manta_app::grid_copy::{CopyFormat, format_cell, format_in_list, format_rows};
-use manta_app::history::{
-    DRAWER_MIN_PX, EDITOR_MIN_PX, NewRun, Outcome, Source, TabStart, explain_source, share_at,
-};
+use manta_app::history::{NewRun, Outcome, Source, TabStart, explain_source};
 use manta_app::query::{
-    QueryRun, RunTarget, SQL_FILE_MAX_BYTES, ScriptRun, exportable, read_sql_file,
-    resolve_run_target, run_query, run_script, run_target_text,
+    QueryBottomState, QueryRun, RunTarget, SQL_FILE_MAX_BYTES, ScriptRun, editor_share_at,
+    exportable, read_sql_file, resolve_run_target, run_query, run_script, run_target_text,
 };
+pub use manta_app::query::QueryBottomTab;
 use manta_app::query_params::{bind_params, param_names};
 use manta_app::sql_complete::{CompletionSchema, SuggestionKind, complete_sql};
 use manta_app::sql_format::format_sql;
 use manta_app::sql_spans::split_statements_with_spans;
 use manta_app::state::now_ms;
-use manta_app::ui::chrome::empty_state;
-use manta_app::ui::components::{focus_on_press, ghost_button, primary_button};
+use manta_app::ui::chrome::{
+    empty_state, partition_toolbar_actions, section_tab_item, sub_strip_frame, view_toolbar_frame,
+};
+use manta_app::ui::components::{
+    access_pill, focus_on_press, ghost_button, icon_button, primary_button,
+};
+use manta_app::ui::prefs::{EDITOR_SHARE_MAX, EDITOR_SHARE_MIN};
 use manta_app::ui::shortcuts::{
     CloseOverlay, ExplainAnalyzeQuery, ExplainQuery, FormatQuery, OpenSqlFile, QUERY_VIEW,
     RunAllQueries, RunQuery, SaveQuery, SaveQueryToFile, ToggleHistory,
 };
-use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette};
+use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette, save_ui_prefs};
+use manta_app::ui::tokens::GridDensity;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{
     ColumnInfo, DriverProvider as _, ObjectSchema, PageRequest, QueryResult, Value,
@@ -71,13 +74,19 @@ use tokio::task::AbortHandle;
 use crate::Services;
 use crate::library::Library;
 use crate::run_history::RunHistory;
-use crate::views::data_grid::{self, WheelGlide, column_widths};
+use crate::views::cell_inspector::CellInspector;
+use crate::views::data_grid;
 use crate::views::er_diagram::helpers::atomic_write_bytes;
 use crate::views::export_controller::{ExportController, ExportSource};
 use crate::views::fk_peek;
 use crate::views::history_drawer::{DrawerEvent, HistoryDrawer};
 use crate::views::plan_panel::{PlanCopied, PlanPanel};
-use crate::views::tabular_grid::OpenJump;
+use crate::views::result_grid::{
+    ResultGridHost, ResultGridState, on_cleared_result, on_new_result,
+    render_columns_popover_button, render_grid_frame, single_origin_table,
+    sync_inspector_if_needed as sync_result_inspector_if_needed, toggle_inspector_from_ui,
+};
+use crate::views::tabular_grid::{OpenJump, RequestCompactDensity, RequestInspectorToggle};
 
 const RUN_SHORTCUT: &str = if cfg!(target_os = "macos") {
     "⌘↩"
@@ -229,16 +238,20 @@ pub struct QueryView {
     generation: u64,
     /// Outcome line: `N rows · X ms`, `N rows affected · X ms` or `Cancelled`.
     status: Option<String>,
-    error: Option<String>,
-    /// Rows of the last read, with their column widths.
-    rows: Option<(QueryResult, Vec<Pixels>)>,
-    /// The bound SQL of the read result in `rows` (what Export → All rows runs again).
+    error: Option<(QueryBottomTab, String)>,
+    /// Active bottom sub-tab (`Results | Explain | History`), cached `QueryResult`, and maximize state.
+    bottom: QueryBottomState,
+    /// True when `bottom.result` came from a typed `EXPLAIN …` run (not exportable as tabular rows).
+    result_is_explain: bool,
+    /// The bound SQL of the read result in `bottom.result` (what Export → All rows runs again).
     shown_sql: Option<String>,
-    /// The last Explain's plan (shown instead of rows), with its copy notice subscription.
+    /// The last Explain's plan, with its copy notice subscription.
     plan: Option<(Entity<PlanPanel>, Subscription)>,
-    list_scroll: UniformListScrollHandle,
-    wheel: WheelGlide,
-    h_scroll: ScrollHandle,
+    /// Shared wide-grid, ColumnsPopover, and read-only CellInspector state.
+    grid: ResultGridState,
+    toolbar_width: Rc<Cell<Pixels>>,
+    /// Editor share (`EDITOR_SHARE_MIN..=EDITOR_SHARE_MAX`) of the vertical split.
+    editor_share: f32,
     runtime: Handle,
     manager: Arc<ConnectionManager>,
     library: Entity<Library>,
@@ -246,11 +259,9 @@ pub struct QueryView {
     pending_record: Option<PendingRecord>,
     /// The History drawer, created the first time it opens and kept for the tab's life.
     drawer: Option<(Entity<HistoryDrawer>, Subscription)>,
-    /// The drawer is shown (in place of the results).
-    drawer_open: bool,
-    /// Bounds of the editor + drawer area, captured while painting (for the drag handle).
+    /// Bounds of the editor + bottom split area, captured while painting (for the splitter).
     body_bounds: Rc<Cell<Bounds<Pixels>>>,
-    /// The drawer's top edge is being dragged.
+    /// The split handle between editor and bottom pane is being dragged.
     dragging: bool,
     /// Id of the saved query this tab edits.
     saved: Option<String>,
@@ -280,6 +291,8 @@ impl EventEmitter<LinkedSaved> for QueryView {}
 impl EventEmitter<OpenQueryTab> for QueryView {}
 impl EventEmitter<FileLinked> for QueryView {}
 impl EventEmitter<OpenJump> for QueryView {}
+impl EventEmitter<RequestInspectorToggle> for QueryView {}
+impl EventEmitter<RequestCompactDensity> for QueryView {}
 
 impl Drop for QueryView {
     fn drop(&mut self) {
@@ -348,6 +361,15 @@ impl QueryView {
                 _ => {}
             },
         )];
+        let editor_share = current_ui_prefs(cx)
+            .editor_share
+            .clamp(EDITOR_SHARE_MIN, EDITOR_SHARE_MAX);
+        let grid = ResultGridState::new(None, window, cx);
+        let open_history = seed.start.is_none() && history.read(cx).open_by_default();
+        let mut bottom = QueryBottomState::default();
+        if open_history {
+            bottom.switch_tab(QueryBottomTab::History);
+        }
         let mut view = Self {
             key,
             connection_name: connection.name.clone(),
@@ -359,16 +381,16 @@ impl QueryView {
             generation: 0,
             status: None,
             error: None,
-            rows: None,
+            bottom,
+            result_is_explain: false,
             shown_sql: None,
             plan: None,
-            list_scroll: UniformListScrollHandle::new(),
-            wheel: WheelGlide::default(),
-            h_scroll: ScrollHandle::new(),
+            grid,
+            toolbar_width: Rc::new(Cell::new(px(0.))),
+            editor_share,
             runtime: services.runtime.clone(),
             manager: services.manager.clone(),
             library,
-            drawer_open: history.read(cx).open_by_default(),
             history,
             pending_record: None,
             drawer: None,
@@ -390,11 +412,34 @@ impl QueryView {
             _subscriptions: subscriptions,
         };
         view.sync_params(window, cx);
-        if view.drawer_open {
-            // A drawer open at startup leaves focus in the editor.
+        if open_history {
+            // Opening on History at startup leaves focus in the editor.
             view.show_drawer(false, window, cx);
         }
         view
+    }
+
+    /// Returns this view's [`CellInspector`] entity for routing into `RightDock`.
+    pub fn inspector(&self) -> &Entity<CellInspector> {
+        &self.grid.inspector
+    }
+
+    /// Returns whether `Shell`'s `RightDock` is currently open on `Inspector` for this view.
+    pub fn is_inspector_open(&self) -> bool {
+        self.grid.inspector_open
+    }
+
+    /// Updates the dock-synced open indicator for the toolbar `Inspector` button.
+    pub fn set_inspector_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.grid.inspector_open != open {
+            self.grid.inspector_open = open;
+            cx.notify();
+        }
+    }
+
+    /// Pushes a fresh [`InspectorSnapshot`] into [`CellInspector`] when `inspector_dirty` is set.
+    pub fn sync_inspector_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        sync_result_inspector_if_needed(self, window, cx);
     }
 
     /// Re-reads the placeholders of the editor text, adding a value field for each new name.
@@ -432,6 +477,7 @@ impl QueryView {
     pub fn set_connection(&mut self, connection: &ConnectionConfig, cx: &mut Context<Self>) {
         self.access = connection.access_mode;
         self.connection_name = connection.name.clone();
+        self.grid.inspector_dirty = true;
         cx.notify();
     }
 
@@ -440,11 +486,10 @@ impl QueryView {
         self.export.running()
     }
 
-    /// Whether the Export button is enabled: an exportable read result, no run, plan or
-    /// export under way.
+    /// Whether the Export button is enabled: an exportable read result, no run or export under way.
     pub fn can_export(&self) -> bool {
         !self.exporting()
-            && self.plan.is_none()
+            && !self.result_is_explain
             && self.running.is_none()
             && self.export_sql().is_some()
     }
@@ -459,20 +504,21 @@ impl QueryView {
     fn export_sql(&self) -> Option<&str> {
         let sql = self.shown_sql.as_deref()?;
         let tabular = self
-            .rows
+            .bottom
+            .result
             .as_ref()
-            .is_some_and(|(result, _)| !result.columns.is_empty());
+            .is_some_and(|result| !result.columns.is_empty());
         (tabular && exportable(self.engine, self.access, sql)).then_some(sql)
     }
 
     /// What the Export dialog exports: the result shown, and its SQL to run again for All rows.
-    /// `None` while a plan shows or a run is under way.
+    /// `None` while a typed-EXPLAIN result shows or a run is under way.
     fn export_source(&self) -> Option<ExportSource> {
-        if self.plan.is_some() || self.running.is_some() {
+        if self.result_is_explain || self.running.is_some() {
             return None;
         }
         let sql = self.export_sql()?.to_string();
-        let (result, _) = self.rows.as_ref()?;
+        let result = self.bottom.result.as_ref()?;
         Some(ExportSource {
             origin: ExportOrigin::Query {
                 sql,
@@ -512,7 +558,7 @@ impl QueryView {
     /// The text to run (selection, or the single statement at cursor) and that text with its
     /// parameters bound. `None` when there is nothing to run, or after showing why parameters
     /// failed to bind.
-    fn bound_text(&mut self, cx: &mut Context<Self>) -> Option<(String, String)> {
+    fn bound_text(&mut self, error_tab: QueryBottomTab, cx: &mut Context<Self>) -> Option<(String, String)> {
         let editor = self.editor.read(cx);
         let text = run_target_text(
             self.engine,
@@ -527,8 +573,8 @@ impl QueryView {
             Ok(sql) => Some((text, sql)),
             Err(err) => {
                 self.status = None;
-                self.error = Some(err);
-                // The error shows where the results are, under the drawer.
+                self.error = Some((error_tab, err));
+                self.bottom.switch_tab(error_tab);
                 self.hide_drawer_for_result(cx);
                 cx.notify();
                 None
@@ -538,8 +584,8 @@ impl QueryView {
 
     fn scroll_offsets(&self) -> (Pixels, Pixels) {
         (
-            self.list_scroll.0.borrow().base_handle.offset().y,
-            self.h_scroll.offset().x,
+            self.grid.list_scroll.0.borrow().base_handle.offset().y,
+            self.grid.h_scroll.offset().x,
         )
     }
 
@@ -552,6 +598,16 @@ impl QueryView {
             }
             cx.notify();
         }
+    }
+
+    fn peek_selected_cell(&mut self, cx: &mut Context<Self>) {
+        let Some((r, c)) = self.grid.selected_cell else {
+            return;
+        };
+        let Some(target) = self.cell_fk_target(r, c) else {
+            return;
+        };
+        self.open_popover(r, c, target, cx);
     }
 
     fn open_popover(&mut self, r: usize, c: usize, target: FkTarget, cx: &mut Context<Self>) {
@@ -638,6 +694,7 @@ impl QueryView {
                 for (table, schema) in loaded {
                     view.origin_schemas.insert(table, schema);
                 }
+                view.grid.inspector_dirty = true;
                 cx.notify();
             })
             .ok();
@@ -645,16 +702,18 @@ impl QueryView {
         .detach();
     }
 
-    /// Clears the last outcome before a new run or explain and hides the History drawer, so the
-    /// result shows (the drawer's open state is not remembered for this); returns the generation.
-    fn start(&mut self, cx: &mut Context<Self>) -> u64 {
+    /// Clears the last query result before a new `RunQuery` / `RunAllQueries` and activates
+    /// `Results`.
+    fn start_run(&mut self, cx: &mut Context<Self>) -> u64 {
         self.hide_drawer_for_result(cx);
+        self.bottom.begin_query();
         self.generation += 1;
         self.status = None;
         self.error = None;
-        self.rows = None;
+        self.result_is_explain = false;
         self.shown_sql = None;
         self.plan = None;
+        on_cleared_result(self, cx);
         self.origin_schemas.clear();
         if let Some(job) = self.origin_task.take() {
             job.abort();
@@ -665,6 +724,18 @@ impl QueryView {
         if let Some(job) = self.peek_task.take() {
             job.abort();
         }
+        self.generation
+    }
+
+    /// Starts an Explain run on the `Explain` tab while keeping any existing `Results` dataset
+    /// intact in memory.
+    fn start_explain(&mut self, cx: &mut Context<Self>) -> u64 {
+        self.hide_drawer_for_result(cx);
+        self.bottom.begin_explain();
+        self.generation += 1;
+        self.status = None;
+        self.error = None;
+        self.plan = None;
         self.generation
     }
 
@@ -696,13 +767,14 @@ impl QueryView {
                     Ok(sql) => sql,
                     Err(err) => {
                         self.status = None;
-                        self.error = Some(err);
+                        self.error = Some((QueryBottomTab::Results, err));
+                        self.bottom.switch_tab(QueryBottomTab::Results);
                         self.hide_drawer_for_result(cx);
                         cx.notify();
                         return;
                     }
                 };
-                let generation = self.start(cx);
+                let generation = self.start_run(cx);
                 // The history keeps the text as written, placeholders included.
                 self.pending_record = Some(PendingRecord {
                     sql: text,
@@ -770,14 +842,15 @@ impl QueryView {
                 Ok(sql) => bound_stmts.push(sql),
                 Err(err) => {
                     self.status = None;
-                    self.error = Some(err);
+                    self.error = Some((QueryBottomTab::Results, err));
+                    self.bottom.switch_tab(QueryBottomTab::Results);
                     self.hide_drawer_for_result(cx);
                     cx.notify();
                     return;
                 }
             }
         }
-        let generation = self.start(cx);
+        let generation = self.start_run(cx);
         self.pending_record = Some(PendingRecord {
             sql: raw_sql,
             source: Source::Query,
@@ -829,15 +902,21 @@ impl QueryView {
             Ok(run) => {
                 self.status = Some(run.summary());
                 if let Some(last) = run.last_result {
-                    let widths = column_widths(&last);
                     let generation = self.generation;
                     self.load_origin_schemas(&last.columns, generation, cx);
-                    self.rows = Some((last, widths));
                     self.shown_sql = run.export_sql;
-                    self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    on_new_result(self, &last, cx);
+                    self.bottom.finish_query(Some(last), false);
+                } else {
+                    self.bottom.finish_query(None, false);
+                    on_cleared_result(self, cx);
                 }
             }
-            Err(err) => self.error = Some(err),
+            Err(err) => {
+                self.error = Some((QueryBottomTab::Results, err));
+                self.bottom.finish_query(None, false);
+                on_cleared_result(self, cx);
+            }
         }
     }
 
@@ -880,7 +959,7 @@ impl QueryView {
         if self.running.is_some() {
             return;
         }
-        let Some((text, bound)) = self.bound_text(cx) else {
+        let Some((text, bound)) = self.bound_text(QueryBottomTab::Explain, cx) else {
             return;
         };
         // Text already written as `EXPLAIN …`: explain the statement after the prefix, with
@@ -889,7 +968,7 @@ impl QueryView {
             Some((statement, asked)) => (statement.to_string(), analyze || asked),
             None => (bound, analyze),
         };
-        let generation = self.start(cx);
+        let generation = self.start_explain(cx);
         self.pending_record = Some(PendingRecord {
             sql: text,
             source: explain_source(analyze, self.engine),
@@ -921,8 +1000,14 @@ impl QueryView {
                 };
                 view.record(outcome, None, cx);
                 match result {
-                    Ok(plan) => view.show_plan(plan, cx),
-                    Err(err) => view.error = Some(err),
+                    Ok(plan) => {
+                        view.show_plan(plan, cx);
+                        view.bottom.finish_explain(true);
+                    }
+                    Err(err) => {
+                        view.error = Some((QueryBottomTab::Explain, err));
+                        view.bottom.finish_explain(false);
+                    }
                 }
                 cx.notify();
             })
@@ -932,9 +1017,9 @@ impl QueryView {
         cx.notify();
     }
 
-    /// Before a run or Explain replaces the plan panel or hides the History drawer: if keyboard
-    /// focus is in one of them, move it to the editor, so focus never ends up outside the tab
-    /// (where its shortcuts stop working).
+    /// Before a run or Explain replaces the plan panel, hides the History drawer, or swaps out
+    /// the results grid: if keyboard focus is in one of them, move it to the editor, so focus
+    /// never ends up outside the tab (where its shortcuts stop working).
     fn reclaim_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let in_panel = self
             .plan
@@ -944,7 +1029,8 @@ impl QueryView {
             .drawer
             .as_ref()
             .is_some_and(|(drawer, _)| drawer.read(cx).has_focus(window, cx));
-        if in_panel || in_drawer {
+        let in_grid = self.grid.grid_focus.is_focused(window);
+        if in_panel || in_drawer || in_grid {
             self.editor
                 .update(cx, |editor, cx| editor.focus(window, cx));
         }
@@ -1004,18 +1090,30 @@ impl QueryView {
                 self.status = Some(run.summary());
                 if !run.write {
                     // An `EXPLAIN …` the user wrote shows as a plan when its output reads as one.
-                    if explained && let Ok(plan) = parse_plan(self.engine, &run.result) {
+                    let has_plan = if explained && let Ok(plan) = parse_plan(self.engine, &run.result)
+                    {
                         self.show_plan(plan, cx);
-                    }
-                    let widths = column_widths(&run.result);
+                        self.result_is_explain = true;
+                        true
+                    } else {
+                        self.result_is_explain = false;
+                        false
+                    };
                     let generation = self.generation;
                     self.load_origin_schemas(&run.result.columns, generation, cx);
-                    self.rows = Some((run.result, widths));
                     self.shown_sql = Some(sql);
-                    self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    on_new_result(self, &run.result, cx);
+                    self.bottom.finish_query(Some(run.result), has_plan);
+                } else {
+                    self.bottom.finish_query(None, false);
+                    on_cleared_result(self, cx);
                 }
             }
-            Err(err) => self.error = Some(err),
+            Err(err) => {
+                self.error = Some((QueryBottomTab::Results, err));
+                self.bottom.finish_query(None, false);
+                on_cleared_result(self, cx);
+            }
         }
     }
 
@@ -1072,7 +1170,12 @@ impl QueryView {
                     cx.emit(FileLinked(path));
                 }
             }
-            Err(err) => self.error = Some(format!("Could not save {name}: {err}")),
+            Err(err) => {
+                self.error = Some((
+                    self.bottom.active_tab,
+                    format!("Could not save {name}: {err}"),
+                ))
+            }
         }
         cx.notify();
     }
@@ -1100,7 +1203,10 @@ impl QueryView {
             this.update(cx, |this, cx| match picked {
                 Ok(Ok(Some(path))) => this.write_file(path, cx),
                 Ok(Err(err)) => {
-                    this.error = Some(format!("Could not open the save dialog: {err}"));
+                    this.error = Some((
+                        this.bottom.active_tab,
+                        format!("Could not open the save dialog: {err}"),
+                    ));
                     cx.notify();
                 }
                 Ok(Ok(None)) | Err(_) => {}
@@ -1125,7 +1231,10 @@ impl QueryView {
                 Ok(Ok(Some(paths))) => paths.into_iter().next(),
                 Ok(Err(err)) => {
                     this.update(cx, |this, cx| {
-                        this.error = Some(format!("Could not open the file picker: {err}"));
+                        this.error = Some((
+                            this.bottom.active_tab,
+                            format!("Could not open the file picker: {err}"),
+                        ));
                         cx.notify();
                     })
                     .ok();
@@ -1159,7 +1268,7 @@ impl QueryView {
                     }
                 }
                 Err(err) => {
-                    this.error = Some(err);
+                    this.error = Some((this.bottom.active_tab, err));
                     cx.notify();
                 }
             })
@@ -1224,14 +1333,10 @@ impl QueryView {
         cx.notify();
     }
 
-    /// Hides the History drawer so a result or an error shows in its place (not remembered as
-    /// the user's choice).
+    /// Hides the History drawer so Results/Explain show instead (without modifying saved pref).
     fn hide_drawer_for_result(&mut self, cx: &mut Context<Self>) {
-        if self.drawer_open {
-            self.drawer_open = false;
-            if let Some((drawer, _)) = &self.drawer {
-                drawer.update(cx, |drawer, _| drawer.hide());
-            }
+        if let Some((drawer, _)) = &self.drawer {
+            drawer.update(cx, |drawer, _| drawer.hide());
         }
     }
 
@@ -1255,7 +1360,7 @@ impl QueryView {
                     window,
                     |this: &mut Self, _, event: &DrawerEvent, window, cx| match event {
                         DrawerEvent::Load(sql) => this.load_history(sql.clone(), window, cx),
-                        DrawerEvent::Close => this.set_drawer(false, window, cx),
+                        DrawerEvent::Close => this.close_history_tab(window, cx),
                         DrawerEvent::OpenTab { sql, start } => cx.emit(OpenQueryTab {
                             sql: sql.clone(),
                             start: *start,
@@ -1271,27 +1376,70 @@ impl QueryView {
                 drawer
             }
         };
-        self.drawer_open = true;
         drawer.update(cx, |drawer, cx| drawer.show(focus, window, cx));
         cx.notify();
     }
 
-    /// Opens or closes the History drawer at the user's request (remembered for new tabs).
-    /// Closing it gives the keyboard back to the editor.
-    fn set_drawer(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Switches the active bottom sub-tab (`Results | Explain | History`) while preserving
+    /// `self.bottom.result` in memory.
+    fn select_bottom_tab(
+        &mut self,
+        tab: QueryBottomTab,
+        focus_drawer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.bottom.active_tab == tab {
+            return;
+        }
+        let in_panel = self
+            .plan
+            .as_ref()
+            .is_some_and(|(panel, _)| panel.read(cx).has_focus(window, cx));
+        let in_drawer = self
+            .drawer
+            .as_ref()
+            .is_some_and(|(drawer, _)| drawer.read(cx).has_focus(window, cx));
+        if (in_panel && tab != QueryBottomTab::Explain)
+            || (in_drawer && tab != QueryBottomTab::History)
+        {
+            self.editor
+                .update(cx, |editor, cx| editor.focus(window, cx));
+        }
+        if tab != QueryBottomTab::History {
+            self.hide_drawer_for_result(cx);
+        }
+        self.bottom.switch_tab(tab);
+        if tab == QueryBottomTab::History {
+            self.show_drawer(focus_drawer, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_history_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bottom.active_tab == QueryBottomTab::History {
+            self.bottom.toggle_history();
+        }
+        self.hide_drawer_for_result(cx);
+        self.editor
+            .update(cx, |editor, cx| editor.focus(window, cx));
+        self.history
+            .update(cx, |history, cx| history.remember_open(false, cx));
+        cx.notify();
+    }
+
+    fn toggle_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.bottom.toggle_history();
         if open {
             self.show_drawer(true, window, cx);
         } else {
-            self.drawer_open = false;
-            if let Some((drawer, _)) = &self.drawer {
-                drawer.update(cx, |drawer, _| drawer.hide());
-            }
+            self.hide_drawer_for_result(cx);
             self.editor
                 .update(cx, |editor, cx| editor.focus(window, cx));
-            cx.notify();
         }
         self.history
             .update(cx, |history, cx| history.remember_open(open, cx));
+        cx.notify();
     }
 
     /// Loads a past run into the editor, replacing its text (Ctrl+Z brings the text back).
@@ -1305,16 +1453,18 @@ impl QueryView {
         cx.notify();
     }
 
-    /// Drags the drawer's top edge to `y`; `done` remembers the height.
-    fn drag_drawer(&mut self, y: Pixels, done: bool, cx: &mut Context<Self>) {
+    /// Drags the vertical splitter to `y`; `done` persists `editor_share` to `UiPrefs`.
+    fn drag_split(&mut self, y: Pixels, done: bool, cx: &mut Context<Self>) {
         let body = self.body_bounds.get();
-        let share = share_at(
+        let share = editor_share_at(
             y.as_f32(),
             body.origin.y.as_f32(),
             body.size.height.as_f32(),
         );
-        self.history
-            .update(cx, |history, cx| history.set_share(share, done, cx));
+        self.editor_share = share;
+        if done {
+            save_ui_prefs(cx, |prefs| prefs.editor_share = share);
+        }
         cx.notify();
     }
 
@@ -1354,12 +1504,14 @@ impl QueryView {
         )
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
+    fn render_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
+        let density = current_ui_prefs(cx).grid_density;
         // The menus' actions go to the editor, inside this tab's key context.
         let run_menu_target = self.editor.focus_handle(cx);
-        let button: AnyElement = if self.running.is_some() {
+        let run_button: AnyElement = if self.running.is_some() {
             ghost_button("query-cancel", "Cancel", Some(IconName::Square))
+                .flex_none()
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx)))
                 .into_any_element()
         } else {
@@ -1384,10 +1536,6 @@ impl QueryView {
                         .menu("Run all", Box::new(RunAllQueries))
                 })
                 .into_any_element()
-        };
-        let status = match (&self.running, &self.status) {
-            (Some(_), _) => Some("Running…".to_string()),
-            (None, status) => status.clone(),
         };
         let menu_target = self.editor.focus_handle(cx);
         let can_analyze = supports_analyze(self.engine);
@@ -1415,6 +1563,7 @@ impl QueryView {
                     .label("Analyze runs the query (read-only) to measure it")
             });
         let format_btn = ghost_button("query-format", "Format", Some(IconName::BroomSparkles))
+            .flex_none()
             .tooltip(format!("Format SQL ({FORMAT_SHORTCUT})"))
             .disabled(self.running.is_some())
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -1439,23 +1588,120 @@ impl QueryView {
                     .menu("Save to File…", Box::new(SaveQueryToFile))
                     .menu("Open SQL File…", Box::new(OpenSqlFile))
             });
-        let readable = self.export_sql().is_some();
+        let readable = self.export_sql().is_some() && !self.result_is_explain;
+        let can_export = self.can_export();
         let export = ghost_button("query-export", "Export", Some(IconName::Download))
-            .disabled(!self.can_export())
+            .flex_none()
+            .disabled(!can_export)
             .when(!readable && self.running.is_none(), |b| {
                 b.tooltip("Only read results can be exported")
             })
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_export(window, cx)));
-        let history = ghost_button("query-history-toggle", "History", Some(IconName::Clock))
-            .tooltip(if cfg!(target_os = "macos") {
-                "History (⌘Y)"
-            } else {
-                "History (Ctrl+Shift+H)"
-            })
-            .selected(self.drawer_open)
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                this.set_drawer(!this.drawer_open, window, cx)
-            }));
+        let columns_popover = render_columns_popover_button(self, "query", window, cx);
+        let inspector_toggle = icon_button(
+            "query-toggle-inspector",
+            IconName::PanelRight,
+            "Toggle Inspector (Space)",
+        )
+        .flex_none()
+        .selected(self.grid.inspector_open)
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            toggle_inspector_from_ui(this, window, cx);
+        }));
+
+        let measured = f32::from(self.toolbar_width.get());
+        let toolbar_px = if measured > 0.0 {
+            measured
+        } else {
+            (f32::from(window.viewport_size().width) - 260.0).max(320.0)
+        };
+        let left_reserved = if self.naming.is_some() { 450.0 } else { 205.0 };
+        let available_right = (toolbar_px - left_reserved - 28.0).max(0.0);
+        let right_spec = [
+            (74.0, false),  // 0: Format
+            (86.0, false),  // 1: Save ▾
+            (74.0, false),  // 2: Export
+            (106.0, true),  // 3: Columns (pinned)
+            (28.0, true),   // 4: Inspector (pinned)
+            (118.0, true),  // 5: access_pill (pinned)
+        ];
+        let (inline_indices, overflow_indices) =
+            partition_toolbar_actions(available_right, &right_spec, 6.0, 28.0);
+        let is_inline = |idx: usize| inline_indices.contains(&idx);
+        let overflow_format = overflow_indices.contains(&0);
+        let overflow_save = overflow_indices.contains(&1);
+        let overflow_export = overflow_indices.contains(&2);
+        let has_overflow_actions = overflow_format || overflow_save || overflow_export;
+        let is_running = self.running.is_some();
+        let weak_more = cx.entity().downgrade();
+        let more_menu = icon_button("query-more-actions", IconName::Ellipsis, "More actions")
+            .flex_none()
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                if overflow_format {
+                    let w = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Format SQL")
+                            .icon(IconName::BroomSparkles)
+                            .disabled(is_running)
+                            .on_click(move |_, window, cx| {
+                                w.update(cx, |this, cx| this.format_editor(window, cx))
+                                    .ok();
+                            }),
+                    );
+                }
+                if overflow_save {
+                    let w_save = weak_more.clone();
+                    let w_save_file = weak_more.clone();
+                    let w_open_file = weak_more.clone();
+                    menu = menu
+                        .item(
+                            PopupMenuItem::new("Save")
+                                .icon(IconName::Save)
+                                .on_click(move |_, window, cx| {
+                                    w_save.update(cx, |this, cx| this.save(window, cx)).ok();
+                                }),
+                        )
+                        .item(PopupMenuItem::new("Save to File…").on_click(
+                            move |_, window, cx| {
+                                w_save_file
+                                    .update(cx, |this, cx| this.save_to_file(window, cx))
+                                    .ok();
+                            },
+                        ))
+                        .item(PopupMenuItem::new("Open SQL File…").on_click(
+                            move |_, window, cx| {
+                                w_open_file
+                                    .update(cx, |this, cx| this.open_file(window, cx))
+                                    .ok();
+                            },
+                        ));
+                }
+                if overflow_export {
+                    let w = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Export…")
+                            .icon(IconName::Download)
+                            .disabled(!can_export)
+                            .on_click(move |_, window, cx| {
+                                w.update(cx, |this, cx| this.open_export(window, cx)).ok();
+                            }),
+                    );
+                }
+                if has_overflow_actions {
+                    menu = menu.separator();
+                }
+                let w_density = weak_more.clone();
+                menu.item(
+                    PopupMenuItem::new("Compact Rows")
+                        .checked(density == GridDensity::Compact)
+                        .on_click(move |_, _, cx| {
+                            w_density
+                                .update(cx, |_, cx| cx.emit(RequestCompactDensity))
+                                .ok();
+                        }),
+                )
+            });
+
         let middle = match &self.naming {
             Some((input, _)) => div()
                 .flex_1()
@@ -1490,327 +1736,334 @@ impl QueryView {
                 .flex_1()
                 .min_w_0()
                 .truncate()
+                .text_xs()
                 .text_color(rgb(p.muted))
                 .child(format!(
-                    "{RUN_SHORTCUT} runs selection or statement at cursor · {RUN_ALL_SHORTCUT} runs all"
+                    "{RUN_SHORTCUT} runs statement · {RUN_ALL_SHORTCUT} runs all"
                 )),
         };
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_1()
-            .bg(rgb(p.tabbar))
-            .border_b_1()
-            .border_color(rgb(p.border))
-            .text_xs()
-            .child(button)
+
+        let toolbar_probe =
+            data_grid::width_probe(self.toolbar_width.clone(), cx.entity().downgrade());
+
+        view_toolbar_frame(p)
+            .relative()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .child(toolbar_probe)
+            .child(run_button)
             .child(explain)
-            .child(format_btn)
-            .child(save)
-            .child(export)
+            .when(is_inline(0), |d| d.child(format_btn))
+            .when(is_inline(1), |d| d.child(save))
             .child(middle)
-            .when_some(status, |d, status| {
-                d.child(div().flex_none().text_color(rgb(p.muted)).child(status))
-            })
-            .child(history)
+            .when(is_inline(2), |d| d.child(export))
+            .child(columns_popover)
+            .child(div().w(px(1.)).h(px(16.)).bg(rgb(p.border)))
+            .child(inspector_toggle)
+            .child(more_menu)
+            .child(div().w(px(1.)).h(px(16.)).bg(rgb(p.border)))
+            .child(access_pill(self.access, cx))
     }
 
-    fn finish_copy(&mut self, text: String, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.status = Some("Copied".into());
+    fn render_bottom_sub_strip(&self, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
+        let active = self.bottom.active_tab;
+        let row_count = self.bottom.result.as_ref().map(|r| r.rows.len());
+        let ms_badge = self
+            .bottom
+            .result
+            .as_ref()
+            .map(|r| format!("{} ms", r.execution_time_ms));
+        let status = match (&self.running, &self.status) {
+            (Some(_), _) => Some("Running…".to_string()),
+            (None, status) => status.clone(),
+        };
+        let (max_icon, max_label, max_tip) = if self.bottom.results_maximized {
+            (
+                IconName::Minimize2,
+                "Restore Results",
+                "Restore editor and results split",
+            )
+        } else {
+            (
+                IconName::Maximize2,
+                "Maximize Results",
+                "Maximize results pane",
+            )
+        };
+
+        sub_strip_frame(p)
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .child(
+                section_tab_item(
+                    "query-tab-results",
+                    "Results",
+                    row_count,
+                    false,
+                    active == QueryBottomTab::Results,
+                    false,
+                    p,
+                )
+                .when_some(ms_badge, |d, ms| {
+                    d.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(p.muted))
+                            .child(ms),
+                    )
+                })
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.select_bottom_tab(QueryBottomTab::Results, false, window, cx);
+                })),
+            )
+            .child(
+                section_tab_item(
+                    "query-tab-explain",
+                    "Explain",
+                    None,
+                    self.plan.is_some(),
+                    active == QueryBottomTab::Explain,
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.select_bottom_tab(QueryBottomTab::Explain, false, window, cx);
+                })),
+            )
+            .child(
+                section_tab_item(
+                    "query-tab-history",
+                    "History",
+                    None,
+                    false,
+                    active == QueryBottomTab::History,
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.select_bottom_tab(QueryBottomTab::History, false, window, cx);
+                })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .justify_end()
+                    .when_some(status, |d, status| {
+                        d.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(p.muted))
+                                .child(status),
+                        )
+                    }),
+            )
+            .child(
+                ghost_button("query-results-maximize", max_label, Some(max_icon))
+                    .xsmall()
+                    .flex_none()
+                    .selected(self.bottom.results_maximized)
+                    .tooltip(max_tip)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.bottom.toggle_maximize();
+                        cx.notify();
+                    })),
+            )
+    }
+
+    fn render_bottom_body(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        match self.bottom.active_tab {
+            QueryBottomTab::Results => match &self.bottom.result {
+                Some(result) if result.columns.is_empty() => {
+                    empty_state(p, "No columns").into_any_element()
+                }
+                Some(_) => render_grid_frame(self, "query", window, cx),
+                None => div().into_any_element(),
+            },
+            QueryBottomTab::Explain => match &self.plan {
+                Some((panel, _)) => panel.clone().into_any_element(),
+                None if !self
+                    .error
+                    .as_ref()
+                    .is_some_and(|(tab, _)| *tab == QueryBottomTab::Explain) =>
+                {
+                    empty_state(p, "Run Explain to inspect the query plan").into_any_element()
+                }
+                None => div().into_any_element(),
+            },
+            QueryBottomTab::History => self
+                .drawer
+                .as_ref()
+                .map(|(drawer, _)| drawer.clone().into_any_element())
+                .unwrap_or_else(|| div().into_any_element()),
+        }
+    }
+}
+
+impl ResultGridHost for QueryView {
+    fn result_data(&self) -> Option<&QueryResult> {
+        self.bottom.result.as_ref()
+    }
+
+    fn grid_state(&self) -> &ResultGridState {
+        &self.grid
+    }
+
+    fn grid_state_mut(&mut self) -> &mut ResultGridState {
+        &mut self.grid
+    }
+
+    fn engine(&self) -> EngineKind {
+        self.engine
+    }
+
+    fn access(&self) -> AccessMode {
+        self.access
+    }
+
+    fn database(&self) -> &str {
+        &self.key.database
+    }
+
+    fn on_grid_status(&mut self, msg: String, cx: &mut Context<Self>) {
+        self.status = Some(msg);
         cx.notify();
     }
 
-    fn copy_result_cell(&mut self, r: usize, c: usize, cx: &mut Context<Self>) {
-        let Some((result, _)) = &self.rows else {
-            return;
-        };
-        let Some(val) = result.rows.get(r).and_then(|row| row.get(c)) else {
-            return;
-        };
-        self.finish_copy(format_cell(val), cx);
+    fn on_inspector_toggle(&mut self, req: RequestInspectorToggle, cx: &mut Context<Self>) {
+        cx.emit(req);
     }
 
-    fn copy_result_row(&mut self, r: usize, format: CopyFormat, cx: &mut Context<Self>) {
-        let Some((result, _)) = &self.rows else {
-            return;
-        };
-        let Some(row) = result.rows.get(r) else {
-            return;
-        };
-        let table = single_origin_table(&result.columns).unwrap_or("results");
-        let text = format_rows(
-            format,
-            self.engine,
-            table,
+    fn cell_fk_target(&self, r: usize, c: usize) -> Option<FkTarget> {
+        let result = self.bottom.result.as_ref()?;
+        let (fk, indices) = origin_key(
             &result.columns,
-            std::slice::from_ref(row),
-        );
-        self.finish_copy(text, cx);
+            c,
+            &self.key.database,
+            &self.origin_schemas,
+        )?;
+        let row = result.rows.get(r)?;
+        let fk_cols: Vec<ColumnInfo> = fk
+            .columns
+            .iter()
+            .map(|name| ColumnInfo {
+                name: name.clone(),
+                data_type: String::new(),
+                nullable: true,
+                is_primary_key: false,
+                default_value: None,
+                is_auto_generated: false,
+                origin: None,
+                is_generated: false,
+                on_update_expr: None,
+                enum_values: Vec::new(),
+            })
+            .collect();
+        let fk_vals: Vec<Value> = indices
+            .iter()
+            .filter_map(|&idx| row.get(idx).cloned())
+            .collect();
+        fk_target(
+            self.engine,
+            self.access,
+            &self.key.database,
+            fk,
+            &fk_cols,
+            &fk_vals,
+        )
     }
 
-    fn copy_result_column_in_list(&mut self, c: usize, cx: &mut Context<Self>) {
-        let Some((result, _)) = &self.rows else {
-            return;
+    fn row_schema(&self, result: &QueryResult) -> Option<ObjectSchema> {
+        single_origin_table(&result.columns)
+            .and_then(|table| self.origin_schemas.get(table).cloned())
+    }
+
+    fn open_fk_popover(&mut self, r: usize, c: usize, target: FkTarget, cx: &mut Context<Self>) {
+        self.open_popover(r, c, target, cx);
+    }
+
+    fn render_cell_popover(
+        &self,
+        r: usize,
+        c: usize,
+        cell_el: AnyElement,
+        cell_id: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(((pr, pc), ref pop_target)) = self.popover else {
+            return cell_el;
         };
-        let values: Vec<&Value> = result.rows.iter().filter_map(|row| row.get(c)).collect();
-        if values.is_empty() {
-            return;
+        if (pr, pc) != (r, c) {
+            return cell_el;
         }
-        let text = format_in_list(self.engine, &values);
-        self.finish_copy(text, cx);
+        let p = palette(cx);
+        let mono = mono_font(cx);
+        let state = self.peeks.get(0).unwrap_or(&PeekState::Loading);
+        let weak_self = cx.entity().downgrade();
+        let w_close = weak_self.clone();
+        let w_open = weak_self;
+        let open_target = pop_target.clone();
+        Popover::new(("query-fk-peek-popover", cell_id))
+            .anchor(Anchor::TopLeft)
+            .open(true)
+            .on_open_change(move |open, _, cx| {
+                if !open {
+                    w_close
+                        .update(cx, |this, cx| this.close_popover(cx))
+                        .ok();
+                }
+            })
+            .trigger(fk_peek::CellAnchor(cell_el))
+            .p_2()
+            .child(fk_peek::peek_popover_card(
+                p,
+                pop_target,
+                state,
+                mono,
+                move |_, _, cx| {
+                    w_open
+                        .update(cx, |this, cx| {
+                            this.close_popover(cx);
+                            cx.emit(OpenJump(open_target.clone()));
+                        })
+                        .ok();
+                },
+            ))
+            .into_any_element()
     }
 
-    fn render_results(&self, cx: &mut Context<Self>) -> AnyElement {
-        let p = palette(cx);
-        if let Some((panel, _)) = &self.plan {
-            return panel.clone().into_any_element();
+    fn open_jump(&mut self, target: FkTarget, cx: &mut Context<Self>) {
+        cx.emit(OpenJump(target));
+    }
+
+    fn peek_selected(&mut self, cx: &mut Context<Self>) {
+        self.peek_selected_cell(cx);
+    }
+
+    fn on_grid_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.popover.is_some() {
+            self.close_popover(cx);
+            self.grid.grid_focus.focus(window, cx);
+            return true;
         }
-        match &self.rows {
-            Some((result, _)) if result.columns.is_empty() => {
-                empty_state(p, "No columns").into_any_element()
-            }
-            Some((result, widths)) => {
-                let header = data_grid::header_row(
-                    p,
-                    result.columns.iter().enumerate().map(|(c, column)| {
-                        data_grid::header_cell(p, c, widths[c], column, column.is_primary_key, None)
-                    }),
-                );
-                let rows = uniform_list(
-                    "query-rows",
-                    result.rows.len(),
-                    cx.processor(|this, range: Range<usize>, window, cx| match &this.rows {
-                        Some((result, widths)) => {
-                            let mono = mono_font(cx);
-                            let weak_self = cx.entity().downgrade();
-                            let col_count = result.columns.len();
-                            data_grid::read_only_rows_with(
-                                p,
-                                result,
-                                widths,
-                                range,
-                                &this.h_scroll,
-                                window,
-                                |r, c, cell| {
-                                    let cell_id = r * col_count + c;
-                                    let target = origin_key(
-                                        &result.columns,
-                                        c,
-                                        &this.key.database,
-                                        &this.origin_schemas,
-                                    )
-                                    .and_then(
-                                        |(fk, indices)| {
-                                            let row = result.rows.get(r)?;
-                                            let fk_cols: Vec<ColumnInfo> = fk
-                                                .columns
-                                                .iter()
-                                                .map(|name| ColumnInfo {
-                                                    name: name.clone(),
-                                                    data_type: String::new(),
-                                                    nullable: true,
-                                                    is_primary_key: false,
-                                                    default_value: None,
-                                                    is_auto_generated: false,
-                                                    origin: None,
-                                                    is_generated: false,
-                                                    on_update_expr: None,
-                                                    enum_values: Vec::new(),
-                                                })
-                                                .collect();
-                                            let fk_vals: Vec<Value> = indices
-                                                .iter()
-                                                .filter_map(|&idx| row.get(idx).cloned())
-                                                .collect();
-                                            fk_target(
-                                                this.engine,
-                                                this.access,
-                                                &this.key.database,
-                                                fk,
-                                                &fk_cols,
-                                                &fk_vals,
-                                            )
-                                        },
-                                    );
-                                    let weak_menu = weak_self.clone();
-                                    let cell = if let Some(ref target) = target {
-                                        let tip = target.tooltip();
-                                        let arrow_target = target.clone();
-                                        cell.pr(px(22.)).child(
-                                            data_grid::fk_arrow(p, cell_id, tip).on_click(
-                                                cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                                    cx.stop_propagation();
-                                                    cx.emit(OpenJump(arrow_target.clone()));
-                                                }),
-                                            ),
-                                        )
-                                    } else {
-                                        cell
-                                    };
-                                    let menu_target = target;
-                                    let cell_el: AnyElement = cell
-                                        .context_menu(move |mut menu, window, cx| {
-                                            if let Some(ref t) = menu_target {
-                                                let pt = t.clone();
-                                                let ot = t.clone();
-                                                let w_preview = weak_menu.clone();
-                                                let w_open = weak_menu.clone();
-                                                menu = menu
-                                                    .item(
-                                                        PopupMenuItem::new(format!(
-                                                            "Preview {} row",
-                                                            pt.table
-                                                        ))
-                                                        .on_click(move |_, _, cx| {
-                                                            w_preview
-                                                                .update(cx, |this, cx| {
-                                                                    this.open_popover(
-                                                                        r,
-                                                                        c,
-                                                                        pt.clone(),
-                                                                        cx,
-                                                                    )
-                                                                })
-                                                                .ok();
-                                                        }),
-                                                    )
-                                                    .item(
-                                                        PopupMenuItem::new(format!(
-                                                            "Open {} in new tab",
-                                                            ot.table
-                                                        ))
-                                                        .on_click(move |_, _, cx| {
-                                                            w_open
-                                                                .update(cx, |_, cx| {
-                                                                    cx.emit(OpenJump(ot.clone()))
-                                                                })
-                                                                .ok();
-                                                        }),
-                                                    )
-                                                    .separator();
-                                            }
-                                            let w_cell = weak_menu.clone();
-                                            let w_row = weak_menu.clone();
-                                            let w_col_in = weak_menu.clone();
-                                            menu.item(PopupMenuItem::new("Copy cell").on_click(
-                                                move |_, _, cx| {
-                                                    w_cell
-                                                        .update(cx, |this, cx| {
-                                                            this.copy_result_cell(r, c, cx)
-                                                        })
-                                                        .ok();
-                                                },
-                                            ))
-                                            .submenu(
-                                                "Copy row",
-                                                window,
-                                                cx,
-                                                move |sub, _, _| {
-                                                    [
-                                                        ("TSV", CopyFormat::Tsv),
-                                                        ("CSV", CopyFormat::Csv),
-                                                        ("JSON", CopyFormat::Json),
-                                                        ("Markdown", CopyFormat::Markdown),
-                                                        ("SQL INSERT", CopyFormat::SqlInsert),
-                                                        ("SQL UPDATE", CopyFormat::SqlUpdate),
-                                                    ]
-                                                    .into_iter()
-                                                    .fold(sub, |sub, (label, fmt)| {
-                                                        let w = w_row.clone();
-                                                        sub.item(
-                                                            PopupMenuItem::new(label).on_click(
-                                                                move |_, _, cx| {
-                                                                    w.update(cx, |this, cx| {
-                                                                        this.copy_result_row(
-                                                                            r, fmt, cx,
-                                                                        )
-                                                                    })
-                                                                    .ok();
-                                                                },
-                                                            ),
-                                                        )
-                                                    })
-                                                },
-                                            )
-                                            .item(
-                                                PopupMenuItem::new("Copy column as IN (…)")
-                                                    .on_click(move |_, _, cx| {
-                                                        w_col_in
-                                                            .update(cx, |this, cx| {
-                                                                this.copy_result_column_in_list(
-                                                                    c, cx,
-                                                                )
-                                                            })
-                                                            .ok();
-                                                    }),
-                                            )
-                                        })
-                                        .into_any_element();
-                                    if let Some(((pr, pc), ref pop_target)) = this.popover
-                                        && (pr, pc) == (r, c)
-                                    {
-                                        let state =
-                                            this.peeks.get(0).unwrap_or(&PeekState::Loading);
-                                        let w_close = weak_self.clone();
-                                        let w_open = weak_self.clone();
-                                        let open_target = pop_target.clone();
-                                        Popover::new(("query-fk-peek-popover", cell_id))
-                                            .anchor(Anchor::TopLeft)
-                                            .open(true)
-                                            .on_open_change(move |open, _, cx| {
-                                                if !open {
-                                                    w_close
-                                                        .update(cx, |this, cx| {
-                                                            this.close_popover(cx)
-                                                        })
-                                                        .ok();
-                                                }
-                                            })
-                                            .trigger(fk_peek::CellAnchor(cell_el))
-                                            .p_2()
-                                            .child(fk_peek::peek_popover_card(
-                                                p,
-                                                pop_target,
-                                                state,
-                                                mono.clone(),
-                                                move |_, _, cx| {
-                                                    w_open
-                                                        .update(cx, |this, cx| {
-                                                            this.close_popover(cx);
-                                                            cx.emit(OpenJump(open_target.clone()));
-                                                        })
-                                                        .ok();
-                                                },
-                                            ))
-                                            .into_any_element()
-                                    } else {
-                                        cell_el
-                                    }
-                                },
-                            )
-                        }
-                        None => Vec::new(),
-                    }),
-                );
-                data_grid::frame(
-                    cx,
-                    header,
-                    rows,
-                    widths,
-                    &self.list_scroll,
-                    &self.h_scroll,
-                    &self.wheel,
-                    data_grid::RowNumberGutter::simple(result.rows.len()),
-                    None,
-                )
-                .into_any_element()
-            }
-            None => div().into_any_element(),
+        if self.grid.columns_popover_open {
+            self.grid.columns_popover_open = false;
+            self.grid.grid_focus.focus(window, cx);
+            cx.notify();
+            return true;
         }
+        if self.grid.inspector_open {
+            cx.emit(RequestInspectorToggle::Close);
+            return true;
+        }
+        false
     }
 }
 
@@ -1823,8 +2076,10 @@ impl Render for QueryView {
             if let Some(job) = self.peek_task.take() {
                 job.abort();
             }
-            self.editor
-                .update(cx, |editor, cx| editor.focus(window, cx));
+            self.grid.grid_focus.focus(window, cx);
+        }
+        if self.grid.inspector_open && self.grid.inspector_dirty {
+            self.sync_inspector_if_needed(window, cx);
         }
         let p = palette(cx);
         let bounds = self.body_bounds.clone();
@@ -1833,11 +2088,75 @@ impl Render for QueryView {
             .size_full();
         let toast = self.export.render_toast(cx);
         let strip = self.export.render_strip(cx);
-        let drawer = self
-            .drawer
+        let maximized = self.bottom.results_maximized;
+        let active_error = self
+            .error
             .as_ref()
-            .filter(|_| self.drawer_open)
-            .map(|(drawer, _)| drawer.clone());
+            .filter(|(tab, _)| *tab == self.bottom.active_tab)
+            .map(|(_, err)| err.clone());
+        let editor_box = if maximized {
+            div().flex_none().h(px(0.)).overflow_hidden().child(
+                Editor::new(&self.editor).bordered(false).size_full(),
+            )
+        } else {
+            div()
+                .flex_none()
+                .h(relative(self.editor_share))
+                .min_h(px(48.))
+                .child(Editor::new(&self.editor).bordered(false).size_full())
+        };
+        let dragging = self.dragging;
+        let splitter = (!maximized).then(|| {
+            div()
+                .id("query-split-handle")
+                .group("query-split-handle")
+                .flex_none()
+                .h(px(6.))
+                .flex()
+                .items_center()
+                .cursor_row_resize()
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(if dragging { 2. } else { 1. }))
+                        .bg(rgb(if dragging { p.accent } else { p.border }))
+                        .group_hover("query-split-handle", |s| s.h(px(2.)).bg(rgb(p.accent))),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                        this.dragging = true;
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }),
+                )
+        });
+        let bottom_pane = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .when(maximized, |d| d.border_t_1().border_color(rgb(p.border)))
+            .child(self.render_bottom_sub_strip(cx))
+            .when_some(active_error, |d, err| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px_3()
+                        .py_1()
+                        .text_xs()
+                        .text_color(rgb(p.danger))
+                        .child(err),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(self.render_bottom_body(window, cx))
+                    .children(toast),
+            );
         let main = div()
             .relative()
             .flex_1()
@@ -1846,74 +2165,9 @@ impl Render for QueryView {
             .flex()
             .flex_col()
             .child(probe)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(EDITOR_MIN_PX))
-                    .child(Editor::new(&self.editor).bordered(false).size_full()),
-            );
-        let main = match drawer {
-            // The drawer takes the results' place; they stay as they were, hidden.
-            Some(drawer) => main
-                .child(
-                    div()
-                        .id("history-drawer-handle")
-                        .group("history-drawer-handle")
-                        .flex_none()
-                        // A 7 px band to grab, drawn as a hairline that lights up on hover.
-                        .h(px(7.))
-                        .flex()
-                        .items_center()
-                        .cursor_row_resize()
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(1.))
-                                .bg(rgb(p.border))
-                                .group_hover("history-drawer-handle", |s| {
-                                    s.h(px(2.)).bg(rgb(p.accent))
-                                }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                                this.dragging = true;
-                                window.prevent_default();
-                                cx.stop_propagation();
-                            }),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .h(relative(self.history.read(cx).share()))
-                        .min_h(px(DRAWER_MIN_PX))
-                        .child(drawer),
-                ),
-            None => main.child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .border_t_1()
-                    .border_color(rgb(p.border))
-                    .when_some(self.error.clone(), |d, err| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .px_3()
-                                .py_1()
-                                .text_xs()
-                                .text_color(rgb(p.danger))
-                                .child(err),
-                        )
-                    })
-                    .child(div().flex_1().min_h_0().child(self.render_results(cx))),
-            ),
-        };
-        // The toast sits in the results' (or the drawer's) bottom-right corner.
-        let main = main.children(toast);
+            .child(editor_box)
+            .children(splitter)
+            .child(bottom_pane);
         div()
             .key_context(QUERY_VIEW)
             .on_action(cx.listener(|this, _: &SaveQuery, window, cx| this.save(window, cx)))
@@ -1941,17 +2195,24 @@ impl Render for QueryView {
                 this.explain(true, cx)
             }))
             .on_action(cx.listener(|this, _: &ToggleHistory, window, cx| {
-                this.set_drawer(!this.drawer_open, window, cx)
+                this.toggle_history(window, cx)
             }))
             .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
                 if this.popover.is_some() {
                     this.close_popover(cx);
                     this.editor
                         .update(cx, |editor, cx| editor.focus(window, cx));
+                } else if this.grid.columns_popover_open {
+                    this.grid.columns_popover_open = false;
+                    cx.notify();
+                } else if this.grid.inspector_open {
+                    cx.emit(RequestInspectorToggle::Close);
+                } else {
+                    cx.propagate();
                 }
             }))
-            // A press on the results, the gaps or the toolbar keeps typing in the editor;
-            // the toolbar's buttons and fields take focus themselves.
+            // A press on the editor gaps or toolbar keeps typing in the editor;
+            // the toolbar's buttons, fields, and the results grid take focus themselves.
             .on_mouse_down(
                 MouseButton::Left,
                 focus_on_press(self.editor.focus_handle(cx)),
@@ -1961,17 +2222,17 @@ impl Render for QueryView {
                     return;
                 }
                 if event.pressed_button == Some(MouseButton::Left) {
-                    this.drag_drawer(event.position.y, false, cx);
+                    this.drag_split(event.position.y, false, cx);
                 } else {
                     this.dragging = false;
-                    this.drag_drawer(event.position.y, true, cx);
+                    this.drag_split(event.position.y, true, cx);
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseUpEvent, _, cx| {
                     if std::mem::take(&mut this.dragging) {
-                        this.drag_drawer(event.position.y, true, cx);
+                        this.drag_split(event.position.y, true, cx);
                     }
                 }),
             )
@@ -1980,28 +2241,12 @@ impl Render for QueryView {
             .flex()
             .flex_col()
             .bg(rgb(p.panel))
-            .child(self.render_toolbar(cx))
-            .children(self.render_params(cx))
+            .child(self.render_toolbar(window, cx))
+            .when(!maximized, |d| d.children(self.render_params(cx)))
             .child(div().flex_1().min_h_0().flex().child(main))
-            // No bottom bar here: the running strip goes under the results.
             .children(strip)
             .children(self.export.render_dialog())
     }
-}
-
-/// Returns the shared origin table name when every column in `columns` comes from one table
-/// (matching both database and table name so cross-database joins of identically named tables
-/// do not falsely collide).
-fn single_origin_table(columns: &[ColumnInfo]) -> Option<&str> {
-    let first = columns.first()?.origin.as_ref()?;
-    columns
-        .iter()
-        .all(|c| {
-            c.origin
-                .as_ref()
-                .is_some_and(|o| o.database == first.database && o.table == first.table)
-        })
-        .then_some(first.table.as_str())
 }
 
 /// A file's name for status lines and tab titles.

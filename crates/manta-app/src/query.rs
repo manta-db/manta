@@ -526,6 +526,101 @@ pub fn completions(prefix: &str, names: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Active sub-tab in `QueryView`'s bottom pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QueryBottomTab {
+    #[default]
+    Results,
+    Explain,
+    History,
+}
+
+/// Pure bottom-pane state for a Query tab: active sub-tab, cached query result (preserved across
+/// `Results | Explain | History` switches), explain availability, and maximize toggle.
+#[derive(Debug, Clone, Default)]
+pub struct QueryBottomState {
+    pub active_tab: QueryBottomTab,
+    pub result: Option<QueryResult>,
+    pub has_plan: bool,
+    pub results_maximized: bool,
+    last_non_history_tab: QueryBottomTab,
+}
+
+impl QueryBottomState {
+    /// Switches the visible bottom tab without disturbing the cached [`QueryResult`] or plan.
+    pub fn switch_tab(&mut self, tab: QueryBottomTab) {
+        self.active_tab = tab;
+        if tab != QueryBottomTab::History {
+            self.last_non_history_tab = tab;
+        }
+    }
+
+    /// Toggles between `History` and the most recent non-history tab, returning `true` when
+    /// `History` is now active.
+    pub fn toggle_history(&mut self) -> bool {
+        if self.active_tab == QueryBottomTab::History {
+            self.active_tab = self.last_non_history_tab;
+            false
+        } else {
+            self.last_non_history_tab = self.active_tab;
+            self.active_tab = QueryBottomTab::History;
+            true
+        }
+    }
+
+    /// Prepares state for a new `RunQuery` / `RunAllQueries` execution.
+    pub fn begin_query(&mut self) {
+        self.result = None;
+        self.has_plan = false;
+        self.active_tab = QueryBottomTab::Results;
+        self.last_non_history_tab = QueryBottomTab::Results;
+    }
+
+    /// Stores a completed query execution result and auto-selects `Explain` if a typed
+    /// `EXPLAIN` produced a parsed plan, otherwise `Results`.
+    pub fn finish_query(&mut self, result: Option<QueryResult>, has_plan: bool) {
+        self.result = result;
+        self.has_plan = has_plan;
+        self.active_tab = if has_plan {
+            QueryBottomTab::Explain
+        } else {
+            QueryBottomTab::Results
+        };
+        self.last_non_history_tab = self.active_tab;
+    }
+
+    /// Prepares state for an Explain execution while preserving the existing `Results` dataset.
+    pub fn begin_explain(&mut self) {
+        self.has_plan = false;
+        self.active_tab = QueryBottomTab::Explain;
+        self.last_non_history_tab = QueryBottomTab::Explain;
+    }
+
+    /// Finishes an Explain execution and keeps `Explain` selected while preserving `result`.
+    pub fn finish_explain(&mut self, succeeded: bool) {
+        self.has_plan = succeeded;
+        self.active_tab = QueryBottomTab::Explain;
+        self.last_non_history_tab = QueryBottomTab::Explain;
+    }
+
+    /// Toggles maximized mode for the bottom pane.
+    pub fn toggle_maximize(&mut self) {
+        self.results_maximized = !self.results_maximized;
+    }
+}
+
+/// Computes the clamped editor height share (`EDITOR_SHARE_MIN..=EDITOR_SHARE_MAX`) for a
+/// vertical splitter drag at `pointer_y` inside a body spanning `body_top..body_top+body_height`.
+pub fn editor_share_at(pointer_y: f32, body_top: f32, body_height: f32) -> f32 {
+    if !body_height.is_finite() || body_height <= 1.0 {
+        return crate::ui::prefs::DEFAULT_EDITOR_SHARE;
+    }
+    ((pointer_y - body_top) / body_height).clamp(
+        crate::ui::prefs::EDITOR_SHARE_MIN,
+        crate::ui::prefs::EDITOR_SHARE_MAX,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -564,5 +659,16 @@ mod tests {
                 assert!(exportable(engine, access, "EXPLAIN SELECT 1"), "{engine:?}");
             }
         }
+    }
+
+    #[test]
+    fn editor_share_at_clamps_to_bounds_and_handles_degenerate_heights() {
+        use crate::ui::prefs::{DEFAULT_EDITOR_SHARE, EDITOR_SHARE_MAX, EDITOR_SHARE_MIN};
+
+        assert_eq!(editor_share_at(500.0, 100.0, 800.0), 0.5);
+        assert_eq!(editor_share_at(0.0, 100.0, 800.0), EDITOR_SHARE_MIN);
+        assert_eq!(editor_share_at(1200.0, 100.0, 800.0), EDITOR_SHARE_MAX);
+        assert_eq!(editor_share_at(10.0, 0.0, 0.0), DEFAULT_EDITOR_SHARE);
+        assert_eq!(editor_share_at(10.0, 0.0, f32::NAN), DEFAULT_EDITOR_SHARE);
     }
 }

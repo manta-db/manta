@@ -378,3 +378,104 @@ async fn run_script_policy_atomicity_and_read_vs_write_paths() {
         None
     );
 }
+
+#[test]
+fn query_bottom_tab_preserves_result_across_history_and_explain_switches() {
+    use manta_app::query::{QueryBottomState, QueryBottomTab};
+    use manta_core::driver::{ColumnInfo, QueryResult};
+
+    let sample_result = |tag: &str| QueryResult {
+        columns: vec![ColumnInfo {
+            name: "id".into(),
+            data_type: "INTEGER".into(),
+            nullable: false,
+            is_primary_key: true,
+            default_value: None,
+            is_auto_generated: false,
+            origin: None,
+            is_generated: false,
+            on_update_expr: None,
+            enum_values: Vec::new(),
+        }],
+        rows: vec![vec![Value::Text(tag.into())]],
+        rows_affected: 0,
+        execution_time_ms: 14,
+        truncated: false,
+        total_count: None,
+        row_ids: Vec::new(),
+    };
+
+    let mut state = QueryBottomState::default();
+    assert_eq!(state.active_tab, QueryBottomTab::Results);
+    assert!(state.result.is_none());
+    assert!(!state.results_maximized);
+
+    // Completing a RunQuery selects Results and stores the QueryResult.
+    state.begin_query();
+    state.finish_query(Some(sample_result("first")), false);
+    assert_eq!(state.active_tab, QueryBottomTab::Results);
+    assert_eq!(
+        state.result.as_ref().unwrap().rows[0][0],
+        Value::Text("first".into())
+    );
+
+    // Toggling Results -> History -> Results preserves the in-memory QueryResult.
+    state.switch_tab(QueryBottomTab::History);
+    assert_eq!(state.active_tab, QueryBottomTab::History);
+    assert_eq!(
+        state.result.as_ref().unwrap().rows[0][0],
+        Value::Text("first".into())
+    );
+
+    state.switch_tab(QueryBottomTab::Results);
+    assert_eq!(state.active_tab, QueryBottomTab::Results);
+    assert_eq!(
+        state.result.as_ref().unwrap().rows[0][0],
+        Value::Text("first".into())
+    );
+
+    // Running Explain auto-selects Explain when complete, while preserving the prior QueryResult.
+    state.begin_explain();
+    state.finish_explain(true);
+    assert_eq!(state.active_tab, QueryBottomTab::Explain);
+    assert!(state.has_plan);
+    assert_eq!(
+        state.result.as_ref().unwrap().rows[0][0],
+        Value::Text("first".into())
+    );
+
+    // Switching back from Explain to Results still shows the preserved QueryResult.
+    state.switch_tab(QueryBottomTab::Results);
+    assert_eq!(state.active_tab, QueryBottomTab::Results);
+    assert_eq!(
+        state.result.as_ref().unwrap().rows[0][0],
+        Value::Text("first".into())
+    );
+
+    // Toggling History via shortcut switches to History and back to last non-history tab.
+    assert!(state.toggle_history());
+    assert_eq!(state.active_tab, QueryBottomTab::History);
+    assert!(!state.toggle_history());
+    assert_eq!(state.active_tab, QueryBottomTab::Results);
+
+    // Running another query auto-selects Results with the new result.
+    state.switch_tab(QueryBottomTab::History);
+    state.begin_query();
+    state.finish_query(Some(sample_result("second")), false);
+    assert_eq!(state.active_tab, QueryBottomTab::Results);
+    assert!(!state.has_plan);
+    assert_eq!(
+        state.result.as_ref().unwrap().rows[0][0],
+        Value::Text("second".into())
+    );
+
+    // Maximize toggle flips results_maximized without dropping the result.
+    state.toggle_maximize();
+    assert!(state.results_maximized);
+    assert_eq!(
+        state.result.as_ref().unwrap().rows[0][0],
+        Value::Text("second".into())
+    );
+    state.toggle_maximize();
+    assert!(!state.results_maximized);
+}

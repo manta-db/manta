@@ -229,13 +229,21 @@ pub fn header_cell(
     pk: bool,
     sort: Option<(IconName, Option<usize>)>,
 ) -> Stateful<Div> {
+    header_cell_with_density(p, GridDensity::Standard, c, width, column, pk, sort)
+}
+
+/// Density-aware header cell of column `c` without interactive drag-resize handles.
+pub fn header_cell_with_density(
+    p: &Palette,
+    density: GridDensity,
+    c: usize,
+    width: Pixels,
+    column: &ColumnInfo,
+    pk: bool,
+    sort: Option<(IconName, Option<usize>)>,
+) -> Stateful<Div> {
     header_cell_shell(p, c, width).child(build_header_cell_content(
-        p,
-        GridDensity::Standard,
-        width,
-        column,
-        pk,
-        sort,
+        p, density, width, column, pk, sort,
     ))
 }
 
@@ -1441,8 +1449,34 @@ pub fn frame_resolved(
         )
 }
 
-/// Legacy single-zone grid frame wrapper kept for existing callers until Task 9 migrates all
-/// grids onto [`frame_resolved`].
+/// Returns `true` when a measured container width changed enough (> 0.5 px) to warrant one
+/// follow-up frame for responsive layouts to converge.
+pub fn width_probe_changed(prev: Pixels, next: Pixels) -> bool {
+    next > px(0.) && (f32::from(next) - f32::from(prev)).abs() > 0.5
+}
+
+/// Measures a container's width during prepaint and triggers one follow-up frame when
+/// it shifts beyond 0.5 px, so responsive layouts converge without infinite refreshes.
+pub fn width_probe<V: 'static>(slot: Rc<Cell<Pixels>>, weak: WeakEntity<V>) -> impl IntoElement {
+    canvas(
+        move |b, window, _| {
+            let next = b.size.width;
+            let prev = slot.get();
+            slot.set(next);
+            if width_probe_changed(prev, next) {
+                let weak = weak.clone();
+                window.on_next_frame(move |_, cx| {
+                    weak.update(cx, |_, cx| cx.notify()).ok();
+                });
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full()
+}
+
+/// Legacy single-zone grid frame wrapper kept for existing callers.
 #[allow(clippy::too_many_arguments)]
 pub fn frame(
     cx: &App,

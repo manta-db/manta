@@ -97,7 +97,7 @@ impl ApprovalCard {
             .request
             .preview
             .as_ref()
-            .map(|p| cx.new(|_| ResultGrid::new(p.result.clone())));
+            .map(|p| cx.new(|_| ResultGrid::new_compact(p.result.clone())));
         Self {
             record,
             meta,

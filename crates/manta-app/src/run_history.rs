@@ -17,8 +17,6 @@ pub struct RunHistory {
     paused: bool,
     /// Bumped once each write has landed, so drawers know to reload.
     revision: u64,
-    /// The drawer's share of the editor + drawer height (remembered in `ui.json`).
-    share: f32,
     /// New Query tabs open with the drawer shown (remembered in `ui.json`).
     open: bool,
     /// Live connection names by id (a run keeps the name it had when it ran).
@@ -31,7 +29,6 @@ impl RunHistory {
             store: Arc::new(store),
             paused: prefs.history_paused,
             revision: 0,
-            share: prefs.history_share,
             open: prefs.history_open,
             names: HashMap::new(),
         }
@@ -60,18 +57,6 @@ impl RunHistory {
 
     pub fn revision(&self) -> u64 {
         self.revision
-    }
-
-    pub fn share(&self) -> f32 {
-        self.share
-    }
-
-    /// Sets the drawer's height share; `save` remembers it (at the end of a drag).
-    pub fn set_share(&mut self, share: f32, save: bool, cx: &mut Context<Self>) {
-        self.share = share;
-        if save {
-            save_ui_prefs(cx, |prefs| prefs.history_share = share);
-        }
     }
 
     pub fn open_by_default(&self) -> bool {

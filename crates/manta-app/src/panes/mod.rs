@@ -152,6 +152,19 @@ pub(crate) struct RowMenuKey {
     pub id: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveInspectorKind {
+    Table,
+    Query,
+    Result,
+}
+
+pub(crate) enum WeakInspectorHost {
+    Table(WeakEntity<TableView>),
+    Query(WeakEntity<QueryView>),
+    Result(WeakEntity<ResultGrid>),
+}
+
 pub struct Shell {
     pub(crate) state: WorkspaceState,
     /// Saved connections, read from the store off the UI thread.
@@ -238,8 +251,9 @@ pub struct Shell {
     pending_compare_source: HashMap<(WorktreeKey, TabId), EndpointSpec>,
     /// Views of Server Dashboard tabs (`TabKind::ServerDashboard`), with their event subscription.
     server_dashboards: HashMap<(WorktreeKey, TabId), (Entity<ServerDashboardView>, Subscription)>,
-    /// Views of Query tabs, with subscriptions for drafts, links, opens, FK jumps and file links.
-    queries: HashMap<(WorktreeKey, TabId), (Entity<QueryView>, [Subscription; 5])>,
+    /// Views of Query tabs, with subscriptions for drafts, links, opens, FK jumps, file links,
+    /// RightDock inspector routing, and compact-density toggling.
+    queries: HashMap<(WorktreeKey, TabId), (Entity<QueryView>, Vec<Subscription>)>,
     /// What a Query tab opened from the History drawer starts with, until its view exists.
     pending_starts: HashMap<(WorktreeKey, TabId), TabStart>,
     /// `.sql` files of Query tabs whose view is not created yet.
@@ -250,8 +264,8 @@ pub struct Shell {
     run_history: Entity<RunHistory>,
     /// The saved query whose row asks "Delete?" in the worktree column.
     saved_delete: Option<(WorktreeKey, String)>,
-    /// Views of Result tabs (`manta query --open-tab`).
-    results: HashMap<(WorktreeKey, TabId), Entity<ResultGrid>>,
+    /// Views of Result tabs (`manta query --open-tab`), with inspector and density subscriptions.
+    results: HashMap<(WorktreeKey, TabId), (Entity<ResultGrid>, Vec<Subscription>)>,
     /// Approval card views by approval id, with the subscription that dismisses them.
     pub(crate) cards: HashMap<String, (Entity<ApprovalCard>, Subscription)>,
     /// Unified right dock visibility and active tab (`Inspector` | `Approvals`).
@@ -675,13 +689,14 @@ impl Shell {
     }
 
     /// Creates the views of the active worktree's Result tabs that have none yet.
-    fn ensure_result_views(&mut self, cx: &mut Context<Self>) {
+    fn ensure_result_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = self.state.active_worktree_key().cloned() else {
             return;
         };
         let Some(worktree) = self.state.worktree(&key) else {
             return;
         };
+        let conn = self.connection(&key.connection_id).cloned();
         let missing: Vec<(TabId, manta_core::driver::QueryResult)> = worktree
             .results
             .iter()
@@ -689,9 +704,48 @@ impl Shell {
             .map(|(id, result)| (*id, result.clone()))
             .collect();
         for (id, result) in missing {
-            let view = cx.new(|_| ResultGrid::new(result));
-            self.results.insert((key.clone(), id), view);
+            let view = cx.new(|cx| ResultGrid::new_tab(result, window, cx));
+            view.update(cx, |rg, cx| {
+                rg.set_export_context(key.clone(), conn.as_ref(), &self.services, cx);
+            });
+            let subs = Vec::from(self.subscribe_inspector_and_density(&view, cx));
+            self.results.insert((key.clone(), id), (view, subs));
         }
+    }
+
+    fn subscribe_inspector_and_density<V>(
+        &self,
+        view: &Entity<V>,
+        cx: &mut Context<Self>,
+    ) -> [Subscription; 2]
+    where
+        V: EventEmitter<RequestInspectorToggle> + EventEmitter<RequestCompactDensity> + 'static,
+    {
+        let insp_sub = cx.subscribe(view, move |this, _, event: &RequestInspectorToggle, cx| {
+            match event {
+                RequestInspectorToggle::Toggle => {
+                    if this.right_dock.open && this.right_dock.tab == RightDockTab::Inspector {
+                        this.close_right_dock(cx);
+                    } else {
+                        this.open_right_dock_tab(RightDockTab::Inspector, cx);
+                    }
+                }
+                RequestInspectorToggle::Open => {
+                    this.open_right_dock_tab(RightDockTab::Inspector, cx);
+                }
+                RequestInspectorToggle::Close => {
+                    this.close_right_dock(cx);
+                }
+                RequestInspectorToggle::SyncDock => {
+                    this.sync_inspector_flags(cx);
+                    cx.notify();
+                }
+            }
+        });
+        let density_sub = cx.subscribe(view, move |this, _, _: &RequestCompactDensity, cx| {
+            this.toggle_compact_density(cx);
+        });
+        [insp_sub, density_sub]
     }
 
     /// The agent's label, numbered among the same-kind agents of its worktree
@@ -930,7 +984,7 @@ impl Shell {
         ) {
             self.load_objects(key, cx);
         }
-        self.sync_table_inspector_flags(cx);
+        self.sync_inspector_flags(cx);
         cx.notify();
     }
 
@@ -1173,7 +1227,7 @@ impl Shell {
             // Only the layout focus: the menu's search field keeps the keyboard.
             if let (Some(group), Some(key)) = (group, self.state.active_worktree_key().cloned()) {
                 self.state.worktree_mut(&key).focus_group(group);
-                self.sync_table_inspector_flags(cx);
+                self.sync_inspector_flags(cx);
             }
             self.plus_menu.detected = self
                 .services
@@ -1337,7 +1391,7 @@ impl Shell {
                 _exit_watch: exit_watch,
             },
         );
-        self.sync_table_inspector_flags(cx);
+        self.sync_inspector_flags(cx);
         cx.notify();
     }
 
@@ -1375,14 +1429,14 @@ impl Shell {
     /// opening one unless it is already open.
     fn open_object(&mut self, key: &WorktreeKey, object: String, cx: &mut Context<Self>) {
         self.state.worktree_mut(key).open_object(object);
-        self.sync_table_inspector_flags(cx);
+        self.sync_inspector_flags(cx);
         cx.notify();
     }
 
     /// Shows `routine` of `key` in its Routine tab, opening one unless it is already open.
     fn open_routine(&mut self, key: &WorktreeKey, routine: RoutineInfo, cx: &mut Context<Self>) {
         self.state.worktree_mut(key).open_routine(routine);
-        self.sync_table_inspector_flags(cx);
+        self.sync_inspector_flags(cx);
         cx.notify();
     }
 
@@ -1495,7 +1549,7 @@ impl Shell {
         if let Some((view, _)) = self.tables.get(&(key, tab_id)) {
             view.update(cx, |v, cx| v.set_mode_structure(cx));
         }
-        self.sync_table_inspector_flags(cx);
+        self.sync_inspector_flags(cx);
         cx.notify();
     }
 
@@ -1575,34 +1629,7 @@ impl Shell {
                 cx.subscribe_in(&view, window, move |this, _, event: &OpenDataRewind, window, cx| {
                     this.open_data_rewind_dialog(wk.clone(), event.0.clone(), window, cx);
                 });
-            let insp_sub =
-                cx.subscribe(&view, move |this, _, event: &RequestInspectorToggle, cx| {
-                    match event {
-                        RequestInspectorToggle::Toggle => {
-                            if this.right_dock.open
-                                && this.right_dock.tab == RightDockTab::Inspector
-                            {
-                                this.close_right_dock(cx);
-                            } else {
-                                this.open_right_dock_tab(RightDockTab::Inspector, cx);
-                            }
-                        }
-                        RequestInspectorToggle::Open => {
-                            this.open_right_dock_tab(RightDockTab::Inspector, cx);
-                        }
-                        RequestInspectorToggle::Close => {
-                            this.close_right_dock(cx);
-                        }
-                        RequestInspectorToggle::SyncDock => {
-                            this.sync_table_inspector_flags(cx);
-                            cx.notify();
-                        }
-                    }
-                });
-            let density_sub =
-                cx.subscribe(&view, move |this, _, _: &RequestCompactDensity, cx| {
-                    this.toggle_compact_density(cx);
-                });
+            let [insp_sub, density_sub] = self.subscribe_inspector_and_density(&view, cx);
             self.tables.insert(
                 (key.clone(), id),
                 (
@@ -1620,7 +1647,7 @@ impl Shell {
                 ),
             );
         }
-        self.sync_table_inspector_flags(cx);
+        self.sync_inspector_flags(cx);
     }
 
     /// Creates the views of the active worktree's `NewTable` tabs that have none yet.
@@ -1714,7 +1741,7 @@ impl Shell {
         if let Some(start) = start {
             self.pending_starts.insert((key.clone(), id), start);
         }
-        self.sync_table_inspector_flags(cx);
+        self.sync_inspector_flags(cx);
         cx.notify();
     }
 
@@ -1727,7 +1754,7 @@ impl Shell {
             draft: String::new(),
             saved: None,
         });
-        self.sync_table_inspector_flags(cx);
+        self.sync_inspector_flags(cx);
         cx.notify();
     }
 
@@ -1747,7 +1774,7 @@ impl Shell {
         if self.state.active_worktree_key() == Some(&key) {
             self.ensure_new_table_views(window, cx);
         }
-        self.sync_table_inspector_flags(cx);
+        self.sync_inspector_flags(cx);
         cx.notify();
     }
 
@@ -1871,7 +1898,7 @@ impl Shell {
         if let Some((view, _)) = self.er_diagrams.get(&(key, tab_id)) {
             view.focus_handle(cx).focus(window, cx);
         }
-        self.sync_table_inspector_flags(cx);
+        self.sync_inspector_flags(cx);
         cx.notify();
     }
 
@@ -2000,7 +2027,7 @@ impl Shell {
         if let Some((view, _)) = self.compare_syncs.get(&(key, tab_id)) {
             view.focus_handle(cx).focus(window, cx);
         }
-        self.sync_table_inspector_flags(cx);
+        self.sync_inspector_flags(cx);
         cx.notify();
     }
 
@@ -2101,7 +2128,7 @@ impl Shell {
         if let Some((view, _)) = self.server_dashboards.get(&(key, tab_id)) {
             view.focus_handle(cx).focus(window, cx);
         }
-        self.sync_table_inspector_flags(cx);
+        self.sync_inspector_flags(cx);
         cx.notify();
     }
 
@@ -2231,11 +2258,16 @@ impl Shell {
             let jumps = cx.subscribe(&view, move |shell, _, event: &OpenJump, cx| {
                 shell.open_jump(&target, &event.0, cx);
             });
+            let [insp_sub, density_sub] = self.subscribe_inspector_and_density(&view, cx);
             self.queries.insert(
                 (key.clone(), id),
-                (view, [drafts, links, opens, jumps, files]),
+                (
+                    view,
+                    vec![drafts, links, opens, jumps, files, insp_sub, density_sub],
+                ),
             );
         }
+        self.sync_inspector_flags(cx);
     }
 
     /// Opens saved query `id` of `key` in its Query tab (or shows the open one).
@@ -2246,7 +2278,7 @@ impl Shell {
         self.state
             .worktree_mut(key)
             .open_saved_query(&query.id, &query.name, &query.sql);
-        self.sync_table_inspector_flags(cx);
+        self.sync_inspector_flags(cx);
         cx.notify();
     }
 
@@ -2308,13 +2340,17 @@ impl Shell {
         }
     }
 
-    /// Whether the Table or Query tab at `slot` is running an export.
+    /// Whether the Table, Query, or Result tab at `slot` is running an export.
     fn exporting(&self, slot: &(WorktreeKey, TabId), cx: &App) -> bool {
         self.tables
             .get(slot)
             .is_some_and(|(v, _)| v.read(cx).exporting())
             || self
                 .queries
+                .get(slot)
+                .is_some_and(|(v, _)| v.read(cx).exporting())
+            || self
+                .results
                 .get(slot)
                 .is_some_and(|(v, _)| v.read(cx).exporting())
     }
@@ -2444,7 +2480,7 @@ impl Shell {
         }
     }
 
-    /// Opens the Export dialog of the active Table or Query tab, when its Export is enabled.
+    /// Opens the Export dialog of the active Table, Query, or Result tab, when its Export is enabled.
     fn export_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(slot) = self.active_export_slot(cx) else {
             return;
@@ -2453,10 +2489,12 @@ impl Shell {
             view.update(cx, |v, cx| v.open_export(window, cx));
         } else if let Some((view, _)) = self.queries.get(&slot) {
             view.update(cx, |v, cx| v.open_export(window, cx));
+        } else if let Some((view, _)) = self.results.get(&slot) {
+            view.update(cx, |v, cx| v.open_export(window, cx));
         }
     }
 
-    /// The active tab's key when it is a Table or Query tab whose Export is enabled.
+    /// The active tab's key when it is a Table, Query, or Result tab whose Export is enabled.
     fn active_export_slot(&self, cx: &App) -> Option<(WorktreeKey, TabId)> {
         let key = self.state.active_worktree_key()?;
         let slot = (key.clone(), self.state.worktree(key)?.active_tab?);
@@ -2466,6 +2504,10 @@ impl Shell {
             .is_some_and(|(v, _)| v.read(cx).can_export())
             || self
                 .queries
+                .get(&slot)
+                .is_some_and(|(v, _)| v.read(cx).can_export())
+            || self
+                .results
                 .get(&slot)
                 .is_some_and(|(v, _)| v.read(cx).can_export());
         enabled.then_some(slot)
@@ -2489,7 +2531,7 @@ impl Shell {
             self.revoke(agent.token.clone());
             drop(agent); // Kills the PTY, after the revoke was queued.
         }
-        self.sync_table_inspector_flags(cx);
+        self.sync_inspector_flags(cx);
         cx.notify();
     }
 
@@ -2516,7 +2558,7 @@ impl Shell {
         } else if let Some((sd, _)) = self.server_dashboards.get(&(key.clone(), tab)) {
             sd.focus_handle(cx).focus(window, cx);
         }
-        self.sync_table_inspector_flags(cx);
+        self.sync_inspector_flags(cx);
         cx.notify();
     }
 
@@ -2545,7 +2587,7 @@ impl Shell {
             self.ui_prefs.right_dock_open = open;
             save_ui_prefs(cx, move |prefs| prefs.right_dock_open = open);
         }
-        self.sync_table_inspector_flags(cx);
+        self.sync_inspector_flags(cx);
     }
 
     /// Opens or closes the unified right dock; saved off the UI thread.
@@ -2567,12 +2609,18 @@ impl Shell {
         cx.notify();
     }
 
-    fn active_table_slot(&self) -> Option<(WorktreeKey, TabId)> {
+    fn active_inspector_slot(&self) -> Option<(WorktreeKey, TabId, ActiveInspectorKind)> {
         let key = self.state.active_worktree_key()?;
         let wt = self.state.worktree(key)?;
         let tab_id = wt.active_tab?;
         let tab = wt.tabs.iter().find(|t| t.id == tab_id)?;
-        matches!(tab.kind, TabKind::Table { .. }).then(|| (key.clone(), tab_id))
+        let kind = match tab.kind {
+            TabKind::Table { .. } => ActiveInspectorKind::Table,
+            TabKind::Query { .. } => ActiveInspectorKind::Query,
+            TabKind::Result { .. } => ActiveInspectorKind::Result,
+            _ => return None,
+        };
+        Some((key.clone(), tab_id, kind))
     }
 
     fn open_jump(&mut self, key: &WorktreeKey, target: &FkTarget, cx: &mut Context<Self>) {
@@ -2581,41 +2629,102 @@ impl Shell {
             target.filter.clone(),
             target.tab_title(),
         );
-        self.sync_table_inspector_flags(cx);
+        self.sync_inspector_flags(cx);
         cx.notify();
     }
 
-    pub(crate) fn sync_table_inspector_flags(&self, cx: &mut Context<Self>) -> Vec<WeakEntity<TableView>> {
+    pub(crate) fn sync_inspector_flags(&self, cx: &mut Context<Self>) -> Vec<WeakInspectorHost> {
         let dock_inspector =
             self.right_dock.open && self.right_dock.tab == RightDockTab::Inspector;
-        let active = dock_inspector.then(|| self.active_table_slot()).flatten();
+        let active = dock_inspector
+            .then(|| self.active_inspector_slot())
+            .flatten();
+        let active_table = active
+            .as_ref()
+            .filter(|(_, _, k)| *k == ActiveInspectorKind::Table)
+            .map(|(wk, id, _)| (wk.clone(), *id));
+        let active_query = active
+            .as_ref()
+            .filter(|(_, _, k)| *k == ActiveInspectorKind::Query)
+            .map(|(wk, id, _)| (wk.clone(), *id));
+        let active_result = active
+            .as_ref()
+            .filter(|(_, _, k)| *k == ActiveInspectorKind::Result)
+            .map(|(wk, id, _)| (wk.clone(), *id));
+
         let mut changed = Vec::new();
         for (slot, (view, _)) in &self.tables {
-            let open = active.as_ref() == Some(slot);
+            let open = active_table.as_ref() == Some(slot);
             if view.read(cx).is_inspector_open() != open {
                 view.update(cx, |tv, cx| tv.set_inspector_open(open, cx));
-                changed.push(view.downgrade());
+                changed.push(WeakInspectorHost::Table(view.downgrade()));
+            }
+        }
+        for (slot, (view, _)) in &self.queries {
+            let open = active_query.as_ref() == Some(slot);
+            if view.read(cx).is_inspector_open() != open {
+                view.update(cx, |qv, cx| qv.set_inspector_open(open, cx));
+                changed.push(WeakInspectorHost::Query(view.downgrade()));
+            }
+        }
+        for (slot, (view, _)) in &self.results {
+            let open = active_result.as_ref() == Some(slot);
+            if view.read(cx).is_inspector_open() != open {
+                view.update(cx, |rg, cx| rg.set_inspector_open(open, cx));
+                changed.push(WeakInspectorHost::Result(view.downgrade()));
             }
         }
         changed
     }
 
     fn sync_active_inspector(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(slot) = self.active_table_slot()
-            && let Some((view, _)) = self.tables.get(&slot)
-            && view.read(cx).is_data_mode()
-        {
-            view.update(cx, |tv, cx| tv.sync_inspector_if_needed(window, cx));
+        let Some((key, id, kind)) = self.active_inspector_slot() else {
+            return;
+        };
+        let slot = (key, id);
+        match kind {
+            ActiveInspectorKind::Table => {
+                if let Some((view, _)) = self.tables.get(&slot)
+                    && view.read(cx).is_data_mode()
+                {
+                    view.update(cx, |tv, cx| tv.sync_inspector_if_needed(window, cx));
+                }
+            }
+            ActiveInspectorKind::Query => {
+                if let Some((view, _)) = self.queries.get(&slot) {
+                    view.update(cx, |qv, cx| qv.sync_inspector_if_needed(window, cx));
+                }
+            }
+            ActiveInspectorKind::Result => {
+                if let Some((view, _)) = self.results.get(&slot) {
+                    view.update(cx, |rg, cx| rg.sync_inspector_if_needed(window, cx));
+                }
+            }
         }
     }
 
     /// Returns the active tab's inspector view for `RightDock` (`Inspector` tab).
     pub(crate) fn active_inspector_element(&self, cx: &App) -> Option<AnyElement> {
-        let slot = self.active_table_slot()?;
-        let (view, _) = self.tables.get(&slot)?;
-        let tv = view.read(cx);
-        tv.is_data_mode()
-            .then(|| tv.inspector().clone().into_any_element())
+        let (key, id, kind) = self.active_inspector_slot()?;
+        let slot = (key, id);
+        match kind {
+            ActiveInspectorKind::Table => {
+                let (view, _) = self.tables.get(&slot)?;
+                let tv = view.read(cx);
+                tv.is_data_mode()
+                    .then(|| tv.inspector().clone().into_any_element())
+            }
+            ActiveInspectorKind::Query => {
+                let (view, _) = self.queries.get(&slot)?;
+                Some(view.read(cx).inspector().clone().into_any_element())
+            }
+            ActiveInspectorKind::Result => {
+                let (view, _) = self.results.get(&slot)?;
+                view.read(cx)
+                    .inspector()
+                    .map(|insp| insp.clone().into_any_element())
+            }
+        }
     }
 
     /// Returns to the Connection Hub without closing open worktrees or agent sessions.
@@ -2624,7 +2733,7 @@ impl Shell {
         self.explorer_menu_open = false;
         self.row_menu = None;
         self.state.open_connection_hub();
-        self.sync_table_inspector_flags(cx);
+        self.sync_inspector_flags(cx);
         cx.notify();
     }
 
@@ -2784,7 +2893,7 @@ impl Shell {
             // on `conn_id` and skips activating/loading the connection's default database.
             self.select_worktree(key, cx);
             self.select_connection(conn_id, cx);
-            self.sync_table_inspector_flags(cx);
+            self.sync_inspector_flags(cx);
         }
     }
 
@@ -3933,7 +4042,7 @@ impl Shell {
                 for tab_id in closed {
                     self.tables.remove(&(state.key.clone(), tab_id));
                 }
-                self.sync_table_inspector_flags(cx);
+                self.sync_inspector_flags(cx);
             }
             TableOpKind::Rename => {
                 let new_ref = state.renamed_object_ref(input_val);
@@ -4213,6 +4322,11 @@ impl Shell {
             }
         }
         for ((key, _), (view, _)) in &self.queries {
+            if key.connection_id == id {
+                view.update(cx, |view, cx| view.set_connection(new, cx));
+            }
+        }
+        for ((key, _), (view, _)) in &self.results {
             if key.connection_id == id {
                 view.update(cx, |view, cx| view.set_connection(new, cx));
             }
@@ -5151,22 +5265,32 @@ impl Render for Shell {
         }
         let p = palette(cx);
         self.ensure_table_views(window, cx);
-        let synced_inspectors = self.sync_table_inspector_flags(cx);
-        if !synced_inspectors.is_empty() {
-            window.on_next_frame(move |_, cx| {
-                for weak in synced_inspectors {
-                    weak.update(cx, |_, cx| cx.notify()).ok();
-                }
-            });
-        }
         self.ensure_new_table_views(window, cx);
         self.ensure_er_views(window, cx);
         self.ensure_routine_views(cx);
         self.ensure_compare_views(window, cx);
         self.ensure_server_dashboard_views(window, cx);
         self.ensure_query_views(window, cx);
-        self.ensure_result_views(cx);
+        self.ensure_result_views(window, cx);
         self.ensure_cards(window, cx);
+        let synced_inspectors = self.sync_inspector_flags(cx);
+        if !synced_inspectors.is_empty() {
+            window.on_next_frame(move |_, cx| {
+                for host in synced_inspectors {
+                    match host {
+                        WeakInspectorHost::Table(w) => {
+                            w.update(cx, |_, cx| cx.notify()).ok();
+                        }
+                        WeakInspectorHost::Query(w) => {
+                            w.update(cx, |_, cx| cx.notify()).ok();
+                        }
+                        WeakInspectorHost::Result(w) => {
+                            w.update(cx, |_, cx| cx.notify()).ok();
+                        }
+                    }
+                }
+            });
+        }
         let bridge_error = self.services.bridge.as_ref().err().cloned();
         let explorer_collapsed = self.ui_prefs.explorer_collapsed;
         let explorer_visible = !explorer_collapsed;

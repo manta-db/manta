@@ -1109,7 +1109,7 @@ fn pane(
             None => empty_state(p, "Loading…").into_any_element(),
         },
         TabKind::Result { .. } => match shell.results.get(&(key.clone(), id)) {
-            Some(view) => view.clone().into_any_element(),
+            Some((view, _)) => view.clone().into_any_element(),
             None => empty_state(p, "Loading…").into_any_element(),
         },
         TabKind::ErDiagram { .. } => match shell.er_diagrams.get(&(key.clone(), id)) {
@@ -1146,7 +1146,7 @@ fn pane(
             cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                 if this.state.worktree_mut(&target).active_tab != Some(id) {
                     this.state.worktree_mut(&target).activate_tab(id);
-                    this.sync_table_inspector_flags(cx);
+                    this.sync_inspector_flags(cx);
                     cx.notify();
                 }
             }),
