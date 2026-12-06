@@ -12,25 +12,31 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Icon;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::grid::{
-    CellKind, ColumnSpan, GRID_KEY_ICON_PX, GRID_TYPE_CHAR_PX, cell_preview, cell_style_kind, column_width,
-    gutter_row_at_y, header_name_budget, row_is_zebra, row_number_column_width, row_number_label,
-    visible_columns,
+    CellKind, ColumnSpan, GRID_CELL_PADDING_PX, GRID_CHAR_PX, GRID_GAP_PX, GRID_KEY_ICON_PX,
+    GRID_RESIZE_MAX_COL_PX, GRID_RESIZE_MIN_COL_PX, GRID_SORT_ICON_PX, GRID_TYPE_CHAR_PX,
+    ResolvedColumns, cell_preview, cell_style_kind, column_width, gutter_row_at_y,
+    header_name_budget, row_is_zebra, row_number_column_width, row_number_label, visible_columns,
 };
 use manta_app::grid_scroll::{
     AXIS_LOCK_MS, Axis, AxisLock, WheelInput, classify_lines, event_axis, glide_offset, notch_target,
 };
 use manta_app::rich_value::{DetectedImage, RichKind, detect_image_format};
+use manta_app::table_prefs::ColumnLayoutPrefs;
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::Palette;
+use manta_app::ui::tokens::{GridDensity, Palette};
 use manta_core::driver::{ColumnInfo, QueryResult, Value};
 
+#[allow(dead_code)] // Retained for legacy callers until Tasks 8 & 9 finish migrating to GridDensity.
 pub const ROW_HEIGHT: f32 = 28.;
 /// Grid text size (spec: mono 11.5px).
 pub const MONO_SIZE: f32 = 11.5;
@@ -39,8 +45,84 @@ const TYPE_SIZE: f32 = 10.;
 /// Rows sampled when sizing columns.
 const WIDTH_SAMPLE: usize = 50;
 
+/// Width of the right-edge interactive drag-resize handle on header cells.
+#[allow(dead_code)] // Consumed by `header_cell_interactive` (wired in Tasks 8 & 9).
+const HEADER_RESIZE_HANDLE_PX: f32 = 5.0;
+/// Visual width of the accent highlight bar inside the resize handle.
+#[allow(dead_code)] // Consumed by `header_cell_interactive` (wired in Tasks 8 & 9).
+const HEADER_RESIZE_BAR_PX: f32 = 2.0;
+/// Width of the reusable Columns popover (`300px`).
+#[allow(dead_code)] // Consumed by `ColumnsPopover` (wired in Tasks 8 & 9).
+const COLUMNS_POPOVER_WIDTH: f32 = 300.0;
+/// Maximum height of the scrollable column list inside `ColumnsPopover` (`320px`).
+#[allow(dead_code)] // Consumed by `ColumnsPopover` (wired in Tasks 8 & 9).
+const COLUMNS_POPOVER_LIST_MAX_HEIGHT: f32 = 320.0;
+
 /// Builds the context menu of the grid body when it opens.
 pub type BodyMenu = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+
+/// Live or final column resize callback `(col_idx, width_px, finished_mouseup, window, cx)`.
+pub type HeaderResizeFn = Rc<dyn Fn(usize, f32, bool, &mut Window, &mut App)>;
+/// Double-click auto-fit callback for column `col_idx`.
+pub type HeaderAutoFitFn = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+/// Right-click context menu builder for column `col_idx`.
+pub type HeaderMenuFn =
+    Rc<dyn Fn(usize, PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+
+/// Callbacks wired into interactive grid column headers (`header_cell_interactive`).
+#[allow(dead_code)] // Consumed by Tasks 8 & 9 (`TableView`, `QueryView`, `ResultGrid`).
+pub struct HeaderResizeCallbacks {
+    /// `(col_idx, width_px, finished_mouseup, window, cx)`
+    pub on_resize: HeaderResizeFn,
+    /// Double-clicking the right-edge resize grip auto-fits column `col_idx`.
+    pub on_auto_fit: HeaderAutoFitFn,
+    /// Optional right-click context menu builder for column `col_idx`.
+    pub on_header_menu: Option<HeaderMenuFn>,
+}
+
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)] // Consumed by `header_cell_interactive` (wired in Tasks 8 & 9).
+struct ColumnResizeDrag {
+    start_x: f32,
+    start_width: f32,
+    moved: bool,
+}
+
+/// Computes the clamped column width for a drag from `start_x` to `current_x`, and whether the
+/// pointer moved past the 1px jitter threshold.
+#[allow(dead_code)] // Consumed by `header_cell_interactive` (wired in Tasks 8 & 9).
+fn drag_resized_width(start_width: f32, start_x: f32, current_x: f32) -> (f32, bool) {
+    let delta = current_x - start_x;
+    let moved = delta.abs() >= 1.0;
+    let width = (start_width + delta).clamp(GRID_RESIZE_MIN_COL_PX, GRID_RESIZE_MAX_COL_PX);
+    (width, moved)
+}
+
+/// Auto-fit width for column `col` across all loaded rows in `result` (clamped `56..=640`).
+#[allow(dead_code)] // Consumed by Tasks 8 & 9 (`TableView`, `QueryView`, `ResultGrid`).
+pub fn auto_fit_column_width(result: &QueryResult, col: usize) -> f32 {
+    let Some(column) = result.columns.get(col) else {
+        return GRID_RESIZE_MIN_COL_PX;
+    };
+    let widest = result
+        .rows
+        .iter()
+        .filter_map(|row| row.get(col))
+        .map(|v| cell_preview(v).chars().count())
+        .max()
+        .unwrap_or(0);
+    let content = widest as f32 * GRID_CHAR_PX;
+    let mut header =
+        column.name.chars().count() as f32 * GRID_CHAR_PX + GRID_SORT_ICON_PX + GRID_GAP_PX;
+    if column.is_primary_key {
+        header += GRID_KEY_ICON_PX + GRID_GAP_PX;
+    }
+    if !column.data_type.is_empty() {
+        header += column.data_type.chars().count() as f32 * GRID_TYPE_CHAR_PX + GRID_GAP_PX;
+    }
+    (content.max(header) + GRID_CELL_PADDING_PX)
+        .clamp(GRID_RESIZE_MIN_COL_PX, GRID_RESIZE_MAX_COL_PX)
+}
 
 /// Column widths fitted to the header (name, type and icons) and a sample of the cells.
 pub fn column_widths(result: &QueryResult) -> Vec<Pixels> {
@@ -62,33 +144,32 @@ pub fn column_widths(result: &QueryResult) -> Vec<Pixels> {
         .collect()
 }
 
-/// Header cell of column `c`, left-aligned: key icon when `pk`, the name, the type in muted
-/// text, and the `sort` arrow at the end. When space is short the type is truncated first,
-/// then the name (it gets a fixed budget, see [`header_name_budget`]); the icons never shrink.
-pub fn header_cell(
+fn build_header_cell_content(
     p: &Palette,
-    c: usize,
+    density: GridDensity,
     width: Pixels,
     column: &ColumnInfo,
     pk: bool,
     sort: Option<(IconName, Option<usize>)>,
-) -> Stateful<Div> {
+) -> Div {
     let has_type = !column.data_type.is_empty();
     let rank = sort.and_then(|(_, rank)| rank);
-    let name_budget = header_name_budget(f32::from(width), pk, sort.is_some(), has_type)
-        - if rank.is_some() { GRID_TYPE_CHAR_PX } else { 0. };
+    let pad_delta = GRID_CELL_PADDING_PX - 2.0 * density.cell_px();
+    let name_budget = (header_name_budget(f32::from(width), pk, sort.is_some(), has_type)
+        + pad_delta
+        - if rank.is_some() {
+            GRID_TYPE_CHAR_PX
+        } else {
+            0.
+        })
+    .max(0.);
     div()
-        .id(("grid-th", c))
+        .size_full()
         .flex()
-        .flex_none()
         .items_center()
         .gap_1p5()
-        .w(width)
-        .h_full()
-        .px_2p5()
+        .px(px(density.cell_px()))
         .overflow_hidden()
-        .border_r_1()
-        .border_color(rgb(p.grid_line))
         .when(pk, |d| {
             d.child(
                 Icon::new(IconName::Key)
@@ -132,11 +213,210 @@ pub fn header_cell(
         })
 }
 
+fn header_cell_shell(p: &Palette, c: usize, width: Pixels) -> Stateful<Div> {
+    div()
+        .id(("grid-th", c))
+        .relative()
+        .flex()
+        .flex_none()
+        .w(width)
+        .h_full()
+        .overflow_hidden()
+        .border_r_1()
+        .border_color(rgb(p.grid_line))
+}
+
+/// Header cell of column `c`, left-aligned: key icon when `pk`, the name, the type in muted
+/// text, and the `sort` arrow at the end. When space is short the type is truncated first,
+/// then the name (it gets a fixed budget, see [`header_name_budget`]); the icons never shrink.
+pub fn header_cell(
+    p: &Palette,
+    c: usize,
+    width: Pixels,
+    column: &ColumnInfo,
+    pk: bool,
+    sort: Option<(IconName, Option<usize>)>,
+) -> Stateful<Div> {
+    header_cell_shell(p, c, width).child(build_header_cell_content(
+        p,
+        GridDensity::Standard,
+        width,
+        column,
+        pk,
+        sort,
+    ))
+}
+
+/// Interactive density-aware header cell for column `c` with a 5px right-edge drag-resize
+/// handle (highlighting 2px `p.accent` on hover/drag), double-click auto-fit, and optional
+/// right-click header context menu.
+#[allow(dead_code)] // Consumed by Tasks 8 & 9 (`TableView`, `QueryView`, `ResultGrid`).
+pub fn header_cell_interactive(
+    p: &Palette,
+    density: GridDensity,
+    c: usize,
+    width: Pixels,
+    column: &ColumnInfo,
+    sort: Option<(IconName, Option<usize>)>,
+    callbacks: &HeaderResizeCallbacks,
+) -> Stateful<Div> {
+    let accent = p.accent;
+    let on_resize = callbacks.on_resize.clone();
+    let on_auto_fit = callbacks.on_auto_fit.clone();
+    let grip = div()
+        .id(("grid-th-resize", c))
+        .group("col-resize-grip")
+        .absolute()
+        .top_0()
+        .right_0()
+        .bottom_0()
+        .w(px(HEADER_RESIZE_HANDLE_PX))
+        .cursor(CursorStyle::ResizeLeftRight)
+        .flex()
+        .justify_end()
+        .child(
+            div()
+                .w(px(HEADER_RESIZE_BAR_PX))
+                .h_full()
+                .group_hover("col-resize-grip", move |s| s.bg(rgb(accent))),
+        )
+        .child(
+            canvas(
+                move |bounds, window, cx| {
+                    let key = SharedString::from(format!(
+                        "grid-col-resize-{}-{c}",
+                        window.current_view().as_u64()
+                    ));
+                    let drag_state = window.use_keyed_state(key, cx, |_, _| None::<ColumnResizeDrag>);
+                    let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                    (hitbox, drag_state)
+                },
+                move |bounds, (hitbox, drag_state), window, cx| {
+                    if drag_state.read(cx).is_some() {
+                        window.set_window_cursor_style(CursorStyle::ResizeLeftRight);
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(bounds.right() - px(HEADER_RESIZE_BAR_PX), bounds.origin.y),
+                                size(px(HEADER_RESIZE_BAR_PX), bounds.size.height),
+                            ),
+                            rgb(accent),
+                        ));
+                    }
+
+                    let hitbox_down = hitbox;
+                    let drag_down = drag_state.clone();
+                    let auto_fit_down = on_auto_fit.clone();
+                    let col_width_px = f32::from(width);
+                    window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble
+                            && ev.button == MouseButton::Left
+                            && hitbox_down.is_hovered(window)
+                        {
+                            cx.stop_propagation();
+                            if ev.click_count >= 2 {
+                                drag_down.update(cx, |s, _| *s = None);
+                                auto_fit_down(c, window, cx);
+                            } else {
+                                drag_down.update(cx, |s, _| {
+                                    *s = Some(ColumnResizeDrag {
+                                        start_x: f32::from(ev.position.x),
+                                        start_width: col_width_px,
+                                        moved: false,
+                                    });
+                                });
+                                window.refresh();
+                            }
+                        }
+                    });
+
+                    let drag_move = drag_state.clone();
+                    let resize_move = on_resize.clone();
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Capture {
+                            return;
+                        }
+                        let Some(mut drag) = *drag_move.read(cx) else {
+                            return;
+                        };
+                        let (next_w, now_moved) = drag_resized_width(
+                            drag.start_width,
+                            drag.start_x,
+                            f32::from(ev.position.x),
+                        );
+                        let moved = drag.moved || now_moved;
+                        if moved && !drag.moved {
+                            drag.moved = true;
+                            drag_move.update(cx, |s, _| *s = Some(drag));
+                        }
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            drag_move.update(cx, |s, _| *s = None);
+                            if moved {
+                                resize_move(c, next_w, true, window, cx);
+                            }
+                        } else if moved {
+                            resize_move(c, next_w, false, window, cx);
+                        }
+                        cx.stop_propagation();
+                    });
+
+                    let drag_up = drag_state;
+                    let resize_up = on_resize;
+                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
+                            return;
+                        }
+                        let Some(drag) = drag_up.update(cx, |s, _| s.take()) else {
+                            return;
+                        };
+                        let (next_w, now_moved) = drag_resized_width(
+                            drag.start_width,
+                            drag.start_x,
+                            f32::from(ev.position.x),
+                        );
+                        if drag.moved || now_moved {
+                            resize_up(c, next_w, true, window, cx);
+                        }
+                        window.refresh();
+                        cx.stop_propagation();
+                    });
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        );
+
+    let content = build_header_cell_content(p, density, width, column, column.is_primary_key, sort);
+    let body = match callbacks.on_header_menu.clone() {
+        Some(build_menu) => content
+            .id(("grid-th-body", c))
+            .context_menu(move |menu, window, cx| build_menu(c, menu, window, cx))
+            .into_any_element(),
+        None => content.into_any_element(),
+    };
+
+    header_cell_shell(p, c, width)
+        .hover(|s| s.bg(rgb(p.hover)))
+        .child(body)
+        .child(grip)
+}
+
+/// Header row styled at [`GridDensity::Standard`] height.
 pub fn header_row(p: &Palette, cells: impl IntoIterator<Item = impl IntoElement>) -> Div {
+    header_row_with_density(p, GridDensity::Standard, cells)
+}
+
+/// Header row styled at `density.row_height()`.
+pub fn header_row_with_density(
+    p: &Palette,
+    density: GridDensity,
+    cells: impl IntoIterator<Item = impl IntoElement>,
+) -> Div {
     div()
         .flex()
         .flex_none()
-        .h(px(ROW_HEIGHT))
+        .h(px(density.row_height()))
         .bg(rgb(p.thead))
         .border_b_1()
         .border_color(rgb(p.border))
@@ -165,13 +445,23 @@ pub fn body_row(p: &Palette, index: usize, selected: bool) -> Div {
     )
 }
 
-/// Body row `index` styled according to [`RowTone`].
+/// Body row `index` styled according to [`RowTone`] at [`GridDensity::Standard`].
 pub fn body_row_with_tone(p: &Palette, index: usize, tone: RowTone) -> Div {
+    body_row_with_density(p, index, tone, GridDensity::Standard)
+}
+
+/// Body row `index` styled according to [`RowTone`] and [`GridDensity`].
+pub fn body_row_with_density(
+    p: &Palette,
+    index: usize,
+    tone: RowTone,
+    density: GridDensity,
+) -> Div {
     let row = div()
         .group("grid-row")
         .relative()
         .flex()
-        .h(px(ROW_HEIGHT))
+        .h(px(density.row_height()))
         .border_b_1()
         .border_color(rgb(p.grid_line));
     match tone {
@@ -214,6 +504,15 @@ pub fn fk_arrow(p: &Palette, id: usize, tooltip: String) -> Stateful<Div> {
         .child("→")
 }
 
+/// Visual options for [`body_cell_with_density`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BodyCellOptions {
+    pub staged: bool,
+    pub selected_cell: bool,
+    pub highlight_bg: Option<(u32, f32)>,
+    pub density: GridDensity,
+}
+
 /// Body cell holding `value` (numbers right-aligned; optional conditional highlight tint
 /// beneath staged-edit tint and inset border; 2px focused cell outline on top). Add the
 /// content with [`cell_value`], [`rich_cell_value`], or an editor; `id` must be unique
@@ -227,6 +526,28 @@ pub fn body_cell(
     selected_cell: bool,
     highlight_bg: Option<(u32, f32)>,
 ) -> Stateful<Div> {
+    body_cell_with_density(
+        p,
+        id,
+        width,
+        value,
+        BodyCellOptions {
+            staged,
+            selected_cell,
+            highlight_bg,
+            density: GridDensity::Standard,
+        },
+    )
+}
+
+/// Density-aware variant of [`body_cell`], applying `opts.density.cell_px()` horizontal padding.
+pub fn body_cell_with_density(
+    p: &Palette,
+    id: usize,
+    width: Pixels,
+    value: &Value,
+    opts: BodyCellOptions,
+) -> Stateful<Div> {
     let numeric = matches!(value, Value::Int(_) | Value::Float(_));
     div()
         .id(("grid-cell", id))
@@ -238,13 +559,13 @@ pub fn body_cell(
         .when(numeric, |d| d.justify_end())
         .w(width)
         .h_full()
-        .px_2p5()
+        .px(px(opts.density.cell_px()))
         .border_r_1()
         .border_color(rgb(p.grid_line))
-        .when_some(highlight_bg, |d, (color, alpha)| {
+        .when_some(opts.highlight_bg, |d, (color, alpha)| {
             d.bg(with_alpha(color, alpha))
         })
-        .when(cell_style_kind(value, staged) == CellKind::Staged, |d| {
+        .when(cell_style_kind(value, opts.staged) == CellKind::Staged, |d| {
             d.child(
                 div()
                     .absolute()
@@ -256,7 +577,7 @@ pub fn body_cell(
                     .border_color(with_alpha(p.staged, p.staged_border_alpha)),
             )
         })
-        .when(selected_cell, |d| {
+        .when(opts.selected_cell, |d| {
             d.child(
                 div()
                     .absolute()
@@ -572,15 +893,31 @@ struct GlideState {
     last_event: Option<Instant>,
 }
 
+fn sync_vertical_offset(target: &UniformListScrollHandle, y: Pixels) {
+    let mut state = target.0.borrow_mut();
+    state.deferred_scroll_to_item = None;
+    let cur = state.base_handle.offset();
+    if cur.y != y {
+        state.base_handle.set_offset(point(cur.x, y));
+    }
+}
+
 /// Captures every wheel event over the grid (body and gutter): notches glide 3 rows with
 /// ease-out, other vertical deltas apply directly, horizontal ones pass to `grid-scroll-x`, and
 /// the axis lock drops off-axis events within one gesture. Drawn first, so it prepaints (and
-/// sets the glide offset) before the list.
-fn wheel_driver(wheel: &WheelGlide, list_scroll: &UniformListScrollHandle) -> impl IntoElement {
+/// sets the glide offset) before the list, keeping `pinned_list_scroll` synchronized.
+fn wheel_driver(
+    wheel: &WheelGlide,
+    list_scroll: &UniformListScrollHandle,
+    pinned_list_scroll: Option<&UniformListScrollHandle>,
+    row_height: f32,
+) -> impl IntoElement {
     let state = wheel.0.clone();
     let state_paint = wheel.0.clone();
     let list_scroll = list_scroll.clone();
     let list_scroll_paint = list_scroll.clone();
+    let pinned_prepaint = pinned_list_scroll.cloned();
+    let pinned_paint = pinned_list_scroll.cloned();
     canvas(
         move |bounds, window, _cx| {
             let mut s = state.borrow_mut();
@@ -596,12 +933,22 @@ fn wheel_driver(wheel: &WheelGlide, list_scroll: &UniformListScrollHandle) -> im
                     let elapsed = started.elapsed().as_secs_f32() * 1000.;
                     let (y, done) = glide_offset(s.from, target, elapsed);
                     base.set_offset(point(cur.x, px(y)));
+                    if let Some(pinned) = &pinned_prepaint {
+                        sync_vertical_offset(pinned, px(y));
+                    }
                     s.last_set = y;
                     if done {
                         s.target = None;
                     } else {
                         window.request_animation_frame();
                     }
+                }
+            } else if let Some(pinned) = &pinned_prepaint {
+                let list_state = list_scroll.0.borrow();
+                if list_state.deferred_scroll_to_item.is_none() {
+                    let y = list_state.base_handle.offset().y;
+                    drop(list_state);
+                    sync_vertical_offset(pinned, y);
                 }
             }
             hitbox
@@ -611,7 +958,7 @@ fn wheel_driver(wheel: &WheelGlide, list_scroll: &UniformListScrollHandle) -> im
                 if phase != DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
                     return;
                 }
-                let d = ev.delta.pixel_delta(px(ROW_HEIGHT));
+                let d = ev.delta.pixel_delta(px(row_height));
                 let Some(axis) = event_axis(f32::from(d.x), f32::from(d.y)) else {
                     return;
                 };
@@ -644,9 +991,9 @@ fn wheel_driver(wheel: &WheelGlide, list_scroll: &UniformListScrollHandle) -> im
                 }
                 let mut moved = false;
                 let direct = match ev.delta {
-                    ScrollDelta::Lines(lines) => match classify_lines(lines.y, ROW_HEIGHT) {
+                    ScrollDelta::Lines(lines) => match classify_lines(lines.y, row_height) {
                         WheelInput::Notch(n) => {
-                            let t = notch_target(s.target, cur_y, n, ROW_HEIGHT, max_y);
+                            let t = notch_target(s.target, cur_y, n, row_height, max_y);
                             if t != cur_y {
                                 s.target = Some(t);
                                 s.from = cur_y;
@@ -665,6 +1012,9 @@ fn wheel_driver(wheel: &WheelGlide, list_scroll: &UniformListScrollHandle) -> im
                     let y = (cur_y + dy).clamp(-max_y.max(0.), 0.);
                     if y != cur_y {
                         base.set_offset(point(cur.x, px(y)));
+                        if let Some(pinned) = &pinned_paint {
+                            sync_vertical_offset(pinned, px(y));
+                        }
                         s.last_set = y;
                         moved = true;
                     }
@@ -682,47 +1032,172 @@ fn wheel_driver(wheel: &WheelGlide, list_scroll: &UniformListScrollHandle) -> im
     .size_full()
 }
 
-/// `header` above the virtualized `rows`, in the mono font, with a fixed left `#` row-number
-/// gutter column that stays pinned during horizontal scrolling and tracks `list_scroll`
-/// vertically in lockstep. The horizontal scrollbar sits in its own strip below the scrollable
-/// columns and stays visible whenever the columns overflow. With `body_menu`, a right-click
-/// under the header opens the menu it builds. A caller that passes `body_menu` must clear its
-/// per-cell menu target on a capture-phase right-click, so the body menu does not show a stale cell.
-pub fn frame(
-    cx: &App,
-    header: Div,
+/// Pinned-left column zone rendered between the row-number gutter and the scrollable zone.
+pub struct PinnedGridZone<'a> {
+    pub header: Div,
+    pub rows: UniformList,
+    pub list_scroll: &'a UniformListScrollHandle,
+    pub width: Pixels,
+}
+
+/// Shared layout density, scroll handles, gutter configuration, and context menu for [`frame_resolved`].
+pub struct GridFrameState<'a> {
+    pub density: GridDensity,
+    pub scroll_total_width: Pixels,
+    pub list_scroll: &'a UniformListScrollHandle,
+    pub h_scroll: &'a ScrollHandle,
+    pub wheel: &'a WheelGlide,
+    pub gutter: RowNumberGutter,
+    pub body_menu: Option<BodyMenu>,
+}
+
+/// Returns `true` when the pinned-left column divider should cast a right-edge scroll shadow.
+pub fn should_show_pinned_shadow(pinned_width: f32, scroll_x: f32) -> bool {
+    pinned_width > 0.0 && scroll_x < 0.0
+}
+
+fn wrap_grid_body(
+    id: &'static str,
     rows: UniformList,
-    widths: &[Pixels],
     list_scroll: &UniformListScrollHandle,
-    h_scroll: &ScrollHandle,
-    wheel: &WheelGlide,
-    gutter: RowNumberGutter,
-    body_menu: Option<BodyMenu>,
+    body_menu: Option<&BodyMenu>,
+) -> AnyElement {
+    let rows = rows
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .track_scroll(list_scroll)
+        .map(|mut list| {
+            list.style().restrict_scroll_to_axis = Some(true);
+            list
+        });
+    match body_menu {
+        Some(body_menu) => {
+            let menu_fn = body_menu.clone();
+            div()
+                .id(id)
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .context_menu(move |menu, window, cx| menu_fn(menu, window, cx))
+                .child(rows)
+                .into_any_element()
+        }
+        None => rows.into_any_element(),
+    }
+}
+
+/// Density-aware grid frame supporting an optional pinned-left column zone (`PinnedGridZone`)
+/// kept vertically locked with `scroll_rows`, plus the fixed `#` row-number gutter and overlay
+/// scrollbars. Renders a `1px` `p.border` divider and subtle `4px` right shadow when horizontally
+/// scrolled past `0px`.
+pub fn frame_resolved(
+    cx: &App,
+    scroll_header: Div,
+    scroll_rows: UniformList,
+    pinned: Option<PinnedGridZone<'_>>,
+    state: GridFrameState<'_>,
 ) -> Div {
     let p = *palette(cx);
     let font_family = mono_font(cx);
-    let total_width: Pixels = widths.iter().copied().sum();
+    let GridFrameState {
+        density,
+        scroll_total_width,
+        list_scroll,
+        h_scroll,
+        wheel,
+        gutter,
+        body_menu,
+    } = state;
+    let row_height = density.row_height();
+    let mono_size = density.mono_size();
     let gutter_w = px(row_number_column_width(
         gutter.start_number,
         gutter.row_count,
         gutter.draft_count,
     ));
-    let rows = rows.flex_1().track_scroll(list_scroll).map(|mut list| {
-        list.style().restrict_scroll_to_axis = Some(true);
-        list
+
+    let pinned = pinned.filter(|zone| zone.width > px(0.));
+    let pinned_w = pinned.as_ref().map_or(px(0.), |zone| zone.width);
+    let pinned_scroll = pinned.as_ref().map(|zone| zone.list_scroll);
+    let pinned_shadow = (pinned_w > px(0.)).then(|| {
+        let h_scroll_shadow = h_scroll.clone();
+        let pinned_w_px = f32::from(pinned_w);
+        // Painted after `grid-scroll-x` without a hitbox so it tracks horizontal scroll
+        // in real time and never intercepts clicks on scrollable columns.
+        canvas(
+            |_, _, _| {},
+            move |bounds, (), window, _| {
+                if should_show_pinned_shadow(pinned_w_px, f32::from(h_scroll_shadow.offset().x)) {
+                    let alphas = [0.14_f32, 0.08, 0.035, 0.01];
+                    for (dx, alpha) in alphas.into_iter().enumerate() {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(bounds.origin.x + px(dx as f32), bounds.origin.y),
+                                size(px(1.), bounds.size.height),
+                            ),
+                            with_alpha(0x000000, alpha),
+                        ));
+                    }
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(gutter_w + pinned_w)
+        .w(px(4.))
     });
-    let rows = match body_menu {
-        Some(body_menu) => div()
-            .id("grid-body")
-            .flex_1()
-            .min_h_0()
+
+    let scroll_body = wrap_grid_body("grid-body", scroll_rows, list_scroll, body_menu.as_ref());
+
+    let pinned_zone = pinned.map(|zone| {
+        let pinned_body = wrap_grid_body(
+            "grid-pinned-body",
+            zone.rows,
+            zone.list_scroll,
+            body_menu.as_ref(),
+        );
+        let source_scroll = list_scroll.clone();
+        let target_scroll = zone.list_scroll.clone();
+        // Sync right before `pinned_body` prepaints so `scroll_to_item`, scrollbar drags,
+        // and resize clamping applied during `scroll_body` prepaint reflect with zero-frame lag.
+        let sync_canvas = canvas(
+            move |_bounds, _window, _cx| {
+                let source_y = source_scroll.0.borrow().base_handle.offset().y;
+                sync_vertical_offset(&target_scroll, source_y);
+            },
+            |_, (), _, _| {},
+        )
+        .flex_none()
+        .w_0()
+        .h_0();
+
+        div()
+            .absolute()
+            .top_0()
+            .left(gutter_w)
+            .bottom_0()
+            .w(zone.width)
+            .overflow_hidden()
+            .bg(rgb(p.panel))
             .flex()
             .flex_col()
-            .context_menu(move |menu, window, cx| body_menu(menu, window, cx))
-            .child(rows)
-            .into_any_element(),
-        None => rows.into_any_element(),
-    };
+            .child(zone.header)
+            .child(sync_canvas)
+            .child(pinned_body)
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_0()
+                    .w(px(1.))
+                    .bg(rgb(p.border)),
+            )
+    });
 
     let gutter_bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
     let gutter_bounds_prepaint = gutter_bounds.clone();
@@ -757,16 +1232,17 @@ pub fn frame(
             let content_w = (bounds.size.width - px(1.)).max(px(0.));
 
             // Must stay equal to the uniform_list's visible range (gutter tones exist only there).
-            let first = (f32::from(-scroll_y) / ROW_HEIGHT).floor().max(0.) as usize;
-            let last = ((f32::from(-scroll_y) + f32::from(bounds.size.height)) / ROW_HEIGHT)
+            let first = (f32::from(-scroll_y) / row_height).floor().max(0.) as usize;
+            let last = ((f32::from(-scroll_y) + f32::from(bounds.size.height)) / row_height)
                 .ceil()
                 .max(0.) as usize;
             let end = last.min(row_count);
 
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
                 for i in first..end {
-                    let y = bounds.origin.y + scroll_y + px(i as f32 * ROW_HEIGHT);
-                    let row_rect = Bounds::new(point(bounds.origin.x, y), size(content_w, px(ROW_HEIGHT)));
+                    let y = bounds.origin.y + scroll_y + px(i as f32 * row_height);
+                    let row_rect =
+                        Bounds::new(point(bounds.origin.x, y), size(content_w, px(row_height)));
                     let tone = match &row_tone {
                         Some(f) => f(i),
                         None => RowTone::Normal,
@@ -779,7 +1255,7 @@ pub fn frame(
                         RowTone::Selected => {
                             window.paint_quad(fill(row_rect, rgb(p.selected)));
                             window.paint_quad(fill(
-                                Bounds::new(point(bounds.origin.x, y), size(px(2.), px(ROW_HEIGHT))),
+                                Bounds::new(point(bounds.origin.x, y), size(px(2.), px(row_height))),
                                 rgb(p.accent),
                             ));
                         }
@@ -794,7 +1270,7 @@ pub fn frame(
                     // Bottom horizontal grid divider matching body rows.
                     window.paint_quad(fill(
                         Bounds::new(
-                            point(bounds.origin.x, y + px(ROW_HEIGHT - 1.)),
+                            point(bounds.origin.x, y + px(row_height - 1.)),
                             size(content_w, px(1.)),
                         ),
                         rgb(p.grid_line),
@@ -820,7 +1296,7 @@ pub fn frame(
                     };
                     let shaped = window.text_system().shape_line(
                         label.into(),
-                        px(MONO_SIZE),
+                        px(mono_size),
                         &[run],
                         None,
                     );
@@ -828,7 +1304,7 @@ pub fn frame(
                         .max(bounds.origin.x + px(4.));
                     let _ = shaped.paint(
                         point(x, y),
-                        px(ROW_HEIGHT),
+                        px(row_height),
                         TextAlign::Left,
                         None,
                         window,
@@ -855,7 +1331,7 @@ pub fn frame(
                 let scroll_y = list_scroll_click.0.borrow().base_handle.offset().y;
                 let y_in_gutter = f32::from(ev.position.y - bounds.origin.y);
                 if let Some(display_index) =
-                    gutter_row_at_y(y_in_gutter, f32::from(scroll_y), ROW_HEIGHT, row_count)
+                    gutter_row_at_y(y_in_gutter, f32::from(scroll_y), row_height, row_count)
                 {
                     on_click(display_index, ev.modifiers, window, cx);
                 }
@@ -877,7 +1353,7 @@ pub fn frame(
                 .flex_none()
                 .items_center()
                 .justify_end()
-                .h(px(ROW_HEIGHT))
+                .h(px(row_height))
                 .w_full()
                 .px_2()
                 .bg(rgb(p.thead))
@@ -894,7 +1370,7 @@ pub fn frame(
         .flex()
         .flex_col()
         .font_family(font_family)
-        .text_size(px(MONO_SIZE))
+        .text_size(px(mono_size))
         .text_color(rgb(p.text))
         .child(
             div()
@@ -902,9 +1378,9 @@ pub fn frame(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .child(wheel_driver(wheel, list_scroll))
+                .child(wheel_driver(wheel, list_scroll, pinned_scroll, row_height))
                 .child(
-                    div().size_full().pl(gutter_w).child(
+                    div().size_full().pl(gutter_w + pinned_w).child(
                         div()
                             .id("grid-scroll-x")
                             .size_full()
@@ -915,21 +1391,23 @@ pub fn frame(
                                 div()
                                     .h_full()
                                     .min_w_full()
-                                    .w(total_width)
+                                    .w(scroll_total_width)
                                     .flex()
                                     .flex_col()
-                                    .child(header)
-                                    .child(rows),
+                                    .child(scroll_header)
+                                    .child(scroll_body),
                             ),
                     ),
                 )
-                // Rendered after `grid-scroll-x` so the gutter canvas reads the updated
-                // `list_scroll` vertical offset for the current frame with zero lag.
+                // Rendered after `grid-scroll-x` so the pinned zone and gutter canvas read the
+                // updated `list_scroll` vertical offset for the current frame with zero lag.
+                .children(pinned_zone)
+                .children(pinned_shadow)
                 .child(gutter_column)
                 .child(
                     div()
                         .absolute()
-                        .top(px(ROW_HEIGHT))
+                        .top(px(row_height))
                         .right_0()
                         .bottom_0()
                         .w(Scrollbar::width())
@@ -951,6 +1429,17 @@ pub fn frame(
                         .border_r_1()
                         .border_color(rgb(p.border)),
                 )
+                .when(pinned_w > px(0.), |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .w(pinned_w)
+                            .h_full()
+                            .bg(rgb(p.panel))
+                            .border_r_1()
+                            .border_color(rgb(p.border)),
+                    )
+                })
                 .child(
                     div().flex_1().min_w_0().h_full().child(
                         Scrollbar::horizontal(h_scroll)
@@ -959,4 +1448,532 @@ pub fn frame(
                     ),
                 ),
         )
+}
+
+/// Legacy single-zone grid frame wrapper kept for existing callers until Task 9 migrates all
+/// grids onto [`frame_resolved`].
+#[allow(clippy::too_many_arguments)]
+pub fn frame(
+    cx: &App,
+    header: Div,
+    rows: UniformList,
+    widths: &[Pixels],
+    list_scroll: &UniformListScrollHandle,
+    h_scroll: &ScrollHandle,
+    wheel: &WheelGlide,
+    gutter: RowNumberGutter,
+    body_menu: Option<BodyMenu>,
+) -> Div {
+    frame_resolved(
+        cx,
+        header,
+        rows,
+        None,
+        GridFrameState {
+            density: GridDensity::Standard,
+            scroll_total_width: widths.iter().copied().sum(),
+            list_scroll,
+            h_scroll,
+            wheel,
+            gutter,
+            body_menu,
+        },
+    )
+}
+
+/// Events emitted by [`ColumnsPopover`] for its host view (`TableView`, `QueryView`, `ResultGrid`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // Consumed by Tasks 8 & 9 (`TableView`, `QueryView`, `ResultGrid`).
+pub enum ColumnsPopoverEvent {
+    ToggleVisible(String),
+    TogglePin(String),
+    ShowAll,
+    PinPrimaryKeys,
+    HideAllNullOnPage,
+    ResetLayout,
+    JumpToColumn(usize),
+}
+
+/// Snapshot of a single column displayed inside [`ColumnsPopover`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // Consumed by Tasks 8 & 9 (`TableView`, `QueryView`, `ResultGrid`).
+pub struct ColumnPopoverItem {
+    pub index: usize,
+    pub name: String,
+    pub data_type: String,
+    pub is_primary_key: bool,
+    pub visible: bool,
+    pub pinned: bool,
+}
+
+/// Builds a [`ColumnPopoverItem`] list from schema columns, persisted `prefs`, and `resolved`
+/// visibility (ensuring column `0` reflects the zero-visible-columns guard).
+#[allow(dead_code)] // Consumed by Tasks 8 & 9 (`TableView`, `QueryView`, `ResultGrid`).
+pub fn column_popover_items(
+    columns: &[ColumnInfo],
+    prefs: &ColumnLayoutPrefs,
+    resolved: &ResolvedColumns,
+) -> Vec<ColumnPopoverItem> {
+    columns
+        .iter()
+        .enumerate()
+        .map(|(index, col)| {
+            let visible = resolved.pinned_indices.contains(&index)
+                || resolved.scroll_indices.contains(&index);
+            let pinned = prefs.pinned.iter().any(|p| p == &col.name);
+            ColumnPopoverItem {
+                index,
+                name: col.name.clone(),
+                data_type: col.data_type.clone(),
+                is_primary_key: col.is_primary_key,
+                visible,
+                pinned,
+            }
+        })
+        .collect()
+}
+
+/// Pure case-insensitive substring filter over `items`, returning matching indices into `items`.
+#[allow(dead_code)] // Consumed by `ColumnsPopover` (wired in Tasks 8 & 9).
+pub fn filter_popover_columns(items: &[ColumnPopoverItem], query: &str) -> Vec<usize> {
+    let needle = query.trim().to_lowercase();
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| needle.is_empty() || item.name.to_lowercase().contains(&needle))
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+/// Reusable `300px` Columns search / show-hide / pin / jump popover view.
+#[allow(dead_code)] // Consumed by Tasks 8 & 9 (`TableView`, `QueryView`, `ResultGrid`).
+pub struct ColumnsPopover {
+    search_input: Entity<InputState>,
+    items: Vec<ColumnPopoverItem>,
+    list_scroll: ScrollHandle,
+    _subscription: Subscription,
+}
+
+impl EventEmitter<ColumnsPopoverEvent> for ColumnsPopover {}
+
+impl Focusable for ColumnsPopover {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.search_input.focus_handle(cx)
+    }
+}
+
+#[allow(dead_code)] // Consumed by Tasks 8 & 9 (`TableView`, `QueryView`, `ResultGrid`).
+impl ColumnsPopover {
+    /// Creates a new `ColumnsPopover` initialized with `items` and an empty search field.
+    pub fn new(items: Vec<ColumnPopoverItem>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Find column…")
+                .clean_on_escape()
+        });
+        let subscription = cx.subscribe(
+            &search_input,
+            |this: &mut Self, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    this.list_scroll.set_offset(point(px(0.), px(0.)));
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    if let Some(&first_idx) = this.filtered_indices(cx).first()
+                        && let Some(item) = this.items.get(first_idx)
+                    {
+                        cx.emit(ColumnsPopoverEvent::JumpToColumn(item.index));
+                    }
+                }
+                _ => {}
+            },
+        );
+        Self {
+            search_input,
+            items,
+            list_scroll: ScrollHandle::new(),
+            _subscription: subscription,
+        }
+    }
+
+    /// Replaces the displayed column snapshot (for example after toggling visibility or pins).
+    pub fn set_columns(&mut self, items: Vec<ColumnPopoverItem>, cx: &mut Context<Self>) {
+        self.items = items;
+        cx.notify();
+    }
+
+    /// Clears the column search input.
+    pub fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    /// Indices into `self.items` matching the current search input.
+    pub fn filtered_indices(&self, cx: &App) -> Vec<usize> {
+        let query = self.search_input.read(cx).value();
+        filter_popover_columns(&self.items, &query)
+    }
+}
+
+impl Render for ColumnsPopover {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = *palette(cx);
+        let mono = mono_font(cx);
+        let total_count = self.items.len();
+        let visible_count = self.items.iter().filter(|item| item.visible).count();
+        let pinned_count = self.items.iter().filter(|item| item.pinned).count();
+        let has_pk = self.items.iter().any(|item| item.is_primary_key);
+        let filtered = self.filtered_indices(cx);
+
+        let quick_btn = |id: &'static str,
+                         label: &'static str,
+                         tip: &'static str,
+                         disabled: bool,
+                         event: ColumnsPopoverEvent| {
+            Button::new(id)
+                .label(label)
+                .ghost()
+                .xsmall()
+                .disabled(disabled)
+                .tooltip(tip)
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    cx.emit(event.clone());
+                }))
+        };
+
+        let quick_bar = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_1()
+            .pb_1()
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .child(quick_btn(
+                "cols-pop-show-all",
+                "Show All",
+                "Show all columns",
+                visible_count == total_count,
+                ColumnsPopoverEvent::ShowAll,
+            ))
+            .child(quick_btn(
+                "cols-pop-pin-pk",
+                "Pin PK",
+                "Pin primary key columns to left",
+                !has_pk,
+                ColumnsPopoverEvent::PinPrimaryKeys,
+            ))
+            .child(quick_btn(
+                "cols-pop-hide-null",
+                "Hide NULL",
+                "Hide columns that are all NULL on this page",
+                total_count <= 1,
+                ColumnsPopoverEvent::HideAllNullOnPage,
+            ))
+            .child(quick_btn(
+                "cols-pop-reset",
+                "Reset",
+                "Reset column widths, pins, and visibility",
+                false,
+                ColumnsPopoverEvent::ResetLayout,
+            ));
+
+        let list = div()
+            .id("columns-popover-list")
+            .max_h(px(COLUMNS_POPOVER_LIST_MAX_HEIGHT))
+            .overflow_y_scroll()
+            .track_scroll(&self.list_scroll)
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .when(filtered.is_empty(), |d| {
+                d.child(
+                    div()
+                        .px_2()
+                        .py_4()
+                        .text_xs()
+                        .text_center()
+                        .text_color(rgb(p.muted))
+                        .child("No matching columns"),
+                )
+            })
+            .children(filtered.into_iter().map(|idx| {
+                let item = &self.items[idx];
+                let col_idx = item.index;
+                let col_name_vis = item.name.clone();
+                let col_name_pin = item.name.clone();
+                let disable_hide = item.visible && visible_count <= 1;
+                let pinned = item.pinned;
+                let visible = item.visible;
+                let pin_tip = if pinned {
+                    "Unpin from left"
+                } else {
+                    "Pin to left"
+                };
+
+                div()
+                    .id(("col-pop-row", col_idx))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_1p5()
+                    .py_1()
+                    .rounded(px(5.))
+                    .hover(|s| s.bg(rgb(p.hover)))
+                    .child(
+                        Checkbox::new(("col-vis-cb", col_idx))
+                            .xsmall()
+                            .accessibility_label(item.name.clone())
+                            .checked(visible)
+                            .disabled(disable_hide)
+                            .on_change(cx.listener(move |_, _, _, cx| {
+                                cx.emit(ColumnsPopoverEvent::ToggleVisible(col_name_vis.clone()));
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(("col-jump", col_idx))
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                cx.emit(ColumnsPopoverEvent::JumpToColumn(col_idx));
+                            }))
+                            .when(item.is_primary_key, |d| {
+                                d.child(
+                                    Icon::new(IconName::Key)
+                                        .size(px(GRID_KEY_ICON_PX))
+                                        .flex_none()
+                                        .text_color(rgb(p.warning)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_family(mono.clone())
+                                    .when(!visible, |d| d.text_color(rgb(p.muted)))
+                                    .child(item.name.clone()),
+                            )
+                            .when(!item.data_type.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .max_w(px(72.))
+                                        .truncate()
+                                        .text_size(px(TYPE_SIZE))
+                                        .text_color(rgb(p.muted))
+                                        .child(item.data_type.to_lowercase()),
+                                )
+                            }),
+                    )
+                    .child(
+                        Button::new(("col-pin-btn", col_idx))
+                            .icon(Icon::new(IconName::Pin))
+                            .ghost()
+                            .xsmall()
+                            .tooltip(pin_tip)
+                            .accessibility_label(pin_tip)
+                            .text_color(rgb(if pinned { p.accent } else { p.muted }))
+                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                cx.emit(ColumnsPopoverEvent::TogglePin(col_name_pin.clone()));
+                            })),
+                    )
+            }));
+
+        div()
+            .w(px(COLUMNS_POPOVER_WIDTH))
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                Input::new(&self.search_input)
+                    .small()
+                    .cleanable(true)
+                    .prefix(Icon::new(IconName::Search).size_3p5()),
+            )
+            .child(quick_bar)
+            .child(list)
+            .child(
+                div()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(rgb(p.border))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(11.))
+                    .text_color(rgb(p.muted))
+                    .child(format!("{visible_count} of {total_count} visible"))
+                    .when(pinned_count > 0, |d| {
+                        d.child(format!("{pinned_count} pinned"))
+                    }),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use manta_app::grid::{
+        GRID_MAX_COL_PX, GRID_RESIZE_MAX_COL_PX, GRID_RESIZE_MIN_COL_PX, resolve_columns,
+    };
+    use manta_app::table_prefs::ColumnLayoutPrefs;
+    use manta_core::driver::{ColumnInfo, QueryResult, Value};
+
+    use super::{
+        ColumnPopoverItem, auto_fit_column_width, column_popover_items, drag_resized_width,
+        filter_popover_columns, should_show_pinned_shadow,
+    };
+
+    fn col(name: &str, data_type: &str, pk: bool) -> ColumnInfo {
+        ColumnInfo {
+            name: name.to_string(),
+            data_type: data_type.to_string(),
+            nullable: !pk,
+            is_primary_key: pk,
+            default_value: None,
+            is_auto_generated: false,
+            origin: None,
+            is_generated: false,
+            on_update_expr: None,
+            enum_values: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn auto_fit_column_width_clamps_to_resize_bounds() {
+        let short_res = QueryResult {
+            columns: vec![col("x", "", false)],
+            rows: vec![vec![Value::Text("1".into())]],
+            ..Default::default()
+        };
+        let short_w = auto_fit_column_width(&short_res, 0);
+        assert!(
+            short_w >= GRID_RESIZE_MIN_COL_PX,
+            "expected >= {GRID_RESIZE_MIN_COL_PX}, got {short_w}"
+        );
+        assert_eq!(short_w, GRID_RESIZE_MIN_COL_PX);
+
+        let empty_res = QueryResult {
+            columns: vec![col("a", "", false)],
+            rows: vec![],
+            ..Default::default()
+        };
+        assert!(auto_fit_column_width(&empty_res, 0) >= GRID_RESIZE_MIN_COL_PX);
+
+        // Scans past WIDTH_SAMPLE (50 rows) and scales above GRID_MAX_COL_PX (320px).
+        let mut rows: Vec<Vec<Value>> = (0..55)
+            .map(|_| vec![Value::Text("ok".into())])
+            .collect();
+        rows.push(vec![Value::Text("w".repeat(60))]);
+        let medium_res = QueryResult {
+            columns: vec![col("note", "text", false)],
+            rows,
+            ..Default::default()
+        };
+        let medium_w = auto_fit_column_width(&medium_res, 0);
+        assert!(
+            medium_w > GRID_MAX_COL_PX && medium_w < GRID_RESIZE_MAX_COL_PX,
+            "expected 320 < w < 640, got {medium_w}"
+        );
+
+        let long_res = QueryResult {
+            columns: vec![col("body", "text", false)],
+            rows: vec![vec![Value::Text("x".repeat(120))]],
+            ..Default::default()
+        };
+        let long_w = auto_fit_column_width(&long_res, 0);
+        assert!(long_w > GRID_MAX_COL_PX);
+        assert_eq!(long_w, GRID_RESIZE_MAX_COL_PX);
+
+        // Out-of-bounds column falls back to minimum width.
+        assert_eq!(auto_fit_column_width(&long_res, 99), GRID_RESIZE_MIN_COL_PX);
+    }
+
+    #[test]
+    fn columns_popover_filter_matches_case_insensitively() {
+        let items = vec![
+            ColumnPopoverItem {
+                index: 0,
+                name: "id".into(),
+                data_type: "integer".into(),
+                is_primary_key: true,
+                visible: true,
+                pinned: false,
+            },
+            ColumnPopoverItem {
+                index: 1,
+                name: "customer_Email".into(),
+                data_type: "text".into(),
+                is_primary_key: false,
+                visible: true,
+                pinned: false,
+            },
+            ColumnPopoverItem {
+                index: 2,
+                name: "total".into(),
+                data_type: "numeric".into(),
+                is_primary_key: false,
+                visible: true,
+                pinned: false,
+            },
+        ];
+
+        assert_eq!(filter_popover_columns(&items, "email"), vec![1]);
+        assert_eq!(filter_popover_columns(&items, "EMAIL"), vec![1]);
+        assert_eq!(filter_popover_columns(&items, "  CuStOmEr_e "), vec![1]);
+        assert_eq!(filter_popover_columns(&items, ""), vec![0, 1, 2]);
+        assert!(filter_popover_columns(&items, "nonexistent").is_empty());
+    }
+
+    #[test]
+    fn column_popover_items_tracks_resolved_visibility_and_pins() {
+        let columns = vec![
+            col("id", "integer", true),
+            col("email", "text", false),
+            col("notes", "text", false),
+        ];
+        let prefs = ColumnLayoutPrefs {
+            widths: Default::default(),
+            pinned: vec!["id".into()],
+            hidden: vec!["notes".into()],
+        };
+        let resolved = resolve_columns(&columns, &[80.0, 140.0, 140.0], &prefs, 1200.0, 44.0);
+        let items = column_popover_items(&columns, &prefs, &resolved);
+        assert_eq!(items.len(), 3);
+        assert!(items[0].is_primary_key);
+        assert!(items[0].visible);
+        assert!(items[0].pinned);
+        assert!(items[1].visible);
+        assert!(!items[1].pinned);
+        assert!(!items[2].visible);
+    }
+
+    #[test]
+    fn pinned_shadow_shows_only_with_pinned_columns_and_negative_scroll_x() {
+        assert!(!should_show_pinned_shadow(0.0, -24.0));
+        assert!(!should_show_pinned_shadow(120.0, 0.0));
+        assert!(!should_show_pinned_shadow(120.0, -0.0));
+        assert!(should_show_pinned_shadow(120.0, -1.0));
+    }
+
+    #[test]
+    fn drag_resize_width_clamps_and_tracks_movement_threshold() {
+        assert_eq!(drag_resized_width(120.0, 200.0, 200.5), (120.5, false));
+        assert_eq!(drag_resized_width(120.0, 200.0, 240.0), (160.0, true));
+        assert_eq!(
+            drag_resized_width(120.0, 200.0, -500.0),
+            (GRID_RESIZE_MIN_COL_PX, true)
+        );
+        assert_eq!(
+            drag_resized_width(120.0, 200.0, 1200.0),
+            (GRID_RESIZE_MAX_COL_PX, true)
+        );
+    }
 }
