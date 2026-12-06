@@ -1,4 +1,8 @@
-use manta_app::ui::prefs::{PrefsWriter, ThemePref, UiPrefs};
+use manta_app::ui::prefs::{
+    DEFAULT_EDITOR_SHARE, EDITOR_SHARE_MAX, EDITOR_SHARE_MIN, PageSize, PrefsWriter, ThemePref,
+    UiPrefs,
+};
+use manta_app::ui::tokens::GridDensity;
 
 fn write(dir: &tempfile::TempDir, s: &str) -> std::path::PathBuf {
     let p = dir.path().join("ui.json");
@@ -197,4 +201,66 @@ fn history_prefs_round_trip_and_fall_back() {
     }
     let old = UiPrefs::load(&write(&d, r#"{"theme":"dark"}"#));
     assert_eq!((old.history_open, old.history_paused), (false, false));
+}
+
+#[test]
+fn legacy_ui_prefs_migrates_collapsed_and_clamps_shares() {
+    let d = tempfile::tempdir().unwrap();
+    let legacy = UiPrefs::load(&write(
+        &d,
+        r#"{"connections_collapsed": true, "editor_share": 0.99, "default_page_size": 42}"#,
+    ));
+    assert!(legacy.explorer_collapsed);
+    assert_eq!(legacy.editor_share, EDITOR_SHARE_MAX);
+    assert_eq!(legacy.default_page_size, PageSize::P500);
+    assert_eq!(legacy.grid_density, GridDensity::Standard);
+    assert!(!legacy.explorer_pin_connections);
+    assert!(!legacy.right_dock_open);
+
+    // Lower clamp and non-numeric fallback for editor_share.
+    let low = UiPrefs::load(&write(&d, r#"{"editor_share": 0.01}"#));
+    assert_eq!(low.editor_share, EDITOR_SHARE_MIN);
+    let bad_share = UiPrefs::load(&write(&d, r#"{"editor_share": "wide"}"#));
+    assert_eq!(bad_share.editor_share, DEFAULT_EDITOR_SHARE);
+
+    // Explicit explorer_collapsed=false takes precedence over legacy connections_collapsed=true.
+    let explicit = UiPrefs::load(&write(
+        &d,
+        r#"{"connections_collapsed": true, "explorer_collapsed": false}"#,
+    ));
+    assert!(!explicit.explorer_collapsed);
+
+    // Numeric page sizes and PageSize helpers.
+    assert_eq!(
+        PageSize::ALL,
+        [PageSize::P100, PageSize::P500, PageSize::P1000]
+    );
+    assert_eq!(PageSize::P100.as_usize(), 100);
+    assert_eq!(PageSize::P500.as_usize(), 500);
+    assert_eq!(PageSize::P1000.as_usize(), 1000);
+    assert_eq!(PageSize::from_u64(100), Some(PageSize::P100));
+    assert_eq!(PageSize::from_u64(500), Some(PageSize::P500));
+    assert_eq!(PageSize::from_u64(1000), Some(PageSize::P1000));
+    assert_eq!(PageSize::from_u64(42), None);
+    let num_page = UiPrefs::load(&write(&d, r#"{"default_page_size": 1000}"#));
+    assert_eq!(num_page.default_page_size, PageSize::P1000);
+
+    // Round-trip all new v2 fields and toggles.
+    let mut want = UiPrefs {
+        explorer_collapsed: false,
+        explorer_pin_connections: true,
+        right_dock_open: false,
+        grid_density: GridDensity::Compact,
+        default_page_size: PageSize::P100,
+        editor_share: 0.35,
+        ..UiPrefs::default()
+    };
+    want.toggle_explorer();
+    want.toggle_right_dock();
+    assert!(want.explorer_collapsed);
+    assert!(want.right_dock_open);
+
+    let p = d.path().join("v2.json");
+    want.save(&p).unwrap();
+    assert_eq!(UiPrefs::load(&p), want);
 }

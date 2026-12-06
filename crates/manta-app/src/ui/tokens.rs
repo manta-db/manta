@@ -106,6 +106,61 @@ pub fn env_color(tag: EnvTag) -> u32 {
     }
 }
 
+pub const TITLE_BAR_HEIGHT: f32 = 36.0;
+pub const TAB_STRIP_HEIGHT: f32 = 34.0;
+pub const VIEW_TOOLBAR_HEIGHT: f32 = 36.0;
+pub const SUB_STRIP_HEIGHT: f32 = 32.0;
+pub const STATUS_FOOTER_HEIGHT: f32 = 28.0;
+pub const MODAL_HEADER_HEIGHT: f32 = 40.0;
+pub const MODAL_FOOTER_HEIGHT: f32 = 44.0;
+pub const MODAL_SM_WIDTH: f32 = 420.0;
+pub const MODAL_MD_WIDTH: f32 = 560.0;
+pub const MODAL_LG_WIDTH: f32 = 760.0;
+pub const EXPLORER_DEFAULT_WIDTH: f32 = 250.0;
+pub const EXPLORER_MIN_WIDTH: f32 = 180.0;
+pub const EXPLORER_MAX_WIDTH: f32 = 400.0;
+pub const RIGHT_DOCK_DEFAULT_WIDTH: f32 = 360.0;
+pub const RIGHT_DOCK_MIN_WIDTH: f32 = 280.0;
+pub const RIGHT_DOCK_MAX_WIDTH: f32 = 560.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GridDensity {
+    #[default]
+    Standard,
+    Compact,
+}
+
+impl GridDensity {
+    pub const fn row_height(self) -> f32 {
+        match self {
+            Self::Standard => 28.0,
+            Self::Compact => 24.0,
+        }
+    }
+
+    pub const fn mono_size(self) -> f32 {
+        match self {
+            Self::Standard => 11.5,
+            Self::Compact => 11.0,
+        }
+    }
+
+    pub const fn cell_px(self) -> f32 {
+        match self {
+            Self::Standard => 10.0,
+            Self::Compact => 8.0,
+        }
+    }
+
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Standard => Self::Compact,
+            Self::Compact => Self::Standard,
+        }
+    }
+}
+
 /// Solid `0xRRGGBB` swatch colour for a conditional highlight [`HighlightColor`].
 pub fn highlight_swatch_rgb(color: HighlightColor) -> u32 {
     match color {

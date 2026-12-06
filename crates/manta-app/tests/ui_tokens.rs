@@ -1,4 +1,9 @@
-use manta_app::ui::tokens::{DARK, LIGHT, contrast, env_color};
+use manta_app::ui::tokens::{
+    DARK, EXPLORER_DEFAULT_WIDTH, EXPLORER_MAX_WIDTH, EXPLORER_MIN_WIDTH, GridDensity, LIGHT,
+    MODAL_FOOTER_HEIGHT, MODAL_HEADER_HEIGHT, MODAL_LG_WIDTH, MODAL_MD_WIDTH, MODAL_SM_WIDTH,
+    RIGHT_DOCK_DEFAULT_WIDTH, RIGHT_DOCK_MAX_WIDTH, RIGHT_DOCK_MIN_WIDTH, STATUS_FOOTER_HEIGHT,
+    SUB_STRIP_HEIGHT, TAB_STRIP_HEIGHT, TITLE_BAR_HEIGHT, VIEW_TOOLBAR_HEIGHT, contrast, env_color,
+};
 use manta_core::connection::EnvTag;
 
 #[test]
@@ -80,6 +85,49 @@ fn hover_differs_from_the_surfaces_it_lights() {
         assert_ne!(p.hover, p.sidebar, "{name}");
         assert_ne!(p.hover, p.tabbar, "{name}");
     }
+}
+
+#[test]
+fn layout_dimension_tokens_match_spec() {
+    assert_eq!(TITLE_BAR_HEIGHT, 36.0);
+    assert_eq!(TAB_STRIP_HEIGHT, 34.0);
+    assert_eq!(VIEW_TOOLBAR_HEIGHT, 36.0);
+    assert_eq!(SUB_STRIP_HEIGHT, 32.0);
+    assert_eq!(STATUS_FOOTER_HEIGHT, 28.0);
+    assert_eq!(MODAL_HEADER_HEIGHT, 40.0);
+    assert_eq!(MODAL_FOOTER_HEIGHT, 44.0);
+    assert_eq!(MODAL_SM_WIDTH, 420.0);
+    assert_eq!(MODAL_MD_WIDTH, 560.0);
+    assert_eq!(MODAL_LG_WIDTH, 760.0);
+    assert_eq!(EXPLORER_DEFAULT_WIDTH, 250.0);
+    assert_eq!(EXPLORER_MIN_WIDTH, 180.0);
+    assert_eq!(EXPLORER_MAX_WIDTH, 400.0);
+    assert_eq!(RIGHT_DOCK_DEFAULT_WIDTH, 360.0);
+    assert_eq!(RIGHT_DOCK_MIN_WIDTH, 280.0);
+    assert_eq!(RIGHT_DOCK_MAX_WIDTH, 560.0);
+}
+
+#[test]
+fn grid_density_metrics_and_toggle() {
+    assert_eq!(GridDensity::default(), GridDensity::Standard);
+    assert_eq!(
+        (
+            GridDensity::Standard.row_height(),
+            GridDensity::Standard.mono_size(),
+            GridDensity::Standard.cell_px(),
+        ),
+        (28.0, 11.5, 10.0)
+    );
+    assert_eq!(
+        (
+            GridDensity::Compact.row_height(),
+            GridDensity::Compact.mono_size(),
+            GridDensity::Compact.cell_px(),
+        ),
+        (24.0, 11.0, 8.0)
+    );
+    assert_eq!(GridDensity::Standard.toggled(), GridDensity::Compact);
+    assert_eq!(GridDensity::Compact.toggled(), GridDensity::Standard);
 }
 
 /// `fg` composited at `alpha` over the opaque `bg`.

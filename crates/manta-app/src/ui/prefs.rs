@@ -10,6 +10,7 @@ use crate::export::{ExportSettings, SqlOptions};
 use crate::history::DEFAULT_SHARE;
 use crate::import::CsvImportDefaults;
 use crate::mcp::McpSettings;
+use crate::ui::tokens::GridDensity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -20,11 +21,52 @@ pub enum ThemePref {
     Dark,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PageSize {
+    P100 = 100,
+    #[default]
+    P500 = 500,
+    P1000 = 1000,
+}
+
+impl PageSize {
+    pub const ALL: [Self; 3] = [Self::P100, Self::P500, Self::P1000];
+
+    pub const fn as_usize(self) -> usize {
+        self as usize
+    }
+
+    pub const fn from_u64(n: u64) -> Option<Self> {
+        match n {
+            100 => Some(Self::P100),
+            500 => Some(Self::P500),
+            1000 => Some(Self::P1000),
+            _ => None,
+        }
+    }
+}
+
+pub const EDITOR_SHARE_MIN: f32 = 0.15;
+pub const EDITOR_SHARE_MAX: f32 = 0.85;
+pub const DEFAULT_EDITOR_SHARE: f32 = 0.45;
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UiPrefs {
     pub theme: ThemePref,
     pub connections_collapsed: bool,
     pub worktree_collapsed: bool,
+    /// Whether the unified left Explorer sidebar is collapsed.
+    pub explorer_collapsed: bool,
+    /// Whether the Connections section in the unified Explorer stays pinned open.
+    pub explorer_pin_connections: bool,
+    /// Whether the unified right dock is open.
+    pub right_dock_open: bool,
+    /// Row density for data and result grids.
+    pub grid_density: GridDensity,
+    /// Default page size for paginated table/query views.
+    pub default_page_size: PageSize,
+    /// Editor share of the vertical split in Query tabs, clamped to `EDITOR_SHARE_MIN..=EDITOR_SHARE_MAX`.
+    pub editor_share: f32,
     /// A Query tab opens with its History drawer shown.
     pub history_open: bool,
     /// The History drawer's share of the editor + drawer height (0..1, exclusive).
@@ -56,6 +98,12 @@ impl Default for UiPrefs {
             theme: ThemePref::default(),
             connections_collapsed: false,
             worktree_collapsed: false,
+            explorer_collapsed: false,
+            explorer_pin_connections: false,
+            right_dock_open: false,
+            grid_density: GridDensity::default(),
+            default_page_size: PageSize::default(),
+            editor_share: DEFAULT_EDITOR_SHARE,
             history_open: false,
             history_share: DEFAULT_SHARE,
             history_paused: false,
@@ -85,6 +133,16 @@ impl UiPrefs {
         self.worktree_collapsed = !self.worktree_collapsed;
     }
 
+    /// Collapses or reopens the unified Explorer sidebar.
+    pub fn toggle_explorer(&mut self) {
+        self.explorer_collapsed = !self.explorer_collapsed;
+    }
+
+    /// Opens or closes the unified right dock.
+    pub fn toggle_right_dock(&mut self) {
+        self.right_dock_open = !self.right_dock_open;
+    }
+
     /// Whether the worktree (database tree) column should be visible on screen.
     /// Always hidden while no connection is selected to avoid an empty redundant column.
     pub fn worktree_visible(&self, has_selected_connection: bool) -> bool {
@@ -112,6 +170,42 @@ impl UiPrefs {
         }
         if let Some(b) = value.get("worktree_collapsed").and_then(|v| v.as_bool()) {
             prefs.worktree_collapsed = b;
+        }
+        if let Some(b) = value.get("explorer_collapsed").and_then(|v| v.as_bool()) {
+            prefs.explorer_collapsed = b;
+        } else if value.get("explorer_collapsed").is_none()
+            && let Some(b) = value.get("connections_collapsed").and_then(|v| v.as_bool())
+        {
+            prefs.explorer_collapsed = b;
+        }
+        if let Some(b) = value
+            .get("explorer_pin_connections")
+            .and_then(|v| v.as_bool())
+        {
+            prefs.explorer_pin_connections = b;
+        }
+        if let Some(b) = value.get("right_dock_open").and_then(|v| v.as_bool()) {
+            prefs.right_dock_open = b;
+        }
+        if let Some(density) = value
+            .get("grid_density")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+        {
+            prefs.grid_density = density;
+        }
+        if let Some(page_size) = value.get("default_page_size").and_then(|v| {
+            v.as_u64()
+                .and_then(PageSize::from_u64)
+                .or_else(|| serde_json::from_value(v.clone()).ok())
+        }) {
+            prefs.default_page_size = page_size;
+        }
+        if let Some(share) = value
+            .get("editor_share")
+            .and_then(|v| v.as_f64())
+            .filter(|share| share.is_finite())
+        {
+            prefs.editor_share = (share as f32).clamp(EDITOR_SHARE_MIN, EDITOR_SHARE_MAX);
         }
         if let Some(b) = value.get("history_open").and_then(|v| v.as_bool()) {
             prefs.history_open = b;
