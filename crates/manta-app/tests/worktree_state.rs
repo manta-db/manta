@@ -1251,3 +1251,31 @@ fn right_dock_arrival_auto_opens_and_allows_manual_dismiss() {
     assert!(dock.open);
     assert_eq!(dock.tab, RightDockTab::Approvals);
 }
+
+#[test]
+fn target_worktree_selection_before_select_connection_skips_default_db() {
+    let db1_default = WorktreeKey::new("conn-1", "db_default");
+    let db2_other = WorktreeKey::new("conn-2", "db_secondary");
+    let db2_default = WorktreeKey::new("conn-2", "db_primary");
+    let mut ws = WorkspaceState::default();
+    ws.select_worktree(db1_default.clone());
+
+    // Simulate `show_worktree`: select target worktree first, then sync connection selection.
+    ws.select_worktree(db2_other.clone());
+    ws.select_connection("conn-2");
+
+    assert_eq!(ws.selected_connection(), Some("conn-2"));
+    assert_eq!(ws.active_worktree_key(), Some(&db2_other));
+    assert!(ws.worktree(&db1_default).is_some());
+    assert!(ws.worktree(&db2_default).is_none());
+    // When `maybe_activate_initial_worktree` checks `active_worktree_key().is_some()` or even
+    // resolves initial worktree for conn-2, `db2_other` wins over `db_primary`.
+    assert_eq!(
+        ws.resolve_initial_worktree(
+            "conn-2",
+            Some("db_primary"),
+            &["db_primary".into(), "db_secondary".into()]
+        ),
+        Some(db2_other)
+    );
+}

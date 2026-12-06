@@ -2479,16 +2479,14 @@ impl Shell {
         cx.notify();
     }
 
-    /// From the explorer's live-agent list: selects the agent's database, shows its tab
-    /// and focuses its terminal.
+    /// From the explorer's live-agent list or command palette: selects the agent's database,
+    /// shows its tab and focuses its terminal.
     fn focus_agent(&mut self, session_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(agent) = self.agents.get(session_id) else {
             return;
         };
         let (key, tab) = (agent.worktree.clone(), agent.tab);
-        if self.state.active_worktree_key() != Some(&key) {
-            self.select_worktree(key.clone(), cx);
-        }
+        self.show_worktree(key.clone(), cx);
         self.activate_tab(&key, tab, window, cx);
     }
 
@@ -2686,12 +2684,17 @@ impl Shell {
         cx.notify();
     }
 
-    /// Makes `key` the active worktree (with its connection selected) unless it already is;
-    /// unlike a click on the database row, never folds its tree.
+    /// Makes `key` the active worktree (with its connection selected) unless it already is.
     fn show_worktree(&mut self, key: WorktreeKey, cx: &mut Context<Self>) {
+        self.switcher_open = false;
+        self.explorer_menu_open = false;
+        self.row_menu = None;
         if self.state.active_worktree_key() != Some(&key) {
-            self.select_connection(key.connection_id.clone(), cx);
+            let conn_id = key.connection_id.clone();
+            // Select the target worktree first so `select_connection` sees an active worktree
+            // on `conn_id` and skips activating/loading the connection's default database.
             self.select_worktree(key, cx);
+            self.select_connection(conn_id, cx);
         }
     }
 
