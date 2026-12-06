@@ -46,6 +46,15 @@ pub fn ghost_button(
     labelled(id, label, icon).ghost()
 }
 
+/// Secondary outlined button (small).
+pub fn outline_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: Option<IconName>,
+) -> Button {
+    labelled(id, label, icon).outline()
+}
+
 /// The one danger button: outlined, never filled.
 pub fn danger_button(
     id: impl Into<ElementId>,

@@ -1,6 +1,8 @@
+use gpui_kit::assets::IconName;
 use manta_app::ui::chrome::{access_mode_label, env_label};
 use manta_app::ui::components::{
     COUNT_CHIP_ALPHA, access_pill_colors, badge_inner_px, badge_letters_px, composite,
+    outline_button,
 };
 use manta_app::ui::tokens::{DARK, LIGHT, contrast};
 use manta_core::connection::{AccessMode, EnvTag};
@@ -80,4 +82,10 @@ fn kind_pill_meets_aa() {
         let (fg, _) = kind_pill_colors(StatementKind::Write, p);
         assert_eq!(fg, p.danger, "{name}: writes read as danger");
     }
+}
+
+#[test]
+fn outline_button_constructs_with_and_without_icon() {
+    let _ = outline_button("outline-plain", "Cancel", None);
+    let _ = outline_button("outline-icon", "Export", Some(IconName::Download));
 }
