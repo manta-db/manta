@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::grid_filter::{FilterRule, HighlightRule};
 
 /// Current on-disk schema version for `table_prefs.json`.
-pub const TABLE_PREFS_VERSION: u32 = 1;
+pub const TABLE_PREFS_VERSION: u32 = 2;
 
 fn default_version() -> u32 {
     TABLE_PREFS_VERSION
@@ -32,17 +32,30 @@ pub enum SavedFilterBody {
     RawSql { sql: String },
 }
 
-/// Per-table saved filters and conditional highlight rules.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Per-table column widths, pinned-left columns, and hidden columns.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ColumnLayoutPrefs {
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub widths: HashMap<String, f32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<String>,
+}
+
+/// Per-table saved filters, conditional highlight rules, and column layout.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TablePrefs {
     #[serde(default)]
     pub saved_filters: Vec<SavedFilter>,
     #[serde(default)]
     pub highlight_rules: Vec<HighlightRule>,
+    #[serde(default)]
+    pub columns: ColumnLayoutPrefs,
 }
 
 /// Root document stored in `table_prefs.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TablePrefsStore {
     #[serde(default = "default_version")]
     pub version: u32,
@@ -60,7 +73,8 @@ impl Default for TablePrefsStore {
 }
 
 impl TablePrefsStore {
-    /// Reads the store at `path`. A missing or corrupt file falls back to an empty v1 store.
+    /// Reads the store at `path`. A missing or corrupt file falls back to an empty store.
+    /// Older schema versions (v0/v1) are migrated in-place to [`TABLE_PREFS_VERSION`].
     pub fn load(path: &Path) -> Self {
         let Ok(text) = std::fs::read_to_string(path) else {
             return Self::default();
@@ -68,7 +82,7 @@ impl TablePrefsStore {
         let Ok(mut store) = serde_json::from_str::<Self>(&text) else {
             return Self::default();
         };
-        if store.version == 0 {
+        if store.version < TABLE_PREFS_VERSION {
             store.version = TABLE_PREFS_VERSION;
         }
         store

@@ -11,6 +11,8 @@ use manta_core::driver::{
 use manta_core::policy::{ExecutionIntent, check_execution};
 use manta_drivers::sql_util::{quote_ident, quote_qualified};
 
+use crate::table_prefs::ColumnLayoutPrefs;
+
 /// Rows fetched per page.
 pub const PAGE_SIZE: usize = 500;
 
@@ -109,6 +111,16 @@ pub fn has_next_page(offset: u64, shown: usize, total: Option<u64>) -> bool {
         Some(n) => offset + (shown as u64) < n,
         None => shown >= PAGE_SIZE,
     }
+}
+
+/// Total number of pages for `total_rows` at `page_size` rows per page, at least `1`
+/// when `total_rows` is known (`Some(0)` -> `Some(1)`). Returns `None` when `total_rows`
+/// is unknown or `page_size == 0`.
+pub fn total_pages(total_rows: Option<u64>, page_size: usize) -> Option<u64> {
+    if page_size == 0 {
+        return None;
+    }
+    total_rows.map(|rows| rows.div_ceil(page_size as u64).max(1))
 }
 
 fn thousands(n: u64) -> String {
@@ -430,6 +442,54 @@ pub fn find_cells(rows: &[Vec<Value>], needle: &str) -> Vec<(usize, usize)> {
     out
 }
 
+/// Like [`find_cells`], but restricts matches to currently visible columns (pinned in order,
+/// then scrollable in order) and applies staged edits from `staged`.
+pub fn find_cells_visible(
+    result: &QueryResult,
+    staged: &crate::row_ops::CellEdits,
+    pk_cols: &[usize],
+    visible_cols_in_reading_order: &[usize],
+    query: &str,
+) -> Vec<(usize, usize)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (r, row) in result.rows.iter().enumerate() {
+        let pk: Option<Vec<(String, Value)>> = (!staged.is_empty() && !pk_cols.is_empty())
+            .then(|| {
+                pk_cols
+                    .iter()
+                    .map(|&c| {
+                        let col = result.columns.get(c)?;
+                        let val = row.get(c)?;
+                        Some((col.name.clone(), val.clone()))
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .flatten();
+
+        for &c in visible_cols_in_reading_order {
+            let Some(col) = result.columns.get(c) else {
+                continue;
+            };
+            let Some(value) = pk
+                .as_ref()
+                .and_then(|pk| staged.get(pk, &col.name))
+                .or_else(|| row.get(c))
+            else {
+                continue;
+            };
+            if !matches!(value, Value::Bytes(_) | Value::Null)
+                && find_ignore_case(&edit_text(value), query).is_some()
+            {
+                out.push((r, c));
+            }
+        }
+    }
+    out
+}
+
 /// `text` with every case-insensitive occurrence of `needle` replaced by `with`.
 pub fn replace_ignore_case(text: &str, needle: &str, with: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -504,6 +564,13 @@ pub const GRID_KEY_ICON_PX: f32 = 11.;
 pub const GRID_SORT_ICON_PX: f32 = 12.;
 pub const GRID_MIN_COL_PX: f32 = 70.;
 pub const GRID_MAX_COL_PX: f32 = 320.;
+/// Minimum and maximum column widths allowed during interactive drag-resize / auto-fit.
+pub const GRID_RESIZE_MIN_COL_PX: f32 = 56.0;
+pub const GRID_RESIZE_MAX_COL_PX: f32 = 640.0;
+/// Maximum fraction of the grid viewport allocated to pinned-left columns.
+pub const PINNED_MAX_VIEWPORT_RATIO: f32 = 0.45;
+/// Minimum horizontal space preserved for the scrollable column region.
+pub const SCROLL_MIN_REMAINING_PX: f32 = 160.0;
 /// Minimum width of the fixed left row-number (`#`) gutter column.
 pub const ROW_NUMBER_MIN_PX: f32 = 44.;
 
@@ -595,6 +662,131 @@ pub fn scroll_x_to_reveal(widths: &[f32], col: usize, scrolled: f32, viewport: f
     } else {
         scrolled
     }
+}
+
+/// Partitioned column layout after applying persisted widths, pins, and visibility rules.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedColumns {
+    pub pinned_indices: Vec<usize>,
+    pub scroll_indices: Vec<usize>,
+    pub effective_widths: Vec<f32>, // indexed by original result column `0..columns.len()`
+    pub pinned_total_px: f32,
+    pub scroll_total_px: f32,
+    pub hidden_count: usize,
+}
+
+/// Resolves visible pinned and scrollable column indices and effective pixel widths from
+/// `prefs`, ignoring unknown/dropped column names, keeping at least column `0` visible for
+/// non-empty schemas, and capping pinned columns at [`PINNED_MAX_VIEWPORT_RATIO`] of
+/// `grid_viewport_px` while reserving [`SCROLL_MIN_REMAINING_PX`] beyond `gutter_px`.
+pub fn resolve_columns(
+    columns: &[ColumnInfo],
+    sampled_widths: &[f32],
+    prefs: &ColumnLayoutPrefs,
+    grid_viewport_px: f32,
+    gutter_px: f32,
+) -> ResolvedColumns {
+    if columns.is_empty() {
+        return ResolvedColumns {
+            pinned_indices: Vec::new(),
+            scroll_indices: Vec::new(),
+            effective_widths: Vec::new(),
+            pinned_total_px: 0.0,
+            scroll_total_px: 0.0,
+            hidden_count: 0,
+        };
+    }
+
+    let effective_widths: Vec<f32> = columns
+        .iter()
+        .enumerate()
+        .map(|(i, col)| {
+            if let Some(&w) = prefs.widths.get(&col.name).filter(|w| w.is_finite()) {
+                w.clamp(GRID_RESIZE_MIN_COL_PX, GRID_RESIZE_MAX_COL_PX)
+            } else {
+                sampled_widths
+                    .get(i)
+                    .copied()
+                    .filter(|w| w.is_finite() && *w > 0.0)
+                    .unwrap_or_else(|| column_width(&col.name, &col.data_type, 0))
+            }
+        })
+        .collect();
+
+    let mut is_hidden: Vec<bool> = columns
+        .iter()
+        .map(|col| prefs.hidden.iter().any(|h| h == &col.name))
+        .collect();
+    if is_hidden.iter().all(|&h| h) {
+        is_hidden[0] = false;
+    }
+
+    let cap_by_ratio = (grid_viewport_px * PINNED_MAX_VIEWPORT_RATIO).max(0.0);
+    let cap_by_scroll_floor = (grid_viewport_px - gutter_px - SCROLL_MIN_REMAINING_PX).max(0.0);
+    let max_pinned_px = cap_by_ratio.min(cap_by_scroll_floor);
+
+    let mut pinned_indices = Vec::new();
+    let mut scroll_indices = Vec::new();
+    let mut pinned_total_px = 0.0_f32;
+    let mut placed = vec![false; columns.len()];
+    let mut pin_budget_exhausted = false;
+
+    for name in &prefs.pinned {
+        for (i, col) in columns.iter().enumerate() {
+            if col.name == *name && !is_hidden[i] && !placed[i] {
+                placed[i] = true;
+                let w = effective_widths[i];
+                if !pin_budget_exhausted && pinned_total_px + w <= max_pinned_px {
+                    pinned_indices.push(i);
+                    pinned_total_px += w;
+                } else {
+                    pin_budget_exhausted = true;
+                    scroll_indices.push(i);
+                }
+                break;
+            }
+        }
+    }
+
+    for i in 0..columns.len() {
+        if !is_hidden[i] && !placed[i] {
+            scroll_indices.push(i);
+        }
+    }
+
+    let scroll_total_px: f32 = scroll_indices.iter().map(|&i| effective_widths[i]).sum();
+    let hidden_count = is_hidden.iter().filter(|&&h| h).count();
+
+    ResolvedColumns {
+        pinned_indices,
+        scroll_indices,
+        effective_widths,
+        pinned_total_px,
+        scroll_total_px,
+        hidden_count,
+    }
+}
+
+/// Horizontal scroll offset for `scroll_indices` that reveals original column `col`.
+/// Returns `None` if `col` is pinned (already visible) or hidden.
+pub fn scroll_x_to_reveal_resolved(
+    resolved: &ResolvedColumns,
+    col: usize,
+    scrolled: f32,
+    scroll_viewport: f32,
+) -> Option<f32> {
+    let scroll_pos = resolved.scroll_indices.iter().position(|&c| c == col)?;
+    let scroll_widths: Vec<f32> = resolved
+        .scroll_indices
+        .iter()
+        .map(|&i| resolved.effective_widths[i])
+        .collect();
+    Some(scroll_x_to_reveal(
+        &scroll_widths,
+        scroll_pos,
+        scrolled,
+        scroll_viewport,
+    ))
 }
 
 /// The columns a grid row builds, and the widths of the ones it skips on either side.

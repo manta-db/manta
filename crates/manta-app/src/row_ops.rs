@@ -16,6 +16,9 @@ use crate::export::value_text::sql_literal;
 use crate::grid::split_object_ref;
 use crate::state::StagedEdits;
 
+/// Type alias for staged per-cell edits used by grid helpers.
+pub use crate::state::StagedEdits as CellEdits;
+
 /// One newly staged row not yet persisted in the database.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DraftRow {
