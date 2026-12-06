@@ -140,6 +140,68 @@ fn jdbc_prefix_is_accepted() {
         ok("jdbc:sqlite:/x/y.db").file_path.as_deref(),
         Some("/x/y.db")
     );
+    assert_eq!(
+        ok("jdbc:sqlite:file:/x/y.db").file_path.as_deref(),
+        Some("/x/y.db")
+    );
+    let dk = ok("jdbc:duckdb:/data/analytics.duckdb");
+    assert_eq!(dk.engine, EngineKind::DuckDb);
+    assert_eq!(dk.file_path.as_deref(), Some("/data/analytics.duckdb"));
+}
+
+#[test]
+fn jdbc_query_credentials_and_use_ssl() {
+    let pg = ok("jdbc:postgresql://db.internal:5432/app?user=alice&password=p%20w&ssl=true");
+    assert_eq!(pg.username.as_deref(), Some("alice"));
+    assert_eq!(pg.password.as_deref(), Some("p w"));
+    assert!(pg.tls);
+
+    let my = ok("jdbc:mysql://my.internal/shop?user=root&useSSL=true");
+    assert_eq!(my.engine, EngineKind::MySql);
+    assert_eq!(my.username.as_deref(), Some("root"));
+    assert!(my.tls);
+}
+
+#[test]
+fn plus_ssh_and_ssh_query_params_populate_form() {
+    use manta_app::form::{SshAuth, TunnelMode};
+
+    let fill = ok(
+        "postgresql+ssh://app:dbpw@10.0.0.5:5432/prod?sshHost=bastion.example.com&sshPort=2222&sshUser=deploy&sshKey=~/.ssh/id_ed25519&sslmode=require",
+    );
+    assert_eq!(fill.engine, EngineKind::Postgres);
+    assert!(fill.tls);
+    let ssh = fill.ssh.as_ref().expect("ssh fill");
+    assert_eq!(ssh.host.as_deref(), Some("bastion.example.com"));
+    assert_eq!(ssh.port, Some(2222));
+    assert_eq!(ssh.username.as_deref(), Some("deploy"));
+    assert_eq!(ssh.key_path.as_deref(), Some("~/.ssh/id_ed25519"));
+
+    let mut form = ConnectionForm::new(EngineKind::Postgres);
+    form.apply_url(&fill);
+    assert_eq!(form.tunnel_mode, TunnelMode::Ssh);
+    assert_eq!(form.ssh_auth, SshAuth::PrivateKey);
+    assert_eq!(form.ssh_host, "bastion.example.com");
+    assert_eq!(form.ssh_port, "2222");
+    assert_eq!(form.ssh_username, "deploy");
+    assert_eq!(form.ssh_key_path, "~/.ssh/id_ed25519");
+
+    // Compact `ssh=user@host:port` form works with `jdbc:` + `+ssh`.
+    let compact = ok("jdbc:mysql+ssh://root@10.0.0.9/shop?ssh=ops@jump.internal:2200");
+    let cssh = compact.ssh.as_ref().expect("compact ssh");
+    assert_eq!(cssh.username.as_deref(), Some("ops"));
+    assert_eq!(cssh.host.as_deref(), Some("jump.internal"));
+    assert_eq!(cssh.port, Some(2200));
+
+    // Invalid SSH port rejected cleanly.
+    assert_eq!(
+        err("postgres+ssh://h/db?sshHost=bastion&sshPort=0"),
+        UrlError::BadPort
+    );
+    assert_eq!(
+        err("postgres+ssh://h/db?sshHost=bastion&sshPort=70000"),
+        UrlError::BadPort
+    );
 }
 
 #[test]

@@ -6,7 +6,7 @@ use std::fmt;
 use manta_core::connection::EngineKind;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
-use crate::form::{ConnectionForm, FormKind, engine_label, form_kind};
+use crate::form::{ConnectionForm, FormKind, SshAuth, TunnelMode, engine_label, form_kind};
 
 /// What a database name keeps unescaped in a URL path (RFC 3986 unreserved).
 const PATH_KEEP: &AsciiSet = &NON_ALPHANUMERIC
@@ -14,6 +14,18 @@ const PATH_KEEP: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'_')
     .remove(b'~');
+
+/// SSH tunnel parts parsed from a `+ssh` or SSH-parameterized URL.
+/// Deliberately not `Debug`: it can hold SSH secrets.
+#[derive(Clone, Default)]
+pub struct UrlSshFill {
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub key_path: Option<String>,
+    pub passphrase: Option<String>,
+}
 
 /// The parts a URL gave. Deliberately not `Debug`: it can hold a password.
 #[derive(Clone)]
@@ -25,8 +37,10 @@ pub struct UrlFill {
     pub password: Option<String>,
     pub database: Option<String>,
     pub file_path: Option<String>,
-    /// The URL asks for TLS (`sslmode=require`, `ssl=true`, ...).
+    /// The URL asks for TLS (`sslmode=require`, `ssl=true`, `useSSL=true`, ...).
     pub tls: bool,
+    /// SSH tunnel settings when the URL uses a `+ssh` scheme or SSH query parameters.
+    pub ssh: Option<UrlSshFill>,
 }
 
 /// Why a URL was not used. Its text never includes the URL (it may hold a password).
@@ -87,17 +101,32 @@ pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
         Some(prefix) if prefix.eq_ignore_ascii_case("jdbc:") => &text[5..],
         _ => text,
     };
-    let scheme = scheme(text).ok_or(UrlError::NotAUrl)?;
-    let engine = match scheme.as_str() {
+    let raw_scheme = scheme(text).ok_or(UrlError::NotAUrl)?;
+    let (base_scheme, has_ssh_suffix) = match raw_scheme.strip_suffix("+ssh") {
+        Some(base) => (base, true),
+        None => (raw_scheme.as_str(), false),
+    };
+    let engine = match base_scheme {
         "postgres" | "postgresql" => EngineKind::Postgres,
         "mysql" => EngineKind::MySql,
         "mariadb" => EngineKind::MariaDb,
-        "sqlite" | "file" => return parse_file_url(&text[scheme.len() + 1..]),
+        "sqlite" | "file" if !has_ssh_suffix => {
+            let rest = &text[raw_scheme.len() + 1..];
+            // Support double-scheme `jdbc:sqlite:file:/path/to/db`.
+            let rest = rest
+                .strip_prefix("file:")
+                .or_else(|| rest.strip_prefix("FILE:"))
+                .unwrap_or(rest);
+            return parse_file_url(EngineKind::Sqlite, rest);
+        }
+        "duckdb" if !has_ssh_suffix => {
+            return parse_file_url(EngineKind::DuckDb, &text[raw_scheme.len() + 1..]);
+        }
         // `user:pass@host` and the like: without `//` the "scheme" is not one.
-        _ if !text[scheme.len() + 1..].starts_with("//") => return Err(UrlError::NotAUrl),
-        _ => return Err(UrlError::Unsupported(scheme)),
+        _ if !text[raw_scheme.len() + 1..].starts_with("//") => return Err(UrlError::NotAUrl),
+        _ => return Err(UrlError::Unsupported(raw_scheme)),
     };
-    if !text[scheme.len() + 1..].starts_with("//") {
+    if !text[raw_scheme.len() + 1..].starts_with("//") {
         return Err(UrlError::NotAUrl);
     }
     let url = url::Url::parse(text).map_err(|e| match e {
@@ -112,24 +141,130 @@ pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
         .host_str()
         .map(|h| h.trim_start_matches('[').trim_end_matches(']').to_string())
         .and_then(non_empty);
-    let tls = url.query_pairs().any(|(key, value)| {
-        let value = value.to_ascii_lowercase();
-        match key.as_ref() {
-            "sslmode" => matches!(value.as_str(), "require" | "verify-ca" | "verify-full"),
-            "ssl" => matches!(value.as_str(), "true" | "1"),
-            _ => false,
+
+    let mut username = non_empty(decode(url.username()));
+    let mut password = url.password().map(decode).and_then(non_empty);
+    let mut tls = false;
+    let mut ssh = UrlSshFill::default();
+    let mut saw_ssh_param = has_ssh_suffix;
+
+    for (key, value) in url.query_pairs() {
+        let k = key.to_ascii_lowercase();
+        let v_trimmed = value.trim();
+        let v_lower = v_trimmed.to_ascii_lowercase();
+        match k.as_str() {
+            "sslmode" => {
+                if matches!(v_lower.as_str(), "require" | "verify-ca" | "verify-full") {
+                    tls = true;
+                }
+            }
+            "ssl" | "usessl" | "tls" => {
+                if matches!(v_lower.as_str(), "true" | "1") {
+                    tls = true;
+                }
+            }
+            "user" | "username" if username.is_none() => {
+                username = non_empty(value.into_owned());
+            }
+            "password" if password.is_none() => {
+                password = non_empty(value.into_owned());
+            }
+            "ssh" => {
+                if !v_trimmed.is_empty() {
+                    saw_ssh_param = true;
+                    parse_compact_ssh_spec(v_trimmed, &mut ssh)?;
+                }
+            }
+            "sshhost" | "ssh_host" => {
+                if !v_trimmed.is_empty() {
+                    saw_ssh_param = true;
+                    ssh.host = Some(v_trimmed.to_string());
+                }
+            }
+            "sshport" | "ssh_port" => {
+                if !v_trimmed.is_empty() {
+                    saw_ssh_param = true;
+                    let p = v_trimmed.parse::<u16>().map_err(|_| UrlError::BadPort)?;
+                    if p == 0 {
+                        return Err(UrlError::BadPort);
+                    }
+                    ssh.port = Some(p);
+                }
+            }
+            "sshuser" | "ssh_user" | "sshusername" | "ssh_username" => {
+                if !v_trimmed.is_empty() {
+                    saw_ssh_param = true;
+                    ssh.username = Some(v_trimmed.to_string());
+                }
+            }
+            "sshpassword" | "ssh_password" => {
+                if !value.is_empty() {
+                    saw_ssh_param = true;
+                    ssh.password = Some(value.into_owned());
+                }
+            }
+            "sshkey" | "ssh_key" | "sshkeypath" | "ssh_key_path" => {
+                if !v_trimmed.is_empty() {
+                    saw_ssh_param = true;
+                    ssh.key_path = Some(v_trimmed.to_string());
+                }
+            }
+            "sshpassphrase" | "ssh_passphrase" if !value.is_empty() => {
+                saw_ssh_param = true;
+                ssh.passphrase = Some(value.into_owned());
+            }
+            _ => {}
         }
-    });
+    }
+
     Ok(UrlFill {
         engine,
         host,
         port,
-        username: non_empty(decode(url.username())),
-        password: url.password().map(decode).and_then(non_empty),
+        username,
+        password,
         database: non_empty(decode(url.path().trim_start_matches('/'))),
         file_path: None,
         tls,
+        ssh: saw_ssh_param.then_some(ssh),
     })
+}
+
+/// Parses a compact `[user@]host[:port]` SSH target (e.g. `ops@bastion.internal:2222`).
+fn parse_compact_ssh_spec(spec: &str, out: &mut UrlSshFill) -> Result<(), UrlError> {
+    let (user_part, host_port) = match spec.rsplit_once('@') {
+        Some((u, hp)) => (non_empty(u.to_string()), hp),
+        None => (None, spec),
+    };
+    if let Some(u) = user_part {
+        out.username = Some(u);
+    }
+    if let Some(rest) = host_port.strip_prefix('[')
+        && let Some((host, after)) = rest.split_once(']')
+    {
+        out.host = non_empty(host.to_string());
+        if let Some(port_s) = after.strip_prefix(':') {
+            let p = port_s.parse::<u16>().map_err(|_| UrlError::BadPort)?;
+            if p == 0 {
+                return Err(UrlError::BadPort);
+            }
+            out.port = Some(p);
+        }
+        return Ok(());
+    }
+    if let Some((host, port_s)) = host_port.rsplit_once(':')
+        && !host.contains(':')
+    {
+        let p = port_s.parse::<u16>().map_err(|_| UrlError::BadPort)?;
+        if p == 0 {
+            return Err(UrlError::BadPort);
+        }
+        out.host = non_empty(host.to_string());
+        out.port = Some(p);
+    } else {
+        out.host = non_empty(host_port.to_string());
+    }
+    Ok(())
 }
 
 /// The scheme a URL for `engine` is written with (servers with a driver only).
@@ -186,14 +321,14 @@ pub fn parse_for_engine(text: &str, engine: EngineKind) -> Result<UrlFill, UrlEr
     Ok(fill)
 }
 
-/// `rest` is what follows `sqlite:` / `file:`: `///abs/path`, `//rel.db` or `rel.db`,
-/// optionally followed by `?options` (ignored).
-fn parse_file_url(rest: &str) -> Result<UrlFill, UrlError> {
+/// `rest` is what follows `sqlite:` / `file:` / `duckdb:`: `///abs/path`, `//rel.db` or
+/// `rel.db`, optionally followed by `?options` (ignored).
+fn parse_file_url(engine: EngineKind, rest: &str) -> Result<UrlFill, UrlError> {
     let path = rest.split('?').next().unwrap_or_default();
     let path = path.strip_prefix("//").unwrap_or(path);
     let path = non_empty(decode(path)).ok_or(UrlError::MissingPath)?;
     Ok(UrlFill {
-        engine: EngineKind::Sqlite,
+        engine,
         host: None,
         port: None,
         username: None,
@@ -201,13 +336,14 @@ fn parse_file_url(rest: &str) -> Result<UrlFill, UrlError> {
         database: None,
         file_path: Some(path),
         tls: false,
+        ssh: None,
     })
 }
 
 impl ConnectionForm {
     /// Fills the form from `fill`: switches the engine, overwrites only the fields the URL
     /// gave and keeps everything else typed (name, password the URL lacks, SSH, safety).
-    /// TLS is only ever switched on.
+    /// TLS and SSH tunnel are only ever switched on.
     pub fn apply_url(&mut self, fill: &UrlFill) {
         self.switch_engine(fill.engine);
         let set = |field: &mut String, value: &Option<String>| {
@@ -225,6 +361,22 @@ impl ConnectionForm {
         }
         if fill.tls {
             self.tls_enabled = true;
+        }
+        if let Some(ssh) = &fill.ssh {
+            self.tunnel_mode = TunnelMode::Ssh;
+            set(&mut self.ssh_host, &ssh.host);
+            if let Some(port) = ssh.port {
+                self.ssh_port = port.to_string();
+            }
+            set(&mut self.ssh_username, &ssh.username);
+            set(&mut self.ssh_password, &ssh.password);
+            set(&mut self.ssh_key_path, &ssh.key_path);
+            set(&mut self.ssh_passphrase, &ssh.passphrase);
+            if ssh.key_path.is_some() {
+                self.ssh_auth = SshAuth::PrivateKey;
+            } else if ssh.password.is_some() {
+                self.ssh_auth = SshAuth::Password;
+            }
         }
     }
 }

@@ -708,6 +708,8 @@ impl ConnectionFormView {
                 form.database = fill.database.clone().unwrap_or_default();
                 self.load_inputs(&form, window, cx);
                 self.model.tls_enabled = form.tls_enabled;
+                self.model.tunnel_mode = form.tunnel_mode;
+                self.model.ssh_auth = form.ssh_auth;
                 self.input_changed(cx);
             }
             Err(e) => {
@@ -732,6 +734,12 @@ impl ConnectionFormView {
             (&i.username, &form.username),
             (&i.password, &form.password),
             (&i.database, &form.database),
+            (&i.ssh_host, &form.ssh_host),
+            (&i.ssh_port, &form.ssh_port),
+            (&i.ssh_username, &form.ssh_username),
+            (&i.ssh_password, &form.ssh_password),
+            (&i.ssh_key_path, &form.ssh_key_path),
+            (&i.ssh_passphrase, &form.ssh_passphrase),
         ] {
             if input.read(cx).value().as_ref() != value.as_str() {
                 let value = value.clone();
