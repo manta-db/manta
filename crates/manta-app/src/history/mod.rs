@@ -13,6 +13,7 @@ use crate::query_library::QueryLibrary;
 use crate::query_params::param_names;
 
 pub mod format;
+pub mod insights;
 pub mod listing;
 mod store;
 

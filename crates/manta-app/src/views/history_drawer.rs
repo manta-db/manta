@@ -4,23 +4,28 @@
 
 use chrono::Local;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::history::format::{
     clear_prompt, clock, fmt_duration, full_time, outcome_text, place, preview, source_tag,
 };
+use manta_app::history::insights::{
+    InsightsSort, InsightsWindow, QueryInsights, compute_insights, fmt_period_delta_pct,
+    sort_groups,
+};
 use manta_app::history::listing::{Item, Listing, Loads};
 use manta_app::history::{
-    Filter, FilterChoices, Outcome, OutcomeFilter, PAGE, ScopeKind, TabStart, TimeRange,
-    rerun_start,
+    Filter, FilterChoices, Outcome, OutcomeFilter, PAGE, RETENTION_RUNS, ScopeKind, TabStart,
+    TimeRange, rerun_start,
 };
 use manta_app::state::now_ms;
-use manta_app::ui::chrome::empty_state;
+use manta_app::ui::chrome::{empty_state, segmented_switch};
 use manta_app::ui::components::{
-    focus_on_press, ghost_button, icon_button, primary_button, section_label,
+    composite, focus_on_press, ghost_button, icon_button, primary_button, section_label,
 };
 use manta_app::ui::shortcuts::{
     CloseOverlay, ConfirmSelection, CopyHistoryRun, DeleteHistoryRun, HISTORY_DRAWER, HISTORY_LIST,
@@ -46,10 +51,24 @@ pub enum DrawerEvent {
     Copied,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum HistoryTab {
+    #[default]
+    Runs,
+    Insights,
+}
+
 pub struct HistoryDrawer {
     key: WorktreeKey,
     engine: EngineKind,
     history: Entity<RunHistory>,
+    tab: HistoryTab,
+    insights_window: InsightsWindow,
+    insights_sort: InsightsSort,
+    insights: QueryInsights,
+    insights_loaded: bool,
+    insights_gen: u64,
+    insights_scroll: ScrollHandle,
     search: Entity<InputState>,
     /// What the user picked; the filter is rebuilt from it on every load (time ranges follow
     /// the clock).
@@ -127,6 +146,9 @@ impl HistoryDrawer {
                 // A hidden drawer reloads when it is shown again.
                 if drawer.visible {
                     drawer.reload(cx);
+                    if drawer.tab == HistoryTab::Insights {
+                        drawer.reload_insights(cx);
+                    }
                 }
             }),
         ];
@@ -136,6 +158,13 @@ impl HistoryDrawer {
             key,
             engine,
             history,
+            tab: HistoryTab::Runs,
+            insights_window: InsightsWindow::default(),
+            insights_sort: InsightsSort::default(),
+            insights: QueryInsights::default(),
+            insights_loaded: false,
+            insights_gen: 0,
+            insights_scroll: ScrollHandle::new(),
             search,
             choices: FilterChoices::default(),
             listing: Listing::default(),
@@ -162,10 +191,60 @@ impl HistoryDrawer {
         self.visible = true;
         self.select_first = true;
         self.reload(cx);
-        if focus {
+        if self.tab == HistoryTab::Insights {
+            self.reload_insights(cx);
+        }
+        if focus && self.tab == HistoryTab::Runs {
             self.search
                 .update(cx, |search, cx| search.focus(window, cx));
         }
+    }
+
+    fn set_tab(&mut self, tab: HistoryTab, cx: &mut Context<Self>) {
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
+        self.confirm_clear = false;
+        if tab == HistoryTab::Insights {
+            self.reload_insights(cx);
+        }
+        cx.notify();
+    }
+
+    fn reload_insights(&mut self, cx: &mut Context<Self>) {
+        self.insights_gen = self.insights_gen.wrapping_add(1);
+        let generation = self.insights_gen;
+        let store = self.history.read(cx).store();
+        let now = now_ms();
+        let window = self.insights_window;
+        let sort = self.insights_sort;
+        let filter = Filter {
+            scope: self.choices.scope.scope(&self.key),
+            outcome: OutcomeFilter::Any,
+            since_ms: window.fetch_since_ms(now),
+            words: Vec::new(),
+        };
+        let job = cx.background_executor().spawn(async move {
+            let runs = store.query(&filter, RETENTION_RUNS, 0)?;
+            Ok::<_, rusqlite::Error>(compute_insights(&runs, window, sort, now))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            this.update(cx, |drawer, cx| {
+                if drawer.insights_gen != generation {
+                    return;
+                }
+                drawer.insights_loaded = true;
+                match result {
+                    Ok(report) => drawer.insights = report,
+                    Err(e) => log::warn!("cannot compute query insights: {e}"),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Rebuilds the filter from the search text and the three choices, then lists the newest
@@ -576,6 +655,347 @@ impl HistoryDrawer {
             .child(range_menu)
     }
 
+    fn render_insights(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let mono = mono_font(cx);
+        let this = cx.entity().downgrade();
+
+        let scope_menu = {
+            let current = self.choices.scope;
+            let this = this.clone();
+            ghost_button(
+                "insights-scope",
+                current.label(),
+                Some(IconName::ChevronDown),
+            )
+            .xsmall()
+            .dropdown_menu(move |mut m, _, _| {
+                for choice in ScopeKind::ALL {
+                    let this = this.clone();
+                    m = m.item(
+                        PopupMenuItem::new(choice.label())
+                            .checked(choice == current)
+                            .on_click(move |_, _, cx| {
+                                this.update(cx, |d, cx| {
+                                    d.choices.scope = choice;
+                                    d.reload_insights(cx);
+                                })
+                                .ok();
+                            }),
+                    );
+                }
+                m
+            })
+        };
+
+        let window_menu = {
+            let current = self.insights_window;
+            let this = this.clone();
+            ghost_button(
+                "insights-window",
+                current.label(),
+                Some(IconName::ChevronDown),
+            )
+            .xsmall()
+            .dropdown_menu(move |mut m, _, _| {
+                for choice in InsightsWindow::ALL {
+                    let this = this.clone();
+                    m = m.item(
+                        PopupMenuItem::new(choice.label())
+                            .checked(choice == current)
+                            .on_click(move |_, _, cx| {
+                                this.update(cx, |d, cx| {
+                                    d.insights_window = choice;
+                                    d.reload_insights(cx);
+                                })
+                                .ok();
+                            }),
+                    );
+                }
+                m
+            })
+        };
+
+        let sort_menu = {
+            let current = self.insights_sort;
+            ghost_button(
+                "insights-sort",
+                current.label(),
+                Some(IconName::ChevronDown),
+            )
+            .xsmall()
+            .dropdown_menu(move |mut m, _, _| {
+                for choice in InsightsSort::ALL {
+                    let this = this.clone();
+                    m = m.item(
+                        PopupMenuItem::new(choice.label())
+                            .checked(choice == current)
+                            .on_click(move |_, _, cx| {
+                                this.update(cx, |d, cx| {
+                                    d.insights_sort = choice;
+                                    sort_groups(&mut d.insights.groups, choice);
+                                    cx.notify();
+                                })
+                                .ok();
+                            }),
+                    );
+                }
+                m
+            })
+        };
+
+        let controls = div()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .px_3()
+            .py_1p5()
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .child(scope_menu)
+            .child(window_menu)
+            .child(sort_menu)
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(p.muted))
+                    .child("Local history only"),
+            );
+
+        let cur = &self.insights.current;
+        let prev = self.insights.previous.as_ref();
+
+        let stat_card = |label: &'static str,
+                         value: String,
+                         delta: Option<(String, bool)>,
+                         higher_is_bad: bool| {
+            div()
+                .flex_1()
+                .min_w(px(130.))
+                .px_2p5()
+                .py_1p5()
+                .rounded(px(6.))
+                .bg(rgb(p.sidebar2))
+                .border_1()
+                .border_color(rgb(p.border))
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(p.muted))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_family(mono.clone())
+                                .child(value),
+                        )
+                        .when_some(delta, |d, (text, went_up)| {
+                            let color = if higher_is_bad {
+                                if went_up { p.danger } else { p.success }
+                            } else {
+                                p.muted
+                            };
+                            d.child(
+                                div()
+                                    .px_1()
+                                    .rounded(px(4.))
+                                    .text_size(px(10.))
+                                    .font_family(mono.clone())
+                                    .text_color(rgb(color))
+                                    .bg(rgb(composite(color, 0.14, p.sidebar2)))
+                                    .child(text),
+                            )
+                        }),
+                )
+        };
+
+        let kpis = div()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .child(stat_card(
+                "RUNS",
+                format!("{} ({} unique)", cur.total_runs, cur.unique_queries),
+                prev.and_then(|pr| fmt_period_delta_pct(pr.total_runs as f64, cur.total_runs as f64)),
+                false,
+            ))
+            .child(stat_card(
+                "ERROR RATE",
+                format!("{:.1}% ({})", cur.error_rate_pct(), cur.error_runs),
+                prev.and_then(|pr| fmt_period_delta_pct(pr.error_rate_pct(), cur.error_rate_pct())),
+                true,
+            ))
+            .child(stat_card(
+                "AVG DURATION",
+                fmt_duration(cur.avg_ms.round() as u64),
+                prev.and_then(|pr| fmt_period_delta_pct(pr.avg_ms, cur.avg_ms)),
+                true,
+            ))
+            .child(stat_card(
+                "P95 DURATION",
+                fmt_duration(cur.p95_ms),
+                prev.and_then(|pr| fmt_period_delta_pct(pr.p95_ms as f64, cur.p95_ms as f64)),
+                true,
+            ));
+
+        let body: AnyElement = if !self.insights_loaded {
+            div().into_any_element()
+        } else if self.insights.groups.is_empty() {
+            empty_state(p, "No recorded runs in this period").into_any_element()
+        } else {
+            div()
+                .id("insights-list")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.insights_scroll)
+                .px_3()
+                .py_1p5()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(self.insights.groups.iter().enumerate().map(|(i, g)| {
+                    let sample_for_load = g.sample_sql.clone();
+                    let sample_for_copy = g.sample_sql.clone();
+                    let delta = g.avg_ms_change_pct();
+                    div()
+                        .id(("insight-group", i))
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .bg(rgb(p.panel))
+                        .hover(|s| s.bg(rgb(p.hover)))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(mono.clone())
+                                        .text_size(px(11.5))
+                                        .child(preview(&g.fingerprint)),
+                                )
+                                .child(
+                                    ghost_button(("insight-load", i), "Load", None)
+                                        .xsmall()
+                                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                            cx.emit(DrawerEvent::Load(sample_for_load.clone()));
+                                        })),
+                                )
+                                .child(
+                                    icon_button(
+                                        ("insight-copy", i),
+                                        IconName::Copy,
+                                        "Copy latest SQL",
+                                    )
+                                    .xsmall()
+                                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            sample_for_copy.clone(),
+                                        ));
+                                        cx.emit(DrawerEvent::Copied);
+                                    })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_x_3()
+                                .gap_y_0p5()
+                                .text_size(px(11.))
+                                .text_color(rgb(p.muted))
+                                .child(format!("{} runs", g.run_count))
+                                .child(format!("avg {}", fmt_duration(g.avg_ms.round() as u64)))
+                                .child(format!("p95 {}", fmt_duration(g.p95_ms)))
+                                .child(format!("total {}", fmt_duration(g.total_ms)))
+                                .when(g.error_count > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .px_1()
+                                            .rounded(px(4.))
+                                            .text_color(rgb(p.danger))
+                                            .bg(rgb(composite(p.danger, 0.14, p.panel)))
+                                            .child(format!(
+                                                "{} errors ({:.0}%)",
+                                                g.error_count,
+                                                g.error_rate_pct()
+                                            )),
+                                    )
+                                })
+                                .when_some(delta, |d, pct| {
+                                    let color = if pct > 0 { p.danger } else { p.success };
+                                    let label = if pct > 0 {
+                                        format!("+{pct}% vs prev")
+                                    } else {
+                                        format!("{pct}% vs prev")
+                                    };
+                                    d.child(
+                                        div()
+                                            .px_1()
+                                            .rounded(px(4.))
+                                            .font_family(mono.clone())
+                                            .text_color(rgb(color))
+                                            .bg(rgb(composite(color, 0.14, p.panel)))
+                                            .child(label),
+                                    )
+                                }),
+                        )
+                        .when_some(g.last_error.as_ref(), |d, err| {
+                            d.child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(p.danger))
+                                    .child(format!(
+                                        "Last error: {}",
+                                        err.lines().next().unwrap_or(err)
+                                    )),
+                            )
+                        })
+                }))
+                .into_any_element()
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(controls)
+            .child(kpis)
+            .child(body)
+            .into_any_element()
+    }
+
     fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         if !self.loaded {
@@ -738,6 +1158,27 @@ impl Render for HistoryDrawer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         let paused = self.history.read(cx).paused();
+        let mode_switch = segmented_switch(
+            p,
+            [
+                Button::new("history-mode-runs")
+                    .label("Runs")
+                    .xsmall()
+                    .ghost()
+                    .selected(self.tab == HistoryTab::Runs)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.set_tab(HistoryTab::Runs, cx)
+                    })),
+                Button::new("history-mode-insights")
+                    .label("Insights")
+                    .xsmall()
+                    .ghost()
+                    .selected(self.tab == HistoryTab::Insights)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.set_tab(HistoryTab::Insights, cx)
+                    })),
+            ],
+        );
         let header = div()
             .flex_none()
             .flex()
@@ -748,6 +1189,7 @@ impl Render for HistoryDrawer {
             .border_b_1()
             .border_color(rgb(p.border))
             .child(section_label("History", Some(self.count as usize), cx))
+            .child(mode_switch)
             .child(div().flex_1());
         let header = if self.confirm_clear {
             header
@@ -838,8 +1280,8 @@ impl Render for HistoryDrawer {
             .on_action(cx.listener(|this, _: &Escape, _, cx| this.escape(cx)))
             .child(header)
             .children(paused_line)
-            .child(
-                div()
+            .child(match self.tab {
+                HistoryTab::Runs => div()
                     .flex_1()
                     .min_h_0()
                     .flex()
@@ -855,7 +1297,9 @@ impl Render for HistoryDrawer {
                             .child(self.render_filters(cx))
                             .child(list),
                     )
-                    .child(self.render_detail(window, cx)),
-            )
+                    .child(self.render_detail(window, cx))
+                    .into_any_element(),
+                HistoryTab::Insights => self.render_insights(cx),
+            })
     }
 }
