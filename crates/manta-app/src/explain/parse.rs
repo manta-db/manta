@@ -258,7 +258,9 @@ fn parse_postgres(text: &str) -> Result<Plan, String> {
             ..Default::default()
         }
     }
-    let summary = match (num(top, "Planning Time"), num(top, "Execution Time")) {
+    let planning_ms = num(top, "Planning Time");
+    let execution_ms = num(top, "Execution Time");
+    let summary = match (planning_ms, execution_ms) {
         (Some(p), Some(e)) => Some(format!("Planning {p:.3} ms · Execution {e:.3} ms")),
         _ => None,
     };
@@ -279,6 +281,9 @@ fn parse_postgres(text: &str) -> Result<Plan, String> {
     Ok(Plan {
         roots: vec![root],
         summary,
+        planning_ms,
+        execution_ms,
+        analyzed,
         ..Default::default()
     })
 }
@@ -332,8 +337,15 @@ fn parse_mysql_tree(text: &str) -> Result<Plan, String> {
     if roots.is_empty() {
         return Err("The database returned no plan".into());
     }
+    fn has_actual(n: &PlanNode) -> bool {
+        n.total_ms.is_some()
+            || n.actual_rows.is_some()
+            || n.children.iter().any(has_actual)
+    }
+    let analyzed = roots.iter().any(has_actual);
     Ok(Plan {
         roots,
+        analyzed,
         ..Default::default()
     })
 }
@@ -449,8 +461,15 @@ fn parse_sqlite(result: &QueryResult) -> Result<Plan, String> {
     if roots.is_empty() {
         return Err("The database returned no plan".into());
     }
+    fn has_actual(n: &PlanNode) -> bool {
+        n.total_ms.is_some()
+            || n.actual_rows.is_some()
+            || n.children.iter().any(has_actual)
+    }
+    let analyzed = roots.iter().any(has_actual);
     Ok(Plan {
         roots,
+        analyzed,
         ..Default::default()
     })
 }

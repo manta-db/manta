@@ -6,6 +6,7 @@
 //! - MariaDB: classic tabular `EXPLAIN` (one flat node per table);
 //! - SQLite: `EXPLAIN QUERY PLAN` (`id`/`parent`/`detail` rows).
 
+pub mod compare;
 pub mod format;
 pub mod layout;
 mod parse;
@@ -148,6 +149,12 @@ pub struct Plan {
     pub roots: Vec<PlanNode>,
     /// `Planning 0.1 ms · Execution 2.3 ms` (PostgreSQL ANALYZE).
     pub summary: Option<String>,
+    /// PostgreSQL `Planning Time` in milliseconds when reported.
+    pub planning_ms: Option<f64>,
+    /// PostgreSQL `Execution Time` in milliseconds when reported.
+    pub execution_ms: Option<f64>,
+    /// True when the plan contains measured execution statistics (e.g. `EXPLAIN ANALYZE`).
+    pub analyzed: bool,
     /// The engine's own output, as text (pretty JSON for PostgreSQL; tab-separated rows with
     /// a header line for tabular output).
     pub raw: String,

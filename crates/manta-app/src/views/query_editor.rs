@@ -35,6 +35,7 @@ use lsp_types::{
     CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
     TextEdit,
 };
+use manta_app::explain::compare::{PlanHistory, PlanSnapshot};
 use manta_app::explain::{Plan, parse_plan, run_explain, strip_explain, supports_analyze};
 use manta_app::export::dialog::ExportOrigin;
 use manta_app::fk_nav::{FkTarget, PeekSet, PeekState, fk_target, origin_key};
@@ -82,7 +83,7 @@ use crate::views::export_controller::{ExportController, ExportSource};
 use crate::views::export_dialog::ExportDialog;
 use crate::views::fk_peek;
 use crate::views::history_drawer::{DrawerEvent, HistoryDrawer};
-use crate::views::plan_panel::{PlanCopied, PlanPanel};
+use crate::views::plan_panel::{PlanCopied, PlanPanel, PlanTab};
 use crate::views::result_grid::{
     ResultGridHost, ResultGridState, on_cleared_result, on_new_result,
     render_columns_popover_button, render_grid_frame, render_result_status_footer,
@@ -252,6 +253,9 @@ pub struct QueryView {
     shown_sql: Option<String>,
     /// The last Explain's plan, with its copy notice subscription.
     plan: Option<(Entity<PlanPanel>, Subscription)>,
+    /// Preserved baseline history and active PlanTab across runs in this Query tab.
+    plan_history: PlanHistory,
+    plan_tab: PlanTab,
     /// Shared wide-grid, ColumnsPopover, and read-only CellInspector state.
     grid: ResultGridState,
     toolbar_width: Rc<Cell<Pixels>>,
@@ -393,6 +397,8 @@ impl QueryView {
             result_is_explain: false,
             shown_sql: None,
             plan: None,
+            plan_history: PlanHistory::default(),
+            plan_tab: PlanTab::Diagram,
             grid,
             toolbar_width: Rc::new(Cell::new(px(0.))),
             editor_share,
@@ -731,6 +737,7 @@ impl QueryView {
         self.error = None;
         self.result_is_explain = false;
         self.shown_sql = None;
+        self.stash_plan_history(cx);
         self.plan = None;
         on_cleared_result(self, cx);
         self.origin_schemas.clear();
@@ -755,6 +762,7 @@ impl QueryView {
         self.status = None;
         self.copied_feedback = false;
         self.error = None;
+        self.stash_plan_history(cx);
         self.plan = None;
         self.generation
     }
@@ -998,6 +1006,7 @@ impl QueryView {
         let manager = self.manager.clone();
         let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
         let (engine, access) = (self.engine, self.access);
+        let sql_for_plan = sql.clone();
         let job = self.runtime.spawn(async move {
             let driver = manager.driver(&conn).await.map_err(|e| e.to_string())?;
             run_explain(&*driver, engine, access, &db, &sql, analyze).await
@@ -1021,7 +1030,7 @@ impl QueryView {
                 view.record(outcome, None, cx);
                 match result {
                     Ok(plan) => {
-                        view.show_plan(plan, cx);
+                        view.show_plan(plan, sql_for_plan, cx);
                         view.bottom.finish_explain(true);
                     }
                     Err(err) => {
@@ -1056,9 +1065,23 @@ impl QueryView {
         }
     }
 
-    /// Shows `plan` in a fresh panel (no selection, default zoom); Copy there reports here.
-    fn show_plan(&mut self, plan: Plan, cx: &mut Context<Self>) {
-        let panel = cx.new(|cx| PlanPanel::new(plan, cx));
+    /// Snapshots the active `PlanPanel`'s baseline/pin state and sub-tab before clearing it.
+    fn stash_plan_history(&mut self, cx: &App) {
+        if let Some((panel, _)) = &self.plan {
+            let (history, tab) = panel.read(cx).export_history();
+            self.plan_history = history;
+            self.plan_tab = tab;
+        }
+    }
+
+    /// Shows `plan` in a fresh panel while preserving baseline/pin state and the active sub-tab.
+    fn show_plan(&mut self, plan: Plan, sql: String, cx: &mut Context<Self>) {
+        self.stash_plan_history(cx);
+        let snapshot = PlanSnapshot::new(plan, self.engine, self.key.database.clone(), sql, now_ms());
+        self.plan_history.push(snapshot);
+        let history = self.plan_history.clone();
+        let tab = self.plan_tab;
+        let panel = cx.new(|cx| PlanPanel::new(history, tab, cx));
         let copied = cx.subscribe(&panel, |this, _, _: &PlanCopied, cx| {
             this.status = Some("Plan copied".into());
             cx.notify();
@@ -1112,7 +1135,7 @@ impl QueryView {
                     // An `EXPLAIN …` the user wrote shows as a plan when its output reads as one.
                     let has_plan = if explained && let Ok(plan) = parse_plan(self.engine, &run.result)
                     {
-                        self.show_plan(plan, cx);
+                        self.show_plan(plan, sql.clone(), cx);
                         self.result_is_explain = true;
                         true
                     } else {

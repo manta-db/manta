@@ -11,13 +11,17 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, Theme};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use manta_app::explain::compare::{
+    ComparedRow, DeltaVerdict, NodeDiff, PlanComparison, PlanHistory, compare_plans,
+    format_comparison_text,
+};
 use manta_app::explain::format::{card_lines, fmt_cost, fmt_ms, fmt_rows, fmt_share};
 use manta_app::explain::layout::{
     AUTO_FIT_MIN, CARD_H, WheelDelta, ZOOM_STEP, card_width_with, diagram, fit_zoom, is_click,
     step_zoom, wheel_zoom_steps,
 };
 use manta_app::explain::{Plan, Severity};
-use manta_app::ui::chrome::{segmented_switch, sub_strip_frame};
+use manta_app::ui::chrome::{empty_state, segmented_switch, sub_strip_frame};
 use manta_app::ui::components::{composite, icon_button};
 use manta_app::ui::shortcuts::CloseOverlay;
 use manta_app::ui::theme_runtime::{mono_font, palette};
@@ -34,10 +38,15 @@ pub enum PlanTab {
     Diagram,
     Tree,
     Raw,
+    Compare,
 }
 
 pub struct PlanPanel {
     plan: Plan,
+    /// Per-tab baseline and current snapshot history for Compare mode.
+    history: PlanHistory,
+    /// Cached diff between `history.baseline` and `history.current` when both exist.
+    comparison: Option<PlanComparison>,
     /// Width every card of this plan shares (at 100 %).
     card_w: f32,
     tab: PlanTab,
@@ -47,6 +56,8 @@ pub struct PlanPanel {
     raw_list: UniformListScrollHandle,
     raw_wheel: WheelGlide,
     raw_h: ScrollHandle,
+    compare_left_scroll: ScrollHandle,
+    compare_right_scroll: ScrollHandle,
     /// The card whose details show on the right, as an index into `Plan::rows()` order (the
     /// diagram places cards in that order too).
     selected: Option<usize>,
@@ -104,23 +115,77 @@ fn measured_card_width(plan: &Plan, cx: &App) -> f32 {
 }
 
 impl PlanPanel {
-    pub fn new(plan: Plan, cx: &mut Context<Self>) -> Self {
-        Self {
+    pub fn new(history: PlanHistory, initial_tab: PlanTab, cx: &mut Context<Self>) -> Self {
+        let plan = history
+            .current
+            .as_ref()
+            .map(|s| s.plan.clone())
+            .unwrap_or_default();
+        let tab = if initial_tab == PlanTab::Compare && !history.has_baseline() {
+            PlanTab::Diagram
+        } else {
+            initial_tab
+        };
+        let mut panel = Self {
             card_w: measured_card_width(&plan, cx),
             plan,
-            tab: PlanTab::Diagram,
+            history,
+            comparison: None,
+            tab,
             zoom: 1.0,
             scroll: ScrollHandle::new(),
             raw_list: UniformListScrollHandle::new(),
             raw_wheel: WheelGlide::default(),
             raw_h: ScrollHandle::new(),
+            compare_left_scroll: ScrollHandle::new(),
+            compare_right_scroll: ScrollHandle::new(),
             selected: None,
             focus: cx.focus_handle(),
             viewport: Rc::default(),
             drag: None,
             wheel_carry: 0.,
             auto_fit: true,
+        };
+        panel.recompute_comparison();
+        panel
+    }
+
+    /// Exports the panel's baseline history and active tab so the Query tab can preserve them
+    /// across subsequent query runs and Explain retries.
+    pub fn export_history(&self) -> (PlanHistory, PlanTab) {
+        (self.history.clone(), self.tab)
+    }
+
+    fn recompute_comparison(&mut self) {
+        self.comparison = match (&self.history.baseline, &self.history.current) {
+            (Some(base), Some(cur)) if !self.history.waiting_for_next_run() => {
+                Some(compare_plans(&base.snapshot, cur))
+            }
+            _ => None,
+        };
+    }
+
+    fn toggle_pin_current(&mut self, cx: &mut Context<Self>) {
+        self.history.toggle_pin_current();
+        self.recompute_comparison();
+        if !self.history.has_baseline() && self.tab == PlanTab::Compare {
+            self.tab = PlanTab::Diagram;
         }
+        cx.notify();
+    }
+
+    fn toggle_pin_baseline(&mut self, cx: &mut Context<Self>) {
+        self.history.toggle_pin_baseline();
+        cx.notify();
+    }
+
+    fn clear_baseline(&mut self, cx: &mut Context<Self>) {
+        self.history.clear_baseline();
+        self.comparison = None;
+        if self.tab == PlanTab::Compare {
+            self.tab = PlanTab::Diagram;
+        }
+        cx.notify();
     }
 
     /// Selects a card (or clears the selection) and takes keyboard focus, so Esc closes the
@@ -243,14 +308,22 @@ impl PlanPanel {
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(self.plan.raw.clone()));
+        let text = if self.tab == PlanTab::Compare
+            && let (Some(base), Some(cur), Some(cmp)) =
+                (&self.history.baseline, &self.history.current, &self.comparison)
+        {
+            format_comparison_text(&base.snapshot, cur, base.pinned, cmp)
+        } else {
+            self.plan.raw.clone()
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
         cx.emit(PlanCopied);
     }
 
-    /// Diagram / Tree / Raw as one segmented control: the active segment stands out.
+    /// Diagram / Tree / Raw (plus Compare once a baseline exists) as one segmented control.
     fn render_tabs(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
-        let segment = |id: &'static str, label: &'static str, tab: PlanTab| {
+        let segment = |id: &'static str, label: String, tab: PlanTab| {
             Button::new(id)
                 .label(label)
                 .xsmall()
@@ -258,21 +331,56 @@ impl PlanPanel {
                 .selected(self.tab == tab)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_tab(tab, cx)))
         };
-        segmented_switch(
-            p,
-            [
-                segment("plan-tab-diagram", "Diagram", PlanTab::Diagram),
-                segment("plan-tab-tree", "Tree", PlanTab::Tree),
-                segment("plan-tab-raw", "Raw", PlanTab::Raw),
-            ],
-        )
+        let mut items = vec![
+            segment("plan-tab-diagram", "Diagram".into(), PlanTab::Diagram),
+            segment("plan-tab-tree", "Tree".into(), PlanTab::Tree),
+            segment("plan-tab-raw", "Raw".into(), PlanTab::Raw),
+        ];
+        if self.history.has_baseline() {
+            let label = match self.comparison.as_ref().map(PlanComparison::notable_change_count) {
+                Some(n) if n > 0 => format!("Compare ({n})"),
+                _ => "Compare".into(),
+            };
+            items.push(segment("plan-tab-compare", label, PlanTab::Compare));
+        }
+        segmented_switch(p, items)
     }
 
     fn render_bar(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
+        let current_pinned = self.history.is_current_pinned();
+        let copy_tip = if self.tab == PlanTab::Compare {
+            "Copy comparison summary"
+        } else {
+            "Copy the plan"
+        };
         sub_strip_frame(p)
             .text_xs()
             .child(self.render_tabs(cx))
+            .child(
+                Button::new("plan-pin-current")
+                    .icon(Icon::new(if current_pinned {
+                        IconName::PinOff
+                    } else {
+                        IconName::Pin
+                    }))
+                    .label(if current_pinned {
+                        "Pinned"
+                    } else {
+                        "Pin baseline"
+                    })
+                    .xsmall()
+                    .ghost()
+                    .selected(current_pinned)
+                    .tooltip(if current_pinned {
+                        "Unpin baseline (resume comparing with previous run)"
+                    } else {
+                        "Pin current plan as baseline for future Explain runs"
+                    })
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.toggle_pin_current(cx)
+                    })),
+            )
             .when_some(self.plan.summary.clone(), |d, summary| {
                 d.child(
                     div()
@@ -284,7 +392,7 @@ impl PlanPanel {
             })
             .child(div().flex_1())
             .child(
-                icon_button("plan-copy", IconName::Copy, "Copy the plan")
+                icon_button("plan-copy", IconName::Copy, copy_tip)
                     .xsmall()
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy(cx))),
             )
@@ -809,6 +917,320 @@ impl PlanPanel {
             )
             .into_any_element()
     }
+    fn render_compare(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let mono = mono_font(cx);
+        let (Some(base), Some(cur)) = (&self.history.baseline, &self.history.current) else {
+            return empty_state(p, "Run Explain twice to compare plans").into_any_element();
+        };
+        if self.history.waiting_for_next_run() {
+            return empty_state(
+                p,
+                "Baseline pinned — edit your query and run Explain again to compare",
+            )
+            .into_any_element();
+        }
+        let Some(cmp) = &self.comparison else {
+            return empty_state(p, "Run Explain twice to compare plans").into_any_element();
+        };
+
+        let verdict_color = |v: DeltaVerdict| match v {
+            DeltaVerdict::Improved => p.success,
+            DeltaVerdict::Regressed => p.danger,
+            DeltaVerdict::Noise => p.muted,
+        };
+
+        let delta_strip = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_3()
+            .py_1p5()
+            .bg(rgb(p.sidebar2))
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .text_xs()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x_4()
+                    .gap_y_1()
+                    .children(cmp.metrics.iter().map(|m| {
+                        let color = verdict_color(m.verdict);
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().text_color(rgb(p.muted)).child(format!("{}:", m.label)))
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_color(rgb(p.text))
+                                    .child(format!("{} -> {}", m.fmt_before(), m.fmt_after())),
+                            )
+                            .child(
+                                div()
+                                    .px_1()
+                                    .rounded(px(4.))
+                                    .font_family(mono.clone())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(color))
+                                    .when(m.verdict != DeltaVerdict::Noise, |d| {
+                                        d.bg(rgb(composite(color, 0.16, p.sidebar2)))
+                                    })
+                                    .child(m.badge()),
+                            )
+                    })),
+            )
+            .when(!cmp.warnings.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .children(cmp.warnings.iter().map(|w| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .px_1p5()
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(rgb(composite(p.warning, 0.16, p.sidebar2)))
+                                .text_color(rgb(p.warning))
+                                .child(Icon::new(IconName::TriangleAlert).xsmall())
+                                .child(w.message())
+                        })),
+                )
+            });
+
+        let render_rows = |side: &'static str, rows: &[ComparedRow]| -> Vec<Stateful<Div>> {
+            rows.iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    let node = &row.node;
+                    let lines = card_lines(node);
+                    let summary = [lines.numbers, lines.time]
+                        .into_iter()
+                        .chain(lines.share)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    let (row_bg, tag): (Option<u32>, Option<(String, u32)>) = match &row.diff {
+                        NodeDiff::Removed => (
+                            Some(composite(p.danger, 0.10, p.panel)),
+                            Some(("removed".into(), p.danger)),
+                        ),
+                        NodeDiff::Added => (
+                            Some(composite(p.success, 0.10, p.panel)),
+                            Some(("added".into(), p.success)),
+                        ),
+                        NodeDiff::OpChanged {
+                            metric_delta: Some(d),
+                            ..
+                        } => (
+                            Some(composite(p.warning, 0.10, p.panel)),
+                            Some((format!("op · {}", d.badge()), verdict_color(d.verdict))),
+                        ),
+                        NodeDiff::OpChanged {
+                            metric_delta: None, ..
+                        } => (
+                            Some(composite(p.warning, 0.10, p.panel)),
+                            Some(("op changed".into(), p.warning)),
+                        ),
+                        NodeDiff::MetricChanged(d) => (
+                            None,
+                            Some((d.badge(), verdict_color(d.verdict))),
+                        ),
+                        NodeDiff::Unchanged => (None, None),
+                    };
+                    div()
+                        .id((side, i))
+                        .pl(px(10. + 16. * row.depth as f32))
+                        .pr_2p5()
+                        .py(px(3.))
+                        .when_some(row_bg, |d, bg| d.bg(rgb(bg)))
+                        .hover(|s| s.bg(rgb(p.hover)))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(rgb(p.muted))
+                                        .child(if row.depth == 0 { "●" } else { "↳" }),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(node.title()),
+                                )
+                                .when_some(tag, |d, (label, color)| {
+                                    d.child(
+                                        div()
+                                            .flex_none()
+                                            .px_1()
+                                            .rounded(px(4.))
+                                            .text_size(px(10.))
+                                            .font_family(mono.clone())
+                                            .text_color(rgb(color))
+                                            .bg(rgb(composite(color, 0.16, p.panel)))
+                                            .child(label),
+                                    )
+                                })
+                                .child(div().flex_1())
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(rgb(p.muted))
+                                        .child(summary),
+                                ),
+                        )
+                        .children(node.details.iter().map(|line| {
+                            div()
+                                .pl(px(18.))
+                                .truncate()
+                                .font_family(mono.clone())
+                                .text_size(px(11.))
+                                .text_color(rgb(p.muted))
+                                .child(line.clone())
+                        }))
+                })
+                .collect()
+        };
+
+        let base_tag = if base.pinned { "Pinned" } else { "Previous" };
+        let base_header = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_2p5()
+            .py_1()
+            .bg(rgb(p.tabbar))
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .text_xs()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(p.muted))
+                    .child(format!(
+                        "BASELINE ({base_tag} · {})",
+                        base.snapshot.captured_label
+                    )),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("plan-compare-pin-base")
+                    .icon(Icon::new(if base.pinned {
+                        IconName::PinOff
+                    } else {
+                        IconName::Pin
+                    }))
+                    .label(if base.pinned { "Unpin" } else { "Pin" })
+                    .xsmall()
+                    .ghost()
+                    .selected(base.pinned)
+                    .tooltip(if base.pinned {
+                        "Unpin this baseline"
+                    } else {
+                        "Lock this baseline across future Explain runs"
+                    })
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.toggle_pin_baseline(cx)
+                    })),
+            )
+            .child(
+                icon_button("plan-compare-clear-base", IconName::X, "Clear baseline")
+                    .xsmall()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.clear_baseline(cx)
+                    })),
+            );
+
+        let cur_header = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_2p5()
+            .py_1()
+            .bg(rgb(p.tabbar))
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .text_xs()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(p.text))
+                    .child(format!("CURRENT ({})", cur.captured_label)),
+            );
+
+        let left_col = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(rgb(p.border))
+            .child(base_header)
+            .child(
+                div()
+                    .id("plan-compare-left")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.compare_left_scroll)
+                    .py_1()
+                    .text_size(px(12.))
+                    .children(render_rows("plan-cmp-base", &cmp.baseline_rows)),
+            );
+
+        let right_col = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(cur_header)
+            .child(
+                div()
+                    .id("plan-compare-right")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.compare_right_scroll)
+                    .py_1()
+                    .text_size(px(12.))
+                    .children(render_rows("plan-cmp-cur", &cmp.current_rows)),
+            );
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(delta_strip)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(left_col)
+                    .child(right_col),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for PlanPanel {
@@ -829,6 +1251,7 @@ impl Render for PlanPanel {
                 .into_any_element(),
             PlanTab::Tree => self.render_tree(cx),
             PlanTab::Raw => self.render_raw(cx),
+            PlanTab::Compare => self.render_compare(cx),
         };
         div()
             .size_full()
