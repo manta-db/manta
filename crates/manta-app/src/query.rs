@@ -531,6 +531,7 @@ pub fn completions(prefix: &str, names: &[String]) -> Vec<String> {
 pub enum QueryBottomTab {
     #[default]
     Results,
+    Charts,
     Explain,
     History,
 }

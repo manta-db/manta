@@ -76,6 +76,7 @@ use crate::Services;
 use crate::library::Library;
 use crate::run_history::RunHistory;
 use crate::views::cell_inspector::CellInspector;
+use crate::views::chart_panel::{ChartPanel, ChartStatusMessage};
 use crate::views::data_grid::{self, COPIED_FEEDBACK_DELAY};
 use crate::views::er_diagram::helpers::atomic_write_bytes;
 use crate::views::HoistedModalChanged;
@@ -253,6 +254,8 @@ pub struct QueryView {
     shown_sql: Option<String>,
     /// The last Explain's plan, with its copy notice subscription.
     plan: Option<(Entity<PlanPanel>, Subscription)>,
+    /// Result Charts panel over `bottom.result`, with its export status subscription.
+    chart: Option<(Entity<ChartPanel>, Subscription)>,
     /// Preserved baseline history and active PlanTab across runs in this Query tab.
     plan_history: PlanHistory,
     plan_tab: PlanTab,
@@ -397,6 +400,7 @@ impl QueryView {
             result_is_explain: false,
             shown_sql: None,
             plan: None,
+            chart: None,
             plan_history: PlanHistory::default(),
             plan_tab: PlanTab::Diagram,
             grid,
@@ -1065,6 +1069,24 @@ impl QueryView {
         }
     }
 
+    fn sync_chart(&mut self, result: &QueryResult, cx: &mut Context<Self>) {
+        if let Some((panel, _)) = &self.chart {
+            let cloned = result.clone();
+            panel.update(cx, |p, cx| {
+                p.set_result(cloned);
+                cx.notify();
+            });
+        } else {
+            let cloned = result.clone();
+            let panel = cx.new(|_| ChartPanel::new(cloned));
+            let sub = cx.subscribe(&panel, |this, _, msg: &ChartStatusMessage, cx| {
+                this.status = Some(msg.0.clone());
+                cx.notify();
+            });
+            self.chart = Some((panel, sub));
+        }
+    }
+
     /// Snapshots the active `PlanPanel`'s baseline/pin state and sub-tab before clearing it.
     fn stash_plan_history(&mut self, cx: &App) {
         if let Some((panel, _)) = &self.plan {
@@ -1145,9 +1167,11 @@ impl QueryView {
                     let generation = self.generation;
                     self.load_origin_schemas(&run.result.columns, generation, cx);
                     self.shown_sql = Some(sql);
+                    self.sync_chart(&run.result, cx);
                     on_new_result(self, &run.result, cx);
                     self.bottom.finish_query(Some(run.result), has_plan);
                 } else {
+                    self.chart = None;
                     self.bottom.finish_query(None, false);
                     on_cleared_result(self, cx);
                 }
@@ -1873,6 +1897,20 @@ impl QueryView {
             )
             .child(
                 section_tab_item(
+                    "query-tab-charts",
+                    "Charts",
+                    None,
+                    self.chart.is_some() && !self.result_is_explain,
+                    active == QueryBottomTab::Charts,
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.select_bottom_tab(QueryBottomTab::Charts, false, window, cx);
+                })),
+            )
+            .child(
+                section_tab_item(
                     "query-tab-explain",
                     "Explain",
                     None,
@@ -1938,6 +1976,10 @@ impl QueryView {
                 }
                 Some(_) => render_grid_frame(self, "query", window, cx),
                 None => div().into_any_element(),
+            },
+            QueryBottomTab::Charts => match &self.chart {
+                Some((panel, _)) if !self.result_is_explain => panel.clone().into_any_element(),
+                _ => empty_state(p, "Run a query to visualize results as charts").into_any_element(),
             },
             QueryBottomTab::Explain => match &self.plan {
                 Some((panel, _)) => panel.clone().into_any_element(),

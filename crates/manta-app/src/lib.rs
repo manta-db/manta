@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod backup;
+pub mod chart;
 pub mod compare;
 pub mod connection_dialog;
 pub mod connection_edit;
