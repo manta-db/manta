@@ -32,10 +32,18 @@ gpui_kit::actions!(
         RefreshErDiagram,
         /// Opens the Compare & Sync tab for the active database (Ctrl+Shift+Y, Cmd+Shift+Y on macOS).
         OpenCompareSync,
-        /// Collapses or reopens the Connections column (Ctrl+B).
+        /// Collapses or reopens the Connections column (Ctrl+B, legacy until Task 5).
         ToggleConnections,
-        /// Collapses or reopens the worktree column (Ctrl+Shift+B).
+        /// Collapses or reopens the worktree column (Ctrl+Shift+B, legacy until Task 5).
         ToggleWorktree,
+        /// Collapses or reopens the unified Explorer sidebar (Ctrl+B).
+        ToggleExplorer,
+        /// Opens or closes the unified right dock (Ctrl+Shift+B).
+        ToggleRightDock,
+        /// Opens the Connection Hub view (Palette / Switcher).
+        OpenConnectionHub,
+        /// Toggles compact grid density (Palette / Toolbar menu).
+        ToggleCompactDensity,
         /// Closes the palette or the "+" menu (Esc).
         CloseOverlay,
         /// Moves a list highlight up (palette, "+" menu).
@@ -105,6 +113,8 @@ pub const ENGINE_PICKER: &str = "EnginePicker";
 pub const QUERY_VIEW: &str = "QueryView";
 /// Key context of a Table tab's data grid.
 pub const TABLE_GRID: &str = "TableGrid";
+/// Key context of a Query tab's result grid.
+pub const QUERY_RESULT_GRID: &str = "QueryResultGrid";
 /// Key context of a Table tab's cell inspector drawer.
 pub const CELL_INSPECTOR: &str = "CellInspector";
 /// Key context of an ER Diagram tab.
@@ -231,6 +241,21 @@ const COMMIT_STAGED_KEYS: &str = if cfg!(target_os = "macos") {
 } else {
     "ctrl-s"
 };
+/// Peek-reference chord of a Query result grid (Alt+Enter / Opt+Enter on macOS so
+/// Ctrl+Enter / Cmd+Enter stays bound to [`RunQuery`] in [`QUERY_VIEW`]).
+const QUERY_PEEK_KEYS: &str = "alt-enter";
+/// Display label for [`PeekReference`] inside [`QUERY_RESULT_GRID`].
+pub const QUERY_PEEK_SHORTCUT_LABEL: &str = if cfg!(target_os = "macos") {
+    "Opt+Enter"
+} else {
+    "Alt+Enter"
+};
+/// Run-at-cursor chord of a Query tab.
+const RUN_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-enter"
+} else {
+    "ctrl-enter"
+};
 /// Run-all chord of a Query tab.
 const RUN_ALL_KEYS: &str = if cfg!(target_os = "macos") {
     "cmd-shift-enter"
@@ -278,8 +303,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         app_binding("ctrl-o", OpenTable),
         app_binding("ctrl-n", NewQuery),
         app_binding("ctrl-shift-a", OpenApprovals),
-        app_binding("ctrl-b", ToggleConnections),
-        app_binding("ctrl-shift-b", ToggleWorktree),
+        app_binding("ctrl-b", ToggleExplorer),
+        app_binding("ctrl-shift-b", ToggleRightDock),
         app_binding(EXPORT_KEYS, ExportData),
         app_binding(IMPORT_KEYS, ImportFile),
         app_binding(ER_DIAGRAM_KEYS, OpenErDiagram),
@@ -296,6 +321,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("down", SelectNext, Some(ENGINE_PICKER)),
         KeyBinding::new("enter", ConfirmSelection, Some(ENGINE_PICKER)),
         KeyBinding::new(SAVE_QUERY_KEYS, SaveQuery, Some(QUERY_VIEW)),
+        KeyBinding::new(RUN_KEYS, RunQuery, Some(QUERY_VIEW)),
         KeyBinding::new(RUN_ALL_KEYS, RunAllQueries, Some(QUERY_VIEW)),
         KeyBinding::new(FORMAT_QUERY_KEYS, FormatQuery, Some(QUERY_VIEW)),
         KeyBinding::new(EXPLAIN_KEYS, ExplainQuery, Some(QUERY_VIEW)),
@@ -322,6 +348,13 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("right", SelectCellRight, Some(TABLE_GRID)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-backspace", DeleteGridRows, Some(TABLE_GRID)),
+        KeyBinding::new(QUERY_PEEK_KEYS, PeekReference, Some(QUERY_RESULT_GRID)),
+        KeyBinding::new("space", ToggleInspector, Some(QUERY_RESULT_GRID)),
+        KeyBinding::new(COPY_KEYS, CopyGridCell, Some(QUERY_RESULT_GRID)),
+        KeyBinding::new("up", SelectCellUp, Some(QUERY_RESULT_GRID)),
+        KeyBinding::new("down", SelectCellDown, Some(QUERY_RESULT_GRID)),
+        KeyBinding::new("left", SelectCellLeft, Some(QUERY_RESULT_GRID)),
+        KeyBinding::new("right", SelectCellRight, Some(QUERY_RESULT_GRID)),
         KeyBinding::new(REFRESH_ER_KEYS, RefreshErDiagram, Some(ER_DIAGRAM)),
     ]
 }
@@ -335,6 +368,10 @@ pub fn swallow_app_shortcuts<E: InteractiveElement>(el: E) -> E {
         .on_action(|_: &OpenApprovals, _, _| {})
         .on_action(|_: &ToggleConnections, _, _| {})
         .on_action(|_: &ToggleWorktree, _, _| {})
+        .on_action(|_: &ToggleExplorer, _, _| {})
+        .on_action(|_: &ToggleRightDock, _, _| {})
+        .on_action(|_: &OpenConnectionHub, _, _| {})
+        .on_action(|_: &ToggleCompactDensity, _, _| {})
         .on_action(|_: &ExportData, _, _| {})
         .on_action(|_: &ImportFile, _, _| {})
         .on_action(|_: &OpenErDiagram, _, _| {})

@@ -252,3 +252,53 @@ fn routine_item_is_found_by_name() {
     assert_eq!(search(&items, "slug", Some(PaletteKind::Routine)), [1]);
     assert!(search(&items, "slug", Some(PaletteKind::Table)).is_empty());
 }
+
+#[test]
+fn palette_lists_connection_hub_and_compact_density_actions() {
+    assert_eq!(AppAction::ToggleExplorer.shortcut(), Some("Ctrl+B"));
+    assert_eq!(AppAction::ToggleRightDock.shortcut(), Some("Ctrl+Shift+B"));
+    assert_eq!(AppAction::OpenConnectionHub.shortcut(), None);
+    assert_eq!(AppAction::ToggleCompactDensity.shortcut(), None);
+
+    let items = vec![
+        item("orders", PaletteKind::Table),
+        PaletteItem {
+            title: "Toggle Explorer".into(),
+            subtitle: None,
+            kind: PaletteKind::Action,
+            target: PaletteTarget::Action(AppAction::ToggleExplorer),
+        },
+        PaletteItem {
+            title: "Toggle Right Dock".into(),
+            subtitle: None,
+            kind: PaletteKind::Action,
+            target: PaletteTarget::Action(AppAction::ToggleRightDock),
+        },
+        PaletteItem {
+            title: "Open Connection Hub".into(),
+            subtitle: None,
+            kind: PaletteKind::Action,
+            target: PaletteTarget::Action(AppAction::OpenConnectionHub),
+        },
+        PaletteItem {
+            title: "Toggle Compact Grid Density".into(),
+            subtitle: None,
+            kind: PaletteKind::Action,
+            target: PaletteTarget::Action(AppAction::ToggleCompactDensity),
+        },
+    ];
+
+    let hub_matches = search(&items, "hub", Some(PaletteKind::Action));
+    assert_eq!(hub_matches, [3]);
+    assert_eq!(
+        items[hub_matches[0]].target,
+        PaletteTarget::Action(AppAction::OpenConnectionHub)
+    );
+
+    let compact_matches = search(&items, "compact", Some(PaletteKind::Action));
+    assert_eq!(compact_matches, [4]);
+    assert_eq!(
+        items[compact_matches[0]].target,
+        PaletteTarget::Action(AppAction::ToggleCompactDensity)
+    );
+}

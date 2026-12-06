@@ -58,7 +58,8 @@ use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, Palette
 use manta_app::ui::prefs::{ThemePref, UiPrefs};
 use manta_app::ui::shortcuts::{
     self, CloseOverlay, ExportData, ImportFile, NewQuery, OpenApprovals, OpenCompareSync,
-    OpenErDiagram, OpenPalette, OpenTable, ToggleConnections, ToggleWorktree,
+    OpenConnectionHub, OpenErDiagram, OpenPalette, OpenTable, ToggleCompactDensity,
+    ToggleConnections, ToggleExplorer, ToggleRightDock, ToggleWorktree,
 };
 use manta_app::ui::theme_runtime::{
     ActiveTheme, current_ui_prefs, palette, save_ui_prefs, set_theme_pref,
@@ -2404,6 +2405,36 @@ impl Shell {
         cx.notify();
     }
 
+    /// Collapses or reopens the unified Explorer sidebar; saved off the UI thread.
+    pub(crate) fn toggle_explorer(&mut self, cx: &mut Context<Self>) {
+        self.ui_prefs.toggle_explorer();
+        let collapsed = self.ui_prefs.explorer_collapsed;
+        save_ui_prefs(cx, |prefs| prefs.explorer_collapsed = collapsed);
+        cx.notify();
+    }
+
+    /// Opens or closes the unified right dock; saved off the UI thread.
+    pub(crate) fn toggle_right_dock(&mut self, cx: &mut Context<Self>) {
+        self.ui_prefs.toggle_right_dock();
+        let open = self.ui_prefs.right_dock_open;
+        save_ui_prefs(cx, |prefs| prefs.right_dock_open = open);
+        cx.notify();
+    }
+
+    /// Returns to the Connection Hub without closing open worktrees or agent sessions.
+    pub(crate) fn open_connection_hub(&mut self, cx: &mut Context<Self>) {
+        self.state.open_connection_hub();
+        cx.notify();
+    }
+
+    /// Toggles compact grid density; saved off the UI thread.
+    pub(crate) fn toggle_compact_density(&mut self, cx: &mut Context<Self>) {
+        self.ui_prefs.grid_density = self.ui_prefs.grid_density.toggled();
+        let density = self.ui_prefs.grid_density;
+        save_ui_prefs(cx, |prefs| prefs.grid_density = density);
+        cx.notify();
+    }
+
     /// The "+" menu's entries for its current search.
     pub(crate) fn plus_entries(&self, cx: &App) -> Vec<PlusEntry> {
         let query = self.plus_menu.search.read(cx).value().to_string();
@@ -2568,6 +2599,10 @@ impl Shell {
             AppAction::ThemeSystem => set_theme_pref(ThemePref::System, window, cx),
             AppAction::ToggleConnections => self.toggle_connections(cx),
             AppAction::ToggleWorktree => self.toggle_worktree(cx),
+            AppAction::ToggleExplorer => self.toggle_explorer(cx),
+            AppAction::ToggleRightDock => self.toggle_right_dock(cx),
+            AppAction::OpenConnectionHub => self.open_connection_hub(cx),
+            AppAction::ToggleCompactDensity => self.toggle_compact_density(cx),
             AppAction::Export => self.export_active(window, cx),
             AppAction::Import => self.import_active(window, cx),
             AppAction::OpenMcpServer => self.open_mcp_dialog(window, cx),
@@ -2731,26 +2766,22 @@ impl Shell {
             let current = (theme == Some(pref)).then(|| "current".to_string());
             items.push(action(title, current, act));
         }
+        items.push(action("Toggle Explorer", None, AppAction::ToggleExplorer));
         items.push(action(
-            if self.ui_prefs.connections_collapsed {
-                "Show Connections"
-            } else {
-                "Hide Connections"
-            },
+            "Toggle Right Dock",
             None,
-            AppAction::ToggleConnections,
+            AppAction::ToggleRightDock,
         ));
-        if self.has_selected_connection() {
-            items.push(action(
-                if self.ui_prefs.worktree_collapsed {
-                    "Show Database Tree"
-                } else {
-                    "Hide Database Tree"
-                },
-                None,
-                AppAction::ToggleWorktree,
-            ));
-        }
+        items.push(action(
+            "Open Connection Hub",
+            None,
+            AppAction::OpenConnectionHub,
+        ));
+        items.push(action(
+            "Toggle Compact Grid Density",
+            None,
+            AppAction::ToggleCompactDensity,
+        ));
 
         // Open tabs and agents, active worktree first, then the others by key.
         let mut worktrees: Vec<_> = self.state.worktrees().collect();
@@ -4980,6 +5011,16 @@ impl Render for Shell {
                 cx.listener(|this, _: &ToggleConnections, _, cx| this.toggle_connections(cx)),
             )
             .on_action(cx.listener(|this, _: &ToggleWorktree, _, cx| this.toggle_worktree(cx)))
+            .on_action(cx.listener(|this, _: &ToggleExplorer, _, cx| this.toggle_explorer(cx)))
+            .on_action(cx.listener(|this, _: &ToggleRightDock, _, cx| this.toggle_right_dock(cx)))
+            .on_action(
+                cx.listener(|this, _: &OpenConnectionHub, _, cx| this.open_connection_hub(cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ToggleCompactDensity, _, cx| {
+                    this.toggle_compact_density(cx)
+                }),
+            )
             .on_action(
                 cx.listener(|this, _: &CloseOverlay, window, cx| this.close_overlay(window, cx)),
             )

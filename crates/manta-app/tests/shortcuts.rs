@@ -3,8 +3,10 @@ use std::any::Any as _;
 use gpui_kit::{KeyBinding, Keystroke};
 use manta_app::ui::shortcuts::{
     COMPARE_SYNC, COMPARE_SYNC_SHORTCUT_LABEL, CopyGridCell, DeleteGridRows, ENGINE_PICKER,
-    ER_DIAGRAM, ER_DIAGRAM_SHORTCUT_LABEL, OpenCompareSync, OpenErDiagram, RefreshErDiagram,
-    TABLE_GRID, TERMINAL, WORKSPACE, allowed_in_terminal, key_bindings,
+    ER_DIAGRAM, ER_DIAGRAM_SHORTCUT_LABEL, OpenCompareSync, OpenConnectionHub, OpenErDiagram,
+    PeekReference, QUERY_RESULT_GRID, QUERY_VIEW, RefreshErDiagram, RunQuery, SelectCellDown,
+    SelectCellLeft, SelectCellRight, SelectCellUp, TABLE_GRID, TERMINAL, ToggleCompactDensity,
+    ToggleExplorer, ToggleInspector, ToggleRightDock, WORKSPACE, allowed_in_terminal, key_bindings,
 };
 
 fn ks(source: &'static str) -> Keystroke {
@@ -149,12 +151,20 @@ fn table_grid_chords_are_scoped_to_table_grid() {
         .iter()
         .filter(|b| b.action().type_id() == CopyGridCell.type_id())
         .collect();
-    assert_eq!(copy_bindings.len(), 1, "expected 1 CopyGridCell binding");
-    assert!(is_chord(copy_bindings[0], copy_chord));
     assert_eq!(
-        copy_bindings[0].predicate().unwrap().to_string(),
-        TABLE_GRID
+        copy_bindings.len(),
+        2,
+        "expected CopyGridCell bindings in TableGrid and QueryResultGrid"
     );
+    for b in &copy_bindings {
+        assert!(is_chord(b, copy_chord));
+    }
+    let copy_contexts: Vec<_> = copy_bindings
+        .iter()
+        .map(|b| b.predicate().unwrap().to_string())
+        .collect();
+    assert!(copy_contexts.contains(&TABLE_GRID.to_string()));
+    assert!(copy_contexts.contains(&QUERY_RESULT_GRID.to_string()));
 
     let delete_bindings: Vec<_> = bindings
         .iter()
@@ -247,5 +257,116 @@ fn compare_sync_shortcut_is_bound_and_terminal_gated() {
     assert_eq!(
         open_bindings[0].predicate().unwrap().to_string(),
         format!("{WORKSPACE} && !{TERMINAL}")
+    );
+}
+
+#[test]
+fn query_result_grid_preserves_ctrl_enter_for_run_query() {
+    assert_eq!(QUERY_RESULT_GRID, "QueryResultGrid");
+    let bindings = key_bindings();
+
+    let run_chord = if cfg!(target_os = "macos") {
+        "cmd-enter"
+    } else {
+        "ctrl-enter"
+    };
+    let copy_chord = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+
+    // QueryResultGrid must NEVER bind ctrl-enter / cmd-enter so QueryView's RunQuery fires.
+    assert!(
+        !bindings.iter().any(|b| {
+            (is_chord(b, "ctrl-enter") || is_chord(b, "cmd-enter"))
+                && b.predicate()
+                    .is_some_and(|p| p.to_string() == QUERY_RESULT_GRID)
+        }),
+        "QueryResultGrid must not bind ctrl-enter or cmd-enter"
+    );
+
+    let has_binding = |chord: &'static str, context: &str, action_type: std::any::TypeId| {
+        bindings.iter().any(|b| {
+            is_chord(b, chord)
+                && b.predicate().is_some_and(|p| p.to_string() == context)
+                && b.action().type_id() == action_type
+        })
+    };
+
+    // PeekReference in QueryResultGrid uses alt-enter (Option+Enter on macOS).
+    assert!(has_binding(
+        "alt-enter",
+        QUERY_RESULT_GRID,
+        PeekReference.type_id()
+    ));
+
+    // Ctrl+Enter / Cmd+Enter stays bound in QueryView (RunQuery) and TableGrid (PeekReference).
+    assert!(has_binding(run_chord, QUERY_VIEW, RunQuery.type_id()));
+    assert!(has_binding(run_chord, TABLE_GRID, PeekReference.type_id()));
+
+    // Grid navigation, inspector toggle, and cell copy inside QueryResultGrid.
+    assert!(has_binding("up", QUERY_RESULT_GRID, SelectCellUp.type_id()));
+    assert!(has_binding(
+        "down",
+        QUERY_RESULT_GRID,
+        SelectCellDown.type_id()
+    ));
+    assert!(has_binding(
+        "left",
+        QUERY_RESULT_GRID,
+        SelectCellLeft.type_id()
+    ));
+    assert!(has_binding(
+        "right",
+        QUERY_RESULT_GRID,
+        SelectCellRight.type_id()
+    ));
+    assert!(has_binding(
+        "space",
+        QUERY_RESULT_GRID,
+        ToggleInspector.type_id()
+    ));
+    assert!(has_binding(
+        copy_chord,
+        QUERY_RESULT_GRID,
+        CopyGridCell.type_id()
+    ));
+}
+
+#[test]
+fn explorer_and_right_dock_chords_preserve_terminal_gating() {
+    assert!(!allowed_in_terminal(&ks("ctrl-b")));
+    assert!(allowed_in_terminal(&ks("ctrl-shift-b")));
+
+    let bindings = key_bindings();
+
+    let explorer = bindings
+        .iter()
+        .find(|b| b.action().type_id() == ToggleExplorer.type_id())
+        .expect("ToggleExplorer binding");
+    assert!(is_chord(explorer, "ctrl-b"));
+    assert_eq!(
+        explorer.predicate().unwrap().to_string(),
+        format!("{WORKSPACE} && !{TERMINAL}")
+    );
+
+    let right_dock = bindings
+        .iter()
+        .find(|b| b.action().type_id() == ToggleRightDock.type_id())
+        .expect("ToggleRightDock binding");
+    assert!(is_chord(right_dock, "ctrl-shift-b"));
+    assert_eq!(right_dock.predicate().unwrap().to_string(), WORKSPACE);
+
+    // OpenConnectionHub and ToggleCompactDensity are palette/UI actions with no bound chord.
+    assert!(
+        bindings
+            .iter()
+            .all(|b| b.action().type_id() != OpenConnectionHub.type_id())
+    );
+    assert!(
+        bindings
+            .iter()
+            .all(|b| b.action().type_id() != ToggleCompactDensity.type_id())
     );
 }

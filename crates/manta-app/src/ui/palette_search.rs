@@ -38,6 +38,14 @@ pub enum AppAction {
     ThemeSystem,
     ToggleConnections,
     ToggleWorktree,
+    /// Collapses or reopens the unified Explorer sidebar.
+    ToggleExplorer,
+    /// Opens or closes the unified right dock.
+    ToggleRightDock,
+    /// Opens the Connection Hub view.
+    OpenConnectionHub,
+    /// Toggles compact grid density.
+    ToggleCompactDensity,
     /// Opens the Export dialog of the active Table or Query tab.
     Export,
     /// Opens the Import file picker for the active database.
@@ -68,6 +76,8 @@ impl AppAction {
             Self::OpenApprovals => Some("Ctrl+Shift+A"),
             Self::ToggleConnections => Some("Ctrl+B"),
             Self::ToggleWorktree => Some("Ctrl+Shift+B"),
+            Self::ToggleExplorer => Some("Ctrl+B"),
+            Self::ToggleRightDock => Some("Ctrl+Shift+B"),
             Self::Export => Some("Ctrl+Shift+X"),
             Self::Import => Some("Ctrl+Shift+I"),
             Self::OpenErDiagram => Some("Ctrl+Shift+D"),
