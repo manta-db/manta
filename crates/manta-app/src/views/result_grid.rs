@@ -1114,7 +1114,8 @@ pub(crate) fn render_columns_popover_button<V: ResultGridHost>(
         _ => (0, 0, 0),
     };
     let shown_cols = total_cols.saturating_sub(hidden_cols);
-    let cols_customized = hidden_cols > 0 || pinned_cols > 0;
+    let cols_customized =
+        hidden_cols > 0 || pinned_cols > 0 || !grid.col_prefs.order.is_empty();
     let cols_label = if hidden_cols > 0 {
         format!("Columns {shown_cols}/{total_cols}")
     } else {
@@ -2314,22 +2315,16 @@ pub(crate) fn render_result_status_footer<V: ResultGridHost>(
                 },
             ))
         })
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .justify_end()
-                .when_some(status, |d, msg| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .text_color(rgb(p.muted))
-                            .child(msg),
-                    )
-                }),
-        )
+        .child(div().flex_1().min_w_0())
+        .when_some(status, |d, msg| {
+            d.child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_color(rgb(p.muted))
+                    .child(msg),
+            )
+        })
 }
 
 #[allow(clippy::too_many_arguments)]

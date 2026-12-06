@@ -1699,7 +1699,9 @@ pub fn quick_stats_pill(
     div()
         .id(id)
         .flex()
-        .flex_none()
+        .flex_initial()
+        .min_w_0()
+        .overflow_hidden()
         .items_center()
         .gap_1()
         .px_2()
@@ -1712,7 +1714,6 @@ pub fn quick_stats_pill(
         .font_family(mono)
         .text_color(rgb(p.text))
         .cursor_pointer()
-        .whitespace_nowrap()
         .hover(|s| s.bg(with_alpha(p.accent, 0.20)))
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .on_click(move |_, window, cx| {
@@ -1720,7 +1721,7 @@ pub fn quick_stats_pill(
             cx.write_to_clipboard(ClipboardItem::new_string(clipboard_text.clone()));
             on_copied(window, cx);
         })
-        .child(label)
+        .child(div().min_w_0().truncate().child(label))
 }
 
 /// Returns `true` when a measured container width changed enough (> 0.5 px) to warrant one
@@ -2019,7 +2020,7 @@ impl Render for ColumnsPopover {
             .child(quick_btn(
                 "cols-pop-reset",
                 "Reset",
-                "Reset column widths, pins, and visibility",
+                "Reset column widths, order, pins, and visibility",
                 false,
                 ColumnsPopoverEvent::ResetLayout,
             ));

@@ -3450,7 +3450,8 @@ impl TableView {
         let hidden_cols = resolved_cols.as_ref().map_or(0, |r| r.hidden_count);
         let pinned_cols = resolved_cols.as_ref().map_or(0, |r| r.pinned_indices.len());
         let shown_cols = total_cols.saturating_sub(hidden_cols);
-        let cols_customized = hidden_cols > 0 || pinned_cols > 0;
+        let cols_customized =
+            hidden_cols > 0 || pinned_cols > 0 || !self.col_prefs.order.is_empty();
         let cols_label = if hidden_cols > 0 {
             format!("Columns {shown_cols}/{total_cols}")
         } else {

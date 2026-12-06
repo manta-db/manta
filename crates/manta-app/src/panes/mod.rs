@@ -191,6 +191,10 @@ pub struct Shell {
     pub(crate) explorer_menu_open: bool,
     /// Whether the bottom-left Explorer Help popover is open.
     pub(crate) help_menu_open: bool,
+    /// Brief "Copied" feedback shown on the Explorer footer version label after copying info.
+    pub(crate) version_copied: bool,
+    /// Monotonic token so overlapping copy feedback timers only clear their own feedback.
+    version_copied_seq: u64,
     /// Show only favorited connections in the sidebar.
     pub(crate) conn_filter_favorites: bool,
     /// Active sidebar tag filter (set by clicking a tag pill on a connection row).
@@ -434,6 +438,8 @@ impl Shell {
             switcher_filter,
             explorer_menu_open: false,
             help_menu_open: false,
+            version_copied: false,
+            version_copied_seq: 0,
             conn_filter_favorites: false,
             conn_filter_tag: None,
             favorite_in_flight: HashSet::new(),
@@ -877,10 +883,7 @@ impl Shell {
         if self.has_modal_open(cx) {
             return;
         }
-        self.switcher_open = false;
-        self.explorer_menu_open = false;
-        self.help_menu_open = false;
-        self.row_menu = None;
+        self.dismiss_explorer_popovers();
         self.state.select_connection(id.clone());
         match self.databases.get(&id) {
             Some(Loadable::Ready(dbs)) => {
@@ -1052,6 +1055,41 @@ impl Shell {
         }
         self.help_menu_open = open;
         cx.notify();
+    }
+
+    pub(crate) fn copy_version_info(&mut self, cx: &mut Context<Self>) {
+        let info = format!(
+            "Manta v{} ({} {})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(info));
+        self.help_menu_open = false;
+        self.version_copied = true;
+        self.version_copied_seq = self.version_copied_seq.wrapping_add(1);
+        let seq = self.version_copied_seq;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1500))
+                .await;
+            this.update(cx, |this, cx| {
+                if this.version_copied_seq == seq {
+                    this.version_copied = false;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn dismiss_explorer_popovers(&mut self) {
+        self.switcher_open = false;
+        self.explorer_menu_open = false;
+        self.help_menu_open = false;
+        self.row_menu = None;
     }
 
     pub(crate) fn toggle_pin_connections(&mut self, cx: &mut Context<Self>) {
@@ -2403,6 +2441,7 @@ impl Shell {
             && self.delete_confirm.is_none()
             && self.table_confirm.is_none()
         {
+            self.dismiss_explorer_popovers();
             let keep_focus = cx.focus_handle();
             let restore_focus = window.focused(cx);
             keep_focus.focus(window, cx);
@@ -2862,10 +2901,7 @@ impl Shell {
         if self.has_modal_open(cx) {
             return;
         }
-        self.switcher_open = false;
-        self.explorer_menu_open = false;
-        self.help_menu_open = false;
-        self.row_menu = None;
+        self.dismiss_explorer_popovers();
         self.state.open_connection_hub();
         self.sync_inspector_flags(cx);
         cx.notify();
@@ -2945,10 +2981,7 @@ impl Shell {
             self.palette.restore_focus = window.focused(cx);
         }
         self.plus_menu.open = false;
-        self.switcher_open = false;
-        self.explorer_menu_open = false;
-        self.help_menu_open = false;
-        self.row_menu = None;
+        self.dismiss_explorer_popovers();
         self.palette.items = self.palette_items(cx);
         self.palette.filter = filter;
         self.palette.highlight = 0;
@@ -3022,10 +3055,7 @@ impl Shell {
         if self.has_modal_open(cx) {
             return;
         }
-        self.switcher_open = false;
-        self.explorer_menu_open = false;
-        self.help_menu_open = false;
-        self.row_menu = None;
+        self.dismiss_explorer_popovers();
         if self.state.active_worktree_key() != Some(&key) {
             let conn_id = key.connection_id.clone();
             // Select the target worktree first so `select_connection` sees an active worktree
@@ -3585,10 +3615,7 @@ impl Shell {
         if self.has_modal_open(cx) {
             return;
         }
-        self.switcher_open = false;
-        self.explorer_menu_open = false;
-        self.help_menu_open = false;
-        self.row_menu = None;
+        self.dismiss_explorer_popovers();
         let services = self.form_services();
         let form = cx.new(|cx| ConnectionFormView::new(services, window, cx));
         self.show_form(form, window, cx);
@@ -3606,10 +3633,7 @@ impl Shell {
         if self.has_modal_open(cx) {
             return;
         }
-        self.switcher_open = false;
-        self.explorer_menu_open = false;
-        self.help_menu_open = false;
-        self.row_menu = None;
+        self.dismiss_explorer_popovers();
         let store = self.services.store.clone();
         let job = self.services.runtime.spawn_blocking(move || {
             let cfg = store.get(&id)?;
@@ -3828,7 +3852,7 @@ impl Shell {
         if self.plus_menu.open {
             self.set_plus_menu_open(self.plus_menu.group, false, window, cx);
         }
-        self.row_menu = None;
+        self.dismiss_explorer_popovers();
         let existing = match &self.connections {
             Loadable::Ready(list) => list.clone(),
             _ => Vec::new(),
@@ -3900,7 +3924,7 @@ impl Shell {
         if self.plus_menu.open {
             self.set_plus_menu_open(self.plus_menu.group, false, window, cx);
         }
-        self.row_menu = None;
+        self.dismiss_explorer_popovers();
 
         let tables = self.available_tables(&worktree);
         let services = BackupDialogServices {
@@ -3966,6 +3990,7 @@ impl Shell {
         let Some(conn) = self.connection(&worktree.connection_id).cloned() else {
             return;
         };
+        self.dismiss_explorer_popovers();
         let dialog = cx.new(|cx| {
             DataRewindDialog::new(worktree, object, &conn, &self.services, cx)
         });
@@ -4069,6 +4094,7 @@ impl Shell {
                 .count(),
         };
         self.plus_menu.open = false;
+        self.dismiss_explorer_popovers();
         self.delete_error = None;
         let cancel_focus = cx.focus_handle();
         let restore_focus = window.focused(cx);
@@ -4185,7 +4211,7 @@ impl Shell {
         );
 
         self.plus_menu.open = false;
-        self.row_menu = None;
+        self.dismiss_explorer_popovers();
         self.table_confirm = Some(TableOpConfirm {
             state,
             focus: cx.focus_handle(),
@@ -4913,6 +4939,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let subtitle = self.import_subtitle(&key);
+        self.dismiss_explorer_popovers();
         let view = cx.new(|cx| ImportDialog::new(model, subtitle, window, cx));
         view.update(cx, |d, cx| d.focus_initial(window, cx));
         let wk = key.clone();
@@ -4952,6 +4979,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let subtitle = self.import_subtitle(&key);
+        self.dismiss_explorer_popovers();
         let view = cx.new(|cx| ImportSqlDialog::new(model, subtitle, window, cx));
         view.update(cx, |d, cx| d.focus_initial(window, cx));
         let wk = key.clone();
@@ -5405,6 +5433,7 @@ impl Shell {
         if self.plus_menu.open {
             self.set_plus_menu_open(self.plus_menu.group, false, window, cx);
         }
+        self.dismiss_explorer_popovers();
         if self.ui_prefs.mcp.enabled && self.mcp_token.is_none() {
             match load_or_create_mcp_token(&self.services.data_dir) {
                 Ok(tok) => {
@@ -5470,10 +5499,7 @@ impl Shell {
         if self.plus_menu.open {
             self.set_plus_menu_open(self.plus_menu.group, false, window, cx);
         }
-        self.switcher_open = false;
-        self.explorer_menu_open = false;
-        self.help_menu_open = false;
-        self.row_menu = None;
+        self.dismiss_explorer_popovers();
 
         let prefs = current_ui_prefs(cx);
         let paths = SettingsPaths {
@@ -5547,7 +5573,7 @@ impl Shell {
             SettingsEvent::SetHistoryRetentionDays(days) => {
                 let d: HistoryRetentionDays = *days;
                 self.ui_prefs.history_retention_days = d;
-                self.run_history.update(cx, |rh, _| rh.set_retention_days(d));
+                self.run_history.update(cx, |rh, cx| rh.set_retention_days(d, cx));
                 save_ui_prefs(cx, move |prefs| prefs.history_retention_days = d);
                 cx.notify();
             }
@@ -5572,10 +5598,7 @@ impl Shell {
         if self.plus_menu.open {
             self.set_plus_menu_open(self.plus_menu.group, false, window, cx);
         }
-        self.switcher_open = false;
-        self.explorer_menu_open = false;
-        self.help_menu_open = false;
-        self.row_menu = None;
+        self.dismiss_explorer_popovers();
 
         let dialog = cx.new(|cx| ShortcutsDialog::new(window, cx));
         let sub = cx.subscribe_in(&dialog, window, |shell, _, ev: &ShortcutsDialogEvent, window, cx| {

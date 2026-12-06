@@ -72,9 +72,13 @@ impl RunHistory {
         save_ui_prefs(cx, |prefs| prefs.history_open = open);
     }
 
-    /// Updates the history retention window used on subsequent prunes.
-    pub fn set_retention_days(&mut self, days: HistoryRetentionDays) {
+    /// Updates the history retention window and prunes runs outside it in the background.
+    pub fn set_retention_days(&mut self, days: HistoryRetentionDays, cx: &mut Context<Self>) {
         self.retention_days = days;
+        let retention_ms = days.retention_ms();
+        self.write(cx, move |store| {
+            store.prune_with_retention(now_ms(), retention_ms)
+        });
     }
 
     /// Records `run` (nothing while paused) and drops runs past the retention limits.

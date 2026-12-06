@@ -2322,6 +2322,12 @@ fn shows_results_footer(active_tab: QueryBottomTab, has_result: bool) -> bool {
     active_tab == QueryBottomTab::Results && has_result
 }
 
+fn is_run_summary_status(status: &str) -> bool {
+    status.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        && status.contains(" · ")
+        && status.contains(" ms")
+}
+
 fn bottom_sub_strip_status(
     running: bool,
     show_results_footer: bool,
@@ -2330,7 +2336,9 @@ fn bottom_sub_strip_status(
     if running {
         Some("Running…".to_string())
     } else if show_results_footer {
-        None
+        status
+            .filter(|s| !is_run_summary_status(s))
+            .map(str::to_string)
     } else {
         status.map(str::to_string)
     }
@@ -2356,6 +2364,26 @@ mod tests {
         assert_eq!(
             bottom_sub_strip_status(false, true, Some("5 rows · 2 ms")),
             None
+        );
+        assert_eq!(
+            bottom_sub_strip_status(false, true, Some("1 row · 0 ms · truncated at 1000")),
+            None
+        );
+        assert_eq!(
+            bottom_sub_strip_status(false, true, Some("2 statements · 5 rows · 2 ms")),
+            None
+        );
+        assert_eq!(
+            bottom_sub_strip_status(false, true, Some("Saved “my query”")),
+            Some("Saved “my query”".to_string())
+        );
+        assert_eq!(
+            bottom_sub_strip_status(false, true, Some("Saved to query.sql")),
+            Some("Saved to query.sql".to_string())
+        );
+        assert_eq!(
+            bottom_sub_strip_status(false, true, Some("Cancelled")),
+            Some("Cancelled".to_string())
         );
         assert_eq!(
             bottom_sub_strip_status(false, false, Some("2 rows affected · 3 ms")),

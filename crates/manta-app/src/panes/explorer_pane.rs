@@ -168,9 +168,18 @@ fn explorer_footer(shell: &Shell, cx: &mut Context<Shell>) -> Div {
         )
         .child(
             div()
+                .flex_none()
                 .text_size(px(11.))
-                .text_color(rgb(p.muted))
-                .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+                .text_color(rgb(if shell.version_copied {
+                    p.accent
+                } else {
+                    p.muted
+                }))
+                .child(if shell.version_copied {
+                    "Copied"
+                } else {
+                    concat!("v", env!("CARGO_PKG_VERSION"))
+                }),
         )
 }
 
@@ -260,14 +269,7 @@ fn render_help_menu(cx: &mut Context<Shell>) -> Div {
                         .child("Copy"),
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    let info = format!(
-                        "Manta v{} ({} {})",
-                        env!("CARGO_PKG_VERSION"),
-                        std::env::consts::OS,
-                        std::env::consts::ARCH
-                    );
-                    cx.write_to_clipboard(ClipboardItem::new_string(info));
-                    this.set_help_menu_open(false, cx);
+                    this.copy_version_info(cx);
                 })),
         )
 }
