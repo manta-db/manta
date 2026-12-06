@@ -10,6 +10,8 @@ pub enum PlusAction {
     OpenTable,
     NewTable,
     Approvals,
+    /// Opens an interactive native database CLI (`psql`, `mysql`, `sqlite3`, `duckdb`) tab.
+    OpenDbCli,
     /// Opens the agent as a tab of the group whose "+" was used.
     LaunchAgent {
         kind: AgentKind,
@@ -63,6 +65,7 @@ pub fn plus_menu_entries(detected: &[(AgentKind, bool)], read_only: bool) -> Vec
             separator_before: false,
         },
         action("Approvals", Some("Ctrl+Shift+A"), PlusAction::Approvals),
+        action("DB CLI Terminal", None, PlusAction::OpenDbCli),
     ];
     let agents = detected
         .iter()

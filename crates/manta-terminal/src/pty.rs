@@ -150,6 +150,17 @@ impl PtySession {
     /// session values must not leak into the agent), overlaid with `TERM=xterm-256color`,
     /// `COLORTERM=truecolor` and then `spec.env` (which wins).
     pub fn spawn(spec: &AgentLaunchSpec, cols: u16, rows: u16) -> Result<Self> {
+        Self::spawn_with_env_removals(spec, &[], cols, rows)
+    }
+
+    /// Spawns `spec` on a new `cols` x `rows` PTY, scrubbing `env_removals` in addition to
+    /// `MANTA_*` variables before applying `spec.env`.
+    pub fn spawn_with_env_removals(
+        spec: &AgentLaunchSpec,
+        env_removals: &[String],
+        cols: u16,
+        rows: u16,
+    ) -> Result<Self> {
         let (cols, rows) = (cols.max(1), rows.max(1));
         let pair = native_pty_system()
             .openpty(PtySize {
@@ -167,6 +178,9 @@ impl PtySession {
             if key.to_string_lossy().starts_with("MANTA_") {
                 cmd.env_remove(&key);
             }
+        }
+        for key in env_removals {
+            cmd.env_remove(key);
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");

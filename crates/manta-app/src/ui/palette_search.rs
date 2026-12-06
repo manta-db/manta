@@ -65,6 +65,8 @@ pub enum AppAction {
     OpenCompareSync,
     /// Opens the Server Dashboard & Maintenance tab for the active database.
     OpenServerDashboard,
+    /// Opens an interactive native database CLI terminal (`psql`, `mysql`, `sqlite3`, `duckdb`).
+    OpenDbCli,
     /// Opens the Settings dialog.
     OpenSettings,
     /// Opens the Keyboard Shortcuts reference dialog.

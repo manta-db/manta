@@ -88,7 +88,7 @@ use crate::Services;
 use crate::library::Library;
 use crate::run_history::RunHistory;
 use crate::views::HoistedModalChanged;
-use crate::views::agent_tab::{AgentStatus, AgentTab, style_terminal};
+use crate::views::agent_tab::{AgentStatus, AgentTab, CliStatus, CliTab, style_terminal};
 use crate::views::approval_drawer::{ApprovalCard, CardMeta, DismissCard};
 use crate::views::backup_restore_dialog::{
     BackupDialogServices, BackupRestoreDialog, BackupRestoreEvent, BackupRestoreTab,
@@ -245,6 +245,8 @@ pub struct Shell {
     /// Every agent tab, keyed by `agent_session_id` and kept outside the per-worktree views so
     /// switching databases never drops a PTY.
     agents: HashMap<String, AgentTab>,
+    /// Interactive native DB CLI terminal tabs (`psql`, `mysql`, `sqlite3`, `duckdb`).
+    cli_tabs: HashMap<(WorktreeKey, TabId), CliTab>,
     /// Views of Table and Schema tabs, with subscriptions for FK jumps, schema changes,
     /// SQLite `Open Query` requests, tab dirty indicators, table import, Data Rewind,
     /// RightDock inspector routing, and compact-density toggling.
@@ -372,6 +374,9 @@ impl Shell {
                 for agent in shell.agents.values() {
                     style_terminal(&agent.terminal, cx);
                 }
+                for cli in shell.cli_tabs.values() {
+                    style_terminal(&cli.terminal, cx);
+                }
             }),
             // Re-filter the "+" menu as its search text changes; the highlight restarts at
             // the first entry.
@@ -464,6 +469,7 @@ impl Shell {
             table_op_abort: None,
             delete_error: None,
             agents: HashMap::new(),
+            cli_tabs: HashMap::new(),
             tables: HashMap::new(),
             imports: HashMap::new(),
             import_modal: None,
@@ -1336,9 +1342,206 @@ impl Shell {
             PlusAction::OpenTable => self.open_palette(Some(PaletteKind::Table), window, cx),
             PlusAction::NewTable => self.open_new_table_in_active(window, cx),
             PlusAction::Approvals => self.toggle_approvals(cx),
+            PlusAction::OpenDbCli => self.launch_db_cli(window, cx),
             PlusAction::LaunchAgent { kind } => self.launch_agent(kind, window, cx),
             PlusAction::CustomCommand => self.launch_agent(AgentKind::Custom, window, cx),
         }
+        cx.notify();
+    }
+
+    /// Opens an interactive native database CLI (`psql`, `mysql`/`mariadb`, `sqlite3`, `duckdb`)
+    /// in a PTY tab, routing automatically over the connection's SSH tunnel and TLS/credentials.
+    fn launch_db_cli(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.plus_menu.open = false;
+        self.agent_error = None;
+        cx.notify();
+        let Some(key) = self.state.active_worktree_key().cloned() else {
+            return;
+        };
+        let target = self.state.worktree(&key).and_then(|wt| wt.active_group());
+        let Some(conn) = self.connection(&key.connection_id).cloned() else {
+            return;
+        };
+        let Some(tool_kind) = manta_app::backup::tools::interactive_cli_tool(conn.engine) else {
+            self.agent_error = Some(format!(
+                "Interactive CLI terminal is not supported for {:?}",
+                conn.engine
+            ));
+            cx.notify();
+            return;
+        };
+        let tool_display = tool_kind.display_name(conn.engine).to_string();
+        let install_hint = tool_kind.install_hint(conn.engine);
+
+        let store = self.services.store.clone();
+        let ssh = self.services.ssh.clone();
+        let data_dir = self.services.data_dir.clone();
+        let conn_for_job = conn.clone();
+        let database = key.database.clone();
+
+        let job = self.services.runtime.spawn(async move {
+            let tool = tokio::task::spawn_blocking(move || {
+                manta_app::backup::tools::detect_tool(conn_for_job.engine, tool_kind, None)
+            })
+            .await
+            .map_err(|e| format!("CLI detection task failed: {e}"))?
+            .ok_or_else(|| format!("`{tool_display}` not found on PATH. {install_hint}"))?;
+
+            let conn_id = conn_for_job.id.clone();
+            let secrets = tokio::task::spawn_blocking(move || store.resolve_secrets(&conn_id))
+                .await
+                .map_err(|e| format!("Secret load task failed: {e}"))?
+                .map_err(|e| format!("Could not resolve secrets: {e}"))?;
+
+            let tunnel = if conn_for_job.ssh.is_some() || conn_for_job.tunnel_command.is_some() {
+                let remote_host = conn_for_job.host.as_deref().unwrap_or("localhost");
+                let remote_port = conn_for_job
+                    .port
+                    .or_else(|| manta_app::form::default_port(conn_for_job.engine))
+                    .unwrap_or(5432);
+                ssh.open_for_connection(&conn_for_job, &secrets, remote_host, remote_port)
+                    .await
+                    .map_err(|e| format!("Could not open tunnel: {e}"))?
+            } else {
+                None
+            };
+
+            let tunnel_port = tunnel.as_ref().map(|t| t.local_port());
+            let mut temp_dir = manta_app::backup::temp_secrets::TempSecretDir::new(&data_dir)?;
+            let cmd_spec = manta_app::backup::tools::build_interactive_cli_command(
+                &tool,
+                &conn_for_job,
+                &secrets,
+                &database,
+                tunnel_port,
+                &mut temp_dir,
+            )?;
+            let label = tool
+                .path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&tool_display)
+                .to_string();
+            Ok::<_, String>((label, cmd_spec, tunnel, temp_dir))
+        });
+
+        let handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let prepared = match job.await {
+                Ok(res) => res,
+                Err(e) => Err(format!("CLI launch task failed: {e}")),
+            };
+            let _ = handle.update(cx, |_, window, cx| {
+                this.update(cx, |shell, cx| {
+                    shell.finish_db_cli_launch(key, target, conn, prepared, window, cx);
+                })
+                .ok();
+            });
+        })
+        .detach();
+    }
+
+    fn finish_db_cli_launch(
+        &mut self,
+        key: WorktreeKey,
+        target: Option<GroupId>,
+        conn: ConnectionConfig,
+        prepared: Result<
+            (
+                String,
+                manta_app::backup::tools::CommandSpec,
+                Option<manta_drivers::ssh::ActiveTunnel>,
+                manta_app::backup::temp_secrets::TempSecretDir,
+            ),
+            String,
+        >,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (label, cmd_spec, tunnel, temp_dir) = match prepared {
+            Ok(v) => v,
+            Err(err) => {
+                self.agent_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let cwd = conn
+            .project_repo_path
+            .clone()
+            .filter(|p| p.is_dir())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| self.services.data_dir.clone());
+        let launch_spec = manta_core::agent::AgentLaunchSpec {
+            program: cmd_spec.program.to_string_lossy().into_owned(),
+            args: cmd_spec.args,
+            cwd,
+            env: cmd_spec.env_additions,
+        };
+        let session = match PtySession::spawn_with_env_removals(
+            &launch_spec,
+            &cmd_spec.env_removals,
+            INITIAL_GRID.0,
+            INITIAL_GRID.1,
+        ) {
+            Ok(session) => session,
+            Err(err) => {
+                self.agent_error = Some(format!("Could not start `{label}`: {err}"));
+                cx.notify();
+                return;
+            }
+        };
+        let terminal = cx.new(|cx| TerminalView::new(session, cx));
+        style_terminal(&terminal, cx);
+        let kind = TabKind::Cli {
+            label: label.clone(),
+        };
+        let worktree = self.state.worktree_mut(&key);
+        let tab = match target {
+            Some(group) => worktree.open_tab_in(group, kind),
+            None => worktree.open_tab(kind),
+        };
+        let slot = (key.clone(), tab);
+        let exit_watch = {
+            let slot = slot.clone();
+            cx.observe(&terminal, move |shell, terminal, cx| {
+                let exit = terminal.read(cx).exit_status();
+                if let Some(cli) = shell.cli_tabs.get_mut(&slot)
+                    && cli.exit.is_none()
+                    && exit.is_some()
+                {
+                    cli.exit = exit;
+                    // Release temp secrets and SSH tunnel as soon as the CLI exits.
+                    cli.temp_secrets = None;
+                    cli.tunnel = None;
+                    cx.notify();
+                }
+            })
+        };
+        if self.state.active_worktree_key() == Some(&key) && !self.has_modal_open(cx) {
+            terminal.focus_handle(cx).focus(window, cx);
+        }
+        let status = CliStatus {
+            engine: conn.engine,
+            connection_name: conn.name.clone(),
+            database: key.database.clone(),
+            tool_name: label,
+            tunneled: tunnel.is_some(),
+            access_mode: conn.access_mode,
+            env_tag: conn.env_tag,
+        };
+        self.cli_tabs.insert(
+            slot,
+            CliTab {
+                terminal,
+                status,
+                exit: None,
+                _exit_watch: exit_watch,
+                tunnel,
+                temp_secrets: Some(temp_dir),
+            },
+        );
+        self.sync_inspector_flags(cx);
         cx.notify();
     }
 
@@ -2658,6 +2861,7 @@ impl Shell {
         self.compare_syncs.remove(&(key.clone(), tab));
         self.pending_compare_source.remove(&(key.clone(), tab));
         self.server_dashboards.remove(&(key.clone(), tab));
+        self.cli_tabs.remove(&(key.clone(), tab));
         self.queries.remove(&(key.clone(), tab));
         self.results.remove(&(key.clone(), tab));
         if let Some(session_id) = self.state.worktree_mut(key).close_tab(tab)
@@ -2686,6 +2890,8 @@ impl Shell {
         });
         if let Some(agent) = session.and_then(|s| self.agents.get(&s)) {
             agent.terminal.focus_handle(cx).focus(window, cx);
+        } else if let Some(cli) = self.cli_tabs.get(&(key.clone(), tab)) {
+            cli.terminal.focus_handle(cx).focus(window, cx);
         } else if let Some((er, _)) = self.er_diagrams.get(&(key.clone(), tab)) {
             er.focus_handle(cx).focus(window, cx);
         } else if let Some((cs, _)) = self.compare_syncs.get(&(key.clone(), tab)) {
@@ -3114,6 +3320,7 @@ impl Shell {
             AppAction::OpenErDiagram => self.open_er_diagram_in_active(window, cx),
             AppAction::OpenCompareSync => self.open_compare_sync_in_active(window, cx),
             AppAction::OpenServerDashboard => self.open_server_dashboard_in_active(window, cx),
+            AppAction::OpenDbCli => self.launch_db_cli(window, cx),
             AppAction::OpenSettings => self.open_settings_dialog(window, cx),
             AppAction::OpenShortcuts => self.open_shortcuts_dialog(window, cx),
         }
@@ -3170,6 +3377,11 @@ impl Shell {
                 "Server Dashboard & Maintenance",
                 active_location.clone(),
                 AppAction::OpenServerDashboard,
+            ));
+            items.push(action(
+                "Open DB CLI Terminal",
+                active_location.clone(),
+                AppAction::OpenDbCli,
             ));
         }
         items.push(action("New Connection…", None, AppAction::NewConnection));
@@ -4662,6 +4874,11 @@ impl Shell {
         for agent in self.agents.values_mut() {
             if agent.worktree.connection_id == id {
                 agent.set_connection(new);
+            }
+        }
+        for ((key, _), cli) in &mut self.cli_tabs {
+            if key.connection_id == id {
+                cli.set_connection(new);
             }
         }
         for record in self.state.all_cards() {

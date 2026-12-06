@@ -9,6 +9,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use manta_app::backup::temp_secrets::TempSecretDir;
 use manta_app::state::TabId;
 use manta_app::ui::chrome::sub_strip_frame;
 use manta_app::ui::components::{access_pill, engine_badge, env_dot};
@@ -16,6 +17,7 @@ use manta_app::ui::theme_runtime::{mono_font, palette, terminal_font};
 use manta_app::ui::tokens::{LIGHT, Palette};
 use manta_core::agent::AgentKind;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
+use manta_drivers::ssh::ActiveTunnel;
 use manta_terminal::colors::{TERMINAL_DARK, TERMINAL_LIGHT};
 use manta_terminal::view::TerminalView;
 
@@ -168,4 +170,101 @@ impl AgentTab {
 
 fn strip(p: &Palette) -> Div {
     sub_strip_frame(p).gap_3().text_xs()
+}
+
+/// Status strip metadata for an interactive native database CLI terminal (`psql`, `mysql`,
+/// `sqlite3`, `duckdb`).
+pub struct CliStatus {
+    pub engine: EngineKind,
+    pub connection_name: String,
+    pub database: String,
+    pub tool_name: String,
+    pub tunneled: bool,
+    pub access_mode: AccessMode,
+    pub env_tag: EnvTag,
+}
+
+/// An interactive native database CLI running on a PTY, owning its optional SSH tunnel and
+/// temporary credential directory so both are cleaned up on exit or tab close.
+pub struct CliTab {
+    pub terminal: Entity<TerminalView>,
+    pub status: CliStatus,
+    pub exit: Option<Option<i32>>,
+    pub _exit_watch: Subscription,
+    pub tunnel: Option<ActiveTunnel>,
+    pub temp_secrets: Option<TempSecretDir>,
+}
+
+impl CliTab {
+    pub fn set_connection(&mut self, connection: &ConnectionConfig) {
+        self.status.connection_name = connection.name.clone();
+        self.status.access_mode = connection.access_mode;
+        self.status.env_tag = connection.env_tag;
+    }
+
+    pub fn label(&self) -> String {
+        let name = &self.status.tool_name;
+        match self.exit {
+            None => name.clone(),
+            Some(Some(code)) => format!("{name} — exited (code {code})"),
+            Some(None) => format!("{name} — exited"),
+        }
+    }
+
+    pub fn render(&self, cx: &App) -> Div {
+        let p = palette(cx);
+        let s = &self.status;
+        let header = strip(p)
+            .text_color(rgb(p.muted))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1p5()
+                    .child(engine_badge(s.engine, px(16.), cx))
+                    .child(
+                        div()
+                            .text_color(rgb(p.text))
+                            .child(format!("{} / {}", s.connection_name, s.database)),
+                    ),
+            )
+            .child(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .font_family(mono_font(cx))
+                    .text_color(rgb(p.text))
+                    .child(s.tool_name.clone()),
+            )
+            .when(s.tunneled, |d| {
+                d.child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .text_color(rgb(p.accent))
+                        .child("SSH tunnel"),
+                )
+            })
+            .child(access_pill(s.access_mode, cx))
+            .child(env_dot(s.env_tag, cx).flex_none());
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .bg(rgb(p.terminal_bg))
+                    .child(self.terminal.clone()),
+            )
+    }
 }

@@ -132,6 +132,7 @@ fn entry_icon(action: PlusAction) -> IconName {
         PlusAction::OpenTable => IconName::Table,
         PlusAction::NewTable => IconName::TableProperties,
         PlusAction::Approvals => IconName::Shield,
+        PlusAction::OpenDbCli => IconName::Terminal,
         PlusAction::LaunchAgent { kind, .. } => agent_icon(kind),
         PlusAction::CustomCommand => agent_icon(AgentKind::Custom),
     }

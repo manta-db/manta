@@ -71,6 +71,10 @@ pub enum TabKind {
     },
     CompareSync,
     ServerDashboard,
+    /// Interactive native database CLI (`psql`, `mysql`, `sqlite3`, `duckdb`) on a PTY.
+    Cli {
+        label: String,
+    },
 }
 
 impl TabKind {
@@ -86,6 +90,7 @@ impl TabKind {
             Self::Routine { routine } => routine.name.clone(),
             Self::CompareSync => "Compare & Sync".into(),
             Self::ServerDashboard => "Server Dashboard".into(),
+            Self::Cli { label } => label.clone(),
         }
     }
 }

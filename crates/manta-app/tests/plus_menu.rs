@@ -20,6 +20,7 @@ fn plus_menu_entries_order_and_shortcuts() {
             "Open Table…",
             "New Table",
             "Approvals",
+            "DB CLI Terminal",
             "Claude Code",
             "Codex",
             "Custom command"
@@ -35,26 +36,31 @@ fn plus_menu_entries_order_and_shortcuts() {
             Some("Ctrl+Shift+A"),
             None,
             None,
+            None,
             None
         ]
     );
     let separators: Vec<_> = entries.iter().map(|e| e.separator_before).collect();
-    assert_eq!(separators, [false, false, false, false, true, false, false]);
+    assert_eq!(
+        separators,
+        [false, false, false, false, false, true, false, false]
+    );
     assert_eq!(entries[0].action, PlusAction::NewQuery);
     assert_eq!(entries[2].action, PlusAction::NewTable);
     assert_eq!(entries[3].action, PlusAction::Approvals);
+    assert_eq!(entries[4].action, PlusAction::OpenDbCli);
     assert_eq!(
-        entries[4].action,
+        entries[5].action,
         PlusAction::LaunchAgent {
             kind: AgentKind::ClaudeCode
         }
     );
-    assert_eq!(entries[6].action, PlusAction::CustomCommand);
+    assert_eq!(entries[7].action, PlusAction::CustomCommand);
     // Detected agent enabled, undetected one disabled; the custom command is always there.
-    assert!(entries[4].enabled);
-    assert!(!entries[5].enabled);
-    assert!(entries[6].enabled);
-    assert!(entries[0].enabled && entries[2].enabled && entries[3].enabled);
+    assert!(entries[5].enabled);
+    assert!(!entries[6].enabled);
+    assert!(entries[7].enabled);
+    assert!(entries[0].enabled && entries[2].enabled && entries[3].enabled && entries[4].enabled);
 }
 
 #[test]
@@ -104,22 +110,23 @@ fn new_table_entry_is_disabled_with_hint_when_read_only() {
 
 #[test]
 fn highlight_steps_over_disabled_entries_and_wraps() {
-    // New Query, Open Table…, New Table, Approvals, Claude Code, Codex (not found), Custom command.
+    // New Query (0), Open Table… (1), New Table (2), Approvals (3), DB CLI Terminal (4),
+    // Claude Code (5), Codex (6, not found), Custom command (7).
     let entries = plus_menu_entries(
         &[(AgentKind::ClaudeCode, true), (AgentKind::Codex, false)],
         false,
     );
     assert_eq!(step_highlight(&entries, 0, 1), Some(1));
     assert_eq!(
-        step_highlight(&entries, 4, 1),
-        Some(6),
+        step_highlight(&entries, 5, 1),
+        Some(7),
         "skips the disabled Codex"
     );
-    assert_eq!(step_highlight(&entries, 6, -1), Some(4));
-    assert_eq!(step_highlight(&entries, 6, 1), Some(0), "wraps to the top");
+    assert_eq!(step_highlight(&entries, 7, -1), Some(5));
+    assert_eq!(step_highlight(&entries, 7, 1), Some(0), "wraps to the top");
     assert_eq!(
         step_highlight(&entries, 0, -1),
-        Some(6),
+        Some(7),
         "wraps to the bottom"
     );
     assert_eq!(

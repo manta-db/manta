@@ -403,10 +403,15 @@ fn render_pending_connection(
         .child(body)
 }
 
-fn tab_label(shell: &Shell, tab: &TabState) -> String {
+fn tab_label(shell: &Shell, key: &WorktreeKey, tab: &TabState) -> String {
     match &tab.kind {
         TabKind::Agent { agent_session_id } => shell
             .agent_label(agent_session_id)
+            .unwrap_or_else(|| tab.title.clone()),
+        TabKind::Cli { .. } => shell
+            .cli_tabs
+            .get(&(key.clone(), tab.id))
+            .map(crate::views::agent_tab::CliTab::label)
             .unwrap_or_else(|| tab.title.clone()),
         _ => tab.title.clone(),
     }
@@ -418,6 +423,7 @@ fn tab_icon(shell: &Shell, tab: &TabState) -> IconName {
             .agents
             .get(agent_session_id)
             .map_or(IconName::Terminal, |a| agent_icon(a.kind)),
+        TabKind::Cli { .. } => IconName::Terminal,
         TabKind::Table { .. } => IconName::Table,
         TabKind::Schema { .. } | TabKind::NewTable { .. } => IconName::TableProperties,
         TabKind::Query { .. } => IconName::SquareCode,
@@ -429,13 +435,17 @@ fn tab_icon(shell: &Shell, tab: &TabState) -> IconName {
     }
 }
 
-/// Running agents get a green dot after their title; exited ones none.
-fn agent_running(shell: &Shell, tab: &TabState) -> bool {
+/// Running agents and DB CLI sessions get a green dot after their title; exited ones none.
+fn agent_running(shell: &Shell, key: &WorktreeKey, tab: &TabState) -> bool {
     match &tab.kind {
         TabKind::Agent { agent_session_id } => shell
             .agents
             .get(agent_session_id)
             .is_some_and(|a| a.exit.is_none()),
+        TabKind::Cli { .. } => shell
+            .cli_tabs
+            .get(&(key.clone(), tab.id))
+            .is_some_and(|c| c.exit.is_none()),
         _ => false,
     }
 }
@@ -515,7 +525,7 @@ fn tab_strip(
                 key: key.clone(),
                 tab: tab.id,
                 icon: tab_icon(shell, tab),
-                title: tab_label(shell, tab).into(),
+                title: tab_label(shell, key, tab).into(),
             };
             let (move_key, group_id) = (key.clone(), group.id);
             let focused = worktree.active_tab == Some(tab.id);
@@ -599,9 +609,9 @@ fn tab_strip(
                         div()
                             .max_w(px(260.))
                             .truncate()
-                            .child(tab_label(shell, tab)),
+                            .child(tab_label(shell, key, tab)),
                     )
-                    .when(agent_running(shell, tab), |d| {
+                    .when(agent_running(shell, key, tab), |d| {
                         d.child(
                             div()
                                 .flex_none()
@@ -1128,15 +1138,23 @@ fn pane(
             Some((view, _)) => view.clone().into_any_element(),
             None => empty_state(p, "Loading…").into_any_element(),
         },
+        TabKind::Cli { .. } => match shell.cli_tabs.get(&(key.clone(), id)) {
+            Some(cli) => cli.render(cx).into_any_element(),
+            None => empty_view(IconName::Terminal, "CLI session ended", cx).into_any_element(),
+        },
     };
     let target = key.clone();
-    // A press anywhere in an agent's pane (status strip, docked card body, border) that no
-    // focusable child takes keeps the keys going to its terminal.
+    // A press anywhere in an agent's or CLI's pane that no focusable child takes keeps keys
+    // going to its terminal.
     let terminal_focus = match &tab.kind {
         TabKind::Agent { agent_session_id } => shell
             .agents
             .get(agent_session_id)
             .map(|agent| agent.terminal.focus_handle(cx)),
+        TabKind::Cli { .. } => shell
+            .cli_tabs
+            .get(&(key.clone(), id))
+            .map(|cli| cli.terminal.focus_handle(cx)),
         _ => None,
     };
     div()

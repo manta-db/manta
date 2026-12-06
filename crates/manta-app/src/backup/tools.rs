@@ -7,14 +7,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
+use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, ResolvedSecrets};
 
 use super::temp_secrets::TempSecretDir;
 use super::{BackupFormat, BackupOptions, RestoreFormat, RestoreOptions};
 use crate::form::default_port;
 use crate::grid::split_object_ref;
 
-/// External CLI tool roles used by PostgreSQL and MySQL/MariaDB backup & restore.
+/// External CLI tool roles used by backup/restore and interactive DB CLI terminals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolKind {
     PgDump,
@@ -22,6 +22,8 @@ pub enum ToolKind {
     Psql,
     MysqlDump,
     MysqlClient,
+    Sqlite3,
+    DuckDbCli,
 }
 
 impl ToolKind {
@@ -34,6 +36,8 @@ impl ToolKind {
             (Self::MysqlDump, _) => "mysqldump",
             (Self::MysqlClient, EngineKind::MariaDb) => "mariadb / mysql",
             (Self::MysqlClient, _) => "mysql",
+            (Self::Sqlite3, _) => "sqlite3",
+            (Self::DuckDbCli, _) => "duckdb",
         }
     }
 
@@ -48,7 +52,24 @@ impl ToolKind {
             (Self::MysqlDump | Self::MysqlClient, _) => {
                 "Install MySQL client tools (e.g. `brew install mysql-client` or `apt install mysql-client`) or set a custom binary path."
             }
+            (Self::Sqlite3, _) => {
+                "Install the SQLite CLI (`brew install sqlite` or `apt install sqlite3`)."
+            }
+            (Self::DuckDbCli, _) => {
+                "Install the DuckDB CLI (`brew install duckdb` or download from duckdb.org)."
+            }
         }
+    }
+}
+
+/// Interactive CLI tool role for `engine`, if supported.
+pub fn interactive_cli_tool(engine: EngineKind) -> Option<ToolKind> {
+    match engine {
+        EngineKind::Postgres => Some(ToolKind::Psql),
+        EngineKind::MySql | EngineKind::MariaDb => Some(ToolKind::MysqlClient),
+        EngineKind::Sqlite => Some(ToolKind::Sqlite3),
+        EngineKind::DuckDb => Some(ToolKind::DuckDbCli),
+        _ => None,
     }
 }
 
@@ -150,6 +171,8 @@ pub fn detect_tool(
         (ToolKind::MysqlDump, _) => &["mysqldump", "mariadb-dump"],
         (ToolKind::MysqlClient, EngineKind::MariaDb) => &["mariadb", "mysql"],
         (ToolKind::MysqlClient, _) => &["mysql", "mariadb"],
+        (ToolKind::Sqlite3, _) => &["sqlite3"],
+        (ToolKind::DuckDbCli, _) => &["duckdb"],
     };
 
     let search_dirs = candidate_bin_dirs(kind);
@@ -656,6 +679,77 @@ pub fn build_mysql_restore_command(
     })
 }
 
+/// Builds an interactive CLI [`CommandSpec`] (`psql`, `mysql`/`mariadb`, `sqlite3`, `duckdb`)
+/// wired to `cfg`'s active database, TLS settings, credentials, and optional SSH tunnel port.
+pub fn build_interactive_cli_command(
+    tool: &ToolInfo,
+    cfg: &ConnectionConfig,
+    secrets: &ResolvedSecrets,
+    database: &str,
+    tunnel_port: Option<u16>,
+    temp_dir: &mut TempSecretDir,
+) -> Result<CommandSpec, String> {
+    let mut args = Vec::new();
+    let mut env = Vec::new();
+    match cfg.engine {
+        EngineKind::Postgres => {
+            append_pg_connection(cfg, secrets, database, tunnel_port, temp_dir, &mut args, &mut env)?;
+            if cfg.access_mode == AccessMode::ReadOnly {
+                env.push((
+                    "PGOPTIONS".to_string(),
+                    "-c default_transaction_read_only=on".to_string(),
+                ));
+            }
+        }
+        EngineKind::MySql | EngineKind::MariaDb => {
+            let flavor = tool.mysql_flavor.unwrap_or(match cfg.engine {
+                EngineKind::MariaDb => MysqlFlavor::MariaDb,
+                _ => MysqlFlavor::OracleMysql,
+            });
+            append_mysql_connection(cfg, secrets, tunnel_port, flavor, temp_dir, &mut args)?;
+            args.push("--default-character-set=utf8mb4".to_string());
+            if !database.trim().is_empty() {
+                args.push(format!("--database={database}"));
+            }
+        }
+        EngineKind::Sqlite => {
+            if secrets.sqlcipher_key.is_some() {
+                return Err(
+                    "Encrypted SQLCipher databases cannot be opened directly in standard `sqlite3`"
+                        .into(),
+                );
+            }
+            let path = cfg
+                .file_path
+                .as_ref()
+                .ok_or_else(|| "SQLite connection has no database file path".to_string())?;
+            if cfg.access_mode == AccessMode::ReadOnly {
+                args.push("-readonly".to_string());
+            }
+            args.push(path.display().to_string());
+        }
+        EngineKind::DuckDb => {
+            if let Some(path) = &cfg.file_path {
+                if cfg.access_mode == AccessMode::ReadOnly {
+                    args.push("-readonly".to_string());
+                }
+                args.push(path.display().to_string());
+            }
+        }
+        other => {
+            return Err(format!(
+                "Interactive CLI terminal is not supported for {other:?}"
+            ));
+        }
+    }
+    Ok(CommandSpec {
+        program: tool.path.clone(),
+        args,
+        env_additions: env,
+        env_removals: default_env_removals(),
+    })
+}
+
 fn append_mysql_connection(
     cfg: &ConnectionConfig,
     secrets: &ResolvedSecrets,
@@ -954,5 +1048,109 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("client key"), "{err}");
+    }
+
+    #[test]
+    fn interactive_cli_commands_respect_tunnel_tls_and_read_only() {
+        let base = tempfile::tempdir().unwrap();
+        let mut tmp = TempSecretDir::new(base.path()).unwrap();
+
+        // PostgreSQL over SSH tunnel in ReadOnly mode.
+        let mut pg = ConnectionConfig::new("prod-pg", EngineKind::Postgres, EnvTag::Prod);
+        pg.host = Some("db.internal".into());
+        pg.port = Some(5432);
+        pg.username = Some("reader".into());
+        pg.access_mode = AccessMode::ReadOnly;
+        pg.tls.enabled = true;
+        let pg_spec = build_interactive_cli_command(
+            &dummy_tool("psql", None),
+            &pg,
+            &ResolvedSecrets {
+                password: Some("s3cr3t".into()),
+                ..Default::default()
+            },
+            "analytics",
+            Some(41234),
+            &mut tmp,
+        )
+        .unwrap();
+        assert!(pg_spec.args.contains(&"-h".into()));
+        assert!(pg_spec.args.contains(&"db.internal".into()));
+        assert!(pg_spec.args.contains(&"41234".into()));
+        assert!(pg_spec.args.contains(&"--dbname=analytics".into()));
+        assert!(
+            pg_spec
+                .env_additions
+                .contains(&("PGHOSTADDR".into(), "127.0.0.1".into()))
+        );
+        assert!(
+            pg_spec
+                .env_additions
+                .contains(&("PGOPTIONS".into(), "-c default_transaction_read_only=on".into()))
+        );
+
+        // MySQL over SSH tunnel writes temp my.cnf and routes to 127.0.0.1:<tunnel_port>.
+        let mut my = ConnectionConfig::new("my", EngineKind::MySql, EnvTag::Staging);
+        my.username = Some("app".into());
+        let my_spec = build_interactive_cli_command(
+            &dummy_tool("mysql", Some(MysqlFlavor::OracleMysql)),
+            &my,
+            &ResolvedSecrets {
+                password: Some("pw".into()),
+                ..Default::default()
+            },
+            "shop",
+            Some(43306),
+            &mut tmp,
+        )
+        .unwrap();
+        assert!(my_spec.args[0].starts_with("--defaults-extra-file="));
+        assert!(my_spec.args.windows(2).any(|w| w == ["-h", "127.0.0.1"]));
+        assert!(my_spec.args.windows(2).any(|w| w == ["-P", "43306"]));
+        assert!(my_spec.args.contains(&"--database=shop".into()));
+
+        // SQLite ReadOnly adds -readonly and blocks SQLCipher key.
+        let mut sq = ConnectionConfig::new("sq", EngineKind::Sqlite, EnvTag::Local);
+        sq.file_path = Some(PathBuf::from("/tmp/app.db"));
+        sq.access_mode = AccessMode::ReadOnly;
+        let sq_spec = build_interactive_cli_command(
+            &dummy_tool("sqlite3", None),
+            &sq,
+            &ResolvedSecrets::default(),
+            "main",
+            None,
+            &mut tmp,
+        )
+        .unwrap();
+        assert_eq!(sq_spec.args, ["-readonly", "/tmp/app.db"]);
+        assert!(
+            build_interactive_cli_command(
+                &dummy_tool("sqlite3", None),
+                &sq,
+                &ResolvedSecrets {
+                    sqlcipher_key: Some("k".into()),
+                    ..Default::default()
+                },
+                "main",
+                None,
+                &mut tmp,
+            )
+            .is_err()
+        );
+
+        // DuckDB ReadOnly passes -readonly + file path.
+        let mut dk = ConnectionConfig::new("dk", EngineKind::DuckDb, EnvTag::Local);
+        dk.file_path = Some(PathBuf::from("/tmp/ware.duckdb"));
+        dk.access_mode = AccessMode::ReadOnly;
+        let dk_spec = build_interactive_cli_command(
+            &dummy_tool("duckdb", None),
+            &dk,
+            &ResolvedSecrets::default(),
+            "main",
+            None,
+            &mut tmp,
+        )
+        .unwrap();
+        assert_eq!(dk_spec.args, ["-readonly", "/tmp/ware.duckdb"]);
     }
 }
