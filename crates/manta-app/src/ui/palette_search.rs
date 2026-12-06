@@ -67,6 +67,8 @@ pub enum AppAction {
     OpenServerDashboard,
     /// Opens an interactive native database CLI terminal (`psql`, `mysql`, `sqlite3`, `duckdb`).
     OpenDbCli,
+    /// Opens a standalone CSV/TSV/JSON/JSONL/XLSX file without a database connection.
+    OpenDataFile,
     /// Opens the Settings dialog.
     OpenSettings,
     /// Opens the Keyboard Shortcuts reference dialog.

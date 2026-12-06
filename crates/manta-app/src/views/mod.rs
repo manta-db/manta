@@ -15,6 +15,7 @@ pub mod confirm_dialog;
 pub mod connection_form;
 pub mod connection_hub;
 pub mod connection_import_dialog;
+pub mod data_file_view;
 pub mod data_grid;
 pub mod data_rewind_dialog;
 pub mod engine_picker;

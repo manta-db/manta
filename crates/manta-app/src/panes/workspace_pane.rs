@@ -46,6 +46,9 @@ fn card_views(
 }
 
 pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
+    if let Some((view, _)) = &shell.data_file_view {
+        return div().size_full().child(view.clone());
+    }
     let p = palette(cx);
     let pane = div().size_full().flex().flex_col().bg(rgb(p.panel));
     let Some(conn) = shell

@@ -67,6 +67,16 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                     .gap_2()
                     .child(
                         outline_button(
+                            "hub-open-data-file",
+                            "Open Data File…",
+                            Some(IconName::File),
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.open_data_file_picker(window, cx);
+                        })),
+                    )
+                    .child(
+                        outline_button(
                             "hub-import-connections",
                             "Import / Detect…",
                             Some(IconName::Import),
@@ -127,6 +137,16 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                     )
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.open_import_connections_dialog(ImportTab::Client, window, cx);
+                    })),
+                )
+                .child(
+                    ghost_button(
+                        "hub-empty-open-data-file",
+                        "Open Data File…",
+                        Some(IconName::File),
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.open_data_file_picker(window, cx);
                     })),
                 ),
         )

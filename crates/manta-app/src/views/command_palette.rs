@@ -121,6 +121,7 @@ fn item_icon(item: &PaletteItem) -> IconName {
             AppAction::OpenCompareSync => IconName::GitCompare,
             AppAction::OpenServerDashboard => IconName::Server,
             AppAction::OpenDbCli => IconName::Terminal,
+            AppAction::OpenDataFile => IconName::File,
             AppAction::OpenSettings => IconName::Settings,
             AppAction::OpenShortcuts => IconName::Keyboard,
         },

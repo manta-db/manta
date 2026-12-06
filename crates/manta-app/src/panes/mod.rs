@@ -95,6 +95,7 @@ use crate::views::backup_restore_dialog::{
 };
 use crate::views::command_palette::{self, PaletteState};
 use crate::views::compare_sync::{CompareSyncEvent, CompareSyncView};
+use crate::views::data_file_view::{DataFileClosed, DataFileView};
 use crate::views::data_rewind_dialog::{DataRewindDialog, DataRewindEvent};
 use crate::views::transfer_dialog::{TransferDialog, TransferEvent};
 use crate::views::server_dashboard::{ServerDashboardEvent, ServerDashboardView};
@@ -228,6 +229,8 @@ pub struct Shell {
     rewind_dialog: Option<(Entity<DataRewindDialog>, Subscription)>,
     /// Active Copy / Transfer Table modal, when open.
     transfer_dialog: Option<(Entity<TransferDialog>, Subscription)>,
+    /// Standalone Data Files viewer (CSV/TSV/JSON/JSONL/XLSX without a DB connection).
+    pub(crate) data_file_view: Option<(Entity<DataFileView>, Subscription)>,
     /// Where keyboard focus returns when `rewind_dialog` closes.
     rewind_restore_focus: Option<FocusHandle>,
     /// Connection row whose menu (Favorite, Edit…, Delete…) is open.
@@ -464,6 +467,7 @@ impl Shell {
             backup_restore_focus: None,
             rewind_dialog: None,
             transfer_dialog: None,
+            data_file_view: None,
             rewind_restore_focus: None,
             row_menu: None,
             delete_confirm: None,
@@ -894,6 +898,7 @@ impl Shell {
             return;
         }
         self.dismiss_explorer_popovers();
+        self.data_file_view = None;
         self.state.select_connection(id.clone());
         match self.databases.get(&id) {
             Some(Loadable::Ready(dbs)) => {
@@ -1016,6 +1021,7 @@ impl Shell {
     }
 
     fn apply_select_worktree(&mut self, key: WorktreeKey, cx: &mut Context<Self>) {
+        self.data_file_view = None;
         if self.state.active_worktree_key() != Some(&key) {
             self.state.select_worktree(key.clone());
         }
@@ -3112,6 +3118,7 @@ impl Shell {
             return;
         }
         self.dismiss_explorer_popovers();
+        self.data_file_view = None;
         self.state.open_connection_hub();
         self.sync_inspector_flags(cx);
         cx.notify();
@@ -3325,6 +3332,7 @@ impl Shell {
             AppAction::OpenCompareSync => self.open_compare_sync_in_active(window, cx),
             AppAction::OpenServerDashboard => self.open_server_dashboard_in_active(window, cx),
             AppAction::OpenDbCli => self.launch_db_cli(window, cx),
+            AppAction::OpenDataFile => self.open_data_file_picker(window, cx),
             AppAction::OpenSettings => self.open_settings_dialog(window, cx),
             AppAction::OpenShortcuts => self.open_shortcuts_dialog(window, cx),
         }
@@ -3389,6 +3397,11 @@ impl Shell {
             ));
         }
         items.push(action("New Connection…", None, AppAction::NewConnection));
+        items.push(action(
+            "Open Data File (CSV / JSON / XLSX)…",
+            None,
+            AppAction::OpenDataFile,
+        ));
         items.push(action(
             "Import Connections from Client…",
             None,
@@ -4361,6 +4374,47 @@ impl Shell {
 
     /// Opens the table lifecycle confirmation dialog (`Rename`, `Truncate`, `Drop`) for
     /// `object` in `key`.
+    pub(crate) fn open_data_file_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_modal_open(cx) {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open Data File (CSV, TSV, JSON, JSONL, XLSX)".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let opened = cx
+                .background_executor()
+                .spawn(async move { manta_app::data_file::DataFileDoc::open(&path) })
+                .await;
+            let _ = this.update_in(cx, |shell, window, cx| match opened {
+                Ok(doc) => {
+                    let view = cx.new(|cx| DataFileView::new(doc, window, cx));
+                    let sub = cx.subscribe(&view, |this, _, _: &DataFileClosed, cx| {
+                        this.data_file_view = None;
+                        cx.notify();
+                    });
+                    shell.data_file_view = Some((view, sub));
+                    shell.agent_error = None;
+                    cx.notify();
+                }
+                Err(err) => {
+                    shell.agent_error = Some(format!("Could not open data file: {err}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn open_transfer_dialog(
         &mut self,
         src_key: WorktreeKey,
