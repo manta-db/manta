@@ -183,6 +183,24 @@ impl TablePrefsHandle {
         }
     }
 
+    /// Clears `columns` across every table entry while preserving `saved_filters` and `highlight_rules`.
+    pub fn reset_all_column_layouts(&self) {
+        let changed = {
+            let mut store = lock(&self.store);
+            let mut changed = false;
+            for entry in store.tables.values_mut() {
+                if entry.columns != ColumnLayoutPrefs::default() {
+                    entry.columns = ColumnLayoutPrefs::default();
+                    changed = true;
+                }
+            }
+            changed
+        };
+        if changed {
+            self.persist();
+        }
+    }
+
     fn persist(&self) {
         let Some(path) = self.path.as_deref() else {
             return;

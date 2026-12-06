@@ -46,6 +46,35 @@ impl PageSize {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HistoryRetentionDays {
+    D30 = 30,
+    #[default]
+    D90 = 90,
+    D365 = 365,
+}
+
+impl HistoryRetentionDays {
+    pub const ALL: [Self; 3] = [Self::D30, Self::D90, Self::D365];
+
+    pub const fn days(self) -> u64 {
+        self as u64
+    }
+
+    pub const fn retention_ms(self) -> u64 {
+        self.days() * 86_400_000
+    }
+
+    pub const fn from_u64(n: u64) -> Option<Self> {
+        match n {
+            30 => Some(Self::D30),
+            90 => Some(Self::D90),
+            365 => Some(Self::D365),
+            _ => None,
+        }
+    }
+}
+
 pub const EDITOR_SHARE_MIN: f32 = 0.15;
 pub const EDITOR_SHARE_MAX: f32 = 0.85;
 pub const DEFAULT_EDITOR_SHARE: f32 = 0.45;
@@ -71,6 +100,8 @@ pub struct UiPrefs {
     pub history_share: f32,
     /// Runs are not recorded in the history.
     pub history_paused: bool,
+    /// Query history retention window in days (`D30`, `D90`, or `D365`).
+    pub history_retention_days: HistoryRetentionDays,
     /// Format and options of the last export (the Rows choice is never remembered).
     pub export: ExportSettings,
     /// Folder of the last export, offered again by the next save dialog.
@@ -103,6 +134,7 @@ impl Default for UiPrefs {
             history_open: false,
             history_share: DEFAULT_SHARE,
             history_paused: false,
+            history_retention_days: HistoryRetentionDays::default(),
             export: ExportSettings::default(),
             export_dir: None,
             import_csv: CsvImportDefaults::default(),
@@ -193,6 +225,13 @@ impl UiPrefs {
         }
         if let Some(b) = value.get("history_paused").and_then(|v| v.as_bool()) {
             prefs.history_paused = b;
+        }
+        if let Some(retention) = value.get("history_retention_days").and_then(|v| {
+            v.as_u64()
+                .and_then(HistoryRetentionDays::from_u64)
+                .or_else(|| serde_json::from_value(v.clone()).ok())
+        }) {
+            prefs.history_retention_days = retention;
         }
         if let Some(export) = value.get("export") {
             prefs.export = tolerant_export(export);

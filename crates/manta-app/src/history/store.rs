@@ -172,10 +172,16 @@ impl HistoryStore {
     /// Drops runs older than [`RETENTION_MS`], then all but the newest [`RETENTION_RUNS`];
     /// returns how many were dropped.
     pub fn prune(&self, now_ms: u64) -> rusqlite::Result<usize> {
+        self.prune_with_retention(now_ms, RETENTION_MS)
+    }
+
+    /// Drops runs older than `retention_ms`, then all but the newest [`RETENTION_RUNS`];
+    /// returns how many were dropped.
+    pub fn prune_with_retention(&self, now_ms: u64, retention_ms: u64) -> rusqlite::Result<usize> {
         let conn = self.conn();
         let old = conn.execute(
             "DELETE FROM runs WHERE at_ms < ?",
-            [now_ms.saturating_sub(RETENTION_MS) as i64],
+            [now_ms.saturating_sub(retention_ms) as i64],
         )?;
         let over = conn.execute(
             "DELETE FROM runs WHERE id IN
@@ -558,6 +564,23 @@ mod tests {
         assert_eq!(s.count(&all()).unwrap(), RETENTION_RUNS as u64);
         let oldest = s.query(&all(), 1, RETENTION_RUNS - 1).unwrap();
         assert_eq!(sqls(&oldest), ["q3"]);
+    }
+
+    #[test]
+    fn prune_with_retention_respects_custom_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(&dir);
+        let day = 86_400_000;
+        let now = 200 * day;
+        s.record(&ok("c1", "a", "aged40", now - 40 * day)).unwrap();
+        s.record(&ok("c1", "a", "recent10", now - 10 * day))
+            .unwrap();
+
+        assert_eq!(s.prune_with_retention(now, 90 * day).unwrap(), 0);
+        assert_eq!(sqls(&s.query(&all(), 10, 0).unwrap()), ["recent10", "aged40"]);
+
+        assert_eq!(s.prune_with_retention(now, 30 * day).unwrap(), 1);
+        assert_eq!(sqls(&s.query(&all(), 10, 0).unwrap()), ["recent10"]);
     }
 
     #[test]

@@ -192,7 +192,7 @@ pub fn route_edges(graph: &ErGraph, layout: &ErLayout, detail: DetailLevel) -> V
 /// Re-routes in place only the edges touching `table_id` (used during live card drag to
 /// avoid O(all relations) re-routing on every pointer move).
 pub fn update_edges_for_table(
-    edges: &mut Vec<RoutedEdge>,
+    edges: &mut [RoutedEdge],
     graph: &ErGraph,
     layout: &ErLayout,
     detail: DetailLevel,

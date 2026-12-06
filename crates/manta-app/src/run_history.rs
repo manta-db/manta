@@ -8,7 +8,7 @@ use std::sync::Arc;
 use gpui_kit::*;
 use manta_app::history::{Filter, HistoryStore, NewRun, Run};
 use manta_app::state::now_ms;
-use manta_app::ui::prefs::UiPrefs;
+use manta_app::ui::prefs::{HistoryRetentionDays, UiPrefs};
 use manta_app::ui::theme_runtime::save_ui_prefs;
 
 pub struct RunHistory {
@@ -19,6 +19,8 @@ pub struct RunHistory {
     revision: u64,
     /// New Query tabs open with the drawer shown (remembered in `ui.json`).
     open: bool,
+    /// Query history retention window (remembered in `ui.json`).
+    retention_days: HistoryRetentionDays,
     /// Live connection names by id (a run keeps the name it had when it ran).
     names: HashMap<String, String>,
 }
@@ -30,6 +32,7 @@ impl RunHistory {
             paused: prefs.history_paused,
             revision: 0,
             open: prefs.history_open,
+            retention_days: prefs.history_retention_days,
             names: HashMap::new(),
         }
     }
@@ -69,14 +72,21 @@ impl RunHistory {
         save_ui_prefs(cx, |prefs| prefs.history_open = open);
     }
 
+    /// Updates the history retention window used on subsequent prunes.
+    #[allow(dead_code)] // Wired by the Settings drawer in Wave 2 Task 2.
+    pub fn set_retention_days(&mut self, days: HistoryRetentionDays) {
+        self.retention_days = days;
+    }
+
     /// Records `run` (nothing while paused) and drops runs past the retention limits.
     pub fn record(&mut self, run: NewRun, cx: &mut Context<Self>) {
         if self.paused {
             return;
         }
+        let retention_ms = self.retention_days.retention_ms();
         self.write(cx, move |store| {
             store.record(&run)?;
-            store.prune(now_ms())
+            store.prune_with_retention(now_ms(), retention_ms)
         });
     }
 

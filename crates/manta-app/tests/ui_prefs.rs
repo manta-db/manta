@@ -1,6 +1,6 @@
 use manta_app::ui::prefs::{
-    DEFAULT_EDITOR_SHARE, EDITOR_SHARE_MAX, EDITOR_SHARE_MIN, PageSize, PrefsWriter, ThemePref,
-    UiPrefs,
+    DEFAULT_EDITOR_SHARE, EDITOR_SHARE_MAX, EDITOR_SHARE_MIN, HistoryRetentionDays, PageSize,
+    PrefsWriter, ThemePref, UiPrefs,
 };
 use manta_app::ui::tokens::GridDensity;
 
@@ -261,6 +261,60 @@ fn legacy_ui_prefs_migrates_collapsed_and_clamps_shares() {
     assert!(want.right_dock_open);
 
     let p = d.path().join("v2.json");
+    want.save(&p).unwrap();
+    assert_eq!(UiPrefs::load(&p), want);
+}
+
+#[test]
+fn history_retention_days_parses_numbers_variants_and_falls_back() {
+    let d = tempfile::tempdir().unwrap();
+    assert_eq!(
+        HistoryRetentionDays::ALL,
+        [
+            HistoryRetentionDays::D30,
+            HistoryRetentionDays::D90,
+            HistoryRetentionDays::D365,
+        ]
+    );
+    assert_eq!(HistoryRetentionDays::D30.days(), 30);
+    assert_eq!(HistoryRetentionDays::D90.days(), 90);
+    assert_eq!(HistoryRetentionDays::D365.days(), 365);
+    assert_eq!(HistoryRetentionDays::D30.retention_ms(), 30 * 86_400_000);
+    assert_eq!(HistoryRetentionDays::from_u64(30), Some(HistoryRetentionDays::D30));
+    assert_eq!(HistoryRetentionDays::from_u64(90), Some(HistoryRetentionDays::D90));
+    assert_eq!(HistoryRetentionDays::from_u64(365), Some(HistoryRetentionDays::D365));
+    assert_eq!(HistoryRetentionDays::from_u64(7), None);
+
+    assert_eq!(
+        UiPrefs::default().history_retention_days,
+        HistoryRetentionDays::D90
+    );
+    assert_eq!(
+        UiPrefs::load(&write(&d, r#"{"history_retention_days": 30}"#)).history_retention_days,
+        HistoryRetentionDays::D30
+    );
+    assert_eq!(
+        UiPrefs::load(&write(&d, r#"{"history_retention_days": "D30"}"#)).history_retention_days,
+        HistoryRetentionDays::D30
+    );
+    assert_eq!(
+        UiPrefs::load(&write(&d, r#"{"history_retention_days": 365}"#)).history_retention_days,
+        HistoryRetentionDays::D365
+    );
+    assert_eq!(
+        UiPrefs::load(&write(&d, r#"{"history_retention_days": 7}"#)).history_retention_days,
+        HistoryRetentionDays::D90
+    );
+    assert_eq!(
+        UiPrefs::load(&write(&d, r#"{"history_retention_days": "bogus"}"#)).history_retention_days,
+        HistoryRetentionDays::D90
+    );
+
+    let want = UiPrefs {
+        history_retention_days: HistoryRetentionDays::D365,
+        ..UiPrefs::default()
+    };
+    let p = d.path().join("retention.json");
     want.save(&p).unwrap();
     assert_eq!(UiPrefs::load(&p), want);
 }

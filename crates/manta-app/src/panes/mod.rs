@@ -338,7 +338,9 @@ impl Shell {
         let mut queries = QueryLibrary::load(&queries_path, now_ms());
         let store = HistoryStore::open(&services.data_dir.join("history.db"), now_ms());
         migrate_legacy(&store, &mut queries, &queries_path);
-        if let Err(e) = store.prune(now_ms()) {
+        if let Err(e) =
+            store.prune_with_retention(now_ms(), ui_prefs.history_retention_days.retention_ms())
+        {
             log::warn!("cannot prune the query history: {e}");
         }
         let library = cx.new(|_| Library::new(queries, queries_path));

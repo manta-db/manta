@@ -5,9 +5,13 @@ use manta_app::grid::{
     SCROLL_MIN_REMAINING_PX, find_cells_visible, resolve_columns, scroll_x_to_reveal_resolved,
     total_pages,
 };
+use manta_app::grid_filter::{
+    FilterCombinator, FilterOp, FilterRule, HighlightColor, HighlightRule, HighlightScope,
+};
 use manta_app::row_ops::CellEdits;
 use manta_app::table_prefs::{
-    ColumnLayoutPrefs, TABLE_PREFS_VERSION, TablePrefsHandle, table_prefs_key,
+    ColumnLayoutPrefs, SavedFilter, SavedFilterBody, TABLE_PREFS_VERSION, TablePrefsHandle,
+    table_prefs_key,
 };
 use manta_core::driver::{ColumnInfo, QueryResult, Value};
 
@@ -237,4 +241,67 @@ fn total_pages_handles_unknown_zero_and_exact_boundaries() {
     assert_eq!(total_pages(Some(500), 500), Some(1));
     assert_eq!(total_pages(Some(501), 500), Some(2));
     assert_eq!(total_pages(Some(1000), 500), Some(2));
+}
+
+#[test]
+fn reset_all_column_layouts_preserves_filters_and_highlights() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("table_prefs.json");
+    let k1 = table_prefs_key("conn-1", "main", "orders");
+    let k2 = table_prefs_key("conn-2", "analytics", "events");
+
+    let saved_filter = SavedFilter {
+        id: "f1".to_string(),
+        name: "Recent".to_string(),
+        body: SavedFilterBody::Visual {
+            rules: vec![FilterRule {
+                id: 1,
+                enabled: true,
+                combinator: FilterCombinator::And,
+                column: "status".to_string(),
+                op: FilterOp::Eq,
+                value: "paid".to_string(),
+                value_end: String::new(),
+            }],
+        },
+    };
+    let highlight = HighlightRule {
+        id: 7,
+        enabled: true,
+        column: "total".to_string(),
+        op: FilterOp::Gt,
+        value: "100".to_string(),
+        value_end: String::new(),
+        scope: HighlightScope::Row,
+        color: HighlightColor::Amber,
+    };
+
+    let handle = TablePrefsHandle::load(Some(path.clone()));
+    handle.update(&k1, |prefs| {
+        prefs.saved_filters.push(saved_filter.clone());
+        prefs.highlight_rules.push(highlight.clone());
+        prefs.columns = ColumnLayoutPrefs {
+            widths: HashMap::from([("id".into(), 96.0), ("notes".into(), 280.0)]),
+            pinned: vec!["id".into()],
+            hidden: vec!["secret".into()],
+        };
+    });
+    handle.update(&k2, |prefs| {
+        prefs.columns = ColumnLayoutPrefs {
+            widths: HashMap::from([("payload".into(), 320.0)]),
+            pinned: vec!["id".into()],
+            hidden: vec!["trace".into()],
+        };
+    });
+
+    handle.reset_all_column_layouts();
+
+    let reloaded = TablePrefsHandle::load(Some(path));
+    let p1 = reloaded.get(&k1);
+    assert_eq!(p1.columns, ColumnLayoutPrefs::default());
+    assert_eq!(p1.saved_filters, vec![saved_filter]);
+    assert_eq!(p1.highlight_rules, vec![highlight]);
+
+    let p2 = reloaded.get(&k2);
+    assert_eq!(p2.columns, ColumnLayoutPrefs::default());
 }

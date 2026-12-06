@@ -353,5 +353,6 @@ pub fn render_table_op(
         footer_right,
         cx,
     )
+    .track_focus(&state.focus)
     .focus_trap("table-op-dialog-trap", &state.focus)
 }

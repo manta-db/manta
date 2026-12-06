@@ -33,7 +33,7 @@ pub fn notch_target(
 }
 
 pub fn glide_offset(from: f32, target: f32, elapsed_ms: f32) -> (f32, bool) {
-    let t = (elapsed_ms / WHEEL_GLIDE_MS).max(0.0).min(1.0);
+    let t = (elapsed_ms / WHEEL_GLIDE_MS).clamp(0.0, 1.0);
     if t >= 1.0 {
         return (target, true);
     }

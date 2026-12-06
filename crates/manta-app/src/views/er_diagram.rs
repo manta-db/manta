@@ -871,7 +871,7 @@ impl ErDiagramView {
                         card.y = orig_pos.1 + dy;
                     }
                     update_edges_for_table(
-                        Arc::make_mut(&mut self.routed_edges),
+                        Arc::make_mut(&mut self.routed_edges).as_mut_slice(),
                         &self.graph,
                         &self.layout,
                         self.detail_level,
