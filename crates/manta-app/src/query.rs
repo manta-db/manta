@@ -154,6 +154,10 @@ fn is_redis_read_query(sql: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn is_mongo_read_query(sql: &str) -> bool {
+    manta_drivers::mongodb::is_read_only_mql(sql)
+}
+
 pub async fn run_query(
     driver: &dyn DriverAdapter,
     engine: EngineKind,
@@ -161,8 +165,13 @@ pub async fn run_query(
     database: &str,
     sql: &str,
 ) -> Result<QueryRun> {
-    if engine == EngineKind::Redis {
-        if is_redis_read_query(sql) {
+    if engine == EngineKind::Redis || engine == EngineKind::MongoDb {
+        let is_read = if engine == EngineKind::Redis {
+            is_redis_read_query(sql)
+        } else {
+            is_mongo_read_query(sql)
+        };
+        if is_read {
             return Ok(QueryRun {
                 write: false,
                 result: driver
@@ -171,9 +180,10 @@ pub async fn run_query(
             });
         }
         if access == AccessMode::ReadOnly {
-            return Err(MantaError::ReadOnlyBlocked(
-                "Connection is Read-Only: mutating Redis commands are blocked".into(),
-            ));
+            return Err(MantaError::ReadOnlyBlocked(format!(
+                "Connection is Read-Only: mutating {:?} commands are blocked",
+                engine
+            )));
         }
         return Ok(QueryRun {
             write: true,
@@ -470,12 +480,18 @@ pub async fn run_script(
     // cannot sneak in after earlier statements have already run.
     let mut any_write = false;
     for stmt in &non_empty {
-        if engine == EngineKind::Redis {
-            if !is_redis_read_query(stmt) {
+        if engine == EngineKind::Redis || engine == EngineKind::MongoDb {
+            let is_read = if engine == EngineKind::Redis {
+                is_redis_read_query(stmt)
+            } else {
+                is_mongo_read_query(stmt)
+            };
+            if !is_read {
                 if access == AccessMode::ReadOnly {
-                    return Err(MantaError::ReadOnlyBlocked(
-                        "Connection is Read-Only: mutating Redis commands are blocked".into(),
-                    ));
+                    return Err(MantaError::ReadOnlyBlocked(format!(
+                        "Connection is Read-Only: mutating {:?} commands are blocked",
+                        engine
+                    )));
                 }
                 any_write = true;
             }

@@ -47,7 +47,7 @@ pub struct EngineProfile {
 }
 
 /// Engines the app can connect to (those with a built-in driver), in picker order.
-pub const PROFILES: [EngineProfile; 8] = [
+pub const PROFILES: [EngineProfile; 9] = [
     EngineProfile {
         engine: EngineKind::Sqlite,
         category: Category::Relational,
@@ -82,6 +82,11 @@ pub const PROFILES: [EngineProfile; 8] = [
         engine: EngineKind::ClickHouse,
         category: Category::Analytics,
         aliases: &["clickhouse", "ch"],
+    },
+    EngineProfile {
+        engine: EngineKind::MongoDb,
+        category: Category::DocumentKeyValue,
+        aliases: &["mongo", "mongodb", "document"],
     },
     EngineProfile {
         engine: EngineKind::Redis,

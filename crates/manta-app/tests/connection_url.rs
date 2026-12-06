@@ -38,6 +38,8 @@ fn schemes_map_to_engines() {
     assert!(ok("clickhouses://h").tls);
     assert_eq!(ok("redis://h/0").engine, EngineKind::Redis);
     assert!(ok("rediss://h/2").tls);
+    assert_eq!(ok("mongodb://h/app").engine, EngineKind::MongoDb);
+    assert!(ok("mongodb+srv://cluster.example.net/app").tls);
     assert_eq!(ok("MYSQL://h").engine, EngineKind::MySql);
     assert!(ok("mysql://h?ssl=TRUE").tls);
     assert!(ok("postgres://h?sslmode=verify-full").tls);
@@ -85,7 +87,7 @@ fn sqlite_paths() {
 fn bad_input_errors() {
     assert_eq!(err("hello"), UrlError::NotAUrl);
     assert_eq!(err(""), UrlError::NotAUrl);
-    assert_eq!(err("mongodb://h"), UrlError::Unsupported("mongodb".into()));
+    assert_eq!(err("oracle://h"), UrlError::Unsupported("oracle".into()));
     assert_eq!(err("postgres://h:99999/x"), UrlError::BadPort);
     assert_eq!(err("postgres://h:0/x"), UrlError::BadPort);
 }

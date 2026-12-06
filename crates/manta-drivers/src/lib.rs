@@ -10,6 +10,8 @@ pub mod clickhouse;
 #[cfg(feature = "duckdb")]
 pub mod duckdb;
 pub mod manager;
+#[cfg(feature = "mongodb")]
+pub mod mongodb;
 #[cfg(feature = "mssql")]
 pub mod mssql;
 #[cfg(feature = "mysql")]
@@ -35,7 +37,7 @@ use crate::ssh::SshTunnelManager;
 /// (PostgreSQL, MySQL, MariaDB) share `ssh`; each driver owns its tunnel for its lifetime.
 // Without a tunnelling driver `ssh` (and, with no driver at all, `reg`) goes unused.
 #[cfg_attr(
-    not(any(feature = "postgres", feature = "mysql", feature = "clickhouse", feature = "mssql", feature = "redis")),
+    not(any(feature = "postgres", feature = "mysql", feature = "clickhouse", feature = "mssql", feature = "redis", feature = "mongodb")),
     allow(unused_variables)
 )]
 pub fn register_builtin_drivers(reg: &mut DriverRegistry, ssh: Arc<SshTunnelManager>) {
@@ -127,6 +129,20 @@ pub fn register_builtin_drivers(reg: &mut DriverRegistry, ssh: Arc<SshTunnelMana
                 let ssh = ssh.clone();
                 Box::pin(async move {
                     let drv = redis::RedisDriver::connect(&cfg, &secrets, ssh).await?;
+                    Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
+                })
+            }),
+        );
+    }
+    #[cfg(feature = "mongodb")]
+    {
+        let ssh = ssh.clone();
+        reg.register(
+            manta_core::connection::EngineKind::MongoDb,
+            Arc::new(move |(cfg, secrets)| {
+                let ssh = ssh.clone();
+                Box::pin(async move {
+                    let drv = mongodb::MongoDbDriver::connect(&cfg, &secrets, ssh).await?;
                     Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
                 })
             }),
