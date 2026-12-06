@@ -96,6 +96,7 @@ use crate::views::backup_restore_dialog::{
 use crate::views::command_palette::{self, PaletteState};
 use crate::views::compare_sync::{CompareSyncEvent, CompareSyncView};
 use crate::views::data_rewind_dialog::{DataRewindDialog, DataRewindEvent};
+use crate::views::transfer_dialog::{TransferDialog, TransferEvent};
 use crate::views::server_dashboard::{ServerDashboardEvent, ServerDashboardView};
 use crate::views::confirm_dialog::{self, CloseExportConfirm, DeleteConfirm, TableOpConfirm};
 use crate::views::connection_form::{ConnectionFormView, FormEvent, FormServices};
@@ -225,6 +226,8 @@ pub struct Shell {
     backup_restore_focus: Option<FocusHandle>,
     /// Active Data Rewind modal, when open.
     rewind_dialog: Option<(Entity<DataRewindDialog>, Subscription)>,
+    /// Active Copy / Transfer Table modal, when open.
+    transfer_dialog: Option<(Entity<TransferDialog>, Subscription)>,
     /// Where keyboard focus returns when `rewind_dialog` closes.
     rewind_restore_focus: Option<FocusHandle>,
     /// Connection row whose menu (Favorite, Edit…, Delete…) is open.
@@ -460,6 +463,7 @@ impl Shell {
             backup_dialog: None,
             backup_restore_focus: None,
             rewind_dialog: None,
+            transfer_dialog: None,
             rewind_restore_focus: None,
             row_menu: None,
             delete_confirm: None,
@@ -3655,6 +3659,7 @@ impl Shell {
             || self.connection_import_dialog.is_some()
             || self.backup_dialog.is_some()
             || self.rewind_dialog.is_some()
+            || self.transfer_dialog.is_some()
             || self.mcp_dialog.is_some()
             || self.settings_dialog.is_some()
             || self.shortcuts_dialog.is_some()
@@ -3679,6 +3684,10 @@ impl Shell {
             return;
         }
         if let Some((dialog, _)) = &self.rewind_dialog {
+            dialog.update(cx, |d, cx| d.focus_initial(window, cx));
+            return;
+        }
+        if let Some((dialog, _)) = &self.transfer_dialog {
             dialog.update(cx, |d, cx| d.focus_initial(window, cx));
             return;
         }
@@ -3771,6 +3780,11 @@ impl Shell {
         if let Some((dialog, _)) = &self.rewind_dialog {
             if !dialog.read(cx).is_restoring() {
                 self.close_data_rewind_dialog(window, cx);
+            }
+        } else if let Some((dialog, _)) = &self.transfer_dialog {
+            if !dialog.read(cx).is_running() {
+                self.transfer_dialog = None;
+                cx.notify();
             }
         } else if let Some((dialog, _)) = &self.backup_dialog {
             if !dialog.read(cx).is_running() {
@@ -4272,6 +4286,7 @@ impl Shell {
             || self.connection_import_dialog.is_some()
             || self.backup_dialog.is_some()
             || self.rewind_dialog.is_some()
+            || self.transfer_dialog.is_some()
             || self.has_active_view_modal_open(cx)
             || self
                 .form
@@ -4346,6 +4361,52 @@ impl Shell {
 
     /// Opens the table lifecycle confirmation dialog (`Rename`, `Truncate`, `Drop`) for
     /// `object` in `key`.
+    pub(crate) fn open_transfer_dialog(
+        &mut self,
+        src_key: WorktreeKey,
+        src_object: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_modal_open(cx) {
+            return;
+        }
+        let Some(src_conn) = self.connection(&src_key.connection_id).cloned() else {
+            return;
+        };
+        let connections = match &self.connections {
+            Loadable::Ready(list) => list.clone(),
+            _ => vec![src_conn.clone()],
+        };
+        let manager = self.services.manager.clone();
+        let runtime = self.services.runtime.clone();
+        let dlg = cx.new(|cx| {
+            TransferDialog::new(
+                src_key,
+                src_conn.name,
+                src_conn.engine,
+                src_object,
+                connections,
+                manager,
+                runtime,
+                window,
+                cx,
+            )
+        });
+        dlg.update(cx, |d, cx| d.focus_initial(window, cx));
+        let sub = cx.subscribe(&dlg, |this, _, ev: &TransferEvent, cx| match ev {
+            TransferEvent::Completed(target_key) => {
+                this.load_objects(target_key.clone(), cx);
+            }
+            TransferEvent::Closed => {
+                this.transfer_dialog = None;
+                cx.notify();
+            }
+        });
+        self.transfer_dialog = Some((dlg, sub));
+        cx.notify();
+    }
+
     pub(crate) fn open_table_op(
         &mut self,
         kind: TableOpKind,
@@ -6241,6 +6302,9 @@ impl Render for Shell {
                 d.child(dialog.clone())
             })
             .when_some(self.rewind_dialog.as_ref(), |d, (dialog, _)| {
+                d.child(dialog.clone())
+            })
+            .when_some(self.transfer_dialog.as_ref(), |d, (dialog, _)| {
                 d.child(dialog.clone())
             })
             .children(hoisted_modals)

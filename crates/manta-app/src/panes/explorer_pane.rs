@@ -2555,6 +2555,23 @@ fn object_context_menu(
                                 .ok();
                         }),
                 )
+                .item({
+                    let (shell_cp, key_cp, obj_cp) = (shell.clone(), key.clone(), object.clone());
+                    PopupMenuItem::new("Copy table to…")
+                        .icon(IconName::ArrowLeftRight)
+                        .on_click(move |_, window, cx| {
+                            shell_cp
+                                .update(cx, |this, cx| {
+                                    this.open_transfer_dialog(
+                                        key_cp.clone(),
+                                        obj_cp.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .ok();
+                        })
+                })
                 .separator();
             for (label, icon, kind) in [
                 ("Rename table…", IconName::Pencil, TableOpKind::Rename),

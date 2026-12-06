@@ -37,4 +37,5 @@ pub mod sql_spans;
 pub mod state;
 pub mod table_ops;
 pub mod table_prefs;
+pub mod transfer;
 pub mod ui;

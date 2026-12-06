@@ -43,3 +43,4 @@ pub mod shortcuts_dialog;
 pub mod structure_editor;
 pub mod tabular_grid;
 pub mod title_bar;
+pub mod transfer_dialog;
