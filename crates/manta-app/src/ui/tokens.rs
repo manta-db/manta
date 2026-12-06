@@ -91,7 +91,8 @@ pub const LIGHT: Palette = Palette {
     staged: 0xc4623f,
     staged_bg_alpha: 0.12,
     staged_border_alpha: 0.50,
-    staged_text: 0xb4532f,
+    // Darkened from #b4532f so staged text keeps AA (4.5:1) on `tabbar`, `sidebar`, `thead`, and `selected`.
+    staged_text: 0xa74d2b,
     // success/warning/danger: spec #16a34a/#9a6512/#dc2626, darkened for AA as text on every surface.
     success: 0x107736,
     warning: 0x8e5d11,

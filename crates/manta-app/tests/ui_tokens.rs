@@ -49,14 +49,54 @@ fn text_pairs_meet_aa() {
             let r = contrast(p.text, tint);
             assert!(r >= 4.5, "{name} text on staged tint {tint:06x}: {r}");
         }
-        let r = contrast(0xffffff, p.accent_fill);
+        let r = contrast(p.on_accent, p.accent_fill);
         assert!(r >= 4.5, "{name} on_accent/accent_fill: {r}");
         let r = contrast(0x1d1d1f, 0xe48e00);
         assert!(r >= 4.5, "mysql badge: {r}");
         let r = contrast(p.danger, p.panel);
         assert!(r >= 4.5, "{name} danger: {r}");
-        let r = contrast(p.staged_text, p.panel);
-        assert!(r >= 4.5, "{name} staged_text: {r}");
+        for (surf_name, surf) in [("panel", p.panel), ("tabbar", p.tabbar)] {
+            let r = contrast(p.staged_text, surf);
+            assert!(r >= 4.5, "{name} staged_text on {surf_name}: {r}");
+        }
+    }
+}
+
+#[test]
+fn unified_chrome_surfaces_meet_wcag_aa() {
+    for (name, p) in [("dark", DARK), ("light", LIGHT)] {
+        let chrome_surfaces = [
+            ("tabbar", p.tabbar),
+            ("sidebar", p.sidebar),
+            ("sidebar2", p.sidebar2),
+            ("panel", p.panel),
+            ("thead", p.thead),
+            ("popover", p.popover),
+        ];
+        for (surf_name, surface) in chrome_surfaces {
+            let text_ratio = contrast(p.text, surface);
+            assert!(
+                text_ratio >= 4.5,
+                "{name} text on {surf_name} ({surface:06x}): {text_ratio:.2}"
+            );
+            let muted_ratio = contrast(p.muted, surface);
+            assert!(
+                muted_ratio >= 4.5,
+                "{name} muted on {surf_name} ({surface:06x}): {muted_ratio:.2}"
+            );
+        }
+        for (surf_name, surface) in [("panel", p.panel), ("tabbar", p.tabbar)] {
+            let staged_ratio = contrast(p.staged_text, surface);
+            assert!(
+                staged_ratio >= 4.5,
+                "{name} staged_text on {surf_name} ({surface:06x}): {staged_ratio:.2}"
+            );
+        }
+        let accent_ratio = contrast(p.on_accent, p.accent_fill);
+        assert!(
+            accent_ratio >= 4.5,
+            "{name} on_accent on accent_fill: {accent_ratio:.2}"
+        );
     }
 }
 
