@@ -789,6 +789,37 @@ pub fn scroll_x_to_reveal_resolved(
     ))
 }
 
+/// Unhides `col` in `prefs` (if hidden), resolves the updated column layout, and computes the
+/// horizontal scroll offset needed to reveal `col` via [`scroll_x_to_reveal_resolved`].
+/// Returns `(prefs_changed, resolved, scroll_target)`.
+#[allow(clippy::too_many_arguments)]
+pub fn unhide_and_reveal_column(
+    columns: &[ColumnInfo],
+    sampled_widths: &[f32],
+    prefs: &mut ColumnLayoutPrefs,
+    col: usize,
+    grid_viewport_px: f32,
+    gutter_px: f32,
+    scrolled: f32,
+    scroll_viewport_px: f32,
+) -> (bool, ResolvedColumns, Option<f32>) {
+    let mut changed = false;
+    if let Some(column) = columns.get(col) {
+        let before = prefs.hidden.len();
+        prefs.hidden.retain(|name| name != &column.name);
+        changed = prefs.hidden.len() != before;
+    }
+    let resolved = resolve_columns(
+        columns,
+        sampled_widths,
+        prefs,
+        grid_viewport_px,
+        gutter_px,
+    );
+    let target = scroll_x_to_reveal_resolved(&resolved, col, scrolled, scroll_viewport_px);
+    (changed, resolved, target)
+}
+
 /// The columns a grid row builds, and the widths of the ones it skips on either side.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnSpan {

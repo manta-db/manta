@@ -1146,6 +1146,7 @@ fn pane(
             cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                 if this.state.worktree_mut(&target).active_tab != Some(id) {
                     this.state.worktree_mut(&target).activate_tab(id);
+                    this.sync_table_inspector_flags(cx);
                     cx.notify();
                 }
             }),

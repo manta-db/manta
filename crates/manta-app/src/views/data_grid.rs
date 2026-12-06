@@ -46,16 +46,12 @@ const TYPE_SIZE: f32 = 10.;
 const WIDTH_SAMPLE: usize = 50;
 
 /// Width of the right-edge interactive drag-resize handle on header cells.
-#[allow(dead_code)] // Consumed by `header_cell_interactive` (wired in Tasks 8 & 9).
 const HEADER_RESIZE_HANDLE_PX: f32 = 5.0;
 /// Visual width of the accent highlight bar inside the resize handle.
-#[allow(dead_code)] // Consumed by `header_cell_interactive` (wired in Tasks 8 & 9).
 const HEADER_RESIZE_BAR_PX: f32 = 2.0;
 /// Width of the reusable Columns popover (`300px`).
-#[allow(dead_code)] // Consumed by `ColumnsPopover` (wired in Tasks 8 & 9).
 const COLUMNS_POPOVER_WIDTH: f32 = 300.0;
 /// Maximum height of the scrollable column list inside `ColumnsPopover` (`320px`).
-#[allow(dead_code)] // Consumed by `ColumnsPopover` (wired in Tasks 8 & 9).
 const COLUMNS_POPOVER_LIST_MAX_HEIGHT: f32 = 320.0;
 
 /// Builds the context menu of the grid body when it opens.
@@ -70,7 +66,6 @@ pub type HeaderMenuFn =
     Rc<dyn Fn(usize, PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
 /// Callbacks wired into interactive grid column headers (`header_cell_interactive`).
-#[allow(dead_code)] // Consumed by Tasks 8 & 9 (`TableView`, `QueryView`, `ResultGrid`).
 pub struct HeaderResizeCallbacks {
     /// `(col_idx, width_px, finished_mouseup, window, cx)`
     pub on_resize: HeaderResizeFn,
@@ -81,7 +76,6 @@ pub struct HeaderResizeCallbacks {
 }
 
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)] // Consumed by `header_cell_interactive` (wired in Tasks 8 & 9).
 struct ColumnResizeDrag {
     start_x: f32,
     start_width: f32,
@@ -90,7 +84,6 @@ struct ColumnResizeDrag {
 
 /// Computes the clamped column width for a drag from `start_x` to `current_x`, and whether the
 /// pointer moved past the 1px jitter threshold.
-#[allow(dead_code)] // Consumed by `header_cell_interactive` (wired in Tasks 8 & 9).
 fn drag_resized_width(start_width: f32, start_x: f32, current_x: f32) -> (f32, bool) {
     let delta = current_x - start_x;
     let moved = delta.abs() >= 1.0;
@@ -99,7 +92,6 @@ fn drag_resized_width(start_width: f32, start_x: f32, current_x: f32) -> (f32, b
 }
 
 /// Auto-fit width for column `col` across all loaded rows in `result` (clamped `56..=640`).
-#[allow(dead_code)] // Consumed by Tasks 8 & 9 (`TableView`, `QueryView`, `ResultGrid`).
 pub fn auto_fit_column_width(result: &QueryResult, col: usize) -> f32 {
     let Some(column) = result.columns.get(col) else {
         return GRID_RESIZE_MIN_COL_PX;
@@ -250,7 +242,6 @@ pub fn header_cell(
 /// Interactive density-aware header cell for column `c` with a 5px right-edge drag-resize
 /// handle (highlighting 2px `p.accent` on hover/drag), double-click auto-fit, and optional
 /// right-click header context menu.
-#[allow(dead_code)] // Consumed by Tasks 8 & 9 (`TableView`, `QueryView`, `ResultGrid`).
 pub fn header_cell_interactive(
     p: &Palette,
     density: GridDensity,
@@ -1483,7 +1474,6 @@ pub fn frame(
 
 /// Events emitted by [`ColumnsPopover`] for its host view (`TableView`, `QueryView`, `ResultGrid`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // Consumed by Tasks 8 & 9 (`TableView`, `QueryView`, `ResultGrid`).
 pub enum ColumnsPopoverEvent {
     ToggleVisible(String),
     TogglePin(String),
@@ -1496,7 +1486,6 @@ pub enum ColumnsPopoverEvent {
 
 /// Snapshot of a single column displayed inside [`ColumnsPopover`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // Consumed by Tasks 8 & 9 (`TableView`, `QueryView`, `ResultGrid`).
 pub struct ColumnPopoverItem {
     pub index: usize,
     pub name: String,
@@ -1508,7 +1497,6 @@ pub struct ColumnPopoverItem {
 
 /// Builds a [`ColumnPopoverItem`] list from schema columns, persisted `prefs`, and `resolved`
 /// visibility (ensuring column `0` reflects the zero-visible-columns guard).
-#[allow(dead_code)] // Consumed by Tasks 8 & 9 (`TableView`, `QueryView`, `ResultGrid`).
 pub fn column_popover_items(
     columns: &[ColumnInfo],
     prefs: &ColumnLayoutPrefs,
@@ -1534,7 +1522,6 @@ pub fn column_popover_items(
 }
 
 /// Pure case-insensitive substring filter over `items`, returning matching indices into `items`.
-#[allow(dead_code)] // Consumed by `ColumnsPopover` (wired in Tasks 8 & 9).
 pub fn filter_popover_columns(items: &[ColumnPopoverItem], query: &str) -> Vec<usize> {
     let needle = query.trim().to_lowercase();
     items
@@ -1546,7 +1533,6 @@ pub fn filter_popover_columns(items: &[ColumnPopoverItem], query: &str) -> Vec<u
 }
 
 /// Reusable `300px` Columns search / show-hide / pin / jump popover view.
-#[allow(dead_code)] // Consumed by Tasks 8 & 9 (`TableView`, `QueryView`, `ResultGrid`).
 pub struct ColumnsPopover {
     search_input: Entity<InputState>,
     items: Vec<ColumnPopoverItem>,
@@ -1562,7 +1548,6 @@ impl Focusable for ColumnsPopover {
     }
 }
 
-#[allow(dead_code)] // Consumed by Tasks 8 & 9 (`TableView`, `QueryView`, `ResultGrid`).
 impl ColumnsPopover {
     /// Creates a new `ColumnsPopover` initialized with `items` and an empty search field.
     pub fn new(items: Vec<ColumnPopoverItem>, window: &mut Window, cx: &mut Context<Self>) -> Self {

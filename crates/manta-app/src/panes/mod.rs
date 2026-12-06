@@ -113,8 +113,8 @@ use crate::views::routine_view::{RoutineEvent, RoutineView};
 use crate::views::shell_slot::ShellSlot;
 use crate::views::structure_editor::{StructureEditor, StructureEvent};
 use crate::views::tabular_grid::{
-    OpenDataRewind, OpenImportData, OpenJump, OpenQueryFromStructure, SchemaDirtyChanged,
-    TableSchemaChanged, TableView,
+    OpenDataRewind, OpenImportData, OpenJump, OpenQueryFromStructure, RequestCompactDensity,
+    RequestInspectorToggle, SchemaDirtyChanged, TableSchemaChanged, TableView,
 };
 use crate::views::title_bar::{self, TitleBarProps};
 use workspace_pane::{DraggedTab, TabDrag};
@@ -216,9 +216,10 @@ pub struct Shell {
     /// switching databases never drops a PTY.
     agents: HashMap<String, AgentTab>,
     /// Views of Table and Schema tabs, with subscriptions for FK jumps, schema changes,
-    /// SQLite `Open Query` requests, tab dirty indicators, table import, and Data Rewind.
+    /// SQLite `Open Query` requests, tab dirty indicators, table import, Data Rewind,
+    /// RightDock inspector routing, and compact-density toggling.
     /// Tab ids are only unique per worktree.
-    tables: HashMap<(WorktreeKey, TabId), (Entity<TableView>, [Subscription; 6])>,
+    tables: HashMap<(WorktreeKey, TabId), (Entity<TableView>, Vec<Subscription>)>,
     /// Per-worktree active or recently completed import state.
     imports: HashMap<WorktreeKey, ActiveImport>,
     /// Currently open Import Data or Import SQL modal, if any.
@@ -1370,6 +1371,7 @@ impl Shell {
     /// opening one unless it is already open.
     fn open_object(&mut self, key: &WorktreeKey, object: String, cx: &mut Context<Self>) {
         self.state.worktree_mut(key).open_object(object);
+        self.sync_table_inspector_flags(cx);
         cx.notify();
     }
 
@@ -1573,16 +1575,52 @@ impl Shell {
                 cx.subscribe_in(&view, window, move |this, _, event: &OpenDataRewind, window, cx| {
                     this.open_data_rewind_dialog(wk.clone(), event.0.clone(), window, cx);
                 });
+            let insp_sub =
+                cx.subscribe(&view, move |this, _, event: &RequestInspectorToggle, cx| {
+                    match event {
+                        RequestInspectorToggle::Toggle => {
+                            if this.right_dock.open
+                                && this.right_dock.tab == RightDockTab::Inspector
+                            {
+                                this.close_right_dock(cx);
+                            } else {
+                                this.open_right_dock_tab(RightDockTab::Inspector, cx);
+                            }
+                        }
+                        RequestInspectorToggle::Open => {
+                            this.open_right_dock_tab(RightDockTab::Inspector, cx);
+                        }
+                        RequestInspectorToggle::Close => {
+                            this.close_right_dock(cx);
+                        }
+                        RequestInspectorToggle::SyncDock => {
+                            this.sync_table_inspector_flags(cx);
+                            cx.notify();
+                        }
+                    }
+                });
+            let density_sub =
+                cx.subscribe(&view, move |this, _, _: &RequestCompactDensity, cx| {
+                    this.toggle_compact_density(cx);
+                });
             self.tables.insert(
                 (key.clone(), id),
                 (
                     view,
-                    [
-                        jump_sub, schema_sub, query_sub, dirty_sub, import_sub, rewind_sub,
+                    vec![
+                        jump_sub,
+                        schema_sub,
+                        query_sub,
+                        dirty_sub,
+                        import_sub,
+                        rewind_sub,
+                        insp_sub,
+                        density_sub,
                     ],
                 ),
             );
         }
+        self.sync_table_inspector_flags(cx);
     }
 
     /// Creates the views of the active worktree's `NewTable` tabs that have none yet.
@@ -2450,6 +2488,7 @@ impl Shell {
             self.revoke(agent.token.clone());
             drop(agent); // Kills the PTY, after the revoke was queued.
         }
+        self.sync_table_inspector_flags(cx);
         cx.notify();
     }
 
@@ -2476,6 +2515,7 @@ impl Shell {
         } else if let Some((sd, _)) = self.server_dashboards.get(&(key.clone(), tab)) {
             sd.focus_handle(cx).focus(window, cx);
         }
+        self.sync_table_inspector_flags(cx);
         cx.notify();
     }
 
@@ -2504,6 +2544,7 @@ impl Shell {
             self.ui_prefs.right_dock_open = open;
             save_ui_prefs(cx, move |prefs| prefs.right_dock_open = open);
         }
+        self.sync_table_inspector_flags(cx);
     }
 
     /// Opens or closes the unified right dock; saved off the UI thread.
@@ -2525,10 +2566,42 @@ impl Shell {
         cx.notify();
     }
 
+    fn active_table_slot(&self) -> Option<(WorktreeKey, TabId)> {
+        let key = self.state.active_worktree_key()?;
+        let wt = self.state.worktree(key)?;
+        let tab_id = wt.active_tab?;
+        let tab = wt.tabs.iter().find(|t| t.id == tab_id)?;
+        matches!(tab.kind, TabKind::Table { .. }).then(|| (key.clone(), tab_id))
+    }
+
+    pub(crate) fn sync_table_inspector_flags(&self, cx: &mut Context<Self>) {
+        let dock_inspector =
+            self.right_dock.open && self.right_dock.tab == RightDockTab::Inspector;
+        let active = dock_inspector.then(|| self.active_table_slot()).flatten();
+        for (slot, (view, _)) in &self.tables {
+            let open = active.as_ref() == Some(slot);
+            if view.read(cx).is_inspector_open() != open {
+                view.update(cx, |tv, cx| tv.set_inspector_open(open, cx));
+            }
+        }
+    }
+
+    fn sync_active_inspector(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(slot) = self.active_table_slot()
+            && let Some((view, _)) = self.tables.get(&slot)
+            && view.read(cx).is_data_mode()
+        {
+            view.update(cx, |tv, cx| tv.sync_inspector_if_needed(window, cx));
+        }
+    }
+
     /// Returns the active tab's inspector view for `RightDock` (`Inspector` tab).
-    /// Initially returns `None` while Tasks 8–10 migrate tab-local inspectors into `RightDock`.
-    pub(crate) fn active_inspector_element(&self, _cx: &App) -> Option<AnyElement> {
-        None
+    pub(crate) fn active_inspector_element(&self, cx: &App) -> Option<AnyElement> {
+        let slot = self.active_table_slot()?;
+        let (view, _) = self.tables.get(&slot)?;
+        let tv = view.read(cx);
+        tv.is_data_mode()
+            .then(|| tv.inspector().clone().into_any_element())
     }
 
     /// Returns to the Connection Hub without closing open worktrees or agent sessions.
@@ -2545,6 +2618,7 @@ impl Shell {
         self.ui_prefs.grid_density = self.ui_prefs.grid_density.toggled();
         let density = self.ui_prefs.grid_density;
         save_ui_prefs(cx, |prefs| prefs.grid_density = density);
+        cx.refresh_windows();
         cx.notify();
     }
 
@@ -2695,6 +2769,7 @@ impl Shell {
             // on `conn_id` and skips activating/loading the connection's default database.
             self.select_worktree(key, cx);
             self.select_connection(conn_id, cx);
+            self.sync_table_inspector_flags(cx);
         }
     }
 
@@ -5113,6 +5188,9 @@ impl Render for Shell {
         } else {
             0.
         });
+        if right_dock_visible && self.right_dock.tab == RightDockTab::Inspector {
+            self.sync_active_inspector(window, cx);
+        }
         let inspector = (right_dock_visible && self.right_dock.tab == RightDockTab::Inspector)
             .then(|| self.active_inspector_element(cx))
             .flatten();

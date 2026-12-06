@@ -1,10 +1,13 @@
+use std::collections::HashMap;
+
 use manta_app::grid::{
     CellKind, GRID_CELL_PADDING_PX, GRID_CHAR_PX, GRID_GAP_PX, GRID_KEY_ICON_PX, GRID_MAX_COL_PX,
     GRID_SORT_ICON_PX, PAGE_SIZE, cell_preview, cell_style_kind, column_editable, column_width,
     edit_block_reason, edit_text, find_cells, has_next_page, header_name_budget, next_sort,
     object_ref, page_label, parse_cell_input, reconstruct_ddl, replace_ignore_case, row_is_zebra,
-    row_pk, unmatched_edits_warning,
+    row_pk, unhide_and_reveal_column, unmatched_edits_warning,
 };
+use manta_app::table_prefs::ColumnLayoutPrefs;
 use manta_core::connection::{AccessMode, EngineKind};
 use manta_core::driver::{
     ColumnInfo, ForeignKeyInfo, IndexInfo, ObjectSchema, SortDirection, SortSpec, Value,
@@ -407,4 +410,37 @@ fn replace_ignore_case_replaces_every_occurrence() {
     assert_eq!(replace_ignore_case("Đã Trả", "trả", "nhận"), "Đã nhận");
     assert_eq!(replace_ignore_case("aaa", "aa", "b"), "ba");
     assert_eq!(replace_ignore_case("none", "x", "y"), "none");
+}
+
+#[test]
+fn jump_to_hidden_column_unhides_and_reveals() {
+    let columns = vec![
+        col("id", "INTEGER", true),
+        col("a", "TEXT", false),
+        col("b", "TEXT", false),
+        col("c", "TEXT", false),
+        col("d", "TEXT", false),
+    ];
+    let sampled = vec![100.0, 120.0, 120.0, 120.0, 120.0];
+    let mut prefs = ColumnLayoutPrefs {
+        widths: HashMap::new(),
+        pinned: vec!["id".into()],
+        hidden: vec!["c".into()],
+    };
+
+    // Grid viewport is 460px, gutter is 44px, pinned `id` is 100px -> scroll viewport is 316px.
+    // Jumping to hidden column `c` (index 3) unhides it and computes the horizontal scroll offset
+    // needed to bring `c` (spanning 240..360 in scroll_indices [a, b, c, d]) into view.
+    let (changed, resolved, offset) =
+        unhide_and_reveal_column(&columns, &sampled, &mut prefs, 3, 460.0, 44.0, 0.0, 316.0);
+    assert!(changed);
+    assert!(!prefs.hidden.contains(&"c".to_string()));
+    assert!(resolved.scroll_indices.contains(&3));
+    assert_eq!(offset, Some(44.0));
+
+    // Jumping to an already-visible pinned column makes no hidden change and needs no scroll.
+    let (changed_pinned, _, offset_pinned) =
+        unhide_and_reveal_column(&columns, &sampled, &mut prefs, 0, 460.0, 44.0, 0.0, 316.0);
+    assert!(!changed_pinned);
+    assert_eq!(offset_pinned, None);
 }

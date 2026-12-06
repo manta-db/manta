@@ -3,8 +3,8 @@
 //! A Schema tab hosts [`StructureEditor`] alone. All driver calls run on the tokio runtime.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -16,9 +16,7 @@ use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::resizable::{h_resizable, resizable_panel};
-use gpui_kit::component::{Disableable as _, Selectable as _};
-use gpui_kit::component::Sizable as _;
+use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
@@ -28,10 +26,11 @@ use manta_app::fk_nav::{
 };
 use manta_app::form::engine_label;
 use manta_app::grid::{
-    PAGE_SIZE, RowIdentityMode, column_editable, column_editable_for_mode, edit_block_reason_for,
-    edit_text, find_cells, has_next_page, insert_block_reason, key_columns, next_sort, page_label,
-    parse_cell_input, replace_ignore_case, row_identity_key, row_identity_mode,
-    row_identity_notice, row_identity_tooltip, scroll_x_to_reveal, split_object_ref,
+    ResolvedColumns, RowIdentityMode, column_editable, column_editable_for_mode,
+    edit_block_reason_for, edit_text, find_cells_visible, insert_block_reason, key_columns,
+    next_sort, page_label, parse_cell_input, replace_ignore_case, resolve_columns, row_identity_key,
+    row_identity_mode, row_identity_notice, row_identity_tooltip, row_number_column_width,
+    scroll_x_to_reveal_resolved, split_object_ref, total_pages, unhide_and_reveal_column,
     unmatched_edits_warning,
 };
 use manta_app::grid_copy::{
@@ -41,21 +40,26 @@ use manta_app::grid_filter::{CompiledHighlights, HighlightColor};
 use manta_app::rewind::store::RewindStore;
 use manta_app::rewind::{capture_commit_snapshot, schema_supports_rewind};
 use manta_app::rich_value::{RichKind, classify_column};
-use manta_app::row_ops::{RowSelection, StagedChanges, parse_new_cell_input};
+use manta_app::row_ops::{CellEdits, RowSelection, StagedChanges, parse_new_cell_input};
 use manta_app::state::now_ms;
-use manta_app::table_prefs::table_prefs_key;
-use manta_app::ui::chrome::empty_state;
-use manta_app::ui::components::{
-    access_pill, composite, danger_button, ghost_button, icon_button, primary_button,
+use manta_app::table_prefs::{ColumnLayoutPrefs, TablePrefsHandle, table_prefs_key};
+use manta_app::ui::chrome::{
+    empty_state, partition_toolbar_actions, segmented_switch, status_footer_frame,
+    view_toolbar_frame,
 };
+use manta_app::ui::components::{
+    access_pill, composite, danger_button, ghost_button, icon_button, outline_button,
+    primary_button,
+};
+use manta_app::ui::prefs::PageSize;
 use manta_app::ui::shortcuts::{
     COPY_SHORTCUT_LABEL, CloseOverlay, CommitStaged, CopyGridCell, DELETE_SHORTCUT_LABEL,
     DeleteGridRows, FIND_TOOLTIP, FindInGrid, PEEK_SHORTCUT_LABEL, PeekReference, SelectCellDown,
     SelectCellLeft, SelectCellRight, SelectCellUp, TABLE_GRID, ToggleInspector, UndoStaged,
     swallow_app_shortcuts,
 };
-use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::{Palette, highlight_tint};
+use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette, with_alpha};
+use manta_app::ui::tokens::{GridDensity, Palette, highlight_tint};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{
     ColumnInfo, DriverProvider as _, ObjectSchema, PageRequest, QueryResult, ReferencingKey,
@@ -71,7 +75,11 @@ use crate::views::cell_inspector::{
     CellInspector, CellInspectorEvent, FieldState, InspectorSnapshot, InspectorTab,
     InspectorTarget, ReferencingSnapshot,
 };
-use crate::views::data_grid::{self, WheelGlide, column_widths};
+use crate::views::data_grid::{
+    self, BodyCellOptions, ColumnPopoverItem, ColumnsPopover, ColumnsPopoverEvent, GridFrameState,
+    HeaderResizeCallbacks, PinnedGridZone, WheelGlide, auto_fit_column_width, column_popover_items,
+    column_widths,
+};
 use crate::views::export_controller::{ExportController, ExportSource};
 use crate::views::filter_bar::{FilterBar, FilterBarEvent};
 use crate::views::fk_peek;
@@ -139,11 +147,22 @@ pub struct TableView {
     selected_cell: Option<(GridRow, usize)>,
     /// Cell the grid body's context menu is for, set by the right-click that opens it.
     context_cell: Option<(GridRow, usize)>,
-    /// Whether the collapsible right inspector is open.
-    detail_open: bool,
+    /// Whether `Shell`'s `RightDock` is currently open on `Inspector` for this view.
+    inspector_open: bool,
     inspector: Entity<CellInspector>,
     inspector_dirty: bool,
     grid_focus: FocusHandle,
+    /// Per-table persisted column widths, pinned columns, and hidden columns.
+    table_prefs: TablePrefsHandle,
+    prefs_key: String,
+    col_prefs: ColumnLayoutPrefs,
+    columns_popover: Entity<ColumnsPopover>,
+    columns_popover_open: bool,
+    grid_viewport_width: Rc<Cell<Pixels>>,
+    toolbar_width: Rc<Cell<Pixels>>,
+    page_size: PageSize,
+    page_input: Entity<InputState>,
+    page_input_dirty: bool,
     /// Open cell-anchored peek popover: `((loaded_row, col), target)`.
     popover: Option<((usize, usize), FkTarget)>,
     /// Grid scroll offsets when `popover` opened; changing either closes it.
@@ -169,6 +188,7 @@ pub struct TableView {
     /// Gutter tone of each row `render_rows` built this frame, keyed by display index.
     visible_tones: Rc<RefCell<HashMap<usize, data_grid::RowTone>>>,
     list_scroll: UniformListScrollHandle,
+    pinned_list_scroll: UniformListScrollHandle,
     wheel: WheelGlide,
     h_scroll: ScrollHandle,
     /// The running page fetch; aborting it drops the driver future, which cancels the query.
@@ -200,8 +220,9 @@ const UNDO_LIMIT: usize = 100;
 struct FindBar {
     query: Entity<InputState>,
     replace: Entity<InputState>,
-    /// Matching loaded cells `(row, column)` in reading order.
+    /// Matching loaded cells `(row, column)` in visual reading order.
     matches: Vec<(usize, usize)>,
+    match_set: HashSet<(usize, usize)>,
     current: usize,
     /// Outcome of the last Replace.
     status: Option<String>,
@@ -242,6 +263,22 @@ pub struct SchemaDirtyChanged;
 
 impl EventEmitter<SchemaDirtyChanged> for TableView {}
 
+/// Emitted when `TableView` asks `Shell` to toggle, open, close, or refresh `RightDock`'s
+/// `Inspector` tab.
+pub enum RequestInspectorToggle {
+    Toggle,
+    Open,
+    Close,
+    SyncDock,
+}
+
+impl EventEmitter<RequestInspectorToggle> for TableView {}
+
+/// Emitted when the user toggles `Compact Rows` from `TableView`'s toolbar overflow menu.
+pub struct RequestCompactDensity;
+
+impl EventEmitter<RequestCompactDensity> for TableView {}
+
 impl Drop for TableView {
     fn drop(&mut self) {
         if let Some(job) = self.in_flight.take() {
@@ -271,13 +308,16 @@ impl TableView {
         cx: &mut Context<Self>,
     ) -> Self {
         let prefs_key = table_prefs_key(&key.connection_id, &key.database, &object);
+        let table_prefs = services.table_prefs.clone();
+        let col_prefs = table_prefs.get(&prefs_key).columns;
+        let page_size = current_ui_prefs(cx).default_page_size;
         let filter_bar = cx.new(|cx| {
             FilterBar::new(
                 connection.engine,
                 connection.access_mode,
                 object.clone(),
-                prefs_key,
-                services.table_prefs.clone(),
+                prefs_key.clone(),
+                table_prefs.clone(),
                 initial_filter.clone(),
                 window,
                 cx,
@@ -285,6 +325,8 @@ impl TableView {
         });
         let compiled_highlights = CompiledHighlights::compile(filter_bar.read(cx).highlights());
         let inspector = cx.new(|cx| CellInspector::new(window, cx));
+        let columns_popover = cx.new(|cx| ColumnsPopover::new(Vec::new(), window, cx));
+        let page_input = cx.new(|cx| InputState::new(window, cx).default_value("1"));
         let edit_input = cx.new(|cx| InputState::new(window, cx));
         let subscriptions = vec![
             cx.subscribe_in(
@@ -295,6 +337,7 @@ impl TableView {
                         if !this.committing {
                             this.filter = sql.clone();
                             this.offset = 0;
+                            this.page_input_dirty = true;
                             this.close_inline_picker(window, cx);
                             this.load_page(cx);
                         }
@@ -310,6 +353,27 @@ impl TableView {
                 window,
                 |this: &mut Self, _, event: &CellInspectorEvent, window, cx| {
                     this.handle_inspector_event(event, window, cx);
+                },
+            ),
+            cx.subscribe_in(
+                &columns_popover,
+                window,
+                |this: &mut Self, _, event: &ColumnsPopoverEvent, window, cx| {
+                    this.handle_columns_popover_event(event, window, cx);
+                },
+            ),
+            cx.subscribe_in(
+                &page_input,
+                window,
+                |this: &mut Self, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => {
+                        this.commit_page_jump(window, cx);
+                    }
+                    InputEvent::Blur => {
+                        this.page_input_dirty = true;
+                        cx.notify();
+                    }
+                    _ => {}
                 },
             ),
             cx.subscribe(&edit_input, |this: &mut Self, _, event: &InputEvent, cx| {
@@ -343,10 +407,20 @@ impl TableView {
             selected_draft: None,
             selected_cell: None,
             context_cell: None,
-            detail_open: false,
+            inspector_open: false,
             inspector,
             inspector_dirty: false,
             grid_focus: cx.focus_handle(),
+            table_prefs,
+            prefs_key,
+            col_prefs,
+            columns_popover,
+            columns_popover_open: false,
+            grid_viewport_width: Rc::default(),
+            toolbar_width: Rc::default(),
+            page_size,
+            page_input,
+            page_input_dirty: false,
             popover: None,
             popover_scroll: None,
             inline_picker: None,
@@ -365,6 +439,7 @@ impl TableView {
             enriched_cache: None,
             visible_tones: Rc::default(),
             list_scroll: UniformListScrollHandle::new(),
+            pinned_list_scroll: UniformListScrollHandle::new(),
             wheel: WheelGlide::default(),
             h_scroll: ScrollHandle::new(),
             in_flight: None,
@@ -412,6 +487,40 @@ impl TableView {
         &self.object
     }
 
+    /// Returns this view's [`CellInspector`] entity for routing into `RightDock`.
+    pub fn inspector(&self) -> &Entity<CellInspector> {
+        &self.inspector
+    }
+
+    /// Returns `true` when this tab is showing its Data grid (and thus provides an inspector).
+    pub fn is_data_mode(&self) -> bool {
+        self.mode == Mode::Data && !self.inspector_only
+    }
+
+    /// Returns whether `Shell`'s `RightDock` is currently open on `Inspector` for this view.
+    pub fn is_inspector_open(&self) -> bool {
+        self.inspector_open
+    }
+
+    /// Updates the dock-synced open indicator for the toolbar `Inspector` button.
+    pub fn set_inspector_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.inspector_open != open {
+            self.inspector_open = open;
+            cx.notify();
+        }
+    }
+
+    /// Pushes a fresh [`InspectorSnapshot`] into [`CellInspector`] when `inspector_dirty` is set.
+    pub fn sync_inspector_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.inspector_dirty {
+            return;
+        }
+        self.inspector_dirty = false;
+        let snapshot = self.build_inspector_snapshot();
+        self.inspector
+            .update(cx, |insp, cx| insp.set_snapshot(snapshot, window, cx));
+    }
+
     /// Switches the view to Structure mode (used by `Open Structure` in the worktree tree).
     pub fn set_mode_structure(&mut self, cx: &mut Context<Self>) {
         self.set_mode(Mode::Structure, cx);
@@ -422,10 +531,15 @@ impl TableView {
     pub fn rename_object(&mut self, new_object: String, cx: &mut Context<Self>) {
         self.object = new_object.clone();
         let prefs_key = table_prefs_key(&self.key.connection_id, &self.key.database, &new_object);
+        self.prefs_key = prefs_key.clone();
+        self.col_prefs = self.table_prefs.get(&prefs_key).columns;
         self.filter_bar
             .update(cx, |fb, cx| fb.set_object(new_object, prefs_key, cx));
         self.clear_staged_data_state();
         self.page_error = None;
+        self.offset = 0;
+        self.page_input_dirty = true;
+        self.h_scroll.set_offset(point(px(0.), px(0.)));
         self.filter_bar
             .update(cx, |fb, cx| fb.set_page_error(None, cx));
         self.structure = None;
@@ -446,6 +560,7 @@ impl TableView {
         }
         self.clear_staged_data_state();
         self.offset = 0;
+        self.page_input_dirty = true;
         self.load_page(cx);
     }
 
@@ -608,6 +723,7 @@ impl TableView {
                 editor.update(cx, |e, cx| e.reload_schema(object, cx));
             }
             view.sync_filter_bar_columns(cx);
+            view.sync_columns_popover(cx);
             view.inspector_dirty = true;
         });
 
@@ -763,7 +879,7 @@ impl TableView {
         };
         let request = PageRequest {
             object: self.object.clone(),
-            limit: PAGE_SIZE,
+            limit: self.page_size.as_usize(),
             offset: self.offset,
             sort: self.sort.clone(),
             filter: self.filter.clone(),
@@ -796,10 +912,14 @@ impl TableView {
                     view.editing = None;
                     view.edit_error = None;
                     view.edit_hint = None;
+                    view.page_input_dirty = true;
                     view.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    view.pinned_list_scroll
+                        .scroll_to_item(0, ScrollStrategy::Top);
                     view.filter_bar
                         .update(cx, |fb, cx| fb.set_page_error(None, cx));
                     view.sync_filter_bar_columns(cx);
+                    view.sync_columns_popover(cx);
                     view.inspector_dirty = true;
                 }
                 Err(err) => {
@@ -814,8 +934,11 @@ impl TableView {
     }
 
     fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
-        self.mode = mode;
-        cx.notify();
+        if self.mode != mode {
+            self.mode = mode;
+            cx.emit(RequestInspectorToggle::SyncDock);
+            cx.notify();
+        }
     }
 
     fn toggle_sort(&mut self, column: &str, add: bool, cx: &mut Context<Self>) {
@@ -824,7 +947,34 @@ impl TableView {
         }
         self.sort = next_sort(&self.sort, column, add);
         self.offset = 0;
+        self.page_input_dirty = true;
         self.load_page(cx);
+    }
+
+    fn set_single_sort(&mut self, column: &str, direction: SortDirection, cx: &mut Context<Self>) {
+        if self.committing {
+            return;
+        }
+        self.sort = vec![SortSpec {
+            column: column.to_string(),
+            direction,
+        }];
+        self.offset = 0;
+        self.page_input_dirty = true;
+        self.load_page(cx);
+    }
+
+    fn clear_column_sort(&mut self, column: &str, cx: &mut Context<Self>) {
+        if self.committing {
+            return;
+        }
+        let before = self.sort.len();
+        self.sort.retain(|s| s.column != column);
+        if self.sort.len() != before {
+            self.offset = 0;
+            self.page_input_dirty = true;
+            self.load_page(cx);
+        }
     }
 
     fn go_to_offset(&mut self, offset: u64, cx: &mut Context<Self>) {
@@ -832,7 +982,370 @@ impl TableView {
             return;
         }
         self.offset = offset;
+        self.page_input_dirty = true;
         self.load_page(cx);
+    }
+
+    fn current_page_number(&self) -> u64 {
+        let size = self.page_size.as_usize().max(1) as u64;
+        (self.offset / size) + 1
+    }
+
+    fn set_page_size(&mut self, size: PageSize, cx: &mut Context<Self>) {
+        if self.committing || self.page_size == size {
+            return;
+        }
+        self.page_size = size;
+        self.offset = 0;
+        self.page_input_dirty = true;
+        self.load_page(cx);
+    }
+
+    fn commit_page_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current_page = self.current_page_number();
+        let raw = self.page_input.read(cx).value().to_string();
+        let total = self.page.as_ref().and_then(|p| p.result.total_count);
+        let max_pages = total_pages(total, self.page_size.as_usize());
+        let parsed = raw.trim().parse::<u64>().ok().filter(|&n| n >= 1);
+        let target_page = match parsed {
+            Some(n) => match max_pages {
+                Some(max) => n.clamp(1, max),
+                None => n,
+            },
+            None => {
+                self.page_input
+                    .update(cx, |s, cx| s.set_value(current_page.to_string(), window, cx));
+                self.grid_focus.focus(window, cx);
+                return;
+            }
+        };
+        self.page_input_dirty = false;
+        self.page_input
+            .update(cx, |s, cx| s.set_value(target_page.to_string(), window, cx));
+        let next_offset = (target_page - 1) * (self.page_size.as_usize() as u64);
+        if next_offset != self.offset {
+            self.go_to_offset(next_offset, cx);
+        }
+        self.grid_focus.focus(window, cx);
+    }
+
+    fn save_col_prefs(&self) {
+        let layout = self.col_prefs.clone();
+        self.table_prefs.update(&self.prefs_key, |prefs| {
+            prefs.columns = layout;
+        });
+    }
+
+    fn current_gutter_px(&self) -> f32 {
+        let draft_count = self.staged.inserts.len();
+        let loaded_count = self.page.as_ref().map_or(0, |p| p.result.rows.len());
+        row_number_column_width(self.offset + 1, draft_count + loaded_count, draft_count)
+    }
+
+    fn effective_grid_viewport_px(&self, window: &Window) -> f32 {
+        let measured = f32::from(self.grid_viewport_width.get());
+        if measured > 0.0 {
+            measured
+        } else {
+            (f32::from(window.viewport_size().width) - 260.0).max(320.0)
+        }
+    }
+
+    fn effective_toolbar_px(&self, window: &Window) -> f32 {
+        let measured = f32::from(self.toolbar_width.get());
+        if measured > 0.0 {
+            measured
+        } else {
+            (f32::from(window.viewport_size().width) - 260.0).max(320.0)
+        }
+    }
+
+    fn resolve_page_columns(&self, page: &Page, viewport_px: f32) -> ResolvedColumns {
+        let sampled: Vec<f32> = page.widths.iter().map(|w| f32::from(*w)).collect();
+        resolve_columns(
+            &page.result.columns,
+            &sampled,
+            &self.col_prefs,
+            viewport_px,
+            self.current_gutter_px(),
+        )
+    }
+
+    fn resolve_current_columns_fallback(&self) -> Option<ResolvedColumns> {
+        let page = self.page.as_ref()?;
+        let measured = f32::from(self.grid_viewport_width.get());
+        let viewport_px = if measured > 0.0 { measured } else { 960.0 };
+        Some(self.resolve_page_columns(page, viewport_px))
+    }
+
+    fn visible_reading_order(&self) -> Vec<usize> {
+        let Some(resolved) = self.resolve_current_columns_fallback() else {
+            return Vec::new();
+        };
+        resolved
+            .pinned_indices
+            .into_iter()
+            .chain(resolved.scroll_indices)
+            .collect()
+    }
+
+    fn effective_scroll_viewport_px(&self, resolved: &ResolvedColumns, window: &Window) -> f32 {
+        let bounds_w = f32::from(self.h_scroll.bounds().size.width);
+        if bounds_w > 0.0 {
+            return bounds_w;
+        }
+        (self.effective_grid_viewport_px(window)
+            - self.current_gutter_px()
+            - resolved.pinned_total_px)
+            .max(1.0)
+    }
+
+    fn sync_columns_popover(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = &self.page else {
+            self.columns_popover
+                .update(cx, |pop, cx| pop.set_columns(Vec::new(), cx));
+            return;
+        };
+        let enriched = self.enriched_columns();
+        let resolved = self
+            .resolve_current_columns_fallback()
+            .unwrap_or_else(|| self.resolve_page_columns(page, 960.0));
+        let items: Vec<ColumnPopoverItem> =
+            column_popover_items(&enriched, &self.col_prefs, &resolved);
+        self.columns_popover
+            .update(cx, |pop, cx| pop.set_columns(items, cx));
+    }
+
+    fn toggle_column_visible(&mut self, col_name: &str, cx: &mut Context<Self>) {
+        let Some(resolved) = self.resolve_current_columns_fallback() else {
+            return;
+        };
+        let visible_count = resolved.pinned_indices.len() + resolved.scroll_indices.len();
+        if let Some(pos) = self.col_prefs.hidden.iter().position(|n| n == col_name) {
+            self.col_prefs.hidden.remove(pos);
+        } else if visible_count > 1 {
+            self.col_prefs.hidden.push(col_name.to_string());
+        } else {
+            return;
+        }
+        self.save_col_prefs();
+        self.refresh_find(cx);
+        self.sync_columns_popover(cx);
+        cx.notify();
+    }
+
+    fn toggle_column_pin(&mut self, col_name: &str, cx: &mut Context<Self>) {
+        if let Some(pos) = self.col_prefs.pinned.iter().position(|n| n == col_name) {
+            self.col_prefs.pinned.remove(pos);
+        } else {
+            self.col_prefs.hidden.retain(|n| n != col_name);
+            self.col_prefs.pinned.push(col_name.to_string());
+        }
+        self.save_col_prefs();
+        self.refresh_find(cx);
+        self.sync_columns_popover(cx);
+        cx.notify();
+    }
+
+    fn hide_column(&mut self, col_name: &str, cx: &mut Context<Self>) {
+        let Some(resolved) = self.resolve_current_columns_fallback() else {
+            return;
+        };
+        let visible_count = resolved.pinned_indices.len() + resolved.scroll_indices.len();
+        if visible_count <= 1 || self.col_prefs.hidden.iter().any(|n| n == col_name) {
+            return;
+        }
+        self.col_prefs.hidden.push(col_name.to_string());
+        self.save_col_prefs();
+        self.refresh_find(cx);
+        self.sync_columns_popover(cx);
+        cx.notify();
+    }
+
+    fn reset_column_width(&mut self, col_name: &str, cx: &mut Context<Self>) {
+        if self.col_prefs.widths.remove(col_name).is_some() {
+            self.save_col_prefs();
+            cx.notify();
+        }
+    }
+
+    fn reveal_and_unhide_column(
+        &mut self,
+        col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(page) = &self.page else {
+            return;
+        };
+        if col >= page.result.columns.len() {
+            return;
+        }
+        let sampled: Vec<f32> = page.widths.iter().map(|w| f32::from(*w)).collect();
+        let viewport_px = self.effective_grid_viewport_px(window);
+        let gutter_px = self.current_gutter_px();
+        let scrolled = -f32::from(self.h_scroll.offset().x);
+        let approx_scroll_vp = {
+            let bounds_w = f32::from(self.h_scroll.bounds().size.width);
+            if bounds_w > 0.0 {
+                bounds_w
+            } else {
+                (viewport_px - gutter_px).max(1.0)
+            }
+        };
+        let (changed, resolved, _) = unhide_and_reveal_column(
+            &page.result.columns,
+            &sampled,
+            &mut self.col_prefs,
+            col,
+            viewport_px,
+            gutter_px,
+            scrolled,
+            approx_scroll_vp,
+        );
+        if changed {
+            self.save_col_prefs();
+            self.refresh_find(cx);
+            self.sync_columns_popover(cx);
+        }
+        let scroll_vp = self.effective_scroll_viewport_px(&resolved, window);
+        let offset = self.h_scroll.offset();
+        let cur_scrolled = -f32::from(offset.x);
+        if let Some(target_x) = scroll_x_to_reveal_resolved(&resolved, col, cur_scrolled, scroll_vp)
+            && target_x != cur_scrolled
+        {
+            self.h_scroll.set_offset(point(px(-target_x), offset.y));
+        }
+    }
+
+    fn jump_to_column(&mut self, col: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = &self.page else {
+            return;
+        };
+        if col >= page.result.columns.len() {
+            return;
+        }
+        let target_row = match self.selected_cell {
+            Some((r, _)) => Some(r),
+            None => self
+                .selected_draft
+                .map(GridRow::Draft)
+                .or_else(|| self.selection.rows().first().copied().map(GridRow::Loaded))
+                .or_else(|| {
+                    self.staged
+                        .inserts
+                        .first()
+                        .map(|d| GridRow::Draft(d.id))
+                        .or_else(|| (!page.result.rows.is_empty()).then_some(GridRow::Loaded(0)))
+                }),
+        };
+        self.reveal_and_unhide_column(col, window, cx);
+        if let Some(row) = target_row {
+            match row {
+                GridRow::Draft(id) => self.select_draft_cell(id, col, window, cx),
+                GridRow::Loaded(r) => self.select_loaded_cell(r, col, window, cx),
+            }
+        }
+        self.columns_popover_open = false;
+        self.grid_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn handle_columns_popover_event(
+        &mut self,
+        event: &ColumnsPopoverEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            ColumnsPopoverEvent::ToggleVisible(name) => self.toggle_column_visible(name, cx),
+            ColumnsPopoverEvent::TogglePin(name) => self.toggle_column_pin(name, cx),
+            ColumnsPopoverEvent::ShowAll => {
+                if !self.col_prefs.hidden.is_empty() {
+                    self.col_prefs.hidden.clear();
+                    self.save_col_prefs();
+                    self.refresh_find(cx);
+                    self.sync_columns_popover(cx);
+                    cx.notify();
+                }
+            }
+            ColumnsPopoverEvent::PinPrimaryKeys => {
+                let pk_names: Vec<String> = self
+                    .enriched_columns()
+                    .into_iter()
+                    .filter(|c| c.is_primary_key)
+                    .map(|c| c.name)
+                    .collect();
+                if pk_names.is_empty() {
+                    return;
+                }
+                let mut next_pinned = pk_names.clone();
+                for existing in &self.col_prefs.pinned {
+                    if !next_pinned.iter().any(|p| p == existing) {
+                        next_pinned.push(existing.clone());
+                    }
+                }
+                self.col_prefs.pinned = next_pinned;
+                self.col_prefs
+                    .hidden
+                    .retain(|h| !pk_names.iter().any(|p| p == h));
+                self.save_col_prefs();
+                self.refresh_find(cx);
+                self.sync_columns_popover(cx);
+                cx.notify();
+            }
+            ColumnsPopoverEvent::HideAllNullOnPage => {
+                let Some(page) = &self.page else {
+                    return;
+                };
+                if page.result.rows.is_empty() || page.result.columns.len() <= 1 {
+                    return;
+                }
+                let row_count = page.result.rows.len();
+                let col_count = page.result.columns.len();
+                let shown_rows: Vec<Vec<Value>> =
+                    (0..row_count).filter_map(|r| self.row_values(r)).collect();
+                let mut all_null_names = Vec::new();
+                for (c, col) in page.result.columns.iter().enumerate() {
+                    let is_all_null = shown_rows
+                        .iter()
+                        .all(|row| matches!(row.get(c), None | Some(Value::Null)));
+                    if is_all_null {
+                        all_null_names.push(col.name.clone());
+                    }
+                }
+                if all_null_names.is_empty() {
+                    return;
+                }
+                let mut next_hidden = self.col_prefs.hidden.clone();
+                for name in all_null_names {
+                    if !next_hidden.iter().any(|h| h == &name) {
+                        next_hidden.push(name);
+                    }
+                }
+                if next_hidden.len() >= col_count
+                    && let Some(first) = page.result.columns.first()
+                {
+                    next_hidden.retain(|h| h != &first.name);
+                }
+                self.col_prefs.hidden = next_hidden;
+                self.save_col_prefs();
+                self.refresh_find(cx);
+                self.sync_columns_popover(cx);
+                cx.notify();
+            }
+            ColumnsPopoverEvent::ResetLayout => {
+                self.col_prefs = ColumnLayoutPrefs::default();
+                self.save_col_prefs();
+                self.h_scroll.set_offset(point(px(0.), px(0.)));
+                self.refresh_find(cx);
+                self.sync_columns_popover(cx);
+                cx.notify();
+            }
+            ColumnsPopoverEvent::JumpToColumn(col) => {
+                self.jump_to_column(*col, window, cx);
+            }
+        }
     }
 
     fn row_identity_mode(&self) -> Option<RowIdentityMode> {
@@ -977,13 +1490,10 @@ impl TableView {
     }
 
     fn sync_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.inspector_dirty = false;
-        if !self.detail_open {
-            return;
+        self.inspector_dirty = true;
+        if self.inspector_open {
+            self.sync_inspector_if_needed(window, cx);
         }
-        let snapshot = self.build_inspector_snapshot();
-        self.inspector
-            .update(cx, |insp, cx| insp.set_snapshot(snapshot, window, cx));
     }
 
     fn build_inspector_snapshot(&self) -> Option<InspectorSnapshot> {
@@ -1115,8 +1625,15 @@ impl TableView {
                     }
                 };
 
+                let is_read_only = self.access == AccessMode::ReadOnly
+                    || schema.as_ref().is_some_and(|s| s.kind.contains("view"));
+                let target = if is_read_only {
+                    InspectorTarget::ReadOnly(r)
+                } else {
+                    InspectorTarget::Loaded(r)
+                };
                 Some(InspectorSnapshot {
-                    target: InspectorTarget::Loaded(r),
+                    target,
                     row_label,
                     active_col,
                     engine: self.engine,
@@ -1202,11 +1719,16 @@ impl TableView {
         };
         let drafts: Vec<u64> = self.staged.inserts.iter().map(|d| d.id).collect();
         let total = drafts.len() + page.result.rows.len();
-        let col_count = page.widths.len();
-        if total == 0 || col_count == 0 {
+        let resolved = self.resolve_page_columns(page, self.effective_grid_viewport_px(window));
+        let visible_order: Vec<usize> = resolved
+            .pinned_indices
+            .iter()
+            .chain(resolved.scroll_indices.iter())
+            .copied()
+            .collect();
+        if total == 0 || visible_order.is_empty() {
             return;
         }
-        let widths: Vec<f32> = page.widths.iter().map(|w| f32::from(*w)).collect();
         let display = match row {
             GridRow::Draft(id) => match drafts.iter().position(|&d| d == id) {
                 Some(i) => i,
@@ -1215,24 +1737,37 @@ impl TableView {
             GridRow::Loaded(r) => drafts.len() + r,
         };
         let display = display.saturating_add_signed(rows).min(total - 1);
-        let col = col.saturating_add_signed(cols).min(col_count - 1);
+        let col_pos = visible_order.iter().position(|&c| c == col).unwrap_or(0);
+        let next_pos = col_pos
+            .saturating_add_signed(cols)
+            .min(visible_order.len() - 1);
+        let col = visible_order[next_pos];
         match drafts.get(display) {
             Some(&id) => self.select_draft_cell(id, col, window, cx),
             None => self.select_loaded_cell(display - drafts.len(), col, window, cx),
         }
-        self.reveal_cell(display, col, &widths);
+        self.reveal_cell_resolved(display, col, &resolved, window);
     }
 
     /// Scrolls so the cell at display row `display` (drafts first) and `col` is in view.
-    fn reveal_cell(&mut self, display: usize, col: usize, widths: &[f32]) {
+    fn reveal_cell_resolved(
+        &mut self,
+        display: usize,
+        col: usize,
+        resolved: &ResolvedColumns,
+        window: &Window,
+    ) {
         self.wheel.cancel();
         self.list_scroll
             .scroll_to_item(display, ScrollStrategy::Nearest);
+        self.pinned_list_scroll
+            .scroll_to_item(display, ScrollStrategy::Nearest);
         let offset = self.h_scroll.offset();
-        let viewport = f32::from(self.h_scroll.bounds().size.width);
+        let viewport = self.effective_scroll_viewport_px(resolved, window);
         let scrolled = -f32::from(offset.x);
-        let target = scroll_x_to_reveal(widths, col, scrolled, viewport);
-        if target != scrolled {
+        if let Some(target) = scroll_x_to_reveal_resolved(resolved, col, scrolled, viewport)
+            && target != scrolled
+        {
             self.h_scroll.set_offset(point(px(-target), offset.y));
         }
     }
@@ -1318,6 +1853,7 @@ impl TableView {
                 query,
                 replace,
                 matches: Vec::new(),
+                match_set: HashSet::new(),
                 current: 0,
                 status: None,
                 _subscriptions: subscriptions,
@@ -1335,18 +1871,60 @@ impl TableView {
         cx.notify();
     }
 
-    /// Recomputes the matches over the loaded rows as currently shown (staged edits applied).
+    /// Recomputes the matches over visible columns of the loaded rows (staged edits applied).
     fn refresh_find(&mut self, cx: &App) {
         let Some(find) = &self.find else {
             return;
         };
         let needle = find.query.read(cx).value().to_string();
-        let shown = self.page.as_ref().map_or(0, |p| p.result.rows.len());
-        let rows: Vec<Vec<Value>> = (0..shown).filter_map(|r| self.row_values(r)).collect();
+        let visible_order = self.visible_reading_order();
+        let matches = match &self.page {
+            Some(page) if !visible_order.is_empty() && !needle.is_empty() => {
+                let pk_cols: Vec<usize> = self
+                    .row_identity_mode()
+                    .map(|mode| {
+                        key_columns(&mode)
+                            .iter()
+                            .filter_map(|name| {
+                                page.result.columns.iter().position(|c| c.name == *name)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let key_matches_columns = !pk_cols.is_empty()
+                    && pk_cols.len()
+                        == self
+                            .row_identity_mode()
+                            .map_or(0, |m| key_columns(&m).len());
+                if key_matches_columns || self.staged.edits.is_empty() {
+                    find_cells_visible(
+                        &page.result,
+                        &self.staged.edits,
+                        &pk_cols,
+                        &visible_order,
+                        &needle,
+                    )
+                } else {
+                    let rows: Vec<Vec<Value>> = (0..page.result.rows.len())
+                        .filter_map(|r| self.row_values(r))
+                        .collect();
+                    let shown_result = QueryResult {
+                        columns: page.result.columns.clone(),
+                        rows,
+                        ..Default::default()
+                    };
+                    let empty_staged = CellEdits::default();
+                    find_cells_visible(&shown_result, &empty_staged, &[], &visible_order, &needle)
+                }
+            }
+            _ => Vec::new(),
+        };
+        let match_set: HashSet<(usize, usize)> = matches.iter().copied().collect();
         let Some(find) = &mut self.find else {
             return;
         };
-        find.matches = find_cells(&rows, &needle);
+        find.matches = matches;
+        find.match_set = match_set;
         if find.current >= find.matches.len() {
             find.current = 0;
         }
@@ -1373,8 +1951,9 @@ impl TableView {
         if let Some(&(r, c)) = find.matches.get(find.current) {
             self.select_loaded_cell(r, c, window, cx);
             if let Some(page) = &self.page {
-                let widths: Vec<f32> = page.widths.iter().map(|w| f32::from(*w)).collect();
-                self.reveal_cell(self.staged.inserts.len() + r, c, &widths);
+                let resolved =
+                    self.resolve_page_columns(page, self.effective_grid_viewport_px(window));
+                self.reveal_cell_resolved(self.staged.inserts.len() + r, c, &resolved, window);
             }
             query.update(cx, |input, cx| input.focus(window, cx));
         }
@@ -1440,7 +2019,9 @@ impl TableView {
             self.clear_peeks();
             self.inspector_dirty = true;
         }
+        let target_idx = self.find.as_ref().map_or(0, |f| f.current);
         self.refresh_find(cx);
+        let visible_order = self.visible_reading_order();
         let Some(find) = &mut self.find else {
             return;
         };
@@ -1452,10 +2033,26 @@ impl TableView {
             }
         }
         find.status = Some(status);
-        // A single Replace moves on to the next match after the cell it changed.
+        // A single Replace moves on to the next match after the cell it changed in reading order.
         if let (false, Some(&last)) = (all, targets.first()) {
             if !find.matches.is_empty() {
-                find.current = find.matches.partition_point(|m| *m <= last) % find.matches.len();
+                let order_of = |cell: (usize, usize)| -> (usize, usize) {
+                    let col_pos = visible_order
+                        .iter()
+                        .position(|&c| c == cell.1)
+                        .unwrap_or(cell.1);
+                    (cell.0, col_pos)
+                };
+                let last_ord = order_of(last);
+                find.current = find
+                    .matches
+                    .iter()
+                    .position(|&m| order_of(m) > last_ord)
+                    .unwrap_or(if find.matches.contains(&last) {
+                        (target_idx + 1) % find.matches.len()
+                    } else {
+                        0
+                    });
             }
             self.reveal_find_match(window, cx);
         }
@@ -1540,25 +2137,51 @@ impl TableView {
         )
     }
 
-    fn open_inspector(
-        &mut self,
-        tab: InspectorTab,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn ensure_cell_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_cell.is_none()
             && let Some(page) = &self.page
             && !page.result.columns.is_empty()
         {
+            let first_col = self.visible_reading_order().into_iter().next().unwrap_or(0);
             if let Some(first_draft) = self.staged.inserts.first() {
-                self.select_draft_cell(first_draft.id, 0, window, cx);
+                self.select_draft_cell(first_draft.id, first_col, window, cx);
             } else if !page.result.rows.is_empty() {
-                self.select_loaded_cell(0, 0, window, cx);
+                self.select_loaded_cell(0, first_col, window, cx);
             }
         }
-        self.detail_open = true;
-        self.inspector.update(cx, |insp, cx| insp.set_tab(tab, window, cx));
-        self.sync_inspector(window, cx);
+    }
+
+    fn open_inspector(
+        &mut self,
+        tab: InspectorTab,
+        focus_inspector: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_cell_selected(window, cx);
+        self.inspector
+            .update(cx, |insp, cx| insp.set_tab(tab, window, cx));
+        self.inspector_dirty = true;
+        self.sync_inspector_if_needed(window, cx);
+        if focus_inspector {
+            self.inspector
+                .update(cx, |insp, cx| insp.focus(window, cx));
+        }
+        cx.emit(RequestInspectorToggle::Open);
+        cx.notify();
+    }
+
+    fn toggle_inspector_from_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_inline_picker(window, cx);
+        if self.inspector_open {
+            self.clear_peeks();
+            self.grid_focus.focus(window, cx);
+        } else {
+            self.ensure_cell_selected(window, cx);
+            self.inspector_dirty = true;
+            self.sync_inspector_if_needed(window, cx);
+        }
+        cx.emit(RequestInspectorToggle::Toggle);
         cx.notify();
     }
 
@@ -1567,14 +2190,7 @@ impl TableView {
             cx.propagate();
             return;
         }
-        if self.detail_open {
-            self.detail_open = false;
-            self.clear_peeks();
-            self.grid_focus.focus(window, cx);
-            cx.notify();
-        } else {
-            self.open_inspector(InspectorTab::Cell, window, cx);
-        }
+        self.toggle_inspector_from_ui(window, cx);
     }
 
     fn cell_edit_block_reason(&self, row: GridRow, col: usize) -> Option<&'static str> {
@@ -1655,9 +2271,7 @@ impl TableView {
                 GridRow::Draft(id) => self.select_draft_cell(id, col, window, cx),
                 GridRow::Loaded(r) => self.select_loaded_cell(r, col, window, cx),
             }
-            self.open_inspector(InspectorTab::Cell, window, cx);
-            self.inspector
-                .update(cx, |insp, cx| insp.focus(window, cx));
+            self.open_inspector(InspectorTab::Cell, true, window, cx);
             return;
         }
         if let Some(reason) = self.cell_edit_block_reason(row, col) {
@@ -1759,7 +2373,7 @@ impl TableView {
             .read(cx)
             .target()
             .map(|t| match t {
-                InspectorTarget::Loaded(r) => GridRow::Loaded(r),
+                InspectorTarget::Loaded(r) | InspectorTarget::ReadOnly(r) => GridRow::Loaded(r),
                 InspectorTarget::Draft(id) => GridRow::Draft(id),
             })
             .or_else(|| self.selected_cell.map(|(row, _)| row));
@@ -1805,9 +2419,9 @@ impl TableView {
                 }
             }
             CellInspectorEvent::Close => {
-                self.detail_open = false;
                 self.clear_peeks();
                 self.grid_focus.focus(window, cx);
+                cx.emit(RequestInspectorToggle::Close);
                 cx.notify();
             }
             CellInspectorEvent::SwitchTab(_) => {
@@ -1815,21 +2429,13 @@ impl TableView {
             }
             CellInspectorEvent::FocusColumn(col) => {
                 if let Some(row) = target {
+                    self.reveal_and_unhide_column(*col, window, cx);
                     match row {
                         GridRow::Draft(id) => self.select_draft_cell(id, *col, window, cx),
                         GridRow::Loaded(r) => self.select_loaded_cell(r, *col, window, cx),
                     }
-                    if let Some(page) = &self.page {
-                        let widths: Vec<f32> =
-                            page.widths.iter().map(|w| f32::from(*w)).collect();
-                        let offset = self.h_scroll.offset();
-                        let viewport = f32::from(self.h_scroll.bounds().size.width);
-                        let scrolled = -f32::from(offset.x);
-                        let x_target = scroll_x_to_reveal(&widths, *col, scrolled, viewport);
-                        if x_target != scrolled {
-                            self.h_scroll.set_offset(point(px(-x_target), offset.y));
-                        }
-                    }
+                    self.inspector
+                        .update(cx, |insp, cx| insp.focus(window, cx));
                 }
             }
             CellInspectorEvent::DuplicateRow => {
@@ -1863,6 +2469,9 @@ impl TableView {
             CellInspectorEvent::PeekFk { slot, target } => {
                 self.toggle_peek(*slot, target.clone(), cx);
                 self.sync_inspector(window, cx);
+            }
+            CellInspectorEvent::CommitStaged => {
+                self.handle_commit_staged(window, cx);
             }
         }
     }
@@ -1968,11 +2577,11 @@ impl TableView {
         let id = self.staged.add_empty_draft();
         self.record_undo(before);
         self.commit_status = None;
-        self.detail_open = true;
-        self.inspector
-            .update(cx, |insp, cx| insp.set_tab(InspectorTab::Row, window, cx));
         self.select_draft_cell(id, 0, window, cx);
+        self.open_inspector(InspectorTab::Row, false, window, cx);
         self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.pinned_list_scroll
+            .scroll_to_item(0, ScrollStrategy::Top);
     }
 
     fn duplicate_loaded_row(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1991,11 +2600,11 @@ impl TableView {
                 .add_duplicate_draft(self.engine, schema, &page.result.columns, &shown_row);
         self.record_undo(before);
         self.commit_status = None;
-        self.detail_open = true;
-        self.inspector
-            .update(cx, |insp, cx| insp.set_tab(InspectorTab::Row, window, cx));
         self.select_draft_cell(id, 0, window, cx);
+        self.open_inspector(InspectorTab::Row, false, window, cx);
         self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.pinned_list_scroll
+            .scroll_to_item(0, ScrollStrategy::Top);
     }
 
     fn remove_draft(&mut self, draft_id: u64, cx: &mut Context<Self>) {
@@ -2421,14 +3030,18 @@ impl TableView {
             self.grid_focus.focus(window, cx);
         } else if self.inline_picker.is_some() {
             self.close_inline_picker(window, cx);
+        } else if self.columns_popover_open {
+            self.columns_popover_open = false;
+            self.grid_focus.focus(window, cx);
+            cx.notify();
         } else if self.filter_bar.update(cx, |fb, cx| fb.close_popovers(cx)) {
             self.grid_focus.focus(window, cx);
         } else if self.find.is_some() {
             self.close_find(window, cx);
-        } else if self.detail_open {
-            self.detail_open = false;
+        } else if self.inspector_open {
             self.clear_peeks();
             self.grid_focus.focus(window, cx);
+            cx.emit(RequestInspectorToggle::Close);
             cx.notify();
         }
     }
@@ -2593,8 +3206,9 @@ impl TableView {
         }
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
+    fn render_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
+        let density = current_ui_prefs(cx).grid_density;
         let toggle = |id: &'static str, label: &'static str, mode: Mode| {
             Button::new(id)
                 .label(label)
@@ -2605,31 +3219,71 @@ impl TableView {
         };
         let add_disabled =
             self.insert_blocked().is_some() || self.committing || self.page.is_none();
-        let success = p.success;
-        let add_row_btn = div()
-            .id("table-add-row")
-            .flex()
+        let add_tip = self
+            .insert_blocked()
+            .unwrap_or("Insert a new draft row");
+        let add_row_btn = outline_button("table-add-row", "+ Row", None)
             .flex_none()
-            .items_center()
-            .gap_1()
-            .h(px(24.))
-            .px_2()
-            .rounded(px(6.))
-            .border_1()
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .bg(with_alpha(success, 0.12))
-            .border_color(with_alpha(success, 0.32))
-            .text_color(rgb(success))
-            .when(add_disabled, |d| d.opacity(0.4))
-            .when(!add_disabled, |d| {
-                d.cursor_pointer()
-                    .hover(move |s| s.bg(with_alpha(success, 0.22)))
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.add_empty_row(window, cx)
-                    }))
+            .disabled(add_disabled)
+            .tooltip(add_tip)
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.add_empty_row(window, cx)
+            }));
+
+        let resolved_cols = self
+            .page
+            .as_ref()
+            .map(|page| self.resolve_page_columns(page, self.effective_grid_viewport_px(window)));
+        let total_cols = self.page.as_ref().map_or(0, |page| page.result.columns.len());
+        let hidden_cols = resolved_cols.as_ref().map_or(0, |r| r.hidden_count);
+        let pinned_cols = resolved_cols.as_ref().map_or(0, |r| r.pinned_indices.len());
+        let shown_cols = total_cols.saturating_sub(hidden_cols);
+        let cols_customized = hidden_cols > 0 || pinned_cols > 0;
+        let cols_label = if hidden_cols > 0 {
+            format!("Columns {shown_cols}/{total_cols}")
+        } else {
+            "Columns".to_string()
+        };
+        let weak_cols = cx.entity().downgrade();
+        let cols_btn = outline_button("table-columns-btn", cols_label, Some(IconName::Columns3))
+            .flex_none()
+            .disabled(total_cols == 0)
+            .tooltip("Show, hide, pin, or jump to columns")
+            .when(cols_customized, |b| {
+                b.border_color(rgb(p.accent))
+                    .bg(with_alpha(p.accent, 0.12))
+                    .text_color(rgb(p.accent))
+            });
+        let columns_popover = Popover::new("table-columns-popover")
+            .anchor(Anchor::TopLeft)
+            .open(self.columns_popover_open)
+            .on_open_change(move |is_open, window, cx| {
+                weak_cols
+                    .update(cx, |this, cx| {
+                        if *is_open {
+                            this.sync_columns_popover(cx);
+                            this.columns_popover
+                                .update(cx, |pop, cx| pop.clear_search(window, cx));
+                            this.columns_popover_open = true;
+                            cx.on_next_frame(window, |this, window, cx| {
+                                if this.columns_popover_open {
+                                    this.columns_popover
+                                        .update(cx, |pop, cx| pop.focus_handle(cx).focus(window, cx));
+                                }
+                            });
+                            cx.notify();
+                        } else if this.columns_popover_open {
+                            this.columns_popover_open = false;
+                            cx.notify();
+                        }
+                    })
+                    .ok();
             })
-            .child("+ Row");
+            .trigger(cols_btn)
+            .p_2p5()
+            .when(self.columns_popover_open, |pop| {
+                pop.child(self.columns_popover.clone())
+            });
 
         let copy_draft = self.selected_draft;
         let copy_rows = if copy_draft.is_none() {
@@ -2644,17 +3298,47 @@ impl TableView {
             .or(Some(0))
             .and_then(|c| self.page.as_ref()?.result.columns.get(c))
             .map(|c| c.name.clone());
+        let can_import = self.can_import();
+        let import_tip = self.import_tooltip();
+        let can_export = self.can_export();
+        let can_rewind = self.can_rewind();
+        let rewind_tip = self.rewind_tooltip();
+        let rewind_label = if self.rewind_count > 0 {
+            format!("Rewind ({})", self.rewind_count)
+        } else {
+            "Rewind".to_string()
+        };
+
+        let toolbar_px = self.effective_toolbar_px(window);
+        let left_reserved = if self.inspector_only { 180.0 } else { 320.0 };
+        let available_right = (toolbar_px - left_reserved - 28.0).max(0.0);
+        let right_spec = [
+            (72.0, false),  // 0: Export
+            (74.0, false),  // 1: Copy
+            (74.0, false),  // 2: Import
+            (92.0, false),  // 3: Rewind
+            (28.0, true),   // 4: Refresh (pinned)
+            (28.0, true),   // 5: Find (pinned)
+            (28.0, true),   // 6: Inspector (pinned)
+            (118.0, true),  // 7: access_pill (pinned)
+        ];
+        let (inline_indices, overflow_indices) =
+            partition_toolbar_actions(available_right, &right_spec, 6.0, 28.0);
+        let is_inline = |idx: usize| inline_indices.contains(&idx);
+
         let weak_copy = cx.entity().downgrade();
+        let copy_rows_inline = copy_rows.clone();
+        let in_col_inline = in_col.clone();
         let copy_menu = ghost_button("table-copy-menu", "Copy", Some(IconName::Copy))
             .flex_none()
             .disabled(!has_copy_target)
             .tooltip("Copy selected row(s)")
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
-                full_copy_menu_entries(in_col.as_deref())
+                full_copy_menu_entries(in_col_inline.as_deref())
                     .into_iter()
                     .fold(menu, |menu, (label, fmt)| {
                         let w = weak_copy.clone();
-                        let rows = copy_rows.clone();
+                        let rows = copy_rows_inline.clone();
                         menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
                             w.update(cx, |this, cx| {
                                 if let Some(draft_id) = copy_draft {
@@ -2668,57 +3352,153 @@ impl TableView {
                     })
             });
 
+        let weak_more = cx.entity().downgrade();
+        let copy_rows_more = copy_rows;
+        let in_col_more = in_col;
+        let overflow_copy = overflow_indices.contains(&1);
+        let overflow_import = overflow_indices.contains(&2);
+        let overflow_export = overflow_indices.contains(&0);
+        let overflow_rewind = overflow_indices.contains(&3);
+        let rewind_label_more = rewind_label.clone();
+        let has_overflow_actions =
+            overflow_copy || overflow_import || overflow_export || overflow_rewind;
+
+        let more_menu = icon_button("table-more-actions", IconName::Ellipsis, "More actions")
+            .flex_none()
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, window, cx| {
+                if overflow_copy {
+                    if has_copy_target {
+                        let w_sub = weak_more.clone();
+                        let rows_sub = copy_rows_more.clone();
+                        let col_sub = in_col_more.clone();
+                        menu = menu.submenu("Copy Selected", window, cx, move |sub, _, _| {
+                            full_copy_menu_entries(col_sub.as_deref())
+                                .into_iter()
+                                .fold(sub, |sub, (label, fmt)| {
+                                    let w = w_sub.clone();
+                                    let rows = rows_sub.clone();
+                                    sub.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                                        w.update(cx, |this, cx| {
+                                            if let Some(draft_id) = copy_draft {
+                                                this.copy_draft_row(draft_id, fmt, focused_col, cx);
+                                            } else if !rows.is_empty() {
+                                                this.copy_loaded_rows(&rows, fmt, focused_col, cx);
+                                            }
+                                        })
+                                        .ok();
+                                    }))
+                                })
+                        });
+                    } else {
+                        menu = menu.item(
+                            PopupMenuItem::new("Copy Selected")
+                                .icon(IconName::Copy)
+                                .disabled(true),
+                        );
+                    }
+                }
+                if overflow_import {
+                    let w = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Import…")
+                            .icon(IconName::Upload)
+                            .disabled(!can_import)
+                            .on_click(move |_, _, cx| {
+                                w.update(cx, |this, cx| {
+                                    cx.emit(OpenImportData(this.object.clone()));
+                                })
+                                .ok();
+                            }),
+                    );
+                }
+                if overflow_export {
+                    let w = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Export…")
+                            .icon(IconName::Download)
+                            .disabled(!can_export)
+                            .on_click(move |_, window, cx| {
+                                w.update(cx, |this, cx| this.open_export(window, cx)).ok();
+                            }),
+                    );
+                }
+                if overflow_rewind {
+                    let w = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(rewind_label_more.clone())
+                            .icon(IconName::Clock)
+                            .disabled(!can_rewind)
+                            .on_click(move |_, _, cx| {
+                                w.update(cx, |this, cx| {
+                                    cx.emit(OpenDataRewind(this.object.clone()));
+                                })
+                                .ok();
+                            }),
+                    );
+                }
+                if has_overflow_actions {
+                    menu = menu.separator();
+                }
+                let w_density = weak_more.clone();
+                menu.item(
+                    PopupMenuItem::new("Compact Rows")
+                        .checked(density == GridDensity::Compact)
+                        .on_click(move |_, _, cx| {
+                            w_density
+                                .update(cx, |_, cx| cx.emit(RequestCompactDensity))
+                                .ok();
+                        }),
+                )
+            });
+
         let inspector_toggle = icon_button(
             "table-toggle-inspector",
             IconName::PanelRight,
             "Toggle Inspector (Space)",
         )
         .flex_none()
-        .selected(self.detail_open)
+        .selected(self.inspector_open)
         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-            this.close_inline_picker(window, cx);
-            if this.detail_open {
-                this.detail_open = false;
-                this.clear_peeks();
-                this.grid_focus.focus(window, cx);
-                cx.notify();
-            } else {
-                this.open_inspector(InspectorTab::Cell, window, cx);
-            }
+            this.toggle_inspector_from_ui(window, cx);
         }));
 
-        div()
+        let toolbar_bounds = self.toolbar_width.clone();
+        let toolbar_probe = canvas(
+            move |b, _, _| toolbar_bounds.set(b.size.width),
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+
+        let has_inline_foldable = (0..=3).any(is_inline);
+
+        view_toolbar_frame(p)
+            .relative()
             .w_full()
             .min_w_0()
             .overflow_hidden()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_1()
-            .bg(rgb(p.tabbar))
-            .border_b_1()
-            .border_color(rgb(p.border))
-            .text_sm()
+            .child(toolbar_probe)
             .when(!self.inspector_only, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_0p5()
-                        .p(px(2.))
-                        .rounded(px(6.))
-                        .bg(rgb(p.bg))
-                        .border_1()
-                        .border_color(rgb(p.border))
-                        .child(toggle("mode-data", "Data", Mode::Data))
-                        .child(toggle("mode-structure", "Structure", Mode::Structure)),
-                )
+                d.child(segmented_switch(
+                    p,
+                    [
+                        toggle("mode-data", "Data", Mode::Data),
+                        toggle("mode-structure", "Structure", Mode::Structure),
+                    ],
+                ))
             })
             .when(self.inspector_only, |d| {
-                d.child(div().flex_none().truncate().child(self.object.clone()))
+                d.child(
+                    div()
+                        .flex_none()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(self.object.clone()),
+                )
+            })
+            .when(self.mode == Mode::Data, |d| {
+                d.child(add_row_btn).child(columns_popover)
             })
             .child(
                 div()
@@ -2763,105 +3543,310 @@ impl TableView {
                     }),
             )
             .when(self.mode == Mode::Data, |d| {
-                d.child(add_row_btn)
-                    .child(v_sep(p))
-                    .child(
-                        ghost_button("table-refresh", "Refresh", Some(IconName::RefreshCw))
-                            .flex_none()
-                            .disabled(self.committing)
-                            .on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| this.load_page(cx)),
-                            ),
-                    )
-                    .child(copy_menu)
-                    .child({
-                        let label = if self.rewind_count > 0 {
-                            format!("Rewind ({})", self.rewind_count)
-                        } else {
-                            "Rewind".to_string()
-                        };
-                        ghost_button("table-rewind", label, Some(IconName::Clock))
-                            .flex_none()
-                            .disabled(!self.can_rewind())
-                            .tooltip(self.rewind_tooltip())
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                cx.emit(OpenDataRewind(this.object.clone()));
-                            }))
-                    })
-                    .child(
-                        ghost_button("table-import", "Import", Some(IconName::Upload))
-                            .flex_none()
-                            .disabled(!self.can_import())
-                            .tooltip(self.import_tooltip())
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                cx.emit(OpenImportData(this.object.clone()));
-                            })),
-                    )
-                    .child(
+                d.when(is_inline(0), |d| {
+                    d.child(
                         ghost_button("table-export", "Export", Some(IconName::Download))
                             .flex_none()
-                            .disabled(!self.can_export())
+                            .disabled(!can_export)
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.open_export(window, cx)
                             })),
                     )
-                    .child(v_sep(p))
-                    .child(
-                        icon_button("table-find", IconName::Search, FIND_TOOLTIP)
+                })
+                .when(is_inline(1), |d| d.child(copy_menu))
+                .when(is_inline(2), |d| {
+                    d.child(
+                        ghost_button("table-import", "Import", Some(IconName::Upload))
                             .flex_none()
-                            .selected(self.find.is_some())
-                            .disabled(self.page.is_none())
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                if this.find.is_some() {
-                                    this.close_find(window, cx)
-                                } else {
-                                    this.open_find(window, cx)
-                                }
+                            .disabled(!can_import)
+                            .tooltip(import_tip)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                cx.emit(OpenImportData(this.object.clone()));
                             })),
                     )
-                    .child(inspector_toggle)
-                    .child(v_sep(p))
+                })
+                .when(is_inline(3), |d| {
+                    d.child(
+                        ghost_button("table-rewind", rewind_label, Some(IconName::Clock))
+                            .flex_none()
+                            .disabled(!can_rewind)
+                            .tooltip(rewind_tip)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                cx.emit(OpenDataRewind(this.object.clone()));
+                            })),
+                    )
+                })
+                .when(has_inline_foldable, |d| d.child(v_sep(p)))
+                .child(
+                    icon_button("table-refresh", IconName::RefreshCw, "Refresh")
+                        .flex_none()
+                        .disabled(self.committing)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.load_page(cx))),
+                )
+                .child(
+                    icon_button("table-find", IconName::Search, FIND_TOOLTIP)
+                        .flex_none()
+                        .selected(self.find.is_some())
+                        .disabled(self.page.is_none())
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            if this.find.is_some() {
+                                this.close_find(window, cx)
+                            } else {
+                                this.open_find(window, cx)
+                            }
+                        })),
+                )
+                .child(inspector_toggle)
+                .child(more_menu)
+                .child(v_sep(p))
             })
             .child(access_pill(self.access, cx))
+    }
+
+    fn build_header_menu(
+        view: &Entity<Self>,
+        col_idx: usize,
+        mut menu: PopupMenu,
+        _window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let this = view.read(cx);
+        let Some(page) = &this.page else {
+            return menu;
+        };
+        let Some(col) = page.result.columns.get(col_idx) else {
+            return menu;
+        };
+        let col_name = col.name.clone();
+        let committing = this.committing;
+        let is_sorted = this.sort.iter().any(|s| s.column == col_name);
+        let is_pinned = this.col_prefs.pinned.iter().any(|p| p == &col_name);
+        let has_custom_width = this.col_prefs.widths.contains_key(&col_name);
+        let visible_count = this
+            .resolve_current_columns_fallback()
+            .map_or(page.result.columns.len(), |r| {
+                r.pinned_indices.len() + r.scroll_indices.len()
+            });
+        let weak = view.downgrade();
+
+        let w_asc = weak.clone();
+        let n_asc = col_name.clone();
+        menu = menu.item(
+            PopupMenuItem::new("Sort Ascending")
+                .icon(IconName::ArrowUp)
+                .disabled(committing)
+                .on_click(move |_, _, cx| {
+                    w_asc
+                        .update(cx, |this, cx| {
+                            this.set_single_sort(&n_asc, SortDirection::Asc, cx)
+                        })
+                        .ok();
+                }),
+        );
+        let w_desc = weak.clone();
+        let n_desc = col_name.clone();
+        menu = menu.item(
+            PopupMenuItem::new("Sort Descending")
+                .icon(IconName::ArrowDown)
+                .disabled(committing)
+                .on_click(move |_, _, cx| {
+                    w_desc
+                        .update(cx, |this, cx| {
+                            this.set_single_sort(&n_desc, SortDirection::Desc, cx)
+                        })
+                        .ok();
+                }),
+        );
+        let w_clear = weak.clone();
+        let n_clear = col_name.clone();
+        menu = menu.item(
+            PopupMenuItem::new("Clear Sort")
+                .disabled(!is_sorted || committing)
+                .on_click(move |_, _, cx| {
+                    w_clear
+                        .update(cx, |this, cx| this.clear_column_sort(&n_clear, cx))
+                        .ok();
+                }),
+        );
+        menu = menu.separator();
+
+        let w_pin = weak.clone();
+        let n_pin = col_name.clone();
+        menu = menu.item(
+            PopupMenuItem::new(if is_pinned { "Unpin" } else { "Pin Left" })
+                .icon(if is_pinned {
+                    IconName::PinOff
+                } else {
+                    IconName::Pin
+                })
+                .on_click(move |_, _, cx| {
+                    w_pin
+                        .update(cx, |this, cx| this.toggle_column_pin(&n_pin, cx))
+                        .ok();
+                }),
+        );
+        let w_hide = weak.clone();
+        let n_hide = col_name.clone();
+        menu = menu.item(
+            PopupMenuItem::new("Hide Column")
+                .disabled(visible_count <= 1)
+                .on_click(move |_, _, cx| {
+                    w_hide
+                        .update(cx, |this, cx| this.hide_column(&n_hide, cx))
+                        .ok();
+                }),
+        );
+        let w_reset_w = weak.clone();
+        let n_reset_w = col_name.clone();
+        menu = menu.item(
+            PopupMenuItem::new("Reset Column Width")
+                .disabled(!has_custom_width)
+                .on_click(move |_, _, cx| {
+                    w_reset_w
+                        .update(cx, |this, cx| this.reset_column_width(&n_reset_w, cx))
+                        .ok();
+                }),
+        );
+        menu = menu.separator();
+
+        let w_filter = weak.clone();
+        let n_filter = col_name.clone();
+        menu = menu.item(
+            PopupMenuItem::new("Filter by Column…")
+                .icon(IconName::Funnel)
+                .on_click(move |_, window, cx| {
+                    w_filter
+                        .update(cx, |this, cx| {
+                            this.filter_bar.update(cx, |fb, cx| {
+                                fb.open_filter_for_column(n_filter.clone(), window, cx);
+                            });
+                        })
+                        .ok();
+                }),
+        );
+        let w_copy = weak;
+        let n_copy = col_name;
+        menu.item(
+            PopupMenuItem::new("Copy Column Name")
+                .icon(IconName::Copy)
+                .on_click(move |_, _, cx| {
+                    w_copy
+                        .update(cx, |this, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(n_copy.clone()));
+                            this.commit_status = Some(CommitStatus::Done("Copied".into()));
+                            cx.notify();
+                        })
+                        .ok();
+                }),
+        )
     }
 
     fn render_grid(
         &self,
         page: &Page,
         enriched_cols: &[ColumnInfo],
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = palette(cx);
-        let header = data_grid::header_row(
+        let density = current_ui_prefs(cx).grid_density;
+        let viewport_px = self.effective_grid_viewport_px(window);
+        let resolved = Rc::new(self.resolve_page_columns(page, viewport_px));
+
+        let col_names: Rc<Vec<String>> = Rc::new(
+            page.result
+                .columns
+                .iter()
+                .map(|c| c.name.clone())
+                .collect(),
+        );
+        let weak_resize = cx.entity().downgrade();
+        let col_names_resize = col_names.clone();
+        let on_resize: data_grid::HeaderResizeFn =
+            Rc::new(move |col_idx, width_px, finished, _, cx| {
+                let Some(col_name) = col_names_resize.get(col_idx).cloned() else {
+                    return;
+                };
+                weak_resize
+                    .update(cx, |this, cx| {
+                        this.col_prefs.widths.insert(col_name, width_px);
+                        if finished {
+                            this.save_col_prefs();
+                            this.sync_columns_popover(cx);
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+            });
+        let weak_fit = cx.entity().downgrade();
+        let on_auto_fit: data_grid::HeaderAutoFitFn = Rc::new(move |col_idx, _, cx| {
+            let Some(col_name) = col_names.get(col_idx).cloned() else {
+                return;
+            };
+            weak_fit
+                .update(cx, |this, cx| {
+                    if let Some(page) = &this.page {
+                        let w = auto_fit_column_width(&page.result, col_idx);
+                        this.col_prefs.widths.insert(col_name, w);
+                        this.save_col_prefs();
+                        this.sync_columns_popover(cx);
+                        cx.notify();
+                    }
+                })
+                .ok();
+        });
+        let weak_header_menu = cx.entity().downgrade();
+        let on_header_menu: data_grid::HeaderMenuFn = Rc::new(move |col_idx, menu, window, cx| {
+            let Some(view) = weak_header_menu.upgrade() else {
+                return menu;
+            };
+            Self::build_header_menu(&view, col_idx, menu, window, cx)
+        });
+        let callbacks = HeaderResizeCallbacks {
+            on_resize,
+            on_auto_fit,
+            on_header_menu: Some(on_header_menu),
+        };
+
+        let make_header_cell = |c: usize| {
+            let column = enriched_cols.get(c).unwrap_or(&page.result.columns[c]);
+            let name = column.name.clone();
+            let ranked = self.sort.len() > 1;
+            let arrow = self
+                .sort
+                .iter()
+                .position(|s| s.column == column.name)
+                .map(|i| {
+                    let icon = match self.sort[i].direction {
+                        SortDirection::Asc => IconName::ArrowUp,
+                        SortDirection::Desc => IconName::ArrowDown,
+                    };
+                    (icon, ranked.then_some(i + 1))
+                });
+            data_grid::header_cell_interactive(
+                p,
+                density,
+                c,
+                px(resolved.effective_widths[c]),
+                column,
+                arrow,
+                &callbacks,
+            )
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                this.toggle_sort(&name, e.modifiers().shift, cx)
+            }))
+        };
+
+        let scroll_header = data_grid::header_row_with_density(
             p,
-            enriched_cols.iter().enumerate().map(|(c, column)| {
-                let name = column.name.clone();
-                let pk = column.is_primary_key;
-                let ranked = self.sort.len() > 1;
-                let arrow = self
-                    .sort
-                    .iter()
-                    .position(|s| s.column == column.name)
-                    .map(|i| {
-                        let icon = match self.sort[i].direction {
-                            SortDirection::Asc => IconName::ArrowUp,
-                            SortDirection::Desc => IconName::ArrowDown,
-                        };
-                        (icon, ranked.then_some(i + 1))
-                    });
-                data_grid::header_cell(p, c, page.widths[c], column, pk, arrow)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(p.hover)))
-                    .on_click(
-                        cx.listener(move |this, e: &ClickEvent, _, cx| {
-                            this.toggle_sort(&name, e.modifiers().shift, cx)
-                        }),
-                    )
-            }),
+            density,
+            resolved.scroll_indices.iter().copied().map(&make_header_cell),
         );
         let draft_count = self.staged.inserts.len();
         let total_rows = draft_count + page.result.rows.len();
-        // `render_rows` fills these during prepaint; the gutter reads them at paint.
+        // `render_rows_for_zone` fills these during prepaint for the scrollable zone; the gutter
+        // reads them at paint.
         let row_tones = self.visible_tones.clone();
         let view = cx.entity().downgrade();
         let gutter = data_grid::RowNumberGutter {
@@ -2882,13 +3867,35 @@ impl TableView {
                 .ok();
             })),
         };
-        let rows = uniform_list(
+        let resolved_scroll = resolved.clone();
+        let scroll_rows = uniform_list(
             "grid-rows",
             total_rows,
-            cx.processor(|this, range: Range<usize>, window, cx| {
-                this.render_rows(range, window, cx)
+            cx.processor(move |this, range: Range<usize>, window, cx| {
+                this.render_rows_for_zone(range, false, &resolved_scroll, density, window, cx)
             }),
         );
+        let pinned = (!resolved.pinned_indices.is_empty()).then(|| {
+            let pinned_header = data_grid::header_row_with_density(
+                p,
+                density,
+                resolved.pinned_indices.iter().copied().map(&make_header_cell),
+            );
+            let resolved_pinned = resolved.clone();
+            let pinned_rows = uniform_list(
+                "grid-pinned-rows",
+                total_rows,
+                cx.processor(move |this, range: Range<usize>, window, cx| {
+                    this.render_rows_for_zone(range, true, &resolved_pinned, density, window, cx)
+                }),
+            );
+            PinnedGridZone {
+                header: pinned_header,
+                rows: pinned_rows,
+                list_scroll: &self.pinned_list_scroll,
+                width: px(resolved.pinned_total_px),
+            }
+        });
         let menu_view = cx.entity().downgrade();
         let body_menu: data_grid::BodyMenu = Rc::new(move |menu, window, cx| {
             let Some(view) = menu_view.upgrade() else {
@@ -2907,16 +3914,27 @@ impl TableView {
                 None => Self::dismiss_empty_menu(&view, menu, window, cx),
             }
         });
-        data_grid::frame(
+        let grid_bounds = self.grid_viewport_width.clone();
+        let grid_probe = canvas(
+            move |b, _, _| grid_bounds.set(b.size.width),
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        let frame = data_grid::frame_resolved(
             cx,
-            header,
-            rows,
-            &page.widths,
-            &self.list_scroll,
-            &self.h_scroll,
-            &self.wheel,
-            gutter,
-            Some(body_menu),
+            scroll_header,
+            scroll_rows,
+            pinned,
+            GridFrameState {
+                density,
+                scroll_total_width: px(resolved.scroll_total_px),
+                list_scroll: &self.list_scroll,
+                h_scroll: &self.h_scroll,
+                wheel: &self.wheel,
+                gutter,
+                body_menu: Some(body_menu),
+            },
         )
         // Clears the cell before a cell's right-click handler sets it, so a right-click
         // outside the cells opens no menu.
@@ -2976,8 +3994,14 @@ impl TableView {
                 cx.stop_propagation();
             }
         }))
-        .when(self.loading, |d| d.opacity(0.6))
-        .into_any_element()
+        .when(self.loading, |d| d.opacity(0.6));
+
+        div()
+            .size_full()
+            .relative()
+            .child(grid_probe)
+            .child(frame)
+            .into_any_element()
     }
 
     /// Shown values of row `r` with staged edits already substituted.
@@ -3243,7 +4267,7 @@ impl TableView {
                 move |_, window, cx| {
                     w_inspect
                         .update(cx, |this, cx| {
-                            this.open_inspector(InspectorTab::Cell, window, cx)
+                            this.open_inspector(InspectorTab::Cell, false, window, cx)
                         })
                         .ok();
                 },
@@ -3252,7 +4276,7 @@ impl TableView {
                 move |_, window, cx| {
                     w_detail
                         .update(cx, |this, cx| {
-                            this.open_inspector(InspectorTab::Row, window, cx)
+                            this.open_inspector(InspectorTab::Row, false, window, cx)
                         })
                         .ok();
                 },
@@ -3367,7 +4391,7 @@ impl TableView {
             move |_, window, cx| {
                 w_inspect
                     .update(cx, |this, cx| {
-                        this.open_inspector(InspectorTab::Cell, window, cx)
+                        this.open_inspector(InspectorTab::Cell, false, window, cx)
                     })
                     .ok();
             },
@@ -3376,7 +4400,7 @@ impl TableView {
             move |_, window, cx| {
                 w_detail
                     .update(cx, |this, cx| {
-                        this.open_inspector(InspectorTab::Row, window, cx)
+                        this.open_inspector(InspectorTab::Row, false, window, cx)
                     })
                     .ok();
             },
@@ -3425,24 +4449,50 @@ impl TableView {
         )
     }
 
-    /// Builds only the rows in `range` (the visible ones): pinned draft rows at
-    /// `0..draft_count`, followed by loaded page rows at `draft_count..`.
-    /// Only the columns in view are built (see [`data_grid::columns_in_view`]).
-    fn render_rows(
+    /// Builds only the visible rows in `range` for either the pinned-left zone (`pinned_zone`)
+    /// or the horizontally scrollable zone.
+    fn render_rows_for_zone(
         &mut self,
         range: Range<usize>,
+        pinned_zone: bool,
+        resolved: &ResolvedColumns,
+        density: GridDensity,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let p = palette(cx);
         let visible_tones = self.visible_tones.clone();
-        visible_tones.borrow_mut().clear();
+        if !pinned_zone {
+            visible_tones.borrow_mut().clear();
+        }
         let enriched_cols = self.enriched_columns_rc();
         let can_delete = self.edit_blocked().is_none() && !self.committing;
         let Some(page) = &self.page else {
             return Vec::new();
         };
-        let span = data_grid::columns_in_view(&page.widths, &self.h_scroll, window);
+        let span = if pinned_zone {
+            None
+        } else {
+            let scroll_widths: Vec<Pixels> = resolved
+                .scroll_indices
+                .iter()
+                .map(|&c| px(resolved.effective_widths[c]))
+                .collect();
+            Some(data_grid::columns_in_view(
+                &scroll_widths,
+                &self.h_scroll,
+                window,
+            ))
+        };
+        let visible_cols: &[usize] = match &span {
+            None => &resolved.pinned_indices,
+            Some(span) => &resolved.scroll_indices[span.range.clone()],
+        };
+        let first_visual_col = resolved
+            .pinned_indices
+            .first()
+            .or_else(|| resolved.scroll_indices.first())
+            .copied();
         let columns = &page.result.columns;
         let draft_count = self.staged.inserts.len();
         let schema = match &self.schema {
@@ -3455,12 +4505,8 @@ impl TableView {
             .filter_map(|display_index| {
                 if display_index < draft_count {
                     let draft_id = self.staged.inserts[display_index].id;
-                    let in_view = columns
-                        .iter()
-                        .enumerate()
-                        .skip(span.range.start)
-                        .take(span.range.len());
-                    let cells = in_view.map(|(c, raw_col)| {
+                    let cells = visible_cols.iter().copied().map(|c| {
+                        let raw_col = &columns[c];
                         let column = enriched_cols.get(c).unwrap_or(raw_col);
                         let cell_id = display_index * columns.len() + c;
                         let val_opt = self.staged.draft_value(draft_id, &column.name).cloned();
@@ -3469,14 +4515,17 @@ impl TableView {
                         let grid_row = GridRow::Draft(draft_id);
                         let is_selected_cell = self.selected_cell == Some((grid_row, c));
                         let trigger_info = self.cell_trigger_info(grid_row, c, kind);
-                        let cell = data_grid::body_cell(
+                        let cell = data_grid::body_cell_with_density(
                             p,
                             cell_id,
-                            page.widths[c],
+                            px(resolved.effective_widths[c]),
                             layout_val,
-                            false,
-                            is_selected_cell,
-                            None,
+                            BodyCellOptions {
+                                staged: false,
+                                selected_cell: is_selected_cell,
+                                highlight_bg: None,
+                                density,
+                            },
                         )
                         .when(is_selected_cell && trigger_info.is_some(), |d| d.pr(px(22.)))
                         .on_click(cx.listener(
@@ -3504,7 +4553,7 @@ impl TableView {
                                 Some(v) => data_grid::rich_cell_value(p, kind, v, false),
                                 None => data_grid::default_cell_value(p),
                             };
-                            let cell = if c == 0 {
+                            let cell = if Some(c) == first_visual_col {
                                 cell.gap_1()
                                     .child(
                                         div()
@@ -3548,12 +4597,21 @@ impl TableView {
                             .into_any_element();
                         self.wrap_inline_picker(cell_el, cell_id, grid_row, c, &weak_self)
                     });
-                    visible_tones
-                        .borrow_mut()
-                        .insert(display_index, data_grid::RowTone::Draft);
-                    let row =
-                        data_grid::body_row_with_tone(p, display_index, data_grid::RowTone::Draft);
-                    return Some(data_grid::spanned_row(row, &span, cells).into_any_element());
+                    if !pinned_zone {
+                        visible_tones
+                            .borrow_mut()
+                            .insert(display_index, data_grid::RowTone::Draft);
+                    }
+                    let row = data_grid::body_row_with_density(
+                        p,
+                        display_index,
+                        data_grid::RowTone::Draft,
+                        density,
+                    );
+                    return Some(match &span {
+                        None => row.children(cells).into_any_element(),
+                        Some(span) => data_grid::spanned_row(row, span, cells).into_any_element(),
+                    });
                 }
 
                 let r = display_index - draft_count;
@@ -3571,23 +4629,21 @@ impl TableView {
                 } else {
                     data_grid::RowTone::Normal
                 };
-                // The gutter shows a staged delete only while rows can be edited.
-                let gutter_tone = if is_deleted && !can_delete {
-                    if selected {
-                        data_grid::RowTone::Selected
+                if !pinned_zone {
+                    // The gutter shows a staged delete only while rows can be edited.
+                    let gutter_tone = if is_deleted && !can_delete {
+                        if selected {
+                            data_grid::RowTone::Selected
+                        } else {
+                            data_grid::RowTone::Normal
+                        }
                     } else {
-                        data_grid::RowTone::Normal
-                    }
-                } else {
-                    tone
-                };
-                visible_tones.borrow_mut().insert(display_index, gutter_tone);
-                let in_view = columns
-                    .iter()
-                    .enumerate()
-                    .skip(span.range.start)
-                    .take(span.range.len());
-                let cells = in_view.map(|(c, raw_col)| {
+                        tone
+                    };
+                    visible_tones.borrow_mut().insert(display_index, gutter_tone);
+                }
+                let cells = visible_cols.iter().copied().map(|c| {
+                    let raw_col = &columns[c];
                     let column = enriched_cols.get(c).unwrap_or(raw_col);
                     let staged = (!is_deleted)
                         .then(|| {
@@ -3627,7 +4683,7 @@ impl TableView {
                     let found = self
                         .find
                         .as_ref()
-                        .is_some_and(|f| f.matches.binary_search(&(r, c)).is_ok());
+                        .is_some_and(|f| f.match_set.contains(&(r, c)));
                     let highlight_bg = match found {
                         true => Some(highlight_tint(p, HighlightColor::Amber)),
                         false => (!is_deleted)
@@ -3644,14 +4700,17 @@ impl TableView {
                         (true, false) | (false, true) => Some(px(22.)),
                         (false, false) => None,
                     };
-                    let cell = data_grid::body_cell(
+                    let cell = data_grid::body_cell_with_density(
                         p,
                         cell_id,
-                        page.widths[c],
+                        px(resolved.effective_widths[c]),
                         value,
-                        staged.is_some(),
-                        is_selected_cell,
-                        highlight_bg,
+                        BodyCellOptions {
+                            staged: staged.is_some(),
+                            selected_cell: is_selected_cell,
+                            highlight_bg,
+                            density,
+                        },
                     )
                     .when_some(right_pad, |d, pr| d.pr(pr))
                     .on_click(cx.listener(
@@ -3750,8 +4809,11 @@ impl TableView {
                         self.wrap_inline_picker(cell_el, cell_id, grid_row, c, &weak_self)
                     }
                 });
-                let row = data_grid::body_row_with_tone(p, r, tone);
-                Some(data_grid::spanned_row(row, &span, cells).into_any_element())
+                let row = data_grid::body_row_with_density(p, r, tone, density);
+                Some(match &span {
+                    None => row.children(cells).into_any_element(),
+                    Some(span) => data_grid::spanned_row(row, span, cells).into_any_element(),
+                })
             })
             .collect()
     }
@@ -4086,25 +5148,58 @@ impl TableView {
         )
     }
 
-    /// `rows X–Y of N · ms` with the paging arrows, the outcome of the last commit, and
-    /// `N staged edits` with Preview SQL / Discard / Commit; the SQL preview opens above it.
+    /// `rows X–Y of N · C cols · ms`, page-size dropdown (`100 / 500 / 1,000`), direct page jump,
+    /// the outcome of the last commit, and `N staged edits` with Preview SQL / Discard / Commit.
     fn render_bottom_bar(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let n = self.staged.len();
         let shown = self.page.as_ref().map_or(0, |p| p.result.rows.len());
         let total = self.page.as_ref().and_then(|p| p.result.total_count);
+        let page_size_n = self.page_size.as_usize();
         let has_prev = self.offset > 0;
-        let has_next = self.page.is_some() && has_next_page(self.offset, shown, total);
+        let has_next = self.page.is_some()
+            && match total {
+                Some(total) => self.offset + (shown as u64) < total,
+                None => shown >= page_size_n,
+            };
         let offset = self.offset;
+        let pages_total = total_pages(total, page_size_n);
         let label = match &self.page {
             _ if self.loading => "Loading…".to_string(),
-            Some(page) => format!(
-                "{} · {} ms",
-                page_label(offset, shown, total),
-                page.result.execution_time_ms
-            ),
+            Some(page) => {
+                let cols = page.result.columns.len();
+                let col_word = if cols == 1 { "col" } else { "cols" };
+                format!(
+                    "{} · {cols} {col_word} · {} ms",
+                    page_label(offset, shown, total),
+                    page.result.execution_time_ms
+                )
+            }
             None => String::new(),
         };
+        let weak_page_size = cx.entity().downgrade();
+        let cur_page_size = self.page_size;
+        let page_size_btn = ghost_button(
+            "table-page-size",
+            format!("{} / page", page_size_label(cur_page_size)),
+            Some(IconName::ChevronDown),
+        )
+        .xsmall()
+        .flex_none()
+        .disabled(self.loading || self.committing)
+        .tooltip("Rows per page")
+        .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+            PageSize::ALL.into_iter().fold(menu, |menu, ps| {
+                let w = weak_page_size.clone();
+                menu.item(
+                    PopupMenuItem::new(format!("{} rows", page_size_label(ps)))
+                        .checked(ps == cur_page_size)
+                        .on_click(move |_, _, cx| {
+                            w.update(cx, |this, cx| this.set_page_size(ps, cx)).ok();
+                        }),
+                )
+            })
+        });
         let preview = (self.show_preview && n > 0).then(|| {
             div()
                 .id("staged-preview")
@@ -4125,34 +5220,59 @@ impl TableView {
         });
         // In a narrow split the staged-edit controls wrap to a second row, kept on the right,
         // instead of pushing Commit out of the pane.
-        let bar = div()
-            .flex()
+        let bar = status_footer_frame(p)
             .flex_wrap()
-            .justify_end()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_1()
-            .border_t_1()
-            .border_color(rgb(p.border))
-            .text_size(px(11.))
-            .text_color(rgb(p.muted))
+            .py_0p5()
             .child(div().flex_none().whitespace_nowrap().child(label))
+            .child(page_size_btn)
             .child(
-                icon_button("page-prev", IconName::ChevronLeft, "Previous page")
+                div()
                     .flex_none()
-                    .disabled(!has_prev || self.loading || self.committing)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.go_to_offset(offset.saturating_sub(PAGE_SIZE as u64), cx)
-                    })),
-            )
-            .child(
-                icon_button("page-next", IconName::ChevronRight, "Next page")
-                    .flex_none()
-                    .disabled(!has_next || self.loading || self.committing)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.go_to_offset(offset + shown as u64, cx)
-                    })),
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        icon_button("page-prev", IconName::ChevronLeft, "Previous page")
+                            .xsmall()
+                            .flex_none()
+                            .disabled(!has_prev || self.loading || self.committing)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.go_to_offset(offset.saturating_sub(page_size_n as u64), cx)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .w(px(46.))
+                            .font_family(mono_font(cx))
+                            .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                                this.page_input_dirty = true;
+                                this.grid_focus.focus(window, cx);
+                                cx.notify();
+                            }))
+                            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+                                this.page_input_dirty = true;
+                                this.grid_focus.focus(window, cx);
+                                cx.notify();
+                            }))
+                            .child(Input::new(&self.page_input).xsmall()),
+                    )
+                    .when_some(pages_total, |d, total_p| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .child(format!("/ {total_p}")),
+                        )
+                    })
+                    .child(
+                        icon_button("page-next", IconName::ChevronRight, "Next page")
+                            .xsmall()
+                            .flex_none()
+                            .disabled(!has_next || self.loading || self.committing)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.go_to_offset(offset + shown as u64, cx)
+                            })),
+                    ),
             )
             .child(div().flex().flex_1().min_w_0().justify_end().when_some(
                 self.commit_status.clone(),
@@ -4224,12 +5344,10 @@ impl TableView {
             .child(bar)
     }
 
-    /// `inspector_synced`: this render pushed a snapshot into the inspector. Its notify only
-    /// takes effect next frame, so the inspector renders uncached this time.
     fn render_data(
         &self,
         enriched_cols: &[ColumnInfo],
-        inspector_synced: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let p = palette(cx);
@@ -4237,35 +5355,14 @@ impl TableView {
             Some(page) if page.result.columns.is_empty() => {
                 empty_state(p, "No columns").into_any_element()
             }
-            Some(page) => {
-                let grid_area = div()
-                    .size_full()
-                    .relative()
-                    .child(self.render_grid(page, enriched_cols, cx))
-                    .when(self.selection.len() >= 2, |d| {
-                        d.child(self.render_floating_selection_bar(page, cx))
-                    });
-                let split = h_resizable("table-grid-split")
-                    .child(resizable_panel().child(grid_area))
-                    .child(
-                        resizable_panel()
-                            .size(px(380.))
-                            .size_range(px(300.)..px(600.))
-                            .fixed()
-                            .visible(self.detail_open)
-                            .children(self.detail_open.then(|| {
-                                let inspector = self.inspector.clone();
-                                if inspector_synced {
-                                    inspector.into_any_element()
-                                } else {
-                                    inspector
-                                        .cached(StyleRefinement::default().size_full())
-                                        .into_any_element()
-                                }
-                            })),
-                    );
-                div().size_full().child(split).into_any_element()
-            }
+            Some(page) => div()
+                .size_full()
+                .relative()
+                .child(self.render_grid(page, enriched_cols, window, cx))
+                .when(self.selection.len() >= 2, |d| {
+                    d.child(self.render_floating_selection_bar(page, cx))
+                })
+                .into_any_element(),
             None if self.loading => empty_state(p, "Loading rows…").into_any_element(),
             None => div().into_any_element(),
         };
@@ -4394,15 +5491,20 @@ impl Render for TableView {
             self.inline_picker_scroll = None;
             self.grid_focus.focus(window, cx);
         }
-        let inspector_synced = self.detail_open && self.inspector_dirty;
-        if inspector_synced {
-            self.sync_inspector(window, cx);
+        if self.page_input_dirty {
+            self.page_input_dirty = false;
+            let page_str = self.current_page_number().to_string();
+            self.page_input
+                .update(cx, |s, cx| s.set_value(page_str, window, cx));
+        }
+        if self.inspector_open && self.inspector_dirty {
+            self.sync_inspector_if_needed(window, cx);
         }
         let p = palette(cx);
         let body = match self.mode {
             Mode::Data => {
                 let enriched_cols = self.enriched_columns_rc();
-                self.render_data(&enriched_cols, inspector_synced, cx)
+                self.render_data(&enriched_cols, window, cx)
                     .into_any_element()
             }
             // A running export's strip and its toast stay in reach here too.
@@ -4433,12 +5535,20 @@ impl Render for TableView {
             .flex()
             .flex_col()
             .bg(rgb(p.panel))
-            .child(self.render_toolbar(cx))
+            .child(self.render_toolbar(window, cx))
             .child(div().flex_1().min_h_0().min_w_0().child(body))
             .children(self.export.render_dialog())
             .when(self.confirm_delete_commit, |d| {
                 d.child(self.render_delete_commit_dialog(cx))
             })
+    }
+}
+
+fn page_size_label(size: PageSize) -> &'static str {
+    match size {
+        PageSize::P100 => "100",
+        PageSize::P500 => "500",
+        PageSize::P1000 => "1,000",
     }
 }
 

@@ -1,5 +1,5 @@
-//! Compact 36px filter pill bar, visual filter builder, saved filters, and conditional
-//! row/cell highlight rules for the Data Grid (`TableView`).
+//! Compact 32px SubStrip filter pill bar, visual filter builder, saved filters, and
+//! conditional row/cell highlight rules for the Data Grid (`TableView`).
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -23,12 +23,12 @@ use manta_app::table_prefs::{SavedFilter, SavedFilterBody, TablePrefsHandle};
 use manta_app::ui::components::{ghost_button, icon_button, primary_button};
 use manta_app::ui::shortcuts::CloseOverlay;
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::{Palette, highlight_swatch_rgb};
+use manta_app::ui::tokens::{Palette, SUB_STRIP_HEIGHT, highlight_swatch_rgb};
 use manta_core::connection::{AccessMode, EngineKind};
 use manta_core::driver::{ColumnInfo, Value};
 use uuid::Uuid;
 
-const STRIP_HEIGHT: f32 = 36.;
+const STRIP_HEIGHT: f32 = SUB_STRIP_HEIGHT;
 const BUILDER_POPOVER_WIDTH: f32 = 600.;
 const SAVED_POPOVER_WIDTH: f32 = 340.;
 const HIGHLIGHTS_POPOVER_WIDTH: f32 = 520.;
@@ -95,7 +95,7 @@ struct RuleInputs {
     _subs: Vec<Subscription>,
 }
 
-/// Compact 36px toolbar strip hosting visual filter chips, the Filter Builder popover,
+/// Compact 32px SubStrip toolbar hosting visual filter chips, the Filter Builder popover,
 /// one-way Raw SQL mode, per-table Saved Filters, and conditional Highlight rules.
 pub struct FilterBar {
     engine: EngineKind,
@@ -495,12 +495,21 @@ impl FilterBar {
     }
 
     fn add_filter_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) -> u64 {
+        self.add_filter_rule_for(self.default_column_name(), window, cx)
+    }
+
+    fn add_filter_rule_for(
+        &mut self,
+        column: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
         let id = self.alloc_filter_id();
         let rule = FilterRule {
             id,
             enabled: true,
             combinator: FilterCombinator::And,
-            column: self.default_column_name(),
+            column,
             op: FilterOp::Eq,
             value: String::new(),
             value_end: String::new(),
@@ -513,6 +522,34 @@ impl FilterBar {
         }
         cx.notify();
         id
+    }
+
+    /// Opens the Visual Filter Builder with a draft rule targeting `column`.
+    pub fn open_filter_for_column(
+        &mut self,
+        column: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mode = FilterMode::Visual;
+        self.active_popover = Some(ActivePopover::FilterBuilder);
+        self.nested_popover = None;
+        self.saving_target = None;
+        self.save_error = None;
+        self.builder_error = None;
+        if let Some(existing) = self
+            .draft_rules
+            .iter()
+            .find(|r| r.column == column && !r.op.is_unary() && r.value.is_empty())
+        {
+            let id = existing.id;
+            if let Some(inputs) = self.filter_inputs.get(&id) {
+                self.focus_input_next_frame(inputs.value.clone(), window, cx);
+            }
+            cx.notify();
+        } else {
+            self.add_filter_rule_for(column, window, cx);
+        }
     }
 
     fn open_filter_builder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2476,6 +2513,7 @@ impl Render for FilterBar {
                 div()
                     .h(px(STRIP_HEIGHT))
                     .px_3()
+                    .bg(rgb(p.sidebar2))
                     .flex()
                     .items_center()
                     .justify_between()

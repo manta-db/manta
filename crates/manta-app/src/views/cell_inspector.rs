@@ -32,11 +32,11 @@ use manta_app::rich_value::{
 };
 use manta_app::row_ops::parse_new_cell_input;
 use manta_app::ui::components::{danger_button, ghost_button, icon_button, primary_button};
-use manta_app::ui::shortcuts::{CELL_INSPECTOR, CloseOverlay};
+use manta_app::ui::shortcuts::{CELL_INSPECTOR, CloseOverlay, CommitStaged};
 use manta_app::ui::theme_runtime::{
     current_ui_prefs, mono_font, palette, save_ui_prefs, with_alpha,
 };
-use manta_app::ui::tokens::Palette;
+use manta_app::ui::tokens::{Palette, SUB_STRIP_HEIGHT};
 use manta_core::connection::{AccessMode, EngineKind};
 use manta_core::driver::{ColumnInfo, ObjectSchema, Value};
 
@@ -81,11 +81,22 @@ impl FieldState {
     }
 }
 
+/// Active field filter inside [`CellInspector`]'s `Row` tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RowFieldFilter {
+    #[default]
+    All,
+    Modified,
+    NonNull,
+}
+
 /// Row target inspected by [`CellInspector`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorTarget {
     Loaded(usize),
     Draft(u64),
+    /// Read-only loaded row index (Views, ReadOnly connections, `QueryView`, `ResultGrid`).
+    ReadOnly(usize),
 }
 
 /// Snapshot of the `Referenced by` query for the inspected row.
@@ -133,6 +144,7 @@ pub enum CellInspectorEvent {
     RemoveDraft,
     FollowFk(FkTarget),
     PeekFk { slot: usize, target: FkTarget },
+    CommitStaged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,6 +228,8 @@ pub struct CellInspector {
     cal_preserved_offset: Option<FixedOffset>,
 
     // Row tab state
+    row_filter_input: Entity<InputState>,
+    row_field_filter: RowFieldFilter,
     row_inputs: Vec<Option<Entity<InputState>>>,
     row_synced_texts: Vec<String>,
     row_input_subs: Vec<Option<Subscription>>,
@@ -254,6 +268,11 @@ impl CellInspector {
         let enum_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter values…"));
         let cal_time_input = cx.new(|cx| InputState::new(window, cx).placeholder("HH:MM:SS"));
+        let row_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Find column…")
+                .clean_on_escape()
+        });
         let today = today_for_mode(TzMode::Utc);
 
         let subscriptions = vec![
@@ -343,6 +362,14 @@ impl CellInspector {
                     _ => {}
                 },
             ),
+            cx.subscribe(
+                &row_filter_input,
+                |_, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ),
         ];
 
         Self {
@@ -384,6 +411,8 @@ impl CellInspector {
             cal_has_tz: false,
             cal_had_explicit_offset: false,
             cal_preserved_offset: None,
+            row_filter_input,
+            row_field_filter: RowFieldFilter::All,
             row_inputs: Vec::new(),
             row_synced_texts: Vec::new(),
             row_input_subs: Vec::new(),
@@ -1446,6 +1475,9 @@ impl CellInspector {
                 match snap.target {
                     InspectorTarget::Loaded(_) => snap.edit_blocked,
                     InspectorTarget::Draft(_) => snap.insert_blocked,
+                    InspectorTarget::ReadOnly(_) => {
+                        Some(snap.edit_blocked.unwrap_or("Read-only result"))
+                    }
                 }
             }
         });
@@ -3158,8 +3190,92 @@ impl CellInspector {
             .map(|(_, st, _)| st.as_value().cloned().unwrap_or(Value::Null))
             .collect();
         let cols: Vec<ColumnInfo> = snap.fields.iter().map(|(c, _, _)| c.clone()).collect();
+        let query = self.row_filter_input.read(cx).value().to_string();
+        let modified_count = snap.fields.iter().filter(|(_, _, staged)| *staged).count();
+        let visible_indices = filter_row_fields(
+            &cols,
+            |c| snap.fields.get(c).is_some_and(|(_, _, staged)| *staged),
+            |c| snap.fields.get(c).is_some_and(|(_, st, _)| st.is_null()),
+            self.row_field_filter,
+            &query,
+        );
+        let filter_active = self.row_field_filter != RowFieldFilter::All || !query.trim().is_empty();
 
-        let field_rows: Vec<AnyElement> = snap.fields.iter().enumerate().map(|(c, (col, state, staged))| {
+        let filter_pill = |id: &'static str,
+                           label: SharedString,
+                           mode: RowFieldFilter| {
+            let active = self.row_field_filter == mode;
+            div()
+                .id(id)
+                .flex_none()
+                .px_1p5()
+                .py(px(2.))
+                .rounded(px(5.))
+                .text_size(px(10.5))
+                .cursor_pointer()
+                .when(active, |d| {
+                    d.bg(rgb(p.selected))
+                        .text_color(rgb(p.text))
+                        .font_weight(FontWeight::MEDIUM)
+                })
+                .when(!active, |d| {
+                    d.text_color(rgb(p.muted))
+                        .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.text)))
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if this.row_field_filter != mode {
+                        this.row_field_filter = mode;
+                        cx.notify();
+                    }
+                }))
+                .child(label)
+        };
+
+        let modified_label: SharedString = if modified_count > 0 {
+            format!("Modified {modified_count}").into()
+        } else {
+            "Modified".into()
+        };
+
+        let filter_strip = div()
+            .flex_none()
+            .h(px(SUB_STRIP_HEIGHT))
+            .px_2p5()
+            .bg(rgb(p.sidebar2))
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(
+                div().flex_1().min_w(px(64.)).child(
+                    Input::new(&self.row_filter_input)
+                        .xsmall()
+                        .cleanable(true)
+                        .prefix(Icon::new(IconName::Search).size_3()),
+                ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_0p5()
+                    .child(filter_pill("insp-row-filter-all", "All".into(), RowFieldFilter::All))
+                    .child(filter_pill(
+                        "insp-row-filter-mod",
+                        modified_label,
+                        RowFieldFilter::Modified,
+                    ))
+                    .child(filter_pill(
+                        "insp-row-filter-nonnull",
+                        "Non-Null".into(),
+                        RowFieldFilter::NonNull,
+                    )),
+            );
+
+        let field_rows: Vec<AnyElement> = visible_indices.into_iter().map(|c| {
+            let (col, state, staged) = &snap.fields[c];
             let block_reason = cell_edit_block_reason(snap, col);
             let editable = block_reason.is_none();
             let nullable = is_column_nullable(col);
@@ -3488,18 +3604,50 @@ impl CellInspector {
         });
 
         let footer = self.render_row_footer(snap, p, cx);
+        let no_matches = field_rows.is_empty() && !snap.fields.is_empty();
 
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
+            .child(filter_strip)
             .child(
                 div()
                     .id("inspector-row-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .when(no_matches, |d| {
+                        d.child(
+                            div()
+                                .px_3()
+                                .py_6()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(p.muted))
+                                        .child("No matching columns"),
+                                )
+                                .when(filter_active, |d| {
+                                    d.child(
+                                        ghost_button("insp-row-filter-reset", "Reset filter", None)
+                                            .xsmall()
+                                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                                this.row_field_filter = RowFieldFilter::All;
+                                                this.row_filter_input.update(cx, |s, cx| {
+                                                    s.set_value("", window, cx);
+                                                });
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
+                        )
+                    })
                     .children(field_rows)
                     .when_some(referenced_by.flatten(), |d, sec| d.child(sec)),
             )
@@ -3822,8 +3970,9 @@ impl CellInspector {
         cx: &mut Context<Self>,
     ) -> Div {
         let is_draft = matches!(snap.target, InspectorTarget::Draft(_));
-        let can_duplicate = snap.insert_blocked.is_none() && !snap.committing;
-        let can_delete = snap.edit_blocked.is_none() && !snap.committing;
+        let is_read_only = matches!(snap.target, InspectorTarget::ReadOnly(_));
+        let can_duplicate = !is_read_only && snap.insert_blocked.is_none() && !snap.committing;
+        let can_delete = !is_read_only && snap.edit_blocked.is_none() && !snap.committing;
 
         let weak = cx.entity().downgrade();
         let copy_menu = DropdownButton::new("insp-row-copy-split")
@@ -3961,6 +4110,9 @@ impl Render for CellInspector {
             .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
                 this.handle_escape(window, cx);
             }))
+            .on_action(cx.listener(|_, _: &CommitStaged, _, cx| {
+                cx.emit(CellInspectorEvent::CommitStaged);
+            }))
             .child(self.render_header(p, cx))
             .child(body)
     }
@@ -3969,6 +4121,31 @@ impl Render for CellInspector {
 // -----------------------------------------------------------------------------
 // Pure Helpers
 // -----------------------------------------------------------------------------
+
+/// Pure helper returning indices of `columns` matching `query` (case-insensitive column name)
+/// and `filter` (`Modified` checks `is_modified`, `NonNull` checks `!is_null`).
+pub fn filter_row_fields(
+    columns: &[ColumnInfo],
+    is_modified: impl Fn(usize) -> bool,
+    is_null: impl Fn(usize) -> bool,
+    filter: RowFieldFilter,
+    query: &str,
+) -> Vec<usize> {
+    let needle = query.trim().to_lowercase();
+    columns
+        .iter()
+        .enumerate()
+        .filter(|(idx, col)| {
+            let mode_ok = match filter {
+                RowFieldFilter::All => true,
+                RowFieldFilter::Modified => is_modified(*idx),
+                RowFieldFilter::NonNull => !is_null(*idx),
+            };
+            mode_ok && (needle.is_empty() || col.name.to_lowercase().contains(&needle))
+        })
+        .map(|(idx, _)| idx)
+        .collect()
+}
 
 /// Returns `Some(reason)` when the cell `col` cannot be edited in `snapshot`, or `None` when
 /// editing is permitted.
@@ -3980,6 +4157,7 @@ pub fn cell_edit_block_reason(
         return Some("Committing staged changes…");
     }
     match snapshot.target {
+        InspectorTarget::ReadOnly(_) => Some(snapshot.edit_blocked.unwrap_or("Read-only result")),
         InspectorTarget::Draft(_) => {
             if let Some(reason) = snapshot.insert_blocked {
                 return Some(reason);
@@ -4177,7 +4355,7 @@ fn parse_field_text(
 ) -> Result<Value, String> {
     match target {
         InspectorTarget::Draft(_) => parse_new_cell_input(&col.data_type, raw),
-        InspectorTarget::Loaded(_) => {
+        InspectorTarget::Loaded(_) | InspectorTarget::ReadOnly(_) => {
             let reference = match current_val {
                 Some(Value::Null) | None => typed_reference_value(&col.data_type),
                 Some(other) => other.clone(),
@@ -4408,8 +4586,8 @@ mod tests {
 
     use super::{
         BinaryViewMode, FieldState, InspectorSnapshot, InspectorTarget, ReferencingSnapshot,
-        array_items_need_rebuild, can_stage_json_raw, cell_edit_block_reason,
-        is_row_inline_text_kind, json_commit_value, json_leaf_edit_text,
+        RowFieldFilter, array_items_need_rebuild, can_stage_json_raw, cell_edit_block_reason,
+        filter_row_fields, is_row_inline_text_kind, json_commit_value, json_leaf_edit_text,
         json_raw_validation_error, next_binary_view_mode, next_row_popover_col,
         should_clear_field_error_on_sync, should_sync_active_cell, should_sync_row_field,
         should_sync_scalar_input, to_gpui_image_format,
@@ -4797,5 +4975,65 @@ mod tests {
         assert_eq!(json_raw_validation_error(r#"{"ok":true}"#), None);
         assert!(can_stage_json_raw(true, r#"{"ok":true}"#, None));
         assert!(!can_stage_json_raw(false, r#"{"ok":true}"#, None));
+    }
+
+    #[test]
+    fn filter_row_fields_combines_search_and_mode() {
+        let columns = vec![
+            col("id", "int4", true, false),
+            col("customer_email", "text", false, false),
+            col("notes", "text", false, false),
+            col("total", "int4", false, false),
+        ];
+        let is_modified = |c: usize| c == 3;
+        let is_null = |c: usize| c == 2;
+
+        assert_eq!(
+            filter_row_fields(&columns, is_modified, is_null, RowFieldFilter::Modified, ""),
+            vec![3]
+        );
+        assert_eq!(
+            filter_row_fields(&columns, is_modified, is_null, RowFieldFilter::NonNull, ""),
+            vec![0, 1, 3]
+        );
+        assert_eq!(
+            filter_row_fields(&columns, is_modified, is_null, RowFieldFilter::All, "email"),
+            vec![1]
+        );
+        assert_eq!(
+            filter_row_fields(&columns, is_modified, is_null, RowFieldFilter::All, "EMAIL"),
+            vec![1]
+        );
+        assert_eq!(
+            filter_row_fields(
+                &columns,
+                is_modified,
+                is_null,
+                RowFieldFilter::NonNull,
+                "total"
+            ),
+            vec![3]
+        );
+        assert_eq!(
+            filter_row_fields(
+                &columns,
+                is_modified,
+                is_null,
+                RowFieldFilter::Modified,
+                "email"
+            ),
+            Vec::<usize>::new()
+        );
+    }
+
+    #[test]
+    fn read_only_inspector_target_blocks_edits_cleanly() {
+        let snap = base_snapshot(InspectorTarget::ReadOnly(0));
+        for (column, _, _) in &snap.fields {
+            assert_eq!(
+                cell_edit_block_reason(&snap, column),
+                Some("Read-only result")
+            );
+        }
     }
 }
