@@ -1,6 +1,8 @@
-use manta_app::explorer::{LoadError, group_objects, kind_heading, shows_schema_level};
+use manta_app::explorer::{
+    LoadError, filter_explorer_tree, group_objects, kind_heading, shows_schema_level,
+};
 use manta_core::MantaError;
-use manta_core::driver::ObjectSchema;
+use manta_core::driver::{ObjectSchema, RoutineInfo, RoutineKind};
 
 fn obj(schema: Option<&str>, name: &str, kind: &str) -> ObjectSchema {
     ObjectSchema {
@@ -108,4 +110,81 @@ fn schema_level_is_skipped_when_it_only_repeats_the_database() {
         obj(Some("audit"), "events", "table"),
     ]);
     assert!(shows_schema_level("shop", &many));
+}
+
+#[test]
+fn filter_explorer_tree_matches_across_all_object_kinds() {
+    let schemas = group_objects(&[
+        obj(Some("public"), "orders", "table"),
+        obj(Some("public"), "users", "table"),
+        obj(Some("public"), "v_order_totals", "view"),
+        obj(Some("audit"), "events", "table"),
+    ]);
+    let routines = vec![
+        RoutineInfo {
+            kind: RoutineKind::Trigger,
+            schema: Some("public".into()),
+            name: "orders_audit".into(),
+            signature: None,
+            table: Some("public.orders".into()),
+        },
+        RoutineInfo {
+            kind: RoutineKind::Function,
+            schema: Some("audit".into()),
+            name: "purge_events".into(),
+            signature: Some("days int".into()),
+            table: None,
+        },
+    ];
+    let saved_queries = vec![
+        ("q1".to_string(), "Daily Orders".to_string()),
+        ("q2".to_string(), "Active Users".to_string()),
+    ];
+    let agents = vec![
+        ("a1".to_string(), "Order analyst".to_string()),
+        ("a2".to_string(), "Schema helper".to_string()),
+    ];
+
+    // Empty/whitespace query leaves the tree unfiltered and inactive.
+    let unfiltered = filter_explorer_tree("   ", &saved_queries, &schemas, &routines, &agents);
+    assert!(!unfiltered.query_active);
+    assert_eq!(unfiltered.saved_query_ids, vec!["q1", "q2"]);
+    assert_eq!(unfiltered.schemas, schemas);
+    assert_eq!(unfiltered.routines, routines);
+    assert_eq!(unfiltered.agent_session_ids, vec!["a1", "a2"]);
+
+    // Case-insensitive match across tables, views, saved queries, routines, and agents;
+    // empty schema groups (`audit`) and non-matching items are dropped.
+    let filtered = filter_explorer_tree("order", &saved_queries, &schemas, &routines, &agents);
+    assert!(filtered.query_active);
+    assert_eq!(filtered.saved_query_ids, vec!["q1"]);
+    assert_eq!(filtered.schemas.len(), 1);
+    assert_eq!(filtered.schemas[0].schema.as_deref(), Some("public"));
+    assert_eq!(filtered.schemas[0].kinds.len(), 2);
+    assert_eq!(filtered.schemas[0].kinds[0].kind, "table");
+    assert_eq!(filtered.schemas[0].kinds[0].objects, vec!["orders"]);
+    assert_eq!(filtered.schemas[0].kinds[1].kind, "view");
+    assert_eq!(filtered.schemas[0].kinds[1].objects, vec!["v_order_totals"]);
+    assert_eq!(filtered.routines.len(), 1);
+    assert_eq!(filtered.routines[0].name, "orders_audit");
+    assert_eq!(filtered.agent_session_ids, vec!["a1"]);
+
+    // `schema.name` matching also works for objects and routines.
+    let by_schema =
+        filter_explorer_tree("audit.events", &saved_queries, &schemas, &routines, &agents);
+    assert!(by_schema.query_active);
+    assert_eq!(by_schema.schemas.len(), 1);
+    assert_eq!(by_schema.schemas[0].schema.as_deref(), Some("audit"));
+    assert_eq!(by_schema.schemas[0].kinds[0].objects, vec!["events"]);
+
+    let routine_by_schema = filter_explorer_tree(
+        "audit.purge_events",
+        &saved_queries,
+        &schemas,
+        &routines,
+        &agents,
+    );
+    assert!(routine_by_schema.query_active);
+    assert_eq!(routine_by_schema.routines.len(), 1);
+    assert_eq!(routine_by_schema.routines[0].name, "purge_events");
 }

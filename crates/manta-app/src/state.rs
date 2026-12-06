@@ -1092,27 +1092,113 @@ impl WorktreeState {
     }
 }
 
+/// Which panel the right dock shows when open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RightDockTab {
+    #[default]
+    Inspector,
+    Approvals,
+}
+
+/// Open/closed state and active tab of the right dock.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RightDockState {
+    pub open: bool,
+    pub tab: RightDockTab,
+}
+
+impl RightDockState {
+    pub fn toggle(&mut self) {
+        self.open = !self.open;
+    }
+
+    pub fn open_tab(&mut self, tab: RightDockTab) {
+        self.open = true;
+        self.tab = tab;
+    }
+
+    pub fn toggle_tab(&mut self, tab: RightDockTab) {
+        if self.open && self.tab == tab {
+            self.open = false;
+        } else {
+            self.open = true;
+            self.tab = tab;
+        }
+    }
+
+    /// Auto-opens to `Approvals` on arrival of a new undocked pending approval; subsequent
+    /// manual `close()` stays closed until the next arrival.
+    pub fn on_undocked_approval_arrived(&mut self) {
+        self.open = true;
+        self.tab = RightDockTab::Approvals;
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+}
+
 /// All worktrees plus the current selection in the connections and worktree panes.
 #[derive(Debug, Default)]
 pub struct WorkspaceState {
     selected_connection: Option<String>,
     active_worktree: Option<WorktreeKey>,
     worktrees: HashMap<WorktreeKey, WorktreeState>,
+    last_database_for_connection: HashMap<String, String>,
 }
 
 impl WorkspaceState {
-    /// Selects a connection in the left pane. The active worktree is unchanged until a
-    /// worktree is picked.
+    /// Sets `selected_connection = Some(id)`. If `active_worktree` belongs to a *different*
+    /// connection, clears `active_worktree = None` (keeping all entries in `worktrees` intact).
     pub fn select_connection(&mut self, connection_id: impl Into<String>) {
-        self.selected_connection = Some(connection_id.into());
+        let id = connection_id.into();
+        if self
+            .active_worktree
+            .as_ref()
+            .is_some_and(|key| key.connection_id != id)
+        {
+            self.active_worktree = None;
+        }
+        self.selected_connection = Some(id);
     }
 
-    /// Makes `key` the active worktree (creating its empty state on first use) and selects
-    /// its connection.
+    /// Clears `selected_connection` and `active_worktree` to return to `ConnectionHub`,
+    /// preserving every opened `WorktreeState` and live agent session.
+    pub fn open_connection_hub(&mut self) {
+        self.selected_connection = None;
+        self.active_worktree = None;
+    }
+
+    /// Records `key` as `last_database_for_connection[key.connection_id]` as well as setting
+    /// `selected_connection` and `active_worktree`.
     pub fn select_worktree(&mut self, key: WorktreeKey) {
         self.selected_connection = Some(key.connection_id.clone());
+        self.last_database_for_connection
+            .insert(key.connection_id.clone(), key.database.clone());
         self.worktrees.entry(key.clone()).or_default();
         self.active_worktree = Some(key);
+    }
+
+    /// Picks the initial database when `list_databases()` finishes for `connection_id`:
+    /// 1. `last_database` used on `connection_id` (if in `dbs`),
+    /// 2. `default_database` (if `Some(non_empty)` and in `dbs`),
+    /// 3. `dbs.first()`.
+    pub fn resolve_initial_worktree(
+        &self,
+        connection_id: &str,
+        default_database: Option<&str>,
+        dbs: &[String],
+    ) -> Option<WorktreeKey> {
+        let chosen = self
+            .last_database_for_connection
+            .get(connection_id)
+            .filter(|last| dbs.iter().any(|db| db == *last))
+            .map(String::as_str)
+            .or_else(|| {
+                default_database.filter(|def| !def.is_empty() && dbs.iter().any(|db| db == def))
+            })
+            .or_else(|| dbs.first().map(String::as_str))?;
+        Some(WorktreeKey::new(connection_id, chosen))
     }
 
     pub fn selected_connection(&self) -> Option<&str> {
@@ -1146,6 +1232,7 @@ impl WorkspaceState {
     pub fn forget_connection(&mut self, connection_id: &str) {
         self.worktrees
             .retain(|key, _| key.connection_id != connection_id);
+        self.last_database_for_connection.remove(connection_id);
         if self.selected_connection.as_deref() == Some(connection_id) {
             self.selected_connection = None;
         }

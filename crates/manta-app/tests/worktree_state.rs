@@ -1,6 +1,6 @@
 use manta_app::state::{
-    DropTarget, GroupId, MIN_PANE_RATIO, PaneDrop, SplitAxis, SplitNode, SplitSide, TabGroup,
-    TabId, TabKind, WorkspaceState, WorktreeState, pane_drop_zone,
+    DropTarget, GroupId, MIN_PANE_RATIO, PaneDrop, RightDockState, RightDockTab, SplitAxis,
+    SplitNode, SplitSide, TabGroup, TabId, TabKind, WorkspaceState, WorktreeState, pane_drop_zone,
 };
 use manta_app::ui::prefs::UiPrefs;
 use manta_core::connection::WorktreeKey;
@@ -1105,4 +1105,149 @@ fn open_routine_dedupes_by_signature() {
     assert_ne!(overload, first);
     assert_eq!(wt.tabs.len(), 3);
     assert_layout_valid(&wt);
+}
+
+/// Review Focus #2: switching to another connection clears any foreign active worktree
+/// without dropping its opened worktree state; re-selecting the already-selected connection
+/// leaves its active worktree untouched.
+#[test]
+fn switching_to_unloaded_connection_clears_foreign_active_worktree_without_dropping_tabs() {
+    let db_a = WorktreeKey::new("conn-1", "db_a");
+    let mut ws = WorkspaceState::default();
+    ws.select_worktree(db_a.clone());
+    let orders = ws.worktree_mut(&db_a).open_tab(table("orders"));
+    let agent_tab = ws.worktree_mut(&db_a).open_tab(agent("agent-1"));
+
+    // Selecting the already-active connection preserves the active worktree.
+    ws.select_connection("conn-1");
+    assert_eq!(ws.selected_connection(), Some("conn-1"));
+    assert_eq!(ws.active_worktree_key(), Some(&db_a));
+
+    // Switching to another connection clears the foreign active worktree while keeping tabs.
+    ws.select_connection("conn-2");
+    assert_eq!(ws.selected_connection(), Some("conn-2"));
+    assert!(ws.active_worktree().is_none());
+    assert_eq!(ws.active_worktree_key(), None);
+    let kept = ws.worktree(&db_a).expect("conn-1/db_a state preserved");
+    assert_eq!(kept.tabs.len(), 2);
+    assert_eq!(kept.tabs[0].id, orders);
+    assert_eq!(kept.tabs[1].id, agent_tab);
+
+    // Returning to conn-1 resolves db_a as the initial worktree.
+    assert_eq!(
+        ws.resolve_initial_worktree("conn-1", None, &["other".into(), "db_a".into()]),
+        Some(db_a)
+    );
+}
+
+#[test]
+fn resolve_initial_worktree_priority() {
+    let mut ws = WorkspaceState::default();
+    let dbs: Vec<String> = vec!["alpha".into(), "beta".into(), "gamma".into()];
+
+    // Empty database list returns None regardless of default or history.
+    assert_eq!(
+        ws.resolve_initial_worktree("conn-1", Some("beta"), &[]),
+        None
+    );
+
+    // No history, no default -> first database.
+    assert_eq!(
+        ws.resolve_initial_worktree("conn-1", None, &dbs),
+        Some(WorktreeKey::new("conn-1", "alpha"))
+    );
+
+    // Empty default_database or missing default_database falls back to first.
+    assert_eq!(
+        ws.resolve_initial_worktree("conn-1", Some(""), &dbs),
+        Some(WorktreeKey::new("conn-1", "alpha"))
+    );
+    assert_eq!(
+        ws.resolve_initial_worktree("conn-1", Some("missing"), &dbs),
+        Some(WorktreeKey::new("conn-1", "alpha"))
+    );
+
+    // Valid default_database wins over first.
+    assert_eq!(
+        ws.resolve_initial_worktree("conn-1", Some("beta"), &dbs),
+        Some(WorktreeKey::new("conn-1", "beta"))
+    );
+
+    // last_database recorded via select_worktree beats default_database.
+    ws.select_worktree(WorktreeKey::new("conn-1", "gamma"));
+    assert_eq!(
+        ws.resolve_initial_worktree("conn-1", Some("beta"), &dbs),
+        Some(WorktreeKey::new("conn-1", "gamma"))
+    );
+
+    // If last_database is no longer in dbs, fall back to default_database.
+    assert_eq!(
+        ws.resolve_initial_worktree("conn-1", Some("beta"), &["alpha".into(), "beta".into()]),
+        Some(WorktreeKey::new("conn-1", "beta"))
+    );
+
+    // Deleting a connection clears its last_database entry too.
+    ws.forget_connection("conn-1");
+    assert_eq!(
+        ws.resolve_initial_worktree("conn-1", Some("beta"), &dbs),
+        Some(WorktreeKey::new("conn-1", "beta"))
+    );
+}
+
+#[test]
+fn open_connection_hub_preserves_worktrees() {
+    let db_a = WorktreeKey::new("conn-1", "db_a");
+    let db_b = WorktreeKey::new("conn-2", "db_b");
+    let mut ws = WorkspaceState::default();
+    ws.select_worktree(db_a.clone());
+    ws.worktree_mut(&db_a).open_tab(agent("agent-1"));
+    ws.select_worktree(db_b.clone());
+    ws.worktree_mut(&db_b).open_tab(table("orders"));
+    let count_before = ws.worktrees().count();
+
+    ws.open_connection_hub();
+    assert_eq!(ws.selected_connection(), None);
+    assert_eq!(ws.active_worktree_key(), None);
+    assert_eq!(ws.worktrees().count(), count_before);
+    assert_eq!(
+        ws.worktree(&db_a).map(|wt| wt.live_agents.clone()),
+        Some(vec!["agent-1".to_string()])
+    );
+    assert_eq!(ws.worktree(&db_b).map(|wt| wt.tabs.len()), Some(1));
+}
+
+#[test]
+fn right_dock_arrival_auto_opens_and_allows_manual_dismiss() {
+    let mut dock = RightDockState::default();
+    assert!(!dock.open);
+    assert_eq!(dock.tab, RightDockTab::Inspector);
+
+    dock.toggle();
+    assert!(dock.open);
+    assert_eq!(dock.tab, RightDockTab::Inspector);
+
+    dock.toggle_tab(RightDockTab::Inspector);
+    assert!(!dock.open);
+
+    dock.toggle_tab(RightDockTab::Approvals);
+    assert!(dock.open);
+    assert_eq!(dock.tab, RightDockTab::Approvals);
+
+    dock.open_tab(RightDockTab::Inspector);
+    assert!(dock.open);
+    assert_eq!(dock.tab, RightDockTab::Inspector);
+
+    dock.close();
+    assert!(!dock.open);
+
+    dock.on_undocked_approval_arrived();
+    assert!(dock.open);
+    assert_eq!(dock.tab, RightDockTab::Approvals);
+
+    dock.close();
+    assert!(!dock.open);
+
+    dock.on_undocked_approval_arrived();
+    assert!(dock.open);
+    assert_eq!(dock.tab, RightDockTab::Approvals);
 }

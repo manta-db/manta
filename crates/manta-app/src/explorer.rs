@@ -209,6 +209,96 @@ pub fn kind_heading(kind: &str) -> String {
     }
 }
 
+/// Result of filtering the explorer sidebar across saved queries, database objects,
+/// routines, and live agent sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilteredExplorer {
+    pub query_active: bool,
+    pub saved_query_ids: Vec<String>,
+    pub schemas: Vec<SchemaGroup>,
+    pub routines: Vec<RoutineInfo>,
+    pub agent_session_ids: Vec<String>,
+}
+
+fn matches_qualified(schema: Option<&str>, name: &str, needle: &str) -> bool {
+    name.to_lowercase().contains(needle)
+        || schema.is_some_and(|s| format!("{s}.{name}").to_lowercase().contains(needle))
+}
+
+/// Case-insensitive substring filter over saved queries (by name), tables/views (by name or
+/// `schema.name`), routines (by `display_name()` or `schema.name`), and live agents (by label).
+pub fn filter_explorer_tree(
+    query: &str,
+    saved_queries: &[(String, String)],
+    schemas: &[SchemaGroup],
+    routines: &[RoutineInfo],
+    agents: &[(String, String)],
+) -> FilteredExplorer {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return FilteredExplorer {
+            query_active: false,
+            saved_query_ids: saved_queries.iter().map(|(id, _)| id.clone()).collect(),
+            schemas: schemas.to_vec(),
+            routines: routines.to_vec(),
+            agent_session_ids: agents.iter().map(|(id, _)| id.clone()).collect(),
+        };
+    }
+
+    let saved_query_ids = saved_queries
+        .iter()
+        .filter(|(_, name)| name.to_lowercase().contains(&needle))
+        .map(|(id, _)| id.clone())
+        .collect();
+
+    let schemas = schemas
+        .iter()
+        .filter_map(|group| {
+            let schema = group.schema.as_deref();
+            let kinds: Vec<KindGroup> = group
+                .kinds
+                .iter()
+                .filter_map(|kg| {
+                    let objects: Vec<String> = kg
+                        .objects
+                        .iter()
+                        .filter(|obj| matches_qualified(schema, obj, &needle))
+                        .cloned()
+                        .collect();
+                    (!objects.is_empty()).then(|| KindGroup {
+                        kind: kg.kind.clone(),
+                        objects,
+                    })
+                })
+                .collect();
+            (!kinds.is_empty()).then(|| SchemaGroup {
+                schema: group.schema.clone(),
+                kinds,
+            })
+        })
+        .collect();
+
+    let routines = routines
+        .iter()
+        .filter(|r| matches_qualified(r.schema.as_deref(), &r.display_name(), &needle))
+        .cloned()
+        .collect();
+
+    let agent_session_ids = agents
+        .iter()
+        .filter(|(_, label)| label.to_lowercase().contains(&needle))
+        .map(|(id, _)| id.clone())
+        .collect();
+
+    FilteredExplorer {
+        query_active: true,
+        saved_query_ids,
+        schemas,
+        routines,
+        agent_session_ids,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
