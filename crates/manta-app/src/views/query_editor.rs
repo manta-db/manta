@@ -75,7 +75,7 @@ use crate::Services;
 use crate::library::Library;
 use crate::run_history::RunHistory;
 use crate::views::cell_inspector::CellInspector;
-use crate::views::data_grid;
+use crate::views::data_grid::{self, COPIED_FEEDBACK_DELAY};
 use crate::views::er_diagram::helpers::atomic_write_bytes;
 use crate::views::HoistedModalChanged;
 use crate::views::export_controller::{ExportController, ExportSource};
@@ -85,8 +85,9 @@ use crate::views::history_drawer::{DrawerEvent, HistoryDrawer};
 use crate::views::plan_panel::{PlanCopied, PlanPanel};
 use crate::views::result_grid::{
     ResultGridHost, ResultGridState, on_cleared_result, on_new_result,
-    render_columns_popover_button, render_grid_frame, single_origin_table,
-    sync_inspector_if_needed as sync_result_inspector_if_needed, toggle_inspector_from_ui,
+    render_columns_popover_button, render_grid_frame, render_result_status_footer,
+    single_origin_table, sync_inspector_if_needed as sync_result_inspector_if_needed,
+    toggle_inspector_from_ui,
 };
 use crate::views::tabular_grid::{OpenJump, RequestCompactDensity, RequestInspectorToggle};
 
@@ -240,6 +241,8 @@ pub struct QueryView {
     generation: u64,
     /// Outcome line: `N rows · X ms`, `N rows affected · X ms` or `Cancelled`.
     status: Option<String>,
+    copied_feedback: bool,
+    copied_seq: u64,
     error: Option<(QueryBottomTab, String)>,
     /// Active bottom sub-tab (`Results | Explain | History`), cached `QueryResult`, and maximize state.
     bottom: QueryBottomState,
@@ -383,6 +386,8 @@ impl QueryView {
             running: None,
             generation: 0,
             status: None,
+            copied_feedback: false,
+            copied_seq: 0,
             error: None,
             bottom,
             result_is_explain: false,
@@ -722,6 +727,7 @@ impl QueryView {
         self.bottom.begin_query();
         self.generation += 1;
         self.status = None;
+        self.copied_feedback = false;
         self.error = None;
         self.result_is_explain = false;
         self.shown_sql = None;
@@ -747,6 +753,7 @@ impl QueryView {
         self.bottom.begin_explain();
         self.generation += 1;
         self.status = None;
+        self.copied_feedback = false;
         self.error = None;
         self.plan = None;
         self.generation
@@ -1779,19 +1786,28 @@ impl QueryView {
             .child(access_pill(self.access, cx))
     }
 
+    fn shows_results_footer(&self) -> bool {
+        shows_results_footer(self.bottom.active_tab, self.bottom.result.is_some())
+    }
+
     fn render_bottom_sub_strip(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let active = self.bottom.active_tab;
+        let show_results_footer = self.shows_results_footer();
         let row_count = self.bottom.result.as_ref().map(|r| r.rows.len());
-        let ms_badge = self
-            .bottom
-            .result
-            .as_ref()
-            .map(|r| format!("{} ms", r.execution_time_ms));
-        let status = match (&self.running, &self.status) {
-            (Some(_), _) => Some("Running…".to_string()),
-            (None, status) => status.clone(),
-        };
+        let ms_badge = (!show_results_footer)
+            .then(|| {
+                self.bottom
+                    .result
+                    .as_ref()
+                    .map(|r| format!("{} ms", r.execution_time_ms))
+            })
+            .flatten();
+        let status = bottom_sub_strip_status(
+            self.running.is_some(),
+            show_results_footer,
+            self.status.as_deref(),
+        );
         let (max_icon, max_label, max_tip) = if self.bottom.results_maximized {
             (
                 IconName::Minimize2,
@@ -1946,7 +1962,25 @@ impl ResultGridHost for QueryView {
     }
 
     fn on_grid_status(&mut self, msg: String, cx: &mut Context<Self>) {
-        self.status = Some(msg);
+        if msg == "Copied" {
+            self.copied_seq = self.copied_seq.wrapping_add(1);
+            let seq = self.copied_seq;
+            self.copied_feedback = true;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(COPIED_FEEDBACK_DELAY).await;
+                this.update(cx, |this, cx| {
+                    if this.copied_seq == seq {
+                        this.copied_feedback = false;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+        if !self.shows_results_footer() {
+            self.status = Some(msg);
+        }
         cx.notify();
     }
 
@@ -2144,6 +2178,21 @@ impl Render for QueryView {
                     }),
                 )
         });
+        let results_footer = self
+            .bottom
+            .result
+            .as_ref()
+            .filter(|_| self.bottom.active_tab == QueryBottomTab::Results)
+            .map(|result| {
+                let body_w = f32::from(self.body_bounds.get().size.width);
+                let footer_w = if body_w > 0.0 {
+                    body_w
+                } else {
+                    self.grid.effective_grid_viewport_px(window)
+                };
+                let copied = self.copied_feedback.then_some("Copied");
+                render_result_status_footer(self, result, true, footer_w, copied, "query", cx)
+            });
         let bottom_pane = div()
             .flex_1()
             .min_h_0()
@@ -2169,7 +2218,8 @@ impl Render for QueryView {
                     .relative()
                     .child(self.render_bottom_body(window, cx))
                     .children(toast),
-            );
+            )
+            .children(results_footer);
         let main = div()
             .relative()
             .flex_1()
@@ -2266,4 +2316,50 @@ pub fn file_label(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+fn shows_results_footer(active_tab: QueryBottomTab, has_result: bool) -> bool {
+    active_tab == QueryBottomTab::Results && has_result
+}
+
+fn bottom_sub_strip_status(
+    running: bool,
+    show_results_footer: bool,
+    status: Option<&str>,
+) -> Option<String> {
+    if running {
+        Some("Running…".to_string())
+    } else if show_results_footer {
+        None
+    } else {
+        status.map(str::to_string)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use manta_app::query::QueryBottomTab;
+
+    use super::{bottom_sub_strip_status, shows_results_footer};
+
+    #[test]
+    fn results_footer_and_sub_strip_status_deduplicate_cleanly() {
+        assert!(shows_results_footer(QueryBottomTab::Results, true));
+        assert!(!shows_results_footer(QueryBottomTab::Results, false));
+        assert!(!shows_results_footer(QueryBottomTab::Explain, true));
+        assert!(!shows_results_footer(QueryBottomTab::History, true));
+
+        assert_eq!(
+            bottom_sub_strip_status(true, true, Some("5 rows · 2 ms")),
+            Some("Running…".to_string())
+        );
+        assert_eq!(
+            bottom_sub_strip_status(false, true, Some("5 rows · 2 ms")),
+            None
+        );
+        assert_eq!(
+            bottom_sub_strip_status(false, false, Some("2 rows affected · 3 ms")),
+            Some("2 rows affected · 3 ms".to_string())
+        );
+    }
 }

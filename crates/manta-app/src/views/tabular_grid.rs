@@ -26,13 +26,13 @@ use manta_app::fk_nav::{
 };
 use manta_app::form::engine_label;
 use manta_app::grid::{
-    ResolvedColumns, RowIdentityMode, column_editable, column_editable_for_mode,
-    edit_block_reason_for, edit_text, find_cells_visible, insert_block_reason, key_columns,
-    next_sort, nudge_column_order, page_label, parse_cell_input, reorder_column_layout,
-    replace_ignore_case, resolve_columns, row_identity_key, row_identity_mode,
-    row_identity_notice, row_identity_tooltip, row_number_column_width,
-    scroll_x_to_reveal_resolved, split_object_ref, total_pages, unhide_and_reveal_column,
-    unmatched_edits_warning,
+    ResolvedColumns, RowIdentityMode, SelectionStats, column_editable, column_editable_for_mode,
+    compute_selection_stats, edit_block_reason_for, edit_text, find_cells_visible,
+    insert_block_reason, key_columns, next_sort, nudge_column_order, page_label,
+    parse_cell_input, reorder_column_layout, replace_ignore_case, resolve_columns,
+    row_identity_key, row_identity_mode, row_identity_notice, row_identity_tooltip,
+    row_number_column_width, scroll_x_to_reveal_resolved, split_object_ref, total_pages,
+    unhide_and_reveal_column, unmatched_edits_warning,
 };
 use manta_app::grid_copy::{
     CopyFormat, format_cell, format_draft_row, format_in_list, format_rows_with_col,
@@ -76,9 +76,10 @@ use crate::views::cell_inspector::{
     InspectorTarget, ReferencingSnapshot,
 };
 use crate::views::data_grid::{
-    self, BodyCellOptions, ColumnPopoverItem, ColumnsPopover, ColumnsPopoverEvent, GridFrameState,
-    HeaderResizeCallbacks, PinnedGridZone, WheelGlide, auto_fit_column_width, column_popover_items,
-    column_widths,
+    self, BodyCellOptions, COPIED_FEEDBACK_DELAY, ColumnPopoverItem, ColumnsPopover,
+    ColumnsPopoverEvent, GridFrameState, HeaderResizeCallbacks, PinnedGridZone, WheelGlide,
+    auto_fit_column_width, column_popover_items, column_widths, quick_stats_pill,
+    selection_col_index,
 };
 use crate::views::HoistedModalChanged;
 use crate::views::export_controller::{ExportController, ExportSource};
@@ -185,6 +186,7 @@ pub struct TableView {
     confirm_trap_focus: FocusHandle,
     committing: bool,
     commit_status: Option<CommitStatus>,
+    copied_seq: u64,
     /// [`Self::enriched_columns`] of the current page and schema; `None` once either changes.
     enriched_cache: Option<Rc<Vec<ColumnInfo>>>,
     /// Gutter tone of each row `render_rows` built this frame, keyed by display index.
@@ -440,6 +442,7 @@ impl TableView {
             confirm_trap_focus: cx.focus_handle(),
             committing: false,
             commit_status: None,
+            copied_seq: 0,
             enriched_cache: None,
             visible_tones: Rc::default(),
             list_scroll: UniformListScrollHandle::new(),
@@ -2828,6 +2831,26 @@ impl TableView {
         cx.notify();
     }
 
+    fn set_copied_status(&mut self, cx: &mut Context<Self>) {
+        self.copied_seq = self.copied_seq.wrapping_add(1);
+        let seq = self.copied_seq;
+        self.commit_status = Some(CommitStatus::Done("Copied".into()));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_FEEDBACK_DELAY).await;
+            this.update(cx, |this, cx| {
+                if this.copied_seq == seq
+                    && matches!(&this.commit_status, Some(CommitStatus::Done(msg)) if msg == "Copied")
+                {
+                    this.commit_status = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn copy_cell(&mut self, row: GridRow, col: usize, cx: &mut Context<Self>) {
         let Some(page) = &self.page else {
             return;
@@ -2851,13 +2874,18 @@ impl TableView {
             }
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.commit_status = Some(CommitStatus::Done("Copied".into()));
-        cx.notify();
+        self.set_copied_status(cx);
     }
 
     fn copy_selected_cell(&mut self, cx: &mut Context<Self>) {
         if self.editing.is_some() || self.inline_picker.is_some() || self.confirm_delete_commit {
             cx.propagate();
+            return;
+        }
+        if self.selection.len() >= 2 {
+            let rows = self.selection.rows();
+            let focused_col = self.selected_cell.map(|(_, c)| c);
+            self.copy_loaded_rows(&rows, CopyFormat::Tsv, focused_col, cx);
             return;
         }
         if let Some((row, col)) = self.selected_cell {
@@ -2886,8 +2914,7 @@ impl TableView {
             .filter(|&c| c < page.result.columns.len());
         let text = format_rows_with_col(format, self.engine, &self.object, &cols, &refs, col_idx);
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.commit_status = Some(CommitStatus::Done("Copied".into()));
-        cx.notify();
+        self.set_copied_status(cx);
     }
 
     fn copy_draft_row(
@@ -2921,8 +2948,7 @@ impl TableView {
             format_draft_row(format, self.engine, &self.object, &cols, draft)
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.commit_status = Some(CommitStatus::Done("Copied".into()));
-        cx.notify();
+        self.set_copied_status(cx);
     }
 
     fn delete_selected_rows_action(&mut self, cx: &mut Context<Self>) {
@@ -3914,8 +3940,7 @@ impl TableView {
                     w_copy
                         .update(cx, |this, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(n_copy.clone()));
-                            this.commit_status = Some(CommitStatus::Done("Copied".into()));
-                            cx.notify();
+                            this.set_copied_status(cx);
                         })
                         .ok();
                 }),
@@ -5364,10 +5389,32 @@ impl TableView {
         )
     }
 
+    fn selection_stats(&self) -> Option<SelectionStats> {
+        let page = self.page.as_ref()?;
+        let fallback_col = self.resolve_current_columns_fallback().and_then(|resolved| {
+            resolved
+                .pinned_indices
+                .into_iter()
+                .chain(resolved.scroll_indices)
+                .next()
+        });
+        compute_table_selection_stats(
+            &page.result,
+            &self.staged,
+            |r| self.row_identity_for(r),
+            &self.selection,
+            self.selected_cell.map(|(_, c)| c),
+            fallback_col,
+        )
+    }
+
     /// `rows X–Y of N · C cols · ms`, page-size dropdown (`100 / 500 / 1,000`), direct page jump,
-    /// the outcome of the last commit, and `N staged edits` with Preview SQL / Discard / Commit.
-    fn render_bottom_bar(&self, cx: &mut Context<Self>) -> Div {
+    /// Quick Stats pill (when 2+ rows selected), the outcome of the last commit, and `N staged edits`
+    /// with Preview SQL / Discard / Commit.
+    fn render_bottom_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
+        let footer_w = self.effective_toolbar_px(window);
+        let stats = self.selection_stats();
         let n = self.staged.len();
         let shown = self.page.as_ref().map_or(0, |p| p.result.rows.len());
         let total = self.page.as_ref().and_then(|p| p.result.total_count);
@@ -5490,6 +5537,21 @@ impl TableView {
                             })),
                     ),
             )
+            .when_some(stats, |d, stats| {
+                let weak_stats = cx.entity().downgrade();
+                d.child(quick_stats_pill(
+                    "table-quick-stats",
+                    &stats,
+                    footer_w,
+                    p,
+                    mono_font(cx),
+                    move |_, cx| {
+                        weak_stats
+                            .update(cx, |this, cx| this.set_copied_status(cx))
+                            .ok();
+                    },
+                ))
+            })
             .child(div().flex().flex_1().min_w_0().justify_end().when_some(
                 self.commit_status.clone(),
                 |d, status| {
@@ -5613,7 +5675,7 @@ impl TableView {
             )
             .children(self.render_edit_strip(p))
             .children(strip)
-            .child(self.render_bottom_bar(cx))
+            .child(self.render_bottom_bar(window, cx))
     }
 
     fn ensure_structure_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5942,6 +6004,56 @@ fn should_clear_inline_col(
         .is_none_or(|c| hidden.iter().any(|h| h == &c.name))
 }
 
+fn effective_cell_value<'a>(
+    result: &'a QueryResult,
+    staged: &'a StagedChanges,
+    pk: Option<&[(String, Value)]>,
+    row: usize,
+    col: usize,
+) -> Option<&'a Value> {
+    let column = result.columns.get(col)?;
+    let raw = result.rows.get(row)?.get(col)?;
+    let is_deleted = pk.is_some_and(|pk| staged.is_deleted(pk));
+    if is_deleted {
+        return Some(raw);
+    }
+    Some(
+        pk.and_then(|pk| staged.edits.get(pk, &column.name))
+            .unwrap_or(raw),
+    )
+}
+
+fn compute_table_selection_stats(
+    result: &QueryResult,
+    staged: &StagedChanges,
+    row_pk: impl Fn(usize) -> Option<Vec<(String, Value)>>,
+    selection: &RowSelection,
+    selected_col: Option<usize>,
+    fallback_col: Option<usize>,
+) -> Option<SelectionStats> {
+    if selection.len() < 2 || result.columns.is_empty() {
+        return None;
+    }
+    let col_idx = selection_col_index(result.columns.len(), selected_col, fallback_col)?;
+    let col_name = &result.columns[col_idx].name;
+    let pks: Vec<Option<Vec<(String, Value)>>> = if staged.edits.is_empty() && staged.deletes.is_empty()
+    {
+        Vec::new()
+    } else {
+        selection.rows().into_iter().map(row_pk).collect()
+    };
+    let values: Vec<&Value> = selection
+        .rows()
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, r)| {
+            let pk = pks.get(idx).and_then(|p| p.as_deref());
+            effective_cell_value(result, staged, pk, r, col_idx)
+        })
+        .collect();
+    compute_selection_stats(col_name, values)
+}
+
 fn width_probe_changed(prev: Pixels, next: Pixels) -> bool {
     next > px(0.) && (f32::from(next) - f32::from(prev)).abs() > 0.5
 }
@@ -6132,5 +6244,53 @@ mod tests {
         assert!(should_clear_inline_col(1, Some(&cols), &[], true));
         assert!(should_clear_inline_col(5, Some(&cols), &[], false));
         assert!(should_clear_inline_col(0, None, &[], false));
+    }
+
+    #[test]
+    fn table_selection_stats_incorporates_staged_edits() {
+        use manta_app::grid::{NumericStats, SelectionStats, SelectionStatsKind};
+        use manta_app::row_ops::RowSelection;
+        use manta_core::driver::QueryResult;
+
+        let result = QueryResult {
+            columns: vec![col("id", true, false), col("amount", false, false)],
+            rows: vec![
+                vec![Value::Int(1), Value::Int(10)],
+                vec![Value::Int(2), Value::Int(20)],
+                vec![Value::Int(3), Value::Int(30)],
+            ],
+            ..Default::default()
+        };
+        let mut staged = StagedChanges::default();
+        let pk2 = vec![("id".to_string(), Value::Int(2))];
+        staged.edits.stage(pk2, "amount", Value::Int(50));
+
+        let mut selection = RowSelection::default();
+        selection.select_only(0);
+        selection.select_range(2);
+
+        let stats = super::compute_table_selection_stats(
+            &result,
+            &staged,
+            |r| Some(vec![("id".to_string(), result.rows[r][0].clone())]),
+            &selection,
+            Some(1),
+            Some(0),
+        );
+        assert_eq!(
+            stats,
+            Some(SelectionStats {
+                column: "amount".into(),
+                kind: SelectionStatsKind::Numeric(NumericStats {
+                    count: 3,
+                    non_null: 3,
+                    null_count: 0,
+                    sum: 90.0,
+                    avg: 30.0,
+                    min: 10.0,
+                    max: 50.0,
+                }),
+            })
+        );
     }
 }

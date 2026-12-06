@@ -9,7 +9,7 @@
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -24,7 +24,8 @@ use gpui_kit::*;
 use manta_app::grid::{
     CellKind, ColumnSpan, GRID_CELL_PADDING_PX, GRID_CHAR_PX, GRID_GAP_PX, GRID_KEY_ICON_PX,
     GRID_RESIZE_MAX_COL_PX, GRID_RESIZE_MIN_COL_PX, GRID_SORT_ICON_PX, GRID_TYPE_CHAR_PX,
-    ResolvedColumns, cell_preview, cell_style_kind, column_width, gutter_row_at_y,
+    ResolvedColumns, SelectionStats, cell_preview, cell_style_kind, column_width,
+    format_stats_clipboard, format_stats_pill, format_stats_tooltip, gutter_row_at_y,
     header_name_budget, row_is_zebra, row_number_column_width, row_number_label, visible_columns,
 };
 use manta_app::grid_scroll::{
@@ -1660,6 +1661,66 @@ pub fn frame_resolved(
                     ),
                 ),
         )
+}
+
+/// Footer/pane width threshold below which the `Quick Stats` pill uses compact formatting.
+pub const QUICK_STATS_COMPACT_WIDTH_PX: f32 = 720.0;
+/// Duration for transient `"Copied"` status feedback in grid footers.
+pub const COPIED_FEEDBACK_DELAY: Duration = Duration::from_millis(1800);
+
+/// Resolves the target column for multi-row operations (`selected_cell.col` if valid, otherwise
+/// `fallback_col`, then column `0`).
+pub fn selection_col_index(
+    col_count: usize,
+    selected_col: Option<usize>,
+    fallback_col: Option<usize>,
+) -> Option<usize> {
+    selected_col
+        .filter(|&c| c < col_count)
+        .or_else(|| fallback_col.filter(|&c| c < col_count))
+        .or_else(|| (col_count > 0).then_some(0))
+}
+
+/// Clickable Quick Stats pill rendered inside `StatusFooter` when 2+ rows are selected.
+/// Uses compact formatting below [`QUICK_STATS_COMPACT_WIDTH_PX`] (`720px`), shows the full
+/// multi-line breakdown in a tooltip, and copies `format_stats_clipboard` on click.
+pub fn quick_stats_pill(
+    id: impl Into<ElementId>,
+    stats: &SelectionStats,
+    footer_width_px: f32,
+    p: &Palette,
+    mono: SharedString,
+    on_copied: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let compact = footer_width_px < QUICK_STATS_COMPACT_WIDTH_PX;
+    let label = format_stats_pill(stats, compact);
+    let tip = format_stats_tooltip(stats);
+    let clipboard_text = format_stats_clipboard(stats);
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py(px(1.0))
+        .rounded_full()
+        .bg(with_alpha(p.accent, 0.12))
+        .border_1()
+        .border_color(with_alpha(p.accent, 0.30))
+        .text_size(px(11.0))
+        .font_family(mono)
+        .text_color(rgb(p.text))
+        .cursor_pointer()
+        .whitespace_nowrap()
+        .hover(|s| s.bg(with_alpha(p.accent, 0.20)))
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            cx.write_to_clipboard(ClipboardItem::new_string(clipboard_text.clone()));
+            on_copied(window, cx);
+        })
+        .child(label)
 }
 
 /// Returns `true` when a measured container width changed enough (> 0.5 px) to warrant one
