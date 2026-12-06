@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-default = ["sqlite", "postgres", "mysql", "duckdb", "clickhouse", "mssql"]
+default = ["sqlite", "postgres", "mysql", "duckdb", "clickhouse", "mssql", "redis"]
 sqlite = ["dep:rusqlite", "rusqlite/bundled"]
 # Mutually exclusive with `sqlite`. Not built or verified in CI of this task.
 postgres = ["dep:bytes", "dep:tokio-postgres", "dep:deadpool-postgres", "dep:tokio-postgres-rustls"]
@@ -12,6 +12,7 @@ mysql = ["dep:mysql_async"]
 duckdb = ["dep:duckdb", "dep:chrono"]
 clickhouse = ["dep:tokio-rustls"]
 mssql = ["dep:tiberius", "dep:tokio-util", "dep:futures-util", "dep:chrono"]
+redis = ["dep:tokio-rustls"]
 sqlcipher = ["dep:rusqlite", "rusqlite/bundled-sqlcipher-vendored-openssl"]
 
 [dependencies]

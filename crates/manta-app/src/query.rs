@@ -148,6 +148,12 @@ fn plural(n: u64, noun: &str) -> String {
 /// `execute_read` (capped at [`QUERY_ROW_LIMIT`]); anything else is checked as a mutation and,
 /// when the access mode allows it, runs through `execute_write` — the human at the keyboard
 /// is the approver. Session switches and read-only rejections come back as errors.
+fn is_redis_read_query(sql: &str) -> bool {
+    manta_drivers::redis::parse_cli_tokens(sql.trim())
+        .map(|toks| manta_drivers::redis::is_read_only_redis_command(&toks))
+        .unwrap_or(false)
+}
+
 pub async fn run_query(
     driver: &dyn DriverAdapter,
     engine: EngineKind,
@@ -155,6 +161,25 @@ pub async fn run_query(
     database: &str,
     sql: &str,
 ) -> Result<QueryRun> {
+    if engine == EngineKind::Redis {
+        if is_redis_read_query(sql) {
+            return Ok(QueryRun {
+                write: false,
+                result: driver
+                    .execute_read(database, sql, Some(QUERY_ROW_LIMIT))
+                    .await?,
+            });
+        }
+        if access == AccessMode::ReadOnly {
+            return Err(MantaError::ReadOnlyBlocked(
+                "Connection is Read-Only: mutating Redis commands are blocked".into(),
+            ));
+        }
+        return Ok(QueryRun {
+            write: true,
+            result: driver.execute_write(database, sql).await?,
+        });
+    }
     match check_execution(engine, access, ExecutionIntent::Read, sql) {
         Ok(_) => Ok(QueryRun {
             write: false,
@@ -445,6 +470,17 @@ pub async fn run_script(
     // cannot sneak in after earlier statements have already run.
     let mut any_write = false;
     for stmt in &non_empty {
+        if engine == EngineKind::Redis {
+            if !is_redis_read_query(stmt) {
+                if access == AccessMode::ReadOnly {
+                    return Err(MantaError::ReadOnlyBlocked(
+                        "Connection is Read-Only: mutating Redis commands are blocked".into(),
+                    ));
+                }
+                any_write = true;
+            }
+            continue;
+        }
         match check_execution(engine, access, ExecutionIntent::Read, stmt) {
             Ok(_) => {}
             Err(err @ MantaError::SessionSwitchBlocked(_)) => return Err(err),
@@ -478,6 +514,36 @@ pub async fn run_script(
             write: false,
             last_result,
             export_sql: last_sql,
+        });
+    }
+
+    if matches!(
+        engine,
+        EngineKind::Redis | EngineKind::MongoDb | EngineKind::ClickHouse | EngineKind::MsSql
+    ) {
+        let mut total_ms = 0u64;
+        let mut total_affected = 0u64;
+        let mut last_result = None;
+        for (idx, stmt) in non_empty.iter().enumerate() {
+            let run = run_query(driver, engine, access, database, stmt)
+                .await
+                .map_err(|e| match e {
+                    MantaError::Cancelled => MantaError::Cancelled,
+                    other => MantaError::Driver(format!("Statement #{} failed: {other}", idx + 1)),
+                })?;
+            total_ms += run.result.execution_time_ms;
+            total_affected += run.result.rows_affected;
+            if !run.result.columns.is_empty() || !run.result.rows.is_empty() {
+                last_result = Some(run.result);
+            }
+        }
+        return Ok(ScriptRun {
+            statements_executed: non_empty.len() as u64,
+            total_rows_affected: total_affected,
+            execution_time_ms: total_ms,
+            write: true,
+            last_result,
+            export_sql: None,
         });
     }
 

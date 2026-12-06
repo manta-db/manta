@@ -18,6 +18,7 @@ fn profiles_list_only_engines_with_drivers() {
             EngineKind::MsSql,
             EngineKind::DuckDb,
             EngineKind::ClickHouse,
+            EngineKind::Redis,
         ]
     );
 }
@@ -36,9 +37,10 @@ fn filter_matches_label_and_alias() {
             EngineKind::MsSql,
         ]
     );
-    assert_eq!(filter_profiles("  ").len(), 7);
+    assert_eq!(filter_profiles("  ").len(), 8);
     assert_eq!(engines(filter_profiles("duck")), [EngineKind::DuckDb]);
     assert_eq!(engines(filter_profiles("ch")), [EngineKind::ClickHouse]);
+    assert_eq!(engines(filter_profiles("redis")), [EngineKind::Redis]);
     assert!(filter_profiles("mongo").is_empty());
 }
 

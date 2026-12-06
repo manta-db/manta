@@ -33,6 +33,11 @@ fn schemes_map_to_engines() {
     assert_eq!(ok("postgresql://h").engine, EngineKind::Postgres);
     assert_eq!(ok("mysql://h").engine, EngineKind::MySql);
     assert_eq!(ok("mariadb://h").engine, EngineKind::MariaDb);
+    assert_eq!(ok("mssql://h").engine, EngineKind::MsSql);
+    assert_eq!(ok("clickhouse://h").engine, EngineKind::ClickHouse);
+    assert!(ok("clickhouses://h").tls);
+    assert_eq!(ok("redis://h/0").engine, EngineKind::Redis);
+    assert!(ok("rediss://h/2").tls);
     assert_eq!(ok("MYSQL://h").engine, EngineKind::MySql);
     assert!(ok("mysql://h?ssl=TRUE").tls);
     assert!(ok("postgres://h?sslmode=verify-full").tls);
@@ -96,7 +101,7 @@ fn error_texts() {
 
 #[test]
 fn errors_never_echo_password() {
-    for text in ["postgres://u:s3cret@h:99999/x", "redis://u:s3cret@h"] {
+    for text in ["postgres://u:s3cret@h:99999/x", "oracle://u:s3cret@h"] {
         assert!(!err(text).to_string().contains("s3cret"), "{text}");
     }
 }

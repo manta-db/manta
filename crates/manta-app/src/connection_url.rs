@@ -112,6 +112,7 @@ pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
         "mariadb" => EngineKind::MariaDb,
         "mssql" | "sqlserver" => EngineKind::MsSql,
         "clickhouse" | "clickhouses" => EngineKind::ClickHouse,
+        "redis" | "rediss" => EngineKind::Redis,
         "sqlite" | "file" if !has_ssh_suffix => {
             let rest = &text[raw_scheme.len() + 1..];
             // Support double-scheme `jdbc:sqlite:file:/path/to/db`.
@@ -146,7 +147,7 @@ pub fn parse_connection_url(text: &str) -> Result<UrlFill, UrlError> {
 
     let mut username = non_empty(decode(url.username()));
     let mut password = url.password().map(decode).and_then(non_empty);
-    let mut tls = base_scheme == "clickhouses";
+    let mut tls = matches!(base_scheme, "clickhouses" | "rediss");
     let mut ssh = UrlSshFill::default();
     let mut saw_ssh_param = has_ssh_suffix;
 
@@ -277,6 +278,7 @@ fn url_scheme(engine: EngineKind) -> Option<&'static str> {
         EngineKind::MariaDb => Some("mariadb"),
         EngineKind::MsSql => Some("mssql"),
         EngineKind::ClickHouse => Some("clickhouse"),
+        EngineKind::Redis => Some("redis"),
         _ => None,
     }
 }

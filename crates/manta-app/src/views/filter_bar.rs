@@ -157,13 +157,20 @@ impl FilterBar {
         cx: &mut Context<Self>,
     ) -> Self {
         let loaded = prefs.get(&prefs_key);
+        let raw_placeholder = match engine {
+            EngineKind::Redis => "Key pattern e.g. user:* or session:*",
+            EngineKind::MongoDb => r#"JSON filter e.g. {"status": "active"}"#,
+            _ => "e.g. amount > 10 AND kind = 'x'",
+        };
         let raw_sql_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. amount > 10 AND kind = 'x'"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(raw_placeholder));
         let save_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter name…"));
 
         let mode = if let Some(ref sql) = initial_filter {
             raw_sql_input.update(cx, |s, cx| s.set_value(sql.clone(), window, cx));
+            FilterMode::RawSql
+        } else if matches!(engine, EngineKind::Redis | EngineKind::MongoDb) {
             FilterMode::RawSql
         } else {
             FilterMode::Visual
