@@ -7,6 +7,7 @@ use manta_drivers::sql_util::{quote_ident, quote_qualified};
 use crate::grid::reconstruct_ddl;
 
 use super::csv::CsvWriter;
+use super::extra::{HtmlWriter, MarkdownWriter, XlsxWriter, XmlWriter};
 use super::json::JsonWriter;
 use super::options::{ExportFormat, ExportSettings};
 use super::sql::SqlWriter;
@@ -236,6 +237,10 @@ impl ExportDialogModel {
             ExportFormat::Csv => "csv",
             ExportFormat::Json => "json",
             ExportFormat::SqlInsert => "sql",
+            ExportFormat::Xlsx => "xlsx",
+            ExportFormat::Markdown => "md",
+            ExportFormat::Html => "html",
+            ExportFormat::Xml => "xml",
         };
         let base = match &self.origin {
             ExportOrigin::Table { object, .. } => object.as_str(),
@@ -282,6 +287,16 @@ impl ExportDialogModel {
                     ddl.filter(|_| self.create_table_available() && self.settings.sql.create_table);
                 RowWriter::Sql(SqlWriter::new(self.engine, table, self.settings.sql, ddl))
             }
+            ExportFormat::Xlsx => RowWriter::Xlsx(XlsxWriter::new()),
+            ExportFormat::Markdown => RowWriter::Markdown(MarkdownWriter),
+            ExportFormat::Html => {
+                let title = match &self.origin {
+                    ExportOrigin::Table { object, .. } => object.clone(),
+                    ExportOrigin::Query { .. } => "Query result".into(),
+                };
+                RowWriter::Html(HtmlWriter::new(title))
+            }
+            ExportFormat::Xml => RowWriter::Xml(XmlWriter::new()),
         }
     }
 

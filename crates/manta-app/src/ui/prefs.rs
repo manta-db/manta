@@ -1,5 +1,6 @@
 //! Persisted UI preferences (`<config_dir>/manta/ui.json`).
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -119,6 +120,8 @@ pub struct UiPrefs {
     pub mcp: McpSettings,
     /// Collapsed section keys in the Connections sidebar (`"__favorites__"`, `"__ungrouped__"`, `"group:<name>"`).
     pub collapsed_connection_groups: Vec<String>,
+    /// Saved import column mappings keyed by `"<database>::<table>"` -> (`source_col` -> `target_col`).
+    pub import_mappings: BTreeMap<String, BTreeMap<String, Option<String>>>,
 }
 
 impl Default for UiPrefs {
@@ -142,6 +145,7 @@ impl Default for UiPrefs {
             backup_dir: None,
             mcp: McpSettings::default(),
             collapsed_connection_groups: Vec::new(),
+            import_mappings: BTreeMap::new(),
         }
     }
 }
@@ -159,6 +163,25 @@ impl UiPrefs {
     /// Opens or closes the unified right dock.
     pub fn toggle_right_dock(&mut self) {
         self.right_dock_open = !self.right_dock_open;
+    }
+
+    /// Saves an import column mapping for `key` (`"<database>::<table>"`), capping stored tables
+    /// at 100 entries so `ui.json` stays bounded.
+    pub fn save_import_mapping(
+        &mut self,
+        key: String,
+        mapping: BTreeMap<String, Option<String>>,
+    ) {
+        if mapping.is_empty() {
+            return;
+        }
+        if !self.import_mappings.contains_key(&key)
+            && self.import_mappings.len() >= 100
+            && let Some(oldest) = self.import_mappings.keys().next().cloned()
+        {
+            self.import_mappings.remove(&oldest);
+        }
+        self.import_mappings.insert(key, mapping);
     }
 
     /// Never fails: unreadable/invalid input yields defaults, and each field
@@ -294,6 +317,24 @@ impl UiPrefs {
                 }
             }
             prefs.collapsed_connection_groups = dedup;
+        }
+        if let Some(obj) = value.get("import_mappings").and_then(|v| v.as_object()) {
+            for (table_key, map_val) in obj.iter().take(100) {
+                let Some(cols_obj) = map_val.as_object() else {
+                    continue;
+                };
+                let mut cols = BTreeMap::new();
+                for (src, dst) in cols_obj {
+                    if dst.is_null() {
+                        cols.insert(src.clone(), None);
+                    } else if let Some(target) = dst.as_str() {
+                        cols.insert(src.clone(), Some(target.to_string()));
+                    }
+                }
+                if !cols.is_empty() {
+                    prefs.import_mappings.insert(table_key.clone(), cols);
+                }
+            }
         }
         prefs
     }

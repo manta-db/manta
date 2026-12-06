@@ -52,17 +52,21 @@ pub struct ExportDialog {
     /// The dialog panel; it traps Tab.
     focus: FocusHandle,
     /// One per format button; the selected one takes focus when the dialog opens.
-    format_focus: [FocusHandle; 3],
+    format_focus: [FocusHandle; 7],
     /// The Cancel button, where Enter cancels instead of exporting.
     cancel_focus: FocusHandle,
     table_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
-const FORMATS: [(ExportFormat, &str); 3] = [
+const FORMATS: [(ExportFormat, &str); 7] = [
     (ExportFormat::Csv, "CSV"),
     (ExportFormat::Json, "JSON"),
-    (ExportFormat::SqlInsert, "SQL INSERT"),
+    (ExportFormat::SqlInsert, "SQL"),
+    (ExportFormat::Xlsx, "XLSX"),
+    (ExportFormat::Markdown, "Markdown"),
+    (ExportFormat::Html, "HTML"),
+    (ExportFormat::Xml, "XML"),
 ];
 
 impl ExportDialog {
@@ -96,7 +100,7 @@ impl ExportDialog {
             sample: rows.iter().take(PREVIEW_ROWS).cloned().collect(),
             structure,
             focus: cx.focus_handle(),
-            format_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
+            format_focus: std::array::from_fn(|_| cx.focus_handle()),
             cancel_focus: cx.focus_handle(),
             table_input,
             _subscriptions: subscriptions,
@@ -155,19 +159,20 @@ impl ExportDialog {
         choices: &[(T, &'static str)],
         current: T,
         set: fn(&mut ExportSettings, T),
-        focus: Option<&[FocusHandle; 3]>,
+        focus: Option<&[FocusHandle]>,
         cx: &mut Context<Self>,
     ) -> Div {
         let p = palette(cx);
         div()
             .flex()
+            .flex_wrap()
             .flex_none()
             .rounded(px(7.))
             .border_1()
             .border_color(rgb(p.border))
             .overflow_hidden()
             .children(choices.iter().enumerate().map(|(i, &(value, label))| {
-                let handle = focus.map(|f| f[i].clone());
+                let handle = focus.and_then(|f| f.get(i)).cloned();
                 Button::new((id, i))
                     .label(label)
                     .small()
@@ -375,6 +380,30 @@ impl ExportDialog {
                             }),
                     )
                 }),
+            ExportFormat::Xlsx => options.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .child("Single worksheet \"Data\" with header row and typed numbers/booleans."),
+            ),
+            ExportFormat::Markdown => options.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .child("GitHub-flavored Markdown table with escaped pipes and line breaks."),
+            ),
+            ExportFormat::Html => options.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .child("Standalone UTF-8 HTML document with clean table styling."),
+            ),
+            ExportFormat::Xml => options.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .child("UTF-8 XML document (<rows><row>…) with nil=\"true\" for NULLs."),
+            ),
         }
     }
 

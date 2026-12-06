@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use manta_core::driver::{ColumnInfo, Value};
 
 use super::csv::CsvWriter;
+use super::extra::{HtmlWriter, MarkdownWriter, XlsxWriter, XmlWriter};
 use super::json::JsonWriter;
 use super::sql::SqlWriter;
 
@@ -12,6 +13,10 @@ pub enum RowWriter {
     Csv(CsvWriter),
     Json(JsonWriter),
     Sql(SqlWriter),
+    Xlsx(XlsxWriter),
+    Markdown(MarkdownWriter),
+    Html(HtmlWriter),
+    Xml(XmlWriter),
 }
 
 impl RowWriter {
@@ -20,6 +25,10 @@ impl RowWriter {
             Self::Csv(x) => x.begin(w, columns),
             Self::Json(x) => x.begin(w, columns),
             Self::Sql(x) => x.begin(w, columns),
+            Self::Xlsx(x) => x.begin(w, columns),
+            Self::Markdown(x) => x.begin(w, columns),
+            Self::Html(x) => x.begin(w, columns),
+            Self::Xml(x) => x.begin(w, columns),
         }
     }
 
@@ -28,6 +37,10 @@ impl RowWriter {
             Self::Csv(x) => x.rows(w, rows),
             Self::Json(x) => x.rows(w, rows),
             Self::Sql(x) => x.rows(w, rows),
+            Self::Xlsx(x) => x.rows(w, rows),
+            Self::Markdown(x) => x.rows(w, rows),
+            Self::Html(x) => x.rows(w, rows),
+            Self::Xml(x) => x.rows(w, rows),
         }
     }
 
@@ -36,6 +49,10 @@ impl RowWriter {
             Self::Csv(x) => x.finish(w),
             Self::Json(x) => x.finish(w),
             Self::Sql(x) => x.finish(w),
+            Self::Xlsx(x) => x.finish(w),
+            Self::Markdown(x) => x.finish(w),
+            Self::Html(x) => x.finish(w),
+            Self::Xml(x) => x.finish(w),
         }
     }
 }
@@ -44,8 +61,13 @@ impl RowWriter {
 pub const PREVIEW_LINE_CHARS: usize = 300;
 
 /// Renders the first 3 rows through `writer`, each line cut at PREVIEW_LINE_CHARS (a large
-/// value would otherwise be laid out whole on every render).
+/// value would otherwise be laid out whole on every render). For binary `.xlsx` exports,
+/// renders a human-readable tabular summary of the `Data` worksheet instead of raw ZIP bytes.
 pub fn preview(mut writer: RowWriter, columns: &[ColumnInfo], rows: &[Vec<Value>]) -> String {
+    if matches!(writer, RowWriter::Xlsx(_)) {
+        let body = preview(RowWriter::Markdown(MarkdownWriter), columns, rows);
+        return format!("Excel workbook (.xlsx) · sheet \"Data\"\n{body}");
+    }
     let mut out = Vec::new();
     let sample = &rows[..rows.len().min(3)];
     // Writing into a Vec cannot fail.

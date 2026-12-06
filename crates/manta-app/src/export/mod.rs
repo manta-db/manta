@@ -2,6 +2,7 @@
 
 pub mod csv;
 pub mod dialog;
+pub mod extra;
 pub mod json;
 pub mod options;
 pub mod run;

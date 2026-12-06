@@ -17,7 +17,9 @@ use manta_app::import::tabular::sample_file;
 use manta_app::import::{CsvImportDefaults, ImportFileKind};
 use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec};
 use manta_app::ui::components::{danger_button, ghost_button, kbd, primary_button};
-use manta_app::ui::theme_runtime::{mono_font, palette, save_ui_prefs, with_alpha};
+use manta_app::ui::theme_runtime::{
+    current_ui_prefs, mono_font, palette, save_ui_prefs, with_alpha,
+};
 use manta_app::ui::tokens::Palette;
 use manta_core::connection::{EngineKind, EnvTag};
 use manta_core::driver::RowErrorPolicy;
@@ -46,6 +48,7 @@ pub struct ImportDialog {
     subtitle: String,
     focus: FocusHandle,
     active_popover: Option<ActivePopover>,
+    restored_saved_mapping: bool,
     show_ddl: bool,
     resample_error: Option<String>,
     new_table_input: Entity<InputState>,
@@ -100,6 +103,7 @@ impl ImportDialog {
             subtitle,
             focus: cx.focus_handle(),
             active_popover: None,
+            restored_saved_mapping: false,
             show_ddl: false,
             resample_error: None,
             new_table_input,
@@ -109,8 +113,22 @@ impl ImportDialog {
             _subscriptions: subscriptions,
             _col_subscriptions: Vec::new(),
         };
+        dlg.try_restore_saved_mapping(cx);
         dlg.rebuild_inferred_inputs(window, cx);
         dlg
+    }
+
+    fn try_restore_saved_mapping(&mut self, cx: &App) {
+        self.restored_saved_mapping = false;
+        let Some(key) = self.model.mapping_key() else {
+            return;
+        };
+        let prefs = current_ui_prefs(cx);
+        if let Some(saved) = prefs.import_mappings.get(&key)
+            && self.model.apply_saved_mapping(saved) > 0
+        {
+            self.restored_saved_mapping = true;
+        }
     }
 
     pub fn focus_initial(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -181,6 +199,7 @@ impl ImportDialog {
             Ok(sample) => {
                 self.resample_error = None;
                 self.model.update_sample(sample);
+                self.try_restore_saved_mapping(cx);
                 self.rebuild_inferred_inputs(window, cx);
             }
             Err(e) => {
@@ -192,6 +211,10 @@ impl ImportDialog {
 
     fn confirm(&mut self, cx: &mut Context<Self>) {
         if let Ok(req) = self.model.build_request() {
+            if let Some(key) = self.model.mapping_key() {
+                let snap = self.model.saved_mapping_snapshot();
+                save_ui_prefs(cx, move |p| p.save_import_mapping(key, snap));
+            }
             cx.emit(ImportDialogEvent::Confirmed(
                 req,
                 Box::new(self.model.clone()),
@@ -325,6 +348,7 @@ impl ImportDialog {
                                     .hover(|d| d.bg(rgb(p.hover)))
                                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                         this.model.select_existing_table(val.clone());
+                                        this.try_restore_saved_mapping(cx);
                                         this.active_popover = None;
                                         this.sync_prod_input(window, cx);
                                         cx.notify();
@@ -687,9 +711,35 @@ impl ImportDialog {
                             .border_color(rgb(p.border))
                             .text_size(px(11.))
                             .text_color(rgb(p.muted))
-                            .child(format!(
-                                "Column mapping · {mapped} of {total} source columns mapped"
-                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(format!(
+                                        "Column mapping · {mapped} of {total} source columns mapped"
+                                    ))
+                                    .when(self.restored_saved_mapping, |d| {
+                                        d.child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(with_alpha(p.accent, 0.14))
+                                                .text_color(rgb(p.accent))
+                                                .child("Saved mapping"),
+                                        )
+                                        .child(
+                                            ghost_button("import-reset-mapping", "Auto-match", None)
+                                                .xsmall()
+                                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                    this.model.reset_mappings_to_auto();
+                                                    this.restored_saved_mapping = false;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
+                            )
                             .child(format!("{} rows sampled", self.model.sample.rows.len())),
                     )
                     .child(

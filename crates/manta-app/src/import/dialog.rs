@@ -1,5 +1,7 @@
 //! GPUI-free models for the Import Data and Import SQL dialogs.
 
+use std::collections::BTreeMap;
+
 use manta_core::connection::{EngineKind, EnvTag};
 use manta_core::driver::{ColumnInfo, ObjectSchema, RowErrorPolicy};
 
@@ -221,6 +223,71 @@ impl ImportDataModel {
         self.inferred_cols = infer_columns(self.engine, &sample);
         self.sample = sample;
         self.rebuild_mappings();
+    }
+
+    pub fn reset_mappings_to_auto(&mut self) {
+        self.rebuild_mappings();
+    }
+
+    /// Stable key for remembering column mappings per `(database, target_table)`.
+    pub fn mapping_key(&self) -> Option<String> {
+        if self.target_mode != TargetMode::Existing {
+            return None;
+        }
+        let tbl = self.existing_table.as_deref()?;
+        Some(format!("{}::{tbl}", self.database))
+    }
+
+    /// Snapshots the current source -> target column mapping for persistence in `ui.json`.
+    pub fn saved_mapping_snapshot(&self) -> BTreeMap<String, Option<String>> {
+        self.mappings
+            .iter()
+            .map(|m| (m.source_name.clone(), m.target_column.clone()))
+            .collect()
+    }
+
+    /// Applies a previously saved source -> target mapping onto `self.mappings`, validating that
+    /// every target column still exists in the current target table and avoiding duplicate target
+    /// assignments. Returns how many columns matched a saved entry.
+    pub fn apply_saved_mapping(&mut self, saved: &BTreeMap<String, Option<String>>) -> usize {
+        let valid_targets: Vec<String> = self
+            .writable_target_columns()
+            .into_iter()
+            .map(|c| c.name.clone())
+            .collect();
+        let mut applied = 0usize;
+        let mut assigned: Vec<String> = Vec::new();
+
+        for m in &mut self.mappings {
+            if let Some(choice) = saved.get(&m.source_name) {
+                match choice {
+                    None => {
+                        m.target_column = None;
+                        applied += 1;
+                    }
+                    Some(wanted) => {
+                        if let Some(actual) = valid_targets
+                            .iter()
+                            .find(|c| c.eq_ignore_ascii_case(wanted))
+                            && !assigned.iter().any(|u| u.eq_ignore_ascii_case(actual))
+                        {
+                            m.target_column = Some(actual.clone());
+                            assigned.push(actual.clone());
+                            applied += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for m in &mut self.mappings {
+            if !saved.contains_key(&m.source_name)
+                && let Some(t) = &m.target_column
+                && assigned.iter().any(|u| u.eq_ignore_ascii_case(t))
+            {
+                m.target_column = None;
+            }
+        }
+        applied
     }
 
     fn rebuild_mappings(&mut self) {
@@ -619,5 +686,16 @@ mod tests {
         assert_eq!(model.on_error, RowErrorPolicy::StopKeep);
         model.set_single_transaction(true);
         assert_eq!(model.on_error, RowErrorPolicy::Rollback);
+
+        assert_eq!(model.mapping_key().as_deref(), Some("app_db::public.orders"));
+        let mut saved = BTreeMap::new();
+        saved.insert("extra".into(), Some("status".into()));
+        saved.insert("Customer-ID".into(), None);
+        assert_eq!(model.apply_saved_mapping(&saved), 2);
+        assert_eq!(model.mappings[0].target_column, None);
+        assert_eq!(model.mappings[1].target_column.as_deref(), Some("status"));
+        let snap = model.saved_mapping_snapshot();
+        assert_eq!(snap.get("extra").and_then(|o| o.as_deref()), Some("status"));
+        assert_eq!(snap.get("Customer-ID"), Some(&None));
     }
 }

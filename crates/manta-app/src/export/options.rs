@@ -12,6 +12,10 @@ pub enum ExportFormat {
     Csv,
     Json,
     SqlInsert,
+    Xlsx,
+    Markdown,
+    Html,
+    Xml,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
