@@ -57,9 +57,12 @@ use manta_app::table_prefs::default_table_prefs_path;
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::env_label;
 use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, PaletteTarget};
+use manta_app::settings_state::{SettingsRoute, SettingsSection};
 use manta_app::ui::prefs::{
-    HistoryRetentionDays, PageSize, ThemePref, UiPrefs, default_ui_prefs_path,
+    AiUsagePrefs, HistoryRetentionDays, PageSize, ThemePref, UiPrefs, UsagePopoverDensity,
+    default_ui_prefs_path,
 };
+use manta_app::usage_state::UsageStore;
 use manta_app::ui::shortcuts::{
     self, CloseOverlay, ExportData, ImportFile, NewQuery, OpenApprovals, OpenCompareSync,
     OpenConnectionHub, OpenErDiagram, OpenPalette, OpenSettings, OpenShortcuts, OpenTable,
@@ -72,8 +75,13 @@ use manta_app::ui::tokens::{
     EXPLORER_DEFAULT_WIDTH, EXPLORER_MAX_WIDTH, EXPLORER_MIN_WIDTH, GridDensity,
     RIGHT_DOCK_DEFAULT_WIDTH, RIGHT_DOCK_MAX_WIDTH, RIGHT_DOCK_MIN_WIDTH,
 };
-use manta_core::agent::{AgentId, SessionBundle};
+use manta_core::agent::{AgentId, BuiltInAgent, SessionBundle};
+use manta_core::agent_account::{
+    ManagedAccount, create_managed_account_dir, current_user_home, remove_managed_account_dir,
+    resolve_account_env, resolve_provider_accounts, sanitize_account_id, supports_multi_account,
+};
 use manta_core::agent_detect::parse_command_line;
+use manta_core::agent_usage::{collect_account_usage, now_unix_secs};
 use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalState};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{
@@ -113,7 +121,6 @@ use crate::views::er_diagram::{ErDiagramEvent, ErDiagramView};
 use crate::views::import_dialog::{ImportDialog, ImportDialogEvent};
 use crate::views::import_sql_dialog::{ImportSqlDialog, ImportSqlDialogEvent};
 use crate::views::import_status::{FailedArtifact, ImportRetry, ImportWorktreeState};
-use crate::views::mcp_dialog::{McpDialog, McpDialogEvent, McpDialogProps};
 use crate::views::plus_menu::PlusMenuState;
 use crate::views::query_editor::{
     AskAgentSql, DraftChanged, FileLinked, LinkedSaved, OpenQueryTab, QuerySeed, QueryStores,
@@ -123,7 +130,7 @@ use crate::views::query_editor::{
 use crate::views::result_grid::ResultGrid;
 use crate::views::right_dock;
 use crate::views::routine_view::{RoutineEvent, RoutineView};
-use crate::views::settings_dialog::{SettingsDialog, SettingsEvent, SettingsPaths, SettingsTab};
+use crate::views::settings_page::{McpSectionProps, SettingsEvent, SettingsPage, SettingsPaths};
 use crate::views::shell_slot::ShellSlot;
 use crate::views::shortcuts_dialog::{ShortcutsDialog, ShortcutsDialogEvent};
 use crate::views::structure_editor::{StructureEditor, StructureEvent};
@@ -132,6 +139,7 @@ use crate::views::tabular_grid::{
     RequestInspectorToggle, SchemaDirtyChanged, TableSchemaChanged, TableView,
 };
 use crate::views::title_bar::{self, TitleBarProps};
+use crate::views::usage_bar;
 use workspace_pane::{DraggedTab, TabDrag};
 
 /// Size of a new agent PTY until the terminal view lays out and resizes it.
@@ -340,12 +348,16 @@ pub struct Shell {
     pub(crate) focus: FocusHandle,
     /// Why the last agent launch failed, shown above the workspace.
     agent_error: Option<String>,
-    /// Active MCP Server configuration modal, when open.
-    mcp_dialog: Option<(Entity<McpDialog>, Subscription)>,
-    /// Active Settings modal, when open.
-    settings_dialog: Option<(Entity<SettingsDialog>, Subscription)>,
-    /// Where keyboard focus returns when `settings_dialog` closes.
+    /// Active Full-Page Settings view, when open.
+    settings_page: Option<(Entity<SettingsPage>, Subscription)>,
+    /// Where keyboard focus returns when `settings_page` closes.
     settings_restore_focus: Option<FocusHandle>,
+    /// Live AI agent usage snapshots for the bottom status bar, floating popover, and Settings.
+    pub(crate) usage_store: UsageStore,
+    /// Whether the bottom-left Floating Usage Popover is open.
+    pub(crate) usage_popover_open: bool,
+    /// Active provider drilled into inside the Floating Usage Popover's inline account switcher.
+    pub(crate) usage_popover_provider: Option<BuiltInAgent>,
     /// Active Keyboard Shortcuts modal, when open.
     shortcuts_dialog: Option<(Entity<ShortcutsDialog>, Subscription)>,
     /// Where keyboard focus returns when `shortcuts_dialog` closes.
@@ -355,8 +367,8 @@ pub struct Shell {
     mcp_token_error: Option<String>,
     /// Column collapse flags as loaded at startup and toggled since (the theme lives in
     /// `ActiveTheme`). Never part of the workspace state: collapsing a column only hides it.
-    ui_prefs: UiPrefs,
-    services: Services,
+    pub(crate) ui_prefs: UiPrefs,
+    pub(crate) services: Services,
     /// `MANTA_GRID_TIMING=1`: when this frame's render began, taken by a paint-time canvas
     /// that prints `frame_ms` to stderr.
     frame_timer: Option<Rc<Cell<Option<Instant>>>>,
@@ -556,9 +568,11 @@ impl Shell {
             palette,
             focus,
             agent_error: None,
-            mcp_dialog: None,
-            settings_dialog: None,
+            settings_page: None,
             settings_restore_focus: None,
+            usage_store: UsageStore::default(),
+            usage_popover_open: false,
+            usage_popover_provider: None,
             shortcuts_dialog: None,
             shortcuts_restore_focus: None,
             mcp_token,
@@ -574,6 +588,7 @@ impl Shell {
         shell.sync_linked_connection_folders_on_startup(cx);
         shell.open_initial_data_file_if_requested(window, cx);
         shell.start_bridge_wiring(ui_events, window, cx);
+        shell.start_usage_polling(window, cx);
         shell
     }
 
@@ -1442,7 +1457,7 @@ impl Shell {
             PlusAction::OpenServerDashboard => self.open_server_dashboard_in_active(window, cx),
             PlusAction::LaunchAgent { id } => self.launch_agent(id, window, cx),
             PlusAction::ConfigureAiAgents => {
-                self.open_settings_dialog_on(SettingsTab::AiAgents, window, cx)
+                self.open_settings_route(SettingsRoute::section(SettingsSection::Agents), window, cx)
             }
             PlusAction::CustomCommand => self.launch_agent(AgentId::AdHocCustom, window, cx),
         }
@@ -1676,6 +1691,9 @@ impl Shell {
         match &id {
             AgentId::BuiltIn(b) => {
                 request.builtin_override = Some(self.ui_prefs.ai_agents.builtin_override(*b));
+                let active_id = self.ui_prefs.ai_agents.active_account_id(*b);
+                request.account_env =
+                    resolve_account_env(&self.services.data_dir, *b, active_id);
             }
             AgentId::CustomProfile(profile_id) => {
                 request.custom_profile = self
@@ -1770,6 +1788,12 @@ impl Shell {
             terminal.focus_handle(cx).focus(window, cx);
         }
         let conn = &request.connection;
+        let account_label = match &request.id {
+            AgentId::BuiltIn(b) if supports_multi_account(*b) => {
+                Some(self.ui_prefs.ai_agents.active_account_label(*b))
+            }
+            _ => None,
+        };
         let status = AgentStatus {
             engine: conn.engine,
             connection_name: conn.name.clone(),
@@ -1779,6 +1803,7 @@ impl Shell {
             access_mode: conn.access_mode,
             env_tag: conn.env_tag,
             cli_missing: !manta_cli_present(&request.cli_bin_dir),
+            account_label,
         };
         self.agents.insert(
             session_id,
@@ -3428,7 +3453,7 @@ impl Shell {
             AppAction::NewConnection => self.open_form(window, cx),
             AppAction::LaunchAgent(id) => self.launch_agent(id, window, cx),
             AppAction::OpenAiAgentSettings => {
-                self.open_settings_dialog_on(SettingsTab::AiAgents, window, cx)
+                self.open_settings_route(SettingsRoute::section(SettingsSection::Agents), window, cx)
             }
             AppAction::OpenApprovals => self.toggle_approvals(cx),
             AppAction::Reconnect => {
@@ -3873,8 +3898,7 @@ impl Shell {
             || self.manta_bundle_dialog.is_some()
             || self.profiles_dialog.is_some()
             || self.cloud_discovery_dialog.is_some()
-            || self.mcp_dialog.is_some()
-            || self.settings_dialog.is_some()
+            || self.settings_page.is_some()
             || self.shortcuts_dialog.is_some()
             || self.import_modal.is_some()
             || self.delete_confirm.is_some()
@@ -3924,12 +3948,8 @@ impl Shell {
             dialog.update(cx, |d, cx| d.focus_initial(window, cx));
             return;
         }
-        if let Some((dialog, _)) = &self.mcp_dialog {
-            dialog.update(cx, |d, cx| d.focus_initial(window, cx));
-            return;
-        }
-        if let Some((dialog, _)) = &self.settings_dialog {
-            dialog.update(cx, |d, cx| d.focus_initial(window, cx));
+        if let Some((page, _)) = &self.settings_page {
+            page.update(cx, |p, cx| p.focus_initial(window, cx));
             return;
         }
         if let Some((dialog, _)) = &self.shortcuts_dialog {
@@ -4028,10 +4048,13 @@ impl Shell {
             if !dialog.read(cx).is_saving() {
                 self.close_import_connections_dialog(window, cx);
             }
-        } else if self.mcp_dialog.is_some() {
-            self.close_mcp_dialog(window, cx);
-        } else if self.settings_dialog.is_some() {
-            self.close_settings_dialog(window, cx);
+        } else if let Some(page) = self.settings_page.as_ref().map(|(p, _)| p.clone()) {
+            let consumed = page.update(cx, |p, cx| p.handle_escape(window, cx));
+            if !consumed {
+                self.close_settings_page(window, cx);
+            }
+        } else if self.usage_popover_open {
+            self.set_usage_popover_open(false, cx);
         } else if self.shortcuts_dialog.is_some() {
             self.close_shortcuts_dialog(window, cx);
         } else if let Some(confirm) = &self.table_confirm {
@@ -4514,8 +4537,7 @@ impl Shell {
             || self.close_export_confirm.is_some()
             || self.table_confirm.is_some()
             || self.import_modal.is_some()
-            || self.mcp_dialog.is_some()
-            || self.settings_dialog.is_some()
+            || self.settings_page.is_some()
             || self.shortcuts_dialog.is_some()
             || self.connection_import_dialog.is_some()
             || self.backup_dialog.is_some()
@@ -6801,34 +6823,7 @@ impl Shell {
         }
     }
 
-    fn sync_mcp_dialog_view(&mut self, cx: &mut Context<Self>) {
-        let Some((dialog, _)) = &self.mcp_dialog else {
-            return;
-        };
-        let conns = match &self.connections {
-            Loadable::Ready(list) => list.clone(),
-            _ => Vec::new(),
-        };
-        let enabled = self.ui_prefs.mcp.enabled;
-        let token = self.mcp_token.clone();
-        let token_error = self.mcp_token_error.clone();
-        let disabled = self.ui_prefs.mcp.disabled_connections.clone();
-        dialog.update(cx, |d, cx| {
-            d.sync_state(enabled, token, token_error, conns, disabled, cx);
-        });
-    }
-
-    pub(crate) fn open_mcp_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_modal_open(cx) {
-            return;
-        }
-        if self.palette.open {
-            self.close_palette(window, cx);
-        }
-        if self.plus_menu.open {
-            self.set_plus_menu_open(self.plus_menu.group, false, window, cx);
-        }
-        self.dismiss_explorer_popovers();
+    fn build_mcp_section_props(&mut self) -> McpSectionProps {
         if self.ui_prefs.mcp.enabled && self.mcp_token.is_none() {
             match load_or_create_mcp_token(&self.services.data_dir) {
                 Ok(tok) => {
@@ -6839,7 +6834,7 @@ impl Shell {
                 Err(err) => self.mcp_token_error = Some(err),
             }
         }
-        let conns = match &self.connections {
+        let connections = match &self.connections {
             Loadable::Ready(list) => list.clone(),
             _ => Vec::new(),
         };
@@ -6847,7 +6842,7 @@ impl Shell {
             .services
             .cli_bin_dir
             .join(format!("manta{}", std::env::consts::EXE_SUFFIX));
-        let props = McpDialogProps {
+        McpSectionProps {
             enabled: self.ui_prefs.mcp.enabled,
             bridge_error: self.services.bridge.as_ref().err().cloned(),
             socket_path: self
@@ -6860,40 +6855,49 @@ impl Shell {
             cli_path,
             token: self.mcp_token.clone(),
             token_error: self.mcp_token_error.clone(),
-            connections: conns,
+            connections,
             disabled_connections: self.ui_prefs.mcp.disabled_connections.clone(),
-        };
-        let dialog = cx.new(|cx| McpDialog::new(props, cx));
-        dialog.update(cx, |d, cx| d.focus_initial(window, cx));
-        let sub = cx.subscribe_in(&dialog, window, |shell, _, ev: &McpDialogEvent, window, cx| {
-            match ev {
-                McpDialogEvent::ToggleEnabled(on) => shell.set_mcp_enabled(*on, cx),
-                McpDialogEvent::ToggleConnection(id) => shell.toggle_mcp_connection(id.clone(), cx),
-                McpDialogEvent::RegenerateToken => shell.regenerate_mcp_token_now(cx),
-                McpDialogEvent::Closed => shell.close_mcp_dialog(window, cx),
-            }
-        });
-        self.mcp_dialog = Some((dialog, sub));
-        cx.notify();
-    }
-
-    fn close_mcp_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mcp_dialog.take().is_some() {
-            self.focus.focus(window, cx);
-            cx.notify();
         }
     }
 
-    pub(crate) fn open_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_settings_dialog_on(SettingsTab::AppearanceAndGrid, window, cx);
+    fn sync_mcp_dialog_view(&mut self, cx: &mut Context<Self>) {
+        if self.settings_page.is_none() {
+            return;
+        }
+        let props = self.build_mcp_section_props();
+        if let Some((page, _)) = &self.settings_page {
+            page.update(cx, |p, cx| p.sync_mcp(props, cx));
+        }
     }
 
-    pub(crate) fn open_settings_dialog_on(
+    pub(crate) fn open_mcp_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_route(
+            SettingsRoute::section(SettingsSection::McpServer),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_route(
+            SettingsRoute::section(SettingsSection::Agents),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_settings_route(
         &mut self,
-        initial_tab: SettingsTab,
+        route: SettingsRoute,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(page) = self.settings_page.as_ref().map(|(p, _)| p.clone()) {
+            page.update(cx, |p, cx| p.navigate(route, window, cx));
+            page.update(cx, |p, cx| p.focus_initial(window, cx));
+            cx.notify();
+            return;
+        }
         if self.has_modal_open(cx) {
             return;
         }
@@ -6903,6 +6907,8 @@ impl Shell {
         if self.plus_menu.open {
             self.set_plus_menu_open(self.plus_menu.group, false, window, cx);
         }
+        self.usage_popover_open = false;
+        self.usage_popover_provider = None;
         self.dismiss_explorer_popovers();
 
         let prefs = current_ui_prefs(cx);
@@ -6910,6 +6916,7 @@ impl Shell {
             ui_prefs: default_ui_prefs_path(),
             table_prefs: default_table_prefs_path(),
             history_db: self.services.data_dir.join("history.db"),
+            data_dir: self.services.data_dir.clone(),
         };
         let detected = self
             .services
@@ -6917,23 +6924,285 @@ impl Shell {
             .read()
             .map(|c| c.detected.clone())
             .unwrap_or_default();
-        let dialog = cx.new(|cx| SettingsDialog::new(&prefs, paths, initial_tab, detected, window, cx));
-        let sub = cx.subscribe_in(&dialog, window, |shell, _, ev: &SettingsEvent, window, cx| {
+        let mcp_props = self.build_mcp_section_props();
+        let usage_snapshot = self.usage_store.clone();
+        let page = cx.new(|cx| {
+            SettingsPage::new(
+                &prefs,
+                paths,
+                route,
+                detected,
+                usage_snapshot,
+                mcp_props,
+                window,
+                cx,
+            )
+        });
+        let sub = cx.subscribe_in(&page, window, |shell, _, ev: &SettingsEvent, window, cx| {
             shell.handle_settings_event(ev, window, cx);
         });
         self.settings_restore_focus = window.focused(cx);
-        dialog.update(cx, |d, cx| d.focus_initial(window, cx));
-        self.settings_dialog = Some((dialog, sub));
+        page.update(cx, |p, cx| p.focus_initial(window, cx));
+        self.settings_page = Some((page, sub));
         cx.notify();
     }
 
-    fn close_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_dialog.take().is_some() {
+    fn close_settings_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_page.take().is_some() {
             let restore = self
                 .settings_restore_focus
                 .take()
                 .unwrap_or_else(|| self.focus.clone());
             restore.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_usage_popover_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.usage_popover_open = open;
+        if !open {
+            self.usage_popover_provider = None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_usage_display_mode(&mut self, cx: &mut Context<Self>) {
+        self.ui_prefs.ai_usage.display_mode = self.ui_prefs.ai_usage.display_mode.toggle();
+        let updated = self.ui_prefs.ai_usage;
+        save_ui_prefs(cx, move |prefs| prefs.ai_usage = updated);
+        if let Some((page, _)) = &self.settings_page {
+            page.update(cx, |p, cx| p.sync_usage_prefs(updated, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_usage_popover_density(
+        &mut self,
+        density: UsagePopoverDensity,
+        cx: &mut Context<Self>,
+    ) {
+        self.ui_prefs.ai_usage.popover_density = density;
+        let updated = self.ui_prefs.ai_usage;
+        save_ui_prefs(cx, move |prefs| prefs.ai_usage = updated);
+        if let Some((page, _)) = &self.settings_page {
+            page.update(cx, |p, cx| p.sync_usage_prefs(updated, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn usage_tracked_providers(&self) -> Vec<BuiltInAgent> {
+        let detected = self
+            .services
+            .agent_cache
+            .read()
+            .map(|c| c.detected.clone())
+            .unwrap_or_default();
+        let mut out: Vec<BuiltInAgent> = BuiltInAgent::ALL
+            .into_iter()
+            .filter(|a| {
+                matches!(
+                    a,
+                    BuiltInAgent::ClaudeCode | BuiltInAgent::Antigravity | BuiltInAgent::Codex
+                ) && detected.get(a).and_then(Option::as_ref).is_some()
+            })
+            .collect();
+        if out.is_empty() {
+            out.extend([
+                BuiltInAgent::ClaudeCode,
+                BuiltInAgent::Antigravity,
+                BuiltInAgent::Codex,
+            ]);
+        }
+        out
+    }
+
+    fn start_usage_polling(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_ai_usage(window, cx);
+        self._tasks.push(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(300))
+                    .await;
+                let ok = this
+                    .update_in(cx, |shell, window, cx| {
+                        shell.refresh_ai_usage(window, cx);
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub(crate) fn refresh_ai_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.usage_store.refreshing {
+            return;
+        }
+        self.usage_store.refreshing = true;
+        if let Some((page, _)) = &self.settings_page {
+            let snap = self.usage_store.clone();
+            page.update(cx, |p, cx| p.sync_usage_store(snap, cx));
+        }
+        cx.notify();
+
+        let providers = self.usage_tracked_providers();
+        let managed = self.ui_prefs.ai_agents.managed_accounts.clone();
+        let data_dir = self.services.data_dir.clone();
+        let detected = self
+            .services
+            .agent_cache
+            .read()
+            .map(|c| c.detected.clone())
+            .unwrap_or_default();
+
+        let job = self.services.runtime.spawn_blocking(move || {
+            let now = now_unix_secs();
+            let user_home = current_user_home();
+            let mut snaps = Vec::new();
+            for provider in providers {
+                let bin = detected.get(&provider).and_then(Option::as_ref).cloned();
+                let accounts =
+                    resolve_provider_accounts(provider, &managed, &data_dir, user_home.as_deref());
+                for acct in accounts {
+                    let iso_env = resolve_account_env(&data_dir, provider, &acct.id);
+                    snaps.push(collect_account_usage(
+                        provider,
+                        &acct.id,
+                        acct.home_dir.as_deref(),
+                        bin.as_deref(),
+                        &iso_env,
+                        now,
+                    ));
+                }
+            }
+            (snaps, now)
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok((snaps, now)) = job.await else {
+                return;
+            };
+            this.update(cx, |shell, cx| {
+                shell.usage_store.replace_all(snaps, now);
+                if let Some((page, _)) = &shell.settings_page {
+                    let snap = shell.usage_store.clone();
+                    page.update(cx, |p, cx| p.sync_usage_store(snap, cx));
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn switch_ai_account(
+        &mut self,
+        provider: BuiltInAgent,
+        account_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ui_prefs
+            .ai_agents
+            .set_active_account(provider, account_id);
+        let updated = self.ui_prefs.ai_agents.clone();
+        save_ui_prefs(cx, move |prefs| prefs.ai_agents = updated);
+        if let Some((page, _)) = &self.settings_page {
+            let synced = self.ui_prefs.ai_agents.clone();
+            page.update(cx, |p, cx| p.sync_ai_agents(synced, cx));
+        }
+        self.refresh_ai_usage(window, cx);
+        cx.notify();
+    }
+
+    fn add_ai_account(
+        &mut self,
+        provider: BuiltInAgent,
+        label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut id = sanitize_account_id(&label);
+        while self
+            .ui_prefs
+            .ai_agents
+            .managed_accounts
+            .iter()
+            .any(|a| a.provider == provider && a.id == id)
+        {
+            id = format!("{id}-{}", &uuid::Uuid::new_v4().simple().to_string()[..4]);
+        }
+        if let Err(err) = create_managed_account_dir(&self.services.data_dir, provider, &id) {
+            self.agent_error = Some(format!("Could not create account directory: {err}"));
+            cx.notify();
+            return;
+        }
+        let created_at_ms = (now_unix_secs().max(0) as u64) * 1000;
+        self.ui_prefs.ai_agents.add_managed_account(ManagedAccount {
+            id: id.clone(),
+            provider,
+            label,
+            created_at_ms,
+        });
+        self.ui_prefs
+            .ai_agents
+            .set_active_account(provider, id.clone());
+        let updated = self.ui_prefs.ai_agents.clone();
+        save_ui_prefs(cx, move |prefs| prefs.ai_agents = updated);
+        if let Some((page, _)) = &self.settings_page {
+            let synced = self.ui_prefs.ai_agents.clone();
+            page.update(cx, |p, cx| p.sync_ai_agents(synced, cx));
+        }
+        self.launch_account_login(provider, id, window, cx);
+    }
+
+    fn remove_ai_account(
+        &mut self,
+        provider: BuiltInAgent,
+        account_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = remove_managed_account_dir(&self.services.data_dir, provider, &account_id)
+        {
+            self.agent_error = Some(format!("Could not remove account directory: {err}"));
+            cx.notify();
+            return;
+        }
+        self.ui_prefs
+            .ai_agents
+            .remove_managed_account(provider, &account_id);
+        let updated = self.ui_prefs.ai_agents.clone();
+        save_ui_prefs(cx, move |prefs| prefs.ai_agents = updated);
+        if let Some((page, _)) = &self.settings_page {
+            let synced = self.ui_prefs.ai_agents.clone();
+            page.update(cx, |p, cx| p.sync_ai_agents(synced, cx));
+        }
+        self.refresh_ai_usage(window, cx);
+        cx.notify();
+    }
+
+    fn launch_account_login(
+        &mut self,
+        provider: BuiltInAgent,
+        account_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ui_prefs
+            .ai_agents
+            .set_active_account(provider, account_id);
+        let updated = self.ui_prefs.ai_agents.clone();
+        save_ui_prefs(cx, move |prefs| prefs.ai_agents = updated);
+        self.close_settings_page(window, cx);
+        if self.state.active_worktree_key().is_some() {
+            self.launch_agent(AgentId::BuiltIn(provider), window, cx);
+        } else {
+            self.agent_error = Some(format!(
+                "Open a connection first to launch {} and complete sign-in.",
+                provider.display_name()
+            ));
             cx.notify();
         }
     }
@@ -7013,7 +7282,40 @@ impl Shell {
             SettingsEvent::RescanAiAgents => {
                 self.rescan_ai_agents_in_background(true, window, cx);
             }
-            SettingsEvent::Closed => self.close_settings_dialog(window, cx),
+            SettingsEvent::SetUsagePrefs(usage_prefs) => {
+                let u: AiUsagePrefs = *usage_prefs;
+                self.ui_prefs.ai_usage = u;
+                save_ui_prefs(cx, move |prefs| prefs.ai_usage = u);
+                cx.notify();
+            }
+            SettingsEvent::RefreshUsage => {
+                self.refresh_ai_usage(window, cx);
+            }
+            SettingsEvent::SwitchAccount {
+                provider,
+                account_id,
+            } => {
+                self.switch_ai_account(*provider, account_id.clone(), window, cx);
+            }
+            SettingsEvent::AddAccount { provider, label } => {
+                self.add_ai_account(*provider, label.clone(), window, cx);
+            }
+            SettingsEvent::LaunchAccountLogin {
+                provider,
+                account_id,
+            } => {
+                self.launch_account_login(*provider, account_id.clone(), window, cx);
+            }
+            SettingsEvent::RemoveAccount {
+                provider,
+                account_id,
+            } => {
+                self.remove_ai_account(*provider, account_id.clone(), window, cx);
+            }
+            SettingsEvent::ToggleMcpEnabled(on) => self.set_mcp_enabled(*on, cx),
+            SettingsEvent::ToggleMcpConnection(id) => self.toggle_mcp_connection(id.clone(), cx),
+            SettingsEvent::RegenerateMcpToken => self.regenerate_mcp_token_now(cx),
+            SettingsEvent::Closed => self.close_settings_page(window, cx),
         }
     }
 
@@ -7045,10 +7347,11 @@ impl Shell {
             let Ok(detected) = job.await else {
                 return;
             };
-            this.update_in(cx, |shell, _, cx| {
-                if let Some((dialog, _)) = &shell.settings_dialog {
-                    dialog.update(cx, |d, cx| d.sync_detected_agents(detected, cx));
+            this.update_in(cx, |shell, window, cx| {
+                if let Some((page, _)) = &shell.settings_page {
+                    page.update(cx, |p, cx| p.sync_detected_agents(detected, cx));
                 }
+                shell.refresh_ai_usage(window, cx);
             })
             .ok();
         })
@@ -7309,30 +7612,30 @@ impl Render for Shell {
                 .map(|k| k.database.as_str())
         });
         let pending = self.pending_approvals();
-        let mcp_active = cfg!(unix)
-            && self.ui_prefs.mcp.enabled
+        let mcp_active = self.ui_prefs.mcp.enabled
             && self.mcp_token.is_some()
             && self.services.bridge.is_ok();
         let chrome = title_bar::chrome(window);
         let corners = chrome.corners;
+        let show_usage_bar = self.ui_prefs.ai_usage.show_bottom_bar && self.settings_page.is_none();
         // Surfaces that touch a window corner follow the frame's rounding (GPUI clips to
         // rectangles, so each one rounds its own corner).
-        let explorer_bl = px(if explorer_visible {
+        let explorer_bl = px(if explorer_visible && !show_usage_bar {
             corners.bottom_left
         } else {
             0.
         });
-        let center_bl = px(if !explorer_visible {
+        let center_bl = px(if !explorer_visible && !show_usage_bar {
             corners.bottom_left
         } else {
             0.
         });
-        let center_br = px(if !right_dock_visible {
+        let center_br = px(if !right_dock_visible && !show_usage_bar {
             corners.bottom_right
         } else {
             0.
         });
-        let dock_br = px(if right_dock_visible {
+        let dock_br = px(if right_dock_visible && !show_usage_bar {
             corners.bottom_right
         } else {
             0.
@@ -7458,6 +7761,14 @@ impl Render for Shell {
                         ),
                 ),
             )
+            .when(show_usage_bar, |d| {
+                d.child(usage_bar::render(
+                    self,
+                    corners.bottom_left,
+                    corners.bottom_right,
+                    cx,
+                ))
+            })
             .when(self.palette.open, |d| {
                 d.child(command_palette::render(&self.palette, cx))
             })
@@ -7475,11 +7786,8 @@ impl Render for Shell {
                 ImportModal::Data { view, .. } => d.child(view.clone()),
                 ImportModal::Sql { view, .. } => d.child(view.clone()),
             })
-            .when_some(self.mcp_dialog.as_ref(), |d, (dialog, _)| {
-                d.child(dialog.clone())
-            })
-            .when_some(self.settings_dialog.as_ref(), |d, (dialog, _)| {
-                d.child(dialog.clone())
+            .when_some(self.settings_page.as_ref(), |d, (page, _)| {
+                d.child(page.clone())
             })
             .when_some(self.shortcuts_dialog.as_ref(), |d, (dialog, _)| {
                 d.child(dialog.clone())

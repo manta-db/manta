@@ -12,8 +12,8 @@ use gpui_kit::*;
 use manta_app::backup::temp_secrets::TempSecretDir;
 use manta_app::state::TabId;
 use manta_app::ui::chrome::sub_strip_frame;
-use manta_app::ui::components::{access_pill, engine_badge, env_dot};
-use manta_app::ui::theme_runtime::{mono_font, palette, terminal_font};
+use manta_app::ui::components::{access_pill, engine_badge, env_dot, pill};
+use manta_app::ui::theme_runtime::{mono_font, palette, terminal_font, with_alpha};
 use manta_app::ui::tokens::{LIGHT, Palette};
 use manta_core::agent::AgentId;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
@@ -34,6 +34,8 @@ pub struct AgentStatus {
     pub env_tag: EnvTag,
     /// No `manta` binary next to the app, so the agent cannot reach the bridge.
     pub cli_missing: bool,
+    /// Optional isolated account profile label (e.g. `"Team · Clearer"` or `"System"`).
+    pub account_label: Option<String>,
 }
 
 /// A running (or exited) agent. Owned by the shell, keyed by `agent_session_id`, so switching
@@ -165,6 +167,9 @@ impl AgentTab {
                     ),
             )
             .child(cwd)
+            .when_some(s.account_label.clone(), |d, acct| {
+                d.child(pill(acct, None, p.muted, with_alpha(p.muted, 0.16)))
+            })
             .child(access_pill(s.access_mode, cx))
             .child(env_dot(s.env_tag, cx).flex_none())
     }
