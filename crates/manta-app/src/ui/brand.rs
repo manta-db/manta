@@ -79,3 +79,19 @@ pub fn agent_icon(id: &AgentId) -> IconName {
         AgentId::CustomProfile(_) | AgentId::AdHocCustom => IconName::Terminal,
     }
 }
+
+/// Subtle accent hue (`0xRRGGBB`) for each built-in CLI agent's icon tile and badges.
+pub const fn agent_accent_color(agent: BuiltInAgent) -> u32 {
+    match agent {
+        BuiltInAgent::ClaudeCode => 0xd97757,  // warm terracotta coral
+        BuiltInAgent::Antigravity => 0x4f9cf9, // sky blue
+        BuiltInAgent::Codex => 0x10b981,       // emerald
+        BuiltInAgent::GeminiCli => 0x8b5cf6,   // violet
+        BuiltInAgent::OpenCode => 0x38bdf8,    // cyan
+        BuiltInAgent::CursorAgent => 0x60a5fa, // blue
+        BuiltInAgent::Aider => 0x22c55e,       // green
+        BuiltInAgent::Goose => 0xf59e0b,       // amber
+        BuiltInAgent::Devin => 0x6366f1,       // indigo
+        BuiltInAgent::Pi => 0xec4899,          // pink
+    }
+}

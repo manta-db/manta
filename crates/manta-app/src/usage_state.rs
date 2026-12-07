@@ -51,6 +51,50 @@ pub const fn is_warning_usage(used_percent: u8) -> bool {
     used_percent >= 80
 }
 
+/// Visual severity tone for a progress bar, derived from true utilization regardless of
+/// whether the text displays `Used` or `Remaining`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageMeterTone {
+    /// Healthy utilization (`< 60%` used).
+    Healthy,
+    /// Moderate/elevated utilization (`60..85%` used).
+    Warning,
+    /// High/near-limit utilization (`>= 85%` used).
+    Critical,
+    /// Local token/message activity without a server-side cap.
+    Activity,
+}
+
+/// Computes semantic meter tone for `window`.
+pub fn meter_tone(window: &UsageWindow) -> UsageMeterTone {
+    match window.used_percent {
+        Some(used) if used >= 85 => UsageMeterTone::Critical,
+        Some(used) if used >= 60 => UsageMeterTone::Warning,
+        Some(_) => UsageMeterTone::Healthy,
+        None => UsageMeterTone::Activity,
+    }
+}
+
+/// Fill fraction (`0.0..=1.0`) for visual progress bars.
+/// Supports both percentage quota windows and local token activity windows (soft reference cap).
+pub fn visual_fill_fraction(window: &UsageWindow, mode: UsageDisplayMode) -> f32 {
+    if let Some(used) = window.used_percent {
+        return f32::from(displayed_percent(used, mode)) / 100.0;
+    }
+    if let Some(tokens) = window.local_tokens {
+        if tokens == 0 {
+            return 0.0;
+        }
+        let ref_cap: f64 = if window.id.contains("week") || window.label == "7d" {
+            5_000_000.0
+        } else {
+            500_000.0
+        };
+        return ((tokens as f64 / ref_cap).clamp(0.06, 1.0)) as f32;
+    }
+    0.0
+}
+
 /// Fill fraction (`0.0..=1.0`) for inline progress bars.
 pub fn bar_fill_fraction(window: &UsageWindow, mode: UsageDisplayMode) -> Option<f32> {
     window
@@ -199,5 +243,15 @@ mod tests {
             snapshot_reset_caption(&snap).as_deref(),
             Some("Resets in 3h 47m")
         );
+        assert_eq!(meter_tone(&snap.windows[0]), UsageMeterTone::Healthy);
+        assert_eq!(meter_tone(&snap.windows[1]), UsageMeterTone::Warning);
+        assert_eq!(
+            meter_tone(&sample_window("5h", "5h", Some(90), None)),
+            UsageMeterTone::Critical
+        );
+
+        let local = sample_window("5h", "5h", None, Some(250_000));
+        assert_eq!(meter_tone(&local), UsageMeterTone::Activity);
+        assert!((visual_fill_fraction(&local, UsageDisplayMode::Used) - 0.5).abs() < 0.01);
     }
 }

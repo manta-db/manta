@@ -34,8 +34,8 @@ use manta_app::ui::prefs::{
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_app::ui::tokens::{GridDensity, Palette, TITLE_BAR_HEIGHT};
 use manta_app::usage_state::{
-    UsageStore, bar_fill_fraction, format_snapshot_compact, format_window_value,
-    headline_metric_badge, is_warning_usage, snapshot_reset_caption,
+    UsageStore, format_snapshot_compact, format_window_value, headline_metric_badge, meter_tone,
+    snapshot_reset_caption, visual_fill_fraction,
 };
 use manta_core::agent::{AgentId, BuiltInAgent, CustomAgentProfile};
 use manta_core::agent_account::{
@@ -43,9 +43,13 @@ use manta_core::agent_account::{
 };
 use manta_core::connection::ConnectionConfig;
 
+use crate::views::usage_bar::{
+    agent_icon_tile, meter_color, progress_track, render_windows_two_col,
+};
+
 const SIDEBAR_WIDTH: f32 = 236.;
 const TOPBAR_HEIGHT: f32 = 44.;
-const CONTENT_MAX_WIDTH: f32 = 670.;
+const CONTENT_MAX_WIDTH: f32 = 720.;
 
 #[derive(Debug, Clone)]
 pub struct SettingsPaths {
@@ -405,6 +409,40 @@ impl SettingsPage {
     }
 
     // ─── Orca Card Primitives ─────────────────────────────────────────────────
+
+    fn page_hero(
+        title: &'static str,
+        subtitle: &'static str,
+        trailing: Option<AnyElement>,
+        p: &Palette,
+    ) -> Div {
+        div()
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap_4()
+            .pb_1()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.text))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .child(subtitle),
+                    ),
+            )
+            .children(trailing)
+    }
 
     fn card(p: &Palette) -> Div {
         div()
@@ -932,14 +970,20 @@ impl SettingsPage {
             };
             let acct_id = self.ai_agents.active_account_id(agent).to_string();
             let acct_label = self.ai_agents.active_account_label(agent);
-            let metric_badge = self
-                .usage_store
-                .get(agent, &acct_id)
-                .and_then(|s| headline_metric_badge(s, self.ai_usage.display_mode));
-            let chip_text = match metric_badge {
-                Some(m) => format!("{acct_label} · {m}"),
-                None => acct_label,
-            };
+            let snap = self.usage_store.get(agent, &acct_id);
+            let metric_badge =
+                snap.and_then(|s| headline_metric_badge(s, self.ai_usage.display_mode));
+            let headline_bar = snap.and_then(|s| {
+                let w = s
+                    .windows
+                    .iter()
+                    .max_by_key(|w| w.used_percent.unwrap_or(0))
+                    .or_else(|| s.windows.first())?;
+                Some((
+                    visual_fill_fraction(w, self.ai_usage.display_mode),
+                    meter_color(meter_tone(w), p),
+                ))
+            });
 
             div()
                 .id(("settings-agent-row", agent as usize))
@@ -962,11 +1006,11 @@ impl SettingsPage {
                         .flex()
                         .items_center()
                         .gap_3()
-                        .child(
+                        .child(if dimmed {
                             div()
-                                .w(px(30.))
-                                .h(px(30.))
-                                .rounded(px(7.))
+                                .w(px(32.))
+                                .h(px(32.))
+                                .rounded(px(8.))
                                 .bg(rgb(p.bg))
                                 .border_1()
                                 .border_color(rgb(p.border))
@@ -977,9 +1021,11 @@ impl SettingsPage {
                                 .child(
                                     Icon::new(agent_icon(&AgentId::BuiltIn(agent)))
                                         .size_4()
-                                        .text_color(rgb(if dimmed { p.muted } else { p.text })),
-                                ),
-                        )
+                                        .text_color(rgb(p.muted)),
+                                )
+                        } else {
+                            agent_icon_tile(agent, 32., 16.)
+                        })
                         .child(
                             div()
                                 .flex_1()
@@ -1032,14 +1078,32 @@ impl SettingsPage {
                             d.child(
                                 div()
                                     .px_2()
-                                    .py(px(2.))
+                                    .py(px(3.))
                                     .rounded(px(6.))
                                     .bg(rgb(p.bg))
                                     .border_1()
                                     .border_color(rgb(p.border))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
                                     .text_size(px(11.))
                                     .text_color(rgb(p.muted))
-                                    .child(chip_text),
+                                    .child(acct_label)
+                                    .when_some(headline_bar, |c, (fill, col)| {
+                                        c.child(
+                                            div()
+                                                .w(px(28.))
+                                                .child(progress_track(fill, col, 4., p)),
+                                        )
+                                    })
+                                    .when_some(metric_badge, |c, m| {
+                                        c.child(
+                                            div()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(p.text))
+                                                .child(m),
+                                        )
+                                    }),
                             )
                         })
                         .child(
@@ -1271,6 +1335,12 @@ impl SettingsPage {
             .flex()
             .flex_col()
             .gap_6()
+            .child(Self::page_hero(
+                "AI Agents",
+                "Manage embedded CLI coding agents, isolated provider accounts, and launch defaults.",
+                None,
+                p,
+            ))
             .child(
                 div()
                     .flex()
@@ -1309,23 +1379,7 @@ impl SettingsPage {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(
-                        div()
-                            .w(px(36.))
-                            .h(px(36.))
-                            .rounded(px(8.))
-                            .bg(rgb(p.panel))
-                            .border_1()
-                            .border_color(rgb(p.border))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                Icon::new(agent_icon(&AgentId::BuiltIn(agent)))
-                                    .size_5()
-                                    .text_color(rgb(p.text)),
-                            ),
-                    )
+                    .child(agent_icon_tile(agent, 40., 20.))
                     .child(
                         div()
                             .flex()
@@ -1521,7 +1575,6 @@ impl SettingsPage {
             let acct_id_remove = acct.id.clone();
 
             let snap = self.usage_store.get(provider, &acct.id);
-            let usage_line = snap.map(|s| format_snapshot_compact(s, self.ai_usage.display_mode));
             let meta_line = match (&acct.email, &acct.organization) {
                 (Some(e), Some(o)) => Some(format!("{e} · {o}")),
                 (Some(e), None) => Some(e.clone()),
@@ -1531,134 +1584,175 @@ impl SettingsPage {
                     .as_ref()
                     .map(|d| d.display().to_string()),
             };
+            let radio = div()
+                .w(px(14.))
+                .h(px(14.))
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(if is_active { p.success } else { p.muted }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_none()
+                .mt(px(3.))
+                .when(is_active, |d| {
+                    d.child(div().w(px(7.)).h(px(7.)).rounded_full().bg(rgb(p.success)))
+                });
 
             div()
                 .px_4()
-                .py_3()
+                .py_3p5()
                 .when(idx > 0, |d| d.border_t_1().border_color(rgb(p.border)))
                 .when(is_active, |d| d.bg(with_alpha(p.selected, 0.45)))
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
+                .flex_col()
+                .gap_2p5()
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
                         .flex()
-                        .flex_col()
-                        .gap_0p5()
+                        .items_start()
+                        .justify_between()
+                        .gap_3()
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
-                                .items_center()
-                                .gap_2()
+                                .items_start()
+                                .gap_2p5()
+                                .child(radio)
                                 .child(
                                     div()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(p.text))
-                                        .child(acct.label.clone()),
-                                )
-                                .when_some(acct.plan_type.clone(), |d, plan| {
-                                    d.child(pill(
-                                        plan,
-                                        None,
-                                        p.muted,
-                                        with_alpha(p.muted, 0.16),
-                                    ))
-                                })
-                                .when(is_active, |d| {
-                                    d.child(pill(
-                                        "Active",
-                                        None,
-                                        p.success,
-                                        with_alpha(p.success, 0.14),
-                                    ))
-                                }),
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(p.text))
+                                                        .child(acct.label.clone()),
+                                                )
+                                                .when_some(acct.plan_type.clone(), |d, plan| {
+                                                    d.child(pill(
+                                                        plan,
+                                                        None,
+                                                        p.muted,
+                                                        with_alpha(p.muted, 0.16),
+                                                    ))
+                                                })
+                                                .when(is_active, |d| {
+                                                    d.child(pill(
+                                                        "Active",
+                                                        None,
+                                                        p.success,
+                                                        with_alpha(p.success, 0.14),
+                                                    ))
+                                                }),
+                                        )
+                                        .when_some(meta_line, |d, meta| {
+                                            d.child(
+                                                div()
+                                                    .font_family(mono.clone())
+                                                    .text_size(px(11.))
+                                                    .text_color(rgb(p.muted))
+                                                    .truncate()
+                                                    .child(meta),
+                                            )
+                                        }),
+                                ),
                         )
-                        .when_some(meta_line, |d, meta| {
-                            d.child(
-                                div()
-                                    .font_family(mono.clone())
-                                    .text_size(px(11.))
-                                    .text_color(rgb(p.muted))
-                                    .truncate()
-                                    .child(meta),
-                            )
-                        })
-                        .when_some(usage_line, |d, u| {
-                            d.child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(p.text))
-                                    .child(u),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .when(!is_active, |d| {
-                            d.child(
-                                primary_button(
-                                    SharedString::from(format!(
-                                        "acct-use-{}-{}",
-                                        provider.slug(),
-                                        acct.id
-                                    )),
-                                    "Use",
-                                    None,
-                                )
-                                .on_click(cx.listener(
-                                    move |_, _: &ClickEvent, _, cx| {
-                                        cx.emit(SettingsEvent::SwitchAccount {
-                                            provider,
-                                            account_id: acct_id_switch.clone(),
-                                        });
-                                    },
-                                )),
-                            )
-                        })
                         .child(
-                            ghost_button(
-                                SharedString::from(format!(
-                                    "acct-login-{}-{}",
-                                    provider.slug(),
-                                    acct.id
-                                )),
-                                "Sign in",
-                                Some(IconName::Terminal),
-                            )
-                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                cx.emit(SettingsEvent::LaunchAccountLogin {
-                                    provider,
-                                    account_id: acct_id_login.clone(),
-                                });
-                            })),
-                        )
-                        .when(!acct.is_system, |d| {
-                            d.child(
-                                Button::new(SharedString::from(format!(
-                                    "acct-del-{}-{}",
-                                    provider.slug(),
-                                    acct.id
-                                )))
-                                .icon(IconName::Trash)
-                                .xsmall()
-                                .ghost()
-                                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                    cx.emit(SettingsEvent::RemoveAccount {
-                                        provider,
-                                        account_id: acct_id_remove.clone(),
-                                    });
-                                })),
-                            )
-                        }),
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .when(!is_active, |d| {
+                                    d.child(
+                                        primary_button(
+                                            SharedString::from(format!(
+                                                "acct-use-{}-{}",
+                                                provider.slug(),
+                                                acct.id
+                                            )),
+                                            "Use",
+                                            None,
+                                        )
+                                        .on_click(cx.listener(
+                                            move |_, _: &ClickEvent, _, cx| {
+                                                cx.emit(SettingsEvent::SwitchAccount {
+                                                    provider,
+                                                    account_id: acct_id_switch.clone(),
+                                                });
+                                            },
+                                        )),
+                                    )
+                                })
+                                .child(
+                                    ghost_button(
+                                        SharedString::from(format!(
+                                            "acct-login-{}-{}",
+                                            provider.slug(),
+                                            acct.id
+                                        )),
+                                        "Sign in",
+                                        Some(IconName::Terminal),
+                                    )
+                                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                        cx.emit(SettingsEvent::LaunchAccountLogin {
+                                            provider,
+                                            account_id: acct_id_login.clone(),
+                                        });
+                                    })),
+                                )
+                                .when(!acct.is_system, |d| {
+                                    d.child(
+                                        Button::new(SharedString::from(format!(
+                                            "acct-del-{}-{}",
+                                            provider.slug(),
+                                            acct.id
+                                        )))
+                                        .icon(IconName::Trash)
+                                        .xsmall()
+                                        .ghost()
+                                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                            cx.emit(SettingsEvent::RemoveAccount {
+                                                provider,
+                                                account_id: acct_id_remove.clone(),
+                                            });
+                                        })),
+                                    )
+                                }),
+                        ),
                 )
+                .when_some(snap, |d, s| {
+                    if !s.windows.is_empty() {
+                        d.child(
+                            div().pl(px(24.)).child(render_windows_two_col(
+                                &s.windows,
+                                self.ai_usage.display_mode,
+                                5.,
+                                p,
+                            )),
+                        )
+                    } else {
+                        d.child(
+                            div()
+                                .pl(px(24.))
+                                .text_size(px(11.))
+                                .text_color(rgb(p.muted))
+                                .child(format_snapshot_compact(s, self.ai_usage.display_mode)),
+                        )
+                    }
+                })
         });
 
         let add_form = adding_here.then(|| {
@@ -1764,25 +1858,12 @@ impl SettingsPage {
             .flex()
             .flex_col()
             .gap_6()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(p.text))
-                            .child("AI Provider Accounts"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(p.muted))
-                            .child("Run multiple subscriptions side-by-side with isolated profile directories. Your System account is never modified or deleted."),
-                    ),
-            )
+            .child(Self::page_hero(
+                "AI Provider Accounts",
+                "Run multiple subscriptions side-by-side with isolated profile directories. Your System account is never modified or deleted.",
+                None,
+                p,
+            ))
             .children(
                 providers
                     .into_iter()
@@ -1887,149 +1968,224 @@ impl SettingsPage {
             })
             .collect();
 
-        let rate_rows = tracked_providers.into_iter().enumerate().map(|(idx, agent)| {
+        let detected_count = self
+            .detected_agents
+            .values()
+            .filter(|v| v.is_some())
+            .count();
+        let managed_count = self.ai_agents.managed_accounts.len();
+
+        let kpi_card = |label: &'static str, value: String, sub: &'static str| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .p_3p5()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.panel))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_xs().text_color(rgb(p.muted)).child(label))
+                .child(
+                    div()
+                        .text_size(px(18.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.text))
+                        .child(value),
+                )
+                .child(div().text_size(px(11.)).text_color(rgb(p.muted)).child(sub))
+        };
+
+        let kpi_strip = div()
+            .flex()
+            .items_stretch()
+            .gap_3()
+            .child(kpi_card(
+                "Detected CLIs",
+                format!("{detected_count} / {}", BuiltInAgent::ALL.len()),
+                "Available on PATH",
+            ))
+            .child(kpi_card(
+                "Isolated Profiles",
+                format!("{}", managed_count + tracked_providers.len()),
+                "System + managed accounts",
+            ))
+            .child(kpi_card(
+                "Meter Mode",
+                match self.ai_usage.display_mode {
+                    UsageDisplayMode::Used => "Used %".to_string(),
+                    UsageDisplayMode::Remaining => "Remaining %".to_string(),
+                },
+                "Applied to bar & popover",
+            ));
+
+        let provider_cards = tracked_providers.into_iter().map(|agent| {
             let acct_id = self.ai_agents.active_account_id(agent).to_string();
             let acct_label = self.ai_agents.active_account_label(agent);
             let snap = self.usage_store.get(agent, &acct_id);
             let reset_cap = snap.and_then(snapshot_reset_caption);
 
-            let metrics_row = match snap {
-                Some(s) if !s.windows.is_empty() => div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_3()
-                    .mt_1()
-                    .children(s.windows.iter().map(|w| {
-                        let frac = bar_fill_fraction(w, self.ai_usage.display_mode);
-                        let warn = w.used_percent.is_some_and(is_warning_usage);
-                        let val = format_window_value(w, self.ai_usage.display_mode);
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_size(px(11.5))
-                            .child(div().text_color(rgb(p.muted)).child(w.label.clone()))
-                            .when_some(frac, |d, f| {
-                                d.child(
-                                    div()
-                                        .w(px(44.))
-                                        .h(px(4.))
-                                        .rounded_full()
-                                        .bg(rgb(p.border))
-                                        .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .w(relative(f))
-                                                .rounded_full()
-                                                .bg(rgb(if warn { p.warning } else { p.text })),
-                                        ),
-                                )
-                            })
-                            .child(
+            let meter_grid = match snap {
+                Some(s) if !s.windows.is_empty() => {
+                    let mut rows: Vec<Div> = Vec::new();
+                    for pair in s.windows.chunks(2) {
+                        let mut row = div().flex().items_stretch().gap_3();
+                        for w in pair {
+                            let fill = visual_fill_fraction(w, self.ai_usage.display_mode);
+                            let col = meter_color(meter_tone(w), p);
+                            let val = format_window_value(w, self.ai_usage.display_mode);
+                            let sub_right = w
+                                .reset_short
+                                .as_ref()
+                                .map(|r| format!("Resets in {r}"))
+                                .or_else(|| {
+                                    w.local_messages.map(|m| format!("{m} messages"))
+                                });
+                            row = row.child(
                                 div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(p.text))
-                                    .child(val),
-                            )
-                    }))
-                    .into_any_element(),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .p_3()
+                                    .rounded(px(8.))
+                                    .bg(rgb(p.bg))
+                                    .border_1()
+                                    .border_color(rgb(p.border))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_baseline()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(p.muted))
+                                                    .child(w.label.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(14.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(p.text))
+                                                    .child(val),
+                                            ),
+                                    )
+                                    .child(progress_track(fill, col, 6., p))
+                                    .when_some(sub_right, |d, txt| {
+                                        d.child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(p.muted))
+                                                .child(txt),
+                                        )
+                                    }),
+                            );
+                        }
+                        if pair.len() == 1 {
+                            row = row.child(div().flex_1());
+                        }
+                        rows.push(row);
+                    }
+                    div().flex().flex_col().gap_2p5().children(rows).into_any_element()
+                }
                 Some(s) => div()
-                    .mt_0p5()
+                    .p_3()
+                    .rounded(px(8.))
+                    .bg(rgb(p.bg))
                     .text_xs()
                     .text_color(rgb(p.muted))
                     .child(format_snapshot_compact(s, self.ai_usage.display_mode))
                     .into_any_element(),
                 None => div()
-                    .mt_0p5()
+                    .p_3()
+                    .rounded(px(8.))
+                    .bg(rgb(p.bg))
                     .text_xs()
                     .text_color(rgb(p.muted))
-                    .child("Not fetched yet — click Refresh Now")
+                    .child("Not fetched yet — click Refresh Now.")
                     .into_any_element(),
             };
 
-            div()
-                .id(("settings-usage-prov", agent as usize))
-                .px_4()
-                .py_3()
-                .when(idx > 0, |d| d.border_t_1().border_color(rgb(p.border)))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(p.hover)))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.navigate(SettingsRoute::agent_detail(agent), window, cx);
-                }))
+            Self::card(p)
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
+                        .id(("settings-usage-prov", agent as usize))
+                        .px_4()
+                        .py_3()
                         .flex()
                         .items_center()
+                        .justify_between()
                         .gap_3()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(p.hover)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.navigate(SettingsRoute::agent_detail(agent), window, cx);
+                        }))
                         .child(
                             div()
-                                .w(px(30.))
-                                .h(px(30.))
-                                .rounded(px(7.))
-                                .bg(rgb(p.bg))
-                                .border_1()
-                                .border_color(rgb(p.border))
                                 .flex()
                                 .items_center()
-                                .justify_center()
-                                .flex_none()
+                                .gap_3()
+                                .child(agent_icon_tile(agent, 32., 16.))
                                 .child(
-                                    Icon::new(agent_icon(&AgentId::BuiltIn(agent)))
-                                        .size_4()
-                                        .text_color(rgb(p.text)),
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(p.text))
+                                                        .child(agent.display_name()),
+                                                )
+                                                .child(pill(
+                                                    acct_label,
+                                                    None,
+                                                    p.muted,
+                                                    with_alpha(p.muted, 0.15),
+                                                )),
+                                        )
+                                        .when_some(reset_cap, |d, r| {
+                                            d.child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(rgb(p.muted))
+                                                    .child(r),
+                                            )
+                                        }),
                                 ),
                         )
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
                                 .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(p.text))
-                                                .child(agent.display_name()),
-                                        )
-                                        .child(pill(
-                                            acct_label,
-                                            None,
-                                            p.muted,
-                                            with_alpha(p.muted, 0.15),
-                                        )),
-                                )
-                                .child(metrics_row),
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(rgb(p.muted))
+                                .child("Accounts")
+                                .child(Icon::new(IconName::ChevronRight).size_3p5()),
                         ),
                 )
                 .child(
                     div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .when_some(reset_cap, |d, r| {
-                            d.child(div().text_xs().text_color(rgb(p.muted)).child(r))
-                        })
-                        .child(
-                            Icon::new(IconName::ChevronRight)
-                                .size_4()
-                                .text_color(rgb(p.muted)),
-                        ),
+                        .px_4()
+                        .pb_4()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(rgb(p.border))
+                        .child(meter_grid),
                 )
         });
 
@@ -2037,46 +2193,48 @@ impl SettingsPage {
             .flex()
             .flex_col()
             .gap_6()
+            .child(Self::page_hero(
+                "Usage & Limits",
+                "Track 5-hour and weekly rate limits, model groups, and local CLI activity across accounts.",
+                Some(
+                    ghost_button(
+                        "settings-usage-refresh",
+                        if self.usage_store.refreshing {
+                            "Refreshing…"
+                        } else {
+                            "Refresh Now"
+                        },
+                        Some(IconName::RefreshCw),
+                    )
+                    .disabled(self.usage_store.refreshing)
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                        cx.emit(SettingsEvent::RefreshUsage);
+                    }))
+                    .into_any_element(),
+                ),
+                p,
+            ))
+            .child(kpi_strip)
             .child(
                 div()
                     .flex()
                     .flex_col()
+                    .gap_3()
                     .child(Self::section_header(
-                        "Display & Telemetry",
+                        "Live Rate Limits & Activity",
                         None,
+                        Some("Click any provider header to compare or switch accounts."),
                         None,
-                        Some(
-                            ghost_button(
-                                "settings-usage-refresh",
-                                if self.usage_store.refreshing {
-                                    "Refreshing…"
-                                } else {
-                                    "Refresh Now"
-                                },
-                                Some(IconName::RefreshCw),
-                            )
-                            .disabled(self.usage_store.refreshing)
-                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                                cx.emit(SettingsEvent::RefreshUsage);
-                            }))
-                            .into_any_element(),
-                        ),
                         p,
                     ))
-                    .child(display_card),
+                    .children(provider_cards),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::section_header(
-                        "Live Rate Limits & Activity",
-                        None,
-                        Some("Click any provider to compare or switch accounts."),
-                        None,
-                        p,
-                    ))
-                    .child(Self::card(p).children(rate_rows)),
+                    .child(Self::section_header("Display & Telemetry", None, None, None, p))
+                    .child(display_card),
             )
     }
 
@@ -2307,6 +2465,12 @@ impl SettingsPage {
             .flex()
             .flex_col()
             .gap_6()
+            .child(Self::page_hero(
+                "MCP Server",
+                "Connect external coding agents and IDEs to Manta over local IPC without sharing database credentials.",
+                None,
+                p,
+            ))
             .when_some(self.mcp.bridge_error.clone(), |d, err| {
                 d.child(warning_banner(
                     p.danger,
@@ -2409,11 +2573,21 @@ impl SettingsPage {
             }),
         );
 
-        div().flex().flex_col().gap_6().child(
-            div()
-                .flex()
-                .flex_col()
-                .child(Self::section_header("Appearance", None, None, None, p))
+        div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .child(Self::page_hero(
+                "Appearance & General",
+                "Customize Manta's color theme and grid row density across workspaces.",
+                None,
+                p,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(Self::section_header("Appearance", None, None, None, p))
                 .child(
                     Self::card(p)
                         .child(Self::card_row(
@@ -2481,11 +2655,21 @@ impl SettingsPage {
                 cx.notify();
             }));
 
-        div().flex().flex_col().gap_6().child(
-            div()
-                .flex()
-                .flex_col()
-                .child(Self::section_header("Data Grid & Explorer", None, None, None, p))
+        div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .child(Self::page_hero(
+                "Data Grid & Explorer",
+                "Control pagination, SQL query row caps, and sidebar connection layout.",
+                None,
+                p,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(Self::section_header("Data Grid & Explorer", None, None, None, p))
                 .child(
                     Self::card(p)
                         .child(Self::card_row(
@@ -2543,11 +2727,21 @@ impl SettingsPage {
             }),
         );
 
-        div().flex().flex_col().gap_6().child(
-            div()
-                .flex()
-                .flex_col()
-                .child(Self::section_header("Query History", None, None, None, p))
+        div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .child(Self::page_hero(
+                "Query History",
+                "Manage local SQL execution recording and automatic retention pruning.",
+                None,
+                p,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(Self::section_header("Query History", None, None, None, p))
                 .child(
                     Self::card(p)
                         .child(Self::card_row(
@@ -2654,6 +2848,12 @@ impl SettingsPage {
             .flex()
             .flex_col()
             .gap_6()
+            .child(Self::page_hero(
+                "Storage & Layouts",
+                "Inspect local configuration, data, session, and isolated account directories.",
+                None,
+                p,
+            ))
             .child(
                 div()
                     .flex()
