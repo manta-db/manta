@@ -122,13 +122,15 @@ impl SshTunnelManager {
 
     /// Connects, verifies the host key (on both hops when a jump host is configured),
     /// authenticates and starts a loopback listener forwarding to `remote_host:remote_port`.
-    pub async fn open(
+    async fn connect_authenticated_session(
         &self,
         cfg: &SshConfig,
         secrets: &ResolvedSecrets,
-        remote_host: &str,
-        remote_port: u16,
-    ) -> Result<SshTunnel> {
+    ) -> Result<(
+        Handle<HostKeyVerifier>,
+        oneshot::Receiver<()>,
+        Option<(Arc<Handle<HostKeyVerifier>>, oneshot::Receiver<()>)>,
+    )> {
         let mut files = self.known_hosts_files.clone();
         files.push(self.trust_store.clone());
 
@@ -236,6 +238,180 @@ impl SshTunnelManager {
             }
             return Err(err);
         }
+        Ok((session, session_closed, jump_state))
+    }
+
+    /// Downloads `remote_path` over SSH exec (`cat -- <path>`) into `local_path`.
+    pub async fn download_file(
+        &self,
+        cfg: &SshConfig,
+        secrets: &ResolvedSecrets,
+        remote_path: &str,
+        local_path: &Path,
+    ) -> Result<()> {
+        let (session, _closed, jump_state) = self.connect_authenticated_session(cfg, secrets).await?;
+        let res = async {
+            let mut channel = session
+                .channel_open_session()
+                .await
+                .map_err(|e| MantaError::Connection(format!("SSH open session failed: {e}")))?;
+            let cmd = format!("cat -- {}", shell_single_quote(remote_path));
+            channel
+                .exec(true, cmd.as_bytes())
+                .await
+                .map_err(|e| MantaError::Connection(format!("SSH exec failed: {e}")))?;
+
+            let mut file = tokio::fs::File::create(local_path)
+                .await
+                .map_err(|e| MantaError::Connection(format!("create local temp file: {e}")))?;
+            let mut stderr = Vec::new();
+            let mut exit_status: Option<u32> = None;
+
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    russh::ChannelMsg::Data { data } => {
+                        file.write_all(&data).await.map_err(|e| {
+                            MantaError::Connection(format!("write local temp file: {e}"))
+                        })?;
+                    }
+                    russh::ChannelMsg::ExtendedData { data, ext: 1 } => {
+                        if stderr.len() < MAX_STDERR_BYTES {
+                            stderr.extend_from_slice(&data);
+                        }
+                    }
+                    russh::ChannelMsg::ExitStatus { exit_status: code } => {
+                        exit_status = Some(code);
+                    }
+                    _ => {}
+                }
+            }
+            file.flush()
+                .await
+                .map_err(|e| MantaError::Connection(format!("flush local temp file: {e}")))?;
+
+            if exit_status.unwrap_or(1) != 0 {
+                let err_text = String::from_utf8_lossy(&stderr).trim().to_string();
+                return Err(MantaError::Connection(format!(
+                    "SSH download of `{remote_path}` failed (exit {}){}",
+                    exit_status.unwrap_or(1),
+                    if err_text.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {err_text}")
+                    }
+                )));
+            }
+            Ok(())
+        }
+        .await;
+
+        let _ = session
+            .disconnect(Disconnect::ByApplication, "done", "en")
+            .await;
+        if let Some((jump_handle, _)) = jump_state {
+            let _ = jump_handle
+                .disconnect(Disconnect::ByApplication, "done", "en")
+                .await;
+        }
+        res
+    }
+
+    /// Atomically uploads `local_path` to `remote_path` over SSH exec (`cat > tmp && mv tmp dst`).
+    pub async fn upload_file(
+        &self,
+        cfg: &SshConfig,
+        secrets: &ResolvedSecrets,
+        local_path: &Path,
+        remote_path: &str,
+    ) -> Result<()> {
+        let (session, _closed, jump_state) = self.connect_authenticated_session(cfg, secrets).await?;
+        let res = async {
+            let mut channel = session
+                .channel_open_session()
+                .await
+                .map_err(|e| MantaError::Connection(format!("SSH open session failed: {e}")))?;
+            let remote_tmp = format!("{remote_path}.manta-tmp-{}", uuid::Uuid::new_v4());
+            let q_tmp = shell_single_quote(&remote_tmp);
+            let q_dst = shell_single_quote(remote_path);
+            let cmd = format!("cat > {q_tmp} && mv -f {q_tmp} {q_dst}");
+            channel
+                .exec(true, cmd.as_bytes())
+                .await
+                .map_err(|e| MantaError::Connection(format!("SSH exec failed: {e}")))?;
+
+            let mut file = tokio::fs::File::open(local_path)
+                .await
+                .map_err(|e| MantaError::Connection(format!("open local temp file: {e}")))?;
+            let mut buf = vec![0u8; 32 * 1024];
+            loop {
+                let n = file
+                    .read(&mut buf)
+                    .await
+                    .map_err(|e| MantaError::Connection(format!("read local temp file: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                channel
+                    .data(&buf[..n])
+                    .await
+                    .map_err(|e| MantaError::Connection(format!("SSH upload stream failed: {e}")))?;
+            }
+            channel
+                .eof()
+                .await
+                .map_err(|e| MantaError::Connection(format!("SSH upload EOF failed: {e}")))?;
+
+            let mut stderr = Vec::new();
+            let mut exit_status: Option<u32> = None;
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    russh::ChannelMsg::ExtendedData { data, ext: 1 } => {
+                        if stderr.len() < MAX_STDERR_BYTES {
+                            stderr.extend_from_slice(&data);
+                        }
+                    }
+                    russh::ChannelMsg::ExitStatus { exit_status: code } => {
+                        exit_status = Some(code);
+                    }
+                    _ => {}
+                }
+            }
+            if exit_status.unwrap_or(1) != 0 {
+                let err_text = String::from_utf8_lossy(&stderr).trim().to_string();
+                return Err(MantaError::Connection(format!(
+                    "SSH upload to `{remote_path}` failed (exit {}){}",
+                    exit_status.unwrap_or(1),
+                    if err_text.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {err_text}")
+                    }
+                )));
+            }
+            Ok(())
+        }
+        .await;
+
+        let _ = session
+            .disconnect(Disconnect::ByApplication, "done", "en")
+            .await;
+        if let Some((jump_handle, _)) = jump_state {
+            let _ = jump_handle
+                .disconnect(Disconnect::ByApplication, "done", "en")
+                .await;
+        }
+        res
+    }
+
+    pub async fn open(
+        &self,
+        cfg: &SshConfig,
+        secrets: &ResolvedSecrets,
+        remote_host: &str,
+        remote_port: u16,
+    ) -> Result<SshTunnel> {
+        let (session, session_closed, jump_state) =
+            self.connect_authenticated_session(cfg, secrets).await?;
 
         // Bind only after host keys and credentials were accepted.
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -1180,4 +1356,18 @@ mod socks5_tests {
         proxy_task.abort();
         target_task.abort();
     }
+
+    #[test]
+    fn shell_single_quote_escapes_embedded_quotes_and_spaces() {
+        assert_eq!(shell_single_quote("/var/lib/app.db"), "'/var/lib/app.db'");
+        assert_eq!(
+            shell_single_quote("/tmp/it's a db; rm -rf /"),
+            "'/tmp/it'\\''s a db; rm -rf /'"
+        );
+    }
+}
+
+/// Quotes a POSIX shell argument safely using single quotes.
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
