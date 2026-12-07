@@ -3,6 +3,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
@@ -49,6 +50,7 @@ pub struct ImportDialog {
     focus: FocusHandle,
     active_popover: Option<ActivePopover>,
     restored_saved_mapping: bool,
+    suppress_saved_mapping: bool,
     show_ddl: bool,
     resample_error: Option<String>,
     new_table_input: Entity<InputState>,
@@ -104,6 +106,7 @@ impl ImportDialog {
             focus: cx.focus_handle(),
             active_popover: None,
             restored_saved_mapping: false,
+            suppress_saved_mapping: false,
             show_ddl: false,
             resample_error: None,
             new_table_input,
@@ -120,6 +123,9 @@ impl ImportDialog {
 
     fn try_restore_saved_mapping(&mut self, cx: &App) {
         self.restored_saved_mapping = false;
+        if self.suppress_saved_mapping {
+            return;
+        }
         let Some(key) = self.model.mapping_key() else {
             return;
         };
@@ -348,6 +354,7 @@ impl ImportDialog {
                                     .hover(|d| d.bg(rgb(p.hover)))
                                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                         this.model.select_existing_table(val.clone());
+                                        this.suppress_saved_mapping = false;
                                         this.try_restore_saved_mapping(cx);
                                         this.active_popover = None;
                                         this.sync_prod_input(window, cx);
@@ -432,6 +439,7 @@ impl ImportDialog {
 
         div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_2p5()
             .child(row_label(p, "Target"))
@@ -453,6 +461,7 @@ impl ImportDialog {
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.model.target_mode = TargetMode::Existing;
                                 this.active_popover = None;
+                                this.try_restore_saved_mapping(cx);
                                 this.sync_prod_input(window, cx);
                                 cx.notify();
                             })),
@@ -515,36 +524,33 @@ impl ImportDialog {
                                 }))
                         })),
                 )
-                .child(check_box(
-                    "import-csv-header",
-                    "Header row",
-                    opts.has_header,
-                    p,
-                    cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.model.csv_opts.has_header = !this.model.csv_opts.has_header;
-                        this.resample(window, cx);
-                    }),
-                ))
-                .child(check_box(
-                    "import-csv-null",
-                    "Empty → NULL",
-                    opts.null_empty,
-                    p,
-                    cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.model.csv_opts.null_empty = !this.model.csv_opts.null_empty;
-                        this.resample(window, cx);
-                    }),
-                ))
-                .child(check_box(
-                    "import-csv-trim",
-                    "Trim",
-                    opts.trim,
-                    p,
-                    cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.model.csv_opts.trim = !this.model.csv_opts.trim;
-                        this.resample(window, cx);
-                    }),
-                )),
+                .child(
+                    Checkbox::new("import-csv-header")
+                        .label("Header row")
+                        .checked(opts.has_header)
+                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                            this.model.csv_opts.has_header = *checked;
+                            this.resample(window, cx);
+                        })),
+                )
+                .child(
+                    Checkbox::new("import-csv-null")
+                        .label("Empty → NULL")
+                        .checked(opts.null_empty)
+                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                            this.model.csv_opts.null_empty = *checked;
+                            this.resample(window, cx);
+                        })),
+                )
+                .child(
+                    Checkbox::new("import-csv-trim")
+                        .label("Trim")
+                        .checked(opts.trim)
+                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                            this.model.csv_opts.trim = *checked;
+                            this.resample(window, cx);
+                        })),
+                ),
         )
     }
 
@@ -642,6 +648,7 @@ impl ImportDialog {
                                             if let Some(slot) = this.model.mappings.get_mut(idx) {
                                                 slot.target_column = None;
                                             }
+                                            this.restored_saved_mapping = false;
                                             this.active_popover = None;
                                             cx.notify();
                                         }))
@@ -667,6 +674,7 @@ impl ImportDialog {
                                             if let Some(slot) = this.model.mappings.get_mut(idx) {
                                                 slot.target_column = Some(pick.clone());
                                             }
+                                            this.restored_saved_mapping = false;
                                             this.active_popover = None;
                                             cx.notify();
                                         }))
@@ -735,6 +743,7 @@ impl ImportDialog {
                                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                                     this.model.reset_mappings_to_auto();
                                                     this.restored_saved_mapping = false;
+                                                    this.suppress_saved_mapping = true;
                                                     cx.notify();
                                                 })),
                                         )
@@ -805,18 +814,17 @@ impl ImportDialog {
                     )
                     .child(div().w(px(160.)).child(Input::new(name_in).xsmall()))
                     .child(div().w(px(150.)).child(Input::new(type_in).xsmall()))
-                    .child(check_box(
-                        ("imp-col-null", idx),
-                        "Nullable",
-                        col.nullable,
-                        p,
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            if let Some(c) = this.model.inferred_cols.get_mut(idx) {
-                                c.nullable = !c.nullable;
-                                cx.notify();
-                            }
-                        }),
-                    ))
+                    .child(
+                        Checkbox::new(("imp-col-null", idx))
+                            .label("Nullable")
+                            .checked(col.nullable)
+                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                if let Some(c) = this.model.inferred_cols.get_mut(idx) {
+                                    c.nullable = *checked;
+                                    cx.notify();
+                                }
+                            })),
+                    )
             });
 
         let ddl_toggle_label = if self.show_ddl {
@@ -1013,16 +1021,15 @@ impl ImportDialog {
             .items_center()
             .gap_2p5()
             .child(row_label(p, "Safety"))
-            .child(check_box(
-                "import-single-tx",
-                "Run in a single transaction",
-                tx,
-                p,
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.model.set_single_transaction(!this.model.single_transaction);
-                    cx.notify();
-                }),
-            ))
+            .child(
+                Checkbox::new("import-single-tx")
+                    .label("Run in a single transaction")
+                    .checked(tx)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.model.set_single_transaction(*checked);
+                        cx.notify();
+                    })),
+            )
             .child(div().text_xs().text_color(rgb(p.muted)).child("On error:"))
             .child(
                 div()
@@ -1224,6 +1231,13 @@ impl Render for ImportDialog {
         )
         .track_focus(&self.focus)
         .focus_trap("import-data-dialog", &self.focus)
+        .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            if ev.keystroke.key == "escape" && this.active_popover.is_some() {
+                this.active_popover = None;
+                cx.stop_propagation();
+                cx.notify();
+            }
+        }))
     }
 }
 
@@ -1234,39 +1248,4 @@ fn row_label(p: &Palette, text: &'static str) -> Div {
         .text_xs()
         .text_color(rgb(p.muted))
         .child(text)
-}
-
-fn check_box(
-    id: impl Into<ElementId>,
-    label: &'static str,
-    checked: bool,
-    p: &Palette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    div()
-        .id(id.into())
-        .flex()
-        .items_center()
-        .gap_1p5()
-        .cursor_pointer()
-        .on_click(on_click)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(14.))
-                .h(px(14.))
-                .rounded(px(3.))
-                .border_1()
-                .border_color(rgb(if checked { p.accent_fill } else { p.muted }))
-                .when(checked, |b| {
-                    b.bg(rgb(p.accent_fill)).child(
-                        Icon::new(IconName::Check)
-                            .size(px(10.))
-                            .text_color(rgb(p.on_accent)),
-                    )
-                }),
-        )
-        .child(div().text_xs().child(label))
 }

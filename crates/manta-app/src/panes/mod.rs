@@ -3974,12 +3974,16 @@ impl Shell {
             if !dialog.read(cx).is_running() {
                 self.close_transfer_dialog(window, cx);
             }
-        } else if self.manta_bundle_dialog.is_some() {
-            self.close_manta_bundle_dialog(window, cx);
+        } else if let Some((dialog, _)) = &self.manta_bundle_dialog {
+            if !dialog.read(cx).is_busy() {
+                self.close_manta_bundle_dialog(window, cx);
+            }
         } else if self.profiles_dialog.is_some() {
             self.close_profiles_dialog(window, cx);
-        } else if self.cloud_discovery_dialog.is_some() {
-            self.close_cloud_discovery_dialog(window, cx);
+        } else if let Some((dialog, _)) = &self.cloud_discovery_dialog {
+            if !dialog.read(cx).is_busy() {
+                self.close_cloud_discovery_dialog(window, cx);
+            }
         } else if let Some((dialog, _)) = &self.backup_dialog {
             if !dialog.read(cx).is_running() {
                 self.close_backup_restore_dialog(window, cx);
@@ -5022,14 +5026,57 @@ impl Shell {
             return;
         }
         self.dismiss_overlays_for_modal(window, cx);
-        let dlg = cx.new(|cx| ProfilesDialog::new(window, cx));
-        let sub = cx.subscribe_in(&dlg, window, |this, _, _: &ProfilesDialogEvent, window, cx| {
-            this.close_profiles_dialog(window, cx);
-        });
+        let mut ref_counts: HashMap<String, usize> = HashMap::new();
+        if let Loadable::Ready(conns) = &self.connections {
+            for c in conns {
+                if let Some(id) = &c.credential_profile_id {
+                    *ref_counts.entry(id.clone()).or_insert(0) += 1;
+                }
+                if let Some(id) = &c.ssh_profile_id {
+                    *ref_counts.entry(id.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        let dlg = cx.new(|cx| ProfilesDialog::new(ref_counts, window, cx));
+        let sub = cx.subscribe_in(
+            &dlg,
+            window,
+            |this, _, event: &ProfilesDialogEvent, window, cx| match event {
+                ProfilesDialogEvent::ProfileUpdated(profile_id) => {
+                    this.retire_connections_using_profile(profile_id);
+                }
+                ProfilesDialogEvent::Closed => {
+                    this.close_profiles_dialog(window, cx);
+                }
+            },
+        );
         self.profiles_restore_focus = window.focused(cx);
         dlg.update(cx, |d, cx| d.focus_initial(window, cx));
         self.profiles_dialog = Some((dlg, sub));
         cx.notify();
+    }
+
+    fn retire_connections_using_profile(&self, profile_id: &str) {
+        let Loadable::Ready(conns) = &self.connections else {
+            return;
+        };
+        let ids: Vec<String> = conns
+            .iter()
+            .filter(|c| {
+                c.credential_profile_id.as_deref() == Some(profile_id)
+                    || c.ssh_profile_id.as_deref() == Some(profile_id)
+            })
+            .map(|c| c.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let manager = self.services.manager.clone();
+        self.services.runtime.spawn(async move {
+            for id in ids {
+                manager.retire(&id);
+            }
+        });
     }
 
     fn close_profiles_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {

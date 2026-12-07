@@ -958,7 +958,7 @@ async fn open_for_connection_rejects_both_ssh_and_command() {
         .open_for_connection(&cfg, &ResolvedSecrets::default(), "db", 5432)
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("both"), "{err}");
+    assert!(err.to_string().contains("only one tunnel mode"), "{err}");
 }
 
 #[cfg(unix)]

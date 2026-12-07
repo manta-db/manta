@@ -50,6 +50,8 @@ pub struct TransferDialog {
     source_schema: Result<Option<ObjectSchema>, String>,
     target_conn_idx: usize,
     target_databases: Vec<String>,
+    loading_dbs: bool,
+    dbs_error: Option<String>,
     target_db: String,
     target_table_input: Entity<InputState>,
     prod_confirm_input: Entity<InputState>,
@@ -58,6 +60,7 @@ pub struct TransferDialog {
     copy_data: bool,
 
     running: bool,
+    cancelling: bool,
     progress: TransferProgress,
     outcome: Option<Result<TransferSummary, String>>,
     schema_task: Task<()>,
@@ -119,8 +122,9 @@ impl TransferDialog {
         let prod_confirm_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Type target database name to confirm")
         });
-        let s1 = cx.subscribe(&target_table_input, |_, _, ev: &InputEvent, cx| {
+        let s1 = cx.subscribe(&target_table_input, |this: &mut Self, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
+                this.outcome = None;
                 cx.notify();
             }
         });
@@ -142,6 +146,8 @@ impl TransferDialog {
             source_schema: Ok(None),
             target_conn_idx: default_idx,
             target_databases: vec![default_db.clone()],
+            loading_dbs: false,
+            dbs_error: None,
             target_db: default_db,
             target_table_input,
             prod_confirm_input,
@@ -149,6 +155,7 @@ impl TransferDialog {
             if_not_exists: true,
             copy_data: true,
             running: false,
+            cancelling: false,
             progress: TransferProgress::default(),
             outcome: None,
             schema_task: Task::ready(()),
@@ -212,23 +219,36 @@ impl TransferDialog {
         };
         let manager = self.manager.clone();
         let conn_id = conn.id.clone();
+        self.loading_dbs = true;
+        self.dbs_error = None;
+        cx.notify();
         let job = self.runtime.spawn(async move {
             let driver = manager.driver(&conn_id).await.map_err(|e| e.to_string())?;
             driver.list_databases().await.map_err(|e| e.to_string())
         });
         self.dbs_task = cx.spawn(async move |this, cx| {
-            if let Ok(Ok(dbs)) = job.await
-                && !dbs.is_empty()
-            {
-                this.update(cx, |dlg, cx| {
-                    if !dbs.contains(&dlg.target_db) {
-                        dlg.target_db = dbs[0].clone();
+            let res = match job.await {
+                Ok(r) => r,
+                Err(e) => Err(format!("database list task failed: {e}")),
+            };
+            this.update(cx, |dlg, cx| {
+                dlg.loading_dbs = false;
+                match res {
+                    Ok(dbs) => {
+                        if !dbs.is_empty() {
+                            if !dbs.contains(&dlg.target_db) {
+                                dlg.target_db = dbs[0].clone();
+                            }
+                            dlg.target_databases = dbs;
+                        }
                     }
-                    dlg.target_databases = dbs;
-                    cx.notify();
-                })
-                .ok();
-            }
+                    Err(err) => {
+                        dlg.dbs_error = Some(err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
         });
     }
 
@@ -373,6 +393,7 @@ impl TransferDialog {
             };
             this.update(cx, |dlg, cx| {
                 dlg.running = false;
+                dlg.cancelling = false;
                 let succeeded = res.is_ok();
                 dlg.outcome = Some(res);
                 if succeeded {
@@ -387,7 +408,9 @@ impl TransferDialog {
 
     fn cancel_or_close(&mut self, cx: &mut Context<Self>) {
         if self.running {
+            self.cancelling = true;
             self.progress.cancel.store(true, Ordering::SeqCst);
+            cx.notify();
         } else {
             cx.emit(TransferEvent::Closed);
         }
@@ -475,14 +498,19 @@ impl Render for TransferDialog {
             Some(IconName::ChevronDown),
         )
         .small()
-        .disabled(self.running || dbs_for_menu.is_empty())
+        .loading(self.loading_dbs)
+        .disabled(self.running || self.loading_dbs || dbs_for_menu.is_empty())
         .dropdown_menu(move |mut m, _, _| {
             for db in &dbs_for_menu {
                 let w = weak_db.clone();
                 let pick = db.clone();
-                m = m.item(PopupMenuItem::new(db.clone()).on_click(move |_, _, cx| {
+                m = m.item(PopupMenuItem::new(db.clone()).on_click(move |_, window, cx| {
                     w.update(cx, |this, cx| {
-                        this.target_db = pick.clone();
+                        if this.target_db != pick {
+                            this.target_db = pick.clone();
+                            this.prod_confirm_input
+                                .update(cx, |st, cx| st.set_value("", window, cx));
+                        }
                         this.outcome = None;
                         cx.notify();
                     })
@@ -493,6 +521,12 @@ impl Render for TransferDialog {
         });
 
         let body = div()
+            .id("transfer-dialog-body")
+            .max_h(px(480.))
+            .overflow_y_scroll()
+            .min_h_0()
+            .px_4()
+            .py_3()
             .flex()
             .flex_col()
             .gap_3()
@@ -531,6 +565,15 @@ impl Render for TransferDialog {
                     .child(conn_picker)
                     .child(db_picker),
             )
+            .when_some(self.dbs_error.as_ref(), |d, err| {
+                d.child(
+                    div()
+                        .pl(px(88.))
+                        .text_size(px(11.))
+                        .text_color(rgb(p.warning))
+                        .child(format!("Could not list target databases: {err}")),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -558,6 +601,7 @@ impl Render for TransferDialog {
                             .disabled(self.running)
                             .on_click(cx.listener(|this, v: &bool, _, cx| {
                                 this.create_table = *v;
+                                this.outcome = None;
                                 cx.notify();
                             })),
                     )
@@ -568,6 +612,7 @@ impl Render for TransferDialog {
                             .disabled(self.running || !self.create_table)
                             .on_click(cx.listener(|this, v: &bool, _, cx| {
                                 this.if_not_exists = *v;
+                                this.outcome = None;
                                 cx.notify();
                             })),
                     )
@@ -578,6 +623,7 @@ impl Render for TransferDialog {
                             .disabled(self.running)
                             .on_click(cx.listener(|this, v: &bool, _, cx| {
                                 this.copy_data = *v;
+                                this.outcome = None;
                                 cx.notify();
                             })),
                     ),
@@ -708,7 +754,16 @@ impl Render for TransferDialog {
             .gap_2()
             .child(
                 if self.running {
-                    danger_button("transfer-cancel", "Cancel", None)
+                    danger_button(
+                        "transfer-cancel",
+                        if self.cancelling {
+                            "Cancelling…"
+                        } else {
+                            "Cancel"
+                        },
+                        None,
+                    )
+                    .disabled(self.cancelling)
                 } else {
                     ghost_button("transfer-close", "Close", None)
                 }
@@ -728,9 +783,6 @@ impl Render for TransferDialog {
             );
 
         let weak_close = cx.entity().downgrade();
-        let panel = div()
-            .focus_trap("transfer-dialog-trap", &self.focus)
-            .child(body);
 
         let subtitle = div()
             .text_xs()
@@ -751,10 +803,12 @@ impl Render for TransferDialog {
             },
             "Copy Table to Another Database",
             Some(subtitle),
-            panel,
+            body,
             None,
             footer,
             cx,
         )
+        .track_focus(&self.focus)
+        .focus_trap("transfer-dialog-trap", &self.focus)
     }
 }

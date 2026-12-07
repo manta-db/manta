@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use manta_core::connection::{ConnectionConfig, ResolvedSecrets};
+use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
 use manta_drivers::store::{ConnectionStore, SecretEdits};
 use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -245,6 +245,40 @@ pub fn import_manta_str(
             secrets: None,
         })
         .collect())
+}
+
+/// Classifies each incoming connection against `existing`, returning `Some(existing_id)` when it
+/// matches an existing connection by `id` or by `(engine, case-insensitive name)`, or `None` when
+/// it is new.
+pub fn classify_bundle_duplicates(
+    incoming: &[ConnectionConfig],
+    existing: &[ConnectionConfig],
+) -> Vec<Option<String>> {
+    incoming
+        .iter()
+        .map(|inc| {
+            existing
+                .iter()
+                .find(|c| {
+                    c.id == inc.id
+                        || (c.engine == inc.engine && c.name.eq_ignore_ascii_case(&inc.name))
+                })
+                .map(|c| c.id.clone())
+        })
+        .collect()
+}
+
+/// Returns the default TCP port for a server engine in the Cloud Tunnels preset tab.
+pub fn default_port_for_cloud_preset_engine(engine: EngineKind) -> u16 {
+    match engine {
+        EngineKind::Postgres => 5432,
+        EngineKind::MySql | EngineKind::MariaDb => 3306,
+        EngineKind::MsSql => 1433,
+        EngineKind::ClickHouse => 8123,
+        EngineKind::MongoDb => 27017,
+        EngineKind::Redis => 6379,
+        EngineKind::Sqlite | EngineKind::DuckDb => 5432,
+    }
 }
 
 /// Scans `folder` for plain `*.manta` files (non-recursive + 1 level) and upserts their
@@ -490,5 +524,44 @@ mod tests {
         assert_eq!(staging.host.as_deref(), Some("new.host"));
         let resolved = store.resolve_secrets(&staging.id).unwrap();
         assert_eq!(resolved.password.as_deref(), Some("my-local-pw"));
+    }
+
+    #[test]
+    fn classify_bundle_duplicates_matches_by_id_or_engine_and_case_insensitive_name() {
+        let existing_a = sample_conn("Prod PG", "pg.prod");
+        let existing_b = sample_conn("Analytics", "pg.bi");
+        let existing = vec![existing_a.clone(), existing_b.clone()];
+
+        let mut by_id = sample_conn("Renamed PG", "pg.new");
+        by_id.id = existing_a.id.clone();
+
+        let by_name_ci = sample_conn("analytics", "pg.bi.2");
+
+        let mut diff_engine = sample_conn("Analytics", "ch.bi");
+        diff_engine.engine = EngineKind::ClickHouse;
+
+        let unique = sample_conn("Brand New", "pg.fresh");
+
+        let res = classify_bundle_duplicates(&[by_id, by_name_ci, diff_engine, unique], &existing);
+        assert_eq!(
+            res,
+            vec![
+                Some(existing_a.id.clone()),
+                Some(existing_b.id.clone()),
+                None,
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn default_port_for_cloud_preset_engine_covers_all_server_engines() {
+        assert_eq!(default_port_for_cloud_preset_engine(EngineKind::Postgres), 5432);
+        assert_eq!(default_port_for_cloud_preset_engine(EngineKind::MySql), 3306);
+        assert_eq!(default_port_for_cloud_preset_engine(EngineKind::MariaDb), 3306);
+        assert_eq!(default_port_for_cloud_preset_engine(EngineKind::MsSql), 1433);
+        assert_eq!(default_port_for_cloud_preset_engine(EngineKind::ClickHouse), 8123);
+        assert_eq!(default_port_for_cloud_preset_engine(EngineKind::MongoDb), 27017);
+        assert_eq!(default_port_for_cloud_preset_engine(EngineKind::Redis), 6379);
     }
 }

@@ -7,6 +7,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -59,6 +60,7 @@ pub struct SettingsDialog {
     paths: SettingsPaths,
     confirm_reset_layouts: bool,
     layouts_reset_done: bool,
+    nav_focus: [FocusHandle; 2],
     focus: FocusHandle,
 }
 
@@ -76,6 +78,7 @@ impl SettingsDialog {
             paths,
             confirm_reset_layouts: false,
             layouts_reset_done: false,
+            nav_focus: [cx.focus_handle(), cx.focus_handle()],
             focus: cx.focus_handle(),
         }
     }
@@ -106,8 +109,13 @@ impl SettingsDialog {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let active = self.tab == tab;
+        let nav_idx = match tab {
+            SettingsTab::AppearanceAndGrid => 0,
+            SettingsTab::HistoryAndStorage => 1,
+        };
         div()
             .id(id)
+            .track_focus(&self.nav_focus[nav_idx])
             .h(px(32.))
             .px_2p5()
             .rounded(px(6.))
@@ -127,6 +135,12 @@ impl SettingsDialog {
             })
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.select_tab(tab, cx);
+            }))
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "enter" || ev.keystroke.key == "space" {
+                    this.select_tab(tab, cx);
+                    cx.stop_propagation();
+                }
             }))
             .child(Icon::new(icon).size_4().flex_none())
             .child(div().flex_1().min_w_0().truncate().child(label))
@@ -168,6 +182,7 @@ impl SettingsDialog {
     }
 
     fn path_row(label: &'static str, path: &str, mono: &SharedString, p: &Palette) -> Div {
+        let full_path = path.to_string();
         div()
             .flex()
             .items_center()
@@ -182,6 +197,7 @@ impl SettingsDialog {
             )
             .child(
                 div()
+                    .id(SharedString::from(format!("settings-path-{label}")))
                     .flex_1()
                     .min_w_0()
                     .text_right()
@@ -189,6 +205,7 @@ impl SettingsDialog {
                     .font_family(mono.clone())
                     .text_xs()
                     .text_color(rgb(p.muted))
+                    .tooltip(move |window, cx| Tooltip::new(full_path.clone()).build(window, cx))
                     .child(path.to_string()),
             )
     }

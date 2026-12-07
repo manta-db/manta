@@ -4,19 +4,21 @@
 //! - Tab 2: Quick setup for Google Cloud SQL Auth Proxy, Cloudflare Access (`cloudflared`), and
 //!   SOCKS5 proxy connections.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use manta_app::manta_bundle::default_port_for_cloud_preset_engine;
 use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec};
 use manta_app::ui::components::{engine_badge, ghost_button, pill, primary_button, section_label};
-use manta_app::ui::theme_runtime::{palette, with_alpha};
+use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_core::connection::{
     ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets, Socks5ProxyConfig, TlsConfig,
 };
@@ -30,6 +32,13 @@ use manta_drivers::store::ConnectionStore;
 enum CloudTab {
     AwsRds,
     CloudTunnels,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BusyAction {
+    Discover,
+    Import,
+    Create,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +58,21 @@ impl TunnelPreset {
             Self::Socks5 => "SOCKS5 Proxy",
         }
     }
+
+    fn target_label(self) -> &'static str {
+        match self {
+            Self::CloudSql => "Cloud SQL instance connection name",
+            Self::CloudflareAccess => "Cloudflare Access hostname",
+            Self::Socks5 => "SOCKS5 proxy host",
+        }
+    }
+
+    fn aux_port_label(self) -> &'static str {
+        match self {
+            Self::CloudSql | Self::CloudflareAccess => "Local port",
+            Self::Socks5 => "Proxy port",
+        }
+    }
 }
 
 pub enum CloudDiscoveryEvent {
@@ -65,8 +89,12 @@ pub struct CloudDiscoveryDialog {
     aws_region: Entity<InputState>,
     use_iam_auth: bool,
     discovered: Vec<(DiscoveredRdsInstance, bool)>,
+    existing_endpoints: HashSet<(String, u16)>,
     preset: TunnelPreset,
     preset_engine: EngineKind,
+    preset_env: EnvTag,
+    port_edited: bool,
+    suppress_port_edit: bool,
     conn_name: Entity<InputState>,
     target_input: Entity<InputState>,
     db_host_input: Entity<InputState>,
@@ -74,9 +102,45 @@ pub struct CloudDiscoveryDialog {
     db_user_input: Entity<InputState>,
     db_name_input: Entity<InputState>,
     local_or_proxy_port: Entity<InputState>,
-    busy: bool,
+    busy_action: Option<BusyAction>,
     status: Option<(bool, String)>,
     focus: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+fn collect_existing_endpoints(store: &ConnectionStore) -> HashSet<(String, u16)> {
+    store
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|c| {
+            let host = c.host?.trim().to_ascii_lowercase();
+            let port = c.port.unwrap_or_else(|| default_port_for_cloud_preset_engine(c.engine));
+            (!host.is_empty()).then_some((host, port))
+        })
+        .collect()
+}
+
+fn format_aws_error(err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("no such file or directory")
+        || lower.contains("os error 2")
+        || lower.contains("program not found")
+        || lower.contains("not found")
+    {
+        "AWS CLI (`aws`) not found in PATH. Install AWS CLI v2 and configure credentials first."
+            .into()
+    } else {
+        err.to_string()
+    }
+}
+
+fn field_label(text: &'static str, muted: u32) -> impl IntoElement {
+    div()
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(muted))
+        .child(text)
 }
 
 impl CloudDiscoveryDialog {
@@ -85,24 +149,40 @@ impl CloudDiscoveryDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let aws_profile = cx.new(|cx| InputState::new(window, cx).placeholder("AWS profile (blank = default)"));
-        let aws_region = cx.new(|cx| InputState::new(window, cx).placeholder("Region e.g. us-east-1 (optional)"));
-        let conn_name = cx.new(|cx| InputState::new(window, cx).placeholder("Connection name (e.g. Prod Cloud SQL)"));
+        let existing_endpoints = collect_existing_endpoints(&store);
+        let aws_profile = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("AWS profile (blank = default)")
+        });
+        let aws_region = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Region e.g. us-east-1 (optional)")
+        });
+        let conn_name = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Connection name (e.g. Prod Cloud SQL)")
+        });
         let target_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("project:region:instance (Cloud SQL)")
         });
-        let db_host_input = cx.new(|cx| InputState::new(window, cx).placeholder("DB host (for SOCKS5, e.g. 10.0.1.5)"));
+        let db_host_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("DB host (for SOCKS5, e.g. 10.0.1.5)")
+        });
         let db_port_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("5432");
             s.set_value("5432", window, cx);
             s
         });
         let db_user_input = cx.new(|cx| InputState::new(window, cx).placeholder("DB username"));
-        let db_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Default database (optional)"));
+        let db_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Default database (optional)"));
         let local_or_proxy_port = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("15432");
             s.set_value("15432", window, cx);
             s
+        });
+
+        let port_sub = cx.subscribe(&db_port_input, |this: &mut Self, _, ev: &InputEvent, _| {
+            if matches!(ev, InputEvent::Change) && !this.suppress_port_edit {
+                this.port_edited = true;
+            }
         });
 
         Self {
@@ -112,8 +192,12 @@ impl CloudDiscoveryDialog {
             aws_region,
             use_iam_auth: true,
             discovered: Vec::new(),
+            existing_endpoints,
             preset: TunnelPreset::CloudSql,
             preset_engine: EngineKind::Postgres,
+            preset_env: EnvTag::Staging,
+            port_edited: false,
+            suppress_port_edit: false,
             conn_name,
             target_input,
             db_host_input,
@@ -121,23 +205,34 @@ impl CloudDiscoveryDialog {
             db_user_input,
             db_name_input,
             local_or_proxy_port,
-            busy: false,
+            busy_action: None,
             status: None,
             focus: cx.focus_handle(),
+            _subscriptions: vec![port_sub],
         }
     }
 
     pub fn focus_initial(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus.focus(window, cx);
+        self.aws_profile.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy_action.is_some()
+    }
+
+    fn is_existing_rds(&self, inst: &DiscoveredRdsInstance) -> bool {
+        self.existing_endpoints
+            .contains(&(inst.host.trim().to_ascii_lowercase(), inst.port))
     }
 
     fn discover_rds(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.is_busy() {
             return;
         }
         let profile = self.aws_profile.read(cx).value().trim().to_string();
         let region = self.aws_region.read(cx).value().trim().to_string();
-        self.busy = true;
+        let store = self.store.clone();
+        self.busy_action = Some(BusyAction::Discover);
         self.status = Some((false, "Querying AWS RDS…".into()));
         cx.notify();
 
@@ -145,28 +240,45 @@ impl CloudDiscoveryDialog {
             let res = cx
                 .background_executor()
                 .spawn(async move {
+                    let existing = collect_existing_endpoints(&store);
                     let p = (!profile.is_empty()).then_some(profile.as_str());
                     let r = (!region.is_empty()).then_some(region.as_str());
-                    discover_aws_rds_instances(p, r)
+                    discover_aws_rds_instances(p, r).map(|list| (list, existing))
                 })
                 .await;
             let _ = this.update(cx, |d, cx| {
-                d.busy = false;
+                d.busy_action = None;
                 match res {
-                    Ok(list) => {
+                    Ok((list, existing)) => {
+                        d.existing_endpoints = existing;
                         let count = list.len();
-                        d.discovered = list.into_iter().map(|i| (i, true)).collect();
+                        let mut existing_count = 0usize;
+                        d.discovered = list
+                            .into_iter()
+                            .map(|i| {
+                                let already = d.is_existing_rds(&i);
+                                if already {
+                                    existing_count += 1;
+                                }
+                                (i, !already)
+                            })
+                            .collect();
                         d.status = Some((
                             false,
                             if count == 0 {
-                                "No supported RDS/Aurora instances found in this profile/region".into()
+                                "No supported RDS/Aurora instances found in this profile/region"
+                                    .into()
+                            } else if existing_count > 0 {
+                                format!(
+                                    "Discovered {count} RDS/Aurora instance(s) ({existing_count} already saved)"
+                                )
                             } else {
                                 format!("Discovered {count} RDS/Aurora instance(s)")
                             },
                         ));
                     }
                     Err(err) => {
-                        d.status = Some((true, err.to_string()));
+                        d.status = Some((true, format_aws_error(&err.to_string())));
                     }
                 }
                 cx.notify();
@@ -176,6 +288,9 @@ impl CloudDiscoveryDialog {
     }
 
     fn import_selected_rds(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy() {
+            return;
+        }
         let selected: Vec<DiscoveredRdsInstance> = self
             .discovered
             .iter()
@@ -191,30 +306,58 @@ impl CloudDiscoveryDialog {
         };
         let use_iam = self.use_iam_auth;
         let store = self.store.clone();
-        self.busy = true;
+        self.busy_action = Some(BusyAction::Import);
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let count = selected.len();
+                    let mut existing = collect_existing_endpoints(&store);
+                    let mut imported = 0usize;
+                    let mut skipped = 0usize;
                     for inst in selected {
+                        let key = (inst.host.trim().to_ascii_lowercase(), inst.port);
+                        if existing.contains(&key) {
+                            skipped += 1;
+                            continue;
+                        }
                         let iam = use_iam && inst.iam_auth_enabled;
                         let cfg = inst.to_connection_config(iam, profile.clone());
                         store
                             .save(cfg, ResolvedSecrets::default())
                             .map_err(|e| e.to_string())?;
+                        existing.insert(key);
+                        imported += 1;
                     }
-                    Ok::<usize, String>(count)
+                    Ok::<(usize, usize, HashSet<(String, u16)>), String>((
+                        imported, skipped, existing,
+                    ))
                 })
                 .await;
             let _ = this.update(cx, |d, cx| {
-                d.busy = false;
+                d.busy_action = None;
                 match res {
-                    Ok(n) => {
-                        d.status = Some((false, format!("Imported {n} AWS RDS connection(s)")));
-                        cx.emit(CloudDiscoveryEvent::ConnectionsChanged);
+                    Ok((imported, skipped, existing)) => {
+                        d.existing_endpoints = existing;
+                        for (inst, checked) in &mut d.discovered {
+                            if d.existing_endpoints
+                                .contains(&(inst.host.trim().to_ascii_lowercase(), inst.port))
+                            {
+                                *checked = false;
+                            }
+                        }
+                        let msg = if skipped > 0 {
+                            format!(
+                                "Imported {imported} AWS RDS connection(s) ({skipped} skipped — already exist)"
+                            )
+                        } else {
+                            format!("Imported {imported} AWS RDS connection(s)")
+                        };
+                        d.status = Some((false, msg));
+                        if imported > 0 {
+                            cx.emit(CloudDiscoveryEvent::ConnectionsChanged);
+                        }
                     }
                     Err(err) => {
                         d.status = Some((true, err));
@@ -226,7 +369,10 @@ impl CloudDiscoveryDialog {
         .detach();
     }
 
-    fn create_tunnel_connection(&mut self, cx: &mut Context<Self>) {
+    fn create_tunnel_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_busy() {
+            return;
+        }
         let name = self.conn_name.read(cx).value().trim().to_string();
         let target = self.target_input.read(cx).value().trim().to_string();
         let db_host = self.db_host_input.read(cx).value().trim().to_string();
@@ -236,7 +382,7 @@ impl CloudDiscoveryDialog {
             .value()
             .trim()
             .parse()
-            .unwrap_or(5432);
+            .unwrap_or_else(|_| default_port_for_cloud_preset_engine(self.preset_engine));
         let db_user = self.db_user_input.read(cx).value().trim().to_string();
         let db_name = self.db_name_input.read(cx).value().trim().to_string();
         let aux_port: u16 = self
@@ -248,12 +394,15 @@ impl CloudDiscoveryDialog {
             .unwrap_or(15432);
 
         if name.is_empty() || target.is_empty() {
-            self.status = Some((true, "Enter a connection name and target/proxy address".into()));
+            self.status = Some((
+                true,
+                "Enter a connection name and target/proxy address".into(),
+            ));
             cx.notify();
             return;
         }
 
-        let mut cfg = ConnectionConfig::new(name.clone(), self.preset_engine, EnvTag::Staging);
+        let mut cfg = ConnectionConfig::new(name.clone(), self.preset_engine, self.preset_env);
         cfg.username = (!db_user.is_empty()).then_some(db_user);
         cfg.default_database = (!db_name.is_empty()).then_some(db_name);
         cfg.tls = TlsConfig {
@@ -308,9 +457,9 @@ impl CloudDiscoveryDialog {
         }
 
         let store = self.store.clone();
-        self.busy = true;
+        self.busy_action = Some(BusyAction::Create);
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
@@ -319,10 +468,19 @@ impl CloudDiscoveryDialog {
                         .map_err(|e| e.to_string())
                 })
                 .await;
-            let _ = this.update(cx, |d, cx| {
-                d.busy = false;
+            let _ = this.update_in(cx, |d, window, cx| {
+                d.busy_action = None;
                 match res {
                     Ok(_) => {
+                        d.conn_name.update(cx, |s, cx| s.set_value("", window, cx));
+                        d.target_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        d.db_host_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        d.db_user_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        d.db_name_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
                         d.status = Some((false, format!("Created connection '{name}'")));
                         cx.emit(CloudDiscoveryEvent::ConnectionsChanged);
                     }
@@ -333,12 +491,39 @@ impl CloudDiscoveryDialog {
         })
         .detach();
     }
+
+    fn tunnel_command_preview(&self, cx: &Context<Self>) -> Option<String> {
+        let target = {
+            let v = self.target_input.read(cx).value().trim().to_string();
+            if v.is_empty() {
+                match self.preset {
+                    TunnelPreset::CloudSql => "<project:region:instance>".into(),
+                    TunnelPreset::CloudflareAccess => "<db.internal.example.com>".into(),
+                    TunnelPreset::Socks5 => return None,
+                }
+            } else {
+                v
+            }
+        };
+        let port = {
+            let v = self.local_or_proxy_port.read(cx).value().trim().to_string();
+            if v.is_empty() { "15432".into() } else { v }
+        };
+        match self.preset {
+            TunnelPreset::CloudSql => Some(format!("cloud-sql-proxy {target} --port {port}")),
+            TunnelPreset::CloudflareAccess => Some(format!(
+                "cloudflared access tcp --hostname {target} --url 127.0.0.1:{port}"
+            )),
+            TunnelPreset::Socks5 => None,
+        }
+    }
 }
 
 impl Render for CloudDiscoveryDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
-        let (size, policy, allow_esc) = modal_spec(ModalKind::Settings, false, false);
+        let busy = self.is_busy();
+        let (size, policy, allow_esc) = modal_spec(ModalKind::Settings, busy, false);
         let selected_idx = match self.tab {
             CloudTab::AwsRds => 0,
             CloudTab::CloudTunnels => 1,
@@ -352,13 +537,24 @@ impl Render for CloudDiscoveryDialog {
             .child(
                 TabBar::new("cloud-discovery-tabs")
                     .selected_index(selected_idx)
-                    .on_click(cx.listener(|this, idx: &usize, _, cx| {
+                    .on_click(cx.listener(|this, idx: &usize, window, cx| {
                         this.tab = if *idx == 0 {
                             CloudTab::AwsRds
                         } else {
                             CloudTab::CloudTunnels
                         };
                         this.status = None;
+                        match this.tab {
+                            CloudTab::AwsRds => {
+                                this.aws_profile
+                                    .read(cx)
+                                    .focus_handle(cx)
+                                    .focus(window, cx);
+                            }
+                            CloudTab::CloudTunnels => {
+                                this.conn_name.read(cx).focus_handle(cx).focus(window, cx);
+                            }
+                        }
                         cx.notify();
                     }))
                     .child(Tab::new().label("AWS RDS & IAM"))
@@ -367,18 +563,34 @@ impl Render for CloudDiscoveryDialog {
 
         let content = match self.tab {
             CloudTab::AwsRds => {
-                let any_selected = self.discovered.iter().any(|(_, c)| *c);
+                let selected_count = self.discovered.iter().filter(|(_, c)| *c).count();
                 div()
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap_2p5()
                     .p_4()
                     .child(
                         div()
                             .flex()
                             .gap_2()
-                            .child(div().flex_1().child(Input::new(&self.aws_profile).small()))
-                            .child(div().flex_1().child(Input::new(&self.aws_region).small())),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(field_label("AWS CLI profile", p.muted))
+                                    .child(Input::new(&self.aws_profile).small()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(field_label("AWS region", p.muted))
+                                    .child(Input::new(&self.aws_region).small()),
+                            ),
                     )
                     .child(
                         Checkbox::new("cloud-rds-iam")
@@ -392,6 +604,8 @@ impl Render for CloudDiscoveryDialog {
                     .child(
                         div()
                             .flex()
+                            .items_center()
+                            .flex_wrap()
                             .gap_2()
                             .child(
                                 primary_button(
@@ -400,33 +614,86 @@ impl Render for CloudDiscoveryDialog {
                                     Some(IconName::Search),
                                 )
                                 .small()
-                                .disabled(self.busy)
+                                .loading(self.busy_action == Some(BusyAction::Discover))
+                                .disabled(busy)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.discover_rds(cx);
                                 })),
                             )
-                            .when(any_selected, |d| {
+                            .when(selected_count > 0, |d| {
                                 d.child(
                                     ghost_button(
                                         "cloud-import-rds",
-                                        "Import Selected",
+                                        format!("Import Selected ({selected_count})"),
                                         Some(IconName::Import),
                                     )
                                     .small()
-                                    .disabled(self.busy)
+                                    .loading(self.busy_action == Some(BusyAction::Import))
+                                    .disabled(busy)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.import_selected_rds(cx);
                                     })),
                                 )
                             }),
                     )
+                    .when(self.discovered.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .p_3()
+                                .rounded(px(6.))
+                                .bg(rgb(p.panel))
+                                .border_1()
+                                .border_color(rgb(p.border))
+                                .text_xs()
+                                .text_color(rgb(p.muted))
+                                .child("Requires AWS CLI (`aws`) installed and authenticated. Click Discover RDS / Aurora to scan your account."),
+                        )
+                    })
                     .when(!self.discovered.is_empty(), |d| {
-                        d.child(section_label(
-                            "Discovered instances",
-                            Some(self.discovered.len()),
-                            cx,
-                        ))
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(section_label(
+                                    "Discovered instances",
+                                    Some(self.discovered.len()),
+                                    cx,
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_1()
+                                        .child(
+                                            ghost_button("rds-select-all", "Select All", None)
+                                                .xsmall()
+                                                .disabled(busy)
+                                                .on_click(cx.listener(
+                                                    |this, _: &ClickEvent, _, cx| {
+                                                        for (_, checked) in &mut this.discovered {
+                                                            *checked = true;
+                                                        }
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            ghost_button("rds-select-none", "None", None)
+                                                .xsmall()
+                                                .disabled(busy)
+                                                .on_click(cx.listener(
+                                                    |this, _: &ClickEvent, _, cx| {
+                                                        for (_, checked) in &mut this.discovered {
+                                                            *checked = false;
+                                                        }
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        ),
+                                ),
+                        )
                         .children(self.discovered.iter().enumerate().map(|(idx, (inst, checked))| {
+                            let exists = self.is_existing_rds(inst);
                             div()
                                 .id(("rds-inst", idx))
                                 .flex()
@@ -467,131 +734,283 @@ impl Render for CloudDiscoveryDialog {
                                                 .text_size(px(11.))
                                                 .text_color(rgb(p.muted))
                                                 .truncate()
-                                                .child(format!("{}:{} · {}", inst.host, inst.port, inst.region)),
+                                                .child(format!(
+                                                    "{}:{} · {}",
+                                                    inst.host, inst.port, inst.region
+                                                )),
                                         ),
                                 )
+                                .when(exists, |r| {
+                                    r.child(pill(
+                                        "Exists",
+                                        None,
+                                        p.warning,
+                                        with_alpha(p.warning, 0.14),
+                                    ))
+                                })
                                 .when(inst.iam_auth_enabled, |r| {
-                                    r.child(pill("IAM", None, p.success, with_alpha(p.success, 0.14)))
+                                    r.child(pill(
+                                        "IAM",
+                                        None,
+                                        p.success,
+                                        with_alpha(p.success, 0.14),
+                                    ))
                                 })
                         }))
                     })
                     .into_any_element()
             }
-            CloudTab::CloudTunnels => div()
-                .flex()
-                .flex_col()
-                .gap_2p5()
-                .p_4()
-                .child(
-                    div().flex().flex_wrap().gap_1p5().children(
-                        TunnelPreset::ALL.into_iter().map(|preset| {
-                            ghost_button(
-                                SharedString::from(format!("tunnel-preset-{}", preset.label())),
-                                preset.label(),
-                                None,
+            CloudTab::CloudTunnels => {
+                let preview = self.tunnel_command_preview(cx);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_4()
+                    .child(
+                        div().flex().flex_wrap().gap_1p5().children(
+                            TunnelPreset::ALL.into_iter().map(|preset| {
+                                ghost_button(
+                                    SharedString::from(format!("tunnel-preset-{}", preset.label())),
+                                    preset.label(),
+                                    None,
+                                )
+                                .xsmall()
+                                .selected(self.preset == preset)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.preset = preset;
+                                    let (ph, default_port) = match preset {
+                                        TunnelPreset::CloudSql => {
+                                            ("project:region:instance (Cloud SQL)", "15432")
+                                        }
+                                        TunnelPreset::CloudflareAccess => {
+                                            ("db.internal.example.com (Cloudflare Access)", "15433")
+                                        }
+                                        TunnelPreset::Socks5 => {
+                                            ("127.0.0.1 (SOCKS5 proxy host)", "1080")
+                                        }
+                                    };
+                                    this.target_input
+                                        .update(cx, |s, cx| s.set_placeholder(ph, window, cx));
+                                    this.local_or_proxy_port
+                                        .update(cx, |s, cx| s.set_value(default_port, window, cx));
+                                    cx.notify();
+                                }))
+                            }),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div().flex().gap_1p5().children(
+                                    [
+                                        EngineKind::Postgres,
+                                        EngineKind::MySql,
+                                        EngineKind::MsSql,
+                                        EngineKind::ClickHouse,
+                                    ]
+                                    .into_iter()
+                                    .map(|eng| {
+                                        ghost_button(
+                                            SharedString::from(format!("cloud-eng-{eng:?}")),
+                                            eng.short_badge(),
+                                            None,
+                                        )
+                                        .xsmall()
+                                        .selected(self.preset_engine == eng)
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, window, cx| {
+                                                this.preset_engine = eng;
+                                                if !this.port_edited {
+                                                    let port_str =
+                                                        default_port_for_cloud_preset_engine(eng)
+                                                            .to_string();
+                                                    this.suppress_port_edit = true;
+                                                    this.db_port_input.update(cx, |s, cx| {
+                                                        s.set_placeholder(
+                                                            port_str.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        s.set_value(port_str, window, cx);
+                                                    });
+                                                    this.suppress_port_edit = false;
+                                                }
+                                                cx.notify();
+                                            },
+                                        ))
+                                    }),
+                                ),
                             )
-                            .xsmall()
-                            .selected(self.preset == preset)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.preset = preset;
-                                let (ph, default_port) = match preset {
-                                    TunnelPreset::CloudSql => {
-                                        ("project:region:instance (Cloud SQL)", "15432")
-                                    }
-                                    TunnelPreset::CloudflareAccess => {
-                                        ("db.internal.example.com (Cloudflare Access)", "15433")
-                                    }
-                                    TunnelPreset::Socks5 => {
-                                        ("127.0.0.1 (SOCKS5 proxy host)", "1080")
-                                    }
-                                };
-                                this.target_input
-                                    .update(cx, |s, cx| s.set_placeholder(ph, window, cx));
-                                this.local_or_proxy_port
-                                    .update(cx, |s, cx| s.set_value(default_port, window, cx));
-                                cx.notify();
-                            }))
-                        }),
-                    ),
-                )
-                .child(
-                    div().flex().gap_1p5().children(
-                        [
-                            EngineKind::Postgres,
-                            EngineKind::MySql,
-                            EngineKind::MsSql,
-                            EngineKind::ClickHouse,
-                        ]
-                        .into_iter()
-                        .map(|eng| {
-                            ghost_button(
-                                SharedString::from(format!("cloud-eng-{eng:?}")),
-                                eng.short_badge(),
-                                None,
-                            )
-                            .xsmall()
-                            .selected(self.preset_engine == eng)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.preset_engine = eng;
-                                cx.notify();
-                            }))
-                        }),
-                    ),
-                )
-                .child(Input::new(&self.conn_name).small())
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(div().flex_1().child(Input::new(&self.target_input).small()))
-                        .child(div().w(px(90.)).child(Input::new(&self.local_or_proxy_port).small())),
-                )
-                .when(self.preset == TunnelPreset::Socks5, |d| {
-                    d.child(
+                            .child(
+                                div().flex().gap_1().children(
+                                    [
+                                        (EnvTag::Local, "Local"),
+                                        (EnvTag::Staging, "Staging"),
+                                        (EnvTag::Prod, "Prod"),
+                                    ]
+                                    .into_iter()
+                                    .map(|(tag, label)| {
+                                        ghost_button(
+                                            SharedString::from(format!("cloud-env-{label}")),
+                                            label,
+                                            None,
+                                        )
+                                        .xsmall()
+                                        .selected(self.preset_env == tag)
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            this.preset_env = tag;
+                                            cx.notify();
+                                        }))
+                                    }),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(field_label("Connection name", p.muted))
+                            .child(Input::new(&self.conn_name).small()),
+                    )
+                    .child(
                         div()
                             .flex()
                             .gap_2()
-                            .child(div().flex_1().child(Input::new(&self.db_host_input).small()))
-                            .child(div().w(px(90.)).child(Input::new(&self.db_port_input).small())),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(field_label(self.preset.target_label(), p.muted))
+                                    .child(Input::new(&self.target_input).small()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(90.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(field_label(self.preset.aux_port_label(), p.muted))
+                                    .child(Input::new(&self.local_or_proxy_port).small()),
+                            ),
                     )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(div().flex_1().child(Input::new(&self.db_user_input).small()))
-                        .child(div().flex_1().child(Input::new(&self.db_name_input).small())),
-                )
-                .child(
-                    div().flex().child(
-                        primary_button(
-                            "cloud-create-tunnel-conn",
-                            "Create Connection",
-                            Some(IconName::Plus),
+                    .when(self.preset == TunnelPreset::Socks5, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(field_label("Database host", p.muted))
+                                        .child(Input::new(&self.db_host_input).small()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(90.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(field_label("DB port", p.muted))
+                                        .child(Input::new(&self.db_port_input).small()),
+                                ),
                         )
-                        .small()
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.create_tunnel_connection(cx);
-                        })),
-                    ),
-                )
-                .into_any_element(),
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(field_label("Username", p.muted))
+                                    .child(Input::new(&self.db_user_input).small()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(field_label("Default database (optional)", p.muted))
+                                    .child(Input::new(&self.db_name_input).small()),
+                            ),
+                    )
+                    .when_some(preview, |d, cmd| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(field_label("Tunnel command preview", p.muted))
+                                .child(
+                                    div()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded(px(6.))
+                                        .bg(rgb(p.panel))
+                                        .border_1()
+                                        .border_color(rgb(p.border))
+                                        .font_family(mono_font(cx))
+                                        .text_size(px(11.))
+                                        .text_color(rgb(p.muted))
+                                        .overflow_hidden()
+                                        .child(cmd),
+                                ),
+                        )
+                    })
+                    .child(
+                        div().flex().child(
+                            primary_button(
+                                "cloud-create-tunnel-conn",
+                                "Create Connection",
+                                Some(IconName::Plus),
+                            )
+                            .small()
+                            .loading(self.busy_action == Some(BusyAction::Create))
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.create_tunnel_connection(window, cx);
+                            })),
+                        ),
+                    )
+                    .into_any_element()
+            }
         };
 
         let body = div()
-            .id("cloud-discovery-body")
-            .max_h(px(450.))
-            .overflow_y_scroll()
             .flex()
             .flex_col()
             .child(tabs)
-            .child(content)
+            .child(
+                div()
+                    .id("cloud-discovery-scroll")
+                    .max_h(px(370.))
+                    .overflow_y_scroll()
+                    .min_h_0()
+                    .child(content),
+            )
             .when_some(self.status.clone(), |d, (is_err, msg)| {
                 d.child(
                     div()
                         .px_4()
-                        .pb_3()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(rgb(p.border))
                         .text_xs()
                         .text_color(rgb(if is_err { p.danger } else { p.success }))
                         .child(msg),
@@ -599,7 +1018,12 @@ impl Render for CloudDiscoveryDialog {
             });
 
         let footer_right = ghost_button("cloud-discovery-close", "Close", None)
-            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(CloudDiscoveryEvent::Closed)));
+            .disabled(busy)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                if !this.is_busy() {
+                    cx.emit(CloudDiscoveryEvent::Closed);
+                }
+            }));
 
         let weak = cx.entity().downgrade();
         modal_shell(
@@ -609,7 +1033,11 @@ impl Render for CloudDiscoveryDialog {
             policy,
             allow_esc,
             move |_, cx| {
-                let _ = weak.update(cx, |_, cx| cx.emit(CloudDiscoveryEvent::Closed));
+                let _ = weak.update(cx, |d, cx| {
+                    if !d.is_busy() {
+                        cx.emit(CloudDiscoveryEvent::Closed);
+                    }
+                });
             },
             "Cloud Auth & RDS Discovery",
             None,
