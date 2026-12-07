@@ -1220,6 +1220,19 @@ fn render_header_menu(
                     this.open_compare_sync(wk_cmp.clone(), None, window, cx);
                 })),
             )
+            .child({
+                let wk_dup = wk_srv.clone();
+                menu_item(
+                    "exp-menu-duplicate-db",
+                    IconName::Copy,
+                    "Duplicate / Transfer Tables…",
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.set_explorer_menu_open(false, cx);
+                    this.open_database_transfer_dialog(wk_dup.clone(), None, window, cx);
+                }))
+            })
             .child(
                 menu_item(
                     "exp-menu-dashboard",
@@ -2278,6 +2291,9 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
                         let weak_compare = weak_er.clone();
                         let wk_compare = wk_er.clone();
                         let sc_compare = sc_er.clone();
+                        let weak_dup = weak_er.clone();
+                        let wk_dup = wk_er.clone();
+                        let sc_dup = sc_er.clone();
                         menu.item(
                             PopupMenuItem::new("View ER Diagram")
                                 .icon(IconName::Network)
@@ -2305,6 +2321,23 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
                                             this.open_compare_sync(
                                                 wk_compare.clone(),
                                                 Some(sc_compare.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                        .ok();
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Duplicate / Transfer Tables…")
+                                .icon(IconName::Copy)
+                                .on_click(move |_, window, cx| {
+                                    weak_dup
+                                        .update(cx, |this, cx| {
+                                            this.focus.focus(window, cx);
+                                            this.open_database_transfer_dialog(
+                                                wk_dup.clone(),
+                                                Some(sc_dup.clone()),
                                                 window,
                                                 cx,
                                             );

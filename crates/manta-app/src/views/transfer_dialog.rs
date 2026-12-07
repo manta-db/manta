@@ -17,7 +17,9 @@ use manta_app::export::dialog::thousands;
 use manta_app::form::engine_label;
 use manta_app::grid::split_object_ref;
 use manta_app::transfer::{
-    TransferProgress, TransferRequest, TransferSummary, build_transfer_plan, run_table_transfer,
+    MultiTableProgress, MultiTableTransferRequest, MultiTableTransferStatus,
+    MultiTableTransferSummary, TransferProgress, TransferRequest, TransferSummary,
+    build_transfer_plan, order_tables_by_fk, run_multi_table_transfer, run_table_transfer,
     validate_transfer_target,
 };
 use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec};
@@ -42,6 +44,14 @@ pub struct TransferDialog {
     src_conn_name: String,
     src_engine: EngineKind,
     src_object: String,
+    multi_mode: bool,
+    src_schema_filter: Option<String>,
+    all_tables: Result<Vec<ObjectSchema>, String>,
+    tables_loading: bool,
+    table_selected: Vec<bool>,
+    continue_on_error: bool,
+    multi_progress: MultiTableProgress,
+    multi_outcome: Option<Result<MultiTableTransferSummary, String>>,
     connections: Vec<ConnectionConfig>,
     manager: Arc<ConnectionManager>,
     runtime: Handle,
@@ -125,6 +135,7 @@ impl TransferDialog {
         let s1 = cx.subscribe(&target_table_input, |this: &mut Self, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.outcome = None;
+                this.multi_outcome = None;
                 cx.notify();
             }
         });
@@ -139,6 +150,14 @@ impl TransferDialog {
             src_conn_name,
             src_engine,
             src_object,
+            multi_mode: false,
+            src_schema_filter: None,
+            all_tables: Ok(Vec::new()),
+            tables_loading: false,
+            table_selected: Vec::new(),
+            continue_on_error: false,
+            multi_progress: MultiTableProgress::new(0),
+            multi_outcome: None,
             connections,
             manager,
             runtime,
@@ -167,6 +186,150 @@ impl TransferDialog {
         dlg.load_source_schema(cx);
         dlg.load_target_databases(cx);
         dlg
+    }
+
+    /// Opens the transfer dialog in Multi-Table / Duplicate Database mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_database(
+        src_key: WorktreeKey,
+        src_conn_name: String,
+        src_engine: EngineKind,
+        src_schema_filter: Option<String>,
+        connections: Vec<ConnectionConfig>,
+        manager: Arc<ConnectionManager>,
+        runtime: Handle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let default_idx = connections
+            .iter()
+            .position(|c| c.id != src_key.connection_id && c.access_mode != AccessMode::ReadOnly)
+            .or_else(|| {
+                connections
+                    .iter()
+                    .position(|c| c.access_mode != AccessMode::ReadOnly)
+            })
+            .unwrap_or(0);
+        let default_db = connections
+            .get(default_idx)
+            .and_then(|c| {
+                if c.id == src_key.connection_id {
+                    Some(src_key.database.clone())
+                } else {
+                    c.default_database.clone()
+                }
+            })
+            .unwrap_or_else(|| "main".into());
+        let same_conn_same_db = connections
+            .get(default_idx)
+            .is_some_and(|c| c.id == src_key.connection_id && default_db == src_key.database);
+        let initial_prefix = if same_conn_same_db { "copy_" } else { "" };
+
+        let target_table_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional table prefix (e.g. bak_)")
+                .default_value(initial_prefix)
+        });
+        let prod_confirm_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Type target database name to confirm")
+        });
+        let s1 = cx.subscribe(&target_table_input, |this: &mut Self, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.multi_outcome = None;
+                cx.notify();
+            }
+        });
+        let s2 = cx.subscribe(&prod_confirm_input, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+
+        let mut dlg = Self {
+            src_key,
+            src_conn_name,
+            src_engine,
+            src_object: String::new(),
+            multi_mode: true,
+            src_schema_filter,
+            all_tables: Ok(Vec::new()),
+            tables_loading: true,
+            table_selected: Vec::new(),
+            continue_on_error: false,
+            multi_progress: MultiTableProgress::new(0),
+            multi_outcome: None,
+            connections,
+            manager,
+            runtime,
+            focus: cx.focus_handle(),
+            source_schema: Ok(None),
+            target_conn_idx: default_idx,
+            target_databases: vec![default_db.clone()],
+            loading_dbs: false,
+            dbs_error: None,
+            target_db: default_db,
+            target_table_input,
+            prod_confirm_input,
+            create_table: true,
+            if_not_exists: true,
+            copy_data: true,
+            running: false,
+            cancelling: false,
+            progress: TransferProgress::default(),
+            outcome: None,
+            schema_task: Task::ready(()),
+            dbs_task: Task::ready(()),
+            run_task: Task::ready(()),
+            poll_task: Task::ready(()),
+            _subscriptions: vec![s1, s2],
+        };
+        dlg.load_all_source_tables(cx);
+        dlg.load_target_databases(cx);
+        dlg
+    }
+
+    fn load_all_source_tables(&mut self, cx: &mut Context<Self>) {
+        let manager = self.manager.clone();
+        let conn_id = self.src_key.connection_id.clone();
+        let db = self.src_key.database.clone();
+        let schema_filter = self.src_schema_filter.clone();
+        let job = self.runtime.spawn(async move {
+            let drv = manager.driver(&conn_id).await.map_err(|e| e.to_string())?;
+            let summary = drv.get_schema(&db, None).await.map_err(|e| e.to_string())?;
+            let tables: Vec<ObjectSchema> = summary
+                .objects
+                .into_iter()
+                .filter(|o| o.kind.eq_ignore_ascii_case("table"))
+                .filter(|o| {
+                    schema_filter
+                        .as_deref()
+                        .is_none_or(|sc| o.schema.as_deref() == Some(sc))
+                })
+                .collect();
+            Ok::<_, String>(order_tables_by_fk(&tables))
+        });
+        self.schema_task = cx.spawn(async move |this, cx| {
+            let res = match job.await {
+                Ok(r) => r,
+                Err(e) => Err(format!("Failed to load tables: {e}")),
+            };
+            this.update(cx, |dlg, cx| {
+                dlg.tables_loading = false;
+                match res {
+                    Ok(list) => {
+                        let n = list.len();
+                        dlg.table_selected = vec![true; n];
+                        dlg.multi_progress = MultiTableProgress::new(n);
+                        dlg.all_tables = Ok(list);
+                    }
+                    Err(e) => {
+                        dlg.all_tables = Err(e);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        });
     }
 
     pub fn focus_initial(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -266,14 +429,17 @@ impl TransferDialog {
             };
             self.target_db = default_db.clone();
             self.target_databases = vec![default_db];
-            let (_, bare) = split_object_ref(self.src_engine, &self.src_object);
-            let suggested = if conn.id == self.src_key.connection_id {
-                format!("{bare}_copy")
-            } else {
-                bare.to_string()
-            };
-            self.target_table_input
-                .update(cx, |st, cx| st.set_value(suggested, window, cx));
+            if !self.multi_mode {
+                let (_, bare) = split_object_ref(self.src_engine, &self.src_object);
+                let suggested = if conn.id == self.src_key.connection_id {
+                    format!("{bare}_copy")
+                } else {
+                    bare.to_string()
+                };
+                self.target_table_input
+                    .update(cx, |st, cx| st.set_value(suggested, window, cx));
+            }
+            self.multi_outcome = None;
             self.prod_confirm_input
                 .update(cx, |st, cx| st.set_value("", window, cx));
             self.load_target_databases(cx);
@@ -282,6 +448,10 @@ impl TransferDialog {
     }
 
     fn start_transfer(&mut self, cx: &mut Context<Self>) {
+        if self.multi_mode {
+            self.start_multi_transfer(cx);
+            return;
+        }
         if self.running {
             return;
         }
@@ -406,19 +576,648 @@ impl TransferDialog {
         cx.notify();
     }
 
+    fn start_multi_transfer(&mut self, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        let Some(dst_conn) = self.target_conn().cloned() else {
+            return;
+        };
+        let Ok(all_tables) = &self.all_tables else {
+            return;
+        };
+        let selected_indices: Vec<usize> = self
+            .table_selected
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &sel)| sel.then_some(i))
+            .collect();
+        if selected_indices.is_empty() {
+            return;
+        }
+        let prefix = self.target_table_input.read(cx).value().trim().to_string();
+        let tables: Vec<ObjectSchema> = selected_indices
+            .iter()
+            .filter_map(|&i| all_tables.get(i).cloned())
+            .collect();
+
+        self.running = true;
+        self.cancelling = false;
+        self.multi_outcome = None;
+        let run_progress = MultiTableProgress::new(tables.len());
+        self.multi_progress = run_progress.clone();
+
+        let manager = self.manager.clone();
+        let src_conn_id = self.src_key.connection_id.clone();
+        let src_engine = self.src_engine;
+        let src_db = self.src_key.database.clone();
+        let dst_conn_id = dst_conn.id.clone();
+        let dst_engine = dst_conn.engine;
+        let dst_db = self.target_db.clone();
+        let create_table = self.create_table;
+        let if_not_exists = self.if_not_exists;
+        let copy_data = self.copy_data;
+        let continue_on_error = self.continue_on_error;
+
+        let job = self.runtime.spawn(async move {
+            let src_driver = manager
+                .driver(&src_conn_id)
+                .await
+                .map_err(|e| format!("Source driver error: {e}"))?;
+            let dst_driver = manager
+                .driver(&dst_conn_id)
+                .await
+                .map_err(|e| format!("Target driver error: {e}"))?;
+            run_multi_table_transfer(
+                MultiTableTransferRequest {
+                    src_driver,
+                    src_engine,
+                    src_database: src_db,
+                    dst_driver,
+                    dst_engine,
+                    dst_database: dst_db,
+                    tables,
+                    table_prefix: prefix,
+                    create_table,
+                    if_not_exists,
+                    copy_data,
+                    continue_on_error,
+                },
+                run_progress,
+            )
+            .await
+        });
+
+        self.poll_task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                let still_running = this
+                    .update(cx, |dlg, cx| {
+                        if dlg.running {
+                            cx.notify();
+                        }
+                        dlg.running
+                    })
+                    .unwrap_or(false);
+                if !still_running {
+                    break;
+                }
+            }
+        });
+
+        let target_key = WorktreeKey::new(dst_conn.id, self.target_db.clone());
+        self.run_task = cx.spawn(async move |this, cx| {
+            let res = match job.await {
+                Ok(r) => r,
+                Err(e) => Err(format!("Transfer task failed: {e}")),
+            };
+            this.update(cx, |dlg, cx| {
+                dlg.running = false;
+                dlg.cancelling = false;
+                let succeeded = res.as_ref().is_ok_and(|s| s.tables_succeeded > 0);
+                dlg.multi_outcome = Some(res);
+                if succeeded {
+                    cx.emit(TransferEvent::Completed(target_key));
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        cx.notify();
+    }
+
     fn cancel_or_close(&mut self, cx: &mut Context<Self>) {
         if self.running {
             self.cancelling = true;
             self.progress.cancel.store(true, Ordering::SeqCst);
+            self.multi_progress.cancel.store(true, Ordering::SeqCst);
             cx.notify();
         } else {
             cx.emit(TransferEvent::Closed);
         }
     }
+    fn render_multi_table_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = palette(cx);
+        let mono = mono_font(cx);
+        let (size, policy, allow_esc) = modal_spec(ModalKind::BackupRestore, self.running, false);
+
+        let dst_conn = self.target_conn().cloned();
+        let prefix = self.target_table_input.read(cx).value().trim().to_string();
+        let prod_confirm = self.prod_confirm_input.read(cx).value().to_string();
+        let selected_count = self.table_selected.iter().filter(|&&b| b).count();
+        let total_count = self.table_selected.len();
+
+        let validation_err: Option<String> = match &dst_conn {
+            None => Some("Select a target connection.".into()),
+            Some(dc) if dc.access_mode == AccessMode::ReadOnly => {
+                Some("Target connection is read-only.".into())
+            }
+            Some(_) if self.target_db.trim().is_empty() => {
+                Some("Select a target database.".into())
+            }
+            Some(_) if !self.create_table && !self.copy_data => {
+                Some("Enable at least one of Create tables or Copy data.".into())
+            }
+            Some(_) if selected_count == 0 => Some("Select at least one table.".into()),
+            Some(dc)
+                if dc.id == self.src_key.connection_id
+                    && self.target_db == self.src_key.database
+                    && prefix.is_empty() =>
+            {
+                Some("Specify a table prefix when duplicating into the same database.".into())
+            }
+            Some(dc) if dc.env_tag == EnvTag::Prod && prod_confirm.trim() != self.target_db => {
+                Some(format!(
+                    "Target is Prod — type `{}` to confirm.",
+                    self.target_db
+                ))
+            }
+            Some(_) => None,
+        };
+
+        let can_start = !self.running
+            && !self.tables_loading
+            && self.all_tables.is_ok()
+            && validation_err.is_none();
+
+        let weak = cx.entity().downgrade();
+        let conns_for_menu = self.connections.clone();
+        let cur_conn_label = dst_conn
+            .as_ref()
+            .map(|c| format!("{} ({})", c.name, engine_label(c.engine)))
+            .unwrap_or_else(|| "Select connection…".into());
+        let conn_picker = ghost_button(
+            "transfer-multi-dst-conn",
+            cur_conn_label,
+            Some(IconName::ChevronDown),
+        )
+        .small()
+        .disabled(self.running)
+        .dropdown_menu(move |mut m, _, _| {
+            for (idx, c) in conns_for_menu.iter().enumerate() {
+                let w = weak.clone();
+                let ro = c.access_mode == AccessMode::ReadOnly;
+                let label = if ro {
+                    format!("{} ({}) — read-only", c.name, engine_label(c.engine))
+                } else {
+                    format!("{} ({})", c.name, engine_label(c.engine))
+                };
+                m = m.item(PopupMenuItem::new(label).disabled(ro).on_click(
+                    move |_, window, cx| {
+                        w.update(cx, |this, cx| this.select_target_conn(idx, window, cx))
+                            .ok();
+                    },
+                ));
+            }
+            m
+        });
+
+        let weak_db = cx.entity().downgrade();
+        let dbs_for_menu = self.target_databases.clone();
+        let db_picker = ghost_button(
+            "transfer-multi-dst-db",
+            self.target_db.clone(),
+            Some(IconName::ChevronDown),
+        )
+        .small()
+        .loading(self.loading_dbs)
+        .disabled(self.running || self.loading_dbs || dbs_for_menu.is_empty())
+        .dropdown_menu(move |mut m, _, _| {
+            for db in &dbs_for_menu {
+                let w = weak_db.clone();
+                let pick = db.clone();
+                m = m.item(PopupMenuItem::new(db.clone()).on_click(move |_, window, cx| {
+                    w.update(cx, |this, cx| {
+                        if this.target_db != pick {
+                            this.target_db = pick.clone();
+                            this.prod_confirm_input
+                                .update(cx, |st, cx| st.set_value("", window, cx));
+                        }
+                        this.multi_outcome = None;
+                        cx.notify();
+                    })
+                    .ok();
+                }));
+            }
+            m
+        });
+
+        let statuses = self.multi_progress.snapshot();
+        // Map original table index -> selected run index for live status lookup.
+        let mut run_pos_by_orig: Vec<Option<usize>> = vec![None; self.table_selected.len()];
+        let mut run_cursor = 0usize;
+        for (i, &sel) in self.table_selected.iter().enumerate() {
+            if sel {
+                run_pos_by_orig[i] = Some(run_cursor);
+                run_cursor += 1;
+            }
+        }
+
+        let table_list: AnyElement = if self.tables_loading {
+            div()
+                .p_3()
+                .text_color(rgb(p.muted))
+                .child("Loading source tables…")
+                .into_any_element()
+        } else {
+            match &self.all_tables {
+                Err(err) => div()
+                    .p_2()
+                    .rounded(px(6.))
+                    .bg(with_alpha(p.danger, 0.12))
+                    .text_color(rgb(p.danger))
+                    .child(err.clone())
+                    .into_any_element(),
+                Ok(tables) if tables.is_empty() => div()
+                    .p_3()
+                    .text_color(rgb(p.muted))
+                    .child("No tables found in source database.")
+                    .into_any_element(),
+                Ok(tables) => {
+                    let show_progress = self.running || self.multi_outcome.is_some();
+                    div()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_2p5()
+                                .py_1p5()
+                                .bg(rgb(p.sidebar2))
+                                .border_b_1()
+                                .border_color(rgb(p.border))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!(
+                                            "Tables ({selected_count} / {total_count} selected · FK-ordered)"
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            ghost_button("transfer-multi-sel-all", "All", None)
+                                                .xsmall()
+                                                .disabled(self.running)
+                                                .on_click(cx.listener(
+                                                    |this, _: &ClickEvent, _, cx| {
+                                                        this.table_selected.fill(true);
+                                                        this.multi_outcome = None;
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            ghost_button("transfer-multi-sel-none", "None", None)
+                                                .xsmall()
+                                                .disabled(self.running)
+                                                .on_click(cx.listener(
+                                                    |this, _: &ClickEvent, _, cx| {
+                                                        this.table_selected.fill(false);
+                                                        this.multi_outcome = None;
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("transfer-multi-tables-scroll")
+                                .max_h(px(220.))
+                                .overflow_y_scroll()
+                                .children(tables.iter().enumerate().map(|(idx, tbl)| {
+                                    let checked =
+                                        self.table_selected.get(idx).copied().unwrap_or(false);
+                                    let status_el = if show_progress {
+                                        if let Some(ridx) = run_pos_by_orig[idx] {
+                                            match statuses.get(ridx) {
+                                                Some(MultiTableTransferStatus::Done {
+                                                    rows_copied,
+                                                    elapsed_ms,
+                                                }) => div()
+                                                    .text_color(rgb(p.success))
+                                                    .child(format!(
+                                                        "✓ {} rows ({elapsed_ms} ms)",
+                                                        thousands(*rows_copied)
+                                                    )),
+                                                Some(MultiTableTransferStatus::Running {
+                                                    rows_copied,
+                                                }) => div()
+                                                    .text_color(rgb(p.accent))
+                                                    .child(format!(
+                                                        "Copying… {} rows",
+                                                        thousands(*rows_copied)
+                                                    )),
+                                                Some(MultiTableTransferStatus::Failed(e)) => div()
+                                                    .text_color(rgb(p.danger))
+                                                    .max_w(px(240.))
+                                                    .truncate()
+                                                    .child(format!("✗ {e}")),
+                                                Some(MultiTableTransferStatus::Skipped) => {
+                                                    div().text_color(rgb(p.muted)).child("Skipped")
+                                                }
+                                                _ => {
+                                                    div().text_color(rgb(p.muted)).child("Pending")
+                                                }
+                                            }
+                                        } else {
+                                            div().text_color(rgb(p.muted)).child("Skipped")
+                                        }
+                                    } else {
+                                        div()
+                                            .text_color(rgb(p.muted))
+                                            .child(format!("{} cols", tbl.columns.len()))
+                                    };
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .px_2p5()
+                                        .py_1()
+                                        .border_b_1()
+                                        .border_color(rgb(p.grid_line))
+                                        .child(
+                                            Checkbox::new(("transfer-multi-tbl", idx))
+                                                .label(tbl.name.clone())
+                                                .checked(checked)
+                                                .disabled(self.running)
+                                                .on_click(cx.listener(
+                                                    move |this, v: &bool, _, cx| {
+                                                        if let Some(slot) =
+                                                            this.table_selected.get_mut(idx)
+                                                        {
+                                                            *slot = *v;
+                                                            this.multi_outcome = None;
+                                                            cx.notify();
+                                                        }
+                                                    },
+                                                )),
+                                        )
+                                        .child(status_el)
+                                })),
+                        )
+                        .into_any_element()
+                }
+            }
+        };
+
+        let is_prod = dst_conn.as_ref().is_some_and(|c| c.env_tag == EnvTag::Prod);
+        let body = div()
+            .id("transfer-multi-body")
+            .max_h(px(480.))
+            .overflow_y_scroll()
+            .min_h_0()
+            .px_4()
+            .py_3()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .text_xs()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(80.)).text_color(rgb(p.muted)).child("Target"))
+                    .child(conn_picker)
+                    .child(db_picker),
+            )
+            .when_some(self.dbs_error.as_ref(), |d, err| {
+                d.child(
+                    div()
+                        .pl(px(88.))
+                        .text_size(px(11.))
+                        .text_color(rgb(p.warning))
+                        .child(format!("Could not list target databases: {err}")),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(80.)).text_color(rgb(p.muted)).child("Table prefix"))
+                    .child(
+                        div()
+                            .w(px(260.))
+                            .font_family(mono)
+                            .child(Input::new(&self.target_table_input).small()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_4()
+                    .pl(px(88.))
+                    .child(
+                        Checkbox::new("transfer-multi-ddl")
+                            .label("Create tables")
+                            .checked(self.create_table)
+                            .disabled(self.running)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                this.create_table = *v;
+                                this.multi_outcome = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("transfer-multi-ine")
+                            .label("IF NOT EXISTS")
+                            .checked(self.if_not_exists)
+                            .disabled(self.running || !self.create_table)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                this.if_not_exists = *v;
+                                this.multi_outcome = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("transfer-multi-data")
+                            .label("Copy data")
+                            .checked(self.copy_data)
+                            .disabled(self.running)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                this.copy_data = *v;
+                                this.multi_outcome = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("transfer-multi-cont")
+                            .label("Continue on error")
+                            .checked(self.continue_on_error)
+                            .disabled(self.running)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                this.continue_on_error = *v;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(table_list)
+            .when(is_prod, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .p_2()
+                        .rounded(px(6.))
+                        .bg(with_alpha(p.danger, 0.10))
+                        .border_1()
+                        .border_color(rgb(p.danger))
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .size(px(14.))
+                                .text_color(rgb(p.danger)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&self.prod_confirm_input).small()),
+                        ),
+                )
+            })
+            .when_some(self.multi_outcome.as_ref(), |d, res| match res {
+                Ok(sum) => d.child(
+                    div()
+                        .p_2()
+                        .rounded(px(6.))
+                        .bg(with_alpha(
+                            if sum.tables_failed == 0 {
+                                p.success
+                            } else {
+                                p.warning
+                            },
+                            0.12,
+                        ))
+                        .text_color(rgb(if sum.tables_failed == 0 {
+                            p.success
+                        } else {
+                            p.warning
+                        }))
+                        .child(format!(
+                            "Transferred {} table(s) ({} rows) in {:.2}s{}",
+                            sum.tables_succeeded,
+                            thousands(sum.total_rows_copied),
+                            sum.elapsed.as_secs_f64(),
+                            if sum.tables_failed > 0 {
+                                format!(" · {} failed", sum.tables_failed)
+                            } else {
+                                String::new()
+                            }
+                        )),
+                ),
+                Err(err) => d.child(
+                    div()
+                        .p_2()
+                        .rounded(px(6.))
+                        .bg(with_alpha(p.danger, 0.12))
+                        .text_color(rgb(p.danger))
+                        .child(err.clone()),
+                ),
+            })
+            .when_some(validation_err, |d, msg| {
+                d.child(div().text_color(rgb(p.muted)).child(msg))
+            });
+
+        let btn_label = format!(
+            "Transfer {} Table{}",
+            selected_count,
+            if selected_count == 1 { "" } else { "s" }
+        );
+        let footer = div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap_2()
+            .child(
+                if self.running {
+                    danger_button(
+                        "transfer-multi-cancel",
+                        if self.cancelling {
+                            "Cancelling…"
+                        } else {
+                            "Cancel"
+                        },
+                        None,
+                    )
+                    .disabled(self.cancelling)
+                } else {
+                    ghost_button("transfer-multi-close", "Close", None)
+                }
+                .small()
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.cancel_or_close(cx);
+                })),
+            )
+            .child(
+                primary_button("transfer-multi-start", btn_label, None)
+                    .small()
+                    .disabled(!can_start)
+                    .loading(self.running)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.start_transfer(cx);
+                    })),
+            );
+
+        let weak_close = cx.entity().downgrade();
+        let src_scope = match &self.src_schema_filter {
+            Some(sc) => format!("{} · {} / {sc}", self.src_conn_name, self.src_key.database),
+            None => format!("{} · {}", self.src_conn_name, self.src_key.database),
+        };
+        let subtitle = div()
+            .text_xs()
+            .text_color(rgb(p.muted))
+            .child(src_scope)
+            .into_any_element();
+
+        modal_shell(
+            "transfer-modal",
+            size,
+            window.viewport_size(),
+            policy,
+            allow_esc,
+            move |_, cx| {
+                weak_close
+                    .update(cx, |this, cx| this.cancel_or_close(cx))
+                    .ok();
+            },
+            "Duplicate / Transfer Database Tables",
+            Some(subtitle),
+            body,
+            None,
+            footer,
+            cx,
+        )
+        .track_focus(&self.focus)
+        .focus_trap("transfer-dialog-trap", &self.focus)
+        .into_any_element()
+    }
 }
 
 impl Render for TransferDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.multi_mode {
+            return self.render_multi_table_modal(window, cx);
+        }
         let p = palette(cx);
         let mono = mono_font(cx);
         let (size, policy, allow_esc) = modal_spec(ModalKind::BackupRestore, self.running, false);
@@ -810,5 +1609,6 @@ impl Render for TransferDialog {
         )
         .track_focus(&self.focus)
         .focus_trap("transfer-dialog-trap", &self.focus)
+        .into_any_element()
     }
 }

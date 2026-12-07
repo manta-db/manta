@@ -5322,6 +5322,53 @@ impl Shell {
         cx.notify();
     }
 
+    pub(crate) fn open_database_transfer_dialog(
+        &mut self,
+        src_key: WorktreeKey,
+        src_schema_filter: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_modal_open(cx) {
+            return;
+        }
+        self.dismiss_overlays_for_modal(window, cx);
+        let Some(src_conn) = self.connection(&src_key.connection_id).cloned() else {
+            return;
+        };
+        let connections = match &self.connections {
+            Loadable::Ready(list) => list.clone(),
+            _ => vec![src_conn.clone()],
+        };
+        let manager = self.services.manager.clone();
+        let runtime = self.services.runtime.clone();
+        let dlg = cx.new(|cx| {
+            TransferDialog::new_database(
+                src_key,
+                src_conn.name,
+                src_conn.engine,
+                src_schema_filter,
+                connections,
+                manager,
+                runtime,
+                window,
+                cx,
+            )
+        });
+        self.transfer_restore_focus = window.focused(cx);
+        dlg.update(cx, |d, cx| d.focus_initial(window, cx));
+        let sub = cx.subscribe_in(&dlg, window, |this, _, ev: &TransferEvent, window, cx| match ev {
+            TransferEvent::Completed(target_key) => {
+                this.load_objects(target_key.clone(), cx);
+            }
+            TransferEvent::Closed => {
+                this.close_transfer_dialog(window, cx);
+            }
+        });
+        self.transfer_dialog = Some((dlg, sub));
+        cx.notify();
+    }
+
     fn close_transfer_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.transfer_dialog.take().is_some() {
             let restore = self
