@@ -12,7 +12,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_dialog::{
@@ -178,6 +178,10 @@ struct Inputs {
     group: Entity<InputState>,
     tags: Entity<InputState>,
     agent_query_timeout: Entity<InputState>,
+    aws_iam_region: Entity<InputState>,
+    aws_iam_profile: Entity<InputState>,
+    socks5_host: Entity<InputState>,
+    socks5_port: Entity<InputState>,
 }
 
 /// What the dialog saves and tests through.
@@ -190,7 +194,7 @@ pub struct FormServices {
 
 impl Inputs {
     /// Every input of the form.
-    fn all(&self) -> [Entity<InputState>; 30] {
+    fn all(&self) -> [Entity<InputState>; 34] {
         [
             self.name.clone(),
             self.host.clone(),
@@ -222,6 +226,10 @@ impl Inputs {
             self.group.clone(),
             self.tags.clone(),
             self.agent_query_timeout.clone(),
+            self.aws_iam_region.clone(),
+            self.aws_iam_profile.clone(),
+            self.socks5_host.clone(),
+            self.socks5_port.clone(),
         ]
     }
 }
@@ -270,6 +278,8 @@ pub struct ConnectionFormView {
     url_input: Entity<InputState>,
     /// Why the URL field's text could not fill the form.
     url_error: Option<String>,
+    /// Loaded reusable credential & SSH tunnel profiles (`profiles.json`).
+    profiles: manta_drivers::profiles::ProfilesData,
     /// The dialog panel; it traps Tab.
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -442,6 +452,28 @@ impl ConnectionFormView {
                 &model.tags,
             ),
             agent_query_timeout: text_input(window, cx, "30", false, &model.agent_query_timeout),
+            aws_iam_region: text_input(
+                window,
+                cx,
+                "us-east-1 (blank = password auth)",
+                false,
+                &model.aws_iam_region,
+            ),
+            aws_iam_profile: text_input(
+                window,
+                cx,
+                "AWS profile (optional)",
+                false,
+                &model.aws_iam_profile,
+            ),
+            socks5_host: text_input(
+                window,
+                cx,
+                "127.0.0.1 (blank = direct)",
+                false,
+                &model.socks5_host,
+            ),
+            socks5_port: text_input(window, cx, "1080", false, &model.socks5_port),
         };
         let search = text_input(window, cx, "Search engines…", false, "");
         let search_sub = cx.subscribe_in(&search, window, |this, search, event, _, cx| {
@@ -477,6 +509,10 @@ impl ConnectionFormView {
                 }
             }));
         }
+        let profiles = manta_drivers::profiles::default_profiles_path()
+            .as_deref()
+            .map(manta_drivers::profiles::ProfilesData::load)
+            .unwrap_or_default();
         Self {
             model,
             inputs,
@@ -497,6 +533,7 @@ impl ConnectionFormView {
             connect_by_url: false,
             url_input,
             url_error: None,
+            profiles,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
@@ -820,6 +857,10 @@ impl ConnectionFormView {
         form.group = v(&i.group);
         form.tags = v(&i.tags);
         form.agent_query_timeout = v(&i.agent_query_timeout);
+        form.aws_iam_region = v(&i.aws_iam_region);
+        form.aws_iam_profile = v(&i.aws_iam_profile);
+        form.socks5_host = v(&i.socks5_host);
+        form.socks5_port = v(&i.socks5_port);
         form
     }
 
@@ -1235,6 +1276,69 @@ impl ConnectionFormView {
                             .min_w_0(),
                     ),
             )
+            .when(!self.profiles.credential_profiles.is_empty(), |d| {
+                let selected_cred = self.model.credential_profile_id.clone();
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(field_label("Credential Profile (overrides password)", p))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(
+                                    ghost_button("form-cred-none", "None", None)
+                                        .xsmall()
+                                        .selected(selected_cred.is_none())
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.model.credential_profile_id = None;
+                                            this.input_changed(cx);
+                                        })),
+                                )
+                                .children(self.profiles.credential_profiles.iter().enumerate().map(
+                                    |(idx, prof)| {
+                                        let id = prof.id.clone();
+                                        let active =
+                                            selected_cred.as_deref() == Some(prof.id.as_str());
+                                        ghost_button(
+                                            SharedString::from(format!("form-cred-{idx}")),
+                                            prof.name.clone(),
+                                            None,
+                                        )
+                                        .xsmall()
+                                        .selected(active)
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            this.model.credential_profile_id = Some(id.clone());
+                                            this.input_changed(cx);
+                                        }))
+                                    },
+                                )),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        self.field(
+                            p,
+                            "AWS IAM Region (optional)",
+                            &self.inputs.aws_iam_region,
+                            None,
+                        )
+                        .flex_1()
+                        .min_w_0(),
+                    )
+                    .child(
+                        self.field(p, "AWS Profile", &self.inputs.aws_iam_profile, None)
+                            .flex_1()
+                            .min_w_0(),
+                    ),
+            )
             .child(self.render_org_section(cx))
     }
 
@@ -1269,6 +1373,74 @@ impl ConnectionFormView {
                     ),
                 ),
             )
+            .when(mode == TunnelMode::Off, |d| {
+                let selected_ssh = self.model.ssh_profile_id.clone();
+                d.when(!self.profiles.ssh_profiles.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(field_label("Reusable SSH Tunnel Profile", p))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .child(
+                                        ghost_button("form-ssh-prof-none", "None", None)
+                                            .xsmall()
+                                            .selected(selected_ssh.is_none())
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                this.model.ssh_profile_id = None;
+                                                this.input_changed(cx);
+                                            })),
+                                    )
+                                    .children(self.profiles.ssh_profiles.iter().enumerate().map(
+                                        |(idx, prof)| {
+                                            let id = prof.id.clone();
+                                            let active =
+                                                selected_ssh.as_deref() == Some(prof.id.as_str());
+                                            ghost_button(
+                                                SharedString::from(format!("form-ssh-prof-{idx}")),
+                                                prof.name.clone(),
+                                                None,
+                                            )
+                                            .xsmall()
+                                            .selected(active)
+                                            .on_click(cx.listener(
+                                                move |this, _: &ClickEvent, _, cx| {
+                                                    this.model.ssh_profile_id = Some(id.clone());
+                                                    this.input_changed(cx);
+                                                },
+                                            ))
+                                        },
+                                    )),
+                            ),
+                    )
+                })
+                .when(selected_ssh.is_none(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                self.field(
+                                    p,
+                                    "SOCKS5 Proxy Host (optional)",
+                                    &self.inputs.socks5_host,
+                                    None,
+                                )
+                                .flex_1()
+                                .min_w_0(),
+                            )
+                            .child(
+                                self.field(p, "SOCKS5 Port", &self.inputs.socks5_port, None)
+                                    .w(px(96.)),
+                            ),
+                    )
+                })
+            })
             .when(mode == TunnelMode::Ssh, |d| {
                 d.child(
                     div()

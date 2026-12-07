@@ -7,9 +7,10 @@
 use std::path::PathBuf;
 
 use manta_core::connection::{
-    AccessMode, ConnectionConfig, DEFAULT_AGENT_QUERY_TIMEOUT_SECS,
-    DEFAULT_TUNNEL_READY_TIMEOUT_SECS, EngineKind, EnvTag, ResolvedSecrets, SshAuthMethod,
-    SshConfig, SshJumpConfig, TlsConfig, TunnelCommandConfig, normalize_group, parse_tags_csv,
+    AccessMode, AwsIamAuthConfig, ConnectionConfig, DEFAULT_AGENT_QUERY_TIMEOUT_SECS,
+    DEFAULT_TUNNEL_READY_TIMEOUT_SECS, EngineKind, EnvTag, ResolvedSecrets, Socks5ProxyConfig,
+    SshAuthMethod, SshConfig, SshJumpConfig, TlsConfig, TunnelCommandConfig, normalize_group,
+    parse_tags_csv,
 };
 use manta_drivers::store::{SecretEdit, SecretEdits};
 
@@ -293,6 +294,18 @@ pub struct ConnectionForm {
     pub favorite: bool,
     /// Seconds an agent read may run (`0` = no limit), as typed.
     pub agent_query_timeout: String,
+    /// Optional reusable CredentialProfile id.
+    pub credential_profile_id: Option<String>,
+    /// Optional reusable SshTunnelProfile id (when `tunnel_mode == TunnelMode::Off`).
+    pub ssh_profile_id: Option<String>,
+    /// Optional AWS RDS IAM auth region (non-empty enables AWS IAM SigV4 auth).
+    pub aws_iam_region: String,
+    /// Optional AWS CLI profile name for AWS IAM auth.
+    pub aws_iam_profile: String,
+    /// Optional SOCKS5 proxy host (used when `tunnel_mode == TunnelMode::Off` and no SSH profile).
+    pub socks5_host: String,
+    /// Optional SOCKS5 proxy port (defaults to 1080 when host is set).
+    pub socks5_port: String,
 }
 
 fn trimmed(s: &str) -> Option<String> {
@@ -380,6 +393,12 @@ impl ConnectionForm {
             tags: String::new(),
             favorite: false,
             agent_query_timeout: DEFAULT_AGENT_QUERY_TIMEOUT_SECS.to_string(),
+            credential_profile_id: None,
+            ssh_profile_id: None,
+            aws_iam_region: String::new(),
+            aws_iam_profile: String::new(),
+            socks5_host: String::new(),
+            socks5_port: "1080".into(),
         }
     }
 
@@ -590,6 +609,16 @@ impl ConnectionForm {
         f.tags = cfg.tags.join(", ");
         f.favorite = cfg.favorite;
         f.agent_query_timeout = cfg.agent_query_timeout_secs.to_string();
+        f.credential_profile_id = cfg.credential_profile_id.clone();
+        f.ssh_profile_id = cfg.ssh_profile_id.clone();
+        if let Some(iam) = &cfg.aws_iam {
+            f.aws_iam_region = iam.region.clone();
+            f.aws_iam_profile = iam.profile.clone().unwrap_or_default();
+        }
+        if let Some(proxy) = &cfg.socks5_proxy {
+            f.socks5_host = proxy.host.clone();
+            f.socks5_port = proxy.port.to_string();
+        }
         f
     }
 
@@ -617,12 +646,6 @@ impl ConnectionForm {
         cfg.id = original.id.clone();
         cfg.secret_ref = original.secret_ref.clone();
         cfg.credential_source = original.credential_source.clone();
-        cfg.credential_profile_id = original.credential_profile_id.clone();
-        cfg.aws_iam = original.aws_iam.clone();
-        if cfg.ssh.is_none() && cfg.tunnel_command.is_none() {
-            cfg.ssh_profile_id = original.ssh_profile_id.clone();
-            cfg.socks5_proxy = original.socks5_proxy.clone();
-        }
         let edit = |typed: Option<String>, clear: bool| match typed {
             Some(v) => SecretEdit::Set(v),
             None if clear => SecretEdit::Clear,
@@ -678,9 +701,26 @@ impl ConnectionForm {
         cfg.username = trimmed(&self.username);
         cfg.default_database = trimmed(&self.database);
         secrets.password = secret(&self.password);
+        cfg.credential_profile_id = self.credential_profile_id.clone();
+        if let Some(region) = trimmed(&self.aws_iam_region) {
+            cfg.aws_iam = Some(AwsIamAuthConfig {
+                region,
+                profile: trimmed(&self.aws_iam_profile),
+            });
+        }
 
         match self.tunnel_mode {
-            TunnelMode::Off => {}
+            TunnelMode::Off => {
+                if self.ssh_profile_id.is_some() {
+                    cfg.ssh_profile_id = self.ssh_profile_id.clone();
+                } else if let Some(host) = trimmed(&self.socks5_host) {
+                    cfg.socks5_proxy = Some(Socks5ProxyConfig {
+                        host,
+                        port: port(&self.socks5_port).unwrap_or(1080),
+                        username: None,
+                    });
+                }
+            }
             TunnelMode::Ssh => {
                 let jump_host = if self.jump_enabled {
                     let jump_key_auth = self.jump_auth == SshAuth::PrivateKey;
