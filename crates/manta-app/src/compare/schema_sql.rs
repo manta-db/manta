@@ -7,7 +7,8 @@ use manta_core::driver::{ForeignKeyInfo, ObjectSchema};
 use manta_drivers::sql_util::{quote_ident, quote_qualified};
 
 use crate::compare::schema_diff::{
-    SchemaDiff, SchemaDiffItem, SchemaItemKind, SchemaItemPayload, TableSchemaDiff, normalize_type,
+    DdlObjectDiff, DdlObjectKind, SchemaDiff, SchemaDiffItem, SchemaItemKind, SchemaItemPayload,
+    TableSchemaDiff, normalize_type,
 };
 use crate::compare::{DiffStatus, engines_schema_sync_compatible};
 use crate::grid::{object_ref, split_object_ref};
@@ -98,6 +99,16 @@ pub fn compile_schema_sync(
                 }
             }
             _ => {}
+        }
+    }
+
+    for obj in &diff.objects {
+        if obj.unsupported_reason.is_some() {
+            skipped_unsupported += 1;
+            continue;
+        }
+        if obj.checked && obj.destructive {
+            destructive_count += 1;
         }
     }
 
@@ -280,18 +291,122 @@ pub fn compile_schema_sync(
         phase5_drop_tables.push(build_drop_table_sql(target_engine, &obj));
     }
 
+    let mut phase0_drop_routines_triggers = Vec::new();
+    let mut phase0_drop_views = Vec::new();
+    let mut phase6_create_views = Vec::new();
+    let mut phase7_create_routines_triggers = Vec::new();
+
+    // Drop triggers before functions/procedures, and all of those before views & tables.
+    for kind_pass in [
+        &[DdlObjectKind::Trigger][..],
+        &[DdlObjectKind::Function, DdlObjectKind::Procedure][..],
+    ] {
+        for obj in diff.objects.iter().filter(|o| {
+            o.status == DiffStatus::OnlyTarget
+                && o.checked
+                && o.unsupported_reason.is_none()
+                && kind_pass.contains(&o.kind)
+        }) {
+            phase0_drop_routines_triggers.push(build_drop_ddl_object_sql(
+                target_engine,
+                resolved_target_schema,
+                obj,
+            ));
+        }
+    }
+
+    for obj in diff.objects.iter().filter(|o| {
+        o.status == DiffStatus::OnlyTarget
+            && o.checked
+            && o.unsupported_reason.is_none()
+            && o.kind == DdlObjectKind::View
+    }) {
+        phase0_drop_views.push(build_drop_ddl_object_sql(
+            target_engine,
+            resolved_target_schema,
+            obj,
+        ));
+    }
+
+    // Create/replace views after tables are in place.
+    for obj in diff.objects.iter().filter(|o| {
+        matches!(o.status, DiffStatus::OnlySource | DiffStatus::Different)
+            && o.checked
+            && o.unsupported_reason.is_none()
+            && o.kind == DdlObjectKind::View
+    }) {
+        let Some(src_ddl) = obj.source_ddl.as_deref() else {
+            continue;
+        };
+        let has_or_replace = src_ddl
+            .trim_start()
+            .to_ascii_uppercase()
+            .starts_with("CREATE OR REPLACE");
+        if obj.status == DiffStatus::Different
+            && (target_engine == EngineKind::Sqlite || !has_or_replace)
+        {
+            phase6_create_views.push(build_drop_ddl_object_sql(
+                target_engine,
+                resolved_target_schema,
+                obj,
+            ));
+        }
+        phase6_create_views.push(ensure_semicolon(src_ddl));
+    }
+
+    // Create/replace functions & procedures before triggers.
+    for kind_pass in [
+        &[DdlObjectKind::Function, DdlObjectKind::Procedure][..],
+        &[DdlObjectKind::Trigger][..],
+    ] {
+        for obj in diff.objects.iter().filter(|o| {
+            matches!(o.status, DiffStatus::OnlySource | DiffStatus::Different)
+                && o.checked
+                && o.unsupported_reason.is_none()
+                && kind_pass.contains(&o.kind)
+        }) {
+            let Some(src_ddl) = obj.source_ddl.as_deref() else {
+                continue;
+            };
+            let has_or_replace = src_ddl
+                .trim_start()
+                .to_ascii_uppercase()
+                .starts_with("CREATE OR REPLACE");
+            let needs_drop = obj.status == DiffStatus::Different
+                && (obj.kind == DdlObjectKind::Trigger
+                    || target_engine != EngineKind::Postgres
+                    || !has_or_replace);
+            if needs_drop {
+                phase7_create_routines_triggers.push(build_drop_ddl_object_sql(
+                    target_engine,
+                    resolved_target_schema,
+                    obj,
+                ));
+            }
+            phase7_create_routines_triggers.push(ensure_semicolon(src_ddl));
+        }
+    }
+
     let mut statements = Vec::with_capacity(
-        phase1_drop_fks.len()
+        phase0_drop_routines_triggers.len()
+            + phase0_drop_views.len()
+            + phase1_drop_fks.len()
             + phase2_create_tables.len()
             + phase3_alter_tables.len()
             + phase4_add_fks.len()
-            + phase5_drop_tables.len(),
+            + phase5_drop_tables.len()
+            + phase6_create_views.len()
+            + phase7_create_routines_triggers.len(),
     );
+    statements.extend(phase0_drop_routines_triggers);
+    statements.extend(phase0_drop_views);
     statements.extend(phase1_drop_fks);
     statements.extend(phase2_create_tables);
     statements.extend(phase3_alter_tables);
     statements.extend(phase4_add_fks);
     statements.extend(phase5_drop_tables);
+    statements.extend(phase6_create_views);
+    statements.extend(phase7_create_routines_triggers);
 
     let wrap_tx = matches!(target_engine, EngineKind::Postgres | EngineKind::Sqlite);
     let note = match target_engine {
@@ -313,6 +428,71 @@ pub fn compile_schema_sync(
         destructive_count,
         skipped_unsupported,
         validation_issues,
+    }
+}
+
+fn ensure_semicolon(sql: &str) -> String {
+    let trimmed = sql.trim();
+    if trimmed.ends_with(';') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed};")
+    }
+}
+
+fn build_drop_ddl_object_sql(
+    engine: EngineKind,
+    resolved_target_schema: Option<&str>,
+    obj: &DdlObjectDiff,
+) -> String {
+    let schema = effective_table_schema(engine, resolved_target_schema, obj.schema.as_deref());
+    match obj.kind {
+        DdlObjectKind::View => {
+            format!(
+                "DROP VIEW IF EXISTS {};",
+                quote_qualified(engine, schema, &obj.name)
+            )
+        }
+        DdlObjectKind::Trigger => {
+            if engine == EngineKind::Postgres {
+                let table_q = match obj.table.as_deref() {
+                    Some(tbl) => {
+                        let (t_schema, t_name) = split_object_ref(engine, tbl);
+                        quote_qualified(engine, t_schema.or(schema), t_name)
+                    }
+                    None => quote_qualified(engine, schema, ""),
+                };
+                format!(
+                    "DROP TRIGGER IF EXISTS {} ON {};",
+                    quote_ident(engine, &obj.name),
+                    table_q
+                )
+            } else {
+                format!(
+                    "DROP TRIGGER IF EXISTS {};",
+                    quote_qualified(engine, schema, &obj.name)
+                )
+            }
+        }
+        DdlObjectKind::Function | DdlObjectKind::Procedure => {
+            let kw = obj.kind.sql_keyword();
+            if engine == EngineKind::Postgres {
+                let (bare, sig) = match obj.name.find('(') {
+                    Some(idx) => (&obj.name[..idx], &obj.name[idx..]),
+                    None => (obj.name.as_str(), "()"),
+                };
+                format!(
+                    "DROP {kw} IF EXISTS {}{sig};",
+                    quote_qualified(engine, schema, bare)
+                )
+            } else {
+                let bare = obj.name.split('(').next().unwrap_or(&obj.name);
+                format!(
+                    "DROP {kw} IF EXISTS {};",
+                    quote_qualified(engine, schema, bare)
+                )
+            }
+        }
     }
 }
 
@@ -2000,5 +2180,161 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn compile_schema_sync_orders_drops_and_creates_across_tables_views_routines_triggers() {
+        use crate::compare::schema_diff::{DdlObjectInput, diff_ddl_objects};
+
+        let mut diff = diff_schemas(
+            EngineKind::Postgres,
+            EngineKind::Postgres,
+            &[table(
+                Some("public"),
+                "users",
+                vec![col("id", "integer", false, true)],
+                vec![],
+                vec![],
+            )],
+            &[table(
+                Some("public"),
+                "legacy",
+                vec![col("id", "integer", false, true)],
+                vec![],
+                vec![],
+            )],
+            Some("public"),
+            Some("public"),
+        );
+        diff.objects = diff_ddl_objects(
+            &[
+                DdlObjectInput {
+                    kind: DdlObjectKind::View,
+                    name: "v_users".into(),
+                    schema: Some("public".into()),
+                    table: None,
+                    ddl: Some("CREATE OR REPLACE VIEW \"public\".\"v_users\" AS SELECT id FROM users".into()),
+                },
+                DdlObjectInput {
+                    kind: DdlObjectKind::Function,
+                    name: "fn_new(integer)".into(),
+                    schema: Some("public".into()),
+                    table: None,
+                    ddl: Some("CREATE OR REPLACE FUNCTION \"public\".\"fn_new\"(x integer) RETURNS integer AS $$ SELECT x $$ LANGUAGE sql".into()),
+                },
+                DdlObjectInput {
+                    kind: DdlObjectKind::Trigger,
+                    name: "trg_new".into(),
+                    schema: Some("public".into()),
+                    table: Some("public.users".into()),
+                    ddl: Some("CREATE TRIGGER trg_new AFTER INSERT ON \"public\".\"users\" FOR EACH ROW EXECUTE FUNCTION fn_new(1)".into()),
+                },
+            ],
+            &[
+                DdlObjectInput {
+                    kind: DdlObjectKind::View,
+                    name: "v_old".into(),
+                    schema: Some("public".into()),
+                    table: None,
+                    ddl: Some("CREATE VIEW v_old AS SELECT 1".into()),
+                },
+                DdlObjectInput {
+                    kind: DdlObjectKind::Trigger,
+                    name: "trg_old".into(),
+                    schema: Some("public".into()),
+                    table: Some("public.legacy".into()),
+                    ddl: Some("CREATE TRIGGER trg_old AFTER INSERT ON legacy FOR EACH ROW EXECUTE FUNCTION fn_old()".into()),
+                },
+            ],
+            EngineKind::Postgres,
+            EngineKind::Postgres,
+        );
+        diff.select_all();
+
+        let script = compile_schema_sync(&diff, EngineKind::Postgres, Some("public"));
+        assert!(script.validation_issues.is_empty());
+        assert_eq!(script.destructive_count, 3); // legacy table + v_old + trg_old
+        let pos = |needle: &str| {
+            script
+                .statements
+                .iter()
+                .position(|s| s.contains(needle))
+                .unwrap_or_else(|| panic!("missing `{needle}` in {:?}", script.statements))
+        };
+        let p_drop_trg = pos("DROP TRIGGER IF EXISTS \"trg_old\" ON \"public\".\"legacy\"");
+        let p_drop_view = pos("DROP VIEW IF EXISTS \"public\".\"v_old\"");
+        let p_create_tbl = pos("CREATE TABLE \"public\".\"users\"");
+        let p_drop_tbl = pos("DROP TABLE \"public\".\"legacy\"");
+        let p_create_view = pos("CREATE OR REPLACE VIEW \"public\".\"v_users\"");
+        let p_create_fn = pos("CREATE OR REPLACE FUNCTION \"public\".\"fn_new\"");
+        let p_create_trg = pos("CREATE TRIGGER trg_new");
+
+        assert!(p_drop_trg < p_drop_view);
+        assert!(p_drop_view < p_create_tbl);
+        assert!(p_drop_tbl < p_create_view);
+        assert!(p_create_view < p_create_fn);
+        assert!(p_create_fn < p_create_trg);
+    }
+
+    #[test]
+    fn compile_schema_sync_sqlite_replaces_view_with_drop_then_create() {
+        use crate::compare::schema_diff::{DdlObjectInput, diff_ddl_objects};
+
+        let mut diff = diff_schemas(EngineKind::Sqlite, EngineKind::Sqlite, &[], &[], None, None);
+        diff.objects = diff_ddl_objects(
+            &[DdlObjectInput {
+                kind: DdlObjectKind::View,
+                name: "v_users".into(),
+                schema: None,
+                table: None,
+                ddl: Some("CREATE VIEW v_users AS SELECT id, name FROM users".into()),
+            }],
+            &[DdlObjectInput {
+                kind: DdlObjectKind::View,
+                name: "v_users".into(),
+                schema: None,
+                table: None,
+                ddl: Some("CREATE VIEW v_users AS SELECT id FROM users".into()),
+            }],
+            EngineKind::Sqlite,
+            EngineKind::Sqlite,
+        );
+        let script = compile_schema_sync(&diff, EngineKind::Sqlite, None);
+        assert_eq!(script.statements.len(), 2);
+        assert_eq!(script.statements[0], "DROP VIEW IF EXISTS \"v_users\";");
+        assert_eq!(
+            script.statements[1],
+            "CREATE VIEW v_users AS SELECT id, name FROM users;"
+        );
+    }
+
+    #[test]
+    fn compile_schema_sync_skips_hidden_routine_and_counts_destructive_drops() {
+        use crate::compare::schema_diff::{DdlObjectInput, diff_ddl_objects};
+
+        let mut diff = diff_schemas(EngineKind::MySql, EngineKind::MySql, &[], &[], None, None);
+        diff.objects = diff_ddl_objects(
+            &[DdlObjectInput {
+                kind: DdlObjectKind::Procedure,
+                name: "p_hidden".into(),
+                schema: None,
+                table: None,
+                ddl: None,
+            }],
+            &[DdlObjectInput {
+                kind: DdlObjectKind::Procedure,
+                name: "p_old".into(),
+                schema: None,
+                table: None,
+                ddl: Some("CREATE PROCEDURE p_old() SELECT 1".into()),
+            }],
+            EngineKind::MySql,
+            EngineKind::MySql,
+        );
+        diff.select_all();
+        let script = compile_schema_sync(&diff, EngineKind::MySql, None);
+        assert_eq!(script.skipped_unsupported, 1);
+        assert_eq!(script.destructive_count, 1);
+        assert_eq!(script.statements, vec!["DROP PROCEDURE IF EXISTS `p_old`;"]);
     }
 }
