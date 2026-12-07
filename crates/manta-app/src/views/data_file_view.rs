@@ -11,24 +11,39 @@ use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::chart::format_compact_num;
-use manta_app::data_file::DataFileDoc;
+use manta_app::data_file::{DataFileDoc, MAX_DATA_FILE_ROWS};
 use manta_app::export::dialog::thousands;
+use manta_app::export::options::Delimiter;
+use manta_app::import::DataFormat;
 use manta_app::ui::chrome::{empty_state, status_footer_frame, sub_strip_frame, view_toolbar_frame};
 use manta_app::ui::components::{danger_button, ghost_button, icon_button, pill, primary_button};
 use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette, save_ui_prefs, with_alpha};
+use manta_core::connection::EngineKind;
 use manta_core::driver::QueryResult;
 
 use crate::views::data_grid::{self, WheelGlide, column_widths};
 
-pub struct DataFileClosed;
+pub enum DataFileEvent {
+    Closed,
+    ImportToConnection {
+        connection_id: String,
+        path: PathBuf,
+    },
+}
 
-impl EventEmitter<DataFileClosed> for DataFileView {}
+impl EventEmitter<DataFileEvent> for DataFileView {}
 
 pub struct DataFileView {
     doc: DataFileDoc,
+    connections: Vec<(String, String, EngineKind)>,
     filtered: QueryResult,
     col_widths: Vec<Pixels>,
     filter_input: Entity<InputState>,
+    show_sql: bool,
+    sql_input: Entity<InputState>,
+    sql_running: bool,
+    sql_active: bool,
+    sql_gen: u64,
     show_replace: bool,
     replace_col: Option<usize>,
     find_input: Entity<InputState>,
@@ -45,16 +60,28 @@ pub struct DataFileView {
 }
 
 impl DataFileView {
-    pub fn new(doc: DataFileDoc, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        doc: DataFileDoc,
+        connections: Vec<(String, String, EngineKind)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let filtered = doc.result.clone();
         let col_widths = column_widths(&filtered);
         let filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter rows (or column:term)…")
         });
+        let sql_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder("DuckDB SQL over table `data` (e.g. SELECT * FROM data LIMIT 100)");
+            s.set_value("SELECT * FROM data LIMIT 100", window, cx);
+            s
+        });
         let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find text…"));
         let replace_input = cx.new(|cx| InputState::new(window, cx).placeholder("Replace with…"));
         let s1 = cx.subscribe(&filter_input, |this: &mut Self, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
+                this.sql_active = false;
                 this.refresh_filtered(cx);
             }
         });
@@ -63,11 +90,22 @@ impl DataFileView {
                 this.run_replace(cx);
             }
         });
+        let s3 = cx.subscribe(&sql_input, |this: &mut Self, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) && this.show_sql && !this.sql_running {
+                this.run_sql_query(cx);
+            }
+        });
         Self {
             doc,
+            connections,
             filtered,
             col_widths,
             filter_input,
+            show_sql: false,
+            sql_input,
+            sql_running: false,
+            sql_active: false,
+            sql_gen: 0,
             show_replace: false,
             replace_col: None,
             find_input,
@@ -80,7 +118,7 @@ impl DataFileView {
             list_scroll: UniformListScrollHandle::new(),
             h_scroll: ScrollHandle::new(),
             wheel: WheelGlide::default(),
-            _subscriptions: vec![s1, s2],
+            _subscriptions: vec![s1, s2, s3],
         }
     }
 
@@ -100,6 +138,97 @@ impl DataFileView {
         self.filtered = self.doc.view_for_indices(&indices);
         self.col_widths = column_widths(&self.filtered);
         cx.notify();
+    }
+
+    fn run_sql_query(&mut self, cx: &mut Context<Self>) {
+        let sql = self.sql_input.read(cx).value().to_string();
+        let cols = self.doc.result.columns.clone();
+        let rows = self.doc.result.rows.clone();
+        self.sql_running = true;
+        self.sql_gen = self.sql_gen.wrapping_add(1);
+        let generation = self.sql_gen;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    manta_drivers::duckdb::query_tabular_with_duckdb(
+                        &cols,
+                        &rows,
+                        &sql,
+                        Some(MAX_DATA_FILE_ROWS),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.sql_gen != generation {
+                    return;
+                }
+                this.sql_running = false;
+                match res {
+                    Ok(qr) => {
+                        let count = qr.rows.len();
+                        let ms = qr.execution_time_ms;
+                        this.filtered = qr;
+                        this.col_widths = column_widths(&this.filtered);
+                        this.sql_active = true;
+                        this.status = Some((
+                            true,
+                            format!("DuckDB SQL: {} row(s) in {ms} ms.", thousands(count as u64)),
+                        ));
+                    }
+                    Err(e) => {
+                        this.status = Some((false, e));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn reset_sql_view(&mut self, cx: &mut Context<Self>) {
+        self.sql_active = false;
+        self.status = None;
+        self.refresh_filtered(cx);
+    }
+
+    fn import_to_connection(&mut self, connection_id: String, cx: &mut Context<Self>) {
+        if self.sql_active || self.doc.dirty {
+            let stem = self
+                .doc
+                .path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("data");
+            let tmp = std::env::temp_dir().join(format!(
+                "manta-import-{stem}-{}.csv",
+                uuid::Uuid::new_v4()
+            ));
+            let rows_to_import = if self.sql_active {
+                &self.filtered
+            } else {
+                &self.doc.result
+            };
+            match DataFileDoc::save_rows_to_path(&tmp, DataFormat::Csv, Delimiter::Comma, rows_to_import) {
+                Ok(()) => {
+                    cx.emit(DataFileEvent::ImportToConnection {
+                        connection_id,
+                        path: tmp,
+                    });
+                }
+                Err(e) => {
+                    self.status = Some((false, format!("Could not stage rows for import: {e}")));
+                    cx.notify();
+                }
+            }
+        } else {
+            cx.emit(DataFileEvent::ImportToConnection {
+                connection_id,
+                path: self.doc.path.clone(),
+            });
+        }
     }
 
     fn run_replace(&mut self, cx: &mut Context<Self>) {
@@ -229,7 +358,7 @@ impl DataFileView {
             self.confirm_discard = true;
             cx.notify();
         } else {
-            cx.emit(DataFileClosed);
+            cx.emit(DataFileEvent::Closed);
         }
     }
 }
@@ -334,8 +463,55 @@ impl Render for DataFileView {
                         cx.notify();
                     })),
             )
+            .child(
+                ghost_button("df-toggle-sql", "SQL Query", Some(IconName::Terminal))
+                    .xsmall()
+                    .selected(self.show_sql || self.sql_active)
+                    .tooltip("Run DuckDB SQL queries over this file (table `data`)")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.show_sql = !this.show_sql;
+                        if this.show_sql {
+                            this.sql_input.focus_handle(cx).focus(window, cx);
+                        }
+                        cx.notify();
+                    })),
+            )
             .child(div().flex_1().min_w(px(8.)))
-            .when(filter_active, |d| {
+            .when(!self.connections.is_empty(), |d| {
+                let conns = self.connections.clone();
+                let weak_imp = cx.entity().downgrade();
+                let tip = if self.sql_active {
+                    "Import current SQL result into a database connection"
+                } else {
+                    "Import this data file into a database connection"
+                };
+                d.child(
+                    ghost_button("df-import-db", "Import to DB", Some(IconName::ChevronDown))
+                        .xsmall()
+                        .tooltip(tip)
+                        .dropdown_menu(move |mut m, _, _| {
+                            m = m.scrollable(true).max_h(px(260.)).min_w(px(200.));
+                            for (cid, cname, engine) in &conns {
+                                let id = cid.clone();
+                                let w = weak_imp.clone();
+                                m = m.item(
+                                    PopupMenuItem::new(format!(
+                                        "{cname} ({})",
+                                        engine.short_badge()
+                                    ))
+                                    .on_click(move |_, _, cx| {
+                                        w.update(cx, |this, cx| {
+                                            this.import_to_connection(id.clone(), cx);
+                                        })
+                                        .ok();
+                                    }),
+                                );
+                            }
+                            m
+                        }),
+                )
+            })
+            .when(filter_active || self.sql_active, |d| {
                 d.child(
                     ghost_button("df-save-filtered", "Save Filtered…", Some(IconName::Download))
                         .xsmall()
@@ -390,7 +566,7 @@ impl Render for DataFileView {
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.save_doc(cx);
                                 if !this.doc.dirty {
-                                    cx.emit(DataFileClosed);
+                                    cx.emit(DataFileEvent::Closed);
                                 }
                             })),
                     )
@@ -401,7 +577,7 @@ impl Render for DataFileView {
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.doc.dirty = false;
                             this.confirm_discard = false;
-                            cx.emit(DataFileClosed);
+                            cx.emit(DataFileEvent::Closed);
                         })),
                 )
                 .child(
@@ -412,6 +588,43 @@ impl Render for DataFileView {
                             cx.notify();
                         })),
                 )
+        });
+
+        let sql_strip = self.show_sql.then(|| {
+            sub_strip_frame(p)
+                .w_full()
+                .text_xs()
+                .gap_1p5()
+                .child(pill(
+                    "DuckDB",
+                    None,
+                    p.warning,
+                    with_alpha(p.warning, 0.14),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(200.))
+                        .child(Input::new(&self.sql_input).xsmall()),
+                )
+                .child(
+                    primary_button("df-sql-run", "Run SQL", Some(IconName::Play))
+                        .xsmall()
+                        .loading(self.sql_running)
+                        .disabled(self.sql_running)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.run_sql_query(cx);
+                        })),
+                )
+                .when(self.sql_active, |d| {
+                    d.child(
+                        ghost_button("df-sql-reset", "Reset to File", None)
+                            .xsmall()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.reset_sql_view(cx);
+                            })),
+                    )
+                })
         });
 
         let replace_strip = self.show_replace.then(|| {
@@ -677,6 +890,10 @@ impl Render for DataFileView {
                         this.show_replace = false;
                         cx.notify();
                         cx.stop_propagation();
+                    } else if this.show_sql {
+                        this.show_sql = false;
+                        cx.notify();
+                        cx.stop_propagation();
                     } else if this.show_stats {
                         this.show_stats = false;
                         cx.notify();
@@ -686,6 +903,7 @@ impl Render for DataFileView {
             }))
             .child(toolbar)
             .children(discard_banner)
+            .children(sql_strip)
             .children(replace_strip)
             .child(
                 div()

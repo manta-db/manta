@@ -95,7 +95,7 @@ use crate::views::backup_restore_dialog::{
 };
 use crate::views::command_palette::{self, PaletteState};
 use crate::views::compare_sync::{CompareSyncEvent, CompareSyncView};
-use crate::views::data_file_view::{DataFileClosed, DataFileView};
+use crate::views::data_file_view::{DataFileEvent, DataFileView};
 use crate::views::data_rewind_dialog::{DataRewindDialog, DataRewindEvent};
 use crate::views::cloud_discovery_dialog::{CloudDiscoveryDialog, CloudDiscoveryEvent};
 use crate::views::manta_bundle_dialog::{MantaBundleDialog, MantaBundleEvent};
@@ -4585,12 +4585,7 @@ impl Shell {
                 .await;
             let _ = this.update_in(cx, |shell, window, cx| match opened {
                 Ok(doc) => {
-                    let view = cx.new(|cx| DataFileView::new(doc, window, cx));
-                    let sub = cx.subscribe(&view, |this, _, _: &DataFileClosed, cx| {
-                        this.data_file_view = None;
-                        cx.notify();
-                    });
-                    shell.data_file_view = Some((view, sub));
+                    shell.open_data_file_doc(doc, window, cx);
                     shell.agent_error = None;
                     cx.notify();
                 }
@@ -5180,12 +5175,7 @@ impl Shell {
                 .await;
             let _ = this.update_in(cx, |shell, window, cx| match opened {
                 Ok(doc) => {
-                    let view = cx.new(|cx| DataFileView::new(doc, window, cx));
-                    let sub = cx.subscribe(&view, |this, _, _: &DataFileClosed, cx| {
-                        this.data_file_view = None;
-                        cx.notify();
-                    });
-                    shell.data_file_view = Some((view, sub));
+                    shell.open_data_file_doc(doc, window, cx);
                     cx.notify();
                 }
                 Err(err) => {
@@ -5982,10 +5972,6 @@ impl Shell {
             multiple: false,
             prompt: Some(prompt.into()),
         });
-        let csv_defaults = current_ui_prefs(cx).import_csv;
-        let manager = self.services.manager.clone();
-        let runtime = self.services.runtime.clone();
-
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
                 return;
@@ -5993,7 +5979,119 @@ impl Shell {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.start_import_from_path(key, path, initial_table, allow_sql, window, cx);
+            });
+        })
+        .detach();
+    }
 
+    fn open_data_file_doc(
+        &mut self,
+        doc: manta_app::data_file::DataFileDoc,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let conns: Vec<(String, String, EngineKind)> = match &self.connections {
+            Loadable::Ready(list) => list
+                .iter()
+                .filter(|c| c.access_mode != AccessMode::ReadOnly)
+                .map(|c| (c.id.clone(), c.name.clone(), c.engine))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let view = cx.new(|cx| DataFileView::new(doc, conns, window, cx));
+        let sub = cx.subscribe_in(&view, window, |this, _, ev: &DataFileEvent, window, cx| {
+            match ev {
+                DataFileEvent::Closed => {
+                    this.data_file_view = None;
+                    cx.notify();
+                }
+                DataFileEvent::ImportToConnection {
+                    connection_id,
+                    path,
+                } => {
+                    let Some(conn) = this.connection(connection_id).cloned() else {
+                        return;
+                    };
+                    let default_db = conn
+                        .default_database
+                        .clone()
+                        .filter(|d| !d.trim().is_empty())
+                        .or_else(|| match conn.engine {
+                            EngineKind::Sqlite | EngineKind::DuckDb => Some("main".into()),
+                            EngineKind::Postgres => Some("postgres".into()),
+                            _ => None,
+                        });
+                    let path = path.clone();
+                    if let Some(db) = default_db {
+                        let key = WorktreeKey::new(conn.id.clone(), db);
+                        this.start_import_from_path(key, path, None, false, window, cx);
+                    } else {
+                        let manager = this.services.manager.clone();
+                        let runtime = this.services.runtime.clone();
+                        let cid = conn.id.clone();
+                        cx.spawn_in(window, async move |this, cx| {
+                            let dbs = runtime
+                                .spawn(async move {
+                                    let drv = manager.driver(&cid).await?;
+                                    drv.list_databases().await
+                                })
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .unwrap_or_default();
+                            if let Some(db) = dbs.into_iter().next() {
+                                let key = WorktreeKey::new(conn.id.clone(), db);
+                                let _ = this.update_in(cx, |shell, window, cx| {
+                                    shell.start_import_from_path(
+                                        key, path, None, false, window, cx,
+                                    );
+                                });
+                            }
+                        })
+                        .detach();
+                    }
+                }
+            }
+        });
+        self.data_file_view = Some((view, sub));
+    }
+
+    pub(crate) fn start_import_from_path(
+        &mut self,
+        key: WorktreeKey,
+        path: PathBuf,
+        initial_table: Option<String>,
+        allow_sql: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conn) = self.connection(&key.connection_id).cloned() else {
+            return;
+        };
+        if conn.access_mode == AccessMode::ReadOnly {
+            self.set_import_error(
+                key,
+                ImportFailure {
+                    cancelled: false,
+                    at_label: "Import blocked".into(),
+                    reason: "Connection is read-only".into(),
+                    rolled_back: false,
+                },
+                None,
+                cx,
+            );
+            return;
+        }
+        if self.is_import_running(&key) {
+            return;
+        }
+        let csv_defaults = current_ui_prefs(cx).import_csv;
+        let manager = self.services.manager.clone();
+        let runtime = self.services.runtime.clone();
+
+        cx.spawn_in(window, async move |this, cx| {
             let probe_res = runtime
                 .spawn_blocking(move || probe_file(&path, allow_sql))
                 .await
