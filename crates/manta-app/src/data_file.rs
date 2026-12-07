@@ -297,6 +297,20 @@ impl DataFileDoc {
         })
     }
 
+    /// Infers a writable [`DataFormat`] and [`Delimiter`] from a target save path extension.
+    pub fn format_from_save_path(path: &Path) -> (DataFormat, Delimiter) {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        match ext.as_deref() {
+            Some("tsv") => (DataFormat::Tsv, Delimiter::Tab),
+            Some("jsonl" | "ndjson") => (DataFormat::JsonLines, Delimiter::Comma),
+            Some("json") => (DataFormat::JsonArray, Delimiter::Comma),
+            _ => (DataFormat::Csv, Delimiter::Comma),
+        }
+    }
+
     /// Atomically saves the document back to its original path and format.
     pub fn save(&mut self) -> Result<(), String> {
         if self.read_only {
@@ -308,41 +322,66 @@ impl DataFileDoc {
             ));
         }
         let target = self.path.clone();
-        self.write_atomic(&target)?;
+        Self::save_rows_to_path(&target, self.format, self.delimiter, &self.result)?;
         self.dirty = false;
         Ok(())
     }
 
-    fn write_atomic(&self, path: &Path) -> Result<(), String> {
+    /// Saves all loaded rows to a new path, re-targeting this document and clearing `dirty` and
+    /// `truncated` so subsequent saves work cleanly.
+    pub fn save_as(&mut self, path: PathBuf) -> Result<(), String> {
+        let (format, delimiter) = Self::format_from_save_path(&path);
+        Self::save_rows_to_path(&path, format, delimiter, &self.result)?;
+        self.file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("data.csv")
+            .to_string();
+        self.path = path;
+        self.format = format;
+        self.delimiter = delimiter;
+        self.read_only = false;
+        self.dirty = false;
+        self.result.truncated = false;
+        Ok(())
+    }
+
+    /// Atomically writes `result` rows to `path` in `format`.
+    pub fn save_rows_to_path(
+        path: &Path,
+        format: DataFormat,
+        delimiter: Delimiter,
+        result: &QueryResult,
+    ) -> Result<(), String> {
         let tmp = path.with_extension("manta-tmp");
         let write_res = (|| -> Result<(), String> {
             let file = File::create(&tmp).map_err(|e| e.to_string())?;
             let mut w = BufWriter::new(file);
-            match self.format {
+            match format {
                 DataFormat::Csv | DataFormat::Tsv => {
                     let mut cw = CsvWriter::new(CsvOptions {
                         header: true,
-                        delimiter: self.delimiter,
+                        delimiter,
                         null_as_text: false,
                         bom: false,
                     });
-                    cw.begin(&mut w, &self.result.columns)
-                        .and_then(|_| cw.rows(&mut w, &self.result.rows))
+                    cw.begin(&mut w, &result.columns)
+                        .and_then(|_| cw.rows(&mut w, &result.rows))
                         .and_then(|_| cw.finish(&mut w))
                         .map_err(|e| e.to_string())?;
                 }
                 DataFormat::JsonArray | DataFormat::JsonLines => {
                     let mut jw = JsonWriter::new(JsonOptions {
-                        lines: self.format == DataFormat::JsonLines,
-                        pretty: self.format == DataFormat::JsonArray,
+                        lines: format == DataFormat::JsonLines,
+                        pretty: format == DataFormat::JsonArray,
                     });
-                    jw.begin(&mut w, &self.result.columns)
-                        .and_then(|_| jw.rows(&mut w, &self.result.rows))
+                    jw.begin(&mut w, &result.columns)
+                        .and_then(|_| jw.rows(&mut w, &result.rows))
                         .and_then(|_| jw.finish(&mut w))
                         .map_err(|e| e.to_string())?;
                 }
                 DataFormat::Xlsx => {
-                    return Err("Excel files are read-only.".into());
+                    return Err("Excel files are read-only; save as CSV, TSV, or JSON instead.".into());
                 }
             }
             let file = w.into_inner().map_err(|e| e.to_string())?;
@@ -426,5 +465,42 @@ mod tests {
         // Truncated document refuses in-place save so tail rows are never lost.
         doc.result.truncated = true;
         assert!(doc.save().is_err());
+    }
+
+    #[test]
+    fn save_as_writes_full_rows_retargets_and_clears_truncated_and_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("big.csv");
+        fs::write(&src, "city,n\nHanoi,1\nSaigon,2\n").unwrap();
+        let mut doc = DataFileDoc::open(&src).unwrap();
+        doc.result.truncated = true;
+        doc.dirty = true;
+
+        let out = dir.path().join("copy.json");
+        doc.save_as(out.clone()).unwrap();
+        assert_eq!(doc.path, out);
+        assert_eq!(doc.format, DataFormat::JsonArray);
+        assert!(!doc.dirty);
+        assert!(!doc.result.truncated);
+        assert!(!doc.read_only);
+
+        let reopened = DataFileDoc::open(&out).unwrap();
+        assert_eq!(reopened.result.rows.len(), 2);
+    }
+
+    #[test]
+    fn save_filtered_copy_leaves_original_path_and_dirty_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.csv");
+        fs::write(&src, "city,n\nHanoi,1\nSaigon,2\n").unwrap();
+        let mut doc = DataFileDoc::open(&src).unwrap();
+        doc.dirty = true;
+        let filtered = doc.view_for_indices(&doc.filtered_indices("hanoi"));
+        let out = dir.path().join("filtered.csv");
+        DataFileDoc::save_rows_to_path(&out, DataFormat::Csv, Delimiter::Comma, &filtered).unwrap();
+        assert_eq!(doc.path, src);
+        assert!(doc.dirty);
+        let reopened = DataFileDoc::open(&out).unwrap();
+        assert_eq!(reopened.result.rows.len(), 1);
     }
 }

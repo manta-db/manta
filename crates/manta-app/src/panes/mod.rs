@@ -951,6 +951,12 @@ impl Shell {
         if self.has_modal_open(cx) {
             return;
         }
+        if let Some((df, _)) = &self.data_file_view
+            && df.read(cx).is_dirty()
+        {
+            df.update(cx, |v, cx| v.prompt_discard(cx));
+            return;
+        }
         self.dismiss_explorer_popovers();
         self.data_file_view = None;
         self.state.select_connection(id.clone());
@@ -1075,6 +1081,12 @@ impl Shell {
     }
 
     fn apply_select_worktree(&mut self, key: WorktreeKey, cx: &mut Context<Self>) {
+        if let Some((df, _)) = &self.data_file_view
+            && df.read(cx).is_dirty()
+        {
+            df.update(cx, |v, cx| v.prompt_discard(cx));
+            return;
+        }
         self.data_file_view = None;
         if self.state.active_worktree_key() != Some(&key) {
             self.state.select_worktree(key.clone());
@@ -3196,6 +3208,12 @@ impl Shell {
     /// Returns to the Connection Hub without closing open worktrees or agent sessions.
     pub(crate) fn open_connection_hub(&mut self, cx: &mut Context<Self>) {
         if self.has_modal_open(cx) {
+            return;
+        }
+        if let Some((df, _)) = &self.data_file_view
+            && df.read(cx).is_dirty()
+        {
+            df.update(cx, |v, cx| v.prompt_discard(cx));
             return;
         }
         self.dismiss_explorer_popovers();

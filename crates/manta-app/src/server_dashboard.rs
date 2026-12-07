@@ -911,6 +911,27 @@ pub fn available_privileges(engine: EngineKind, scope: GrantScopeKind) -> &'stat
     }
 }
 
+/// Retains only privileges valid for `(engine, scope)`, defaulting to the first valid privilege
+/// when pruning empties the list so switching scopes never leaves stale invisible selections.
+pub fn prune_privileges_for_scope(
+    engine: EngineKind,
+    scope: GrantScopeKind,
+    current: &[Privilege],
+) -> Vec<Privilege> {
+    let valid = available_privileges(engine, scope);
+    let mut kept: Vec<Privilege> = current
+        .iter()
+        .copied()
+        .filter(|p| valid.contains(p))
+        .collect();
+    if kept.is_empty()
+        && let Some(&first) = valid.first()
+    {
+        kept.push(first);
+    }
+    kept
+}
+
 /// Checks whether GRANT/REVOKE execution is allowed for `access`.
 pub fn check_grant_access(access: AccessMode) -> Result<(), &'static str> {
     if access == AccessMode::ReadOnly {
@@ -1364,5 +1385,16 @@ mod tests {
         );
         assert!(check_grant_access(AccessMode::ReadOnly).is_err());
         assert!(check_grant_access(AccessMode::AutoApprove).is_ok());
+    }
+
+    #[test]
+    fn prune_privileges_for_scope_drops_table_only_privileges_on_database_scope() {
+        let pruned = prune_privileges_for_scope(
+            EngineKind::Postgres,
+            GrantScopeKind::Database,
+            &[Privilege::Select],
+        );
+        assert!(!pruned.contains(&Privilege::Select));
+        assert_eq!(pruned, vec![Privilege::All]);
     }
 }

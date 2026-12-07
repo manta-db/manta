@@ -27,8 +27,9 @@ use manta_app::server_dashboard::{
     available_privileges, build_grant_sql, build_maintenance_sql, build_session_action_sql,
     check_grant_access, check_maintenance_access, check_session_action, default_sub_tab,
     filter_sessions, format_duration, format_uptime, metrics_query, optional_status_query,
-    parse_metrics, parse_role_grants, parse_roles, parse_sessions, preview_sql, role_grants_query,
-    roles_query, sessions_query, supports_sessions, supports_users_roles,
+    parse_metrics, parse_role_grants, parse_roles, parse_sessions, preview_sql,
+    prune_privileges_for_scope, role_grants_query, roles_query, sessions_query, supports_sessions,
+    supports_users_roles,
 };
 use manta_app::ui::chrome::{
     empty_state, partition_toolbar_actions, segmented_switch, sub_strip_frame, view_toolbar_frame,
@@ -250,6 +251,7 @@ impl ServerDashboardView {
         if access_mode == AccessMode::ReadOnly {
             self.pending_action = None;
             self.confirm_maintenance = false;
+            self.confirm_grant = false;
         }
         cx.notify();
     }
@@ -943,7 +945,7 @@ impl ServerDashboardView {
         } else {
             (f32::from(window.viewport_size().width) - 260.0).max(320.0)
         };
-        let available_right = (toolbar_px - 276.0).max(0.0);
+        let available_right = (toolbar_px - 400.0).max(0.0);
         let is_read_only = self.access_mode == AccessMode::ReadOnly;
         let mut controls = Vec::with_capacity(5);
         if is_read_only {
@@ -1318,6 +1320,7 @@ impl ServerDashboardView {
 
                 let table_header = div()
                     .h(px(row_h))
+                    .min_w(px(740.))
                     .flex()
                     .flex_none()
                     .items_center()
@@ -1339,11 +1342,11 @@ impl ServerDashboardView {
 
                 let mut rows_col = div()
                     .id("sd-session-rows")
+                    .min_w(px(740.))
                     .flex()
                     .flex_col()
                     .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll();
+                    .min_h_0();
 
                 if filtered.is_empty() {
                     rows_col = rows_col.child(empty_state(p, "No matching sessions."));
@@ -1467,6 +1470,7 @@ impl ServerDashboardView {
                                             .disabled(disable_actions)
                                             .on_click(cx.listener(
                                                 move |this, _: &ClickEvent, _, cx| {
+                                                    cx.stop_propagation();
                                                     this.request_session_action(
                                                         sid,
                                                         is_self,
@@ -1486,6 +1490,7 @@ impl ServerDashboardView {
                                             .disabled(disable_actions)
                                             .on_click(cx.listener(
                                                 move |this, _: &ClickEvent, _, cx| {
+                                                    cx.stop_propagation();
                                                     this.request_session_action(
                                                         sid,
                                                         is_self,
@@ -1500,7 +1505,17 @@ impl ServerDashboardView {
                     }
                 }
 
-                root.child(metrics_strip).child(table_header).child(rows_col)
+                root.child(metrics_strip).child(
+                    div()
+                        .id("sd-sessions-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_scroll()
+                        .flex()
+                        .flex_col()
+                        .child(table_header)
+                        .child(rows_col),
+                )
             }
         }
     }
@@ -1879,7 +1894,10 @@ impl ServerDashboardView {
             }
         };
 
-        let Some(role) = self.active_role() else {
+        let active_role = self.active_role().filter(|r| {
+            query.is_empty() || r.display_label().to_lowercase().contains(&query)
+        });
+        let Some(role) = active_role else {
             return div()
                 .flex_1()
                 .min_h_0()
@@ -1905,11 +1923,16 @@ impl ServerDashboardView {
                 .text_color(rgb(p.muted))
                 .child("Loading grants…")
                 .into_any_element(),
-            Loadable::Failed(e) => div()
-                .text_xs()
-                .text_color(rgb(p.danger))
-                .child(e.to_string())
-                .into_any_element(),
+            Loadable::Failed(e) => error_state(
+                e.to_string(),
+                "sd-retry-role-grants",
+                cx.listener({
+                    let retry_role = role.clone();
+                    move |this, _: &ClickEvent, _, cx| this.select_role(retry_role.clone(), cx)
+                }),
+                cx,
+            )
+            .into_any_element(),
             Loadable::Ready(lines) if lines.is_empty() => div()
                 .text_xs()
                 .text_color(rgb(p.muted))
@@ -2064,13 +2087,28 @@ impl ServerDashboardView {
                                         .selected(self.grant_scope == sc)
                                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                             this.grant_scope = sc;
+                                            this.grant_privileges = prune_privileges_for_scope(
+                                                this.engine,
+                                                sc,
+                                                &this.grant_privileges,
+                                            );
                                             this.confirm_grant = false;
                                             cx.notify();
                                         }))
                                 }),
                             ))
                             .when(self.grant_scope != GrantScopeKind::Database, |d| {
-                                d.child(table_picker)
+                                d.child(table_picker).child(
+                                    icon_button(
+                                        "sd-reload-tables",
+                                        IconName::RefreshCw,
+                                        "Reload table list",
+                                    )
+                                    .xsmall()
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.load_tables(cx);
+                                    })),
+                                )
                             }),
                     )
                     .when(self.grant_scope == GrantScopeKind::Columns, |d| {
@@ -2185,7 +2223,28 @@ impl ServerDashboardView {
                     )
                     .when_some(self.grant_status.as_ref(), |d, (ok, msg)| {
                         let color = if *ok { p.success } else { p.danger };
-                        d.child(div().text_xs().text_color(rgb(color)).child(msg.clone()))
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(rgb(color))
+                                        .child(msg.clone()),
+                                )
+                                .child(
+                                    icon_button("sd-dismiss-grant-status", IconName::Close, "Dismiss")
+                                        .xsmall()
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.grant_status = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
                     }),
             );
 

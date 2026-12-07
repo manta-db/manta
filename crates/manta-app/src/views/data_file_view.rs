@@ -2,19 +2,20 @@
 //! deduplicate, view column statistics, and save CSV / TSV / JSON / JSONL (XLSX opens read-only).
 
 use std::ops::Range;
+use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::chart::format_compact_num;
 use manta_app::data_file::DataFileDoc;
 use manta_app::export::dialog::thousands;
 use manta_app::ui::chrome::{empty_state, status_footer_frame, sub_strip_frame, view_toolbar_frame};
-use manta_app::ui::components::{ghost_button, icon_button, pill, primary_button};
-use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
+use manta_app::ui::components::{danger_button, ghost_button, icon_button, pill, primary_button};
+use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette, save_ui_prefs, with_alpha};
 use manta_core::driver::QueryResult;
 
 use crate::views::data_grid::{self, WheelGlide, column_widths};
@@ -26,12 +27,16 @@ impl EventEmitter<DataFileClosed> for DataFileView {}
 pub struct DataFileView {
     doc: DataFileDoc,
     filtered: QueryResult,
+    col_widths: Vec<Pixels>,
     filter_input: Entity<InputState>,
     show_replace: bool,
+    replace_col: Option<usize>,
     find_input: Entity<InputState>,
     replace_input: Entity<InputState>,
     show_stats: bool,
     stats_col: usize,
+    confirm_discard: bool,
+    saving: bool,
     status: Option<(bool, String)>,
     list_scroll: UniformListScrollHandle,
     h_scroll: ScrollHandle,
@@ -42,6 +47,7 @@ pub struct DataFileView {
 impl DataFileView {
     pub fn new(doc: DataFileDoc, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filtered = doc.result.clone();
+        let col_widths = column_widths(&filtered);
         let filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter rows (or column:term)…")
         });
@@ -52,34 +58,54 @@ impl DataFileView {
                 this.refresh_filtered(cx);
             }
         });
+        let s2 = cx.subscribe(&replace_input, |this: &mut Self, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.run_replace(cx);
+            }
+        });
         Self {
             doc,
             filtered,
+            col_widths,
             filter_input,
             show_replace: false,
+            replace_col: None,
             find_input,
             replace_input,
             show_stats: false,
             stats_col: 0,
+            confirm_discard: false,
+            saving: false,
             status: None,
             list_scroll: UniformListScrollHandle::new(),
             h_scroll: ScrollHandle::new(),
             wheel: WheelGlide::default(),
-            _subscriptions: vec![s1],
+            _subscriptions: vec![s1, s2],
         }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.doc.dirty
+    }
+
+    /// Shows the unsaved-changes confirmation strip when the user attempts to leave while dirty.
+    pub fn prompt_discard(&mut self, cx: &mut Context<Self>) {
+        self.confirm_discard = true;
+        cx.notify();
     }
 
     fn refresh_filtered(&mut self, cx: &mut Context<Self>) {
         let query = self.filter_input.read(cx).value().to_string();
         let indices = self.doc.filtered_indices(&query);
         self.filtered = self.doc.view_for_indices(&indices);
+        self.col_widths = column_widths(&self.filtered);
         cx.notify();
     }
 
     fn run_replace(&mut self, cx: &mut Context<Self>) {
         let find = self.find_input.read(cx).value().to_string();
         let repl = self.replace_input.read(cx).value().to_string();
-        match self.doc.find_and_replace(&find, &repl, None) {
+        match self.doc.find_and_replace(&find, &repl, self.replace_col) {
             Ok(n) => {
                 self.status = Some((true, format!("Replaced {n} cell(s).")));
                 self.refresh_filtered(cx);
@@ -114,6 +140,7 @@ impl DataFileView {
     fn save_doc(&mut self, cx: &mut Context<Self>) {
         match self.doc.save() {
             Ok(()) => {
+                self.confirm_discard = false;
                 self.status = Some((true, format!("Saved {}.", self.doc.file_name)));
                 cx.notify();
             }
@@ -121,6 +148,88 @@ impl DataFileView {
                 self.status = Some((false, e));
                 cx.notify();
             }
+        }
+    }
+
+    fn save_as_prompt(&mut self, filtered_only: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        let dir = self
+            .doc
+            .path
+            .parent()
+            .filter(|p| p.is_dir())
+            .map(PathBuf::from)
+            .or_else(|| current_ui_prefs(cx).export_dir.filter(|d| d.is_dir()))
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let stem = self
+            .doc
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("data");
+        let suggested = if filtered_only {
+            format!("{stem}_filtered.csv")
+        } else if self.doc.read_only {
+            format!("{stem}.csv")
+        } else {
+            self.doc.file_name.clone()
+        };
+        let filtered_snapshot = filtered_only.then(|| self.filtered.clone());
+        self.saving = true;
+        cx.notify();
+        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(mut path))) = rx.await else {
+                let _ = this.update(cx, |v, cx| {
+                    v.saving = false;
+                    cx.notify();
+                });
+                return;
+            };
+            if path.extension().is_none() {
+                path.set_extension("csv");
+            }
+            let _ = this.update(cx, |v, cx| {
+                v.saving = false;
+                let res = if let Some(subset) = filtered_snapshot {
+                    let (fmt, delim) = DataFileDoc::format_from_save_path(&path);
+                    DataFileDoc::save_rows_to_path(&path, fmt, delim, &subset).map(|()| {
+                        let name = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("filtered.csv");
+                        format!("Exported {} filtered row(s) to {name}.", subset.rows.len())
+                    })
+                } else {
+                    v.doc.save_as(path.clone()).map(|()| {
+                        v.confirm_discard = false;
+                        format!("Saved as {}.", v.doc.file_name)
+                    })
+                };
+                match res {
+                    Ok(msg) => {
+                        if let Some(parent) = path.parent().map(PathBuf::from) {
+                            save_ui_prefs(cx, |prefs| prefs.export_dir = Some(parent));
+                        }
+                        v.status = Some((true, msg));
+                    }
+                    Err(e) => v.status = Some((false, e)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn request_close(&mut self, cx: &mut Context<Self>) {
+        if self.doc.dirty {
+            self.confirm_discard = true;
+            cx.notify();
+        } else {
+            cx.emit(DataFileClosed);
         }
     }
 }
@@ -141,9 +250,34 @@ impl Render for DataFileView {
             self.doc.format.label().to_string()
         };
 
+        let filter_active = !self.filter_input.read(cx).value().trim().is_empty();
+        let save_disabled = !self.doc.dirty || self.doc.read_only || self.doc.result.truncated;
+        let save_tooltip = if self.doc.read_only {
+            "XLSX files are read-only in place — use Save As… to export CSV/JSON"
+        } else if self.doc.result.truncated {
+            "File truncated at 100,000 rows — use Save As… to avoid overwriting omitted rows"
+        } else if !self.doc.dirty {
+            "No unsaved changes"
+        } else {
+            "Save changes in place (Ctrl+S)"
+        };
+        let edit_tooltip = if self.doc.read_only {
+            "XLSX files are read-only — use Save As… to convert to CSV/JSON first"
+        } else {
+            "Find and replace text (Ctrl+F)"
+        };
+        let dedup_tooltip = if self.doc.read_only {
+            "XLSX files are read-only — use Save As… to convert to CSV/JSON first"
+        } else {
+            "Remove exact duplicate rows"
+        };
+
         let toolbar = view_toolbar_frame(p)
             .w_full()
             .min_w_0()
+            .flex_wrap()
+            .h_auto()
+            .py_1()
             .child(
                 div()
                     .flex()
@@ -165,15 +299,20 @@ impl Render for DataFileView {
             )
             .child(
                 div()
-                    .w(px(210.))
+                    .w(px(200.))
                     .child(Input::new(&self.filter_input).xsmall()),
             )
             .child(
                 ghost_button("df-toggle-replace", "Find & Replace", Some(IconName::Search))
                     .xsmall()
+                    .selected(self.show_replace)
                     .disabled(self.doc.read_only)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .tooltip(edit_tooltip)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.show_replace = !this.show_replace;
+                        if this.show_replace {
+                            this.find_input.focus_handle(cx).focus(window, cx);
+                        }
                         cx.notify();
                     })),
             )
@@ -181,6 +320,7 @@ impl Render for DataFileView {
                 ghost_button("df-dedup", "Deduplicate", Some(IconName::BroomSparkles))
                     .xsmall()
                     .disabled(self.doc.read_only)
+                    .tooltip(dedup_tooltip)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.run_dedup(cx);
                     })),
@@ -188,16 +328,39 @@ impl Render for DataFileView {
             .child(
                 ghost_button("df-stats", "Column Stats", Some(IconName::Columns3))
                     .xsmall()
+                    .selected(self.show_stats)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.show_stats = !this.show_stats;
                         cx.notify();
                     })),
             )
-            .child(div().flex_1())
+            .child(div().flex_1().min_w(px(8.)))
+            .when(filter_active, |d| {
+                d.child(
+                    ghost_button("df-save-filtered", "Save Filtered…", Some(IconName::Download))
+                        .xsmall()
+                        .disabled(self.saving)
+                        .tooltip("Export only currently filtered rows as a new file")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.save_as_prompt(true, window, cx);
+                        })),
+                )
+            })
+            .child(
+                ghost_button("df-save-as", "Save As…", Some(IconName::Download))
+                    .xsmall()
+                    .loading(self.saving)
+                    .disabled(self.saving)
+                    .tooltip("Save all loaded rows to a new CSV, TSV, or JSON file")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.save_as_prompt(false, window, cx);
+                    })),
+            )
             .child(
                 primary_button("df-save", "Save", Some(IconName::Save))
                     .xsmall()
-                    .disabled(!self.doc.dirty || self.doc.read_only || self.doc.result.truncated)
+                    .disabled(save_disabled)
+                    .tooltip(save_tooltip)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.save_doc(cx);
                     })),
@@ -205,16 +368,104 @@ impl Render for DataFileView {
             .child(
                 icon_button("df-close", IconName::Close, "Close data file")
                     .xsmall()
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                        cx.emit(DataFileClosed);
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.request_close(cx);
                     })),
             );
 
+        let discard_banner = self.confirm_discard.then(|| {
+            sub_strip_frame(p)
+                .bg(with_alpha(p.warning, 0.12))
+                .text_xs()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_color(rgb(p.warning))
+                        .child(format!("Unsaved changes in {}. Discard?", self.doc.file_name)),
+                )
+                .when(!save_disabled, |d| {
+                    d.child(
+                        primary_button("df-discard-save", "Save", None)
+                            .xsmall()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.save_doc(cx);
+                                if !this.doc.dirty {
+                                    cx.emit(DataFileClosed);
+                                }
+                            })),
+                    )
+                })
+                .child(
+                    danger_button("df-discard-yes", "Discard & Close", None)
+                        .xsmall()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.doc.dirty = false;
+                            this.confirm_discard = false;
+                            cx.emit(DataFileClosed);
+                        })),
+                )
+                .child(
+                    ghost_button("df-discard-cancel", "Cancel", None)
+                        .xsmall()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.confirm_discard = false;
+                            cx.notify();
+                        })),
+                )
+        });
+
         let replace_strip = self.show_replace.then(|| {
+            let col_names: Vec<String> = self
+                .doc
+                .result
+                .columns
+                .iter()
+                .map(|c| c.name.clone())
+                .collect();
+            let scope_label = self
+                .replace_col
+                .and_then(|i| col_names.get(i))
+                .map(|c| format!("Col: {c}"))
+                .unwrap_or_else(|| "All columns".into());
+            let selected_col = self.replace_col;
+            let weak_rc = cx.entity().downgrade();
+            let col_picker = ghost_button("df-replace-col", scope_label, Some(IconName::ChevronDown))
+                .xsmall()
+                .dropdown_menu(move |mut m, _, _| {
+                    let w0 = weak_rc.clone();
+                    m = m.item(
+                        PopupMenuItem::new("All columns")
+                            .checked(selected_col.is_none())
+                            .on_click(move |_, _, cx| {
+                                w0.update(cx, |this, cx| {
+                                    this.replace_col = None;
+                                    cx.notify();
+                                })
+                                .ok();
+                            }),
+                    );
+                    for (idx, name) in col_names.iter().enumerate() {
+                        let w = weak_rc.clone();
+                        m = m.item(
+                            PopupMenuItem::new(name.clone())
+                                .checked(selected_col == Some(idx))
+                                .on_click(move |_, _, cx| {
+                                    w.update(cx, |this, cx| {
+                                        this.replace_col = Some(idx);
+                                        cx.notify();
+                                    })
+                                    .ok();
+                                }),
+                        );
+                    }
+                    m
+                });
+
             sub_strip_frame(p)
                 .text_xs()
-                .child(div().w(px(180.)).child(Input::new(&self.find_input).xsmall()))
-                .child(div().w(px(180.)).child(Input::new(&self.replace_input).xsmall()))
+                .child(col_picker)
+                .child(div().w(px(170.)).child(Input::new(&self.find_input).xsmall()))
+                .child(div().w(px(170.)).child(Input::new(&self.replace_input).xsmall()))
                 .child(
                     primary_button("df-replace-all", "Replace All", None)
                         .xsmall()
@@ -227,7 +478,7 @@ impl Render for DataFileView {
         let grid: AnyElement = if self.filtered.columns.is_empty() {
             empty_state(p, "Empty file — no columns found").into_any_element()
         } else {
-            let widths = column_widths(&self.filtered);
+            let widths = self.col_widths.clone();
             let header = data_grid::header_row(
                 p,
                 self.filtered.columns.iter().enumerate().map(|(c, col)| {
@@ -238,11 +489,10 @@ impl Render for DataFileView {
                 "df-rows",
                 self.filtered.rows.len(),
                 cx.processor(|this, range: Range<usize>, window, _cx| {
-                    let widths = column_widths(&this.filtered);
                     data_grid::read_only_rows(
                         p,
                         &this.filtered,
-                        &widths,
+                        &this.col_widths,
                         range,
                         &this.h_scroll,
                         window,
@@ -303,9 +553,11 @@ impl Render for DataFileView {
             };
 
             div()
+                .id("df-stats-drawer")
                 .flex_none()
                 .w(px(260.))
                 .h_full()
+                .overflow_y_scroll()
                 .bg(rgb(p.sidebar2))
                 .border_l_1()
                 .border_color(rgb(p.border))
@@ -326,6 +578,15 @@ impl Render for DataFileView {
                                 .child("COLUMN STATS"),
                         )
                         .child(col_picker),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(p.muted))
+                        .child(format!(
+                            "Stats cover full loaded file ({} rows)",
+                            thousands(self.doc.result.rows.len() as u64)
+                        )),
                 )
                 .when_some(stats, |d, st| {
                     d.child(kv("Rows", thousands(st.total_rows as u64)))
@@ -390,7 +651,41 @@ impl Render for DataFileView {
             .flex_col()
             .bg(rgb(p.bg))
             .text_color(rgb(p.text))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let primary = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
+                let key = ev.keystroke.key.to_ascii_lowercase();
+                if primary && key == "s" {
+                    if !this.doc.read_only && !this.doc.result.truncated && this.doc.dirty {
+                        this.save_doc(cx);
+                    } else {
+                        this.save_as_prompt(false, window, cx);
+                    }
+                    cx.stop_propagation();
+                } else if primary && key == "f" && !this.doc.read_only {
+                    this.show_replace = !this.show_replace;
+                    if this.show_replace {
+                        this.find_input.focus_handle(cx).focus(window, cx);
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                } else if key == "escape" {
+                    if this.confirm_discard {
+                        this.confirm_discard = false;
+                        cx.notify();
+                        cx.stop_propagation();
+                    } else if this.show_replace {
+                        this.show_replace = false;
+                        cx.notify();
+                        cx.stop_propagation();
+                    } else if this.show_stats {
+                        this.show_stats = false;
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                }
+            }))
             .child(toolbar)
+            .children(discard_banner)
             .children(replace_strip)
             .child(
                 div()
