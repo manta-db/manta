@@ -1,14 +1,17 @@
 //! GPUI-free database Compare & Sync domain types and diff/SQL engines.
 
+pub mod presets;
 pub mod row_diff;
 pub mod row_sql;
 pub mod schema_diff;
 pub mod schema_sql;
 
 use manta_core::connection::{AccessMode, EngineKind, EnvTag};
+use serde::{Deserialize, Serialize};
 
 /// Active comparison mode in a Compare & Sync tab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CompareMode {
     #[default]
     Schema,
