@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use manta_core::agent::{AgentId, BuiltInAgent, BuiltInAgentOverride, CustomAgentProfile};
+use manta_core::agent_account::{ManagedAccount, SYSTEM_ACCOUNT_ID};
 use serde::{Deserialize, Serialize};
 
 use crate::export::{ExportSettings, SqlOptions};
@@ -121,7 +122,67 @@ pub const EDITOR_SHARE_MIN: f32 = 0.15;
 pub const EDITOR_SHARE_MAX: f32 = 0.85;
 pub const DEFAULT_EDITOR_SHARE: f32 = 0.45;
 
-/// Persisted AI agent preferences (`default_agent`, per-builtin overrides, custom CLI profiles).
+fn default_true_bool() -> bool {
+    true
+}
+
+/// Whether usage telemetry displays percentage used or percentage remaining before reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UsageDisplayMode {
+    #[default]
+    Used,
+    Remaining,
+}
+
+impl UsageDisplayMode {
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Used => Self::Remaining,
+            Self::Remaining => Self::Used,
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Used => "Used",
+            Self::Remaining => "Left",
+        }
+    }
+}
+
+/// Density mode inside the floating Usage popover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UsagePopoverDensity {
+    #[default]
+    Detailed,
+    Compact,
+}
+
+/// Persisted AI usage bar and popover preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiUsagePrefs {
+    #[serde(default = "default_true_bool")]
+    pub show_bottom_bar: bool,
+    #[serde(default)]
+    pub display_mode: UsageDisplayMode,
+    #[serde(default)]
+    pub popover_density: UsagePopoverDensity,
+}
+
+impl Default for AiUsagePrefs {
+    fn default() -> Self {
+        Self {
+            show_bottom_bar: true,
+            display_mode: UsageDisplayMode::default(),
+            popover_density: UsagePopoverDensity::default(),
+        }
+    }
+}
+
+/// Persisted AI agent preferences (`default_agent`, per-builtin overrides, custom CLI profiles,
+/// and per-provider isolated accounts).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AiAgentPrefs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -130,6 +191,10 @@ pub struct AiAgentPrefs {
     pub builtin_overrides: BTreeMap<BuiltInAgent, BuiltInAgentOverride>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_profiles: Vec<CustomAgentProfile>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub active_accounts: BTreeMap<BuiltInAgent, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed_accounts: Vec<ManagedAccount>,
 }
 
 impl AiAgentPrefs {
@@ -148,6 +213,61 @@ impl AiAgentPrefs {
 
     pub fn custom_profile(&self, id: &str) -> Option<&CustomAgentProfile> {
         self.custom_profiles.iter().find(|p| p.id == id)
+    }
+
+    /// Returns the active account id for `agent`, falling back to `"system"` if missing or removed.
+    pub fn active_account_id(&self, agent: BuiltInAgent) -> &str {
+        match self.active_accounts.get(&agent) {
+            Some(id) if id == SYSTEM_ACCOUNT_ID => SYSTEM_ACCOUNT_ID,
+            Some(id)
+                if self
+                    .managed_accounts
+                    .iter()
+                    .any(|a| a.provider == agent && a.id == *id) =>
+            {
+                id.as_str()
+            }
+            _ => SYSTEM_ACCOUNT_ID,
+        }
+    }
+
+    /// Human-readable label for the active account (`"System"` or managed account label).
+    pub fn active_account_label(&self, agent: BuiltInAgent) -> String {
+        let id = self.active_account_id(agent);
+        if id == SYSTEM_ACCOUNT_ID {
+            return "System".to_string();
+        }
+        self.managed_accounts
+            .iter()
+            .find(|a| a.provider == agent && a.id == id)
+            .map(|a| a.label.clone())
+            .unwrap_or_else(|| "System".to_string())
+    }
+
+    pub fn set_active_account(&mut self, agent: BuiltInAgent, id: impl Into<String>) {
+        let id = id.into();
+        if id == SYSTEM_ACCOUNT_ID {
+            self.active_accounts.remove(&agent);
+        } else {
+            self.active_accounts.insert(agent, id);
+        }
+    }
+
+    pub fn add_managed_account(&mut self, account: ManagedAccount) {
+        self.managed_accounts
+            .retain(|a| !(a.provider == account.provider && a.id == account.id));
+        self.managed_accounts.push(account);
+    }
+
+    pub fn remove_managed_account(&mut self, agent: BuiltInAgent, id: &str) {
+        if id == SYSTEM_ACCOUNT_ID {
+            return;
+        }
+        self.managed_accounts
+            .retain(|a| !(a.provider == agent && a.id == id));
+        if self.active_accounts.get(&agent).map(String::as_str) == Some(id) {
+            self.active_accounts.remove(&agent);
+        }
     }
 }
 
@@ -207,6 +327,8 @@ pub struct UiPrefs {
     pub linked_connection_folders: Vec<PathBuf>,
     /// Embedded CLI AI agent preferences (enabled providers, binary overrides, custom profiles).
     pub ai_agents: AiAgentPrefs,
+    /// Bottom usage status bar and floating popover display preferences.
+    pub ai_usage: AiUsagePrefs,
 }
 
 impl Default for UiPrefs {
@@ -238,6 +360,7 @@ impl Default for UiPrefs {
             shortcut_overrides: BTreeMap::new(),
             linked_connection_folders: Vec::new(),
             ai_agents: AiAgentPrefs::default(),
+            ai_usage: AiUsagePrefs::default(),
         }
     }
 }
@@ -498,6 +621,12 @@ impl UiPrefs {
         {
             prefs.ai_agents = ai;
         }
+        if let Some(usage) = value
+            .get("ai_usage")
+            .and_then(|v| serde_json::from_value::<AiUsagePrefs>(v.clone()).ok())
+        {
+            prefs.ai_usage = usage;
+        }
         prefs
     }
 
@@ -755,5 +884,57 @@ mod tests {
             Some(PathBuf::from("/tmp/backups"))
         );
         assert_eq!(load_text(r#"{"backup_dir": 99}"#).backup_dir, None);
+    }
+
+    #[test]
+    fn ai_accounts_and_usage_prefs_round_trip_and_default_on_legacy_json() {
+        let legacy = load_text(r#"{"theme":"dark","ai_agents":{}}"#);
+        assert_eq!(
+            legacy.ai_agents.active_account_id(BuiltInAgent::ClaudeCode),
+            SYSTEM_ACCOUNT_ID
+        );
+        assert!(legacy.ai_usage.show_bottom_bar);
+        assert_eq!(legacy.ai_usage.display_mode, UsageDisplayMode::Used);
+        assert_eq!(legacy.ai_usage.popover_density, UsagePopoverDensity::Detailed);
+
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("ui.json");
+        let mut prefs = UiPrefs::default();
+        prefs.ai_agents.add_managed_account(ManagedAccount {
+            id: "clearer".into(),
+            provider: BuiltInAgent::ClaudeCode,
+            label: "Team · Clearer".into(),
+            created_at_ms: 1234,
+        });
+        prefs
+            .ai_agents
+            .set_active_account(BuiltInAgent::ClaudeCode, "clearer");
+        prefs.ai_usage.show_bottom_bar = false;
+        prefs.ai_usage.display_mode = UsageDisplayMode::Remaining;
+        prefs.ai_usage.popover_density = UsagePopoverDensity::Compact;
+
+        prefs.save(&p).unwrap();
+        let loaded = UiPrefs::load(&p);
+        assert_eq!(
+            loaded.ai_agents.active_account_id(BuiltInAgent::ClaudeCode),
+            "clearer"
+        );
+        assert_eq!(
+            loaded.ai_agents.active_account_label(BuiltInAgent::ClaudeCode),
+            "Team · Clearer"
+        );
+        assert!(!loaded.ai_usage.show_bottom_bar);
+        assert_eq!(loaded.ai_usage.display_mode, UsageDisplayMode::Remaining);
+        assert_eq!(loaded.ai_usage.popover_density, UsagePopoverDensity::Compact);
+
+        // Removing the active account falls back cleanly to system.
+        let mut removed = loaded;
+        removed
+            .ai_agents
+            .remove_managed_account(BuiltInAgent::ClaudeCode, "clearer");
+        assert_eq!(
+            removed.ai_agents.active_account_id(BuiltInAgent::ClaudeCode),
+            SYSTEM_ACCOUNT_ID
+        );
     }
 }
