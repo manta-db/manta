@@ -3592,7 +3592,6 @@ impl Shell {
             AppAction::OpenAiAgentSettings,
         ));
         items.push(action("Open Approvals", None, AppAction::OpenApprovals));
-        #[cfg(unix)]
         items.push(action("MCP Server…", None, AppAction::OpenMcpServer));
         if self.active_export_slot(cx).is_some() {
             items.push(action(

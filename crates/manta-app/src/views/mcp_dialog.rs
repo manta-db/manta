@@ -197,7 +197,7 @@ impl Render for McpDialog {
                                     div()
                                         .text_color(rgb(p.muted))
                                         .child(
-                                            "Connect external coding agents (Claude Desktop, Cursor, Claude Code, Codex) to Manta over stdio without sharing database passwords. Writes always follow each connection's Access Mode and appear in Approvals.",
+                                            "Connect external coding agents and IDEs (Claude Desktop, Cursor, Windsurf, VS Code, Claude Code, Codex, Antigravity, Gemini CLI, OpenCode, Zed) to Manta over stdio without sharing database passwords. Writes always follow each connection's Access Mode and appear in Approvals.",
                                         ),
                                 )
                                 .when_some(self.socket_path.clone(), |d, sock| {
@@ -265,7 +265,7 @@ impl Render for McpDialog {
                                 )
                                 // Preset tabs
                                 .child(
-                                    div().flex().items_center().gap_1().children(
+                                    div().flex().flex_wrap().items_center().gap_1().children(
                                         McpClientPreset::ALL.into_iter().map(|preset| {
                                             let selected = self.preset == preset;
                                             Button::new(("mcp-preset", preset as usize))
@@ -484,7 +484,7 @@ impl Render for McpDialog {
             .text_size(px(11.))
             .text_color(rgb(p.muted))
             .truncate()
-            .child("Token is stored locally (0600) and never sent to databases")
+            .child("Token is stored locally in your private app data directory and never sent to databases")
             .into_any_element();
         let footer_right = ghost_button("mcp-close", "Done", None)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx)));

@@ -162,7 +162,6 @@ pub fn render(
         )
         .child(kbd("Ctrl+K", cx));
 
-    #[cfg(unix)]
     let mcp_button = div()
         .relative()
         .child(
@@ -193,8 +192,6 @@ pub fn render(
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default()),
             )
         });
-    #[cfg(not(unix))]
-    let _ = props.mcp_active;
 
     let right_dock_btn = icon_button("toggle-right-dock", dock_icon, dock_tip)
         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_right_dock(cx)));
@@ -304,16 +301,7 @@ pub fn render(
                 .items_center()
                 .justify_end()
                 .gap_2()
-                .when(cfg!(unix), |d| {
-                    #[cfg(unix)]
-                    {
-                        d.child(mcp_button)
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        d
-                    }
-                })
+                .child(mcp_button)
                 .child(right_dock_btn)
                 .child(approvals)
                 .when(props.chrome.show_controls, |d| {

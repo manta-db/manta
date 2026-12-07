@@ -48,14 +48,33 @@ pub enum McpClientPreset {
     Cursor,
     ClaudeCode,
     Codex,
+    AntigravityCli,
+    Windsurf,
+    VsCode,
+    GeminiCli,
+    OpenCode,
+    Zed,
+}
+
+/// Target shell syntax for CLI registration snippets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellFlavor {
+    Posix,
+    PowerShell,
 }
 
 impl McpClientPreset {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 10] = [
         Self::ClaudeDesktop,
         Self::Cursor,
         Self::ClaudeCode,
         Self::Codex,
+        Self::AntigravityCli,
+        Self::Windsurf,
+        Self::VsCode,
+        Self::GeminiCli,
+        Self::OpenCode,
+        Self::Zed,
     ];
 
     pub fn label(self) -> &'static str {
@@ -64,6 +83,12 @@ impl McpClientPreset {
             Self::Cursor => "Cursor",
             Self::ClaudeCode => "Claude Code",
             Self::Codex => "Codex",
+            Self::AntigravityCli => "Antigravity",
+            Self::Windsurf => "Windsurf",
+            Self::VsCode => "VS Code",
+            Self::GeminiCli => "Gemini CLI",
+            Self::OpenCode => "OpenCode",
+            Self::Zed => "Zed",
         }
     }
 
@@ -73,6 +98,12 @@ impl McpClientPreset {
             Self::Cursor => "Paste into ~/.cursor/mcp.json (or .cursor/mcp.json)",
             Self::ClaudeCode => "Run in your terminal to register Manta with Claude Code",
             Self::Codex => "Paste into ~/.codex/config.toml",
+            Self::AntigravityCli => "Run in your terminal to register Manta with Antigravity (agy)",
+            Self::Windsurf => "Paste into ~/.codeium/windsurf/mcp_config.json",
+            Self::VsCode => "Paste into .vscode/mcp.json (GitHub Copilot / VS Code)",
+            Self::GeminiCli => "Paste into ~/.gemini/settings.json",
+            Self::OpenCode => "Paste into opencode.json",
+            Self::Zed => "Paste into Zed settings.json",
         }
     }
 }
@@ -195,12 +226,48 @@ fn toml_basic_string(s: &str) -> String {
     out
 }
 
-/// Generates a copy-ready MCP client configuration snippet. Always injects `MANTA_TOKEN` via
-/// environment variables (never on command-line arguments).
+fn powershell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'\\' | b'-' | b'_' | b'.' | b':')
+        })
+    {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn quote_for_shell(s: &str, shell: ShellFlavor) -> String {
+    match shell {
+        ShellFlavor::Posix => posix_shell_quote(s),
+        ShellFlavor::PowerShell => powershell_quote(s),
+    }
+}
+
+/// Generates a copy-ready MCP client configuration snippet for the host platform. Always injects
+/// `MANTA_TOKEN` via environment variables (never on command-line arguments).
 pub fn client_snippet(preset: McpClientPreset, cli_path: &Path, token: &str) -> String {
+    let shell = if cfg!(windows) {
+        ShellFlavor::PowerShell
+    } else {
+        ShellFlavor::Posix
+    };
+    client_snippet_for_shell(preset, cli_path, token, shell)
+}
+
+/// Generates a copy-ready MCP client configuration snippet using `shell` quoting for CLI commands.
+pub fn client_snippet_for_shell(
+    preset: McpClientPreset,
+    cli_path: &Path,
+    token: &str,
+    shell: ShellFlavor,
+) -> String {
     let cli = cli_path.to_string_lossy();
     match preset {
-        McpClientPreset::ClaudeDesktop | McpClientPreset::Cursor => {
+        McpClientPreset::ClaudeDesktop
+        | McpClientPreset::Cursor
+        | McpClientPreset::Windsurf
+        | McpClientPreset::GeminiCli => {
             let doc = json!({
                 "mcpServers": {
                     "manta": {
@@ -214,11 +281,63 @@ pub fn client_snippet(preset: McpClientPreset, cli_path: &Path, token: &str) -> 
             });
             serde_json::to_string_pretty(&doc).unwrap_or_default()
         }
+        McpClientPreset::VsCode => {
+            let doc = json!({
+                "servers": {
+                    "manta": {
+                        "type": "stdio",
+                        "command": cli.as_ref(),
+                        "args": ["mcp"],
+                        "env": {
+                            "MANTA_TOKEN": token,
+                        }
+                    }
+                }
+            });
+            serde_json::to_string_pretty(&doc).unwrap_or_default()
+        }
+        McpClientPreset::OpenCode => {
+            let doc = json!({
+                "mcp": {
+                    "manta": {
+                        "type": "local",
+                        "command": [cli.as_ref(), "mcp"],
+                        "environment": {
+                            "MANTA_TOKEN": token,
+                        }
+                    }
+                }
+            });
+            serde_json::to_string_pretty(&doc).unwrap_or_default()
+        }
+        McpClientPreset::Zed => {
+            let doc = json!({
+                "context_servers": {
+                    "manta": {
+                        "command": {
+                            "path": cli.as_ref(),
+                            "args": ["mcp"],
+                            "env": {
+                                "MANTA_TOKEN": token,
+                            }
+                        }
+                    }
+                }
+            });
+            serde_json::to_string_pretty(&doc).unwrap_or_default()
+        }
         McpClientPreset::ClaudeCode => {
             format!(
                 "claude mcp add manta -e MANTA_TOKEN={} -- {} mcp",
-                posix_shell_quote(token),
-                posix_shell_quote(&cli),
+                quote_for_shell(token, shell),
+                quote_for_shell(&cli, shell),
+            )
+        }
+        McpClientPreset::AntigravityCli => {
+            format!(
+                "agy mcp add --env MANTA_TOKEN={} manta -- {} mcp",
+                quote_for_shell(token, shell),
+                quote_for_shell(&cli, shell),
             )
         }
         McpClientPreset::Codex => {
@@ -287,5 +406,87 @@ mod tests {
         assert!(codex.contains("[mcp_servers.manta.env]"), "{codex}");
         assert!(codex.contains(&format!("MANTA_TOKEN = \"{tok}\"")), "{codex}");
         assert!(!codex.contains("--token"));
+    }
+
+    #[test]
+    fn all_ten_presets_emit_valid_formats_and_never_leak_token_on_cli_argv() {
+        assert_eq!(McpClientPreset::ALL.len(), 10);
+        let cli = Path::new("/opt/manta/manta");
+        let tok = "b".repeat(64);
+
+        for preset in [
+            McpClientPreset::ClaudeDesktop,
+            McpClientPreset::Cursor,
+            McpClientPreset::Windsurf,
+            McpClientPreset::GeminiCli,
+        ] {
+            let s = client_snippet_for_shell(preset, cli, &tok, ShellFlavor::Posix);
+            let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+            assert_eq!(v["mcpServers"]["manta"]["command"], "/opt/manta/manta");
+            assert_eq!(v["mcpServers"]["manta"]["env"]["MANTA_TOKEN"], tok);
+        }
+
+        let vs: serde_json::Value = serde_json::from_str(&client_snippet_for_shell(
+            McpClientPreset::VsCode,
+            cli,
+            &tok,
+            ShellFlavor::Posix,
+        ))
+        .unwrap();
+        assert_eq!(vs["servers"]["manta"]["type"], "stdio");
+        assert_eq!(vs["servers"]["manta"]["env"]["MANTA_TOKEN"], tok);
+
+        let oc: serde_json::Value = serde_json::from_str(&client_snippet_for_shell(
+            McpClientPreset::OpenCode,
+            cli,
+            &tok,
+            ShellFlavor::Posix,
+        ))
+        .unwrap();
+        assert_eq!(oc["mcp"]["manta"]["type"], "local");
+        assert_eq!(oc["mcp"]["manta"]["environment"]["MANTA_TOKEN"], tok);
+
+        let zed: serde_json::Value = serde_json::from_str(&client_snippet_for_shell(
+            McpClientPreset::Zed,
+            cli,
+            &tok,
+            ShellFlavor::Posix,
+        ))
+        .unwrap();
+        assert_eq!(zed["context_servers"]["manta"]["command"]["path"], "/opt/manta/manta");
+
+        let agy = client_snippet_for_shell(
+            McpClientPreset::AntigravityCli,
+            cli,
+            &tok,
+            ShellFlavor::Posix,
+        );
+        let env_pos = agy.find("--env MANTA_TOKEN=").unwrap();
+        let name_pos = agy.find(" manta -- ").unwrap();
+        assert!(env_pos < name_pos, "agy requires --env before <name>: {agy}");
+
+        let win_cli = Path::new(r"C:\Program Files\Manta\manta.exe");
+        let ps_claude = client_snippet_for_shell(
+            McpClientPreset::ClaudeCode,
+            win_cli,
+            &tok,
+            ShellFlavor::PowerShell,
+        );
+        assert!(
+            ps_claude.contains(r"'C:\Program Files\Manta\manta.exe' mcp"),
+            "{ps_claude}"
+        );
+        assert!(!ps_claude.contains(r"'\''"));
+
+        let ps_agy = client_snippet_for_shell(
+            McpClientPreset::AntigravityCli,
+            win_cli,
+            &tok,
+            ShellFlavor::PowerShell,
+        );
+        assert!(
+            ps_agy.contains(r"'C:\Program Files\Manta\manta.exe' mcp"),
+            "{ps_agy}"
+        );
     }
 }
