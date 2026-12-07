@@ -1,22 +1,223 @@
 //! Agent launch providers: build the command that starts a coding agent bound to a worktree.
 //!
-//! Providers never create or modify files inside the bound repository; the Skill is passed via
-//! command-line arguments, and the only filesystem side effect is the scratch directory used
-//! when no repository is bound.
+//! Providers never create or modify files inside the bound repository; session instructions
+//! (`MANTA_SKILL.md`, `AGENTS.md`, `CLAUDE.md`) and worktree-scoped `mcp.json` are written into
+//! Manta's private session directory (`<data_dir>/sessions/<agent_session_id>/`) and removed when
+//! the session ends.
 
-use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::agent_detect::{
+    AgentSearchEnv, is_windows_batch_shim, parse_command_line, wrap_windows_batch_command,
+};
 use crate::connection::{AccessMode, EngineKind, WorktreeKey};
-use crate::skill::MANTA_SKILL_MD;
+use crate::ipc::resolve_bridge_endpoint;
+use crate::skill::render_skill;
 use crate::{MantaError, Result};
 
-/// Supported coding agents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AgentKind {
+fn default_true() -> bool {
+    true
+}
+
+/// Built-in CLI/TUI coding agents supported out of the box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BuiltInAgent {
     ClaudeCode,
     Codex,
-    Custom,
+    GeminiCli,
+    OpenCode,
+    Antigravity,
+    CursorAgent,
+    Aider,
+    Goose,
+    Devin,
+    Pi,
+}
+
+impl BuiltInAgent {
+    pub const ALL: [Self; 10] = [
+        Self::ClaudeCode,
+        Self::Codex,
+        Self::GeminiCli,
+        Self::OpenCode,
+        Self::Antigravity,
+        Self::CursorAgent,
+        Self::Aider,
+        Self::Goose,
+        Self::Devin,
+        Self::Pi,
+    ];
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude-code",
+            Self::Codex => "codex",
+            Self::GeminiCli => "gemini-cli",
+            Self::OpenCode => "opencode",
+            Self::Antigravity => "antigravity",
+            Self::CursorAgent => "cursor-agent",
+            Self::Aider => "aider",
+            Self::Goose => "goose",
+            Self::Devin => "devin",
+            Self::Pi => "pi",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude Code",
+            Self::Codex => "Codex",
+            Self::GeminiCli => "Gemini CLI",
+            Self::OpenCode => "OpenCode",
+            Self::Antigravity => "Antigravity",
+            Self::CursorAgent => "Cursor Agent",
+            Self::Aider => "Aider",
+            Self::Goose => "Goose",
+            Self::Devin => "Devin",
+            Self::Pi => "Pi",
+        }
+    }
+
+    pub const fn default_binary(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude",
+            Self::Codex => "codex",
+            Self::GeminiCli => "gemini",
+            Self::OpenCode => "opencode",
+            Self::Antigravity => "agy",
+            Self::CursorAgent => "cursor-agent",
+            Self::Aider => "aider",
+            Self::Goose => "goose",
+            Self::Devin => "devin",
+            Self::Pi => "pi",
+        }
+    }
+}
+
+/// Identifies any launchable agent: built-in provider, saved custom profile, or one-off command.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", content = "id", rename_all = "kebab-case")]
+pub enum AgentId {
+    BuiltIn(BuiltInAgent),
+    /// UUID of a user-defined [`CustomAgentProfile`].
+    CustomProfile(String),
+    /// One-off command typed directly in the "+" menu's "Custom command…" input.
+    AdHocCustom,
+}
+
+/// Per-agent user overrides persisted in `ui.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuiltInAgentOverride {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub extra_args: String,
+}
+
+impl Default for BuiltInAgentOverride {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            binary_path: None,
+            extra_args: String::new(),
+        }
+    }
+}
+
+/// User-defined reusable custom CLI agent profile persisted in `ui.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomAgentProfile {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Per-session context files written under `<data_dir>/sessions/<agent_session_id>/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionBundle {
+    pub dir: PathBuf,
+    pub skill_file: PathBuf,
+    pub mcp_config: Option<PathBuf>,
+}
+
+impl SessionBundle {
+    /// Creates the private session directory and writes `MANTA_SKILL.md`, `AGENTS.md`,
+    /// `CLAUDE.md`, and (when `manta` CLI exists in `cli_bin_dir`) a worktree-scoped `mcp.json`.
+    pub fn prepare(ctx: &AgentLaunchContext) -> Result<Self> {
+        let dir = ctx
+            .data_dir
+            .join("sessions")
+            .join(sanitize_component(&ctx.agent_session_id));
+        ensure_private_dir(&dir)?;
+
+        let skill_text = render_skill(ctx.engine, &ctx.worktree.database, ctx.access_mode);
+        let skill_file = dir.join("MANTA_SKILL.md");
+        write_private_file(&skill_file, skill_text.as_bytes())?;
+        write_private_file(&dir.join("AGENTS.md"), skill_text.as_bytes())?;
+        write_private_file(&dir.join("CLAUDE.md"), skill_text.as_bytes())?;
+
+        let cli_path = manta_cli_path(&ctx.cli_bin_dir);
+        let mcp_config = if cli_path.is_file() {
+            let endpoint = resolve_bridge_endpoint(&ctx.socket_path);
+            let mcp_doc = json!({
+                "mcpServers": {
+                    "manta": {
+                        "command": cli_path.to_string_lossy().as_ref(),
+                        "args": ["mcp"],
+                        "env": {
+                            "MANTA_SOCKET": endpoint,
+                            "MANTA_TOKEN": ctx.token,
+                        }
+                    }
+                }
+            });
+            let path = dir.join("mcp.json");
+            let body = serde_json::to_string_pretty(&mcp_doc)
+                .map_err(|e| MantaError::Unsupported(format!("cannot format mcp.json: {e}")))?;
+            write_private_file(&path, body.as_bytes())?;
+            Some(path)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            dir,
+            skill_file,
+            mcp_config,
+        })
+    }
+
+    /// Removes one session directory, ignoring missing paths.
+    pub fn cleanup_dir(dir: &Path) {
+        if !dir.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Sweeps any leftover `<data_dir>/sessions/*` directories from previous app runs.
+    pub fn sweep_stale(data_dir: &Path) {
+        let root = data_dir.join("sessions");
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
 }
 
 /// Everything needed to launch an agent for one worktree session.
@@ -32,6 +233,9 @@ pub struct AgentLaunchContext {
     pub data_dir: PathBuf,
     pub cli_bin_dir: PathBuf,
     pub custom_command: Option<Vec<String>>,
+    pub binary_override: Option<PathBuf>,
+    pub extra_args: Option<String>,
+    pub search_env: Option<AgentSearchEnv>,
 }
 
 /// A fully resolved process to spawn.
@@ -43,20 +247,37 @@ pub struct AgentLaunchSpec {
     pub env: Vec<(String, String)>,
 }
 
-/// Builds launch specs for one kind of agent.
-pub trait AgentProvider: Send + Sync {
-    fn kind(&self) -> AgentKind;
-    fn display_name(&self) -> &'static str;
-    /// Locates the agent binary on `PATH`, if it has a fixed binary name.
-    fn detect_binary(&self) -> Option<PathBuf>;
-    fn build_launch(&self, ctx: &AgentLaunchContext) -> Result<AgentLaunchSpec>;
+fn manta_cli_path(cli_bin_dir: &Path) -> PathBuf {
+    cli_bin_dir.join(format!("manta{}", std::env::consts::EXE_SUFFIX))
 }
 
-fn find_on_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    file.flush()
 }
 
 fn sanitize_component(s: &str) -> String {
@@ -91,23 +312,24 @@ fn working_dir(ctx: &AgentLaunchContext) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn path_with_cli_dir(cli_bin_dir: &Path) -> Result<String> {
-    let mut dirs = vec![cli_bin_dir.to_path_buf()];
-    if let Some(existing) = std::env::var_os("PATH") {
-        dirs.extend(std::env::split_paths(&existing));
+fn launch_env(
+    ctx: &AgentLaunchContext,
+    bundle: &SessionBundle,
+    resolved_bin: Option<&Path>,
+) -> Result<Vec<(String, String)>> {
+    let search = ctx
+        .search_env
+        .clone()
+        .unwrap_or_else(AgentSearchEnv::from_process_env);
+    let mut front = vec![ctx.cli_bin_dir.clone()];
+    if let Some(parent) = resolved_bin.and_then(Path::parent)
+        && !parent.as_os_str().is_empty()
+    {
+        front.push(parent.to_path_buf());
     }
-    let joined: OsString = std::env::join_paths(dirs)
-        .map_err(|e| MantaError::Unsupported(format!("cannot build PATH: {e}")))?;
-    Ok(joined.to_string_lossy().into_owned())
-}
-
-/// Exactly the `MANTA_*` variables plus `PATH`; never any secret.
-fn launch_env(ctx: &AgentLaunchContext) -> Result<Vec<(String, String)>> {
-    Ok(vec![
-        (
-            "MANTA_SOCKET".into(),
-            ctx.socket_path.to_string_lossy().into_owned(),
-        ),
+    let endpoint = resolve_bridge_endpoint(&ctx.socket_path);
+    let mut env = vec![
+        ("MANTA_SOCKET".into(), endpoint),
         ("MANTA_TOKEN".into(), ctx.token.clone()),
         (
             "MANTA_CONNECTION".into(),
@@ -116,8 +338,16 @@ fn launch_env(ctx: &AgentLaunchContext) -> Result<Vec<(String, String)>> {
         ("MANTA_DATABASE".into(), ctx.worktree.database.clone()),
         ("MANTA_ENGINE".into(), format!("{:?}", ctx.engine)),
         ("MANTA_MODE".into(), format!("{:?}", ctx.access_mode)),
-        ("PATH".into(), path_with_cli_dir(&ctx.cli_bin_dir)?),
-    ])
+        (
+            "MANTA_SKILL_FILE".into(),
+            bundle.skill_file.to_string_lossy().into_owned(),
+        ),
+        ("PATH".into(), search.build_path_env(&front)?),
+    ];
+    if let Some(mcp) = &bundle.mcp_config {
+        env.push(("MANTA_MCP_CONFIG".into(), mcp.to_string_lossy().into_owned()));
+    }
+    Ok(env)
 }
 
 /// Quotes `s` as a TOML basic string.
@@ -141,113 +371,255 @@ fn toml_quote(s: &str) -> String {
     out
 }
 
-/// Claude Code: skill via `--append-system-prompt`.
-pub struct ClaudeCodeProvider;
+fn expand_placeholders(arg: &str, ctx: &AgentLaunchContext, bundle: &SessionBundle) -> String {
+    let skill = bundle.skill_file.to_string_lossy();
+    let mcp = bundle
+        .mcp_config
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let session_dir = bundle.dir.to_string_lossy();
+    arg.replace("{{skill_file}}", &skill)
+        .replace("{{mcp_config}}", &mcp)
+        .replace("{{session_dir}}", &session_dir)
+        .replace("{{database}}", &ctx.worktree.database)
+        .replace("{{engine}}", &format!("{:?}", ctx.engine))
+}
 
-impl AgentProvider for ClaudeCodeProvider {
-    fn kind(&self) -> AgentKind {
-        AgentKind::ClaudeCode
-    }
-    fn display_name(&self) -> &'static str {
-        "Claude Code"
-    }
-    fn detect_binary(&self) -> Option<PathBuf> {
-        find_on_path("claude")
-    }
-    fn build_launch(&self, ctx: &AgentLaunchContext) -> Result<AgentLaunchSpec> {
-        Ok(AgentLaunchSpec {
-            program: "claude".into(),
-            args: vec!["--append-system-prompt".into(), MANTA_SKILL_MD.into()],
-            cwd: working_dir(ctx)?,
-            env: launch_env(ctx)?,
-        })
+fn finalize_program_and_args(
+    program: String,
+    args: Vec<String>,
+    env: &mut Vec<(String, String)>,
+) -> (String, Vec<String>) {
+    if cfg!(windows) && is_windows_batch_shim(&program) {
+        wrap_windows_batch_command(&program, &args, env)
+    } else {
+        (program, args)
     }
 }
 
-/// Codex: skill via `-c developer_instructions=<toml string>`.
-pub struct CodexProvider;
-
-impl AgentProvider for CodexProvider {
-    fn kind(&self) -> AgentKind {
-        AgentKind::Codex
+/// Builds a launch spec and session bundle for a saved [`CustomAgentProfile`].
+pub fn build_custom_profile_launch(
+    profile: &CustomAgentProfile,
+    ctx: &AgentLaunchContext,
+) -> Result<(AgentLaunchSpec, SessionBundle)> {
+    let tokens = parse_command_line(&profile.command)?;
+    if tokens.is_empty() || tokens[0].trim().is_empty() {
+        return Err(MantaError::Unsupported(format!(
+            "custom agent {:?} has an empty command",
+            profile.name
+        )));
     }
-    fn display_name(&self) -> &'static str {
-        "Codex"
-    }
-    fn detect_binary(&self) -> Option<PathBuf> {
-        find_on_path("codex")
-    }
-    fn build_launch(&self, ctx: &AgentLaunchContext) -> Result<AgentLaunchSpec> {
-        Ok(AgentLaunchSpec {
-            program: "codex".into(),
-            args: vec![
-                "-c".into(),
-                format!("developer_instructions={}", toml_quote(MANTA_SKILL_MD)),
-            ],
+    let bundle = SessionBundle::prepare(ctx)?;
+    let search = ctx
+        .search_env
+        .clone()
+        .unwrap_or_else(AgentSearchEnv::from_process_env);
+    let raw_prog = expand_placeholders(&tokens[0], ctx, &bundle);
+    let resolved = search.find_binary(&raw_prog);
+    let program = resolved
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or(raw_prog);
+    let args: Vec<String> = tokens[1..]
+        .iter()
+        .map(|a| expand_placeholders(a, ctx, &bundle))
+        .collect();
+    let mut env = launch_env(ctx, &bundle, resolved.as_deref())?;
+    let (program, args) = finalize_program_and_args(program, args, &mut env);
+    Ok((
+        AgentLaunchSpec {
+            program,
+            args,
             cwd: working_dir(ctx)?,
-            env: launch_env(ctx)?,
-        })
-    }
+            env,
+        },
+        bundle,
+    ))
 }
 
-/// User-supplied command line; the skill is not injected.
-pub struct CustomCliProvider;
+/// Built-in agent catalog & launch spec builder.
+#[derive(Debug, Default, Clone)]
+pub struct AgentRegistry;
 
-impl AgentProvider for CustomCliProvider {
-    fn kind(&self) -> AgentKind {
-        AgentKind::Custom
+impl AgentRegistry {
+    pub fn new() -> Self {
+        Self
     }
-    fn display_name(&self) -> &'static str {
-        "Custom"
+
+    pub fn detect_builtin(
+        &self,
+        agent: BuiltInAgent,
+        binary_override: Option<&Path>,
+        search: &AgentSearchEnv,
+    ) -> Option<PathBuf> {
+        if let Some(custom) = binary_override
+            && !custom.as_os_str().is_empty()
+        {
+            return search.find_binary(&custom.to_string_lossy());
+        }
+        search.find_binary(agent.default_binary())
     }
-    fn detect_binary(&self) -> Option<PathBuf> {
-        None
+
+    /// Builds a launch spec and session bundle for one of the 10 built-in agents.
+    pub fn build_builtin_launch(
+        &self,
+        agent: BuiltInAgent,
+        ctx: &AgentLaunchContext,
+    ) -> Result<(AgentLaunchSpec, SessionBundle)> {
+        let bundle = SessionBundle::prepare(ctx)?;
+        let search = ctx
+            .search_env
+            .clone()
+            .unwrap_or_else(AgentSearchEnv::from_process_env);
+        let resolved = self.detect_builtin(agent, ctx.binary_override.as_deref(), &search);
+        let program = resolved
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| {
+                ctx.binary_override
+                    .as_ref()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| agent.default_binary().to_string());
+
+        let mut env = launch_env(ctx, &bundle, resolved.as_deref())?;
+        let mut args = Vec::new();
+        let skill_path = bundle.skill_file.to_string_lossy().into_owned();
+        let endpoint = resolve_bridge_endpoint(&ctx.socket_path);
+        let cli_path = manta_cli_path(&ctx.cli_bin_dir);
+        let cli_present = cli_path.is_file();
+
+        match agent {
+            BuiltInAgent::ClaudeCode => {
+                args.push("--append-system-prompt-file".into());
+                args.push(skill_path);
+                if let Some(mcp) = &bundle.mcp_config {
+                    args.push("--mcp-config".into());
+                    args.push(mcp.to_string_lossy().into_owned());
+                }
+            }
+            BuiltInAgent::Codex => {
+                let skill_text =
+                    render_skill(ctx.engine, &ctx.worktree.database, ctx.access_mode);
+                args.push("-c".into());
+                args.push(format!("developer_instructions={}", toml_quote(&skill_text)));
+                if cli_present {
+                    args.push("-c".into());
+                    args.push(format!(
+                        "mcp_servers.manta.command={}",
+                        toml_quote(&cli_path.to_string_lossy())
+                    ));
+                    args.push("-c".into());
+                    args.push("mcp_servers.manta.args=[\"mcp\"]".into());
+                    args.push("-c".into());
+                    args.push(format!(
+                        "mcp_servers.manta.env.MANTA_SOCKET={}",
+                        toml_quote(&endpoint)
+                    ));
+                    args.push("-c".into());
+                    args.push(format!(
+                        "mcp_servers.manta.env.MANTA_TOKEN={}",
+                        toml_quote(&ctx.token)
+                    ));
+                }
+            }
+            BuiltInAgent::GeminiCli => {
+                env.push(("GEMINI_SYSTEM_MD".into(), skill_path));
+            }
+            BuiltInAgent::OpenCode => {
+                let mut oc = serde_json::Map::new();
+                oc.insert("instructions".into(), json!([skill_path]));
+                if cli_present {
+                    oc.insert(
+                        "mcp".into(),
+                        json!({
+                            "manta": {
+                                "type": "local",
+                                "command": [cli_path.to_string_lossy().as_ref(), "mcp"],
+                                "environment": {
+                                    "MANTA_SOCKET": endpoint,
+                                    "MANTA_TOKEN": ctx.token,
+                                }
+                            }
+                        }),
+                    );
+                }
+                if let Ok(content) = serde_json::to_string(&serde_json::Value::Object(oc)) {
+                    env.push(("OPENCODE_CONFIG_CONTENT".into(), content));
+                }
+            }
+            BuiltInAgent::Antigravity => {
+                args.push("--add-dir".into());
+                args.push(bundle.dir.to_string_lossy().into_owned());
+            }
+            BuiltInAgent::Aider => {
+                args.push("--read".into());
+                args.push(skill_path);
+            }
+            BuiltInAgent::Pi => {
+                args.push("--append-system-prompt".into());
+                args.push(skill_path);
+            }
+            BuiltInAgent::CursorAgent | BuiltInAgent::Goose | BuiltInAgent::Devin => {
+                // Conservative default: `MANTA_SKILL_FILE`, `MANTA_MCP_CONFIG`, and `manta` on PATH
+                // are always wired via env; user `extra_args` can reference `{{skill_file}}` / `{{mcp_config}}`.
+            }
+        }
+
+        if let Some(extra) = ctx.extra_args.as_deref().filter(|s| !s.trim().is_empty()) {
+            let parsed = parse_command_line(extra)?;
+            args.extend(parsed.iter().map(|a| expand_placeholders(a, ctx, &bundle)));
+        }
+
+        let (program, args) = finalize_program_and_args(program, args, &mut env);
+        Ok((
+            AgentLaunchSpec {
+                program,
+                args,
+                cwd: working_dir(ctx)?,
+                env,
+            },
+            bundle,
+        ))
     }
-    fn build_launch(&self, ctx: &AgentLaunchContext) -> Result<AgentLaunchSpec> {
+
+    /// Builds a launch spec and session bundle for an ad-hoc one-off command line.
+    pub fn build_ad_hoc_launch(
+        &self,
+        ctx: &AgentLaunchContext,
+    ) -> Result<(AgentLaunchSpec, SessionBundle)> {
         let command = ctx
             .custom_command
             .as_ref()
             .filter(|c| c.first().is_some_and(|p| !p.trim().is_empty()))
             .ok_or_else(|| MantaError::Unsupported("custom agent command is not set".into()))?;
-        Ok(AgentLaunchSpec {
-            program: command[0].clone(),
-            args: command[1..].to_vec(),
-            cwd: working_dir(ctx)?,
-            env: launch_env(ctx)?,
-        })
-    }
-}
-
-/// The three built-in providers, looked up by kind.
-pub struct AgentRegistry {
-    providers: Vec<Box<dyn AgentProvider>>,
-}
-
-impl AgentRegistry {
-    pub fn new() -> Self {
-        Self {
-            providers: vec![
-                Box::new(ClaudeCodeProvider),
-                Box::new(CodexProvider),
-                Box::new(CustomCliProvider),
-            ],
-        }
-    }
-
-    pub fn get(&self, kind: AgentKind) -> Option<&dyn AgentProvider> {
-        self.providers
+        let bundle = SessionBundle::prepare(ctx)?;
+        let search = ctx
+            .search_env
+            .clone()
+            .unwrap_or_else(AgentSearchEnv::from_process_env);
+        let raw_prog = expand_placeholders(&command[0], ctx, &bundle);
+        let resolved = search.find_binary(&raw_prog);
+        let program = resolved
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or(raw_prog);
+        let args: Vec<String> = command[1..]
             .iter()
-            .find(|p| p.kind() == kind)
-            .map(|p| p.as_ref())
-    }
-
-    pub fn all(&self) -> impl Iterator<Item = &dyn AgentProvider> {
-        self.providers.iter().map(|p| p.as_ref())
-    }
-}
-
-impl Default for AgentRegistry {
-    fn default() -> Self {
-        Self::new()
+            .map(|a| expand_placeholders(a, ctx, &bundle))
+            .collect();
+        let mut env = launch_env(ctx, &bundle, resolved.as_deref())?;
+        let (program, args) = finalize_program_and_args(program, args, &mut env);
+        Ok((
+            AgentLaunchSpec {
+                program,
+                args,
+                cwd: working_dir(ctx)?,
+                env,
+            },
+            bundle,
+        ))
     }
 }

@@ -1,46 +1,145 @@
-//! GPUI-free agent launch: scopes a bridge session token to one worktree and builds the
-//! process spec through the agent provider. The window only spawns the PTY and shows it.
+//! GPUI-free agent launch & non-blocking binary cache: scopes a bridge session token to one
+//! worktree, prepares the per-session context bundle outside the user's repo, and builds the
+//! process spec. The window only spawns the PTY and shows it.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use manta_bridge::{BridgeHandle, SessionScope};
-use manta_core::agent::{AgentKind, AgentLaunchContext, AgentLaunchSpec, AgentRegistry};
+use manta_core::agent::{
+    AgentId, AgentLaunchContext, AgentLaunchSpec, AgentRegistry, BuiltInAgent,
+    BuiltInAgentOverride, CustomAgentProfile, SessionBundle, build_custom_profile_launch,
+};
+use manta_core::agent_detect::AgentSearchEnv;
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 use manta_core::{MantaError, Result};
+
+use crate::plus_menu::PlusAgentItem;
+use crate::ui::prefs::AiAgentPrefs;
+
+/// Cached agent binary detection results + enriched search environment, refreshed on background
+/// threads so UI menus never block on disk I/O or login-shell probing.
+#[derive(Debug, Clone)]
+pub struct AgentBinaryCache {
+    pub search_env: AgentSearchEnv,
+    pub detected: HashMap<BuiltInAgent, Option<PathBuf>>,
+}
+
+impl AgentBinaryCache {
+    /// Fast initial snapshot from the current process `PATH` (no subshell).
+    pub fn from_process_env(prefs: &AiAgentPrefs) -> Self {
+        let search_env = AgentSearchEnv::from_process_env();
+        Self::scan_with_env(search_env, prefs)
+    }
+
+    /// Full background scan including Unix login-shell `PATH` enrichment.
+    pub fn probe_full(prefs: &AiAgentPrefs) -> Self {
+        let search_env = AgentSearchEnv::probe_full();
+        Self::scan_with_env(search_env, prefs)
+    }
+
+    pub fn scan_with_env(search_env: AgentSearchEnv, prefs: &AiAgentPrefs) -> Self {
+        let reg = AgentRegistry::new();
+        let mut detected = HashMap::with_capacity(BuiltInAgent::ALL.len());
+        for agent in BuiltInAgent::ALL {
+            let ov = prefs.builtin_overrides.get(&agent);
+            let path = reg.detect_builtin(
+                agent,
+                ov.and_then(|o| o.binary_path.as_deref()),
+                &search_env,
+            );
+            detected.insert(agent, path);
+        }
+        Self {
+            search_env,
+            detected,
+        }
+    }
+
+    pub fn path_for(&self, agent: BuiltInAgent) -> Option<&PathBuf> {
+        self.detected.get(&agent).and_then(Option::as_ref)
+    }
+
+    /// Builds the ordered list of `+` menu agent entries respecting `prefs` (enabled state,
+    /// default agent first, custom profiles).
+    pub fn plus_agent_items(&self, prefs: &AiAgentPrefs) -> Vec<PlusAgentItem> {
+        let mut items = Vec::new();
+        for agent in BuiltInAgent::ALL {
+            if !prefs.is_builtin_enabled(agent) {
+                continue;
+            }
+            let installed = self.path_for(agent).is_some();
+            items.push(PlusAgentItem {
+                id: AgentId::BuiltIn(agent),
+                label: agent.display_name().into(),
+                installed,
+                is_default: prefs.default_agent.as_ref() == Some(&AgentId::BuiltIn(agent)),
+            });
+        }
+        for profile in &prefs.custom_profiles {
+            if !profile.enabled || profile.name.trim().is_empty() || profile.command.trim().is_empty()
+            {
+                continue;
+            }
+            let id = AgentId::CustomProfile(profile.id.clone());
+            items.push(PlusAgentItem {
+                is_default: prefs.default_agent.as_ref() == Some(&id),
+                id,
+                label: profile.name.clone().into(),
+                installed: true,
+            });
+        }
+        // Promote the default agent (if installed) to the top while preserving relative order.
+        if let Some(pos) = items.iter().position(|i| i.is_default && i.installed) {
+            let def = items.remove(pos);
+            items.insert(0, def);
+        }
+        items
+    }
+}
 
 /// What the user asked to launch, for one database of one connection.
 #[derive(Debug, Clone)]
 pub struct AgentLaunchRequest {
-    pub kind: AgentKind,
+    pub id: AgentId,
     pub connection: ConnectionConfig,
     pub database: String,
     /// Fresh for every agent tab, so closing one tab never revokes another tab's session.
     pub agent_session_id: String,
-    /// Manta's data directory; the scratch working directory lives under it.
+    /// Manta's data directory; scratch working directories and session bundles live under it.
     pub data_dir: PathBuf,
     /// Directory holding the `manta` CLI, prepended to the agent's `PATH`.
     pub cli_bin_dir: PathBuf,
-    /// Program and arguments for [`AgentKind::Custom`].
+    /// Program and arguments for [`AgentId::AdHocCustom`].
     pub custom_command: Option<Vec<String>>,
+    /// Saved profile payload when `id` is [`AgentId::CustomProfile`].
+    pub custom_profile: Option<CustomAgentProfile>,
+    /// Per-builtin overrides when `id` is [`AgentId::BuiltIn`].
+    pub builtin_override: Option<BuiltInAgentOverride>,
+    /// Enriched search environment from [`AgentBinaryCache`].
+    pub search_env: Option<AgentSearchEnv>,
 }
 
 impl AgentLaunchRequest {
-    /// A request with a fresh `agent_session_id` (UUID v4) and no custom command.
+    /// A request with a fresh `agent_session_id` (UUID v4) and no overrides.
     pub fn new(
-        kind: AgentKind,
+        id: AgentId,
         connection: ConnectionConfig,
         database: impl Into<String>,
         data_dir: impl Into<PathBuf>,
         cli_bin_dir: impl Into<PathBuf>,
     ) -> Self {
         Self {
-            kind,
+            id,
             connection,
             database: database.into(),
             agent_session_id: uuid::Uuid::new_v4().to_string(),
             data_dir: data_dir.into(),
             cli_bin_dir: cli_bin_dir.into(),
             custom_command: None,
+            custom_profile: None,
+            builtin_override: None,
+            search_env: None,
         }
     }
 
@@ -48,19 +147,39 @@ impl AgentLaunchRequest {
     pub fn uses_repo(&self) -> bool {
         self.connection.project_repo_path.is_some()
     }
+
+    pub fn display_name(&self) -> String {
+        match &self.id {
+            AgentId::BuiltIn(b) => b.display_name().to_string(),
+            AgentId::CustomProfile(_) => self
+                .custom_profile
+                .as_ref()
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "Custom".into()),
+            AgentId::AdHocCustom => "Custom".into(),
+        }
+    }
 }
 
-/// Issues a session token scoped to the request's worktree and builds the launch spec. The
-/// token is revoked again if the spec cannot be built. Returns the spec and the token; the
-/// caller revokes the token (with [`BridgeHandle::revoke_token`]) when the agent tab closes.
+/// Output of [`launch_agent`]: the process spec, bridge token, session bundle directory (to be
+/// cleaned up when the agent exits/closes), and display name.
+#[derive(Debug, Clone)]
+pub struct LaunchedAgent {
+    pub spec: AgentLaunchSpec,
+    pub token: String,
+    pub session_dir: PathBuf,
+    pub display_name: String,
+}
+
+/// Issues a session token scoped to the request's worktree, prepares the per-session context
+/// bundle, and builds the launch spec. On error, revokes the token and removes any partial
+/// session directory.
 pub async fn launch_agent(
     bridge: &BridgeHandle,
     registry: &AgentRegistry,
     request: &AgentLaunchRequest,
-) -> Result<(AgentLaunchSpec, String)> {
-    let provider = registry
-        .get(request.kind)
-        .ok_or_else(|| MantaError::Unsupported(format!("no provider for {:?}", request.kind)))?;
+) -> Result<LaunchedAgent> {
+    let display_name = request.display_name();
     let conn = &request.connection;
     let token = bridge.issue_token(SessionScope {
         connection_id: conn.id.clone(),
@@ -70,7 +189,7 @@ pub async fn launch_agent(
         database: request.database.clone(),
         access_mode: conn.access_mode,
         agent_session_id: request.agent_session_id.clone(),
-        agent_name: provider.display_name().to_string(),
+        agent_name: display_name.clone(),
         agent_query_timeout_secs: conn.agent_query_timeout_secs,
     });
     let ctx = AgentLaunchContext {
@@ -84,11 +203,41 @@ pub async fn launch_agent(
         data_dir: request.data_dir.clone(),
         cli_bin_dir: request.cli_bin_dir.clone(),
         custom_command: request.custom_command.clone(),
+        binary_override: request
+            .builtin_override
+            .as_ref()
+            .and_then(|o| o.binary_path.clone()),
+        extra_args: request
+            .builtin_override
+            .as_ref()
+            .map(|o| o.extra_args.clone())
+            .filter(|s| !s.trim().is_empty()),
+        search_env: request.search_env.clone(),
     };
-    match provider.build_launch(&ctx) {
-        Ok(spec) => Ok((spec, token)),
+    let built = match &request.id {
+        AgentId::BuiltIn(agent) => registry.build_builtin_launch(*agent, &ctx),
+        AgentId::CustomProfile(_) => match &request.custom_profile {
+            Some(profile) => build_custom_profile_launch(profile, &ctx),
+            None => Err(MantaError::Unsupported(
+                "custom agent profile not found".into(),
+            )),
+        },
+        AgentId::AdHocCustom => registry.build_ad_hoc_launch(&ctx),
+    };
+    match built {
+        Ok((spec, bundle)) => Ok(LaunchedAgent {
+            spec,
+            token,
+            session_dir: bundle.dir,
+            display_name,
+        }),
         Err(err) => {
             bridge.revoke_token(&token).await;
+            let partial_dir = request
+                .data_dir
+                .join("sessions")
+                .join(&request.agent_session_id);
+            SessionBundle::cleanup_dir(&partial_dir);
             Err(err)
         }
     }

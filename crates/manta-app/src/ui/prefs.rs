@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use manta_core::agent::{AgentId, BuiltInAgent, BuiltInAgentOverride, CustomAgentProfile};
 use serde::{Deserialize, Serialize};
 
 use crate::export::{ExportSettings, SqlOptions};
@@ -120,6 +121,36 @@ pub const EDITOR_SHARE_MIN: f32 = 0.15;
 pub const EDITOR_SHARE_MAX: f32 = 0.85;
 pub const DEFAULT_EDITOR_SHARE: f32 = 0.45;
 
+/// Persisted AI agent preferences (`default_agent`, per-builtin overrides, custom CLI profiles).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AiAgentPrefs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_agent: Option<AgentId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub builtin_overrides: BTreeMap<BuiltInAgent, BuiltInAgentOverride>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_profiles: Vec<CustomAgentProfile>,
+}
+
+impl AiAgentPrefs {
+    pub fn is_builtin_enabled(&self, agent: BuiltInAgent) -> bool {
+        self.builtin_overrides
+            .get(&agent)
+            .map_or(true, |o| o.enabled)
+    }
+
+    pub fn builtin_override(&self, agent: BuiltInAgent) -> BuiltInAgentOverride {
+        self.builtin_overrides
+            .get(&agent)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn custom_profile(&self, id: &str) -> Option<&CustomAgentProfile> {
+        self.custom_profiles.iter().find(|p| p.id == id)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UiPrefs {
     pub theme: ThemePref,
@@ -174,6 +205,8 @@ pub struct UiPrefs {
     pub shortcut_overrides: BTreeMap<String, String>,
     /// Local folders containing plain `.manta` files synced into connections (e.g. Git repos).
     pub linked_connection_folders: Vec<PathBuf>,
+    /// Embedded CLI AI agent preferences (enabled providers, binary overrides, custom profiles).
+    pub ai_agents: AiAgentPrefs,
 }
 
 impl Default for UiPrefs {
@@ -204,6 +237,7 @@ impl Default for UiPrefs {
             vim_mode: false,
             shortcut_overrides: BTreeMap::new(),
             linked_connection_folders: Vec::new(),
+            ai_agents: AiAgentPrefs::default(),
         }
     }
 }
@@ -457,6 +491,12 @@ impl UiPrefs {
                     }
                 }
             }
+        }
+        if let Some(ai) = value
+            .get("ai_agents")
+            .and_then(|v| serde_json::from_value::<AiAgentPrefs>(v.clone()).ok())
+        {
+            prefs.ai_agents = ai;
         }
         prefs
     }

@@ -1,10 +1,21 @@
 //! GPUI-free model of the tab strip's "+" menu: its entries, their shortcut labels and the
 //! search filter. The view lives in the binary (`views/plus_menu.rs`).
 
-use manta_core::agent::AgentKind;
+use std::borrow::Cow;
+
+use manta_core::agent::{AgentId, BuiltInAgent};
+
+/// One candidate AI agent shown in the "+" menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlusAgentItem {
+    pub id: AgentId,
+    pub label: Cow<'static, str>,
+    pub installed: bool,
+    pub is_default: bool,
+}
 
 /// What choosing a "+" menu entry does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlusAction {
     NewQuery,
     OpenTable,
@@ -20,15 +31,17 @@ pub enum PlusAction {
     OpenServerDashboard,
     /// Opens the agent as a tab of the group whose "+" was used.
     LaunchAgent {
-        kind: AgentKind,
+        id: AgentId,
     },
+    /// Opens Settings directly on the AI Agents tab.
+    ConfigureAiAgents,
     /// Asks for a command line, then launches it like an agent.
     CustomCommand,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlusEntry {
-    pub label: &'static str,
+    pub label: Cow<'static, str>,
     /// Shortcut label shown right-aligned; the bindings themselves live elsewhere.
     pub shortcut: Option<&'static str>,
     pub action: PlusAction,
@@ -39,20 +52,12 @@ pub struct PlusEntry {
     pub separator_before: bool,
 }
 
-fn agent_label(kind: AgentKind) -> &'static str {
-    match kind {
-        AgentKind::ClaudeCode => "Claude Code",
-        AgentKind::Codex => "Codex",
-        AgentKind::Custom => "Custom command",
-    }
-}
-
-/// The menu's entries: actions, a separator, then the built-in agents in `detected` order
-/// (`installed == false` → disabled, "not found") and the custom command. When `read_only` is
-/// true, `New Table` is disabled with a `"read-only"` hint.
-pub fn plus_menu_entries(detected: &[(AgentKind, bool)], read_only: bool) -> Vec<PlusEntry> {
-    let action = |label, shortcut, action| PlusEntry {
-        label,
+/// The menu's entries: workspace actions, a separator, then installed & enabled agents (keeping
+/// the menu clean rather than listing 10 uninstalled CLIs), plus `Custom command`. When zero
+/// agents are installed, shows disabled `Claude Code` & `Codex` hints plus `Configure AI Agents…`.
+pub fn plus_menu_entries(agents: &[PlusAgentItem], read_only: bool) -> Vec<PlusEntry> {
+    let action = |label: &'static str, shortcut, action| PlusEntry {
+        label: Cow::Borrowed(label),
         shortcut,
         action,
         enabled: true,
@@ -63,7 +68,7 @@ pub fn plus_menu_entries(detected: &[(AgentKind, bool)], read_only: bool) -> Vec
         action("New Query", Some("Ctrl+N"), PlusAction::NewQuery),
         action("Open Table…", Some("Ctrl+O"), PlusAction::OpenTable),
         PlusEntry {
-            label: "New Table",
+            label: Cow::Borrowed("New Table"),
             shortcut: None,
             action: PlusAction::NewTable,
             enabled: !read_only,
@@ -73,26 +78,75 @@ pub fn plus_menu_entries(detected: &[(AgentKind, bool)], read_only: bool) -> Vec
         action("Approvals", Some("Ctrl+Shift+A"), PlusAction::Approvals),
         action("DB CLI Terminal", None, PlusAction::OpenDbCli),
         action("ER Diagram", Some("Ctrl+Shift+D"), PlusAction::OpenErDiagram),
-        action("Compare & Sync", Some("Ctrl+Shift+Y"), PlusAction::OpenCompareSync),
-        action("Server Dashboard", None, PlusAction::OpenServerDashboard),
+        action(
+            "Compare & Sync",
+            Some("Ctrl+Shift+Y"),
+            PlusAction::OpenCompareSync,
+        ),
+        action(
+            "Server Dashboard",
+            None,
+            PlusAction::OpenServerDashboard,
+        ),
     ];
-    let agents = detected
+
+    let installed: Vec<&PlusAgentItem> = agents
         .iter()
-        .filter(|(kind, _)| *kind != AgentKind::Custom)
-        .copied()
-        .chain([(AgentKind::Custom, true)]);
-    for (i, (kind, installed)) in agents.enumerate() {
+        .filter(|a| a.installed && a.id != AgentId::AdHocCustom)
+        .collect();
+
+    if installed.is_empty() {
+        for (i, builtin) in [BuiltInAgent::ClaudeCode, BuiltInAgent::Codex]
+            .into_iter()
+            .enumerate()
+        {
+            entries.push(PlusEntry {
+                label: Cow::Borrowed(builtin.display_name()),
+                shortcut: None,
+                action: PlusAction::LaunchAgent {
+                    id: AgentId::BuiltIn(builtin),
+                },
+                enabled: false,
+                disabled_hint: Some("not found"),
+                separator_before: i == 0,
+            });
+        }
         entries.push(PlusEntry {
-            label: agent_label(kind),
+            label: Cow::Borrowed("Configure AI Agents…"),
             shortcut: None,
-            action: if kind == AgentKind::Custom {
-                PlusAction::CustomCommand
-            } else {
-                PlusAction::LaunchAgent { kind }
-            },
-            enabled: installed,
-            disabled_hint: (!installed).then_some("not found"),
-            separator_before: i == 0,
+            action: PlusAction::ConfigureAiAgents,
+            enabled: true,
+            disabled_hint: None,
+            separator_before: false,
+        });
+        entries.push(PlusEntry {
+            label: Cow::Borrowed("Custom command"),
+            shortcut: None,
+            action: PlusAction::CustomCommand,
+            enabled: true,
+            disabled_hint: None,
+            separator_before: false,
+        });
+    } else {
+        for (i, item) in installed.into_iter().enumerate() {
+            entries.push(PlusEntry {
+                label: item.label.clone(),
+                shortcut: None,
+                action: PlusAction::LaunchAgent {
+                    id: item.id.clone(),
+                },
+                enabled: true,
+                disabled_hint: None,
+                separator_before: i == 0,
+            });
+        }
+        entries.push(PlusEntry {
+            label: Cow::Borrowed("Custom command"),
+            shortcut: None,
+            action: PlusAction::CustomCommand,
+            enabled: true,
+            disabled_hint: None,
+            separator_before: false,
         });
     }
     entries

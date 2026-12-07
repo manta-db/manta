@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,7 +5,7 @@ use std::time::Duration;
 use manta_app::agent::{AgentLaunchRequest, launch_agent, manta_cli_present};
 use manta_app::state::{TabKind, WorktreeState};
 use manta_bridge::{BridgeConfig, BridgeHandle, BridgeServer};
-use manta_core::agent::{AgentKind, AgentRegistry};
+use manta_core::agent::{AgentId, AgentRegistry};
 use manta_core::approval::{ApprovalEvent, ApprovalManager, ApprovalRequest, ApprovalState};
 use manta_core::classifier::StatementKind;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
@@ -16,7 +14,6 @@ use manta_core::ipc::{BridgeMethod, BridgeRequest, BridgeResponse};
 use manta_drivers::manager::ConnectionManager;
 use manta_drivers::store::{ConnectionStore, InMemorySecretStore};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 use tokio::sync::broadcast::Receiver;
 
 struct Harness {
@@ -49,7 +46,8 @@ async fn harness() -> Harness {
 
 /// One `manta` CLI request over the bridge socket.
 async fn call(socket: &Path, token: &str, method: BridgeMethod) -> BridgeResponse {
-    let (r, mut w) = UnixStream::connect(socket).await.unwrap().into_split();
+    let stream = manta_bridge::connect(socket).await.unwrap();
+    let (r, mut w) = tokio::io::split(stream);
     let request = BridgeRequest {
         id: "1".into(),
         token: token.into(),
@@ -92,7 +90,7 @@ fn sqlite_connection() -> ConnectionConfig {
 
 fn request(h: &Harness, conn: &ConnectionConfig) -> AgentLaunchRequest {
     let mut req = AgentLaunchRequest::new(
-        AgentKind::Custom,
+        AgentId::AdHocCustom,
         conn.clone(),
         "main",
         h.dir.path().join("data"),
@@ -109,12 +107,22 @@ async fn launch_issues_scoped_token_and_close_revokes() {
     let conn = sqlite_connection();
     let req = request(&h, &conn);
 
-    let (spec, token) = launch_agent(&h.bridge, &registry, &req).await.unwrap();
+    let launched = launch_agent(&h.bridge, &registry, &req).await.unwrap();
+    let spec = launched.spec;
+    let token = launched.token;
 
     assert_eq!(token.len(), 64);
     assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
-    assert_eq!(spec.program, "sh");
+    assert_eq!(
+        Path::new(&spec.program)
+            .file_stem()
+            .and_then(|s| s.to_str()),
+        Some("sh"),
+        "program: {}",
+        spec.program
+    );
     assert_eq!(spec.args, vec!["-l".to_string()]);
+    assert!(launched.session_dir.join("MANTA_SKILL.md").is_file());
     // No repo bound: the stable per-worktree scratch directory.
     assert!(!req.uses_repo());
     assert_eq!(
@@ -200,8 +208,8 @@ async fn every_launch_gets_its_own_session_and_token() {
     let second = request(&h, &conn);
     assert_ne!(first.agent_session_id, second.agent_session_id);
 
-    let (_, token_a) = launch_agent(&h.bridge, &registry, &first).await.unwrap();
-    let (_, token_b) = launch_agent(&h.bridge, &registry, &second).await.unwrap();
+    let token_a = launch_agent(&h.bridge, &registry, &first).await.unwrap().token;
+    let token_b = launch_agent(&h.bridge, &registry, &second).await.unwrap().token;
     assert_ne!(token_a, token_b);
 
     // Revoking one agent's token leaves the other agent working.
@@ -221,9 +229,10 @@ async fn repo_bound_agent_runs_in_repo_without_touching_it() {
     let req = request(&h, &conn);
     assert!(req.uses_repo());
 
-    let (spec, _) = launch_agent(&h.bridge, &AgentRegistry::new(), &req)
+    let spec = launch_agent(&h.bridge, &AgentRegistry::new(), &req)
         .await
-        .unwrap();
+        .unwrap()
+        .spec;
 
     assert_eq!(spec.cwd, repo);
     let entries: Vec<_> = std::fs::read_dir(&repo)

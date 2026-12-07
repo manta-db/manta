@@ -99,7 +99,8 @@ fn item_icon(item: &PaletteItem) -> IconName {
             AppAction::NewQuery => IconName::SquareCode,
             AppAction::NewTable => IconName::TableProperties,
             AppAction::NewConnection => IconName::Plus,
-            AppAction::LaunchAgent(kind) => agent_icon(*kind),
+            AppAction::LaunchAgent(id) => agent_icon(id),
+            AppAction::OpenAiAgentSettings => IconName::Bot,
             AppAction::OpenApprovals => IconName::Shield,
             AppAction::Reconnect => IconName::PlugZap,
             AppAction::Refresh => IconName::RefreshCw,
@@ -304,7 +305,7 @@ fn row(
     cx: &mut Context<Shell>,
 ) -> Stateful<Div> {
     let p = palette(cx);
-    let shortcut = match item.target {
+    let shortcut = match &item.target {
         PaletteTarget::Action(action) => action.shortcut(),
         _ => None,
     };

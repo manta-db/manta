@@ -457,7 +457,7 @@ fn tab_icon(shell: &Shell, tab: &TabState) -> IconName {
         TabKind::Agent { agent_session_id } => shell
             .agents
             .get(agent_session_id)
-            .map_or(IconName::Terminal, |a| agent_icon(a.kind)),
+            .map_or(IconName::Terminal, |a| agent_icon(&a.id)),
         TabKind::Cli { .. } => IconName::Terminal,
         TabKind::Table { .. } => IconName::Table,
         TabKind::Schema { .. } | TabKind::NewTable { .. } => IconName::TableProperties,

@@ -12,13 +12,13 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Selectable, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_app::plus_menu::{PlusAction, PlusEntry};
+use manta_app::plus_menu::{PlusAction, PlusAgentItem, PlusEntry};
 use manta_app::state::GroupId;
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::components::{icon_button, kbd};
 use manta_app::ui::shortcuts::{ConfirmSelection, PLUS_MENU, SelectNext, SelectPrev};
 use manta_app::ui::theme_runtime::palette;
-use manta_core::agent::AgentKind;
+use manta_core::agent::AgentId;
 
 use crate::panes::Shell;
 
@@ -31,8 +31,8 @@ pub struct PlusMenuState {
     pub search: Entity<InputState>,
     /// "Custom command" text, split on whitespace (no quoting).
     pub custom: Entity<InputState>,
-    /// Built-in agents and whether their binary is on `PATH`, refreshed on every open.
-    pub detected: Vec<(AgentKind, bool)>,
+    /// Cached agent availability snapshot refreshed from `AgentBinaryCache`.
+    pub detected: Vec<PlusAgentItem>,
     /// Keyboard highlight: a position in the filtered entries.
     pub highlight: usize,
     /// Controlled open state of the "Custom command" submenu popover so Enter can open it.
@@ -129,7 +129,7 @@ pub(crate) fn menu_item(
     menu_row(id, icon, label, true, false, cx).base
 }
 
-fn entry_icon(action: PlusAction) -> IconName {
+fn entry_icon(action: &PlusAction) -> IconName {
     match action {
         PlusAction::NewQuery => IconName::SquareCode,
         PlusAction::OpenTable => IconName::Table,
@@ -139,8 +139,9 @@ fn entry_icon(action: PlusAction) -> IconName {
         PlusAction::OpenErDiagram => IconName::Network,
         PlusAction::OpenCompareSync => IconName::ArrowLeftRight,
         PlusAction::OpenServerDashboard => IconName::Activity,
-        PlusAction::LaunchAgent { kind, .. } => agent_icon(kind),
-        PlusAction::CustomCommand => agent_icon(AgentKind::Custom),
+        PlusAction::LaunchAgent { id } => agent_icon(id),
+        PlusAction::ConfigureAiAgents => IconName::Settings,
+        PlusAction::CustomCommand => agent_icon(&AgentId::AdHocCustom),
     }
 }
 
@@ -239,14 +240,14 @@ fn entry_row(
     let id = SharedString::from(format!("plus-{}", entry.label));
     let row = menu_row(
         id,
-        entry_icon(entry.action),
-        entry.label,
+        entry_icon(&entry.action),
+        &entry.label,
         entry.enabled,
         highlighted,
         cx,
     );
     match entry.action {
-        PlusAction::CustomCommand => custom_submenu(entry.label, row, menu, cx).into_any_element(),
+        PlusAction::CustomCommand => custom_submenu(&entry.label, row, menu, cx).into_any_element(),
         action => {
             let hint = entry.disabled_hint.filter(|_| !entry.enabled);
             row.base
@@ -260,7 +261,7 @@ fn entry_row(
                 })
                 .when(entry.enabled, |d| {
                     d.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.run_plus_action(action, window, cx);
+                        this.run_plus_action(action.clone(), window, cx);
                     }))
                 })
                 .into_any_element()
@@ -271,7 +272,7 @@ fn entry_row(
 /// The custom command row with a chevron; it opens the command line input and an
 /// "Open as tab" button to its right.
 fn custom_submenu(
-    label: &'static str,
+    label: &str,
     row: MenuRow,
     menu: &PlusMenuState,
     cx: &mut Context<Shell>,

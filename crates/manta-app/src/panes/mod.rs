@@ -17,7 +17,8 @@ use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::agent::{
-    AgentLaunchRequest, launch_agent, manta_cli_present, numbered_agent_labels,
+    AgentBinaryCache, AgentLaunchRequest, LaunchedAgent, launch_agent, manta_cli_present,
+    numbered_agent_labels,
 };
 use manta_app::compare::EndpointSpec;
 use manta_app::connection_edit::{
@@ -71,7 +72,8 @@ use manta_app::ui::tokens::{
     EXPLORER_DEFAULT_WIDTH, EXPLORER_MAX_WIDTH, EXPLORER_MIN_WIDTH, GridDensity,
     RIGHT_DOCK_DEFAULT_WIDTH, RIGHT_DOCK_MAX_WIDTH, RIGHT_DOCK_MIN_WIDTH,
 };
-use manta_core::agent::{AgentKind, AgentLaunchSpec};
+use manta_core::agent::{AgentId, SessionBundle};
+use manta_core::agent_detect::parse_command_line;
 use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalState};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{
@@ -750,7 +752,7 @@ impl Shell {
                 agent_icon: self
                     .agents
                     .get(&record.request.agent_session_id)
-                    .map_or(IconName::Bot, |a| agent_icon(a.kind)),
+                    .map_or(IconName::Bot, |a| agent_icon(&a.id)),
                 location,
             };
             let card = cx.new(|cx| ApprovalCard::new(record, meta, approvals, runtime, window, cx));
@@ -855,7 +857,7 @@ impl Shell {
             .unwrap_or_default();
         let named: Vec<(&str, &str)> = sessions
             .iter()
-            .filter_map(|s| Some((s.as_str(), self.agents.get(s)?.agent_name)))
+            .filter_map(|s| Some((s.as_str(), self.agents.get(s)?.agent_name.as_str())))
             .collect();
         let names: Vec<&str> = named.iter().map(|(_, name)| *name).collect();
         let name = named
@@ -1391,13 +1393,8 @@ impl Shell {
                 self.state.worktree_mut(&key).focus_group(group);
                 self.sync_inspector_flags(cx);
             }
-            self.plus_menu.detected = self
-                .services
-                .agents
-                .all()
-                .filter(|p| p.kind() != AgentKind::Custom)
-                .map(|p| (p.kind(), p.detect_binary().is_some()))
-                .collect();
+            let cache = AgentBinaryCache::from_process_env(&self.ui_prefs.ai_agents);
+            self.plus_menu.detected = cache.plus_agent_items(&self.ui_prefs.ai_agents);
             self.plus_menu
                 .search
                 .update(cx, |search, cx| search.set_value("", window, cx));
@@ -1441,8 +1438,9 @@ impl Shell {
             PlusAction::OpenErDiagram => self.open_er_diagram_in_active(window, cx),
             PlusAction::OpenCompareSync => self.open_compare_sync_in_active(window, cx),
             PlusAction::OpenServerDashboard => self.open_server_dashboard_in_active(window, cx),
-            PlusAction::LaunchAgent { kind } => self.launch_agent(kind, window, cx),
-            PlusAction::CustomCommand => self.launch_agent(AgentKind::Custom, window, cx),
+            PlusAction::LaunchAgent { id } => self.launch_agent(id, window, cx),
+            PlusAction::ConfigureAiAgents => self.open_settings_dialog(window, cx),
+            PlusAction::CustomCommand => self.launch_agent(AgentId::AdHocCustom, window, cx),
         }
         cx.notify();
     }
@@ -1646,7 +1644,7 @@ impl Shell {
     /// Issues a scoped token and builds the launch spec on the tokio runtime, then spawns the
     /// PTY and opens the agent tab in the worktree and group that were active when the user
     /// asked.
-    fn launch_agent(&mut self, kind: AgentKind, window: &mut Window, cx: &mut Context<Self>) {
+    fn launch_agent(&mut self, id: AgentId, window: &mut Window, cx: &mut Context<Self>) {
         self.plus_menu.open = false;
         self.agent_error = None;
         cx.notify();
@@ -1665,15 +1663,34 @@ impl Shell {
             }
         };
         let mut request = AgentLaunchRequest::new(
-            kind,
+            id.clone(),
             conn,
             key.database.clone(),
             self.services.data_dir.clone(),
             self.services.cli_bin_dir.clone(),
         );
-        if kind == AgentKind::Custom {
-            let text = self.plus_menu.custom.read(cx).value().to_string();
-            request.custom_command = Some(text.split_whitespace().map(String::from).collect());
+        match &id {
+            AgentId::BuiltIn(b) => {
+                request.builtin_override = Some(self.ui_prefs.ai_agents.builtin_override(*b));
+            }
+            AgentId::CustomProfile(profile_id) => {
+                request.custom_profile = self
+                    .ui_prefs
+                    .ai_agents
+                    .custom_profile(profile_id)
+                    .cloned();
+            }
+            AgentId::AdHocCustom => {
+                let text = self.plus_menu.custom.read(cx).value().to_string();
+                match parse_command_line(&text) {
+                    Ok(argv) => request.custom_command = Some(argv),
+                    Err(err) => {
+                        self.agent_error = Some(format!("Invalid custom command: {err}"));
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
         }
         let registry = self.services.agents.clone();
         let job = self.services.runtime.spawn(async move {
@@ -1697,28 +1714,28 @@ impl Shell {
         key: WorktreeKey,
         target: Option<GroupId>,
         request: AgentLaunchRequest,
-        launched: manta_core::Result<(AgentLaunchSpec, String)>,
+        launched: manta_core::Result<LaunchedAgent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let agent_name = self
-            .services
-            .agents
-            .get(request.kind)
-            .map_or("Agent", |p| p.display_name());
-        let (spec, token) = match launched {
+        let fallback_name = request.display_name();
+        let launched = match launched {
             Ok(launched) => launched,
             Err(err) => {
-                self.agent_error = Some(format!("Could not launch {agent_name}: {err}"));
+                self.agent_error = Some(format!("Could not launch {fallback_name}: {err}"));
                 cx.notify();
                 return;
             }
         };
-        let session = match PtySession::spawn(&spec, INITIAL_GRID.0, INITIAL_GRID.1) {
+        let session = match PtySession::spawn(&launched.spec, INITIAL_GRID.0, INITIAL_GRID.1) {
             Ok(session) => session,
             Err(err) => {
-                self.revoke(token);
-                self.agent_error = Some(format!("Could not start {agent_name}: {err}"));
+                self.revoke(launched.token);
+                SessionBundle::cleanup_dir(&launched.session_dir);
+                self.agent_error = Some(format!(
+                    "Could not start {}: {err}",
+                    launched.display_name
+                ));
                 cx.notify();
                 return;
             }
@@ -1750,7 +1767,7 @@ impl Shell {
             engine: conn.engine,
             connection_name: conn.name.clone(),
             database: request.database.clone(),
-            cwd: spec.cwd.clone(),
+            cwd: launched.spec.cwd.clone(),
             in_repo: request.uses_repo(),
             access_mode: conn.access_mode,
             env_tag: conn.env_tag,
@@ -1761,9 +1778,10 @@ impl Shell {
             AgentTab {
                 worktree: key,
                 tab,
-                kind: request.kind,
-                agent_name,
-                token,
+                id: request.id,
+                agent_name: launched.display_name,
+                token: launched.token,
+                session_dir: launched.session_dir,
                 terminal,
                 status,
                 exit: None,
@@ -1790,7 +1808,9 @@ impl Shell {
         }
         agent.exit = exit;
         let token = agent.token.clone();
+        let session_dir = agent.session_dir.clone();
         self.revoke(token);
+        SessionBundle::cleanup_dir(&session_dir);
         cx.notify();
     }
 
@@ -2971,6 +2991,7 @@ impl Shell {
             && let Some(agent) = self.agents.remove(&session_id)
         {
             self.revoke(agent.token.clone());
+            SessionBundle::cleanup_dir(&agent.session_dir);
             drop(agent); // Kills the PTY, after the revoke was queued.
         }
         self.sync_inspector_flags(cx);
@@ -3270,7 +3291,7 @@ impl Shell {
                 None => return,
             },
         };
-        let action = entries[index].action;
+        let action = entries[index].action.clone();
         if action == PlusAction::CustomCommand
             && self.plus_menu.custom.read(cx).value().trim().is_empty()
         {
@@ -3398,7 +3419,8 @@ impl Shell {
             AppAction::NewQuery => self.open_query(cx),
             AppAction::NewTable => self.open_new_table_in_active(window, cx),
             AppAction::NewConnection => self.open_form(window, cx),
-            AppAction::LaunchAgent(kind) => self.launch_agent(kind, window, cx),
+            AppAction::LaunchAgent(id) => self.launch_agent(id, window, cx),
+            AppAction::OpenAiAgentSettings => self.open_settings_dialog(window, cx),
             AppAction::OpenApprovals => self.toggle_approvals(cx),
             AppAction::Reconnect => {
                 if let Some(id) = self.state.selected_connection().map(str::to_string) {
@@ -3551,19 +3573,24 @@ impl Shell {
             AppAction::DetectProjectConnections,
         ));
         if active.is_some() {
-            for provider in self
-                .services
-                .agents
-                .all()
-                .filter(|p| p.kind() != AgentKind::Custom && p.detect_binary().is_some())
+            let cache = AgentBinaryCache::from_process_env(&self.ui_prefs.ai_agents);
+            for item in cache
+                .plus_agent_items(&self.ui_prefs.ai_agents)
+                .into_iter()
+                .filter(|item| item.installed)
             {
                 items.push(action(
-                    &format!("Launch {}", provider.display_name()),
+                    &format!("Launch {}", item.label),
                     active_location.clone(),
-                    AppAction::LaunchAgent(provider.kind()),
+                    AppAction::LaunchAgent(item.id),
                 ));
             }
         }
+        items.push(action(
+            "Configure AI Agents…",
+            None,
+            AppAction::OpenAiAgentSettings,
+        ));
         items.push(action("Open Approvals", None, AppAction::OpenApprovals));
         #[cfg(unix)]
         items.push(action("MCP Server…", None, AppAction::OpenMcpServer));

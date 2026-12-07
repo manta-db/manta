@@ -8,7 +8,7 @@
 
 use gpui_kit::AssetSource;
 use gpui_kit::assets::IconName;
-use manta_core::agent::AgentKind;
+use manta_core::agent::{AgentId, BuiltInAgent};
 use manta_core::connection::EngineKind;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -69,10 +69,13 @@ pub fn resolve_engine_icon(e: EngineKind, assets: &dyn AssetSource) -> BrandIcon
     }
 }
 
-pub fn agent_icon(k: AgentKind) -> IconName {
-    match k {
-        AgentKind::ClaudeCode => IconName::Bot,
-        AgentKind::Codex => IconName::SquareTerminal,
-        AgentKind::Custom => IconName::Terminal,
+pub fn agent_icon(id: &AgentId) -> IconName {
+    match id {
+        AgentId::BuiltIn(BuiltInAgent::ClaudeCode) => IconName::Bot,
+        AgentId::BuiltIn(BuiltInAgent::Codex) => IconName::SquareTerminal,
+        AgentId::BuiltIn(BuiltInAgent::GeminiCli) => IconName::Sparkles,
+        AgentId::BuiltIn(BuiltInAgent::Antigravity) => IconName::Rocket,
+        AgentId::BuiltIn(_) => IconName::Bot,
+        AgentId::CustomProfile(_) | AgentId::AdHocCustom => IconName::Terminal,
     }
 }

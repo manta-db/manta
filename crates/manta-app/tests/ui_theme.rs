@@ -9,7 +9,7 @@ use manta_app::ui::brand::{
 use manta_app::ui::prefs::ThemePref;
 use manta_app::ui::theme_runtime::{component_colors, resolve_palette};
 use manta_app::ui::tokens::{DARK, LIGHT, contrast};
-use manta_core::agent::AgentKind;
+use manta_core::agent::{AgentId, BuiltInAgent};
 use manta_core::connection::EngineKind;
 
 const ENGINES: [EngineKind; 9] = [
@@ -99,9 +99,16 @@ fn brand_icon_table() {
         assert!(matches!(engine_icon(e), BrandIcon::Letters { .. }), "{e:?}");
     }
     // Agents: neutral Lucide icons only, never a logo.
-    for k in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Custom] {
-        let path = agent_icon(k).path();
-        assert!(path.starts_with("icons/"), "{k:?}: {path}");
+    for id in BuiltInAgent::ALL
+        .into_iter()
+        .map(AgentId::BuiltIn)
+        .chain([
+            AgentId::CustomProfile("p1".into()),
+            AgentId::AdHocCustom,
+        ])
+    {
+        let path = agent_icon(&id).path();
+        assert!(path.starts_with("icons/"), "{id:?}: {path}");
     }
     // Every logo the table names is embedded.
     for e in ENGINES {

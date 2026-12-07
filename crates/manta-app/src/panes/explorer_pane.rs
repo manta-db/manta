@@ -34,7 +34,7 @@ use manta_app::ui::components::{
 use manta_app::ui::shortcuts::SHORTCUTS_SHORTCUT_LABEL;
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_app::ui::tokens::{Palette, STATUS_FOOTER_HEIGHT, SUB_STRIP_HEIGHT};
-use manta_core::agent::AgentKind;
+use manta_core::agent::{AgentId, BuiltInAgent};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::RoutineInfo;
 use manta_drivers::sql_util::quote_qualified;
@@ -1946,13 +1946,15 @@ fn live_agents(
                         this.focus_agent(&target, window, cx);
                     }))
                     .child(
-                        Icon::new(agent_icon(agent.kind))
+                        Icon::new(agent_icon(&agent.id))
                             .size(px(13.))
-                            .text_color(rgb(if agent.kind == AgentKind::ClaudeCode {
-                                p.accent
-                            } else {
-                                p.muted
-                            })),
+                            .text_color(rgb(
+                                if agent.id == AgentId::BuiltIn(BuiltInAgent::ClaudeCode) {
+                                    p.accent
+                                } else {
+                                    p.muted
+                                },
+                            )),
                     )
                     .child(div().flex_1().min_w_0().truncate().child(name))
                     .child(

@@ -15,7 +15,7 @@ use manta_app::ui::chrome::sub_strip_frame;
 use manta_app::ui::components::{access_pill, engine_badge, env_dot};
 use manta_app::ui::theme_runtime::{mono_font, palette, terminal_font};
 use manta_app::ui::tokens::{LIGHT, Palette};
-use manta_core::agent::AgentKind;
+use manta_core::agent::AgentId;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
 use manta_drivers::ssh::ActiveTunnel;
 use manta_terminal::colors::{TERMINAL_DARK, TERMINAL_LIGHT};
@@ -41,10 +41,12 @@ pub struct AgentStatus {
 pub struct AgentTab {
     pub worktree: WorktreeKey,
     pub tab: TabId,
-    pub kind: AgentKind,
-    pub agent_name: &'static str,
+    pub id: AgentId,
+    pub agent_name: String,
     /// Bridge session token; revoked when the tab closes or the agent exits. Never logged.
     pub token: String,
+    /// Private per-session bundle directory (`<data_dir>/sessions/<id>`), cleaned up on exit/close.
+    pub session_dir: PathBuf,
     pub terminal: Entity<TerminalView>,
     pub status: AgentStatus,
     /// `Some` once the agent process exited (see [`TerminalView::exit_status`]).

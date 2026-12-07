@@ -16,7 +16,7 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     out
 }
 
-fn ctx(repo: Option<PathBuf>, data_dir: PathBuf) -> AgentLaunchContext {
+fn ctx(repo: Option<PathBuf>, data_dir: PathBuf, cli_bin_dir: PathBuf) -> AgentLaunchContext {
     AgentLaunchContext {
         worktree: WorktreeKey::new("conn-1", "appdb"),
         engine: EngineKind::Postgres,
@@ -26,98 +26,124 @@ fn ctx(repo: Option<PathBuf>, data_dir: PathBuf) -> AgentLaunchContext {
         agent_session_id: "sess-1".into(),
         project_repo_path: repo,
         data_dir,
-        cli_bin_dir: PathBuf::from("/opt/manta/bin"),
+        cli_bin_dir,
         custom_command: None,
+        binary_override: None,
+        extra_args: None,
+        search_env: None,
     }
 }
 
+fn make_fake_cli(dir: &Path) {
+    let cli = dir.join(format!("manta{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&cli, b"#!/bin/sh\n").unwrap();
+}
+
 #[test]
-fn repo_bound_launch_never_touches_repo() {
+fn all_ten_builtin_providers_build_launch_without_touching_repo() {
     let repo = tempfile::tempdir().unwrap();
     std::fs::write(repo.path().join("CLAUDE.md"), b"# claude\n").unwrap();
     std::fs::write(repo.path().join("AGENTS.md"), b"# agents\n").unwrap();
     let data = tempfile::tempdir().unwrap();
-    let c = ctx(Some(repo.path().to_path_buf()), data.path().to_path_buf());
+    let cli_dir = tempfile::tempdir().unwrap();
+    make_fake_cli(cli_dir.path());
 
     let before = snapshot(repo.path());
-    let claude = ClaudeCodeProvider.build_launch(&c).unwrap();
-    let codex = CodexProvider.build_launch(&c).unwrap();
-    assert_eq!(before, snapshot(repo.path()));
-
-    for spec in [&claude, &codex] {
-        assert_eq!(spec.cwd, repo.path());
-        let mut keys: Vec<&str> = spec.env.iter().map(|(k, _)| k.as_str()).collect();
-        keys.sort();
-        assert_eq!(
-            keys,
-            [
-                "MANTA_CONNECTION",
-                "MANTA_DATABASE",
-                "MANTA_ENGINE",
-                "MANTA_MODE",
-                "MANTA_SOCKET",
-                "MANTA_TOKEN",
-                "PATH"
-            ]
-        );
-        let path = &spec.env.iter().find(|(k, _)| k == "PATH").unwrap().1;
-        assert_eq!(
-            std::env::split_paths(path).next(),
-            Some(PathBuf::from("/opt/manta/bin")),
-            "{path}"
-        );
-        assert!(spec.env.iter().all(|(_, v)| !v.contains(PASSWORD)));
-    }
-
-    assert_eq!(claude.program, "claude");
-    let i = claude
-        .args
-        .iter()
-        .position(|a| a == "--append-system-prompt")
-        .unwrap();
-    assert_eq!(claude.args[i + 1], MANTA_SKILL_MD);
-
-    assert_eq!(codex.program, "codex");
-    let i = codex.args.iter().position(|a| a == "-c").unwrap();
-    let arg = &codex.args[i + 1];
-    assert!(arg.starts_with("developer_instructions=\""));
-    assert!(arg.contains("manta wait"));
-    assert!(!arg.contains('\n'), "newlines must be escaped");
-}
-
-#[test]
-fn unbound_launch_uses_stable_scratch_dir() {
-    let data = tempfile::tempdir().unwrap();
-    let c = ctx(None, data.path().to_path_buf());
-    let expected = data.path().join("workspaces").join("conn-1").join("appdb");
-    assert!(!expected.exists());
-    let a = ClaudeCodeProvider.build_launch(&c).unwrap();
-    assert_eq!(a.cwd, expected);
-    assert!(expected.is_dir());
-    let b = CodexProvider.build_launch(&c).unwrap();
-    assert_eq!(b.cwd, expected);
-}
-
-#[test]
-fn custom_provider_requires_command() {
-    let data = tempfile::tempdir().unwrap();
-    let mut c = ctx(None, data.path().to_path_buf());
-    assert!(CustomCliProvider.build_launch(&c).is_err());
-    c.custom_command = Some(vec![]);
-    assert!(CustomCliProvider.build_launch(&c).is_err());
-    c.custom_command = Some(vec!["my-agent".into(), "--flag".into()]);
-    let spec = CustomCliProvider.build_launch(&c).unwrap();
-    assert_eq!(spec.program, "my-agent");
-    assert_eq!(spec.args, ["--flag"]);
-}
-
-#[test]
-fn registry_looks_up_by_kind() {
     let reg = AgentRegistry::new();
-    for kind in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Custom] {
-        assert_eq!(reg.get(kind).unwrap().kind(), kind);
+    assert_eq!(BuiltInAgent::ALL.len(), 10);
+
+    for agent in BuiltInAgent::ALL {
+        let mut c = ctx(
+            Some(repo.path().to_path_buf()),
+            data.path().to_path_buf(),
+            cli_dir.path().to_path_buf(),
+        );
+        c.agent_session_id = format!("sess-{}", agent.slug());
+        let (spec, bundle) = reg.build_builtin_launch(agent, &c).unwrap();
+        assert_eq!(spec.cwd, repo.path());
+        assert!(bundle.skill_file.is_file(), "{agent:?}");
+        assert!(bundle.dir.join("AGENTS.md").is_file(), "{agent:?}");
+        assert!(bundle.dir.join("CLAUDE.md").is_file(), "{agent:?}");
+        assert!(bundle.mcp_config.as_ref().is_some_and(|p| p.is_file()), "{agent:?}");
+        assert!(spec.env.iter().any(|(k, _)| k == "MANTA_SKILL_FILE"));
+        assert!(spec.env.iter().any(|(k, _)| k == "MANTA_MCP_CONFIG"));
+        assert!(spec.env.iter().all(|(_, v)| !v.contains(PASSWORD)));
+
+        match agent {
+            BuiltInAgent::ClaudeCode => {
+                assert!(spec.args.iter().any(|a| a == "--append-system-prompt-file"));
+                assert!(spec.args.iter().any(|a| a == "--mcp-config"));
+            }
+            BuiltInAgent::Codex => {
+                assert!(spec.args.iter().any(|a| a.starts_with("developer_instructions=")));
+                assert!(spec.args.iter().any(|a| a.starts_with("mcp_servers.manta.command=")));
+            }
+            BuiltInAgent::GeminiCli => {
+                assert!(spec.env.iter().any(|(k, _)| k == "GEMINI_SYSTEM_MD"));
+            }
+            BuiltInAgent::OpenCode => {
+                assert!(spec.env.iter().any(|(k, _)| k == "OPENCODE_CONFIG_CONTENT"));
+            }
+            BuiltInAgent::Antigravity => {
+                assert!(spec.args.iter().any(|a| a == "--add-dir"));
+            }
+            BuiltInAgent::Aider => {
+                assert!(spec.args.iter().any(|a| a == "--read"));
+            }
+            BuiltInAgent::Pi => {
+                assert!(spec.args.iter().any(|a| a == "--append-system-prompt"));
+            }
+            BuiltInAgent::CursorAgent | BuiltInAgent::Goose | BuiltInAgent::Devin => {}
+        }
     }
-    assert_eq!(reg.all().count(), 3);
+
+    assert_eq!(before, snapshot(repo.path()));
+}
+
+#[test]
+fn custom_profile_expands_placeholders_with_spaces_in_paths() {
+    let base = tempfile::tempdir().unwrap();
+    let data = base.path().join("My Data Dir");
+    let cli_dir = base.path().join("My Cli Dir");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&cli_dir).unwrap();
+    make_fake_cli(&cli_dir);
+
+    let mut c = ctx(None, data.clone(), cli_dir);
+    c.engine = EngineKind::MongoDb;
+    c.worktree = WorktreeKey::new("c1", "shop_db");
+
+    let profile = CustomAgentProfile {
+        id: "p1".into(),
+        name: "My Agent".into(),
+        command: r#""my-agent" --prompt "{{skill_file}}" --mcp "{{mcp_config}}" --db "{{database}}" --engine "{{engine}}""#.into(),
+        enabled: true,
+    };
+    let (spec, bundle) = build_custom_profile_launch(&profile, &c).unwrap();
+    assert_eq!(spec.program, "my-agent");
+    assert_eq!(spec.args[0], "--prompt");
+    assert_eq!(spec.args[1], bundle.skill_file.to_string_lossy());
+    assert_eq!(spec.args[2], "--mcp");
+    assert_eq!(
+        spec.args[3],
+        bundle.mcp_config.as_ref().unwrap().to_string_lossy()
+    );
+    assert_eq!(spec.args[4], "--db");
+    assert_eq!(spec.args[5], "shop_db");
+    assert_eq!(spec.args[6], "--engine");
+    assert_eq!(spec.args[7], "MongoDb");
+}
+
+#[test]
+fn sweep_stale_removes_leftover_session_dirs() {
+    let data = tempfile::tempdir().unwrap();
+    let stale = data.path().join("sessions").join("old-sess-1");
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::write(stale.join("MANTA_SKILL.md"), b"stale").unwrap();
+    assert!(stale.exists());
+
+    SessionBundle::sweep_stale(data.path());
+    assert!(!stale.exists());
 }
 
 #[test]

@@ -39,6 +39,36 @@ fn prefs_fallbacks() {
     assert_eq!(UiPrefs::load(&p), want);
 }
 
+#[test]
+fn ai_agent_prefs_round_trip_and_default_on_legacy_json() {
+    use manta_core::agent::{AgentId, BuiltInAgent, BuiltInAgentOverride, CustomAgentProfile};
+    let d = tempfile::tempdir().unwrap();
+    // Legacy ui.json without `ai_agents` loads cleanly with defaults.
+    let legacy = write(&d, r#"{"theme":"dark"}"#);
+    let loaded = UiPrefs::load(&legacy);
+    assert_eq!(loaded.ai_agents, Default::default());
+
+    let mut prefs = UiPrefs::default();
+    prefs.ai_agents.default_agent = Some(AgentId::BuiltIn(BuiltInAgent::GeminiCli));
+    prefs.ai_agents.builtin_overrides.insert(
+        BuiltInAgent::Codex,
+        BuiltInAgentOverride {
+            enabled: false,
+            binary_path: Some("/usr/local/bin/codex".into()),
+            extra_args: "--model o3".into(),
+        },
+    );
+    prefs.ai_agents.custom_profiles.push(CustomAgentProfile {
+        id: "prof-1".into(),
+        name: "My Wrapper".into(),
+        command: "my-cli --skill \"{{skill_file}}\"".into(),
+        enabled: true,
+    });
+    let p = d.path().join("ai.json");
+    prefs.save(&p).unwrap();
+    assert_eq!(UiPrefs::load(&p), prefs);
+}
+
 #[cfg(unix)]
 #[test]
 fn save_into_readonly_dir_errors() {

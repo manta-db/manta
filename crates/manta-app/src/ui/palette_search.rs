@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use manta_core::agent::AgentKind;
+use manta_core::agent::AgentId;
 use manta_core::connection::WorktreeKey;
 use manta_core::driver::RoutineInfo;
 
@@ -27,12 +27,14 @@ pub enum PaletteKind {
 }
 
 /// An app command reachable from the palette (some also from a shortcut).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppAction {
     NewQuery,
     NewTable,
     NewConnection,
-    LaunchAgent(AgentKind),
+    LaunchAgent(AgentId),
+    /// Opens Settings directly on the AI Agents tab.
+    OpenAiAgentSettings,
     OpenApprovals,
     Reconnect,
     Refresh,
@@ -87,7 +89,7 @@ pub enum AppAction {
 
 impl AppAction {
     /// Shortcut label shown on the action's row.
-    pub fn shortcut(self) -> Option<&'static str> {
+    pub fn shortcut(&self) -> Option<&'static str> {
         match self {
             Self::NewQuery => Some("Ctrl+N"),
             Self::OpenApprovals => Some("Ctrl+Shift+A"),
