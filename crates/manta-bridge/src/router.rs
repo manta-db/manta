@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use manta_core::approval::{ApprovalDecision, ApprovalPreview, ApprovalRequest, ApprovalState};
-use manta_core::connection::{AccessMode, EngineKind, WorktreeKey};
+use manta_core::connection::{AccessMode, WorktreeKey};
 use manta_core::driver::{RoutineDetail, SchemaResponse, SchemaSummary, routine_matches};
 use manta_core::ipc::{
     BridgeCapabilities, BridgeMethod, BridgeRequest, BridgeResponse, MutateOutcome, StatusPayload,
@@ -172,7 +172,7 @@ fn resolve_target_scope(
                         .clone()
                         .filter(|d| !d.trim().is_empty())
                 })
-                .or_else(|| (conn.engine == EngineKind::Sqlite).then(|| "main".to_string()))
+                .or_else(|| conn.engine.implicit_default_database().map(str::to_string))
                 .ok_or_else(|| {
                     MantaError::Unsupported(format!(
                         "database is required for connection {:?}",

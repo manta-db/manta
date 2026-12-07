@@ -1519,3 +1519,106 @@ async fn schema_real_error_not_hidden_by_routine_match() {
     assert_eq!(code(&r), "driver");
     assert!(r.error.unwrap().message.contains("connection reset"));
 }
+
+#[tokio::test]
+async fn mongo_and_redis_queries_and_implicit_default_db_route_through_bridge() {
+    let h = harness().await;
+    let tok = generate_token();
+    h.handle.set_mcp_config(true, Some(tok.clone()), Default::default());
+    h.handle.set_workspace_connections(vec![
+        manta_core::ipc::WorkspaceConnectionInfo {
+            id: "rd1".into(),
+            name: "Local Redis".into(),
+            engine: EngineKind::Redis,
+            env_tag: EnvTag::Local,
+            access_mode: AccessMode::ApprovalRequired,
+            default_database: None,
+            agent_query_timeout_secs: 30,
+        },
+        manta_core::ipc::WorkspaceConnectionInfo {
+            id: "mg1".into(),
+            name: "Local Mongo".into(),
+            engine: EngineKind::MongoDb,
+            env_tag: EnvTag::Local,
+            access_mode: AccessMode::ApprovalRequired,
+            default_database: None,
+            agent_query_timeout_secs: 30,
+        },
+    ]);
+
+    // Redis read without explicit database falls back to `db0` and executes.
+    let r = call(
+        &h,
+        &tok,
+        BridgeMethod::Query {
+            query: "GET user:1".into(),
+            limit: None,
+            open_tab: false,
+            connection: Some("rd1".into()),
+            database: None,
+        },
+    )
+    .await;
+    assert!(r.ok, "expected Redis GET to succeed: {r:?}");
+
+    // Redis write on Query is rejected.
+    let r = call(
+        &h,
+        &tok,
+        BridgeMethod::Query {
+            query: "SET user:1 x".into(),
+            limit: None,
+            open_tab: false,
+            connection: Some("rd1".into()),
+            database: None,
+        },
+    )
+    .await;
+    assert_eq!(code(&r), "query_rejected");
+
+    // Redis write with GET preview routes into Approvals.
+    let r = call(
+        &h,
+        &tok,
+        BridgeMethod::Mutate {
+            statement: "SET user:1 x".into(),
+            reason: "update cache".into(),
+            preview: Some("GET user:1".into()),
+            wait_secs: Some(1),
+            connection: Some("rd1".into()),
+            database: None,
+        },
+    )
+    .await;
+    assert!(r.ok, "expected Redis mutate to submit approval: {r:?}");
+    assert!(matches!(outcome(&r).state, ApprovalState::Pending));
+
+    // MongoDB read without explicit database falls back to `test` and succeeds; deleteOne rejected on Query.
+    let r = call(
+        &h,
+        &tok,
+        BridgeMethod::Query {
+            query: r#"db.users.find({"active": true})"#.into(),
+            limit: None,
+            open_tab: false,
+            connection: Some("mg1".into()),
+            database: None,
+        },
+    )
+    .await;
+    assert!(r.ok, "expected Mongo find to succeed: {r:?}");
+
+    let r = call(
+        &h,
+        &tok,
+        BridgeMethod::Query {
+            query: r#"db.users.deleteOne({"_id": "1"})"#.into(),
+            limit: None,
+            open_tab: false,
+            connection: Some("mg1".into()),
+            database: None,
+        },
+    )
+    .await;
+    assert_eq!(code(&r), "query_rejected");
+}

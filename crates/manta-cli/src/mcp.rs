@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use manta_core::approval::ApprovalState;
-use manta_core::connection::EngineKind;
 use manta_core::ipc::{BridgeCapabilities, BridgeMethod, MutateOutcome};
 use serde_json::{Map, Value, json};
 
@@ -684,7 +683,7 @@ fn handle_resources_list(id: Value, cfg: &McpConfig, client_name: Option<&str>) 
                 let db = conn
                     .default_database
                     .filter(|d| !d.trim().is_empty())
-                    .or_else(|| (conn.engine == EngineKind::Sqlite).then(|| "main".to_string()));
+                    .or_else(|| conn.engine.implicit_default_database().map(str::to_string));
                 if let Some(db) = db {
                     let uri = format!(
                         "manta://connection/{}/{}/schema",
@@ -859,13 +858,13 @@ fn workspace_tools(ann: bool) -> Vec<Value> {
         ),
         tool_def(
             "query",
-            "Run a read-only SQL query against a database (strictly enforced by Manta's read-only layer). Writes and session switches are rejected.",
+            "Run a read-only query against a database (strictly enforced by Manta's read-only layer). Accepts SQL for tabular engines, MongoDB MQL (`db.<collection>.find/aggregate/countDocuments/distinct`) for MongoDB, and read-only Redis CLI commands (`GET`, `SCAN`, `HGETALL`, etc.) for Redis. Writes and session switches are rejected.",
             json!({
                 "type": "object",
                 "properties": {
                     "connection": { "type": "string", "description": "Connection id or unique name" },
-                    "database": { "type": "string", "description": "Database name (optional if default_database is set)" },
-                    "sql": { "type": "string", "description": "Read-only SQL query (SELECT, WITH, EXPLAIN, SHOW)" },
+                    "database": { "type": "string", "description": "Database name (optional if default_database or engine default applies)" },
+                    "sql": { "type": "string", "description": "Read-only query: SQL (SELECT/WITH/EXPLAIN/SHOW/SUMMARIZE), MongoDB MQL (`db.<collection>.<op>(...)`), or Redis CLI read command" },
                     "limit": { "type": "integer", "minimum": 1, "description": "Max rows to return (default 1000)" },
                     "open_tab": { "type": "boolean", "description": "Also open the result in a tab inside that database's worktree in Manta" }
                 },
@@ -878,15 +877,15 @@ fn workspace_tools(ann: bool) -> Vec<Value> {
         ),
         tool_def(
             "mutate",
-            "Submit a write/DDL SQL statement through Manta's access policy and live Approvals drawer. Blocked on ReadOnly connections; requires human approval on ApprovalRequired connections; returns status='pending' with approval_id if waiting exceeds wait_secs.",
+            "Submit a write/DDL statement through Manta's access policy and live Approvals drawer. Accepts SQL, MongoDB MQL writes (`db.<collection>.insertOne/updateOne/deleteOne/...`), or Redis write commands (`SET`, `HSET`, `DEL`, ...). Blocked on ReadOnly connections; requires human approval on ApprovalRequired connections; returns status='pending' with approval_id if waiting exceeds wait_secs.",
             json!({
                 "type": "object",
                 "properties": {
                     "connection": { "type": "string", "description": "Connection id or unique name" },
-                    "database": { "type": "string", "description": "Database name (optional if default_database is set)" },
-                    "statement": { "type": "string", "description": "SQL write or DDL statement" },
+                    "database": { "type": "string", "description": "Database name (optional if default_database or engine default applies)" },
+                    "statement": { "type": "string", "description": "Write/DDL statement: SQL, MongoDB MQL write, or Redis CLI write command" },
                     "reason": { "type": "string", "description": "Short explanation shown to the human reviewer in Manta's Approvals drawer" },
-                    "preview": { "type": "string", "description": "Optional read-only SELECT preview query shown alongside the approval card" },
+                    "preview": { "type": "string", "description": "Optional read-only preview query (SQL SELECT, MongoDB find, or Redis GET/TTL) shown alongside the approval card" },
                     "wait_secs": { "type": "integer", "minimum": 1, "maximum": 60, "description": "Seconds to wait for approval before returning pending (default 30)" }
                 },
                 "required": ["connection", "statement", "reason"],
@@ -958,11 +957,11 @@ fn worktree_tools(ann: bool) -> Vec<Value> {
         ),
         tool_def(
             "query",
-            "Run a read-only SQL query against the active database.",
+            "Run a read-only query against the active database (SQL for tabular engines, MongoDB MQL `db.<collection>.<op>(...)` for MongoDB, or Redis CLI read commands for Redis).",
             json!({
                 "type": "object",
                 "properties": {
-                    "sql": { "type": "string", "description": "Read-only SQL query" },
+                    "sql": { "type": "string", "description": "Read-only SQL, MongoDB MQL, or Redis CLI query" },
                     "limit": { "type": "integer", "minimum": 1, "description": "Max rows to return (default 1000)" },
                     "open_tab": { "type": "boolean", "description": "Also open the result in a tab in Manta" }
                 },
@@ -975,13 +974,13 @@ fn worktree_tools(ann: bool) -> Vec<Value> {
         ),
         tool_def(
             "mutate",
-            "Submit a write/DDL statement through Manta's access policy and Approvals drawer.",
+            "Submit a write/DDL statement (SQL, MongoDB MQL, or Redis CLI command) through Manta's access policy and Approvals drawer.",
             json!({
                 "type": "object",
                 "properties": {
-                    "statement": { "type": "string", "description": "SQL write or DDL statement" },
+                    "statement": { "type": "string", "description": "Write/DDL statement (SQL, MongoDB MQL, or Redis CLI command)" },
                     "reason": { "type": "string", "description": "Reason shown to the human reviewer" },
-                    "preview": { "type": "string", "description": "Optional read-only preview SELECT query" },
+                    "preview": { "type": "string", "description": "Optional read-only preview query (SQL SELECT, MongoDB find, or Redis GET/TTL)" },
                     "wait_secs": { "type": "integer", "minimum": 1, "maximum": 60, "description": "Seconds to wait for approval (default 30)" }
                 },
                 "required": ["statement", "reason"],

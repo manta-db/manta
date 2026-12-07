@@ -454,3 +454,67 @@ async fn mcp_mutate_approval_wait_and_concurrent_ping_plus_worktree_mode() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_exposes_implicit_default_db_for_clickhouse_and_multi_engine_tool_docs() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("manta.sock");
+    let approvals = ApprovalManager::new(Duration::from_secs(60));
+    let (handle, _events) = BridgeServer::start(
+        BridgeConfig::new(sock.clone()),
+        Arc::new(MockProvider),
+        approvals,
+    )
+    .await
+    .unwrap();
+    let tok = generate_token();
+    handle.set_mcp_config(true, Some(tok.clone()), Default::default());
+    handle.set_workspace_connections(vec![WorkspaceConnectionInfo {
+        id: "ch1".into(),
+        name: "Analytics CH".into(),
+        engine: EngineKind::ClickHouse,
+        env_tag: EnvTag::Local,
+        access_mode: AccessMode::ReadOnly,
+        default_database: None,
+        agent_query_timeout_secs: 30,
+    }]);
+
+    let cfg = McpConfig {
+        socket: sock.to_string_lossy().into_owned(),
+        token: tok,
+        default_wait_secs: 5,
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        run_lines(
+            cfg,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"resources/list"}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
+            ],
+        )
+    })
+    .await
+    .unwrap();
+
+    let resources = by_id(&res, &json!(2))["result"]["resources"]
+        .as_array()
+        .unwrap();
+    assert!(
+        resources
+            .iter()
+            .any(|r| r["uri"] == "manta://connection/ch1/default/schema"),
+        "expected implicit ClickHouse default DB resource: {resources:?}"
+    );
+
+    let tools = by_id(&res, &json!(3))["result"]["tools"]
+        .as_array()
+        .unwrap();
+    let query_tool = tools.iter().find(|t| t["name"] == "query").unwrap();
+    let desc = query_tool["description"].as_str().unwrap();
+    assert!(desc.contains("SQL"), "{desc}");
+    assert!(desc.contains("db.<collection>"), "{desc}");
+    assert!(desc.contains("Redis"), "{desc}");
+
+    handle.shutdown().await;
+}
