@@ -365,6 +365,43 @@ impl Default for XlsxWriter {
     }
 }
 
+/// Apache Parquet exporter powered by embedded DuckDB (`COPY ... (FORMAT PARQUET)`).
+pub struct ParquetWriter {
+    columns: Vec<ColumnInfo>,
+    rows: Vec<Vec<Value>>,
+}
+
+impl ParquetWriter {
+    pub fn new() -> Self {
+        Self {
+            columns: Vec::new(),
+            rows: Vec::new(),
+        }
+    }
+
+    pub fn begin(&mut self, _w: &mut dyn Write, columns: &[ColumnInfo]) -> io::Result<()> {
+        self.columns = columns.to_vec();
+        self.rows.clear();
+        Ok(())
+    }
+
+    pub fn rows(&mut self, _w: &mut dyn Write, rows: &[Vec<Value>]) -> io::Result<()> {
+        self.rows.extend_from_slice(rows);
+        Ok(())
+    }
+
+    pub fn finish(&mut self, w: &mut dyn Write) -> io::Result<()> {
+        let bytes = manta_drivers::duckdb::write_parquet_bytes(&self.columns, &self.rows)?;
+        w.write_all(&bytes)
+    }
+}
+
+impl Default for ParquetWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Zero-based column index + 1-based row index → Excel A1 reference (`0, 1` → `"A1"`, `26, 2` → `"AA2"`).
 fn excel_cell_ref(mut col: usize, row: u64) -> String {
     let mut letters = Vec::new();

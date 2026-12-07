@@ -1264,6 +1264,128 @@ impl DriverAdapter for DuckDbDriver {
     }
 }
 
+/// Exports tabular `(columns, rows)` to Apache Parquet bytes using an embedded in-memory
+/// DuckDB instance (`COPY ... TO ... (FORMAT PARQUET)`).
+pub fn write_parquet_bytes(columns: &[ColumnInfo], rows: &[Vec<Value>]) -> std::io::Result<Vec<u8>> {
+    use duckdb::types::Value as DuckVal;
+
+    let conn = Connection::open_in_memory().map_err(std::io::Error::other)?;
+    let col_defs: Vec<String> = if columns.is_empty() {
+        vec!["\"col_0\" VARCHAR".to_string()]
+    } else {
+        columns
+            .iter()
+            .enumerate()
+            .map(|(idx, col)| {
+                let name = if col.name.trim().is_empty() {
+                    format!("col_{idx}")
+                } else {
+                    col.name.clone()
+                };
+                let duck_ty = infer_duckdb_parquet_type(col, rows, idx);
+                format!(
+                    "{} {duck_ty}",
+                    crate::sql_util::quote_ident(EngineKind::DuckDb, &name)
+                )
+            })
+            .collect()
+    };
+
+    let create_sql = format!("CREATE TABLE __manta_export ({})", col_defs.join(", "));
+    conn.execute(&create_sql, [])
+        .map_err(std::io::Error::other)?;
+
+    if !columns.is_empty() && !rows.is_empty() {
+        let mut appender = conn
+            .appender("__manta_export")
+            .map_err(std::io::Error::other)?;
+        let col_count = columns.len();
+        for row in rows {
+            let vals: Vec<DuckVal> = (0..col_count)
+                .map(|i| match row.get(i) {
+                    None | Some(Value::Null) => DuckVal::Null,
+                    Some(Value::Bool(b)) => DuckVal::Boolean(*b),
+                    Some(Value::Int(n)) => DuckVal::BigInt(*n),
+                    Some(Value::Float(f)) => DuckVal::Double(*f),
+                    Some(Value::Bytes(b)) => DuckVal::Blob(b.clone()),
+                    Some(Value::Text(s)) => DuckVal::Text(s.clone()),
+                    Some(Value::Json(j)) => DuckVal::Text(j.to_string()),
+                })
+                .collect();
+            let refs: Vec<&dyn duckdb::ToSql> =
+                vals.iter().map(|v| v as &dyn duckdb::ToSql).collect();
+            appender
+                .append_row(refs.as_slice())
+                .map_err(std::io::Error::other)?;
+        }
+        appender.flush().map_err(std::io::Error::other)?;
+    }
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "manta-parquet-{}.parquet",
+        uuid::Uuid::new_v4()
+    ));
+    let escaped = tmp_path.to_string_lossy().replace('\'', "''");
+    let copy_res = conn.execute(
+        &format!("COPY __manta_export TO '{escaped}' (FORMAT PARQUET)"),
+        [],
+    );
+    let bytes = match copy_res {
+        Ok(_) => std::fs::read(&tmp_path),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(std::io::Error::other(e));
+        }
+    };
+    let _ = std::fs::remove_file(&tmp_path);
+    bytes
+}
+
+fn infer_duckdb_parquet_type(col: &ColumnInfo, rows: &[Vec<Value>], idx: usize) -> &'static str {
+    let mut saw_int = false;
+    let mut saw_float = false;
+    let mut saw_bool = false;
+    let mut saw_bytes = false;
+    let mut saw_text = false;
+    for row in rows.iter().take(256) {
+        match row.get(idx) {
+            None | Some(Value::Null) => {}
+            Some(Value::Int(_)) => saw_int = true,
+            Some(Value::Float(_)) => saw_float = true,
+            Some(Value::Bool(_)) => saw_bool = true,
+            Some(Value::Bytes(_)) => saw_bytes = true,
+            Some(Value::Text(_) | Value::Json(_)) => saw_text = true,
+        }
+    }
+    if saw_text {
+        return "VARCHAR";
+    }
+    if saw_bytes && !saw_int && !saw_float && !saw_bool {
+        return "BLOB";
+    }
+    if saw_bool && !saw_int && !saw_float && !saw_bytes {
+        return "BOOLEAN";
+    }
+    if saw_float && !saw_bool && !saw_bytes {
+        return "DOUBLE";
+    }
+    if saw_int && !saw_bool && !saw_bytes {
+        return "BIGINT";
+    }
+    let dt = col.data_type.to_ascii_lowercase();
+    if dt.contains("bool") {
+        "BOOLEAN"
+    } else if dt.contains("int") || dt.contains("serial") {
+        "BIGINT"
+    } else if dt.contains("float") || dt.contains("double") || dt.contains("real") {
+        "DOUBLE"
+    } else if dt.contains("blob") || dt.contains("bytea") || dt.contains("binary") {
+        "BLOB"
+    } else {
+        "VARCHAR"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1274,5 +1396,49 @@ mod tests {
             compose_macro_ddl("main", "t", &[], "SELECT 1", true),
             r#"CREATE MACRO "main"."t"() AS TABLE SELECT 1"#
         );
+    }
+
+    #[test]
+    fn parquet_export_writes_valid_parquet_and_reads_back() {
+        let cols = vec![
+            ColumnInfo {
+                name: "id".into(),
+                data_type: "INTEGER".into(),
+                ..Default::default()
+            },
+            ColumnInfo {
+                name: "name".into(),
+                data_type: "TEXT".into(),
+                ..Default::default()
+            },
+            ColumnInfo {
+                name: "score".into(),
+                data_type: "DOUBLE".into(),
+                ..Default::default()
+            },
+        ];
+        let rows = vec![
+            vec![Value::Int(1), Value::Text("Alice".into()), Value::Float(9.5)],
+            vec![Value::Int(2), Value::Null, Value::Float(7.25)],
+        ];
+        let bytes = write_parquet_bytes(&cols, &rows).unwrap();
+        assert!(bytes.starts_with(b"PAR1"));
+        assert!(bytes.ends_with(b"PAR1"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("check.parquet");
+        std::fs::write(&file, &bytes).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        let count: i64 = conn
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM read_parquet('{}')",
+                    file.to_string_lossy().replace('\'', "''")
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
     }
 }

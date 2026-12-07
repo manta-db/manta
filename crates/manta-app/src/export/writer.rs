@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use manta_core::driver::{ColumnInfo, Value};
 
 use super::csv::CsvWriter;
-use super::extra::{HtmlWriter, MarkdownWriter, XlsxWriter, XmlWriter};
+use super::extra::{HtmlWriter, MarkdownWriter, ParquetWriter, XlsxWriter, XmlWriter};
 use super::json::JsonWriter;
 use super::sql::SqlWriter;
 
@@ -17,6 +17,7 @@ pub enum RowWriter {
     Markdown(MarkdownWriter),
     Html(HtmlWriter),
     Xml(XmlWriter),
+    Parquet(ParquetWriter),
 }
 
 impl RowWriter {
@@ -29,6 +30,7 @@ impl RowWriter {
             Self::Markdown(x) => x.begin(w, columns),
             Self::Html(x) => x.begin(w, columns),
             Self::Xml(x) => x.begin(w, columns),
+            Self::Parquet(x) => x.begin(w, columns),
         }
     }
 
@@ -41,6 +43,7 @@ impl RowWriter {
             Self::Markdown(x) => x.rows(w, rows),
             Self::Html(x) => x.rows(w, rows),
             Self::Xml(x) => x.rows(w, rows),
+            Self::Parquet(x) => x.rows(w, rows),
         }
     }
 
@@ -53,6 +56,7 @@ impl RowWriter {
             Self::Markdown(x) => x.finish(w),
             Self::Html(x) => x.finish(w),
             Self::Xml(x) => x.finish(w),
+            Self::Parquet(x) => x.finish(w),
         }
     }
 }
@@ -67,6 +71,10 @@ pub fn preview(mut writer: RowWriter, columns: &[ColumnInfo], rows: &[Vec<Value>
     if matches!(writer, RowWriter::Xlsx(_)) {
         let body = preview(RowWriter::Markdown(MarkdownWriter), columns, rows);
         return format!("Excel workbook (.xlsx) · sheet \"Data\"\n{body}");
+    }
+    if matches!(writer, RowWriter::Parquet(_)) {
+        let body = preview(RowWriter::Markdown(MarkdownWriter), columns, rows);
+        return format!("Apache Parquet (.parquet)\n{body}");
     }
     let mut out = Vec::new();
     let sample = &rows[..rows.len().min(3)];

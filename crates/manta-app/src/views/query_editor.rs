@@ -138,6 +138,11 @@ pub struct OpenQueryTab {
     pub file: Option<PathBuf>,
 }
 
+/// Request to send an inline AI SQL prompt (Explain / Optimize / Fix Error) to the active agent.
+pub struct AskAgentSql {
+    pub prompt: String,
+}
+
 /// The tab now saves to this `.sql` file; the shell titles the tab after it.
 pub struct FileLinked(pub PathBuf);
 
@@ -308,6 +313,7 @@ pub struct QueryView {
 impl EventEmitter<DraftChanged> for QueryView {}
 impl EventEmitter<LinkedSaved> for QueryView {}
 impl EventEmitter<OpenQueryTab> for QueryView {}
+impl EventEmitter<AskAgentSql> for QueryView {}
 impl EventEmitter<FileLinked> for QueryView {}
 impl EventEmitter<OpenJump> for QueryView {}
 impl EventEmitter<RequestInspectorToggle> for QueryView {}
@@ -964,6 +970,34 @@ impl QueryView {
                 on_cleared_result(self, cx);
             }
         }
+    }
+
+    fn emit_ai_sql_prompt(&mut self, task: &str, cx: &mut Context<Self>) {
+        let ed = self.editor.read(cx);
+        let selected = ed.selected_value().to_string();
+        let sql = if !selected.trim().is_empty() {
+            selected
+        } else {
+            ed.value().to_string()
+        };
+        let sql_trimmed = sql.trim();
+        if sql_trimmed.is_empty() {
+            self.status = Some("Write or select SQL first to send to AI Agent".into());
+            cx.notify();
+            return;
+        }
+        let err_block = self
+            .error
+            .as_ref()
+            .map(|(_, e)| format!("\n\nError returned by {}:\n{}", engine_label(self.engine), e))
+            .unwrap_or_default();
+        let prompt = format!(
+            "{task} this {} query on database `{}` (connection `{}`):\n```sql\n{sql_trimmed}\n```{err_block}",
+            engine_label(self.engine),
+            self.key.database,
+            self.connection_name,
+        );
+        cx.emit(AskAgentSql { prompt });
     }
 
     fn toggle_vim_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1911,6 +1945,54 @@ impl QueryView {
             }
         };
 
+        let weak_ai = cx.entity().downgrade();
+        let has_error = self.error.is_some();
+        let ai_menu = ghost_button("query-ai-menu", "AI", Some(IconName::Bot))
+            .xsmall()
+            .flex_none()
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                let w_exp = weak_ai.clone();
+                let w_opt = weak_ai.clone();
+                let w_fix = weak_ai.clone();
+                menu.item(
+                    PopupMenuItem::new("Explain SQL")
+                        .icon(IconName::Bot)
+                        .on_click(move |_, _, cx| {
+                            w_exp
+                                .update(cx, |this, cx| {
+                                    this.emit_ai_sql_prompt("Explain step-by-step", cx);
+                                })
+                                .ok();
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Optimize SQL")
+                        .icon(IconName::BroomSparkles)
+                        .on_click(move |_, _, cx| {
+                            w_opt
+                                .update(cx, |this, cx| {
+                                    this.emit_ai_sql_prompt(
+                                        "Analyze indexes and optimize performance of",
+                                        cx,
+                                    );
+                                })
+                                .ok();
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Fix Error")
+                        .icon(IconName::TriangleAlert)
+                        .disabled(!has_error)
+                        .on_click(move |_, _, cx| {
+                            w_fix
+                                .update(cx, |this, cx| {
+                                    this.emit_ai_sql_prompt("Diagnose and fix the error in", cx);
+                                })
+                                .ok();
+                        }),
+                )
+            });
+
         let toolbar_probe =
             data_grid::width_probe(self.toolbar_width.clone(), cx.entity().downgrade());
 
@@ -1922,6 +2004,7 @@ impl QueryView {
             .child(toolbar_probe)
             .child(run_button)
             .child(explain)
+            .child(ai_menu)
             .when(is_inline(0), |d| d.child(format_btn))
             .when(is_inline(1), |d| d.child(save))
             .child(middle)

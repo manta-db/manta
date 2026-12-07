@@ -114,7 +114,8 @@ use crate::views::import_status::{FailedArtifact, ImportRetry, ImportWorktreeSta
 use crate::views::mcp_dialog::{McpDialog, McpDialogEvent, McpDialogProps};
 use crate::views::plus_menu::PlusMenuState;
 use crate::views::query_editor::{
-    DraftChanged, FileLinked, LinkedSaved, OpenQueryTab, QuerySeed, QueryStores, QueryView,
+    AskAgentSql, DraftChanged, FileLinked, LinkedSaved, OpenQueryTab, QuerySeed, QueryStores,
+    QueryView,
     file_label,
 };
 use crate::views::result_grid::ResultGrid;
@@ -2580,6 +2581,10 @@ impl Shell {
                     cx,
                 );
             });
+            let ask_key = key.clone();
+            let ask_ai = cx.subscribe_in(&view, window, move |shell, _, event: &AskAgentSql, window, cx| {
+                shell.send_prompt_to_agent(&ask_key, &event.prompt, window, cx);
+            });
             let target = key.clone();
             let files = cx.subscribe(&view, move |shell, _, event: &FileLinked, cx| {
                 shell
@@ -2602,6 +2607,7 @@ impl Shell {
                         drafts,
                         links,
                         opens,
+                        ask_ai,
                         jumps,
                         files,
                         insp_sub,
@@ -4724,6 +4730,38 @@ impl Shell {
         });
         dlg.update(cx, |d, cx| d.focus_initial(window, cx));
         self.profiles_dialog = Some((dlg, sub));
+        cx.notify();
+    }
+
+    fn send_prompt_to_agent(
+        &mut self,
+        key: &WorktreeKey,
+        prompt: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_session = self
+            .agents
+            .iter()
+            .find(|(_, a)| a.exit.is_none() && a.worktree == *key)
+            .or_else(|| self.agents.iter().find(|(_, a)| a.exit.is_none()))
+            .map(|(id, _)| id.clone());
+
+        if let Some(session_id) = target_session {
+            if let Some(agent) = self.agents.get(&session_id) {
+                let mut payload = prompt.to_string();
+                payload.push('\n');
+                agent.terminal.read(cx).session().write_input(payload.as_bytes());
+            }
+            self.focus_agent(&session_id, window, cx);
+            return;
+        }
+
+        cx.write_to_clipboard(ClipboardItem::new_string(prompt.to_string()));
+        self.agent_error = Some(
+            "No running AI agent terminal — copied AI SQL prompt to clipboard. Launch Claude Code / Codex from `+` and paste."
+                .into(),
+        );
         cx.notify();
     }
 

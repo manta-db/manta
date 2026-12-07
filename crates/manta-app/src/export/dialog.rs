@@ -7,7 +7,7 @@ use manta_drivers::sql_util::{quote_ident, quote_qualified};
 use crate::grid::reconstruct_ddl;
 
 use super::csv::CsvWriter;
-use super::extra::{HtmlWriter, MarkdownWriter, XlsxWriter, XmlWriter};
+use super::extra::{HtmlWriter, MarkdownWriter, ParquetWriter, XlsxWriter, XmlWriter};
 use super::json::JsonWriter;
 use super::options::{ExportFormat, ExportSettings};
 use super::sql::SqlWriter;
@@ -241,6 +241,7 @@ impl ExportDialogModel {
             ExportFormat::Markdown => "md",
             ExportFormat::Html => "html",
             ExportFormat::Xml => "xml",
+            ExportFormat::Parquet => "parquet",
         };
         let base = match &self.origin {
             ExportOrigin::Table { object, .. } => object.as_str(),
@@ -297,6 +298,7 @@ impl ExportDialogModel {
                 RowWriter::Html(HtmlWriter::new(title))
             }
             ExportFormat::Xml => RowWriter::Xml(XmlWriter::new()),
+            ExportFormat::Parquet => RowWriter::Parquet(ParquetWriter::new()),
         }
     }
 

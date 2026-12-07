@@ -59,7 +59,7 @@ pub struct ExportDialog {
     _subscriptions: Vec<Subscription>,
 }
 
-const FORMATS: [(ExportFormat, &str); 7] = [
+const FORMATS: [(ExportFormat, &str); 8] = [
     (ExportFormat::Csv, "CSV"),
     (ExportFormat::Json, "JSON"),
     (ExportFormat::SqlInsert, "SQL"),
@@ -67,6 +67,7 @@ const FORMATS: [(ExportFormat, &str); 7] = [
     (ExportFormat::Markdown, "Markdown"),
     (ExportFormat::Html, "HTML"),
     (ExportFormat::Xml, "XML"),
+    (ExportFormat::Parquet, "Parquet"),
 ];
 
 impl ExportDialog {
@@ -403,6 +404,12 @@ impl ExportDialog {
                     .text_xs()
                     .text_color(rgb(p.muted))
                     .child("UTF-8 XML document (<rows><row>…) with nil=\"true\" for NULLs."),
+            ),
+            ExportFormat::Parquet => options.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .child("Typed columnar Apache Parquet (.parquet) written via embedded DuckDB."),
             ),
         }
     }
