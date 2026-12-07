@@ -294,11 +294,16 @@ mod tests {
               <jdbc-driver>com.clickhouse.jdbc.ClickHouseDriver</jdbc-driver>
               <jdbc-url>jdbc:clickhouse://ch:8123/default</jdbc-url>
             </data-source>
+            <data-source name="Legacy Oracle">
+              <jdbc-driver>oracle.jdbc.OracleDriver</jdbc-driver>
+              <jdbc-url>jdbc:oracle://ora:1521/orcl</jdbc-url>
+            </data-source>
           </component>
         </project>"#;
 
         let report = parse_str(xml, Some(Path::new("/work/proj"))).unwrap();
-        assert_eq!(report.candidates.len(), 2);
+        assert_eq!(report.candidates.len(), 3);
+        assert_eq!(report.candidates[2].config.engine, EngineKind::ClickHouse);
         assert_eq!(report.skipped.len(), 1);
         assert_eq!(report.warnings.len(), 1, "mTLS client cert should emit warning");
 

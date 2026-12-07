@@ -38,16 +38,24 @@ fn step_clamps_in_list_order() {
     p.step(1);
     assert_eq!(p.current(), Some(EngineKind::MariaDb));
     p.step(1);
-    assert_eq!(p.current(), Some(EngineKind::DuckDb));
+    assert_eq!(p.current(), Some(EngineKind::MsSql));
     p.step(1);
     assert_eq!(p.current(), Some(EngineKind::DuckDb));
+    p.step(1);
+    assert_eq!(p.current(), Some(EngineKind::ClickHouse));
+    p.step(1);
+    assert_eq!(p.current(), Some(EngineKind::MongoDb));
+    p.step(1);
+    assert_eq!(p.current(), Some(EngineKind::Redis));
+    p.step(1);
+    assert_eq!(p.current(), Some(EngineKind::Redis));
 }
 
 #[test]
 fn step_from_nothing_backwards_picks_last() {
     let mut p = Picker::default();
     p.step(-1);
-    assert_eq!(p.current(), Some(EngineKind::DuckDb));
+    assert_eq!(p.current(), Some(EngineKind::Redis));
 }
 
 #[test]
