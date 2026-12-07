@@ -7,6 +7,7 @@ compile_error!("features `sqlite` and `sqlcipher` are mutually exclusive");
 mod cancel;
 #[cfg(feature = "clickhouse")]
 pub mod clickhouse;
+pub mod cloud_auth;
 #[cfg(feature = "duckdb")]
 pub mod duckdb;
 pub mod manager;

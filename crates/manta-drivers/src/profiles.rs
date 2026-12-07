@@ -184,6 +184,12 @@ where
     if let Some(tc) = cfg.tunnel_command.as_mut() {
         tc.command = expand_env_vars(&tc.command, lookup);
     }
+    if let Some(proxy) = cfg.socks5_proxy.as_mut() {
+        proxy.host = expand_env_vars(&proxy.host, lookup);
+        if let Some(u) = proxy.username.as_mut() {
+            *u = expand_env_vars(u, lookup);
+        }
+    }
 }
 
 /// Expands `$VAR` placeholders using the current process environment.
@@ -307,7 +313,21 @@ pub fn resolve_effective_connection(
     // 2. Expand `$ENV_VAR` and `${ENV_VAR:-fallback}` placeholders.
     expand_connection_env(&mut cfg);
 
-    // 3. Resolve dynamic password from inline `credential_source` or referenced `credential_profile_id`.
+    // 3. Resolve dynamic password: AWS IAM RDS token takes precedence when enabled,
+    //    otherwise inline `credential_source` or referenced `credential_profile_id`.
+    if let Some(iam) = cfg.aws_iam.as_ref() {
+        let host = cfg.host.as_deref().unwrap_or("");
+        let port = cfg.port.unwrap_or(match cfg.engine {
+            manta_core::connection::EngineKind::MySql
+            | manta_core::connection::EngineKind::MariaDb => 3306,
+            _ => 5432,
+        });
+        let user = cfg.username.as_deref().unwrap_or("");
+        let token = crate::cloud_auth::generate_rds_iam_auth_token(host, port, user, iam)?;
+        secrets.password = Some(token);
+        return Ok((cfg, secrets));
+    }
+
     let dynamic_source = if let Some(src) = cfg.credential_source.clone() {
         Some(src)
     } else if let Some(prof_id) = cfg.credential_profile_id.as_deref() {

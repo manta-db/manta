@@ -73,6 +73,8 @@ pub enum AppAction {
     OpenMantaBundle,
     /// Opens the Credential Profiles & Reusable SSH Tunnel Profiles dialog.
     OpenProfiles,
+    /// Opens the Cloud Auth, AWS RDS Discovery, Cloud SQL / Cloudflare Access / SOCKS5 dialog.
+    OpenCloudDiscovery,
     /// Opens the Settings dialog.
     OpenSettings,
     /// Opens the Keyboard Shortcuts reference dialog.

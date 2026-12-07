@@ -29,6 +29,7 @@ manta-core = { path = "../manta-core" }
 mongodb = { version = "3.10", optional = true, default-features = false, features = ["compat-3-0-0", "rustls-tls", "dns-resolver"] }
 mysql_async = { version = "0.37", optional = true, default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"] }
 regex = "1"
+ring = "0.17"
 rusqlite = { version = "0.37", optional = true, features = ["column_decltype", "column_metadata", "functions", "hooks", "limits"] }
 russh = { version = "0.65", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

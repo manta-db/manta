@@ -5484,6 +5484,7 @@ dependencies = [
  "rand 0.10.4",
  "rcgen",
  "regex",
+ "ring",
  "rusqlite",
  "russh",
  "rustls",

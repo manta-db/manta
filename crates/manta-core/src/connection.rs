@@ -182,6 +182,23 @@ pub struct SshTunnelProfile {
     pub ssh: SshConfig,
 }
 
+/// AWS RDS / Aurora IAM authentication configuration (generates a 15-minute SigV4 token).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwsIamAuthConfig {
+    pub region: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+/// SOCKS5 proxy tunnel configuration (RFC 1928 / RFC 1929 username-password auth).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Socks5ProxyConfig {
+    pub host: String,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+}
+
 /// Local command spawned to forward a loopback port to a remote database
 /// (e.g. `kubectl port-forward`, `cloud-sql-proxy`, `cloudflared`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,6 +247,12 @@ pub struct ConnectionConfig {
     /// Optional reference to a reusable [`SshTunnelProfile`] id (used when `ssh` is `None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_profile_id: Option<String>,
+    /// Optional AWS RDS / Aurora IAM token authentication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_iam: Option<AwsIamAuthConfig>,
+    /// Optional SOCKS5 proxy tunnel (used when `ssh` and `tunnel_command` are `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socks5_proxy: Option<Socks5ProxyConfig>,
 }
 
 /// Agent read time limit given to new and pre-existing connections.
@@ -318,6 +341,8 @@ impl ConnectionConfig {
             credential_source: None,
             credential_profile_id: None,
             ssh_profile_id: None,
+            aws_iam: None,
+            socks5_proxy: None,
         }
     }
 

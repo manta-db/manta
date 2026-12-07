@@ -124,6 +124,7 @@ fn item_icon(item: &PaletteItem) -> IconName {
             AppAction::OpenDataFile => IconName::File,
             AppAction::OpenMantaBundle => IconName::Folder,
             AppAction::OpenProfiles => IconName::KeyRound,
+            AppAction::OpenCloudDiscovery => IconName::Globe,
             AppAction::OpenSettings => IconName::Settings,
             AppAction::OpenShortcuts => IconName::Keyboard,
         },

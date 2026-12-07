@@ -67,6 +67,16 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                     .gap_2()
                     .child(
                         outline_button(
+                            "hub-cloud-discovery",
+                            "Cloud / RDS…",
+                            Some(IconName::Globe),
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.open_cloud_discovery_dialog(window, cx);
+                        })),
+                    )
+                    .child(
+                        outline_button(
                             "hub-profiles",
                             "Profiles…",
                             Some(IconName::Settings),

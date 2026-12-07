@@ -20,7 +20,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use manta_core::connection::{
-    ConnectionConfig, ResolvedSecrets, SshAuthMethod, SshConfig, TunnelCommandConfig,
+    ConnectionConfig, ResolvedSecrets, Socks5ProxyConfig, SshAuthMethod, SshConfig,
+    TunnelCommandConfig,
 };
 use manta_core::error::{MantaError, Result};
 use russh::Disconnect;
@@ -29,7 +30,7 @@ use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::{AgentClient, AgentStream};
 use russh::keys::known_hosts::{known_host_keys_path, learn_known_hosts_path};
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
@@ -96,18 +97,26 @@ impl SshTunnelManager {
         remote_host: &str,
         remote_port: u16,
     ) -> Result<Option<ActiveTunnel>> {
-        match (&cfg.ssh, &cfg.tunnel_command) {
-            (Some(_), Some(_)) => Err(MantaError::Connection(
-                "connection cannot enable both an SSH tunnel and a custom tunnel command".into(),
-            )),
-            (Some(ssh_cfg), None) => self
+        match (&cfg.ssh, &cfg.tunnel_command, &cfg.socks5_proxy) {
+            (Some(_), Some(_), _) | (Some(_), _, Some(_)) | (_, Some(_), Some(_)) => {
+                Err(MantaError::Connection(
+                    "connection can enable only one tunnel mode (SSH, custom command, or SOCKS5)"
+                        .into(),
+                ))
+            }
+            (Some(ssh_cfg), None, None) => self
                 .open(ssh_cfg, secrets, remote_host, remote_port)
                 .await
                 .map(|t| Some(ActiveTunnel::Ssh(t))),
-            (None, Some(cmd_cfg)) => open_command_tunnel(cmd_cfg, remote_host, remote_port)
+            (None, Some(cmd_cfg), None) => open_command_tunnel(cmd_cfg, remote_host, remote_port)
                 .await
                 .map(|t| Some(ActiveTunnel::Command(t))),
-            (None, None) => Ok(None),
+            (None, None, Some(proxy_cfg)) => {
+                open_socks5_tunnel(proxy_cfg, secrets.ssh_password.as_deref(), remote_host, remote_port)
+                    .await
+                    .map(|t| Some(ActiveTunnel::Socks5(t)))
+            }
+            (None, None, None) => Ok(None),
         }
     }
 
@@ -248,11 +257,12 @@ impl SshTunnelManager {
     }
 }
 
-/// A live database tunnel, either SSH or a spawned local tunnel command.
+/// A live database tunnel: SSH, spawned local tunnel command, or SOCKS5 proxy relay.
 #[derive(Debug)]
 pub enum ActiveTunnel {
     Ssh(SshTunnel),
     Command(CommandTunnel),
+    Socks5(Socks5Tunnel),
 }
 
 impl ActiveTunnel {
@@ -261,7 +271,21 @@ impl ActiveTunnel {
         match self {
             Self::Ssh(t) => t.local_port(),
             Self::Command(t) => t.local_port(),
+            Self::Socks5(t) => t.local_port(),
         }
+    }
+}
+
+/// A live SOCKS5 local loopback relay. Dropping it stops the accept loop.
+#[derive(Debug)]
+pub struct Socks5Tunnel {
+    local_port: u16,
+    _shutdown: oneshot::Sender<()>,
+}
+
+impl Socks5Tunnel {
+    pub fn local_port(&self) -> u16 {
+        self.local_port
     }
 }
 
@@ -872,5 +896,288 @@ impl Handler for HostKeyVerifier {
                 public_key_openssh,
             })
         }
+    }
+}
+
+async fn socks5_connect(
+    proxy_host: &str,
+    proxy_port: u16,
+    username: Option<&str>,
+    password: Option<&str>,
+    remote_host: &str,
+    remote_port: u16,
+) -> Result<TcpStream> {
+    let addr = format!("{proxy_host}:{proxy_port}");
+    let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
+        .await
+        .map_err(|_| MantaError::Connection(format!("SOCKS5 connect timed out: {addr}")))?
+        .map_err(|e| MantaError::Connection(format!("SOCKS5 connect failed ({addr}): {e}")))?;
+
+    let has_user = username.is_some_and(|u| !u.is_empty());
+    if has_user {
+        stream
+            .write_all(&[0x05, 0x02, 0x00, 0x02])
+            .await
+            .map_err(|e| MantaError::Connection(format!("SOCKS5 greeting failed: {e}")))?;
+    } else {
+        stream
+            .write_all(&[0x05, 0x01, 0x00])
+            .await
+            .map_err(|e| MantaError::Connection(format!("SOCKS5 greeting failed: {e}")))?;
+    }
+    let mut method_resp = [0u8; 2];
+    stream
+        .read_exact(&mut method_resp)
+        .await
+        .map_err(|e| MantaError::Connection(format!("SOCKS5 method reply failed: {e}")))?;
+    if method_resp[0] != 0x05 {
+        return Err(MantaError::Connection(format!(
+            "unexpected SOCKS version {}",
+            method_resp[0]
+        )));
+    }
+    match method_resp[1] {
+        0x00 => {}
+        0x02 => {
+            let user = username.unwrap_or("").as_bytes();
+            let pass = password.unwrap_or("").as_bytes();
+            if user.len() > 255 || pass.len() > 255 {
+                return Err(MantaError::Auth(
+                    "SOCKS5 username/password exceeds 255 bytes".into(),
+                ));
+            }
+            let mut auth = Vec::with_capacity(3 + user.len() + pass.len());
+            auth.push(0x01);
+            auth.push(user.len() as u8);
+            auth.extend_from_slice(user);
+            auth.push(pass.len() as u8);
+            auth.extend_from_slice(pass);
+            stream
+                .write_all(&auth)
+                .await
+                .map_err(|e| MantaError::Auth(format!("SOCKS5 auth write failed: {e}")))?;
+            let mut auth_resp = [0u8; 2];
+            stream
+                .read_exact(&mut auth_resp)
+                .await
+                .map_err(|e| MantaError::Auth(format!("SOCKS5 auth reply failed: {e}")))?;
+            if auth_resp[1] != 0x00 {
+                return Err(MantaError::Auth("SOCKS5 authentication rejected".into()));
+            }
+        }
+        0xff => {
+            return Err(MantaError::Auth(
+                "SOCKS5 proxy rejected all offered authentication methods".into(),
+            ));
+        }
+        m => {
+            return Err(MantaError::Connection(format!(
+                "unsupported SOCKS5 auth method 0x{m:02x}"
+            )));
+        }
+    }
+
+    let host_bytes = remote_host.as_bytes();
+    if host_bytes.len() > 255 {
+        return Err(MantaError::Connection(
+            "SOCKS5 target hostname exceeds 255 bytes".into(),
+        ));
+    }
+    let mut req = Vec::with_capacity(7 + host_bytes.len());
+    req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8]);
+    req.extend_from_slice(host_bytes);
+    req.extend_from_slice(&remote_port.to_be_bytes());
+    stream
+        .write_all(&req)
+        .await
+        .map_err(|e| MantaError::Connection(format!("SOCKS5 CONNECT write failed: {e}")))?;
+
+    let mut head = [0u8; 4];
+    stream
+        .read_exact(&mut head)
+        .await
+        .map_err(|e| MantaError::Connection(format!("SOCKS5 CONNECT reply failed: {e}")))?;
+    if head[0] != 0x05 || head[1] != 0x00 {
+        return Err(MantaError::Connection(format!(
+            "SOCKS5 CONNECT rejected with code 0x{:02x}",
+            head[1]
+        )));
+    }
+    let skip_len = match head[3] {
+        0x01 => 4 + 2,
+        0x04 => 16 + 2,
+        0x03 => {
+            let mut l = [0u8; 1];
+            stream
+                .read_exact(&mut l)
+                .await
+                .map_err(|e| MantaError::Connection(format!("SOCKS5 domain len read: {e}")))?;
+            usize::from(l[0]) + 2
+        }
+        atyp => {
+            return Err(MantaError::Connection(format!(
+                "unknown SOCKS5 ATYP 0x{atyp:02x}"
+            )));
+        }
+    };
+    let mut discard = vec![0u8; skip_len];
+    stream
+        .read_exact(&mut discard)
+        .await
+        .map_err(|e| MantaError::Connection(format!("SOCKS5 bind addr read: {e}")))?;
+    Ok(stream)
+}
+
+async fn open_socks5_tunnel(
+    proxy: &Socks5ProxyConfig,
+    password: Option<&str>,
+    remote_host: &str,
+    remote_port: u16,
+) -> Result<Socks5Tunnel> {
+    let proxy_host = proxy.host.trim().to_string();
+    if proxy_host.is_empty() || proxy.port == 0 {
+        return Err(MantaError::Connection(
+            "SOCKS5 proxy requires a valid host and port".into(),
+        ));
+    }
+    let proxy_port = proxy.port;
+    let username = proxy.username.clone();
+    let password = password.map(str::to_string);
+    let target_host = remote_host.to_string();
+
+    // Verify SOCKS5 proxy reachability & credentials up front.
+    let probe = socks5_connect(
+        &proxy_host,
+        proxy_port,
+        username.as_deref(),
+        password.as_deref(),
+        &target_host,
+        remote_port,
+    )
+    .await?;
+    drop(probe);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| MantaError::Connection(format!("SOCKS5 local listener bind failed: {e}")))?;
+    let local_port = listener
+        .local_addr()
+        .map_err(|e| MantaError::Connection(e.to_string()))?
+        .port();
+    let (tx, mut rx) = oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        let mut tasks = JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = &mut rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut inbound, _)) = accepted else { break; };
+                    let ph = proxy_host.clone();
+                    let u = username.clone();
+                    let p = password.clone();
+                    let th = target_host.clone();
+                    tasks.spawn(async move {
+                        if let Ok(mut outbound) = socks5_connect(
+                            &ph,
+                            proxy_port,
+                            u.as_deref(),
+                            p.as_deref(),
+                            &th,
+                            remote_port,
+                        ).await {
+                            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                        }
+                    });
+                }
+            }
+        }
+        tasks.abort_all();
+    });
+
+    Ok(Socks5Tunnel {
+        local_port,
+        _shutdown: tx,
+    })
+}
+
+#[cfg(test)]
+mod socks5_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn socks5_tunnel_relays_traffic_through_mock_proxy() {
+        // 1. Echo target server.
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        let target_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = target.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = s.read(&mut buf).await
+                        && n > 0
+                    {
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        // 2. Minimal RFC 1928 SOCKS5 mock proxy (no-auth).
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let proxy_task = tokio::spawn(async move {
+            while let Ok((mut client, _)) = proxy.accept().await {
+                tokio::spawn(async move {
+                    let mut greet = [0u8; 3];
+                    if client.read_exact(&mut greet).await.is_err() {
+                        return;
+                    }
+                    let _ = client.write_all(&[0x05, 0x00]).await;
+                    let mut req_head = [0u8; 5];
+                    if client.read_exact(&mut req_head).await.is_err() {
+                        return;
+                    }
+                    let dlen = usize::from(req_head[4]);
+                    let mut host_port = vec![0u8; dlen + 2];
+                    if client.read_exact(&mut host_port).await.is_err() {
+                        return;
+                    }
+                    let host = String::from_utf8_lossy(&host_port[..dlen]).into_owned();
+                    let port = u16::from_be_bytes([host_port[dlen], host_port[dlen + 1]]);
+                    if let Ok(mut remote) = TcpStream::connect((host.as_str(), port)).await {
+                        let _ = client
+                            .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                            .await;
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
+                    }
+                });
+            }
+        });
+
+        let tunnel = open_socks5_tunnel(
+            &Socks5ProxyConfig {
+                host: "127.0.0.1".into(),
+                port: proxy_port,
+                username: None,
+            },
+            None,
+            "127.0.0.1",
+            target_port,
+        )
+        .await
+        .unwrap();
+
+        let mut client = TcpStream::connect(("127.0.0.1", tunnel.local_port()))
+            .await
+            .unwrap();
+        client.write_all(b"ping-socks5").await.unwrap();
+        let mut resp = [0u8; 11];
+        client.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"ping-socks5");
+
+        drop(tunnel);
+        proxy_task.abort();
+        target_task.abort();
     }
 }

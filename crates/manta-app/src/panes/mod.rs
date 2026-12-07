@@ -97,6 +97,7 @@ use crate::views::command_palette::{self, PaletteState};
 use crate::views::compare_sync::{CompareSyncEvent, CompareSyncView};
 use crate::views::data_file_view::{DataFileClosed, DataFileView};
 use crate::views::data_rewind_dialog::{DataRewindDialog, DataRewindEvent};
+use crate::views::cloud_discovery_dialog::{CloudDiscoveryDialog, CloudDiscoveryEvent};
 use crate::views::manta_bundle_dialog::{MantaBundleDialog, MantaBundleEvent};
 use crate::views::profiles_dialog::{ProfilesDialog, ProfilesDialogEvent};
 use crate::views::transfer_dialog::{TransferDialog, TransferEvent};
@@ -235,6 +236,8 @@ pub struct Shell {
     manta_bundle_dialog: Option<(Entity<MantaBundleDialog>, Subscription)>,
     /// Active Credential & SSH Tunnel Profiles modal, when open.
     profiles_dialog: Option<(Entity<ProfilesDialog>, Subscription)>,
+    /// Active Cloud Auth & RDS Discovery modal, when open.
+    cloud_discovery_dialog: Option<(Entity<CloudDiscoveryDialog>, Subscription)>,
     /// Standalone Data Files viewer (CSV/TSV/JSON/JSONL/XLSX without a DB connection).
     pub(crate) data_file_view: Option<(Entity<DataFileView>, Subscription)>,
     /// Cached `.sql` files + Git status per linked worktree folder (`"<conn>::<db>"`).
@@ -477,6 +480,7 @@ impl Shell {
             transfer_dialog: None,
             manta_bundle_dialog: None,
             profiles_dialog: None,
+            cloud_discovery_dialog: None,
             data_file_view: None,
             linked_sql_cache: HashMap::new(),
             rewind_restore_focus: None,
@@ -3348,6 +3352,7 @@ impl Shell {
             AppAction::OpenDataFile => self.open_data_file_picker(window, cx),
             AppAction::OpenMantaBundle => self.open_manta_bundle_dialog(window, cx),
             AppAction::OpenProfiles => self.open_profiles_dialog(window, cx),
+            AppAction::OpenCloudDiscovery => self.open_cloud_discovery_dialog(window, cx),
             AppAction::OpenSettings => self.open_settings_dialog(window, cx),
             AppAction::OpenShortcuts => self.open_shortcuts_dialog(window, cx),
         }
@@ -3426,6 +3431,11 @@ impl Shell {
             "Credential & SSH Tunnel Profiles…",
             None,
             AppAction::OpenProfiles,
+        ));
+        items.push(action(
+            "Cloud Auth & AWS RDS Discovery…",
+            None,
+            AppAction::OpenCloudDiscovery,
         ));
         items.push(action(
             "Import Connections from Client…",
@@ -3700,6 +3710,7 @@ impl Shell {
             || self.transfer_dialog.is_some()
             || self.manta_bundle_dialog.is_some()
             || self.profiles_dialog.is_some()
+            || self.cloud_discovery_dialog.is_some()
             || self.mcp_dialog.is_some()
             || self.settings_dialog.is_some()
             || self.shortcuts_dialog.is_some()
@@ -3736,6 +3747,10 @@ impl Shell {
             return;
         }
         if let Some((dialog, _)) = &self.profiles_dialog {
+            dialog.update(cx, |d, cx| d.focus_initial(window, cx));
+            return;
+        }
+        if let Some((dialog, _)) = &self.cloud_discovery_dialog {
             dialog.update(cx, |d, cx| d.focus_initial(window, cx));
             return;
         }
@@ -3839,6 +3854,9 @@ impl Shell {
             cx.notify();
         } else if self.profiles_dialog.is_some() {
             self.profiles_dialog = None;
+            cx.notify();
+        } else if self.cloud_discovery_dialog.is_some() {
+            self.cloud_discovery_dialog = None;
             cx.notify();
         } else if let Some((dialog, _)) = &self.backup_dialog {
             if !dialog.read(cx).is_running() {
@@ -4343,6 +4361,7 @@ impl Shell {
             || self.transfer_dialog.is_some()
             || self.manta_bundle_dialog.is_some()
             || self.profiles_dialog.is_some()
+            || self.cloud_discovery_dialog.is_some()
             || self.has_active_view_modal_open(cx)
             || self
                 .form
@@ -4705,6 +4724,30 @@ impl Shell {
         });
         dlg.update(cx, |d, cx| d.focus_initial(window, cx));
         self.profiles_dialog = Some((dlg, sub));
+        cx.notify();
+    }
+
+    pub(crate) fn open_cloud_discovery_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_modal_open(cx) {
+            return;
+        }
+        let store = self.services.store.clone();
+        let dlg = cx.new(|cx| CloudDiscoveryDialog::new(store, window, cx));
+        let sub = cx.subscribe(&dlg, |this, _, event: &CloudDiscoveryEvent, cx| match event {
+            CloudDiscoveryEvent::ConnectionsChanged => {
+                this.reload_connections(cx);
+            }
+            CloudDiscoveryEvent::Closed => {
+                this.cloud_discovery_dialog = None;
+                cx.notify();
+            }
+        });
+        dlg.update(cx, |d, cx| d.focus_initial(window, cx));
+        self.cloud_discovery_dialog = Some((dlg, sub));
         cx.notify();
     }
 
@@ -6658,6 +6701,9 @@ impl Render for Shell {
                 d.child(dialog.clone())
             })
             .when_some(self.profiles_dialog.as_ref(), |d, (dialog, _)| {
+                d.child(dialog.clone())
+            })
+            .when_some(self.cloud_discovery_dialog.as_ref(), |d, (dialog, _)| {
                 d.child(dialog.clone())
             })
             .children(hoisted_modals)

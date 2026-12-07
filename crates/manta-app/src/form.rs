@@ -618,8 +618,10 @@ impl ConnectionForm {
         cfg.secret_ref = original.secret_ref.clone();
         cfg.credential_source = original.credential_source.clone();
         cfg.credential_profile_id = original.credential_profile_id.clone();
+        cfg.aws_iam = original.aws_iam.clone();
         if cfg.ssh.is_none() && cfg.tunnel_command.is_none() {
             cfg.ssh_profile_id = original.ssh_profile_id.clone();
+            cfg.socks5_proxy = original.socks5_proxy.clone();
         }
         let edit = |typed: Option<String>, clear: bool| match typed {
             Some(v) => SecretEdit::Set(v),
