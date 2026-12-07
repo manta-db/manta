@@ -1312,11 +1312,14 @@ impl DriverAdapter for DuckDbDriver {
 }
 
 /// Exports tabular `(columns, rows)` to Apache Parquet bytes using an embedded in-memory
-/// DuckDB instance (`COPY ... TO ... (FORMAT PARQUET)`).
-pub fn write_parquet_bytes(columns: &[ColumnInfo], rows: &[Vec<Value>]) -> std::io::Result<Vec<u8>> {
+fn load_tabular_into_duckdb(
+    conn: &Connection,
+    table: &str,
+    columns: &[ColumnInfo],
+    rows: &[Vec<Value>],
+) -> std::io::Result<()> {
     use duckdb::types::Value as DuckVal;
 
-    let conn = Connection::open_in_memory().map_err(std::io::Error::other)?;
     let col_defs: Vec<String> = if columns.is_empty() {
         vec!["\"col_0\" VARCHAR".to_string()]
     } else {
@@ -1338,14 +1341,13 @@ pub fn write_parquet_bytes(columns: &[ColumnInfo], rows: &[Vec<Value>]) -> std::
             .collect()
     };
 
-    let create_sql = format!("CREATE TABLE __manta_export ({})", col_defs.join(", "));
+    let q_table = crate::sql_util::quote_ident(EngineKind::DuckDb, table);
+    let create_sql = format!("CREATE TABLE {q_table} ({})", col_defs.join(", "));
     conn.execute(&create_sql, [])
         .map_err(std::io::Error::other)?;
 
     if !columns.is_empty() && !rows.is_empty() {
-        let mut appender = conn
-            .appender("__manta_export")
-            .map_err(std::io::Error::other)?;
+        let mut appender = conn.appender(table).map_err(std::io::Error::other)?;
         let col_count = columns.len();
         for row in rows {
             let vals: Vec<DuckVal> = (0..col_count)
@@ -1367,6 +1369,33 @@ pub fn write_parquet_bytes(columns: &[ColumnInfo], rows: &[Vec<Value>]) -> std::
         }
         appender.flush().map_err(std::io::Error::other)?;
     }
+    Ok(())
+}
+
+/// Runs a read-only DuckDB SQL query over an in-memory tabular dataset exposed as table `"data"`.
+pub fn query_tabular_with_duckdb(
+    columns: &[ColumnInfo],
+    rows: &[Vec<Value>],
+    sql: &str,
+    row_limit: Option<usize>,
+) -> std::result::Result<QueryResult, String> {
+    let trimmed = sql.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a SQL query to run against table `data`.".into());
+    }
+    if !QueryClassifier::classify(ENGINE, trimmed).is_read_only() {
+        return Err("Only read-only SQL queries (SELECT / WITH / EXPLAIN) are allowed in Data Files mode.".into());
+    }
+    let conn = Connection::open_in_memory().map_err(|e| format!("DuckDB init failed: {e}"))?;
+    load_tabular_into_duckdb(&conn, "data", columns, rows)
+        .map_err(|e| format!("Failed to load file into DuckDB: {e}"))?;
+    run_query(&conn, trimmed, row_limit).map_err(|e| e.to_string())
+}
+
+/// DuckDB instance (`COPY ... TO ... (FORMAT PARQUET)`).
+pub fn write_parquet_bytes(columns: &[ColumnInfo], rows: &[Vec<Value>]) -> std::io::Result<Vec<u8>> {
+    let conn = Connection::open_in_memory().map_err(std::io::Error::other)?;
+    load_tabular_into_duckdb(&conn, "__manta_export", columns, rows)?;
 
     let tmp_path = std::env::temp_dir().join(format!(
         "manta-parquet-{}.parquet",
@@ -1487,5 +1516,41 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn query_tabular_with_duckdb_supports_group_by_and_rejects_writes() {
+        let cols = vec![
+            ColumnInfo {
+                name: "region".into(),
+                data_type: "TEXT".into(),
+                ..Default::default()
+            },
+            ColumnInfo {
+                name: "amount".into(),
+                data_type: "INTEGER".into(),
+                ..Default::default()
+            },
+        ];
+        let rows = vec![
+            vec![Value::Text("APAC".into()), Value::Int(100)],
+            vec![Value::Text("EU".into()), Value::Int(50)],
+            vec![Value::Text("APAC".into()), Value::Int(200)],
+        ];
+        let qr = query_tabular_with_duckdb(
+            &cols,
+            &rows,
+            "SELECT region, COUNT(*) AS cnt, SUM(amount) AS total FROM data GROUP BY region ORDER BY total DESC",
+            Some(100),
+        )
+        .unwrap();
+        assert_eq!(qr.rows.len(), 2);
+        assert_eq!(qr.rows[0][0], Value::Text("APAC".into()));
+        assert_eq!(qr.rows[0][1], Value::Int(2));
+        assert_eq!(qr.rows[0][2], Value::Int(300));
+
+        let err = query_tabular_with_duckdb(&cols, &rows, "DROP TABLE data", Some(100))
+            .unwrap_err();
+        assert!(err.contains("read-only"), "{err}");
     }
 }
