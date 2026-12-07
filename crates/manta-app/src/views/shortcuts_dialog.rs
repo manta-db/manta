@@ -12,8 +12,8 @@ use gpui_kit::*;
 use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec};
 use manta_app::ui::components::{ghost_button, icon_button, kbd, section_label};
 use manta_app::ui::shortcuts::{
-    effective_shortcut_label, filter_shortcut_entries, keystroke_to_binding, rebind_keys,
-    shortcut_reference_entries,
+    effective_shortcut_label, filter_shortcut_entries, find_shortcut_conflict,
+    keystroke_to_binding, rebind_keys, shortcut_reference_entries,
 };
 use manta_app::ui::theme_runtime::{current_ui_prefs, palette, save_ui_prefs, with_alpha};
 
@@ -29,6 +29,8 @@ pub struct ShortcutsDialog {
     search: Entity<InputState>,
     overrides: BTreeMap<String, String>,
     recording_id: Option<&'static str>,
+    record_sub: Option<Subscription>,
+    notice: Option<(bool, String)>,
     focus: FocusHandle,
     _sub: Subscription,
 }
@@ -46,6 +48,8 @@ impl ShortcutsDialog {
             search,
             overrides,
             recording_id: None,
+            record_sub: None,
+            notice: None,
             focus: cx.focus_handle(),
             _sub: sub,
         }
@@ -56,44 +60,100 @@ impl ShortcutsDialog {
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
+        self.stop_recording();
         cx.emit(ShortcutsDialogEvent::Closed);
     }
 
+    fn stop_recording(&mut self) {
+        self.recording_id = None;
+        self.record_sub = None;
+    }
+
     fn start_recording(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_recording();
         self.recording_id = Some(id);
+        self.notice = None;
+        let weak = cx.entity().downgrade();
+        let sub = cx.intercept_keystrokes(move |ev: &KeystrokeEvent, _window, cx| {
+            let ks = ev.keystroke.clone();
+            let handled = weak
+                .update(cx, |this, cx| {
+                    let Some(rec_id) = this.recording_id else {
+                        return false;
+                    };
+                    if ks.key.eq_ignore_ascii_case("escape") {
+                        this.stop_recording();
+                        this.notice = None;
+                        cx.notify();
+                        return true;
+                    }
+                    let key_lower = ks.key.to_ascii_lowercase();
+                    if matches!(
+                        key_lower.as_str(),
+                        "control" | "shift" | "alt" | "platform" | "meta" | "super"
+                    ) {
+                        return true;
+                    }
+                    if let Some(binding) = keystroke_to_binding(&ks) {
+                        this.save_override(rec_id, binding, cx);
+                    } else {
+                        this.notice = Some((
+                            true,
+                            "Use Ctrl/Cmd/Alt + key or F1–F12 (Esc to cancel).".into(),
+                        ));
+                        cx.notify();
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if handled {
+                cx.stop_propagation();
+            }
+        });
+        self.record_sub = Some(sub);
         self.focus.focus(window, cx);
         cx.notify();
     }
 
     fn save_override(&mut self, id: &'static str, binding: String, cx: &mut Context<Self>) {
+        let conflict = find_shortcut_conflict(id, &binding, &self.overrides);
         self.overrides.insert(id.to_string(), binding.clone());
         let next = self.overrides.clone();
         save_ui_prefs(cx, move |p| {
             p.shortcut_overrides.insert(id.to_string(), binding);
         });
         rebind_keys(&next, cx);
-        self.recording_id = None;
+        self.stop_recording();
+        self.notice = conflict.map(|c| {
+            (
+                false,
+                format!("Shadows \"{}\" ({}). New binding takes priority.", c.action, c.scope),
+            )
+        });
         cx.notify();
     }
 
     fn reset_one(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        self.stop_recording();
         self.overrides.remove(id);
         let next = self.overrides.clone();
         save_ui_prefs(cx, move |p| {
             p.shortcut_overrides.remove(id);
         });
         rebind_keys(&next, cx);
+        self.notice = None;
         cx.notify();
     }
 
     fn reset_all(&mut self, cx: &mut Context<Self>) {
+        self.stop_recording();
         self.overrides.clear();
         let next = self.overrides.clone();
         save_ui_prefs(cx, |p| {
             p.shortcut_overrides.clear();
         });
         rebind_keys(&next, cx);
-        self.recording_id = None;
+        self.notice = None;
         cx.notify();
     }
 }
@@ -104,7 +164,7 @@ impl Render for ShortcutsDialog {
         let (size, policy, allow_esc) = modal_spec(ModalKind::Shortcuts, false, false);
         let query = self.search.read(cx).value().to_string();
         let total = shortcut_reference_entries().len();
-        let entries = filter_shortcut_entries(&query);
+        let entries = filter_shortcut_entries(&query, &self.overrides);
         let shown = entries.len();
         let recording = self.recording_id;
 
@@ -186,7 +246,9 @@ impl Render for ShortcutsDialog {
                     .justify_between()
                     .gap_2()
                     .when(is_recording, |d| d.bg(with_alpha(p.accent, 0.14)))
-                    .when(!is_recording, |d| d.hover(|s| s.bg(rgb(p.hover))))
+                    .when(!is_recording && entry.rebindable(), |d| {
+                        d.hover(|s| s.bg(rgb(p.hover)))
+                    })
                     .when(entry.rebindable(), |d| {
                         d.cursor_pointer()
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -199,7 +261,7 @@ impl Render for ShortcutsDialog {
                             .min_w_0()
                             .truncate()
                             .text_sm()
-                            .text_color(rgb(p.text))
+                            .text_color(rgb(if entry.rebindable() { p.text } else { p.muted }))
                             .child(entry.action),
                     );
 
@@ -228,6 +290,7 @@ impl Render for ShortcutsDialog {
                                     )
                                     .xsmall()
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
                                         this.reset_one(id_for_reset, cx);
                                     })),
                                 )
@@ -247,14 +310,30 @@ impl Render for ShortcutsDialog {
             .flex_col()
             .min_h_0()
             .child(search_strip)
+            .when_some(self.notice.clone(), |d, (is_err, msg)| {
+                let color = if is_err { p.danger } else { p.warning };
+                d.child(
+                    div()
+                        .px_4()
+                        .py_1p5()
+                        .border_b_1()
+                        .border_color(rgb(p.border))
+                        .bg(with_alpha(color, 0.1))
+                        .text_xs()
+                        .text_color(rgb(color))
+                        .child(msg),
+                )
+            })
             .child(list);
 
         let custom_count = self.overrides.len();
         let footer_text = if query.trim().is_empty() {
             if custom_count > 0 {
-                format!("{total} shortcuts · {custom_count} customized · Click any row to rebind")
+                format!(
+                    "{total} shortcuts · {custom_count} customized · Click a rebindable row to record"
+                )
             } else {
-                format!("{total} shortcuts · Click a row to rebind")
+                format!("{total} shortcuts · Click a rebindable row to record")
             }
         } else {
             format!("{shown} of {total} shortcuts")
@@ -287,11 +366,16 @@ impl Render for ShortcutsDialog {
             size,
             window.viewport_size(),
             policy,
-            allow_esc && recording.is_none(),
+            allow_esc,
             move |_, cx| {
-                if allow_esc && recording.is_none() {
-                    let _ = weak.update(cx, |this, cx| this.close(cx));
-                }
+                let _ = weak.update(cx, |this, cx| {
+                    if this.recording_id.is_some() {
+                        this.stop_recording();
+                        cx.notify();
+                    } else {
+                        this.close(cx);
+                    }
+                });
             },
             "Keyboard Shortcuts",
             None,
@@ -302,22 +386,5 @@ impl Render for ShortcutsDialog {
         )
         .track_focus(&self.focus)
         .focus_trap("shortcuts-dialog", &self.focus)
-        .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-            let Some(rec_id) = this.recording_id else {
-                return;
-            };
-            if ev.keystroke.key.eq_ignore_ascii_case("escape") {
-                this.recording_id = None;
-                window.prevent_default();
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
-            if let Some(binding) = keystroke_to_binding(&ev.keystroke) {
-                this.save_override(rec_id, binding, cx);
-                window.prevent_default();
-                cx.stop_propagation();
-            }
-        }))
     }
 }

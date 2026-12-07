@@ -421,20 +421,21 @@ fn settings_and_shortcuts_chords_respect_terminal_gating() {
 
 #[test]
 fn filter_shortcut_entries_matches_action_keys_and_scope() {
+    let empty = std::collections::BTreeMap::new();
     let all = shortcut_reference_entries();
     assert!(!all.is_empty());
-    assert_eq!(filter_shortcut_entries(""), all);
-    assert_eq!(filter_shortcut_entries("   "), all);
+    assert_eq!(filter_shortcut_entries("", &empty), all);
+    assert_eq!(filter_shortcut_entries("   ", &empty), all);
 
-    let by_action = filter_shortcut_entries("settings");
+    let by_action = filter_shortcut_entries("settings", &empty);
     assert!(by_action.iter().any(|e| e.action.to_lowercase().contains("settings")));
 
     let key_query = if cfg!(target_os = "macos") { "cmd+," } else { "ctrl+," };
-    let by_keys = filter_shortcut_entries(key_query);
+    let by_keys = filter_shortcut_entries(key_query, &empty);
     assert!(by_keys.iter().any(|e| e.keys.eq_ignore_ascii_case(key_query)));
 
-    let by_scope = filter_shortcut_entries("query");
+    let by_scope = filter_shortcut_entries("query", &empty);
     assert!(by_scope.iter().any(|e| e.scope.eq_ignore_ascii_case("query")));
 
-    assert!(filter_shortcut_entries("zzzz_no_such_shortcut").is_empty());
+    assert!(filter_shortcut_entries("zzzz_no_such_shortcut", &empty).is_empty());
 }

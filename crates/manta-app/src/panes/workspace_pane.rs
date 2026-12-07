@@ -22,7 +22,7 @@ use manta_app::ui::components::{
     card, empty_view, engine_badge, env_dot, focus_on_press, ghost_button, icon_button,
     outline_button, primary_button,
 };
-use manta_app::ui::theme_runtime::{mono_font, palette};
+use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 
 use super::Shell;
@@ -45,18 +45,62 @@ fn card_views(
         .collect()
 }
 
+fn render_agent_error_banner(shell: &Shell, cx: &mut Context<Shell>) -> Option<Div> {
+    let err = shell.agent_error.clone()?;
+    let p = palette(cx);
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .bg(with_alpha(p.danger, 0.08))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(rgb(p.danger))
+                    .child(err),
+            )
+            .child(
+                icon_button("dismiss-agent-error", IconName::Close, "Dismiss")
+                    .xsmall()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.agent_error = None;
+                        cx.notify();
+                    })),
+            ),
+    )
+}
+
 pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
+    let error_banner = render_agent_error_banner(shell, cx);
     if let Some((view, _)) = &shell.data_file_view {
-        return div().size_full().child(view.clone());
+        return div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .children(error_banner)
+            .child(div().flex_1().min_h_0().child(view.clone()));
     }
     let p = palette(cx);
-    let pane = div().size_full().flex().flex_col().bg(rgb(p.panel));
+    let pane = div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .bg(rgb(p.panel))
+        .children(error_banner);
     let Some(conn) = shell
         .state
         .selected_connection()
         .and_then(|id| shell.connection(id))
     else {
-        return connection_hub::render(shell, cx);
+        return pane.child(div().flex_1().min_h_0().child(connection_hub::render(shell, cx)));
     };
     let (Some(key), Some(worktree)) = (
         shell
@@ -119,18 +163,6 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
             strip_frame(cx)
                 .child(div().flex_1())
                 .child(plus_slot(shell, None, cx)),
-        )
-    })
-    .when_some(shell.agent_error.clone(), |d, err| {
-        d.child(
-            div()
-                .px_3()
-                .py_1()
-                .border_b_1()
-                .border_color(rgb(p.border))
-                .text_xs()
-                .text_color(rgb(p.danger))
-                .child(err),
         )
     })
     .child(

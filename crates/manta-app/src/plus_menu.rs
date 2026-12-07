@@ -12,6 +12,12 @@ pub enum PlusAction {
     Approvals,
     /// Opens an interactive native database CLI (`psql`, `mysql`, `sqlite3`, `duckdb`) tab.
     OpenDbCli,
+    /// Opens the ER Diagram tab for the active database.
+    OpenErDiagram,
+    /// Opens the Compare & Sync tab for the active database.
+    OpenCompareSync,
+    /// Opens the Server Dashboard & Maintenance tab for the active database.
+    OpenServerDashboard,
     /// Opens the agent as a tab of the group whose "+" was used.
     LaunchAgent {
         kind: AgentKind,
@@ -66,6 +72,9 @@ pub fn plus_menu_entries(detected: &[(AgentKind, bool)], read_only: bool) -> Vec
         },
         action("Approvals", Some("Ctrl+Shift+A"), PlusAction::Approvals),
         action("DB CLI Terminal", None, PlusAction::OpenDbCli),
+        action("ER Diagram", Some("Ctrl+Shift+D"), PlusAction::OpenErDiagram),
+        action("Compare & Sync", Some("Ctrl+Shift+Y"), PlusAction::OpenCompareSync),
+        action("Server Dashboard", None, PlusAction::OpenServerDashboard),
     ];
     let agents = detected
         .iter()

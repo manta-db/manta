@@ -193,6 +193,7 @@ pub fn render(shell: &Shell, inspector: Option<AnyElement>, cx: &mut Context<She
         .child(
             div()
                 .id("right-dock")
+                .track_focus(&shell.right_dock_focus)
                 .size_full()
                 .flex()
                 .flex_col()

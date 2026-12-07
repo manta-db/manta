@@ -15,7 +15,7 @@ use manta_app::ui::brand::agent_icon;
 use manta_app::ui::components::{kbd, section_label};
 use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, PaletteTarget, search};
 use manta_app::ui::shortcuts::{
-    COMMAND_PALETTE, CloseOverlay, ConfirmSelection, SelectNext, SelectPrev,
+    COMMAND_PALETTE, CloseOverlay, ConfirmSelection, SelectNext, SelectPrev, swallow_app_shortcuts,
 };
 use manta_app::ui::theme_runtime::palette;
 
@@ -125,6 +125,7 @@ fn item_icon(item: &PaletteItem) -> IconName {
             AppAction::OpenMantaBundle => IconName::Folder,
             AppAction::OpenProfiles => IconName::KeyRound,
             AppAction::OpenCloudDiscovery => IconName::Globe,
+            AppAction::LinkSqlFolder => IconName::Folder,
             AppAction::OpenSettings => IconName::Settings,
             AppAction::OpenShortcuts => IconName::Keyboard,
         },
@@ -181,9 +182,11 @@ pub fn render(state: &PaletteState, cx: &mut Context<Shell>) -> Stateful<Div> {
     }
 
     let search_focus = state.search.focus_handle(cx);
-    let panel = div()
-        .id("command-palette")
-        .key_context(COMMAND_PALETTE)
+    let panel = swallow_app_shortcuts(
+        div()
+            .id("command-palette")
+            .key_context(COMMAND_PALETTE),
+    )
         .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.step_palette(-1, cx)))
         .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.step_palette(1, cx)))
         .on_action(

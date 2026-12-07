@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use gpui_kit::{
-    Action, App, InteractiveElement, KeyBinding, KeyBindingContextPredicate, Keystroke,
+    Action, App, Global, InteractiveElement, KeyBinding, KeyBindingContextPredicate, Keystroke,
     OperatingSystem,
 };
 
@@ -513,7 +513,8 @@ pub fn format_binding_label(binding: &str) -> String {
 }
 
 /// Converts a captured GPUI [`Keystroke`] into a persistable binding string, returning `None`
-/// for bare modifier keys or plain Escape (used to cancel recording).
+/// for bare modifier keys, Escape (used to cancel recording), or bare unmodified non-function
+/// keys (which would hijack typing/navigation).
 pub fn keystroke_to_binding(ks: &Keystroke) -> Option<String> {
     let key = ks.key.to_ascii_lowercase();
     if key.is_empty()
@@ -522,6 +523,14 @@ pub fn keystroke_to_binding(ks: &Keystroke) -> Option<String> {
             "control" | "shift" | "alt" | "platform" | "meta" | "super" | "escape"
         )
     {
+        return None;
+    }
+    let has_primary_mod = ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt;
+    let is_fn_key = key
+        .strip_prefix('f')
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some_and(|n| (1..=12).contains(&n));
+    if !has_primary_mod && !is_fn_key {
         return None;
     }
     let mut parts = Vec::new();
@@ -743,8 +752,12 @@ pub fn shortcut_reference_entries() -> Vec<ShortcutEntry> {
     ]
 }
 
-/// Filters [`shortcut_reference_entries`] case-insensitively across `action`, `keys`, and `scope`.
-pub fn filter_shortcut_entries(query: &str) -> Vec<ShortcutEntry> {
+/// Filters [`shortcut_reference_entries`] case-insensitively across `action`, effective `keys`,
+/// and `scope`.
+pub fn filter_shortcut_entries(
+    query: &str,
+    overrides: &BTreeMap<String, String>,
+) -> Vec<ShortcutEntry> {
     let trimmed = query.trim().to_lowercase();
     let entries = shortcut_reference_entries();
     if trimmed.is_empty() {
@@ -755,7 +768,7 @@ pub fn filter_shortcut_entries(query: &str) -> Vec<ShortcutEntry> {
         .into_iter()
         .filter(|entry| {
             let action = entry.action.to_lowercase();
-            let keys = entry.keys.to_lowercase();
+            let keys = effective_shortcut_label(entry, overrides).to_lowercase();
             let scope = entry.scope.to_lowercase();
             terms
                 .iter()
@@ -764,15 +777,179 @@ pub fn filter_shortcut_entries(query: &str) -> Vec<ShortcutEntry> {
         .collect()
 }
 
-/// Registers [`key_bindings`]; call once at startup.
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys(key_bindings());
+/// Checks whether binding `id` to `binding` collides with another entry's effective shortcut
+/// in an overlapping scope (same scope, or either entry is `Global`).
+pub fn find_shortcut_conflict(
+    id: &str,
+    binding: &str,
+    overrides: &BTreeMap<String, String>,
+) -> Option<ShortcutEntry> {
+    let entries = shortcut_reference_entries();
+    let target_scope = entries.iter().find(|e| e.id == id)?.scope;
+    let formatted = format_binding_label(binding).to_lowercase();
+    entries.into_iter().find(|entry| {
+        if entry.id == id {
+            return false;
+        }
+        let scopes_overlap =
+            entry.scope == target_scope || entry.scope == "Global" || target_scope == "Global";
+        if !scopes_overlap {
+            return false;
+        }
+        let eff = effective_shortcut_label(entry, overrides).to_lowercase();
+        eff.split('/').any(|part| part.trim() == formatted)
+    })
 }
 
-/// Applies custom shortcut overrides on top of defaults (last-bound-wins in GPUI).
-pub fn rebind_keys(overrides: &BTreeMap<String, String>, cx: &mut App) {
+/// Snapshot of non-Manta keybindings (e.g. `gpui_kit` widget defaults) captured before Manta
+/// registers its own shortcuts, so live rebinding can rebuild cleanly without losing widget keys.
+struct BaselineKeyBindings(Vec<KeyBinding>);
+
+impl Global for BaselineKeyBindings {}
+
+fn default_bindings_filtered(overridden: &std::collections::HashSet<&str>) -> Vec<KeyBinding> {
+    let has = |id: &str| overridden.contains(id);
+    let mut out = Vec::new();
+    if !has("open_palette") {
+        out.push(app_binding("ctrl-k", OpenPalette));
+        out.push(app_binding("ctrl-shift-p", OpenPalette));
+    }
+    if !has("open_table") {
+        out.push(app_binding("ctrl-o", OpenTable));
+    }
+    if !has("new_query") {
+        out.push(app_binding("ctrl-n", NewQuery));
+    }
+    if !has("open_approvals") {
+        out.push(app_binding("ctrl-shift-a", OpenApprovals));
+    }
+    if !has("toggle_explorer") {
+        out.push(app_binding("ctrl-b", ToggleExplorer));
+    }
+    if !has("toggle_right_dock") {
+        out.push(app_binding("ctrl-shift-b", ToggleRightDock));
+    }
+    if !has("export_data") {
+        out.push(app_binding(EXPORT_KEYS, ExportData));
+    }
+    if !has("import_file") {
+        out.push(app_binding(IMPORT_KEYS, ImportFile));
+    }
+    if !has("open_er_diagram") {
+        out.push(app_binding(ER_DIAGRAM_KEYS, OpenErDiagram));
+    }
+    if !has("open_compare_sync") {
+        out.push(app_binding(COMPARE_SYNC_KEYS, OpenCompareSync));
+    }
+    if !has("open_settings") {
+        out.push(app_binding(SETTINGS_KEYS, OpenSettings));
+    }
+    if !has("open_shortcuts") {
+        out.push(app_binding(SHORTCUTS_KEYS, OpenShortcuts));
+    }
+    out.extend([
+        app_binding("escape", CloseOverlay),
+        KeyBinding::new("up", SelectPrev, Some(COMMAND_PALETTE)),
+        KeyBinding::new("down", SelectNext, Some(COMMAND_PALETTE)),
+        KeyBinding::new("enter", ConfirmSelection, Some(COMMAND_PALETTE)),
+        KeyBinding::new("escape", CloseOverlay, Some(COMMAND_PALETTE)),
+        KeyBinding::new("up", SelectPrev, Some(PLUS_MENU)),
+        KeyBinding::new("down", SelectNext, Some(PLUS_MENU)),
+        KeyBinding::new("enter", ConfirmSelection, Some(PLUS_MENU)),
+        KeyBinding::new("up", SelectPrev, Some(ENGINE_PICKER)),
+        KeyBinding::new("down", SelectNext, Some(ENGINE_PICKER)),
+        KeyBinding::new("enter", ConfirmSelection, Some(ENGINE_PICKER)),
+    ]);
+    if !has("save_query") {
+        out.push(KeyBinding::new(SAVE_QUERY_KEYS, SaveQuery, Some(QUERY_VIEW)));
+    }
+    if !has("run_query") {
+        out.push(KeyBinding::new(RUN_KEYS, RunQuery, Some(QUERY_VIEW)));
+    }
+    if !has("run_all_queries") {
+        out.push(KeyBinding::new(RUN_ALL_KEYS, RunAllQueries, Some(QUERY_VIEW)));
+    }
+    if !has("format_query") {
+        out.push(KeyBinding::new(FORMAT_QUERY_KEYS, FormatQuery, Some(QUERY_VIEW)));
+    }
+    if !has("explain_query") {
+        out.push(KeyBinding::new(EXPLAIN_KEYS, ExplainQuery, Some(QUERY_VIEW)));
+    }
+    if !has("explain_analyze") {
+        out.push(KeyBinding::new(
+            EXPLAIN_ANALYZE_KEYS,
+            ExplainAnalyzeQuery,
+            Some(QUERY_VIEW),
+        ));
+    }
+    if !has("toggle_history") {
+        out.push(KeyBinding::new(HISTORY_KEYS, ToggleHistory, Some(QUERY_VIEW)));
+    }
+    out.extend([
+        KeyBinding::new("up", SelectPrev, Some(HISTORY_DRAWER)),
+        KeyBinding::new("down", SelectNext, Some(HISTORY_DRAWER)),
+        KeyBinding::new("enter", ConfirmSelection, Some(HISTORY_LIST)),
+        KeyBinding::new("delete", DeleteHistoryRun, Some(HISTORY_LIST)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-backspace", DeleteHistoryRun, Some(HISTORY_LIST)),
+        KeyBinding::new(COPY_KEYS, CopyHistoryRun, Some(HISTORY_LIST)),
+    ]);
+    if !has("peek_reference") {
+        out.push(KeyBinding::new(PEEK_KEYS, PeekReference, Some(TABLE_GRID)));
+    }
+    out.push(KeyBinding::new("space", ToggleInspector, Some(TABLE_GRID)));
+    if !has("commit_staged") {
+        out.push(KeyBinding::new(
+            COMMIT_STAGED_KEYS,
+            CommitStaged,
+            Some(TABLE_GRID),
+        ));
+        out.push(KeyBinding::new(
+            COMMIT_STAGED_KEYS,
+            CommitStaged,
+            Some(CELL_INSPECTOR),
+        ));
+    }
+    out.push(KeyBinding::new(COPY_KEYS, CopyGridCell, Some(TABLE_GRID)));
+    if !has("find_in_grid") {
+        out.push(KeyBinding::new(FIND_KEYS, FindInGrid, Some(TABLE_GRID)));
+    }
+    if !has("undo_staged") {
+        out.push(KeyBinding::new(UNDO_KEYS, UndoStaged, Some(TABLE_GRID)));
+    }
+    out.extend([
+        KeyBinding::new("delete", DeleteGridRows, Some(TABLE_GRID)),
+        KeyBinding::new("up", SelectCellUp, Some(TABLE_GRID)),
+        KeyBinding::new("down", SelectCellDown, Some(TABLE_GRID)),
+        KeyBinding::new("left", SelectCellLeft, Some(TABLE_GRID)),
+        KeyBinding::new("right", SelectCellRight, Some(TABLE_GRID)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-backspace", DeleteGridRows, Some(TABLE_GRID)),
+        KeyBinding::new(COPY_KEYS, CopyGridCell, Some(QUERY_RESULT_GRID)),
+        KeyBinding::new(FIND_KEYS, FindInGrid, Some(QUERY_RESULT_GRID)),
+        KeyBinding::new("space", ToggleInspector, Some(QUERY_RESULT_GRID)),
+        KeyBinding::new("up", SelectCellUp, Some(QUERY_RESULT_GRID)),
+        KeyBinding::new("down", SelectCellDown, Some(QUERY_RESULT_GRID)),
+        KeyBinding::new("left", SelectCellLeft, Some(QUERY_RESULT_GRID)),
+        KeyBinding::new("right", SelectCellRight, Some(QUERY_RESULT_GRID)),
+    ]);
+    if !has("refresh_er") {
+        out.push(KeyBinding::new(
+            REFRESH_ER_KEYS,
+            RefreshErDiagram,
+            Some(ER_DIAGRAM),
+        ));
+    }
+    out
+}
+
+/// Builds Manta's full effective keybindings with valid `overrides` replacing defaults and
+/// appended last so overrides win under GPUI's last-bound-wins order.
+pub fn effective_key_bindings(overrides: &BTreeMap<String, String>, cx: &App) -> Vec<KeyBinding> {
     let mut custom = Vec::new();
+    let mut overridden = std::collections::HashSet::new();
     for (id, keys) in overrides {
+        let mut added = false;
         let binding = match id.as_str() {
             "open_palette" => load_app_override(keys, Box::new(OpenPalette), cx),
             "open_table" => load_app_override(keys, Box::new(OpenTable), cx),
@@ -811,6 +988,7 @@ pub fn rebind_keys(overrides: &BTreeMap<String, String>, cx: &mut App) {
                     load_dynamic_binding(keys, Box::new(CommitStaged), Some(CELL_INSPECTOR), cx)
                 {
                     custom.push(b);
+                    added = true;
                 }
                 load_dynamic_binding(keys, Box::new(CommitStaged), Some(TABLE_GRID), cx)
             }
@@ -823,11 +1001,39 @@ pub fn rebind_keys(overrides: &BTreeMap<String, String>, cx: &mut App) {
         };
         if let Some(b) = binding {
             custom.push(b);
+            added = true;
+        }
+        if added {
+            overridden.insert(id.as_str());
         }
     }
-    if !custom.is_empty() {
-        cx.bind_keys(custom);
+    let mut all = default_bindings_filtered(&overridden);
+    all.extend(custom);
+    all
+}
+
+/// Registers [`key_bindings`]; call once at startup after `gpui_kit::init(cx)`.
+pub fn bind_keys(cx: &mut App) {
+    if cx.try_global::<BaselineKeyBindings>().is_none() {
+        let base = cx.key_bindings().borrow().bindings().cloned().collect();
+        cx.set_global(BaselineKeyBindings(base));
     }
+    cx.bind_keys(key_bindings());
+}
+
+/// Rebuilds the live GPUI keymap from baseline widget bindings + effective Manta bindings so
+/// custom overrides and resets take effect immediately without restart.
+pub fn rebind_keys(overrides: &BTreeMap<String, String>, cx: &mut App) {
+    let baseline = cx
+        .try_global::<BaselineKeyBindings>()
+        .map(|b| b.0.clone())
+        .unwrap_or_default();
+    let effective = effective_key_bindings(overrides, cx);
+    cx.clear_key_bindings();
+    if !baseline.is_empty() {
+        cx.bind_keys(baseline);
+    }
+    cx.bind_keys(effective);
 }
 
 #[cfg(test)]
@@ -958,5 +1164,36 @@ mod tests {
 
         let ks = parse_dynamic_keystroke("ctrl-shift-k").unwrap();
         assert_eq!(keystroke_to_binding(&ks).as_deref(), Some("ctrl-shift-k"));
+    }
+
+    #[test]
+    fn bare_unmodified_keys_are_rejected_for_rebind() {
+        assert!(keystroke_to_binding(&Keystroke::parse("a").unwrap()).is_none());
+        assert!(keystroke_to_binding(&Keystroke::parse("space").unwrap()).is_none());
+        assert!(keystroke_to_binding(&Keystroke::parse("enter").unwrap()).is_none());
+        assert_eq!(
+            keystroke_to_binding(&Keystroke::parse("f5").unwrap()).as_deref(),
+            Some("f5")
+        );
+        assert_eq!(
+            keystroke_to_binding(&Keystroke::parse("ctrl-k").unwrap()).as_deref(),
+            Some("ctrl-k")
+        );
+    }
+
+    #[test]
+    fn filter_shortcut_entries_matches_custom_override_labels() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("open_table".into(), "ctrl-shift-t".into());
+        let matches = filter_shortcut_entries("ctrl+shift+t", &overrides);
+        assert!(matches.iter().any(|e| e.id == "open_table"));
+    }
+
+    #[test]
+    fn find_shortcut_conflict_detects_same_scope_collision() {
+        let overrides = BTreeMap::new();
+        let conflict = find_shortcut_conflict("open_table", "ctrl-n", &overrides);
+        assert_eq!(conflict.map(|e| e.id), Some("new_query"));
+        assert!(find_shortcut_conflict("open_table", "ctrl-alt-9", &overrides).is_none());
     }
 }

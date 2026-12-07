@@ -21,6 +21,7 @@ use manta_app::ui::components::{
     card, danger_button, empty_view, ghost_button, icon_button, kind_pill_colors, pill,
     primary_button,
 };
+use manta_app::ui::shortcuts::CloseOverlay;
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_app::ui::tokens::Palette;
 use manta_core::MantaError;
@@ -476,6 +477,15 @@ impl Render for ApprovalCard {
             .flex_col()
             .flex_none()
             .overflow_hidden()
+            .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| {
+                if this.mode != Mode::View {
+                    this.mode = Mode::View;
+                    this.message = None;
+                    cx.notify();
+                } else {
+                    cx.propagate();
+                }
+            }))
             .when(pending, |d| d.border_color(with_alpha(p.accent, 0.45)))
             .when(expired, |d| d.opacity(0.5))
             .child(self.header(cx))

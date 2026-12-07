@@ -2,6 +2,8 @@
 //! the search that filters and ranks them. The view lives in the binary
 //! (`views/command_palette.rs`).
 
+use std::path::PathBuf;
+
 use manta_core::agent::AgentKind;
 use manta_core::connection::WorktreeKey;
 use manta_core::driver::RoutineInfo;
@@ -75,6 +77,8 @@ pub enum AppAction {
     OpenProfiles,
     /// Opens the Cloud Auth, AWS RDS Discovery, Cloud SQL / Cloudflare Access / SOCKS5 dialog.
     OpenCloudDiscovery,
+    /// Links a local SQL folder to the active worktree.
+    LinkSqlFolder,
     /// Opens the Settings dialog.
     OpenSettings,
     /// Opens the Keyboard Shortcuts reference dialog.
@@ -112,6 +116,10 @@ pub enum PaletteTarget {
     ActivateTab(WorktreeKey, TabId),
     /// Shows the agent's tab and focuses its terminal (by `agent_session_id`).
     FocusAgent(String),
+    /// Opens a saved query by ID in the given worktree.
+    OpenSavedQuery(WorktreeKey, String),
+    /// Opens a `.sql` file from a linked SQL folder in the given worktree.
+    OpenLinkedSql(WorktreeKey, PathBuf),
     Action(AppAction),
 }
 

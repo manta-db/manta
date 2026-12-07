@@ -233,12 +233,18 @@ pub struct Shell {
     rewind_dialog: Option<(Entity<DataRewindDialog>, Subscription)>,
     /// Active Copy / Transfer Table modal, when open.
     transfer_dialog: Option<(Entity<TransferDialog>, Subscription)>,
+    transfer_restore_focus: Option<FocusHandle>,
     /// Active Team Sync / `.manta` bundle export/import modal, when open.
     manta_bundle_dialog: Option<(Entity<MantaBundleDialog>, Subscription)>,
+    manta_bundle_restore_focus: Option<FocusHandle>,
     /// Active Credential & SSH Tunnel Profiles modal, when open.
     profiles_dialog: Option<(Entity<ProfilesDialog>, Subscription)>,
+    profiles_restore_focus: Option<FocusHandle>,
     /// Active Cloud Auth & RDS Discovery modal, when open.
     cloud_discovery_dialog: Option<(Entity<CloudDiscoveryDialog>, Subscription)>,
+    cloud_discovery_restore_focus: Option<FocusHandle>,
+    /// Focus handle for the Right Dock so `Esc` works when the dock is focused.
+    pub(crate) right_dock_focus: FocusHandle,
     /// Standalone Data Files viewer (CSV/TSV/JSON/JSONL/XLSX without a DB connection).
     pub(crate) data_file_view: Option<(Entity<DataFileView>, Subscription)>,
     /// Deferred deep-link or CLI file launch target processed once connections load.
@@ -407,6 +413,13 @@ impl Shell {
                     cx.notify();
                 }
             }),
+            cx.subscribe_in(&plus_menu.custom, window, |shell, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. })
+                    && !shell.plus_menu.custom.read(cx).value().trim().is_empty()
+                {
+                    shell.run_plus_action(PlusAction::CustomCommand, window, cx);
+                }
+            }),
             cx.subscribe(&palette.search, |shell, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     shell.palette.highlight = 0;
@@ -482,9 +495,14 @@ impl Shell {
             backup_restore_focus: None,
             rewind_dialog: None,
             transfer_dialog: None,
+            transfer_restore_focus: None,
             manta_bundle_dialog: None,
+            manta_bundle_restore_focus: None,
             profiles_dialog: None,
+            profiles_restore_focus: None,
             cloud_discovery_dialog: None,
+            cloud_discovery_restore_focus: None,
+            right_dock_focus: cx.focus_handle(),
             data_file_view: None,
             pending_launch: initial_launch,
             linked_sql_cache: HashMap::new(),
@@ -1359,7 +1377,23 @@ impl Shell {
                 .update(cx, |search, cx| search.set_value("", window, cx));
             self.plus_menu.highlight = 0;
         }
+        if !open {
+            self.plus_menu.custom_open = false;
+        }
         self.plus_menu.open = open;
+        cx.notify();
+    }
+
+    pub(crate) fn set_plus_custom_open(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.plus_menu.custom_open = open;
+        if open {
+            self.plus_menu.custom.focus_handle(cx).focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -1371,12 +1405,16 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.plus_menu.open = false;
+        self.plus_menu.custom_open = false;
         match action {
             PlusAction::NewQuery => self.open_query(cx),
             PlusAction::OpenTable => self.open_palette(Some(PaletteKind::Table), window, cx),
             PlusAction::NewTable => self.open_new_table_in_active(window, cx),
             PlusAction::Approvals => self.toggle_approvals(cx),
             PlusAction::OpenDbCli => self.launch_db_cli(window, cx),
+            PlusAction::OpenErDiagram => self.open_er_diagram_in_active(window, cx),
+            PlusAction::OpenCompareSync => self.open_compare_sync_in_active(window, cx),
+            PlusAction::OpenServerDashboard => self.open_server_dashboard_in_active(window, cx),
             PlusAction::LaunchAgent { kind } => self.launch_agent(kind, window, cx),
             PlusAction::CustomCommand => self.launch_agent(AgentKind::Custom, window, cx),
         }
@@ -3204,6 +3242,9 @@ impl Shell {
         if action == PlusAction::CustomCommand
             && self.plus_menu.custom.read(cx).value().trim().is_empty()
         {
+            self.plus_menu.custom_open = true;
+            self.plus_menu.custom.focus_handle(cx).focus(window, cx);
+            cx.notify();
             return;
         }
         self.run_plus_action(action, window, cx);
@@ -3291,6 +3332,14 @@ impl Shell {
                 self.activate_tab(&key, tab, window, cx);
             }
             PaletteTarget::FocusAgent(session_id) => self.focus_agent(&session_id, window, cx),
+            PaletteTarget::OpenSavedQuery(key, id) => {
+                self.show_worktree(key.clone(), cx);
+                self.open_saved_query(&key, &id, cx);
+            }
+            PaletteTarget::OpenLinkedSql(key, path) => {
+                self.show_worktree(key.clone(), cx);
+                self.open_linked_sql_file(&key, path, cx);
+            }
             PaletteTarget::Action(action) => self.run_app_action(action, window, cx),
         }
         cx.notify();
@@ -3365,6 +3414,11 @@ impl Shell {
             AppAction::OpenMantaBundle => self.open_manta_bundle_dialog(window, cx),
             AppAction::OpenProfiles => self.open_profiles_dialog(window, cx),
             AppAction::OpenCloudDiscovery => self.open_cloud_discovery_dialog(window, cx),
+            AppAction::LinkSqlFolder => {
+                if let Some(wk) = self.state.active_worktree_key().cloned() {
+                    self.link_sql_folder_picker(wk, window, cx);
+                }
+            }
             AppAction::OpenSettings => self.open_settings_dialog(window, cx),
             AppAction::OpenShortcuts => self.open_shortcuts_dialog(window, cx),
         }
@@ -3426,6 +3480,11 @@ impl Shell {
                 "Open DB CLI Terminal",
                 active_location.clone(),
                 AppAction::OpenDbCli,
+            ));
+            items.push(action(
+                "Link SQL Folder…",
+                active_location.clone(),
+                AppAction::LinkSqlFolder,
             ));
         }
         items.push(action("New Connection…", None, AppAction::NewConnection));
@@ -3686,6 +3745,29 @@ impl Shell {
                 }
             }
         }
+        if let Some(wk) = active.as_ref() {
+            let location = self.location(wk);
+            for saved in self.library.read(cx).data().saved(wk) {
+                items.push(PaletteItem {
+                    title: saved.name.clone(),
+                    subtitle: Some(format!("{location} · Saved query")),
+                    kind: PaletteKind::Tab,
+                    target: PaletteTarget::OpenSavedQuery(wk.clone(), saved.id.clone()),
+                });
+            }
+            let wk_id =
+                manta_app::workspace_folders::worktree_folder_key(&wk.connection_id, &wk.database);
+            if let Some(files) = self.linked_sql_cache.get(&wk_id) {
+                for file in files {
+                    items.push(PaletteItem {
+                        title: file.rel_path.clone(),
+                        subtitle: Some(format!("{location} · Linked SQL")),
+                        kind: PaletteKind::Tab,
+                        target: PaletteTarget::OpenLinkedSql(wk.clone(), file.abs_path.clone()),
+                    });
+                }
+            }
+        }
         items
     }
 
@@ -3858,18 +3940,14 @@ impl Shell {
             }
         } else if let Some((dialog, _)) = &self.transfer_dialog {
             if !dialog.read(cx).is_running() {
-                self.transfer_dialog = None;
-                cx.notify();
+                self.close_transfer_dialog(window, cx);
             }
         } else if self.manta_bundle_dialog.is_some() {
-            self.manta_bundle_dialog = None;
-            cx.notify();
+            self.close_manta_bundle_dialog(window, cx);
         } else if self.profiles_dialog.is_some() {
-            self.profiles_dialog = None;
-            cx.notify();
+            self.close_profiles_dialog(window, cx);
         } else if self.cloud_discovery_dialog.is_some() {
-            self.cloud_discovery_dialog = None;
-            cx.notify();
+            self.close_cloud_discovery_dialog(window, cx);
         } else if let Some((dialog, _)) = &self.backup_dialog {
             if !dialog.read(cx).is_running() {
                 self.close_backup_restore_dialog(window, cx);
@@ -4697,6 +4775,21 @@ impl Shell {
         .detach();
     }
 
+    /// Dismisses transient popovers/menus/palette before opening a modal dialog.
+    pub(crate) fn dismiss_overlays_for_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.palette.open {
+            self.close_palette(window, cx);
+        }
+        if self.plus_menu.open {
+            self.set_plus_menu_open(self.plus_menu.group, false, window, cx);
+        }
+        self.dismiss_explorer_popovers();
+    }
+
     pub(crate) fn open_manta_bundle_dialog(
         &mut self,
         window: &mut Window,
@@ -4705,38 +4798,64 @@ impl Shell {
         if self.has_modal_open(cx) {
             return;
         }
+        self.dismiss_overlays_for_modal(window, cx);
         let conns = match &self.connections {
             Loadable::Ready(list) => list.clone(),
             _ => Vec::new(),
         };
         let store = self.services.store.clone();
         let dlg = cx.new(|cx| MantaBundleDialog::new(store, conns, window, cx));
-        let sub = cx.subscribe(&dlg, |this, _, event: &MantaBundleEvent, cx| match event {
-            MantaBundleEvent::ConnectionsChanged => {
-                this.reload_connections(cx);
-            }
-            MantaBundleEvent::Closed => {
-                this.manta_bundle_dialog = None;
-                cx.notify();
+        let sub = cx.subscribe_in(&dlg, window, |this, _, event: &MantaBundleEvent, window, cx| {
+            match event {
+                MantaBundleEvent::ConnectionsChanged => {
+                    this.reload_connections(cx);
+                }
+                MantaBundleEvent::Closed => {
+                    this.close_manta_bundle_dialog(window, cx);
+                }
             }
         });
+        self.manta_bundle_restore_focus = window.focused(cx);
         dlg.update(cx, |d, cx| d.focus_initial(window, cx));
         self.manta_bundle_dialog = Some((dlg, sub));
         cx.notify();
+    }
+
+    fn close_manta_bundle_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.manta_bundle_dialog.take().is_some() {
+            let restore = self
+                .manta_bundle_restore_focus
+                .take()
+                .unwrap_or_else(|| self.focus.clone());
+            restore.focus(window, cx);
+            cx.notify();
+        }
     }
 
     pub(crate) fn open_profiles_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_modal_open(cx) {
             return;
         }
+        self.dismiss_overlays_for_modal(window, cx);
         let dlg = cx.new(|cx| ProfilesDialog::new(window, cx));
-        let sub = cx.subscribe(&dlg, |this, _, _: &ProfilesDialogEvent, cx| {
-            this.profiles_dialog = None;
-            cx.notify();
+        let sub = cx.subscribe_in(&dlg, window, |this, _, _: &ProfilesDialogEvent, window, cx| {
+            this.close_profiles_dialog(window, cx);
         });
+        self.profiles_restore_focus = window.focused(cx);
         dlg.update(cx, |d, cx| d.focus_initial(window, cx));
         self.profiles_dialog = Some((dlg, sub));
         cx.notify();
+    }
+
+    fn close_profiles_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.profiles_dialog.take().is_some() {
+            let restore = self
+                .profiles_restore_focus
+                .take()
+                .unwrap_or_else(|| self.focus.clone());
+            restore.focus(window, cx);
+            cx.notify();
+        }
     }
 
     fn send_prompt_to_agent(
@@ -4779,20 +4898,36 @@ impl Shell {
         if self.has_modal_open(cx) {
             return;
         }
+        self.dismiss_overlays_for_modal(window, cx);
         let store = self.services.store.clone();
         let dlg = cx.new(|cx| CloudDiscoveryDialog::new(store, window, cx));
-        let sub = cx.subscribe(&dlg, |this, _, event: &CloudDiscoveryEvent, cx| match event {
-            CloudDiscoveryEvent::ConnectionsChanged => {
-                this.reload_connections(cx);
-            }
-            CloudDiscoveryEvent::Closed => {
-                this.cloud_discovery_dialog = None;
-                cx.notify();
-            }
-        });
+        let sub = cx.subscribe_in(
+            &dlg,
+            window,
+            |this, _, event: &CloudDiscoveryEvent, window, cx| match event {
+                CloudDiscoveryEvent::ConnectionsChanged => {
+                    this.reload_connections(cx);
+                }
+                CloudDiscoveryEvent::Closed => {
+                    this.close_cloud_discovery_dialog(window, cx);
+                }
+            },
+        );
+        self.cloud_discovery_restore_focus = window.focused(cx);
         dlg.update(cx, |d, cx| d.focus_initial(window, cx));
         self.cloud_discovery_dialog = Some((dlg, sub));
         cx.notify();
+    }
+
+    fn close_cloud_discovery_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cloud_discovery_dialog.take().is_some() {
+            let restore = self
+                .cloud_discovery_restore_focus
+                .take()
+                .unwrap_or_else(|| self.focus.clone());
+            restore.focus(window, cx);
+            cx.notify();
+        }
     }
 
     fn open_initial_data_file_if_requested(
@@ -4928,6 +5063,7 @@ impl Shell {
         if self.has_modal_open(cx) {
             return;
         }
+        self.dismiss_overlays_for_modal(window, cx);
         let Some(src_conn) = self.connection(&src_key.connection_id).cloned() else {
             return;
         };
@@ -4950,18 +5086,29 @@ impl Shell {
                 cx,
             )
         });
+        self.transfer_restore_focus = window.focused(cx);
         dlg.update(cx, |d, cx| d.focus_initial(window, cx));
-        let sub = cx.subscribe(&dlg, |this, _, ev: &TransferEvent, cx| match ev {
+        let sub = cx.subscribe_in(&dlg, window, |this, _, ev: &TransferEvent, window, cx| match ev {
             TransferEvent::Completed(target_key) => {
                 this.load_objects(target_key.clone(), cx);
             }
             TransferEvent::Closed => {
-                this.transfer_dialog = None;
-                cx.notify();
+                this.close_transfer_dialog(window, cx);
             }
         });
         self.transfer_dialog = Some((dlg, sub));
         cx.notify();
+    }
+
+    fn close_transfer_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.transfer_dialog.take().is_some() {
+            let restore = self
+                .transfer_restore_focus
+                .take()
+                .unwrap_or_else(|| self.focus.clone());
+            restore.focus(window, cx);
+            cx.notify();
+        }
     }
 
     pub(crate) fn open_table_op(

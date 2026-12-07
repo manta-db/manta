@@ -35,6 +35,8 @@ pub struct PlusMenuState {
     pub detected: Vec<(AgentKind, bool)>,
     /// Keyboard highlight: a position in the filtered entries.
     pub highlight: usize,
+    /// Controlled open state of the "Custom command" submenu popover so Enter can open it.
+    pub custom_open: bool,
 }
 
 impl PlusMenuState {
@@ -46,6 +48,7 @@ impl PlusMenuState {
             custom: cx.new(|cx| InputState::new(window, cx).placeholder("aider --model sonnet")),
             detected: Vec::new(),
             highlight: 0,
+            custom_open: false,
         }
     }
 }
@@ -133,6 +136,9 @@ fn entry_icon(action: PlusAction) -> IconName {
         PlusAction::NewTable => IconName::TableProperties,
         PlusAction::Approvals => IconName::Shield,
         PlusAction::OpenDbCli => IconName::Terminal,
+        PlusAction::OpenErDiagram => IconName::Network,
+        PlusAction::OpenCompareSync => IconName::ArrowLeftRight,
+        PlusAction::OpenServerDashboard => IconName::Activity,
         PlusAction::LaunchAgent { kind, .. } => agent_icon(kind),
         PlusAction::CustomCommand => agent_icon(AgentKind::Custom),
     }
@@ -295,6 +301,10 @@ fn custom_submenu(
     Popover::new(SharedString::from(format!("plus-sub-{label}")))
         .anchor(Anchor::LeftCenter)
         .offset(px(6.))
+        .open(menu.custom_open)
+        .on_open_change(cx.listener(|this, open: &bool, window, cx| {
+            this.set_plus_custom_open(*open, window, cx);
+        }))
         .trigger(trigger)
         .p_1p5()
         .track_focus(&menu.custom.focus_handle(cx))

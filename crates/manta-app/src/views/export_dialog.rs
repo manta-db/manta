@@ -52,7 +52,7 @@ pub struct ExportDialog {
     /// The dialog panel; it traps Tab.
     focus: FocusHandle,
     /// One per format button; the selected one takes focus when the dialog opens.
-    format_focus: [FocusHandle; 7],
+    format_focus: [FocusHandle; FORMATS.len()],
     /// The Cancel button, where Enter cancels instead of exporting.
     cancel_focus: FocusHandle,
     table_input: Entity<InputState>,
@@ -151,6 +151,32 @@ impl ExportDialog {
                 RowsChoice::All,
             ) => (!truncated).then_some(*shown_rows as u64),
         }
+    }
+
+    /// Wrapped row of individually bordered chips so 8 formats never split a single outer border.
+    fn format_chips(&self, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
+        let current = self.model.settings.format;
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .children(FORMATS.iter().enumerate().map(|(i, &(value, label))| {
+                let handle = self.format_focus[i].clone();
+                let selected = value == current;
+                Button::new(("export-format", i))
+                    .label(label)
+                    .small()
+                    .outline()
+                    .selected(selected)
+                    .border_color(rgb(if selected { p.accent } else { p.border }))
+                    .track_focus(&handle)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.set_settings(|s| s.format = value, cx);
+                        handle.focus(window, cx);
+                    }))
+            }))
     }
 
     /// A joined row of choices; the selected one is highlighted.
@@ -503,14 +529,7 @@ impl Render for ExportDialog {
         let can_export = self.model.can_export();
         let title = SharedString::from(self.model.title());
         let subtitle = SharedString::from(self.subtitle.clone());
-        let format = self.segmented(
-            "export-format",
-            &FORMATS,
-            self.model.settings.format,
-            |s, v| s.format = v,
-            Some(&self.format_focus),
-            cx,
-        );
+        let format = self.format_chips(cx);
         let staged = self.model.staged_hint().map(|hint| {
             div()
                 .flex()
@@ -747,5 +766,21 @@ impl RenderOnce for Choice {
                 });
             self.dress(check, focused, window, cx).into_any_element()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FORMATS;
+    use manta_app::export::options::ExportFormat;
+
+    #[::core::prelude::v1::test]
+    fn parquet_format_index_is_within_format_focus_bounds() {
+        let idx = FORMATS
+            .iter()
+            .position(|(f, _)| *f == ExportFormat::Parquet)
+            .expect("Parquet present in FORMATS");
+        assert_eq!(idx, 7);
+        assert!(idx < FORMATS.len());
     }
 }

@@ -21,6 +21,9 @@ fn plus_menu_entries_order_and_shortcuts() {
             "New Table",
             "Approvals",
             "DB CLI Terminal",
+            "ER Diagram",
+            "Compare & Sync",
+            "Server Dashboard",
             "Claude Code",
             "Codex",
             "Custom command"
@@ -35,6 +38,9 @@ fn plus_menu_entries_order_and_shortcuts() {
             None,
             Some("Ctrl+Shift+A"),
             None,
+            Some("Ctrl+Shift+D"),
+            Some("Ctrl+Shift+Y"),
+            None,
             None,
             None,
             None
@@ -43,23 +49,26 @@ fn plus_menu_entries_order_and_shortcuts() {
     let separators: Vec<_> = entries.iter().map(|e| e.separator_before).collect();
     assert_eq!(
         separators,
-        [false, false, false, false, false, true, false, false]
+        [false, false, false, false, false, false, false, false, true, false, false]
     );
     assert_eq!(entries[0].action, PlusAction::NewQuery);
     assert_eq!(entries[2].action, PlusAction::NewTable);
     assert_eq!(entries[3].action, PlusAction::Approvals);
     assert_eq!(entries[4].action, PlusAction::OpenDbCli);
+    assert_eq!(entries[5].action, PlusAction::OpenErDiagram);
+    assert_eq!(entries[6].action, PlusAction::OpenCompareSync);
+    assert_eq!(entries[7].action, PlusAction::OpenServerDashboard);
     assert_eq!(
-        entries[5].action,
+        entries[8].action,
         PlusAction::LaunchAgent {
             kind: AgentKind::ClaudeCode
         }
     );
-    assert_eq!(entries[7].action, PlusAction::CustomCommand);
+    assert_eq!(entries[10].action, PlusAction::CustomCommand);
     // Detected agent enabled, undetected one disabled; the custom command is always there.
-    assert!(entries[5].enabled);
-    assert!(!entries[6].enabled);
-    assert!(entries[7].enabled);
+    assert!(entries[8].enabled);
+    assert!(!entries[9].enabled);
+    assert!(entries[10].enabled);
     assert!(entries[0].enabled && entries[2].enabled && entries[3].enabled && entries[4].enabled);
 }
 
@@ -111,22 +120,23 @@ fn new_table_entry_is_disabled_with_hint_when_read_only() {
 #[test]
 fn highlight_steps_over_disabled_entries_and_wraps() {
     // New Query (0), Open Table… (1), New Table (2), Approvals (3), DB CLI Terminal (4),
-    // Claude Code (5), Codex (6, not found), Custom command (7).
+    // ER Diagram (5), Compare & Sync (6), Server Dashboard (7),
+    // Claude Code (8), Codex (9, not found), Custom command (10).
     let entries = plus_menu_entries(
         &[(AgentKind::ClaudeCode, true), (AgentKind::Codex, false)],
         false,
     );
     assert_eq!(step_highlight(&entries, 0, 1), Some(1));
     assert_eq!(
-        step_highlight(&entries, 5, 1),
-        Some(7),
+        step_highlight(&entries, 8, 1),
+        Some(10),
         "skips the disabled Codex"
     );
-    assert_eq!(step_highlight(&entries, 7, -1), Some(5));
-    assert_eq!(step_highlight(&entries, 7, 1), Some(0), "wraps to the top");
+    assert_eq!(step_highlight(&entries, 10, -1), Some(8));
+    assert_eq!(step_highlight(&entries, 10, 1), Some(0), "wraps to the top");
     assert_eq!(
         step_highlight(&entries, 0, -1),
-        Some(7),
+        Some(10),
         "wraps to the bottom"
     );
     assert_eq!(
@@ -153,7 +163,7 @@ fn search_filters_by_label_case_insensitively() {
     );
     assert_eq!(
         labels(&filter_plus_entries(entries.clone(), "co")),
-        ["Claude Code", "Codex", "Custom command"]
+        ["Compare & Sync", "Claude Code", "Codex", "Custom command"]
     );
     assert_eq!(
         labels(&filter_plus_entries(entries.clone(), "  QUERY ")),
