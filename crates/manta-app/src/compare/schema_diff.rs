@@ -3,8 +3,82 @@
 use manta_core::connection::EngineKind;
 use manta_core::driver::{ColumnInfo, ForeignKeyInfo, IndexInfo, ObjectSchema};
 
-use crate::compare::DiffStatus;
+use crate::compare::{DiffStatus, engines_schema_sync_compatible};
 use crate::schema_edit::FkAction;
+
+/// Category of a non-table DDL object compared by normalized SQL definition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum DdlObjectKind {
+    View,
+    Function,
+    Procedure,
+    Trigger,
+}
+
+impl DdlObjectKind {
+    /// Human-readable display label for badges and detail headers.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::View => "View",
+            Self::Function => "Function",
+            Self::Procedure => "Procedure",
+            Self::Trigger => "Trigger",
+        }
+    }
+
+    /// Uppercase SQL keyword for this object kind.
+    pub fn sql_keyword(self) -> &'static str {
+        match self {
+            Self::View => "VIEW",
+            Self::Function => "FUNCTION",
+            Self::Procedure => "PROCEDURE",
+            Self::Trigger => "TRIGGER",
+        }
+    }
+}
+
+/// Input DDL object collected from one endpoint (Source or Target).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DdlObjectInput {
+    pub kind: DdlObjectKind,
+    /// Bare view name, or `RoutineInfo::display_name()` (includes signature for PG overloads).
+    pub name: String,
+    pub schema: Option<String>,
+    /// Owning table (driver object ref) for triggers.
+    pub table: Option<String>,
+    /// `None` when the server hides or cannot supply the definition body.
+    pub ddl: Option<String>,
+}
+
+/// Per-object DDL comparison entry (View, Function, Procedure, or Trigger).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DdlObjectDiff {
+    pub kind: DdlObjectKind,
+    pub name: String,
+    pub schema: Option<String>,
+    pub table: Option<String>,
+    pub status: DiffStatus,
+    pub source_ddl: Option<String>,
+    pub target_ddl: Option<String>,
+    pub destructive: bool,
+    pub unsupported_reason: Option<String>,
+    pub checked: bool,
+}
+
+/// Line classification for side-by-side DDL diff rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffLineKind {
+    Context,
+    Added,
+    Removed,
+}
+
+/// Single rendered line in a side-by-side DDL diff pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DdlDiffLine {
+    pub kind: DiffLineKind,
+    pub text: String,
+}
 
 /// Category of a per-table schema difference item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -70,9 +144,11 @@ pub struct SchemaDiffCounts {
     pub selected_tables: usize,
     /// Number of checked child items across `Different` tables.
     pub selected_items: usize,
+    /// Number of checked DDL objects (views, routines, triggers).
+    pub selected_objects: usize,
 }
 
-/// Full schema diff result across all tables in scope.
+/// Full schema diff result across all tables and DDL objects in scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaDiff {
     pub source_engine: EngineKind,
@@ -80,10 +156,11 @@ pub struct SchemaDiff {
     pub source_schema: Option<String>,
     pub target_schema: Option<String>,
     pub tables: Vec<TableSchemaDiff>,
+    pub objects: Vec<DdlObjectDiff>,
 }
 
 impl SchemaDiff {
-    /// Returns status and selection counts across all tables.
+    /// Returns status and selection counts across all tables and DDL objects.
     pub fn counts(&self) -> SchemaDiffCounts {
         let mut counts = SchemaDiffCounts::default();
         for table in &self.tables {
@@ -97,6 +174,17 @@ impl SchemaDiff {
                 counts.selected_tables += 1;
             }
             counts.selected_items += table.items.iter().filter(|item| item.checked).count();
+        }
+        for obj in &self.objects {
+            match obj.status {
+                DiffStatus::OnlySource => counts.only_source += 1,
+                DiffStatus::Different => counts.different += 1,
+                DiffStatus::OnlyTarget => counts.only_target += 1,
+                DiffStatus::Identical => counts.identical += 1,
+            }
+            if obj.checked {
+                counts.selected_objects += 1;
+            }
         }
         counts
     }
@@ -119,6 +207,11 @@ impl SchemaDiff {
                 }
             }
         }
+        for obj in &mut self.objects {
+            obj.checked = obj.status != DiffStatus::Identical
+                && !obj.destructive
+                && obj.unsupported_reason.is_none();
+        }
     }
 
     /// Checks all supported changes, including destructive drops and index/FK recreations.
@@ -139,15 +232,22 @@ impl SchemaDiff {
                 }
             }
         }
+        for obj in &mut self.objects {
+            obj.checked =
+                obj.status != DiffStatus::Identical && obj.unsupported_reason.is_none();
+        }
     }
 
-    /// Clears all table and item selections.
+    /// Clears all table, item, and DDL object selections.
     pub fn clear_selection(&mut self) {
         for table in &mut self.tables {
             table.checked = false;
             for item in &mut table.items {
                 item.checked = false;
             }
+        }
+        for obj in &mut self.objects {
+            obj.checked = false;
         }
     }
 
@@ -207,6 +307,226 @@ impl SchemaDiff {
         }
         table.checked = table.items.iter().any(|i| i.checked);
     }
+
+    /// Toggles selection for DDL object `idx`.
+    pub fn toggle_object(&mut self, idx: usize) {
+        let Some(obj) = self.objects.get_mut(idx) else {
+            return;
+        };
+        if obj.status == DiffStatus::Identical || obj.unsupported_reason.is_some() {
+            obj.checked = false;
+        } else {
+            obj.checked = !obj.checked;
+        }
+    }
+}
+
+/// Normalizes DDL text for comparison by unifying line endings, trimming trailing
+/// whitespace per line, stripping outer blank lines, and removing a trailing semicolon.
+pub fn normalize_ddl(ddl: &str) -> String {
+    let normalized = ddl.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed_lines: Vec<&str> = normalized.lines().map(str::trim_end).collect();
+    let joined = trimmed_lines.join("\n");
+    joined
+        .trim()
+        .trim_end_matches(';')
+        .trim_end()
+        .to_string()
+}
+
+/// Compares non-table DDL objects (views, functions, procedures, triggers) between endpoints.
+pub fn diff_ddl_objects(
+    source: &[DdlObjectInput],
+    target: &[DdlObjectInput],
+    source_engine: EngineKind,
+    target_engine: EngineKind,
+) -> Vec<DdlObjectDiff> {
+    let case_sensitive = is_case_sensitive(source_engine, target_engine);
+    let cross_engine = !engines_schema_sync_compatible(source_engine, target_engine);
+    let mut matched_targets = vec![false; target.len()];
+    let mut out = Vec::new();
+
+    for src in source {
+        let src_key = ident_key(case_sensitive, &src.name);
+        let matched_idx = target.iter().enumerate().position(|(i, tgt)| {
+            !matched_targets[i]
+                && tgt.kind == src.kind
+                && ident_key(case_sensitive, &tgt.name) == src_key
+        });
+
+        if let Some(t_idx) = matched_idx {
+            matched_targets[t_idx] = true;
+            let tgt = &target[t_idx];
+            let status = match (&src.ddl, &tgt.ddl) {
+                (Some(s), Some(t)) if normalize_ddl(s) == normalize_ddl(t) => DiffStatus::Identical,
+                (None, None) => DiffStatus::Identical,
+                _ => DiffStatus::Different,
+            };
+            let unsupported_reason = if status == DiffStatus::Identical {
+                None
+            } else if cross_engine {
+                Some("Cross-engine DDL sync is read-only".to_string())
+            } else if src.ddl.is_none() {
+                Some("Object definition is hidden or unavailable on Source".to_string())
+            } else {
+                None
+            };
+            let checked = status == DiffStatus::Different && unsupported_reason.is_none();
+            out.push(DdlObjectDiff {
+                kind: src.kind,
+                name: src.name.clone(),
+                schema: tgt.schema.clone().or_else(|| src.schema.clone()),
+                table: tgt.table.clone().or_else(|| src.table.clone()),
+                status,
+                source_ddl: src.ddl.clone(),
+                target_ddl: tgt.ddl.clone(),
+                destructive: false,
+                unsupported_reason,
+                checked,
+            });
+        } else {
+            let unsupported_reason = if cross_engine {
+                Some("Cross-engine DDL sync is read-only".to_string())
+            } else if src.ddl.is_none() {
+                Some("Object definition is hidden or unavailable on Source".to_string())
+            } else {
+                None
+            };
+            let checked = unsupported_reason.is_none();
+            out.push(DdlObjectDiff {
+                kind: src.kind,
+                name: src.name.clone(),
+                schema: src.schema.clone(),
+                table: src.table.clone(),
+                status: DiffStatus::OnlySource,
+                source_ddl: src.ddl.clone(),
+                target_ddl: None,
+                destructive: false,
+                unsupported_reason,
+                checked,
+            });
+        }
+    }
+
+    for (idx, tgt) in target.iter().enumerate() {
+        if matched_targets[idx] {
+            continue;
+        }
+        let unsupported_reason = cross_engine.then(|| "Cross-engine DDL sync is read-only".into());
+        out.push(DdlObjectDiff {
+            kind: tgt.kind,
+            name: tgt.name.clone(),
+            schema: tgt.schema.clone(),
+            table: tgt.table.clone(),
+            status: DiffStatus::OnlyTarget,
+            source_ddl: None,
+            target_ddl: tgt.ddl.clone(),
+            destructive: true,
+            unsupported_reason,
+            checked: false,
+        });
+    }
+
+    out.sort_by(|a, b| {
+        a.kind
+            .cmp(&b.kind)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out
+}
+
+/// Computes a line-level diff between `source` and `target` DDL strings for side-by-side display.
+pub fn diff_ddl_lines(source: &str, target: &str) -> (Vec<DdlDiffLine>, Vec<DdlDiffLine>) {
+    const MAX_LCS_LINES: usize = 600;
+    let src: Vec<&str> = source.lines().collect();
+    let tgt: Vec<&str> = target.lines().collect();
+
+    if src.len() > MAX_LCS_LINES || tgt.len() > MAX_LCS_LINES {
+        let s_out = src
+            .iter()
+            .enumerate()
+            .map(|(i, line)| DdlDiffLine {
+                kind: if tgt.get(i).copied() == Some(*line) {
+                    DiffLineKind::Context
+                } else {
+                    DiffLineKind::Added
+                },
+                text: (*line).to_string(),
+            })
+            .collect();
+        let t_out = tgt
+            .iter()
+            .enumerate()
+            .map(|(i, line)| DdlDiffLine {
+                kind: if src.get(i).copied() == Some(*line) {
+                    DiffLineKind::Context
+                } else {
+                    DiffLineKind::Removed
+                },
+                text: (*line).to_string(),
+            })
+            .collect();
+        return (s_out, t_out);
+    }
+
+    let n = src.len();
+    let m = tgt.len();
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if src[i] == tgt[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+
+    let mut s_out = Vec::with_capacity(n);
+    let mut t_out = Vec::with_capacity(m);
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if src[i] == tgt[j] {
+            s_out.push(DdlDiffLine {
+                kind: DiffLineKind::Context,
+                text: src[i].to_string(),
+            });
+            t_out.push(DdlDiffLine {
+                kind: DiffLineKind::Context,
+                text: tgt[j].to_string(),
+            });
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            s_out.push(DdlDiffLine {
+                kind: DiffLineKind::Added,
+                text: src[i].to_string(),
+            });
+            i += 1;
+        } else {
+            t_out.push(DdlDiffLine {
+                kind: DiffLineKind::Removed,
+                text: tgt[j].to_string(),
+            });
+            j += 1;
+        }
+    }
+    while i < n {
+        s_out.push(DdlDiffLine {
+            kind: DiffLineKind::Added,
+            text: src[i].to_string(),
+        });
+        i += 1;
+    }
+    while j < m {
+        t_out.push(DdlDiffLine {
+            kind: DiffLineKind::Removed,
+            text: tgt[j].to_string(),
+        });
+        j += 1;
+    }
+    (s_out, t_out)
 }
 
 /// Normalizes a column SQL data type string per dialect to avoid false diffs across aliases.
@@ -558,6 +878,7 @@ pub fn diff_schemas(
         source_schema: source_schema.map(str::to_string),
         target_schema: target_schema.map(str::to_string),
         tables,
+        objects: Vec::new(),
     }
 }
 
@@ -1784,5 +2105,171 @@ mod tests {
         assert_eq!(diff.tables.len(), 1);
         assert_eq!(diff.tables[0].table_name, "orders");
         assert_eq!(diff.tables[0].status, DiffStatus::Identical);
+    }
+
+    #[test]
+    fn normalize_ddl_ignores_crlf_trailing_spaces_and_semicolon() {
+        let a = "  CREATE VIEW v AS  \r\nSELECT 1;  \r\n";
+        let b = "CREATE VIEW v AS\nSELECT 1";
+        assert_eq!(normalize_ddl(a), normalize_ddl(b));
+    }
+
+    #[test]
+    fn diff_ddl_objects_classifies_only_source_different_only_target_identical() {
+        let src = vec![
+            DdlObjectInput {
+                kind: DdlObjectKind::View,
+                name: "v_same".into(),
+                schema: Some("public".into()),
+                table: None,
+                ddl: Some("CREATE VIEW v_same AS SELECT 1;".into()),
+            },
+            DdlObjectInput {
+                kind: DdlObjectKind::View,
+                name: "v_diff".into(),
+                schema: Some("public".into()),
+                table: None,
+                ddl: Some("CREATE VIEW v_diff AS SELECT 1, 2".into()),
+            },
+            DdlObjectInput {
+                kind: DdlObjectKind::Trigger,
+                name: "trg_new".into(),
+                schema: Some("public".into()),
+                table: Some("users".into()),
+                ddl: Some("CREATE TRIGGER trg_new AFTER INSERT ON users BEGIN SELECT 1; END".into()),
+            },
+        ];
+        let tgt = vec![
+            DdlObjectInput {
+                kind: DdlObjectKind::View,
+                name: "v_same".into(),
+                schema: Some("public".into()),
+                table: None,
+                ddl: Some("CREATE VIEW v_same AS SELECT 1".into()),
+            },
+            DdlObjectInput {
+                kind: DdlObjectKind::View,
+                name: "v_diff".into(),
+                schema: Some("public".into()),
+                table: None,
+                ddl: Some("CREATE VIEW v_diff AS SELECT 1".into()),
+            },
+            DdlObjectInput {
+                kind: DdlObjectKind::View,
+                name: "v_old".into(),
+                schema: Some("public".into()),
+                table: None,
+                ddl: Some("CREATE VIEW v_old AS SELECT 0".into()),
+            },
+        ];
+        let objs = diff_ddl_objects(&src, &tgt, EngineKind::Sqlite, EngineKind::Sqlite);
+        assert_eq!(objs.len(), 4);
+        let by_name = |n: &str| objs.iter().find(|o| o.name == n).unwrap();
+        assert_eq!(by_name("v_same").status, DiffStatus::Identical);
+        assert!(!by_name("v_same").checked);
+        assert_eq!(by_name("v_diff").status, DiffStatus::Different);
+        assert!(by_name("v_diff").checked);
+        assert!(!by_name("v_diff").destructive);
+        assert_eq!(by_name("v_old").status, DiffStatus::OnlyTarget);
+        assert!(!by_name("v_old").checked);
+        assert!(by_name("v_old").destructive);
+        assert_eq!(by_name("trg_new").status, DiffStatus::OnlySource);
+        assert!(by_name("trg_new").checked);
+    }
+
+    #[test]
+    fn diff_ddl_objects_handles_overloaded_pg_functions_by_signature() {
+        let src = vec![
+            DdlObjectInput {
+                kind: DdlObjectKind::Function,
+                name: "calc(integer)".into(),
+                schema: Some("public".into()),
+                table: None,
+                ddl: Some("CREATE OR REPLACE FUNCTION calc(x integer) RETURNS integer AS $$ SELECT x $$ LANGUAGE sql".into()),
+            },
+            DdlObjectInput {
+                kind: DdlObjectKind::Function,
+                name: "calc(text)".into(),
+                schema: Some("public".into()),
+                table: None,
+                ddl: Some("CREATE OR REPLACE FUNCTION calc(x text) RETURNS text AS $$ SELECT x $$ LANGUAGE sql".into()),
+            },
+        ];
+        let tgt = vec![src[0].clone()];
+        let objs = diff_ddl_objects(&src, &tgt, EngineKind::Postgres, EngineKind::Postgres);
+        assert_eq!(objs.len(), 2);
+        assert_eq!(
+            objs.iter().find(|o| o.name == "calc(integer)").unwrap().status,
+            DiffStatus::Identical
+        );
+        assert_eq!(
+            objs.iter().find(|o| o.name == "calc(text)").unwrap().status,
+            DiffStatus::OnlySource
+        );
+    }
+
+    #[test]
+    fn diff_ddl_objects_marks_hidden_routine_body_unsupported() {
+        let src = vec![DdlObjectInput {
+            kind: DdlObjectKind::Procedure,
+            name: "p_secret".into(),
+            schema: None,
+            table: None,
+            ddl: None,
+        }];
+        let objs = diff_ddl_objects(&src, &[], EngineKind::MySql, EngineKind::MySql);
+        assert_eq!(objs.len(), 1);
+        assert!(objs[0].unsupported_reason.is_some());
+        assert!(!objs[0].checked);
+    }
+
+    #[test]
+    fn schema_diff_select_safe_and_all_include_ddl_objects() {
+        let mut diff = diff_schemas(
+            EngineKind::Postgres,
+            EngineKind::Postgres,
+            &[],
+            &[],
+            Some("public"),
+            Some("public"),
+        );
+        diff.objects = diff_ddl_objects(
+            &[DdlObjectInput {
+                kind: DdlObjectKind::View,
+                name: "v_new".into(),
+                schema: Some("public".into()),
+                table: None,
+                ddl: Some("CREATE VIEW v_new AS SELECT 1".into()),
+            }],
+            &[DdlObjectInput {
+                kind: DdlObjectKind::View,
+                name: "v_old".into(),
+                schema: Some("public".into()),
+                table: None,
+                ddl: Some("CREATE VIEW v_old AS SELECT 1".into()),
+            }],
+            EngineKind::Postgres,
+            EngineKind::Postgres,
+        );
+        diff.select_safe();
+        assert_eq!(diff.counts().selected_objects, 1);
+        diff.select_all();
+        assert_eq!(diff.counts().selected_objects, 2);
+        diff.clear_selection();
+        assert_eq!(diff.counts().selected_objects, 0);
+        diff.toggle_object(0);
+        assert_eq!(diff.counts().selected_objects, 1);
+    }
+
+    #[test]
+    fn diff_ddl_lines_highlights_added_and_removed_lines() {
+        let (src_lines, tgt_lines) = diff_ddl_lines(
+            "CREATE VIEW v AS\nSELECT id, email\nFROM users",
+            "CREATE VIEW v AS\nSELECT id\nFROM users",
+        );
+        assert_eq!(src_lines[0].kind, DiffLineKind::Context);
+        assert_eq!(src_lines[1].kind, DiffLineKind::Added);
+        assert_eq!(src_lines[2].kind, DiffLineKind::Context);
+        assert_eq!(tgt_lines[1].kind, DiffLineKind::Removed);
     }
 }

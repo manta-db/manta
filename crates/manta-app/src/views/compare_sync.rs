@@ -5495,6 +5495,7 @@ mod tests {
                         checked: true,
                         items: vec![],
                     }],
+                    objects: vec![],
                 }),
                 selected_table_idx: Some(0),
                 row_diff: Some(RowDiffResult {
@@ -5580,6 +5581,7 @@ mod tests {
                     checked: false,
                     items: vec![],
                 }],
+                objects: vec![],
             }),
             ..Default::default()
         };
