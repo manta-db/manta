@@ -2,7 +2,9 @@
 //! policy, the status line, and schema-aware keyword completion.
 
 use manta_core::connection::{AccessMode, EngineKind};
-use manta_core::driver::{DriverAdapter, ObjectSchema, QueryResult};
+use manta_core::driver::{
+    DriverAdapter, ObjectSchema, QueryResult, ScriptStatementOutcome, script_sql_preview,
+};
 use manta_core::policy::{ExecutionIntent, check_execution};
 use manta_core::{MantaError, Result};
 
@@ -282,6 +284,14 @@ pub fn run_target_text(
     crate::sql_spans::statement_at_cursor(engine, full_text, cursor_byte).map(|s| s.sql)
 }
 
+/// Per-statement result entry returned by [`run_script_with_limit`].
+#[derive(Debug, Clone)]
+pub struct ScriptResultEntry {
+    pub outcome: ScriptStatementOutcome,
+    /// SQL eligible for Export → All rows (populated for read-only scripts).
+    pub export_sql: Option<String>,
+}
+
 /// Outcome of executing a multi-statement script (`Run all`).
 #[derive(Debug, Clone)]
 pub struct ScriptRun {
@@ -295,6 +305,8 @@ pub struct ScriptRun {
     /// SQL eligible for Export (populated only when every statement in the script was a read
     /// and the last statement returned rows).
     pub export_sql: Option<String>,
+    /// Ordered per-statement results (powers multi-result tabs & Summary view).
+    pub outcomes: Vec<ScriptResultEntry>,
 }
 
 impl ScriptRun {
@@ -499,6 +511,7 @@ pub async fn run_script_with_limit(
             write: false,
             last_result: None,
             export_sql: None,
+            outcomes: Vec::new(),
         });
     }
 
@@ -537,6 +550,7 @@ pub async fn run_script_with_limit(
         let mut total_ms = 0u64;
         let mut last_result = None;
         let mut last_sql = None;
+        let mut outcomes = Vec::with_capacity(non_empty.len());
         for (idx, stmt) in non_empty.iter().enumerate() {
             let res = driver
                 .execute_read(database, stmt, Some(cap))
@@ -546,6 +560,16 @@ pub async fn run_script_with_limit(
                     other => MantaError::Driver(format!("Statement #{} failed: {other}", idx + 1)),
                 })?;
             total_ms += res.execution_time_ms;
+            outcomes.push(ScriptResultEntry {
+                outcome: ScriptStatementOutcome {
+                    index: idx + 1,
+                    sql_preview: script_sql_preview(stmt),
+                    rows_affected: 0,
+                    execution_time_ms: res.execution_time_ms,
+                    result: Some(res.clone()),
+                },
+                export_sql: Some(stmt.clone()),
+            });
             last_result = Some(res);
             last_sql = Some(stmt.clone());
         }
@@ -556,6 +580,7 @@ pub async fn run_script_with_limit(
             write: false,
             last_result,
             export_sql: last_sql,
+            outcomes,
         });
     }
 
@@ -566,6 +591,7 @@ pub async fn run_script_with_limit(
         let mut total_ms = 0u64;
         let mut total_affected = 0u64;
         let mut last_result = None;
+        let mut outcomes = Vec::with_capacity(non_empty.len());
         for (idx, stmt) in non_empty.iter().enumerate() {
             let run = run_query_with_limit(driver, engine, access, database, stmt, cap)
                 .await
@@ -575,8 +601,20 @@ pub async fn run_script_with_limit(
                 })?;
             total_ms += run.result.execution_time_ms;
             total_affected += run.result.rows_affected;
-            if !run.result.columns.is_empty() || !run.result.rows.is_empty() {
-                last_result = Some(run.result);
+            let has_rows = !run.result.columns.is_empty() || !run.result.rows.is_empty();
+            let stmt_result = has_rows.then(|| run.result.clone());
+            outcomes.push(ScriptResultEntry {
+                outcome: ScriptStatementOutcome {
+                    index: idx + 1,
+                    sql_preview: script_sql_preview(stmt),
+                    rows_affected: run.result.rows_affected,
+                    execution_time_ms: run.result.execution_time_ms,
+                    result: stmt_result.clone(),
+                },
+                export_sql: None,
+            });
+            if let Some(r) = stmt_result {
+                last_result = Some(r);
             }
         }
         return Ok(ScriptRun {
@@ -586,6 +624,7 @@ pub async fn run_script_with_limit(
             write: true,
             last_result,
             export_sql: None,
+            outcomes,
         });
     }
 
@@ -594,6 +633,14 @@ pub async fn run_script_with_limit(
     let res = driver
         .execute_script(database, &non_empty, wrap_tx, Some(cap))
         .await?;
+    let outcomes = res
+        .outcomes
+        .into_iter()
+        .map(|outcome| ScriptResultEntry {
+            outcome,
+            export_sql: None,
+        })
+        .collect();
     Ok(ScriptRun {
         statements_executed: res.statements_executed,
         total_rows_affected: res.total_rows_affected,
@@ -601,6 +648,7 @@ pub async fn run_script_with_limit(
         write: true,
         last_result: res.last_result,
         export_sql: None,
+        outcomes,
     })
 }
 

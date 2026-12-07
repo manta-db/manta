@@ -258,6 +258,13 @@ async fn run_script_policy_atomicity_and_read_vs_write_paths() {
     assert_eq!(out.statements_executed, 2);
     assert_eq!(out.last_result.as_ref().unwrap().rows.len(), 2);
     assert_eq!(out.export_sql.as_deref(), Some(reads[1].as_str()));
+    assert_eq!(out.outcomes.len(), 2);
+    assert_eq!(out.outcomes[0].outcome.index, 1);
+    assert_eq!(out.outcomes[0].outcome.result.as_ref().unwrap().rows.len(), 1);
+    assert_eq!(out.outcomes[0].export_sql.as_deref(), Some(reads[0].as_str()));
+    assert_eq!(out.outcomes[1].outcome.index, 2);
+    assert_eq!(out.outcomes[1].outcome.result.as_ref().unwrap().rows.len(), 2);
+    assert_eq!(out.outcomes[1].export_sql.as_deref(), Some(reads[1].as_str()));
 
     // 4. Write + trailing SELECT runs via execute_script atomically and disables export_sql.
     let write_then_read = vec![
@@ -277,6 +284,14 @@ async fn run_script_policy_atomicity_and_read_vs_write_paths() {
     assert_eq!(out.statements_executed, 2);
     assert_eq!(out.total_rows_affected, 1);
     assert!(out.export_sql.is_none());
+    assert_eq!(out.outcomes.len(), 2);
+    assert!(out.outcomes[0].outcome.result.is_none());
+    assert_eq!(out.outcomes[0].outcome.rows_affected, 1);
+    assert_eq!(
+        out.outcomes[1].outcome.result.as_ref().unwrap().rows[0][0],
+        Value::Text("alice".into())
+    );
+    assert!(out.outcomes[1].export_sql.is_none());
     assert_eq!(
         out.last_result.unwrap().rows[0][0],
         Value::Text("alice".into())
