@@ -356,7 +356,7 @@ struct Client {
 }
 
 impl Client {
-    async fn connect(path: &PathBuf) -> Self {
+    async fn connect(path: &std::path::Path) -> Self {
         let stream = manta_bridge::connect(path).await.unwrap();
         let (r, w) = tokio::io::split(stream);
         Self {

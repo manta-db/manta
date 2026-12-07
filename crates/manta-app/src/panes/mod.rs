@@ -123,7 +123,7 @@ use crate::views::query_editor::{
 use crate::views::result_grid::ResultGrid;
 use crate::views::right_dock;
 use crate::views::routine_view::{RoutineEvent, RoutineView};
-use crate::views::settings_dialog::{SettingsDialog, SettingsEvent, SettingsPaths};
+use crate::views::settings_dialog::{SettingsDialog, SettingsEvent, SettingsPaths, SettingsTab};
 use crate::views::shell_slot::ShellSlot;
 use crate::views::shortcuts_dialog::{ShortcutsDialog, ShortcutsDialogEvent};
 use crate::views::structure_editor::{StructureEditor, StructureEvent};
@@ -1393,8 +1393,10 @@ impl Shell {
                 self.state.worktree_mut(&key).focus_group(group);
                 self.sync_inspector_flags(cx);
             }
-            let cache = AgentBinaryCache::from_process_env(&self.ui_prefs.ai_agents);
-            self.plus_menu.detected = cache.plus_agent_items(&self.ui_prefs.ai_agents);
+            let cached = self.services.agent_cache.read().ok().map(|c| c.clone());
+            self.plus_menu.detected = cached
+                .map(|c| c.plus_agent_items(&self.ui_prefs.ai_agents))
+                .unwrap_or_default();
             self.plus_menu
                 .search
                 .update(cx, |search, cx| search.set_value("", window, cx));
@@ -1439,7 +1441,9 @@ impl Shell {
             PlusAction::OpenCompareSync => self.open_compare_sync_in_active(window, cx),
             PlusAction::OpenServerDashboard => self.open_server_dashboard_in_active(window, cx),
             PlusAction::LaunchAgent { id } => self.launch_agent(id, window, cx),
-            PlusAction::ConfigureAiAgents => self.open_settings_dialog(window, cx),
+            PlusAction::ConfigureAiAgents => {
+                self.open_settings_dialog_on(SettingsTab::AiAgents, window, cx)
+            }
             PlusAction::CustomCommand => self.launch_agent(AgentId::AdHocCustom, window, cx),
         }
         cx.notify();
@@ -1691,6 +1695,9 @@ impl Shell {
                     }
                 }
             }
+        }
+        if let Ok(cache) = self.services.agent_cache.read() {
+            request.search_env = Some(cache.search_env.clone());
         }
         let registry = self.services.agents.clone();
         let job = self.services.runtime.spawn(async move {
@@ -3420,7 +3427,9 @@ impl Shell {
             AppAction::NewTable => self.open_new_table_in_active(window, cx),
             AppAction::NewConnection => self.open_form(window, cx),
             AppAction::LaunchAgent(id) => self.launch_agent(id, window, cx),
-            AppAction::OpenAiAgentSettings => self.open_settings_dialog(window, cx),
+            AppAction::OpenAiAgentSettings => {
+                self.open_settings_dialog_on(SettingsTab::AiAgents, window, cx)
+            }
             AppAction::OpenApprovals => self.toggle_approvals(cx),
             AppAction::Reconnect => {
                 if let Some(id) = self.state.selected_connection().map(str::to_string) {
@@ -3572,8 +3581,9 @@ impl Shell {
             None,
             AppAction::DetectProjectConnections,
         ));
-        if active.is_some() {
-            let cache = AgentBinaryCache::from_process_env(&self.ui_prefs.ai_agents);
+        if active.is_some()
+            && let Ok(cache) = self.services.agent_cache.read()
+        {
             for item in cache
                 .plus_agent_items(&self.ui_prefs.ai_agents)
                 .into_iter()
@@ -6875,6 +6885,15 @@ impl Shell {
     }
 
     pub(crate) fn open_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_dialog_on(SettingsTab::AppearanceAndGrid, window, cx);
+    }
+
+    pub(crate) fn open_settings_dialog_on(
+        &mut self,
+        initial_tab: SettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.has_modal_open(cx) {
             return;
         }
@@ -6892,7 +6911,13 @@ impl Shell {
             table_prefs: default_table_prefs_path(),
             history_db: self.services.data_dir.join("history.db"),
         };
-        let dialog = cx.new(|cx| SettingsDialog::new(&prefs, paths, cx));
+        let detected = self
+            .services
+            .agent_cache
+            .read()
+            .map(|c| c.detected.clone())
+            .unwrap_or_default();
+        let dialog = cx.new(|cx| SettingsDialog::new(&prefs, paths, initial_tab, detected, window, cx));
         let sub = cx.subscribe_in(&dialog, window, |shell, _, ev: &SettingsEvent, window, cx| {
             shell.handle_settings_event(ev, window, cx);
         });
@@ -6977,8 +7002,57 @@ impl Shell {
                 }
                 cx.notify();
             }
+            SettingsEvent::UpdateAiAgents(ai_prefs) => {
+                let updated = ai_prefs.clone();
+                self.ui_prefs.ai_agents = updated.clone();
+                let to_save = updated.clone();
+                save_ui_prefs(cx, move |prefs| prefs.ai_agents = to_save);
+                self.rescan_ai_agents_in_background(false, window, cx);
+                cx.notify();
+            }
+            SettingsEvent::RescanAiAgents => {
+                self.rescan_ai_agents_in_background(true, window, cx);
+            }
             SettingsEvent::Closed => self.close_settings_dialog(window, cx),
         }
+    }
+
+    fn rescan_ai_agents_in_background(
+        &self,
+        full_shell_probe: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cache = self.services.agent_cache.clone();
+        let prefs = self.ui_prefs.ai_agents.clone();
+        let job = self.services.runtime.spawn_blocking(move || {
+            let next = if full_shell_probe {
+                AgentBinaryCache::probe_full(&prefs)
+            } else {
+                let search = cache
+                    .read()
+                    .map(|c| c.search_env.clone())
+                    .unwrap_or_else(|_| manta_core::agent_detect::AgentSearchEnv::from_process_env());
+                AgentBinaryCache::scan_with_env(search, &prefs)
+            };
+            let detected = next.detected.clone();
+            if let Ok(mut guard) = cache.write() {
+                *guard = next;
+            }
+            detected
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(detected) = job.await else {
+                return;
+            };
+            this.update_in(cx, |shell, _, cx| {
+                if let Some((dialog, _)) = &shell.settings_dialog {
+                    dialog.update(cx, |d, cx| d.sync_detected_agents(detected, cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub(crate) fn open_shortcuts_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -136,7 +136,7 @@ impl AiAgentPrefs {
     pub fn is_builtin_enabled(&self, agent: BuiltInAgent) -> bool {
         self.builtin_overrides
             .get(&agent)
-            .map_or(true, |o| o.enabled)
+            .is_none_or(|o| o.enabled)
     }
 
     pub fn builtin_override(&self, agent: BuiltInAgent) -> BuiltInAgentOverride {

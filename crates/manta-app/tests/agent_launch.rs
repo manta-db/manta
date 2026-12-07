@@ -310,3 +310,66 @@ fn same_kind_agents_are_numbered_per_worktree() {
     assert_eq!(numbered_agent_labels(&["Codex"]), vec!["Codex"]);
     assert!(numbered_agent_labels(&[]).is_empty());
 }
+
+#[tokio::test]
+async fn session_bundle_cleaned_up_on_close() {
+    let h = harness().await;
+    let req = request(&h, &sqlite_connection());
+    let launched = launch_agent(&h.bridge, &AgentRegistry::new(), &req)
+        .await
+        .unwrap();
+    assert!(launched.session_dir.join("MANTA_SKILL.md").is_file());
+    manta_core::agent::SessionBundle::cleanup_dir(&launched.session_dir);
+    assert!(!launched.session_dir.exists());
+}
+
+#[test]
+fn binary_cache_filters_disabled_and_orders_default_first() {
+    use manta_app::agent::AgentBinaryCache;
+    use manta_app::ui::prefs::AiAgentPrefs;
+    use manta_core::agent::{BuiltInAgent, BuiltInAgentOverride, CustomAgentProfile};
+    use manta_core::agent_detect::AgentSearchEnv;
+    use std::collections::HashMap;
+
+    let mut detected = HashMap::new();
+    detected.insert(BuiltInAgent::ClaudeCode, Some("/bin/claude".into()));
+    detected.insert(BuiltInAgent::Codex, Some("/bin/codex".into()));
+    detected.insert(BuiltInAgent::GeminiCli, Some("/bin/gemini".into()));
+    let cache = AgentBinaryCache {
+        search_env: AgentSearchEnv { dirs: vec![] },
+        detected,
+    };
+
+    let mut prefs = AiAgentPrefs {
+        default_agent: Some(AgentId::BuiltIn(BuiltInAgent::GeminiCli)),
+        ..Default::default()
+    };
+    prefs.builtin_overrides.insert(
+        BuiltInAgent::Codex,
+        BuiltInAgentOverride {
+            enabled: false,
+            binary_path: None,
+            extra_args: String::new(),
+        },
+    );
+    prefs.custom_profiles.push(CustomAgentProfile {
+        id: "p1".into(),
+        name: "My Custom".into(),
+        command: "my-cli".into(),
+        enabled: true,
+    });
+
+    let items = cache.plus_agent_items(&prefs);
+    assert_eq!(items[0].id, AgentId::BuiltIn(BuiltInAgent::GeminiCli));
+    assert!(items[0].is_default);
+    assert!(
+        !items
+            .iter()
+            .any(|i| i.id == AgentId::BuiltIn(BuiltInAgent::Codex))
+    );
+    assert!(
+        items
+            .iter()
+            .any(|i| i.id == AgentId::CustomProfile("p1".into()))
+    );
+}

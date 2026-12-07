@@ -20,9 +20,9 @@
 
 **the native database workspace where coding agents work on your data — and every write waits for you.**
 
-- **reads run, writes wait** — agents reach your database only through the `manta` cli over a local unix socket. every statement is parsed and classified before it reaches the driver: reads execute immediately, mutations pause in an approval drawer with a stated reason and optional preview until you accept or reject them.
+- **reads run, writes wait** — agents reach your database only through the `manta` cli (or built-in `manta mcp` stdio server) over native local IPC (Unix domain sockets on Linux/macOS, owner-restricted Named Pipes on Windows). every statement across all 9 engines (SQL, MongoDB MQL, Redis CLI) is classified before it reaches the driver: reads execute immediately, mutations pause in an approval drawer with a stated reason and optional preview until you accept or reject them.
 - **one policy per connection** — set each connection to read-only, approval required (the default), or auto-approve.
-- **runs what you already run** — claude code, codex, or any custom cli agent. manta doesn't replace your agent with a chat sidebar; it puts its terminal beside your tables and wires it to the `manta` cli.
+- **runs what you already run** — Claude Code, Codex, Gemini CLI, OpenCode, Antigravity (`agy`), Cursor Agent, Aider, Goose, Devin, Pi, or saved Custom CLI profiles in Settings → AI Agents. manta puts your agent's terminal beside your tables and wires engine-tailored instructions and ephemeral MCP cleanly without touching your Git repository.
 - **one workspace per database** — schema explorer, sql editor (highlighting, parameters, run history, saved queries), editable data grid with foreign-key peeking, structure editor with staged ddl preview, tree-based `EXPLAIN` viewer, and csv/json/sql export.
 - **four engines, encrypted connections** — sqlite (optional sqlcipher build), postgresql, mysql, and mariadb, with ssh tunnels, tls, and secrets stored in the system keyring.
 - **native rust + gpui, no electron** — gpu-rendered desktop app with a command palette and keyboard shortcuts throughout.
@@ -44,7 +44,7 @@ download installers and portable builds from [GitHub Releases](https://github.co
 
 every package bundles `manta-app` and the `manta` cli side by side, with `SHA256SUMS.txt` attached to each release.
 
-> **note:** on Windows, the desktop database client builds and runs, while the `manta` agent bridge/cli currently requires Unix domain sockets (Linux and macOS). macOS and Windows release binaries are not yet notarized / Authenticode-signed.
+> **note:** the `manta` agent bridge, CLI, and built-in MCP server work natively across Linux, macOS (Unix domain sockets) and Windows (owner-restricted Named Pipes). macOS and Windows release binaries are not yet notarized / Authenticode-signed.
 
 ## agent cli
 

@@ -6,10 +6,11 @@ mod run_history;
 mod views;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use gpui_kit::*;
+use manta_app::agent::AgentBinaryCache;
 use manta_app::er::store::{ErLayoutHandle, default_er_layouts_path};
 use manta_app::mcp::{load_or_create_mcp_token, workspace_connection_info};
 use manta_app::rewind::crypto::RewindKey;
@@ -22,7 +23,7 @@ use manta_app::deep_link::parse_launch_args;
 use manta_app::ui::shortcuts::{bind_keys, rebind_keys};
 use manta_app::ui::theme_runtime::init_theme;
 use manta_bridge::{BridgeConfig, BridgeHandle, BridgeServer};
-use manta_core::agent::AgentRegistry;
+use manta_core::agent::{AgentRegistry, SessionBundle};
 use manta_core::approval::ApprovalManager;
 use manta_core::driver::DriverRegistry;
 use manta_core::ipc::UiEvent;
@@ -46,6 +47,8 @@ pub struct Services {
     /// Running bridge, or why it could not start (shown in the window).
     pub bridge: Result<Bridge, String>,
     pub agents: Arc<AgentRegistry>,
+    /// Non-blocking cached agent binary detections + login-shell PATH, refreshed in background.
+    pub agent_cache: Arc<RwLock<AgentBinaryCache>>,
     /// Manta's data directory (`<data_dir>/manta`); agent scratch directories live under it.
     pub data_dir: PathBuf,
     /// Directory of the app executable, where the `manta` CLI is expected.
@@ -167,6 +170,23 @@ fn main() {
     let approvals = ApprovalManager::new(APPROVAL_TTL);
     let bridge = runtime.block_on(start_bridge(&data_dir, manager.clone(), approvals.clone()));
     let app_data_dir = data_dir.join("manta");
+    SessionBundle::sweep_stale(&app_data_dir);
+    let initial_prefs = default_ui_prefs_path()
+        .map(|p| UiPrefs::load(&p))
+        .unwrap_or_default();
+    let agent_cache = Arc::new(RwLock::new(AgentBinaryCache::from_process_env(
+        &initial_prefs.ai_agents,
+    )));
+    {
+        let cache = agent_cache.clone();
+        let ai_prefs = initial_prefs.ai_agents.clone();
+        runtime.spawn_blocking(move || {
+            let full = AgentBinaryCache::probe_full(&ai_prefs);
+            if let Ok(mut guard) = cache.write() {
+                *guard = full;
+            }
+        });
+    }
     match &bridge {
         Ok(b) => {
             // Seed workspace MCP config & connections before opening the window so early
@@ -175,9 +195,6 @@ fn main() {
             b.handle.set_workspace_connections(
                 initial_conns.iter().map(workspace_connection_info).collect(),
             );
-            let initial_prefs = default_ui_prefs_path()
-                .map(|p| UiPrefs::load(&p))
-                .unwrap_or_default();
             if initial_prefs.mcp.enabled {
                 match load_or_create_mcp_token(&app_data_dir) {
                     Ok(tok) => {
@@ -215,6 +232,7 @@ fn main() {
         approvals,
         bridge,
         agents: Arc::new(AgentRegistry::new()),
+        agent_cache,
         data_dir: app_data_dir,
         cli_bin_dir,
         table_prefs: TablePrefsHandle::load(default_table_prefs_path()),
