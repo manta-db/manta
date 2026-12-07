@@ -32,6 +32,7 @@ fn ctx(repo: Option<PathBuf>, data_dir: PathBuf, cli_bin_dir: PathBuf) -> AgentL
         extra_args: None,
         search_env: None,
         account_env: Vec::new(),
+        account_id: None,
     }
 }
 

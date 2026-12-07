@@ -694,6 +694,133 @@ pub fn collect_claude_usage_from_dir(
     }
 }
 
+/// Cached official Claude Code `rate_limits` payload captured from `statusLine` JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeRateLimitCache {
+    pub five_hour_used_percent: Option<u8>,
+    pub five_hour_resets_at: Option<i64>,
+    pub seven_day_used_percent: Option<u8>,
+    pub seven_day_resets_at: Option<i64>,
+    pub updated_at_secs: i64,
+}
+
+/// Path to Manta's local cached rate-limit file for a Claude account:
+/// `<data_dir>/usage_cache/claude/<sanitized_account_id>.json`.
+pub fn claude_usage_cache_path(data_dir: &Path, account_id: &str) -> PathBuf {
+    let safe: String = account_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let name = if safe.is_empty() { "system" } else { &safe };
+    data_dir
+        .join("usage_cache")
+        .join("claude")
+        .join(format!("{name}.json"))
+}
+
+/// Parses Claude Code's documented `statusLine` JSON stdin payload for `rate_limits`.
+pub fn parse_claude_statusline_payload(raw: &str, now_secs: i64) -> Option<ClaudeRateLimitCache> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let rl = v.get("rate_limits").and_then(|r| r.as_object())?;
+    let parse_bucket = |key: &str| -> (Option<u8>, Option<i64>) {
+        let Some(obj) = rl.get(key).and_then(|b| b.as_object()) else {
+            return (None, None);
+        };
+        let pct = obj
+            .get("used_percentage")
+            .or_else(|| obj.get("usedPercent"))
+            .and_then(|n| n.as_f64())
+            .map(|p| p.clamp(0.0, 100.0).round() as u8);
+        let reset = obj
+            .get("resets_at")
+            .or_else(|| obj.get("resetsAt"))
+            .and_then(|r| {
+                r.as_i64()
+                    .or_else(|| r.as_str().and_then(parse_rfc3339_utc_secs))
+            })
+            .filter(|&ts| ts > 0);
+        (pct, reset)
+    };
+    let (h5_pct, h5_reset) = parse_bucket("five_hour");
+    let (d7_pct, d7_reset) = parse_bucket("seven_day");
+    if h5_pct.is_none() && d7_pct.is_none() {
+        return None;
+    }
+    Some(ClaudeRateLimitCache {
+        five_hour_used_percent: h5_pct,
+        five_hour_resets_at: h5_reset,
+        seven_day_used_percent: d7_pct,
+        seven_day_resets_at: d7_reset,
+        updated_at_secs: now_secs,
+    })
+}
+
+/// Atomically writes a [`ClaudeRateLimitCache`] JSON file.
+pub fn write_claude_rate_limit_cache(path: &Path, cache: &ClaudeRateLimitCache) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body = serde_json::to_vec_pretty(cache).map_err(std::io::Error::other)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Reads a cached [`ClaudeRateLimitCache`] and converts it to a ready snapshot if present.
+pub fn read_claude_rate_limit_cache(
+    cache_path: &Path,
+    account_id: &str,
+    now_secs: i64,
+) -> Option<AccountUsageSnapshot> {
+    let raw = std::fs::read_to_string(cache_path).ok()?;
+    let cache: ClaudeRateLimitCache = serde_json::from_str(&raw).ok()?;
+    let mut windows = Vec::new();
+    if let Some(pct) = cache.five_hour_used_percent {
+        let expired = cache.five_hour_resets_at.is_some_and(|ts| ts <= now_secs);
+        let used = if expired { 0 } else { pct.min(100) };
+        let resets_at = (!expired).then_some(cache.five_hour_resets_at).flatten();
+        windows.push(UsageWindow {
+            id: "5h".into(),
+            label: "5h".into(),
+            used_percent: Some(used),
+            resets_at_secs: resets_at,
+            reset_short: resets_at.map(|ts| format_relative_reset(ts, now_secs)),
+            local_tokens: None,
+            local_messages: None,
+        });
+    }
+    if let Some(pct) = cache.seven_day_used_percent {
+        let expired = cache.seven_day_resets_at.is_some_and(|ts| ts <= now_secs);
+        let used = if expired { 0 } else { pct.min(100) };
+        let resets_at = (!expired).then_some(cache.seven_day_resets_at).flatten();
+        windows.push(UsageWindow {
+            id: "weekly".into(),
+            label: "Weekly".into(),
+            used_percent: Some(used),
+            resets_at_secs: resets_at,
+            reset_short: resets_at.map(|ts| format_relative_reset(ts, now_secs)),
+            local_tokens: None,
+            local_messages: None,
+        });
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    Some(AccountUsageSnapshot {
+        provider: BuiltInAgent::ClaudeCode,
+        account_id: account_id.to_string(),
+        status: UsageStatus::Ready,
+        windows,
+        fetched_at_secs: cache.updated_at_secs,
+    })
+}
+
 /// Top-level telemetry collector for any `(provider, account_id)`.
 pub fn collect_account_usage(
     provider: BuiltInAgent,
@@ -701,6 +828,7 @@ pub fn collect_account_usage(
     account_dir: Option<&Path>,
     binary_path: Option<&Path>,
     isolation_env: &[(String, String)],
+    data_dir: Option<&Path>,
     now_secs: i64,
 ) -> AccountUsageSnapshot {
     match provider {
@@ -724,16 +852,25 @@ pub fn collect_account_usage(
                 fetched_at_secs: now_secs,
             },
         },
-        BuiltInAgent::ClaudeCode => match account_dir {
-            Some(dir) => collect_claude_usage_from_dir(dir, account_id, now_secs),
-            None => AccountUsageSnapshot {
-                provider,
-                account_id: account_id.to_string(),
-                status: UsageStatus::NotSignedIn,
-                windows: Vec::new(),
-                fetched_at_secs: now_secs,
-            },
-        },
+        BuiltInAgent::ClaudeCode => {
+            if let Some(dd) = data_dir {
+                let cache_path = claude_usage_cache_path(dd, account_id);
+                if let Some(snap) = read_claude_rate_limit_cache(&cache_path, account_id, now_secs)
+                {
+                    return snap;
+                }
+            }
+            match account_dir {
+                Some(dir) => collect_claude_usage_from_dir(dir, account_id, now_secs),
+                None => AccountUsageSnapshot {
+                    provider,
+                    account_id: account_id.to_string(),
+                    status: UsageStatus::NotSignedIn,
+                    windows: Vec::new(),
+                    fetched_at_secs: now_secs,
+                },
+            }
+        }
         _ => AccountUsageSnapshot {
             provider,
             account_id: account_id.to_string(),
@@ -885,5 +1022,46 @@ mod tests {
         assert_eq!(snap.windows[0].local_messages, Some(1));
         assert_eq!(snap.windows[1].local_tokens, Some(7900));
         assert_eq!(snap.windows[1].local_messages, Some(2));
+    }
+
+    #[test]
+    fn parses_and_caches_claude_statusline_rate_limits_with_expiry_rollover() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = parse_rfc3339_utc_secs("2026-12-08T00:00:00Z").unwrap();
+        let raw = format!(
+            r#"{{"model":{{"display_name":"Claude Opus"}},"rate_limits":{{"five_hour":{{"used_percentage":14,"resets_at":{}}},"seven_day":{{"used_percentage":60,"resets_at":{}}}}}}}"#,
+            now + 7200,
+            now + 3 * 86_400
+        );
+        let parsed = parse_claude_statusline_payload(&raw, now).unwrap();
+        assert_eq!(parsed.five_hour_used_percent, Some(14));
+        assert_eq!(parsed.seven_day_used_percent, Some(60));
+
+        let path = claude_usage_cache_path(tmp.path(), "clearer");
+        write_claude_rate_limit_cache(&path, &parsed).unwrap();
+
+        let snap = collect_account_usage(
+            BuiltInAgent::ClaudeCode,
+            "clearer",
+            None,
+            None,
+            &[],
+            Some(tmp.path()),
+            now,
+        );
+        assert_eq!(snap.status, UsageStatus::Ready);
+        assert_eq!(snap.windows.len(), 2);
+        assert_eq!(snap.windows[0].label, "5h");
+        assert_eq!(snap.windows[0].used_percent, Some(14));
+        assert_eq!(snap.windows[0].reset_short.as_deref(), Some("2h"));
+        assert_eq!(snap.windows[1].label, "Weekly");
+        assert_eq!(snap.windows[1].used_percent, Some(60));
+        assert_eq!(snap.windows[1].reset_short.as_deref(), Some("3d"));
+
+        // After 5h reset passes, 5h smoothly rolls to 0% while Weekly stays 60%.
+        let later = read_claude_rate_limit_cache(&path, "clearer", now + 7205).unwrap();
+        assert_eq!(later.windows[0].used_percent, Some(0));
+        assert_eq!(later.windows[0].reset_short, None);
+        assert_eq!(later.windows[1].used_percent, Some(60));
     }
 }

@@ -34,7 +34,7 @@ use manta_app::ui::prefs::{
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_app::ui::tokens::{GridDensity, Palette, TITLE_BAR_HEIGHT};
 use manta_app::usage_state::{
-    UsageStore, format_snapshot_compact, format_window_value, headline_metric_badge, meter_tone,
+    UsageStore, format_snapshot_compact, headline_metric_badge, meter_tone,
     snapshot_reset_caption, visual_fill_fraction,
 };
 use manta_core::agent::{AgentId, BuiltInAgent, CustomAgentProfile};
@@ -44,7 +44,7 @@ use manta_core::agent_account::{
 use manta_core::connection::ConnectionConfig;
 
 use crate::views::usage_bar::{
-    agent_icon_tile, meter_color, progress_track, render_windows_two_col,
+    agent_icon_tile, meter_color, progress_track, render_stacked_progress_rows,
 };
 
 const SIDEBAR_WIDTH: f32 = 236.;
@@ -1736,7 +1736,7 @@ impl SettingsPage {
                 .when_some(snap, |d, s| {
                     if !s.windows.is_empty() {
                         d.child(
-                            div().pl(px(24.)).child(render_windows_two_col(
+                            div().pl(px(24.)).child(render_stacked_progress_rows(
                                 &s.windows,
                                 self.ai_usage.display_mode,
                                 5.,
@@ -2039,83 +2039,30 @@ impl SettingsPage {
 
             let meter_grid = match snap {
                 Some(s) if !s.windows.is_empty() => {
-                    let mut rows: Vec<Div> = Vec::new();
-                    for pair in s.windows.chunks(2) {
-                        let mut row = div().flex().items_stretch().gap_3();
-                        for w in pair {
-                            let fill = visual_fill_fraction(w, self.ai_usage.display_mode);
-                            let col = meter_color(meter_tone(w), p);
-                            let val = format_window_value(w, self.ai_usage.display_mode);
-                            let sub_right = w
-                                .reset_short
-                                .as_ref()
-                                .map(|r| format!("Resets in {r}"))
-                                .or_else(|| {
-                                    w.local_messages.map(|m| format!("{m} messages"))
-                                });
-                            row = row.child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .p_3()
-                                    .rounded(px(8.))
-                                    .bg(rgb(p.bg))
-                                    .border_1()
-                                    .border_color(rgb(p.border))
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_baseline()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(p.muted))
-                                                    .child(w.label.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(14.))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(p.text))
-                                                    .child(val),
-                                            ),
-                                    )
-                                    .child(progress_track(fill, col, 6., p))
-                                    .when_some(sub_right, |d, txt| {
-                                        d.child(
-                                            div()
-                                                .text_size(px(10.5))
-                                                .text_color(rgb(p.muted))
-                                                .child(txt),
-                                        )
-                                    }),
-                            );
-                        }
-                        if pair.len() == 1 {
-                            row = row.child(div().flex_1());
-                        }
-                        rows.push(row);
-                    }
-                    div().flex().flex_col().gap_2p5().children(rows).into_any_element()
+                    let sync_note = (agent == BuiltInAgent::ClaudeCode
+                        && s.status == manta_core::agent_usage::UsageStatus::LocalActivityOnly)
+                        .then_some("Run Claude inside Manta to sync exact 5h & Weekly %.");
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
+                        .child(render_stacked_progress_rows(
+                            &s.windows,
+                            self.ai_usage.display_mode,
+                            6.,
+                            p,
+                        ))
+                        .when_some(sync_note, |d, note| {
+                            d.child(div().text_size(px(11.)).text_color(rgb(p.muted)).child(note))
+                        })
+                        .into_any_element()
                 }
                 Some(s) => div()
-                    .p_3()
-                    .rounded(px(8.))
-                    .bg(rgb(p.bg))
                     .text_xs()
                     .text_color(rgb(p.muted))
                     .child(format_snapshot_compact(s, self.ai_usage.display_mode))
                     .into_any_element(),
                 None => div()
-                    .p_3()
-                    .rounded(px(8.))
-                    .bg(rgb(p.bg))
                     .text_xs()
                     .text_color(rgb(p.muted))
                     .child("Not fetched yet — click Refresh Now.")

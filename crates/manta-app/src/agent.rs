@@ -119,6 +119,7 @@ pub struct AgentLaunchRequest {
     /// Enriched search environment from [`AgentBinaryCache`].
     pub search_env: Option<AgentSearchEnv>,
     pub account_env: Vec<(String, String)>,
+    pub account_id: Option<String>,
 }
 
 impl AgentLaunchRequest {
@@ -142,6 +143,7 @@ impl AgentLaunchRequest {
             builtin_override: None,
             search_env: None,
             account_env: Vec::new(),
+            account_id: None,
         }
     }
 
@@ -216,6 +218,7 @@ pub async fn launch_agent(
             .filter(|s| !s.trim().is_empty()),
         search_env: request.search_env.clone(),
         account_env: request.account_env.clone(),
+        account_id: request.account_id.clone(),
     };
     let built = match &request.id {
         AgentId::BuiltIn(agent) => registry.build_builtin_launch(*agent, &ctx),

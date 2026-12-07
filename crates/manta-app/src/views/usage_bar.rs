@@ -1,8 +1,10 @@
-//! Orca-style Bottom Usage Status Bar (`30px`) and anchored Floating Usage Popover (`384px`):
-//! - Live progress bars with semantic utilization colors (healthy / warning / critical / activity).
-//! - Floating popover with `Used ↑↓` / `Left ↑↓` toggle, `[ Detailed | Compact ]` density switch,
-//!   2-column structured progress bar grid per provider, inline 2-click Quick Account Switcher with
-//!   per-account comparison meters, and footer links into Full-Page Settings.
+//! Orca-style Bottom Usage Status Bar (`30px`) and Dual-Panel Floating Usage Popover:
+//! - Left Panel (`336px`): `Usage · all agents ↻` | `Used ↑↓`, `[ Detailed | Compact ]`, clean
+//!   flat provider rows with compact inline progress tracks, and footer links into Settings.
+//! - Right Flyout Panel (`352px`, side-by-side when a provider is selected): full-width stacked
+//!   progress bars (`5h`, `Weekly · resets in 3d`, `Gemini · 5h`, `Gemini · Weekly`, etc.) with
+//!   semantic utilization colors, plus 1-click inline `Accounts` switcher with checkmark & mini
+//!   progress bars.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -13,22 +15,24 @@ use gpui_kit::*;
 use manta_app::settings_state::{SettingsRoute, SettingsSection};
 use manta_app::ui::brand::{agent_accent_color, agent_icon};
 use manta_app::ui::chrome::segmented_switch;
-use manta_app::ui::components::pill;
 use manta_app::ui::prefs::{UsageDisplayMode, UsagePopoverDensity};
 use manta_app::ui::theme_runtime::{palette, with_alpha};
 use manta_app::ui::tokens::Palette;
 use manta_app::usage_state::{
-    UsageMeterTone, format_snapshot_compact, format_window_value, meter_tone,
-    snapshot_reset_caption, visual_fill_fraction,
+    UsageMeterTone, format_snapshot_compact, format_window_value, headline_metric_badge,
+    meter_tone, snapshot_reset_caption, visual_fill_fraction,
 };
 use manta_core::agent::{AgentId, BuiltInAgent};
-use manta_core::agent_account::{current_user_home, resolve_provider_accounts};
-use manta_core::agent_usage::{UsageStatus, UsageWindow};
+use manta_core::agent_account::{
+    current_user_home, resolve_provider_accounts, supports_multi_account,
+};
+use manta_core::agent_usage::{UsageStatus, UsageWindow, now_unix_secs};
 
 use crate::panes::Shell;
 
 pub const USAGE_BAR_HEIGHT: f32 = 30.;
-const POPOVER_WIDTH: f32 = 384.;
+const LEFT_PANEL_WIDTH: f32 = 336.;
+const RIGHT_PANEL_WIDTH: f32 = 352.;
 
 pub fn meter_color(tone: UsageMeterTone, p: &Palette) -> u32 {
     match tone {
@@ -46,7 +50,7 @@ pub fn progress_track(fill: f32, color: u32, height: f32, p: &Palette) -> Div {
         .w_full()
         .h(px(height))
         .rounded_full()
-        .bg(with_alpha(p.muted, 0.22))
+        .bg(with_alpha(p.muted, 0.24))
         .overflow_hidden()
         .when(clamped > 0.0, |d| {
             d.child(
@@ -78,6 +82,89 @@ pub fn agent_icon_tile(agent: BuiltInAgent, box_size: f32, icon_size: f32) -> Di
                 .size(px(icon_size))
                 .text_color(rgb(tint)),
         )
+}
+
+/// Formats a nice detail title for a usage window (`"Gemini 5h"` -> `"Gemini · 5h"`,
+/// `"Gemini wk"` -> `"Gemini · Weekly"`, `"wk"` -> `"Weekly"`).
+pub fn window_detail_title(w: &UsageWindow) -> String {
+    match w.id.as_str() {
+        "gemini-5h" => "Gemini · 5h".to_string(),
+        "gemini-weekly" => "Gemini · Weekly".to_string(),
+        "3p-5h" => "Claude/GPT · 5h".to_string(),
+        "3p-weekly" => "Claude/GPT · Weekly".to_string(),
+        "5h" => "5h".to_string(),
+        "weekly" => "Weekly".to_string(),
+        _ => w.label.clone(),
+    }
+}
+
+/// Renders full-width stacked progress bars (Orca detail card style):
+/// `Label · resets in X` on left, bold `%` on right, smooth rounded bar underneath.
+pub fn render_stacked_progress_rows(
+    windows: &[UsageWindow],
+    mode: UsageDisplayMode,
+    bar_height: f32,
+    p: &Palette,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .children(windows.iter().map(|w| {
+            let fill = visual_fill_fraction(w, mode);
+            let color = meter_color(meter_tone(w), p);
+            let val = format_window_value(w, mode);
+            let title = window_detail_title(w);
+            let meta_suffix = w
+                .reset_short
+                .as_ref()
+                .map(|r| format!("· resets in {r}"))
+                .or_else(|| w.local_messages.map(|m| format!("· {m} turns")));
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap_1p5()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.text))
+                                        .child(title),
+                                )
+                                .when_some(meta_suffix, |d, suf| {
+                                    d.child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(p.muted))
+                                            .truncate()
+                                            .child(suf),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.text))
+                                .flex_none()
+                                .child(val),
+                        ),
+                )
+                .child(progress_track(fill, color, bar_height, p))
+        }))
 }
 
 pub fn render(
@@ -117,15 +204,16 @@ pub fn render(
     let weak = cx.entity().downgrade();
     let popover = Popover::new("ai-usage-popover")
         .anchor(Anchor::BottomLeft)
+        .appearance(false)
+        .overlay_closable(true)
         .open(shell.usage_popover_open)
         .on_open_change(move |open, _, cx| {
             weak.update(cx, |this, cx| this.set_usage_popover_open(*open, cx))
                 .ok();
         })
         .trigger(trigger)
-        .p_0()
         .when(shell.usage_popover_open, |pop| {
-            pop.child(render_popover_body(shell, &providers, p, cx))
+            pop.child(render_dual_popover(shell, &providers, p, cx))
         });
 
     let refresh_btn = div()
@@ -282,7 +370,7 @@ fn build_bar_segments(
                 )
                 .child(
                     div()
-                        .w(px(34.))
+                        .w(px(30.))
                         .child(progress_track(fill, fill_color, 5., p)),
                 )
                 .child(
@@ -311,32 +399,27 @@ fn build_bar_segments(
     out
 }
 
-fn render_popover_body(
+/// Renders the Orca dual-panel floating popover: Left overview card + optional Right detail flyout.
+fn render_dual_popover(
     shell: &Shell,
     providers: &[BuiltInAgent],
     p: &Palette,
     cx: &mut Context<Shell>,
 ) -> Div {
-    let body = if let Some(provider) = shell.usage_popover_provider {
-        render_popover_account_switcher(shell, provider, p, cx)
-    } else {
-        render_popover_overview(shell, providers, p, cx)
-    };
+    let left = render_left_overview_card(shell, providers, p, cx);
+    let right = shell
+        .usage_popover_provider
+        .map(|provider| render_right_detail_card(shell, provider, p, cx));
 
     div()
-        .w(px(POPOVER_WIDTH))
-        .rounded(px(12.))
-        .bg(rgb(p.popover))
-        .border_1()
-        .border_color(rgb(p.popover_border))
-        .shadow_lg()
-        .overflow_hidden()
         .flex()
-        .flex_col()
-        .child(body)
+        .items_end()
+        .gap_2()
+        .child(left)
+        .children(right)
 }
 
-fn render_popover_overview(
+fn render_left_overview_card(
     shell: &Shell,
     providers: &[BuiltInAgent],
     p: &Palette,
@@ -417,9 +500,10 @@ fn render_popover_overview(
         }),
     )
     .w_full()
-    .mb_3();
+    .mb_2p5();
 
     let rows = providers.iter().map(|&agent| {
+        let selected = shell.usage_popover_provider == Some(agent);
         let acct_id = shell.ui_prefs.ai_agents.active_account_id(agent);
         let acct_label = shell.ui_prefs.ai_agents.active_account_label(agent);
         let snap = shell.usage_store.get(agent, acct_id);
@@ -428,19 +512,30 @@ fn render_popover_overview(
         let metrics_el = match snap {
             Some(s) if !s.windows.is_empty() => {
                 if detailed {
-                    render_windows_two_col(&s.windows, mode, 5., p).into_any_element()
+                    let mut lines = Vec::new();
+                    for pair in s.windows.chunks(2) {
+                        lines.push(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .children(
+                                    pair.iter().map(|w| render_inline_metric_chip(w, mode, true, p)),
+                                ),
+                        );
+                    }
+                    div().flex().flex_col().gap_1().children(lines).into_any_element()
                 } else {
                     div()
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap_x_3()
-                        .gap_y_1()
+                        .gap_3()
                         .children(
                             s.windows
                                 .iter()
                                 .take(2)
-                                .map(|w| render_window_compact_chip(w, mode, p)),
+                                .map(|w| render_inline_metric_chip(w, mode, false, p)),
                         )
                         .into_any_element()
                 }
@@ -459,33 +554,37 @@ fn render_popover_overview(
 
         div()
             .id(("pop-usage-agent", agent as usize))
-            .p_2p5()
+            .px_2p5()
+            .py_2p5()
             .rounded(px(9.))
-            .bg(rgb(p.panel))
-            .border_1()
-            .border_color(rgb(p.border))
+            .when(selected, |d| d.bg(rgb(p.selected)))
             .flex()
-            .flex_col()
+            .items_center()
+            .justify_between()
             .gap_2()
             .cursor_pointer()
             .hover(|s| s.bg(rgb(p.hover)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.usage_popover_provider = Some(agent);
+                if this.usage_popover_provider == Some(agent) {
+                    this.usage_popover_provider = None;
+                } else {
+                    this.usage_popover_provider = Some(agent);
+                }
                 cx.notify();
             }))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
+                    .flex_col()
+                    .gap_1p5()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(agent_icon_tile(agent, 22., 12.))
+                            .gap_1p5()
+                            .child(agent_icon_tile(agent, 20., 11.))
                             .child(
                                 div()
                                     .text_size(px(12.5))
@@ -493,48 +592,51 @@ fn render_popover_overview(
                                     .text_color(rgb(p.text))
                                     .child(agent.display_name()),
                             )
-                            .child(pill(
-                                acct_label,
-                                None,
-                                p.muted,
-                                with_alpha(p.muted, 0.14),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .flex_none()
+                            .when(acct_label != "System", |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(p.muted))
+                                        .child(format!("· {acct_label}")),
+                                )
+                            })
                             .when_some(reset, |d, r| {
                                 d.child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(px(11.))
                                         .text_color(rgb(p.muted))
+                                        .truncate()
                                         .child(r),
                                 )
-                            })
-                            .child(
-                                Icon::new(IconName::ChevronRight)
-                                    .size_3p5()
-                                    .text_color(rgb(p.muted)),
-                            ),
-                    ),
+                            }),
+                    )
+                    .child(div().pl(px(26.)).child(metrics_el)),
             )
-            .child(metrics_el)
+            .child(
+                Icon::new(IconName::ChevronRight)
+                    .size_3p5()
+                    .text_color(rgb(p.muted)),
+            )
     });
 
     div()
+        .w(px(LEFT_PANEL_WIDTH))
+        .rounded(px(12.))
+        .bg(rgb(p.popover))
+        .border_1()
+        .border_color(rgb(p.popover_border))
+        .shadow_lg()
+        .overflow_hidden()
         .flex()
         .flex_col()
         .child(
             div()
-                .p_3p5()
+                .p_3()
                 .flex()
                 .flex_col()
                 .child(header)
                 .child(density_bar)
-                .child(div().flex().flex_col().gap_2().children(rows)),
+                .child(div().flex().flex_col().gap_1().children(rows)),
         )
         .child(div().h(px(1.)).bg(rgb(p.border)))
         .child(
@@ -545,7 +647,6 @@ fn render_popover_overview(
                 .gap_0p5()
                 .child(popover_footer_link(
                     "pop-link-usage-details",
-                    IconName::Sparkles,
                     "Usage details & history",
                     p,
                     cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -559,7 +660,6 @@ fn render_popover_overview(
                 ))
                 .child(popover_footer_link(
                     "pop-link-manage-accounts",
-                    IconName::Shield,
                     "Manage Accounts…",
                     p,
                     cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -574,7 +674,8 @@ fn render_popover_overview(
         )
 }
 
-fn render_popover_account_switcher(
+/// Right flyout detail card matching Orca's per-provider breakdown + inline account switcher.
+fn render_right_detail_card(
     shell: &Shell,
     provider: BuiltInAgent,
     p: &Palette,
@@ -589,82 +690,106 @@ fn render_popover_account_switcher(
         user_home.as_deref(),
     );
     let active_id = shell.ui_prefs.ai_agents.active_account_id(provider);
+    let active_acct = accounts
+        .iter()
+        .find(|a| a.id == active_id)
+        .or_else(|| accounts.first());
+    let snap = shell.usage_store.get(provider, active_id);
+    let updated_caption = format_updated_ago(snap.map(|s| s.fetched_at_secs));
+    let show_accounts_list =
+        supports_multi_account(provider) && (accounts.len() > 1 || provider != BuiltInAgent::Antigravity);
 
-    let header = div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .mb_2p5()
-        .child(
+    let mode_toggle = Button::new("pop-right-mode-toggle")
+        .label(format!("{} ↑↓", mode.short_label()))
+        .xsmall()
+        .ghost()
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.toggle_usage_display_mode(cx);
+        }));
+
+    let bars_content = match snap {
+        Some(s) if !s.windows.is_empty() => {
+            let sync_note = (provider == BuiltInAgent::ClaudeCode
+                && s.status == UsageStatus::LocalActivityOnly)
+                .then_some("Run Claude inside Manta to sync exact 5h & Weekly %.");
             div()
-                .id("pop-switcher-back")
-                .px_1p5()
-                .py_1()
-                .rounded(px(6.))
                 .flex()
-                .items_center()
-                .gap_1p5()
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(p.hover)))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.usage_popover_provider = None;
-                    cx.notify();
-                }))
-                .child(
-                    Icon::new(IconName::ArrowLeft)
-                        .size_3p5()
-                        .text_color(rgb(p.muted)),
-                )
-                .child(agent_icon_tile(provider, 20., 11.))
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(p.text))
-                        .child(format!("{} Accounts", provider.display_name())),
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(10.5))
-                .text_color(rgb(p.muted))
-                .child("Click to switch"),
-        );
+                .flex_col()
+                .gap_2p5()
+                .child(render_stacked_progress_rows(&s.windows, mode, 5., p))
+                .when_some(sync_note, |d, note| {
+                    d.child(div().text_size(px(10.5)).text_color(rgb(p.muted)).child(note))
+                })
+                .into_any_element()
+        }
+        Some(s) => div()
+            .text_xs()
+            .text_color(rgb(p.muted))
+            .child(format_snapshot_compact(s, mode))
+            .into_any_element(),
+        None => div()
+            .text_xs()
+            .text_color(rgb(p.muted))
+            .child("Not checked yet — click Refresh.")
+            .into_any_element(),
+    };
 
-    let rows = accounts.into_iter().enumerate().map(|(idx, acct)| {
-        let is_active = acct.id == active_id;
-        let aid = acct.id.clone();
-        let snap = shell.usage_store.get(provider, &acct.id);
+    let mut card = div()
+        .w(px(RIGHT_PANEL_WIDTH))
+        .rounded(px(12.))
+        .bg(rgb(p.popover))
+        .border_1()
+        .border_color(rgb(p.popover_border))
+        .shadow_lg()
+        .overflow_hidden()
+        .flex()
+        .flex_col();
 
-        let radio = div()
-            .w(px(14.))
-            .h(px(14.))
-            .rounded_full()
-            .border_1()
-            .border_color(rgb(if is_active { p.success } else { p.muted }))
+    if show_accounts_list {
+        let acct_heading = active_acct
+            .and_then(|a| a.email.clone())
+            .or_else(|| active_acct.map(|a| a.label.clone()))
+            .unwrap_or_else(|| "System default".to_string());
+
+        let header = div()
+            .px_4()
+            .pt_3p5()
+            .pb_2p5()
             .flex()
             .items_center()
-            .justify_center()
-            .flex_none()
-            .when(is_active, |d| {
-                d.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(p.success)))
-            });
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(agent_icon_tile(provider, 22., 12.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.text))
+                            .child(provider.display_name()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(p.muted))
+                    .child(updated_caption),
+            );
 
-        div()
-            .id(("pop-acct-row", idx))
-            .p_2p5()
-            .rounded(px(9.))
-            .bg(rgb(if is_active { p.selected } else { p.panel }))
+        let metrics_box = div()
+            .mx_3()
+            .p_3()
+            .rounded(px(10.))
+            .bg(rgb(p.panel))
             .border_1()
-            .border_color(rgb(if is_active { p.popover_border } else { p.border }))
+            .border_color(rgb(p.border))
             .flex()
             .flex_col()
-            .gap_2()
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(p.hover)))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.switch_ai_account(provider, aid.clone(), window, cx);
-            }))
+            .gap_3()
             .child(
                 div()
                     .flex()
@@ -673,113 +798,176 @@ fn render_popover_account_switcher(
                     .gap_2()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(radio)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(p.text))
-                                                    .child(acct.label),
-                                            )
-                                            .when_some(acct.plan_type, |d, plan| {
-                                                d.child(pill(
-                                                    plan,
-                                                    None,
-                                                    p.muted,
-                                                    with_alpha(p.muted, 0.16),
-                                                ))
-                                            }),
-                                    )
-                                    .when_some(acct.email, |d, email| {
-                                        d.child(
-                                            div()
-                                                .text_size(px(10.5))
-                                                .text_color(rgb(p.muted))
-                                                .truncate()
-                                                .child(email),
-                                        )
-                                    }),
-                            ),
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.text))
+                            .truncate()
+                            .child(acct_heading),
                     )
-                    .when(is_active, |d| {
-                        d.child(pill(
-                            "Active",
-                            None,
-                            p.success,
-                            with_alpha(p.success, 0.14),
-                        ))
-                    }),
+                    .child(mode_toggle),
             )
-            .when_some(snap, |d, s| {
-                if !s.windows.is_empty() {
-                    d.child(render_windows_two_col(&s.windows, mode, 4., p))
-                } else {
-                    d.child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(rgb(p.muted))
-                            .child(format_snapshot_compact(s, mode)),
-                    )
-                }
-            })
-    });
+            .child(bars_content);
 
-    div()
-        .flex()
-        .flex_col()
-        .child(
+        let account_rows = accounts.into_iter().enumerate().map(|(idx, acct)| {
+            let is_active = acct.id == active_id;
+            let aid = acct.id.clone();
+            let acct_snap = shell.usage_store.get(provider, &acct.id);
+            let headline_pct = acct_snap.and_then(|s| headline_metric_badge(s, mode));
+            let headline_bar = acct_snap.and_then(|s| {
+                let w = s
+                    .windows
+                    .iter()
+                    .find(|w| w.id.contains("week"))
+                    .or_else(|| s.windows.first())?;
+                Some((
+                    visual_fill_fraction(w, mode),
+                    meter_color(meter_tone(w), p),
+                ))
+            });
+            let primary_title = if acct.is_system {
+                acct.email
+                    .clone()
+                    .unwrap_or_else(|| "System default".to_string())
+            } else {
+                acct.email.clone().unwrap_or_else(|| acct.label.clone())
+            };
+            let secondary_sub = acct
+                .organization
+                .clone()
+                .or_else(|| (!acct.is_system).then_some(acct.label.clone()))
+                .or_else(|| acct.plan_type.clone());
+
             div()
-                .p_3p5()
+                .id(("pop-flyout-acct", idx))
+                .px_2p5()
+                .py_2()
+                .rounded(px(8.))
+                .when(is_active, |d| d.bg(rgb(p.selected)))
                 .flex()
-                .flex_col()
-                .child(header)
-                .child(div().flex().flex_col().gap_2().children(rows)),
-        )
-        .child(div().h(px(1.)).bg(rgb(p.border)))
-        .child(div().p_1p5().child(popover_footer_link(
-            "pop-link-add-account",
-            IconName::Plus,
-            "Add Account or configure CLI…",
-            p,
-            cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.set_usage_popover_open(false, cx);
-                this.open_settings_route(SettingsRoute::agent_detail(provider), window, cx);
-            }),
-        )))
-}
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(p.hover)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.switch_ai_account(provider, aid.clone(), window, cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(14.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(is_active, |d| {
+                                    d.child(
+                                        Icon::new(IconName::Check)
+                                            .size_3p5()
+                                            .text_color(rgb(p.text)),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(p.text))
+                                        .truncate()
+                                        .child(primary_title),
+                                )
+                                .when_some(secondary_sub, |d, sub| {
+                                    d.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(p.muted))
+                                            .truncate()
+                                            .child(sub),
+                                    )
+                                }),
+                        ),
+                )
+                .child(match (headline_bar, headline_pct) {
+                    (Some((fill, col)), Some(val)) => div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().w(px(26.)).child(progress_track(fill, col, 4., p)))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.text))
+                                .child(val),
+                        )
+                        .into_any_element(),
+                    _ => div()
+                        .flex_none()
+                        .text_size(px(11.))
+                        .text_color(rgb(p.muted))
+                        .child("Not checked")
+                        .into_any_element(),
+                })
+        });
 
-/// Renders usage windows in a clean 2-column grid of full-width rounded progress bars.
-pub fn render_windows_two_col(
-    windows: &[UsageWindow],
-    mode: UsageDisplayMode,
-    bar_height: f32,
-    p: &Palette,
-) -> Div {
-    let mut rows: Vec<Div> = Vec::new();
-    for pair in windows.chunks(2) {
-        let mut row = div().flex().items_center().gap_3();
-        for w in pair {
-            let fill = visual_fill_fraction(w, mode);
-            let color = meter_color(meter_tone(w), p);
-            let val = format_window_value(w, mode);
-            row = row.child(
+        let accounts_section = div()
+            .px_3()
+            .pt_3()
+            .pb_2p5()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .px_1()
+                    .pb_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(p.muted))
+                    .child("Accounts")
+                    .child(mode.short_label()),
+            )
+            .children(account_rows);
+
+        card = card
+            .child(header)
+            .child(metrics_box)
+            .child(accounts_section)
+            .child(div().h(px(1.)).bg(rgb(p.border)))
+            .child(div().p_1p5().child(popover_footer_link(
+                "pop-right-manage-accounts",
+                "Manage Accounts…",
+                p,
+                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.set_usage_popover_open(false, cx);
+                    this.open_settings_route(SettingsRoute::agent_detail(provider), window, cx);
+                }),
+            )));
+    } else {
+        // Streamlined detail card (e.g. Antigravity Screenshot 2 style).
+        let header = div()
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -787,37 +975,43 @@ pub fn render_windows_two_col(
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .gap_1()
-                            .text_size(px(11.))
+                            .gap_2()
+                            .child(agent_icon_tile(provider, 22., 12.))
                             .child(
                                 div()
-                                    .text_color(rgb(p.muted))
-                                    .truncate()
-                                    .child(w.label.clone()),
-                            )
-                            .child(
-                                div()
+                                    .text_size(px(13.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(p.text))
-                                    .flex_none()
-                                    .child(val),
+                                    .child(provider.display_name()),
                             ),
                     )
-                    .child(progress_track(fill, color, bar_height, p)),
-            );
-        }
-        if pair.len() == 1 {
-            row = row.child(div().flex_1());
-        }
-        rows.push(row);
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(p.muted))
+                            .child(updated_caption),
+                    ),
+            )
+            .child(mode_toggle);
+
+        card = card.child(
+            div()
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(header)
+                .child(bars_content),
+        );
     }
-    div().flex().flex_col().gap_2().children(rows)
+
+    card
 }
 
-fn render_window_compact_chip(
+fn render_inline_metric_chip(
     w: &UsageWindow,
     mode: UsageDisplayMode,
+    show_bar: bool,
     p: &Palette,
 ) -> Div {
     let fill = visual_fill_fraction(w, mode);
@@ -830,22 +1024,33 @@ fn render_window_compact_chip(
         .gap_1p5()
         .text_size(px(11.))
         .child(div().text_color(rgb(p.muted)).child(w.label.clone()))
+        .when(show_bar, |d| {
+            d.child(div().w(px(28.)).child(progress_track(fill, color, 4., p)))
+        })
         .child(
             div()
-                .w(px(30.))
-                .child(progress_track(fill, color, 4., p)),
-        )
-        .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(p.text))
                 .child(val),
         )
 }
 
+fn format_updated_ago(fetched_at_secs: Option<i64>) -> String {
+    let Some(ts) = fetched_at_secs else {
+        return "Not checked".to_string();
+    };
+    let delta = now_unix_secs().saturating_sub(ts);
+    if delta < 45 {
+        "Updated just now".to_string()
+    } else if delta < 3600 {
+        format!("Updated {}m ago", delta / 60)
+    } else {
+        format!("Updated {}h ago", delta / 3600)
+    }
+}
+
 fn popover_footer_link(
     id: &'static str,
-    icon: IconName,
     label: &'static str,
     p: &Palette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -863,14 +1068,7 @@ fn popover_footer_link(
         .cursor_pointer()
         .hover(|s| s.bg(rgb(p.hover)))
         .on_click(on_click)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(Icon::new(icon).size_3p5().text_color(rgb(p.muted)))
-                .child(label),
-        )
+        .child(label)
         .child(
             Icon::new(IconName::ChevronRight)
                 .size_3p5()

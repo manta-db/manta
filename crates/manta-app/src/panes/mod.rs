@@ -1691,9 +1691,10 @@ impl Shell {
         match &id {
             AgentId::BuiltIn(b) => {
                 request.builtin_override = Some(self.ui_prefs.ai_agents.builtin_override(*b));
-                let active_id = self.ui_prefs.ai_agents.active_account_id(*b);
+                let active_id = self.ui_prefs.ai_agents.active_account_id(*b).to_string();
                 request.account_env =
-                    resolve_account_env(&self.services.data_dir, *b, active_id);
+                    resolve_account_env(&self.services.data_dir, *b, &active_id);
+                request.account_id = Some(active_id);
             }
             AgentId::CustomProfile(profile_id) => {
                 request.custom_profile = self
@@ -7074,6 +7075,7 @@ impl Shell {
                         acct.home_dir.as_deref(),
                         bin.as_deref(),
                         &iso_env,
+                        Some(&data_dir),
                         now,
                     ));
                 }

@@ -134,6 +134,9 @@ mod imp {
             crate::mcp::serve_mcp(stdin.lock(), std::io::stdout(), cfg)?;
             return Ok(0);
         }
+        if cmd == "claude-statusline" {
+            return run_claude_statusline(&args[2..], out);
+        }
         let opts = parse_opts(&args[2..])?;
         let max_positional = match cmd.as_str() {
             "status" => 0,
@@ -286,9 +289,68 @@ mod imp {
         Ok(code)
     }
 
+    fn run_claude_statusline(rest: &[String], out: &mut dyn Write) -> Result<i32, String> {
+        let mut cache_path: Option<std::path::PathBuf> = None;
+        let mut it = rest.iter();
+        while let Some(arg) = it.next() {
+            if arg == "--cache"
+                && let Some(p) = it.next()
+            {
+                cache_path = Some(std::path::PathBuf::from(p));
+            }
+        }
+        let mut buf = String::new();
+        let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf);
+        format_and_cache_claude_statusline(&buf, cache_path.as_deref(), out)
+    }
+
+    fn format_and_cache_claude_statusline(
+        stdin_json: &str,
+        cache_path: Option<&std::path::Path>,
+        out: &mut dyn Write,
+    ) -> Result<i32, String> {
+        let now = manta_core::agent_usage::now_unix_secs();
+        if let Some(parsed) =
+            manta_core::agent_usage::parse_claude_statusline_payload(stdin_json, now)
+        {
+            if let Some(path) = cache_path {
+                let _ = manta_core::agent_usage::write_claude_rate_limit_cache(path, &parsed);
+            }
+            let mut parts = Vec::new();
+            if let Some(h5) = parsed.five_hour_used_percent {
+                parts.push(format!("5h {h5}%"));
+            }
+            if let Some(d7) = parsed.seven_day_used_percent {
+                parts.push(format!("wk {d7}%"));
+            }
+            if !parts.is_empty() {
+                let _ = writeln!(out, "Manta · {}", parts.join(" · "));
+            }
+        }
+        Ok(0)
+    }
+
     #[cfg(test)]
     mod tests {
-        use super::error_message;
+        use super::{error_message, format_and_cache_claude_statusline};
+
+        #[test]
+        fn claude_statusline_caches_rate_limits_and_formats_summary() {
+            let dir = std::env::temp_dir().join(format!(
+                "manta-cli-sl-{}",
+                std::process::id()
+            ));
+            let cache = dir.join("system.json");
+            let mut out = Vec::new();
+            let payload = r#"{"rate_limits":{"five_hour":{"used_percentage":12,"resets_at":2000000000},"seven_day":{"used_percentage":60,"resets_at":2000200000}}}"#;
+            let code =
+                format_and_cache_claude_statusline(payload, Some(&cache), &mut out).unwrap();
+            assert_eq!(code, 0);
+            assert_eq!(String::from_utf8(out).unwrap().trim(), "Manta · 5h 12% · wk 60%");
+            let saved = std::fs::read_to_string(&cache).unwrap();
+            assert!(saved.contains("60"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
 
         #[test]
         fn ssh_host_key_errors_carry_a_hint() {

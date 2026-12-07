@@ -238,6 +238,8 @@ pub struct AgentLaunchContext {
     pub search_env: Option<AgentSearchEnv>,
     /// Optional provider account isolation environment overrides (e.g. `CLAUDE_CONFIG_DIR`, `CODEX_HOME`).
     pub account_env: Vec<(String, String)>,
+    /// Active account identifier (defaults to `"system"` when `None`), used for usage cache wiring.
+    pub account_id: Option<String>,
 }
 
 /// A fully resolved process to spawn.
@@ -356,6 +358,21 @@ fn launch_env(
         }
     }
     Ok(env)
+}
+
+/// Quotes `s` as a double-quoted CLI argument for cross-platform `statusLine` command strings.
+fn shell_quote_arg(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        if c == '"' {
+            out.push_str("\\\"");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Quotes `s` as a TOML basic string.
@@ -512,6 +529,29 @@ impl AgentRegistry {
                 if let Some(mcp) = &bundle.mcp_config {
                     args.push("--mcp-config".into());
                     args.push(mcp.to_string_lossy().into_owned());
+                }
+                if cli_present {
+                    let acct = ctx.account_id.as_deref().unwrap_or("system");
+                    let cache_path =
+                        crate::agent_usage::claude_usage_cache_path(&ctx.data_dir, acct);
+                    let status_cmd = format!(
+                        "{} claude-statusline --cache {}",
+                        shell_quote_arg(&cli_path.to_string_lossy()),
+                        shell_quote_arg(&cache_path.to_string_lossy()),
+                    );
+                    let settings_path = bundle.dir.join("claude-settings.json");
+                    let settings_doc = json!({
+                        "statusLine": {
+                            "type": "command",
+                            "command": status_cmd,
+                        }
+                    });
+                    if let Ok(body) = serde_json::to_string_pretty(&settings_doc)
+                        && write_private_file(&settings_path, body.as_bytes()).is_ok()
+                    {
+                        args.push("--settings".into());
+                        args.push(settings_path.to_string_lossy().into_owned());
+                    }
                 }
             }
             BuiltInAgent::Codex => {
