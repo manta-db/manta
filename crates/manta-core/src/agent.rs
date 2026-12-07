@@ -236,6 +236,8 @@ pub struct AgentLaunchContext {
     pub binary_override: Option<PathBuf>,
     pub extra_args: Option<String>,
     pub search_env: Option<AgentSearchEnv>,
+    /// Optional provider account isolation environment overrides (e.g. `CLAUDE_CONFIG_DIR`, `CODEX_HOME`).
+    pub account_env: Vec<(String, String)>,
 }
 
 /// A fully resolved process to spawn.
@@ -251,7 +253,7 @@ fn manta_cli_path(cli_bin_dir: &Path) -> PathBuf {
     cli_bin_dir.join(format!("manta{}", std::env::consts::EXE_SUFFIX))
 }
 
-fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -346,6 +348,12 @@ fn launch_env(
     ];
     if let Some(mcp) = &bundle.mcp_config {
         env.push(("MANTA_MCP_CONFIG".into(), mcp.to_string_lossy().into_owned()));
+    }
+    for (k, v) in &ctx.account_env {
+        let reserved = k.starts_with("MANTA_") || k.eq_ignore_ascii_case("PATH");
+        if !reserved && !k.is_empty() {
+            env.push((k.clone(), v.clone()));
+        }
     }
     Ok(env)
 }

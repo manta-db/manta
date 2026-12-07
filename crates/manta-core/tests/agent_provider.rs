@@ -31,6 +31,7 @@ fn ctx(repo: Option<PathBuf>, data_dir: PathBuf, cli_bin_dir: PathBuf) -> AgentL
         binary_override: None,
         extra_args: None,
         search_env: None,
+        account_env: Vec::new(),
     }
 }
 
@@ -153,4 +154,32 @@ fn skill_mentions_wait_flow() {
     assert!(MANTA_SKILL_MD.contains("do not re-send"));
     assert!(MANTA_SKILL_MD.contains("background command"));
     assert!(MANTA_SKILL_MD.contains("triggers and functions on the affected tables"));
+}
+
+#[test]
+fn account_env_merges_without_overriding_manta_reserved_vars() {
+    let data = tempfile::tempdir().unwrap();
+    let cli_dir = tempfile::tempdir().unwrap();
+    make_fake_cli(cli_dir.path());
+    let mut c = ctx(None, data.path().to_path_buf(), cli_dir.path().to_path_buf());
+    c.account_env = vec![
+        ("CLAUDE_CONFIG_DIR".into(), "/isolated/work".into()),
+        ("MANTA_TOKEN".into(), "hijack".into()),
+        ("PATH".into(), "/hijack".into()),
+    ];
+    let reg = AgentRegistry::new();
+    let (spec, _bundle) = reg.build_builtin_launch(BuiltInAgent::ClaudeCode, &c).unwrap();
+    assert!(spec
+        .env
+        .iter()
+        .any(|(k, v)| k == "CLAUDE_CONFIG_DIR" && v == "/isolated/work"));
+    assert_eq!(
+        spec.env.iter().filter(|(k, _)| k == "MANTA_TOKEN").count(),
+        1
+    );
+    assert!(spec
+        .env
+        .iter()
+        .any(|(k, v)| k == "MANTA_TOKEN" && v == "tok123"));
+    assert_eq!(spec.env.iter().filter(|(k, _)| k == "PATH").count(), 1);
 }
