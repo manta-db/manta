@@ -1,10 +1,44 @@
 //! NDJSON wire protocol between the `manta` CLI and the in-app bridge.
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 use crate::approval::ApprovalState;
 use crate::connection::{AccessMode, EngineKind, EnvTag, WorktreeKey};
 use crate::driver::QueryResult;
+
+/// Maps any filesystem socket path to a deterministic Windows Named Pipe name
+/// (`\\.\pipe\manta-bridge-<16-hex>`), preserving paths that already start with `\\.\pipe\`.
+pub fn windows_pipe_name_for_path(socket_path: &Path) -> String {
+    let raw = socket_path.to_string_lossy();
+    let lower_prefix = raw.get(..9).map(|p| p.eq_ignore_ascii_case(r"\\.\pipe\"));
+    if lower_prefix == Some(true) {
+        return raw.into_owned();
+    }
+    let normalized = raw.replace('/', "\\").to_ascii_lowercase();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in normalized.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!(r"\\.\pipe\manta-bridge-{hash:016x}")
+}
+
+/// Resolves the platform-native local IPC endpoint string for `socket_path`.
+///
+/// - Unix: returns `socket_path` as-is (Unix domain socket path).
+/// - Windows: returns `windows_pipe_name_for_path(socket_path)` (Named Pipe path).
+pub fn resolve_bridge_endpoint(socket_path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        windows_pipe_name_for_path(socket_path)
+    }
+    #[cfg(not(windows))]
+    {
+        socket_path.to_string_lossy().into_owned()
+    }
+}
 
 /// One request per line. `token` is the per-agent session token or workspace MCP token.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -223,5 +257,25 @@ mod tests {
         let raw = r#"{"id":"c1","name":"pg","engine":"Postgres","env_tag":"Local","access_mode":"ApprovalRequired","default_database":null}"#;
         let info: WorkspaceConnectionInfo = serde_json::from_str(raw).unwrap();
         assert_eq!(info.agent_query_timeout_secs, 30);
+    }
+
+    #[test]
+    fn windows_pipe_name_is_deterministic_case_insensitive_and_preserves_raw_pipe_paths() {
+        let a = windows_pipe_name_for_path(std::path::Path::new(
+            r"C:\Users\Alice\AppData\Roaming\manta\run\bridge.sock",
+        ));
+        let b = windows_pipe_name_for_path(std::path::Path::new(
+            r"c:\users\alice\appdata\roaming\manta\run\bridge.sock",
+        ));
+        assert_eq!(a, b);
+        let hex = a
+            .strip_prefix(r"\\.\pipe\manta-bridge-")
+            .expect("pipe prefix");
+        assert_eq!(hex.len(), 16);
+        assert!(hex.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(
+            windows_pipe_name_for_path(std::path::Path::new(r"\\.\pipe\custom-pipe")),
+            r"\\.\pipe\custom-pipe"
+        );
     }
 }

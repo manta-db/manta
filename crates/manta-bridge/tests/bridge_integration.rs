@@ -1,5 +1,4 @@
-#![cfg(unix)]
-
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,9 +18,7 @@ use manta_core::ipc::{
     WorkspaceConnectionInfo,
 };
 use manta_core::{MantaError, Result};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 // ---------- mocks ----------
@@ -354,13 +351,14 @@ async fn auto_approved_write_is_not_timed_out() {
 }
 
 struct Client {
-    r: BufReader<OwnedReadHalf>,
-    w: OwnedWriteHalf,
+    r: BufReader<ReadHalf<manta_bridge::BridgeStream>>,
+    w: WriteHalf<manta_bridge::BridgeStream>,
 }
 
 impl Client {
     async fn connect(path: &PathBuf) -> Self {
-        let (r, w) = UnixStream::connect(path).await.unwrap().into_split();
+        let stream = manta_bridge::connect(path).await.unwrap();
+        let (r, w) = tokio::io::split(stream);
         Self {
             r: BufReader::new(r),
             w,
@@ -517,8 +515,11 @@ async fn stale_socket_removed_and_permissions_0600() {
     )
     .await
     .unwrap();
-    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 
     // A second server on a live socket must refuse to start.
     let second = BridgeServer::start(
@@ -533,6 +534,7 @@ async fn stale_socket_removed_and_permissions_0600() {
     .await;
     assert!(matches!(second, Err(MantaError::Connection(_))));
     handle.shutdown().await;
+    #[cfg(unix)]
     assert!(!path.exists());
 }
 
@@ -1621,4 +1623,25 @@ async fn mongo_and_redis_queries_and_implicit_default_db_route_through_bridge() 
     )
     .await;
     assert_eq!(code(&r), "query_rejected");
+}
+
+#[tokio::test]
+async fn concurrent_parallel_clients_all_succeed() {
+    let h = harness().await;
+    let tok = h.handle.issue_token(scope("s-burst", AccessMode::ReadOnly));
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..16 {
+        let path = h.path.clone();
+        let token = tok.clone();
+        set.spawn(async move {
+            let resp = Client::connect(&path)
+                .await
+                .call(&token, BridgeMethod::Status)
+                .await;
+            assert!(resp.ok, "{resp:?}");
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        res.unwrap();
+    }
 }

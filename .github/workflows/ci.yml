@@ -92,9 +92,7 @@ jobs:
           cargo test --locked --lib --bins --tests -p manta-drivers
           cargo test --locked --lib --bins --tests -p manta-terminal
           cargo test --locked --lib --bins --tests -p manta-app
-          if [ "${{ runner.os }}" != "Windows" ]; then
-            cargo test --locked --tests -p manta-e2e
-          fi
+          cargo test --locked --tests -p manta-e2e
 
       - name: Clippy
         if: runner.os == 'Linux'

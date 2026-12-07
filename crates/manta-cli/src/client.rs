@@ -1,7 +1,6 @@
-//! Blocking NDJSON client for the bridge's Unix socket.
+//! Blocking NDJSON client for the bridge's local IPC endpoint (Unix socket or Windows Named Pipe).
 
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use std::io::{BufRead, BufReader, Read, Write};
 
 use manta_core::ipc::{BridgeMethod, BridgeRequest, BridgeResponse};
 
@@ -18,8 +17,45 @@ pub fn call_with_client(
     client_name: Option<&str>,
     method: BridgeMethod,
 ) -> Result<BridgeResponse, String> {
-    let mut stream =
-        UnixStream::connect(socket).map_err(|e| format!("cannot connect to {socket}: {e}"))?;
+    let stream = connect_stream(socket)?;
+    exchange(stream, token, client_name, method)
+}
+
+#[cfg(unix)]
+fn connect_stream(socket: &str) -> Result<std::os::unix::net::UnixStream, String> {
+    std::os::unix::net::UnixStream::connect(socket)
+        .map_err(|e| format!("cannot connect to {socket}: {e}"))
+}
+
+#[cfg(windows)]
+fn connect_stream(socket: &str) -> Result<std::fs::File, String> {
+    use std::path::Path;
+    use std::time::Duration;
+
+    let endpoint = manta_core::ipc::resolve_bridge_endpoint(Path::new(socket));
+    const ERROR_PIPE_BUSY: i32 = 231;
+    for attempt in 0..50 {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&endpoint)
+        {
+            Ok(file) => return Ok(file),
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempt < 49 => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("cannot connect to {endpoint}: {e}")),
+        }
+    }
+    Err(format!("cannot connect to {endpoint}: pipe busy"))
+}
+
+fn exchange<S: Read + Write>(
+    mut stream: S,
+    token: &str,
+    client_name: Option<&str>,
+    method: BridgeMethod,
+) -> Result<BridgeResponse, String> {
     let req = BridgeRequest {
         id: "1".into(),
         token: token.into(),
@@ -31,6 +67,9 @@ pub fn call_with_client(
     stream
         .write_all(line.as_bytes())
         .map_err(|e| format!("send failed: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("flush failed: {e}"))?;
     let mut resp = String::new();
     let n = BufReader::new(stream)
         .read_line(&mut resp)

@@ -44,9 +44,30 @@ impl Default for SessionState {
     }
 }
 
-/// Resolves Manta's default Unix bridge socket path from environment variables, matching
-/// `manta-app`'s `socket_dir(XDG_RUNTIME_DIR, dirs::data_dir())`.
+/// Resolves Manta's default local bridge endpoint from environment variables, matching
+/// `manta-app`'s `socket_dir(XDG_RUNTIME_DIR, dirs::data_dir())` on Unix and
+/// `%APPDATA%\manta\run\bridge.sock` (mapped to a Named Pipe) on Windows.
 pub fn default_socket_path(env: &HashMap<String, String>) -> Option<String> {
+    default_socket_path_for_os(env, cfg!(windows))
+}
+
+pub(crate) fn default_socket_path_for_os(
+    env: &HashMap<String, String>,
+    is_windows: bool,
+) -> Option<String> {
+    if is_windows {
+        let appdata = env
+            .get("APPDATA")
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .or_else(|| {
+                env.get("USERPROFILE")
+                    .filter(|s| !s.is_empty())
+                    .map(|u| format!(r"{u}\AppData\Roaming"))
+            })?;
+        let sock = PathBuf::from(format!(r"{appdata}\manta\run\bridge.sock"));
+        return Some(manta_core::ipc::windows_pipe_name_for_path(&sock));
+    }
     if let Some(runtime) = env.get("XDG_RUNTIME_DIR").filter(|s| !s.is_empty()) {
         return Some(
             PathBuf::from(runtime)
@@ -1022,4 +1043,25 @@ fn worktree_tools(ann: bool) -> Vec<Value> {
             ann,
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_socket_path_supports_windows_appdata_and_unix_xdg() {
+        let mut win_env = HashMap::new();
+        win_env.insert(
+            "APPDATA".into(),
+            r"C:\Users\Alice\AppData\Roaming".into(),
+        );
+        let win_pipe = default_socket_path_for_os(&win_env, true).expect("windows pipe");
+        assert!(win_pipe.starts_with(r"\\.\pipe\manta-bridge-"), "{win_pipe}");
+
+        let mut unix_env = HashMap::new();
+        unix_env.insert("XDG_RUNTIME_DIR".into(), "/run/user/1000".into());
+        let unix_sock = default_socket_path_for_os(&unix_env, false).expect("unix sock");
+        assert_eq!(unix_sock, "/run/user/1000/manta/bridge.sock");
+    }
 }

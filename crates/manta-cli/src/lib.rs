@@ -1,12 +1,10 @@
 //! `manta` CLI: the only door through which agents reach the database.
 //!
-//! Talks NDJSON over the Unix socket named by `MANTA_SOCKET`, authenticating with `MANTA_TOKEN`.
+//! Talks NDJSON over the local bridge endpoint named by `MANTA_SOCKET` (Unix domain socket on
+//! Linux/macOS, Named Pipe on Windows), authenticating with `MANTA_TOKEN`.
 
-#[cfg(unix)]
 mod client;
-#[cfg(unix)]
 mod format;
-#[cfg(unix)]
 pub mod mcp;
 
 use std::collections::HashMap;
@@ -23,22 +21,11 @@ pub fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    #[cfg(unix)]
-    {
-        imp::run(args, env, out, err)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (args, env, out);
-        let _ = writeln!(err, "manta: unsupported platform (Unix sockets required)");
-        1
-    }
+    imp::run(args, env, out, err)
 }
 
-#[cfg(unix)]
 pub(crate) use imp::error_message;
 
-#[cfg(unix)]
 mod imp {
     use std::collections::HashMap;
     use std::io::Write;

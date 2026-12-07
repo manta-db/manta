@@ -1,11 +1,8 @@
-//! Unix-socket bridge between the `manta` CLI / MCP server and the app: token auth, policy,
-//! and live approvals.
-#![cfg_attr(not(unix), allow(dead_code))]
+//! Local IPC bridge (Unix domain sockets on Linux/macOS, Named Pipes on Windows) between the
+//! `manta` CLI / MCP server and the app: token auth, policy, and live approvals.
 
 mod auth;
-#[cfg(unix)]
 mod router;
-#[cfg(unix)]
 mod transport;
 
 use std::collections::HashSet;
@@ -13,8 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(not(unix))]
-use manta_core::MantaError;
 use manta_core::Result;
 use manta_core::approval::ApprovalManager;
 use manta_core::connection::{AccessMode, EngineKind, EnvTag};
@@ -23,6 +18,7 @@ use manta_core::ipc::{UiEvent, WorkspaceConnectionInfo};
 use tokio::sync::{mpsc, watch};
 
 pub use auth::generate_token;
+pub use transport::{BridgeStream, connect};
 use auth::{SessionTokenStore, WorkspaceCatalogStore};
 
 /// Shared `agent_session_id` assigned to external workspace MCP sessions.
@@ -76,49 +72,41 @@ pub(crate) struct Shared {
 pub struct BridgeServer;
 
 impl BridgeServer {
-    /// Binds the socket and starts serving. Returns the control handle and the UI event stream.
+    /// Binds the socket/pipe and starts serving. Returns the control handle and the UI event stream.
     pub async fn start(
         config: BridgeConfig,
         drivers: Arc<dyn DriverProvider>,
         approvals: ApprovalManager,
     ) -> Result<(BridgeHandle, mpsc::UnboundedReceiver<UiEvent>)> {
-        #[cfg(unix)]
-        {
-            let (events, rx) = mpsc::unbounded_channel();
-            let socket_path = config.socket_path.clone();
-            let shared = Arc::new(Shared {
-                config,
-                tokens: SessionTokenStore::default(),
-                workspace: WorkspaceCatalogStore::default(),
-                drivers,
-                approvals,
-                events,
-            });
-            let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            let task = transport::serve(shared.clone(), shutdown_rx).await?;
-            Ok((
-                BridgeHandle {
-                    shared,
-                    socket_path,
-                    shutdown: shutdown_tx,
-                    task,
-                },
-                rx,
-            ))
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (config, drivers, approvals);
-            Err(MantaError::Unsupported(
-                "the manta bridge requires Unix domain sockets".into(),
-            ))
-        }
+        let (events, rx) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared {
+            config,
+            tokens: SessionTokenStore::default(),
+            workspace: WorkspaceCatalogStore::default(),
+            drivers,
+            approvals,
+            events,
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (endpoint, task) = transport::serve(shared.clone(), shutdown_rx).await?;
+        let socket_path = PathBuf::from(&endpoint);
+        Ok((
+            BridgeHandle {
+                shared,
+                endpoint,
+                socket_path,
+                shutdown: shutdown_tx,
+                task,
+            },
+            rx,
+        ))
     }
 }
 
 /// Control handle for a running bridge.
 pub struct BridgeHandle {
     shared: Arc<Shared>,
+    endpoint: String,
     socket_path: PathBuf,
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
@@ -209,14 +197,19 @@ impl BridgeHandle {
             .await
     }
 
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
 
-    /// Stops accepting, drops open connections and removes the socket file.
+    /// Stops accepting, drops open connections and removes the socket file (on Unix).
     pub async fn shutdown(self) {
         let _ = self.shutdown.send(true);
         let _ = self.task.await;
+        #[cfg(unix)]
         let _ = std::fs::remove_file(&self.socket_path);
     }
 }

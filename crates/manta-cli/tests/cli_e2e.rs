@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;

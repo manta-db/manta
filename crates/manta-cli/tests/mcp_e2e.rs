@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Cursor, Write};
 use std::sync::Arc;
