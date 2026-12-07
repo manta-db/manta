@@ -815,6 +815,33 @@ impl DriverAdapter for DuckDbDriver {
         .await
     }
 
+    async fn view_definition(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        name: &str,
+    ) -> Result<Option<String>> {
+        let schema_name = schema
+            .filter(|s| !s.is_empty())
+            .unwrap_or(database)
+            .to_string();
+        let name = name.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT sql FROM duckdb_views() \
+                 WHERE database_name = current_database() AND schema_name = ? \
+                 AND view_name = ? AND NOT internal AND NOT temporary",
+                [&schema_name, &name],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .or_else(|e| match e {
+                duckdb::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(db_err(e)),
+            })
+        })
+        .await
+    }
+
     async fn list_routines(&self, database: &str) -> Result<Vec<RoutineInfo>> {
         let database = database.to_string();
         self.with_conn(move |conn| {

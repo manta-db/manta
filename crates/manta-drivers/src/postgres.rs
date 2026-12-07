@@ -1067,6 +1067,32 @@ impl DriverAdapter for PostgresDriver {
         Ok(out)
     }
 
+    async fn view_definition(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        name: &str,
+    ) -> Result<Option<String>> {
+        let conn = self.acquire(database).await?;
+        let client = conn.client();
+        let schema = schema.filter(|s| !s.is_empty()).unwrap_or("public");
+        let Some(row) = client
+            .query_opt(
+                "SELECT pg_get_viewdef(c.oid, true) \
+                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE c.relkind = 'v' AND n.nspname = $1 AND c.relname = $2",
+                &[&schema, &name],
+            )
+            .await
+            .map_err(pg_err)?
+        else {
+            return Ok(None);
+        };
+        let body: String = row.get(0);
+        let qualified = quote_qualified(EngineKind::Postgres, Some(schema), name);
+        Ok(Some(format!("CREATE OR REPLACE VIEW {qualified} AS\n{body}")))
+    }
+
     async fn routine_definition(
         &self,
         database: &str,

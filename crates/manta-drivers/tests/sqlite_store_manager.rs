@@ -1186,4 +1186,23 @@ mod metadata_and_batch_store {
         assert!(mgr.is_connected("m1"));
         let _ = drv2.close().await;
     }
+
+    #[tokio::test]
+    async fn sqlite_view_definition_returns_create_view_and_none_for_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let drv = open(&dir).await;
+        let ddl = drv
+            .view_definition("main", None, "v_users")
+            .await
+            .unwrap()
+            .expect("v_users view definition");
+        assert!(ddl.to_ascii_uppercase().contains("CREATE VIEW"), "{ddl}");
+        assert!(ddl.contains("v_users"), "{ddl}");
+        assert_eq!(
+            drv.view_definition("main", None, "no_such_view")
+                .await
+                .unwrap(),
+            None
+        );
+    }
 }

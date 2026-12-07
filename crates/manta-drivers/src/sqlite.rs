@@ -564,6 +564,26 @@ impl DriverAdapter for SqliteDriver {
         .await
     }
 
+    async fn view_definition(
+        &self,
+        database: &str,
+        _schema: Option<&str>,
+        name: &str,
+    ) -> Result<Option<String>> {
+        let database = database.to_string();
+        let name = name.to_string();
+        self.with_conn(move |conn| {
+            let master = format!("{}.sqlite_master", quote_ident(ENGINE, &database));
+            let sql = format!("SELECT sql FROM {master} WHERE type = 'view' AND name = ?1");
+            conn.query_row(&sql, [&name], |r| r.get::<_, Option<String>>(0))
+                .or_else(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    e => Err(db_err(e)),
+                })
+        })
+        .await
+    }
+
     async fn referencing_keys(&self, database: &str, object: &str) -> Result<Vec<ReferencingKey>> {
         let database = database.to_string();
         let object = object.to_string();

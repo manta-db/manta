@@ -522,6 +522,17 @@ pub trait DriverAdapter: Send + Sync {
         Err(MantaError::Unsupported("routine definitions".into()))
     }
 
+    /// Fetches the `CREATE VIEW` DDL for `name`. `Ok(None)` when the view does not exist.
+    async fn view_definition(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+        name: &str,
+    ) -> Result<Option<String>> {
+        let _ = (database, schema, name);
+        Err(MantaError::Unsupported("view definitions".into()))
+    }
+
     /// Fetches a paginated slice of rows/items from an object.
     async fn fetch_page(&self, database: &str, req: PageRequest) -> Result<QueryResult>;
 

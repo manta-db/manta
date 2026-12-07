@@ -602,3 +602,22 @@ async fn duckdb_table_macro_definition_roundtrips() {
         .unwrap();
     assert_eq!(r.rows[0][0], Value::Int(2));
 }
+
+#[tokio::test]
+async fn duckdb_view_definition_returns_sql_and_none_for_missing() {
+    let dir = TempDir::new().unwrap();
+    let d = open(&dir).await;
+    let ddl = d
+        .view_definition("main", Some("main"), "paid")
+        .await
+        .unwrap()
+        .expect("paid view definition");
+    assert!(ddl.to_ascii_uppercase().contains("CREATE VIEW"), "{ddl}");
+    assert!(ddl.contains("paid"), "{ddl}");
+    assert_eq!(
+        d.view_definition("main", Some("main"), "missing_view")
+            .await
+            .unwrap(),
+        None
+    );
+}

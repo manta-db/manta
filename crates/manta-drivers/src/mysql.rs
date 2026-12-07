@@ -787,6 +787,47 @@ impl DriverAdapter for MySqlDriver {
         Ok(out)
     }
 
+    async fn view_definition(
+        &self,
+        database: &str,
+        _schema: Option<&str>,
+        name: &str,
+    ) -> Result<Option<String>> {
+        let db = self
+            .effective_db(database)
+            .ok_or_else(|| MantaError::Driver("no database selected".into()))?
+            .to_string();
+        let (mut conn, _guard) = self.acquire(database).await?;
+        let exists: Option<Row> = conn
+            .exec_first(
+                "SELECT 1 FROM information_schema.VIEWS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+                (&db, name),
+            )
+            .await
+            .map_err(my_err)?;
+        if exists.is_none() {
+            return Ok(None);
+        }
+        let shown: Option<Row> = conn
+            .query_first(format!(
+                "SHOW CREATE VIEW {}",
+                quote_qualified(self.engine, Some(&db), name)
+            ))
+            .await
+            .map_err(my_err)?;
+        Ok(shown.and_then(|r| {
+            let cols: Vec<String> = r
+                .columns_ref()
+                .iter()
+                .map(|c| c.name_str().into_owned())
+                .collect();
+            let vals: Vec<Option<String>> = (0..cols.len())
+                .map(|i| r.get::<Option<String>, _>(i).flatten())
+                .collect();
+            show_create_ddl(&cols, &vals, "Create View")
+        }))
+    }
+
     async fn routine_definition(
         &self,
         database: &str,
