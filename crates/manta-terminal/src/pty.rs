@@ -174,8 +174,13 @@ impl PtySession {
         let mut cmd = CommandBuilder::new(&spec.program);
         cmd.args(&spec.args);
         cmd.cwd(&spec.cwd);
+        let spec_sets_path = spec
+            .env
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("PATH"));
         for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("MANTA_") {
+            let k = key.to_string_lossy();
+            if k.starts_with("MANTA_") || (spec_sets_path && k.eq_ignore_ascii_case("PATH")) {
                 cmd.env_remove(&key);
             }
         }

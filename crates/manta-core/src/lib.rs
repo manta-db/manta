@@ -1,6 +1,7 @@
 //! Core domain types, errors, connection configuration, and driver contracts for Manta.
 
 pub mod agent;
+pub mod agent_detect;
 pub mod approval;
 pub mod classifier;
 pub mod connection;

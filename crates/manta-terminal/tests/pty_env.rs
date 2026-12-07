@@ -9,15 +9,20 @@ fn inherited_manta_vars_are_dropped_but_spec_vars_are_set() {
     // SAFETY: the only test in this binary, and set before any child is spawned.
     unsafe { std::env::set_var("MANTA_STALE", "stale-value") };
 
-    // Prints presence only, never values.
+    // Prints presence only, never values, plus verifies spec PATH wins over inherited PATH.
     let script = r#"for v in MANTA_STALE MANTA_TOKEN; do
         if eval "[ -n \"\${$v+x}\" ]"; then echo "$v=present"; else echo "$v=absent"; fi
-    done"#;
+    done
+    echo "PATH_VAL=$PATH""#;
+    let custom_path = format!("/manta-test-bin:{}", std::env::var("PATH").unwrap_or_default());
     let spec = AgentLaunchSpec {
         program: "sh".into(),
         args: vec!["-c".into(), script.into()],
         cwd: std::env::temp_dir(),
-        env: vec![("MANTA_TOKEN".into(), "spec-token".into())],
+        env: vec![
+            ("MANTA_TOKEN".into(), "spec-token".into()),
+            ("PATH".into(), custom_path),
+        ],
     };
     let session = PtySession::spawn(&spec, 80, 24).unwrap();
     let mut rx = session.events();
@@ -32,4 +37,5 @@ fn inherited_manta_vars_are_dropped_but_spec_vars_are_set() {
         .collect();
     assert!(screen.contains("MANTA_STALE=absent"), "screen:\n{screen}");
     assert!(screen.contains("MANTA_TOKEN=present"), "screen:\n{screen}");
+    assert!(screen.contains("PATH_VAL=/manta-test-bin:"), "screen:\n{screen}");
 }
