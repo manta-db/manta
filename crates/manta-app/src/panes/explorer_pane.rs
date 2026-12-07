@@ -1572,7 +1572,7 @@ fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<Shell>) -> 
                         .flex_none()
                         .my(px(-2.))
                         .when(!is_fav, |d| {
-                            d.hidden().group_hover(group.clone(), |s| s.flex())
+                            d.invisible().group_hover(group.clone(), |s| s.visible())
                         })
                         .child(
                             icon_button(
@@ -1601,7 +1601,7 @@ fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<Shell>) -> 
                         .flex_none()
                         .my(px(-2.))
                         .when(!menu_open, |d| {
-                            d.hidden().group_hover(group, |s| s.flex())
+                            d.invisible().group_hover(group, |s| s.visible())
                         })
                         .child(row_menu(conn, prefix, in_favorites, menu_open, cx)),
                 ),
@@ -3154,8 +3154,8 @@ fn table_folders_section(
                     .child(
                         div()
                             .flex_none()
-                            .hidden()
-                            .group_hover(group, |s| s.flex())
+                            .invisible()
+                            .group_hover(group, |s| s.visible())
                             .child(
                                 icon_button(
                                     SharedString::from(format!("rm-folder-obj-{folder_name}-{i}")),
