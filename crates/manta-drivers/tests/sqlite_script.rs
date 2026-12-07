@@ -121,3 +121,33 @@ async fn execute_script_respects_row_limit_truncation_on_trailing_select() {
     assert_eq!(last.rows.len(), 2);
     assert!(last.truncated);
 }
+
+#[tokio::test]
+async fn execute_script_records_all_statement_outcomes_including_multiple_selects() {
+    let dir = TempDir::new().unwrap();
+    let drv = open(dir.path()).await;
+    let stmts = vec![
+        "CREATE TABLE items (id INTEGER, label TEXT)".into(),
+        "INSERT INTO items VALUES (1, 'a'), (2, 'b')".into(),
+        "SELECT id FROM items ORDER BY id".into(),
+        "SELECT label FROM items ORDER BY id DESC".into(),
+    ];
+    let res = drv
+        .execute_script("main", &stmts, true, None)
+        .await
+        .unwrap();
+    assert_eq!(res.statements_executed, 4);
+    assert_eq!(res.outcomes.len(), 4);
+    assert_eq!(res.outcomes[0].index, 1);
+    assert!(res.outcomes[0].result.is_none());
+    assert_eq!(res.outcomes[1].rows_affected, 2);
+    assert!(res.outcomes[1].result.is_none());
+    let r1 = res.outcomes[2].result.as_ref().expect("first SELECT");
+    assert_eq!(r1.rows, vec![vec![Value::Int(1)], vec![Value::Int(2)]]);
+    let r2 = res.outcomes[3].result.as_ref().expect("second SELECT");
+    assert_eq!(
+        r2.rows,
+        vec![vec![Value::Text("b".into())], vec![Value::Text("a".into())]]
+    );
+    assert_eq!(res.last_result.as_ref(), Some(r2));
+}

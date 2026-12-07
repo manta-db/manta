@@ -471,6 +471,37 @@ pub struct SqlImportOutcome {
     pub fatal_error: Option<FailedStatement>,
 }
 
+/// Per-statement outcome recorded during [`DriverAdapter::execute_script`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ScriptStatementOutcome {
+    /// 1-based statement index in the executed script.
+    pub index: usize,
+    /// Compact single-line SQL preview for result tabs and summary rows.
+    pub sql_preview: String,
+    /// Rows affected by this statement (writes/DML).
+    pub rows_affected: u64,
+    /// Statement execution time in milliseconds.
+    pub execution_time_ms: u64,
+    /// Result set returned by this statement, if any.
+    pub result: Option<QueryResult>,
+}
+
+/// Builds a compact single-line SQL preview (collapsed whitespace, max ~60 chars).
+pub fn script_sql_preview(sql: &str) -> String {
+    let mut out = String::new();
+    for word in sql.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+        if out.chars().count() >= 60 {
+            let truncated: String = out.chars().take(59).collect();
+            return format!("{truncated}…");
+        }
+    }
+    out
+}
+
 /// Summary returned by [`DriverAdapter::execute_script`] for a multi-statement Query tab run.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ScriptRunResult {
@@ -479,6 +510,8 @@ pub struct ScriptRunResult {
     pub execution_time_ms: u64,
     /// Result of the last statement in the script that returned columns/rows, if any.
     pub last_result: Option<QueryResult>,
+    /// Ordered per-statement outcomes (including every statement's result set and timing).
+    pub outcomes: Vec<ScriptStatementOutcome>,
 }
 
 /// Async database driver interface implemented per engine.

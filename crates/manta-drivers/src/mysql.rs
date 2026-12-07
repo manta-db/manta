@@ -15,8 +15,8 @@ use manta_core::driver::{
     FailedStatement, ForeignKeyInfo, ImportBatchMsg, IndexInfo, ObjectSchema, PageRequest,
     QueryResult, ReadBatch, ReadSource, ReferencingKey, RoutineDefinition, RoutineInfo,
     RoutineKind, RowErrorPolicy, RowImportOutcome, RowImportPlan, RowImportProgress, RowMutation,
-    SchemaSummary, ScriptRunResult, SqlChunk, SqlImportOutcome, SqlImportProgress, SqlStreamMsg,
-    Value,
+    SchemaSummary, ScriptRunResult, ScriptStatementOutcome, SqlChunk, SqlImportOutcome,
+    SqlImportProgress, SqlStreamMsg, Value, script_sql_preview,
 };
 use manta_core::{MantaError, Result};
 use mysql_async::consts::{ColumnFlags, ColumnType};
@@ -1296,6 +1296,7 @@ impl DriverAdapter for MySqlDriver {
             let mut executed = 0u64;
             let mut total_rows_affected = 0u64;
             let mut last_result: Option<QueryResult> = None;
+            let mut outcomes: Vec<ScriptStatementOutcome> = Vec::new();
 
             for (idx, raw_sql) in statements.iter().enumerate() {
                 let sql = raw_sql.trim();
@@ -1352,18 +1353,28 @@ impl DriverAdapter for MySqlDriver {
                             my_err(e)
                         )));
                     }
-                    last_result = Some(QueryResult {
+                    let elapsed_ms = stmt_start.elapsed().as_millis() as u64;
+                    let qr = QueryResult {
                         columns,
                         rows,
                         rows_affected: 0,
-                        execution_time_ms: stmt_start.elapsed().as_millis() as u64,
+                        execution_time_ms: elapsed_ms,
                         truncated,
                         total_count: None,
                         row_ids: Vec::new(),
+                    };
+                    outcomes.push(ScriptStatementOutcome {
+                        index: stmt_num,
+                        sql_preview: script_sql_preview(sql),
+                        rows_affected: 0,
+                        execution_time_ms: elapsed_ms,
+                        result: Some(qr.clone()),
                     });
+                    last_result = Some(qr);
                 } else {
+                    let mut stmt_affected = 0u64;
                     loop {
-                        total_rows_affected += result.affected_rows();
+                        stmt_affected += result.affected_rows();
                         if result.is_empty() {
                             break;
                         }
@@ -1375,6 +1386,14 @@ impl DriverAdapter for MySqlDriver {
                             )));
                         }
                     }
+                    total_rows_affected += stmt_affected;
+                    outcomes.push(ScriptStatementOutcome {
+                        index: stmt_num,
+                        sql_preview: script_sql_preview(sql),
+                        rows_affected: stmt_affected,
+                        execution_time_ms: stmt_start.elapsed().as_millis() as u64,
+                        result: None,
+                    });
                 }
                 executed += 1;
             }
@@ -1405,6 +1424,7 @@ impl DriverAdapter for MySqlDriver {
                 total_rows_affected,
                 execution_time_ms: start.elapsed().as_millis() as u64,
                 last_result,
+                outcomes,
             })
         }
         .await;

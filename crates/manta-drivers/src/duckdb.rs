@@ -17,7 +17,8 @@ use manta_core::driver::{
     ForeignKeyInfo, ImportBatchMsg, ImportedRow, IndexInfo, ObjectSchema, PageRequest, QueryResult,
     ReadBatch, ReadSource, ReferencingKey, RoutineDefinition, RoutineInfo, RoutineKind,
     RowErrorPolicy, RowImportOutcome, RowImportPlan, RowImportProgress, RowMutation, SchemaSummary,
-    ScriptRunResult, SqlChunk, SqlImportOutcome, SqlImportProgress, SqlStreamMsg, Value,
+    ScriptRunResult, ScriptStatementOutcome, SqlChunk, SqlImportOutcome, SqlImportProgress,
+    SqlStreamMsg, Value, script_sql_preview,
 };
 use manta_core::{MantaError, Result};
 
@@ -1160,16 +1161,35 @@ impl DriverAdapter for DuckDbDriver {
                     MantaError::Cancelled => e,
                     e => MantaError::Driver(format!("Statement #{} failed: {e}", idx + 1)),
                 };
+                let stmt_start = Instant::now();
                 // DuckDB reports a write's row count as a result row, so the classifier
                 // decides whether a statement's rows are shown or counted.
                 let res = if QueryClassifier::classify(ENGINE, sql).is_read_only() {
                     run_query(conn, sql, row_limit).map(|r| {
+                        let elapsed_ms = r.execution_time_ms;
+                        out.outcomes.push(ScriptStatementOutcome {
+                            index: idx + 1,
+                            sql_preview: script_sql_preview(sql),
+                            rows_affected: 0,
+                            execution_time_ms: elapsed_ms,
+                            result: Some(r.clone()),
+                        });
                         out.last_result = Some(r);
                     })
                 } else {
                     conn.prepare(sql)
                         .and_then(|mut s| s.execute([]))
-                        .map(|n| out.total_rows_affected += n as u64)
+                        .map(|n| {
+                            let affected = n as u64;
+                            out.total_rows_affected += affected;
+                            out.outcomes.push(ScriptStatementOutcome {
+                                index: idx + 1,
+                                sql_preview: script_sql_preview(sql),
+                                rows_affected: affected,
+                                execution_time_ms: stmt_start.elapsed().as_millis() as u64,
+                                result: None,
+                            });
+                        })
                         .map_err(db_err)
                 };
                 if let Err(e) = res {

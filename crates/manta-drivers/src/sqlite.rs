@@ -12,8 +12,8 @@ use manta_core::driver::{
     FailedStatement, ForeignKeyInfo, ImportBatchMsg, ImportedRow, IndexInfo, ObjectSchema,
     PageRequest, QueryResult, ReadBatch, ReadSource, ReferencingKey, RoutineDefinition,
     RoutineInfo, RoutineKind, RowErrorPolicy, RowImportOutcome, RowImportPlan, RowImportProgress,
-    RowMutation, SQLITE_ROWID_COL, SchemaSummary, ScriptRunResult, SqlChunk, SqlImportOutcome,
-    SqlImportProgress, SqlStreamMsg, Value,
+    RowMutation, SQLITE_ROWID_COL, SchemaSummary, ScriptRunResult, ScriptStatementOutcome,
+    SqlChunk, SqlImportOutcome, SqlImportProgress, SqlStreamMsg, Value, script_sql_preview,
 };
 use manta_core::{MantaError, Result};
 use regex::RegexBuilder;
@@ -771,6 +771,7 @@ impl DriverAdapter for SqliteDriver {
             let mut executed = 0u64;
             let mut total_rows_affected = 0u64;
             let mut last_result: Option<QueryResult> = None;
+            let mut outcomes: Vec<ScriptStatementOutcome> = Vec::new();
 
             for (idx, raw_sql) in statements.iter().enumerate() {
                 let sql = raw_sql.trim();
@@ -823,15 +824,24 @@ impl DriverAdapter for SqliteDriver {
                     }
                     let delta = conn.total_changes().saturating_sub(before);
                     total_rows_affected += delta;
-                    last_result = Some(QueryResult {
+                    let elapsed_ms = stmt_start.elapsed().as_millis() as u64;
+                    let qr = QueryResult {
                         columns,
                         rows,
                         rows_affected: delta,
-                        execution_time_ms: stmt_start.elapsed().as_millis() as u64,
+                        execution_time_ms: elapsed_ms,
                         truncated,
                         total_count: None,
                         row_ids: Vec::new(),
+                    };
+                    outcomes.push(ScriptStatementOutcome {
+                        index: stmt_num,
+                        sql_preview: script_sql_preview(sql),
+                        rows_affected: delta,
+                        execution_time_ms: elapsed_ms,
+                        result: Some(qr.clone()),
                     });
+                    last_result = Some(qr);
                 } else {
                     let exec_res = stmt.execute([]);
                     drop(stmt);
@@ -843,7 +853,15 @@ impl DriverAdapter for SqliteDriver {
                             MantaError::Driver(format!("Statement #{stmt_num} failed: {e}"))
                         });
                     }
-                    total_rows_affected += conn.total_changes().saturating_sub(before);
+                    let delta = conn.total_changes().saturating_sub(before);
+                    total_rows_affected += delta;
+                    outcomes.push(ScriptStatementOutcome {
+                        index: stmt_num,
+                        sql_preview: script_sql_preview(sql),
+                        rows_affected: delta,
+                        execution_time_ms: stmt_start.elapsed().as_millis() as u64,
+                        result: None,
+                    });
                 }
                 executed += 1;
             }
@@ -865,6 +883,7 @@ impl DriverAdapter for SqliteDriver {
                 total_rows_affected,
                 execution_time_ms: start.elapsed().as_millis() as u64,
                 last_result,
+                outcomes,
             })
         })
         .await
