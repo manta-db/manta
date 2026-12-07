@@ -29,10 +29,12 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use manta_app::compare::presets::{ComparePreset, ComparePresetStore, PresetEndpoint};
 use manta_app::compare::row_diff::{ROW_COMPARE_CAP, RowDiffResult, fetch_and_diff_rows};
 use manta_app::compare::row_sql::compile_row_sync;
 use manta_app::compare::schema_diff::{
-    SchemaDiff, SchemaDiffItem, SchemaItemKind, TableSchemaDiff, diff_schemas,
+    DdlObjectDiff, DdlObjectInput, DdlObjectKind, DiffLineKind, SchemaDiff, SchemaDiffItem,
+    SchemaItemKind, TableSchemaDiff, diff_ddl_lines, diff_ddl_objects, diff_schemas,
 };
 use manta_app::compare::schema_sql::{CompiledSyncScript, compile_schema_sync};
 use manta_app::compare::{
@@ -54,7 +56,8 @@ use manta_app::ui::theme_runtime::{mono_font, palette};
 use manta_app::ui::tokens::{Palette, STATUS_FOOTER_HEIGHT, env_color};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
 use manta_core::driver::{
-    DriverAdapter, DriverProvider as _, ObjectSchema, QueryResult, ScriptRunResult, Value,
+    DriverAdapter, DriverProvider as _, ObjectSchema, QueryResult, RoutineKind, ScriptRunResult,
+    Value,
 };
 use manta_core::policy::{ExecutionIntent, check_execution};
 use manta_drivers::manager::ConnectionManager;
@@ -124,6 +127,11 @@ pub struct CompareSyncView {
     session: CompareSessionState,
 
     filters: StatusFilters,
+    object_filter: SchemaObjectFilter,
+    presets: Vec<ComparePreset>,
+    active_preset_id: Option<String>,
+    saving_preset: bool,
+    preset_name_input: Entity<InputState>,
     search_input: Entity<InputState>,
     where_input: Entity<InputState>,
     where_error: Option<String>,
@@ -180,7 +188,9 @@ impl CompareSyncView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter tables…"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter objects…"));
+        let preset_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Preset name (e.g. Staging → Prod)"));
         let where_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Optional filter (e.g. id > 0)"));
         let prod_confirm_input = cx.new(|cx| InputState::new(window, cx).placeholder("database"));
@@ -192,6 +202,16 @@ impl CompareSyncView {
                     cx.notify();
                 }
             }),
+            cx.subscribe(
+                &preset_name_input,
+                |this: &mut Self, _, ev: &InputEvent, cx| match ev {
+                    InputEvent::PressEnter { .. } if this.saving_preset => {
+                        this.commit_save_preset(cx);
+                    }
+                    InputEvent::Change => cx.notify(),
+                    _ => {}
+                },
+            ),
             cx.subscribe(&where_input, |this: &mut Self, _, ev: &InputEvent, cx| match ev {
                 InputEvent::Change => {
                     this.where_error = None;
@@ -223,12 +243,21 @@ impl CompareSyncView {
             session.source.spec = Some(endpoint_from_config(first));
         }
 
+        let presets = ComparePresetStore::default_path()
+            .map(|p| ComparePresetStore::load_from(&p))
+            .unwrap_or_default();
+
         let mut view = Self {
             connections,
             manager,
             runtime,
             session,
             filters: StatusFilters::default(),
+            object_filter: SchemaObjectFilter::All,
+            presets,
+            active_preset_id: None,
+            saving_preset: false,
+            preset_name_input,
             search_input,
             where_input,
             where_error: None,
@@ -652,7 +681,11 @@ impl CompareSyncView {
             )?;
             let src_objs = src_sum.objects;
             let tgt_objs = tgt_sum.objects;
-            let diff = diff_schemas(
+            let (src_ddl, tgt_ddl) = tokio::join!(
+                fetch_endpoint_ddl_objects(src_drv.as_ref(), &src, &src_objs),
+                fetch_endpoint_ddl_objects(tgt_drv.as_ref(), &tgt, &tgt_objs),
+            );
+            let mut diff = diff_schemas(
                 src.engine,
                 tgt.engine,
                 &src_objs,
@@ -660,6 +693,7 @@ impl CompareSyncView {
                 src.schema.as_deref(),
                 tgt.schema.as_deref(),
             );
+            diff.objects = diff_ddl_objects(&src_ddl, &tgt_ddl, src.engine, tgt.engine);
             Ok::<_, manta_core::MantaError>((src_objs, tgt_objs, diff))
         });
 
@@ -686,6 +720,7 @@ impl CompareSyncView {
                         this.session.refresh_common_tables();
                         this.session.schema_diff = Some(diff);
                         this.session.selected_table_idx = None;
+                        this.session.selected_object_idx = None;
                         this.on_filters_changed(cx);
                         this.session.recompile_script();
                     }
@@ -820,16 +855,162 @@ impl CompareSyncView {
         }
         let Some(diff) = &self.session.schema_diff else {
             self.session.selected_table_idx = None;
+            self.session.selected_object_idx = None;
             return;
         };
         let query = self.search_input.read(cx).value().to_string();
-        let visible = filtered_schema_table_indices(diff, self.filters, &query);
+        let rows = build_schema_master_rows(diff, self.filters, self.object_filter, &query);
         if let Some(cur) = self.session.selected_table_idx
-            && visible.contains(&cur)
+            && rows.iter().any(|r| matches!(r, MasterRow::Table(i) if *i == cur))
         {
             return;
         }
-        self.session.selected_table_idx = visible.first().copied();
+        if let Some(cur) = self.session.selected_object_idx
+            && rows.iter().any(|r| matches!(r, MasterRow::Object(i) if *i == cur))
+        {
+            return;
+        }
+        self.session.selected_table_idx = None;
+        self.session.selected_object_idx = None;
+        for row in rows {
+            match row {
+                MasterRow::Table(i) => {
+                    self.session.selected_table_idx = Some(i);
+                    break;
+                }
+                MasterRow::Object(i) => {
+                    self.session.selected_object_idx = Some(i);
+                    break;
+                }
+                MasterRow::GroupHeader { .. } => {}
+            }
+        }
+    }
+
+    fn toggle_schema_object(&mut self, obj_idx: usize, cx: &mut Context<Self>) {
+        if self.session.applying || self.is_schema_cross_engine() {
+            return;
+        }
+        if let Some(diff) = &mut self.session.schema_diff {
+            diff.toggle_object(obj_idx);
+            self.session.recompile_script();
+            cx.notify();
+        }
+    }
+
+    fn load_preset(&mut self, preset_id: &str, cx: &mut Context<Self>) {
+        let Some(preset) = self.presets.iter().find(|p| p.id == preset_id).cloned() else {
+            return;
+        };
+        self.saving_preset = false;
+        match apply_preset_to_session(&mut self.session, &self.connections, &preset) {
+            Ok(()) => {
+                self.active_preset_id = Some(preset.id.clone());
+                let load_objs = self.session.mode == CompareMode::Rows;
+                self.load_endpoint_metadata(EndpointSide::Source, load_objs, cx);
+                self.load_endpoint_metadata(EndpointSide::Target, load_objs, cx);
+            }
+            Err(_) => {
+                self.active_preset_id = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn begin_save_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let default_name = self
+            .active_preset_id
+            .as_deref()
+            .and_then(|id| self.presets.iter().find(|p| p.id == id))
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| {
+                let s = self
+                    .session
+                    .source
+                    .spec
+                    .as_ref()
+                    .map_or("Source", |e| e.connection_name.as_str());
+                let t = self
+                    .session
+                    .target
+                    .spec
+                    .as_ref()
+                    .map_or("Target", |e| e.connection_name.as_str());
+                format!("{s} → {t}")
+            });
+        self.saving_preset = true;
+        self.preset_name_input.update(cx, |inp, cx| {
+            inp.set_value(default_name, window, cx);
+            inp.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn commit_save_preset(&mut self, cx: &mut Context<Self>) {
+        let name = self.preset_name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let (Some(src), Some(tgt)) = (
+            self.session.source.spec.as_ref(),
+            self.session.target.spec.as_ref(),
+        ) else {
+            self.session.compare_error =
+                Some("Select both Source and Target connections before saving a preset.".into());
+            self.saving_preset = false;
+            cx.notify();
+            return;
+        };
+        let id = self
+            .active_preset_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let preset = ComparePreset {
+            id: id.clone(),
+            name,
+            mode: self.session.mode,
+            source: PresetEndpoint {
+                connection_id: src.connection_id.clone(),
+                database: src.database.clone(),
+                schema: src.schema.clone(),
+            },
+            target: PresetEndpoint {
+                connection_id: tgt.connection_id.clone(),
+                database: tgt.database.clone(),
+                schema: tgt.schema.clone(),
+            },
+            row_table: self.session.selected_row_table.clone(),
+            key_columns: self.session.selected_key_columns.clone(),
+        };
+        ComparePresetStore::upsert(&mut self.presets, preset);
+        if let Some(saved) = self
+            .presets
+            .iter()
+            .find(|p| p.id == id || p.name.eq_ignore_ascii_case(self.preset_name_input.read(cx).value().trim()))
+        {
+            self.active_preset_id = Some(saved.id.clone());
+        }
+        if let Some(path) = ComparePresetStore::default_path()
+            && let Err(e) = ComparePresetStore::save_to(&path, &self.presets)
+        {
+            self.session.compare_error = Some(e);
+        }
+        self.saving_preset = false;
+        cx.notify();
+    }
+
+    fn delete_preset(&mut self, preset_id: &str, cx: &mut Context<Self>) {
+        if ComparePresetStore::delete(&mut self.presets, preset_id) {
+            if self.active_preset_id.as_deref() == Some(preset_id) {
+                self.active_preset_id = None;
+            }
+            if let Some(path) = ComparePresetStore::default_path()
+                && let Err(e) = ComparePresetStore::save_to(&path, &self.presets)
+            {
+                self.session.compare_error = Some(e);
+            }
+            cx.notify();
+        }
     }
 
     fn apply_bulk_selection(&mut self, kind: BulkSelectionKind, cx: &mut Context<Self>) {
@@ -1108,6 +1289,12 @@ impl CompareSyncView {
             self.close_confirm_overlay(window, cx);
             return;
         }
+        if self.saving_preset {
+            self.saving_preset = false;
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
         if self.keys_popover_open {
             self.keys_popover_open = false;
             cx.notify();
@@ -1171,6 +1358,74 @@ impl CompareSyncView {
                 .into_any_element()
         };
 
+        let active_preset_name = self
+            .active_preset_id
+            .as_deref()
+            .and_then(|id| self.presets.iter().find(|pr| pr.id == id))
+            .map(|pr| pr.name.clone());
+        let preset_label = active_preset_name
+            .clone()
+            .unwrap_or_else(|| "Presets".to_string());
+        let presets_list = self.presets.clone();
+        let active_preset_id = self.active_preset_id.clone();
+        let can_save_preset =
+            self.session.source.spec.is_some() && self.session.target.spec.is_some();
+        let weak_preset = cx.entity().downgrade();
+        let preset_btn = ghost_button("compare-presets-btn", preset_label, Some(IconName::ChevronDown))
+            .xsmall()
+            .flex_none()
+            .max_w(px(140.))
+            .disabled(self.session.applying)
+            .tooltip("Load, save, or delete Compare & Sync presets")
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                menu = menu.scrollable(true).max_h(px(280.)).min_w(px(210.));
+                if presets_list.is_empty() {
+                    menu = menu.item(PopupMenuItem::label("No saved presets"));
+                } else {
+                    for preset in &presets_list {
+                        let pid = preset.id.clone();
+                        let checked = active_preset_id.as_deref() == Some(pid.as_str());
+                        let mode_tag = match preset.mode {
+                            CompareMode::Schema => "Schema",
+                            CompareMode::Rows => "Rows",
+                        };
+                        let w = weak_preset.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(format!("{} ({mode_tag})", preset.name))
+                                .checked(checked)
+                                .on_click(move |_, _, cx| {
+                                    w.update(cx, |this, cx| this.load_preset(&pid, cx)).ok();
+                                }),
+                        );
+                    }
+                    menu = menu.separator();
+                }
+                let w_save = weak_preset.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("Save current as preset…")
+                        .icon(IconName::Save)
+                        .disabled(!can_save_preset)
+                        .on_click(move |_, window, cx| {
+                            w_save
+                                .update(cx, |this, cx| this.begin_save_preset(window, cx))
+                                .ok();
+                        }),
+                );
+                if let Some(del_id) = active_preset_id.clone() {
+                    let w_del = weak_preset.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Delete active preset")
+                            .icon(IconName::Trash)
+                            .on_click(move |_, _, cx| {
+                                w_del
+                                    .update(cx, |this, cx| this.delete_preset(&del_id, cx))
+                                    .ok();
+                            }),
+                    );
+                }
+                menu
+            });
+
         view_toolbar_frame(p)
             .w_full()
             .min_w_0()
@@ -1178,6 +1433,7 @@ impl CompareSyncView {
             .gap_1p5()
             .text_xs()
             .child(mode_seg)
+            .child(preset_btn)
             .child(
                 div()
                     .flex()
@@ -1742,12 +1998,35 @@ impl CompareSyncView {
 
         let cross_engine = self.is_schema_cross_engine();
         let query = self.search_input.read(cx).value().to_string();
-        let filtered_indices = filtered_schema_table_indices(diff, self.filters, &query);
-        let selected_orig_idx = self
-            .session
-            .selected_table_idx
-            .filter(|idx| filtered_indices.contains(idx))
-            .or_else(|| filtered_indices.first().copied());
+        let master_rows =
+            build_schema_master_rows(diff, self.filters, self.object_filter, &query);
+        let selected_table_idx = self.session.selected_table_idx.filter(|idx| {
+            master_rows
+                .iter()
+                .any(|r| matches!(r, MasterRow::Table(i) if i == idx))
+        });
+        let selected_object_idx = if selected_table_idx.is_some() {
+            None
+        } else {
+            self.session.selected_object_idx.filter(|idx| {
+                master_rows
+                    .iter()
+                    .any(|r| matches!(r, MasterRow::Object(i) if i == idx))
+            })
+        };
+        let (selected_table_idx, selected_object_idx) =
+            if selected_table_idx.is_none() && selected_object_idx.is_none() {
+                master_rows
+                    .iter()
+                    .find_map(|r| match *r {
+                        MasterRow::Table(i) => Some((Some(i), None)),
+                        MasterRow::Object(i) => Some((None, Some(i))),
+                        MasterRow::GroupHeader { .. } => None,
+                    })
+                    .unwrap_or((None, None))
+            } else {
+                (selected_table_idx, selected_object_idx)
+            };
 
         let cross_banner = cross_engine.then(|| {
             let (fg, border, bg) = warning_banner_colors(p);
@@ -1776,7 +2055,7 @@ impl CompareSyncView {
                 )
         });
 
-        let master_list: AnyElement = if filtered_indices.is_empty() {
+        let master_list: AnyElement = if master_rows.is_empty() {
             div()
                 .flex_1()
                 .flex()
@@ -1785,122 +2064,279 @@ impl CompareSyncView {
                 .p_4()
                 .text_xs()
                 .text_color(rgb(p.muted))
-                .child("No tables match active filters")
+                .child("No objects match active filters")
                 .into_any_element()
         } else {
-            let row_indices = filtered_indices.clone();
+            let rows_clone = master_rows.clone();
             let applying = self.session.applying;
             let p_copy = *p;
             uniform_list(
                 "compare-schema-tables",
-                row_indices.len(),
+                rows_clone.len(),
                 cx.processor(move |this, range: Range<usize>, _window, cx| {
                     let Some(diff) = &this.session.schema_diff else {
                         return Vec::new();
                     };
                     range
                         .filter_map(|display_i| {
-                            let orig_idx = *row_indices.get(display_i)?;
-                            let table = diff.tables.get(orig_idx)?;
-                            let is_selected = selected_orig_idx == Some(orig_idx);
-                            let (badge_fg, badge_bg) =
-                                diff_status_badge_colors(table.status, &p_copy);
-                            let (checked, indeterminate, disabled) =
-                                table_checkbox_state(table, cross_engine, applying);
-                            let row_bg = if is_selected {
-                                p_copy.selected
-                            } else if display_i % 2 == 1 {
-                                p_copy.zebra
-                            } else {
-                                p_copy.sidebar
-                            };
-                            let unsupported_tip = table.unsupported_reason.clone();
+                            let row = *rows_clone.get(display_i)?;
+                            match row {
+                                MasterRow::GroupHeader { label, count } => Some(
+                                    div()
+                                        .id(("cmp-schema-grp", display_i))
+                                        .w_full()
+                                        .h(px(SCHEMA_TABLE_ROW_H))
+                                        .px_2p5()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .bg(rgb(p_copy.panel))
+                                        .border_b_1()
+                                        .border_color(rgb(p_copy.border))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(p_copy.muted))
+                                                .child(format!("{label} ({count})")),
+                                        )
+                                        .into_any_element(),
+                                ),
+                                MasterRow::Table(orig_idx) => {
+                                    let table = diff.tables.get(orig_idx)?;
+                                    let is_selected = selected_table_idx == Some(orig_idx);
+                                    let (badge_fg, badge_bg) =
+                                        diff_status_badge_colors(table.status, &p_copy);
+                                    let (checked, indeterminate, disabled) =
+                                        table_checkbox_state(table, cross_engine, applying);
+                                    let row_bg = if is_selected {
+                                        p_copy.selected
+                                    } else if display_i % 2 == 1 {
+                                        p_copy.zebra
+                                    } else {
+                                        p_copy.sidebar
+                                    };
+                                    let unsupported_tip = table.unsupported_reason.clone();
 
-                            Some(
-                                div()
-                                    .id(("cmp-schema-tbl", orig_idx))
-                                    .w_full()
-                                    .h(px(SCHEMA_TABLE_ROW_H))
-                                    .px_2()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .bg(rgb(row_bg))
-                                    .border_b_1()
-                                    .border_color(rgb(p_copy.grid_line))
-                                    .hover(|s| s.bg(rgb(p_copy.hover)))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(
-                                        move |this, _: &ClickEvent, _, cx| {
-                                            this.session.selected_table_idx = Some(orig_idx);
-                                            cx.notify();
-                                        },
-                                    ))
-                                    .child(
+                                    Some(
                                         div()
-                                            .flex_none()
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation();
-                                            })
+                                            .id(("cmp-schema-tbl", orig_idx))
+                                            .w_full()
+                                            .h(px(SCHEMA_TABLE_ROW_H))
+                                            .px_2()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .bg(rgb(row_bg))
+                                            .border_b_1()
+                                            .border_color(rgb(p_copy.grid_line))
+                                            .hover(|s| s.bg(rgb(p_copy.hover)))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(
+                                                move |this, _: &ClickEvent, _, cx| {
+                                                    this.session.selected_table_idx =
+                                                        Some(orig_idx);
+                                                    this.session.selected_object_idx = None;
+                                                    cx.notify();
+                                                },
+                                            ))
                                             .child(
-                                                Checkbox::new(("cmp-tbl-cb", orig_idx))
-                                                    .xsmall()
-                                                    .checked(checked)
-                                                    .indeterminate(indeterminate)
-                                                    .disabled(disabled)
-                                                    .accessibility_label(format!(
-                                                        "Select table {}",
-                                                        table.table_name
-                                                    ))
-                                                    .on_change(cx.listener(
-                                                        move |this, _: &bool, _, cx| {
-                                                            this.toggle_schema_table(orig_idx, cx);
+                                                div()
+                                                    .flex_none()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, _, cx| {
+                                                            cx.stop_propagation();
                                                         },
-                                                    )),
-                                            ),
+                                                    )
+                                                    .child(
+                                                        Checkbox::new(("cmp-tbl-cb", orig_idx))
+                                                            .xsmall()
+                                                            .checked(checked)
+                                                            .indeterminate(indeterminate)
+                                                            .disabled(disabled)
+                                                            .accessibility_label(format!(
+                                                                "Select table {}",
+                                                                table.table_name
+                                                            ))
+                                                            .on_change(cx.listener(
+                                                                move |this, _: &bool, _, cx| {
+                                                                    this.toggle_schema_table(
+                                                                        orig_idx, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(status_glyph_chip(
+                                                table.status,
+                                                badge_fg,
+                                                badge_bg,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(rgb(p_copy.text))
+                                                    .when(is_selected, |d| {
+                                                        d.font_weight(FontWeight::SEMIBOLD)
+                                                    })
+                                                    .child(table.table_name.clone()),
+                                            )
+                                            .when_some(unsupported_tip, |d, tip| {
+                                                d.child(
+                                                    div()
+                                                        .id(("cmp-tbl-lock", orig_idx))
+                                                        .flex_none()
+                                                        .text_color(rgb(p_copy.warning))
+                                                        .tooltip(move |window, cx| {
+                                                            Tooltip::new(tip.clone())
+                                                                .build(window, cx)
+                                                        })
+                                                        .child(
+                                                            Icon::new(IconName::Lock)
+                                                                .size(px(11.)),
+                                                        ),
+                                                )
+                                            })
+                                            .when(!table.items.is_empty(), |d| {
+                                                d.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .px_1p5()
+                                                        .py(px(1.))
+                                                        .rounded(px(7.))
+                                                        .bg(rgb(composite(
+                                                            p_copy.muted,
+                                                            0.15,
+                                                            p_copy.panel,
+                                                        )))
+                                                        .text_size(px(10.))
+                                                        .text_color(rgb(p_copy.text))
+                                                        .child(table.items.len().to_string()),
+                                                )
+                                            })
+                                            .into_any_element(),
                                     )
-                                    .child(status_glyph_chip(table.status, badge_fg, badge_bg))
-                                    .child(
+                                }
+                                MasterRow::Object(orig_idx) => {
+                                    let obj = diff.objects.get(orig_idx)?;
+                                    let is_selected = selected_object_idx == Some(orig_idx);
+                                    let (badge_fg, badge_bg) =
+                                        diff_status_badge_colors(obj.status, &p_copy);
+                                    let disabled = applying
+                                        || cross_engine
+                                        || obj.status == DiffStatus::Identical
+                                        || obj.unsupported_reason.is_some();
+                                    let row_bg = if is_selected {
+                                        p_copy.selected
+                                    } else if display_i % 2 == 1 {
+                                        p_copy.zebra
+                                    } else {
+                                        p_copy.sidebar
+                                    };
+                                    let kind_tag = match obj.kind {
+                                        DdlObjectKind::View => "V",
+                                        DdlObjectKind::Function => "Fn",
+                                        DdlObjectKind::Procedure => "Pr",
+                                        DdlObjectKind::Trigger => "Tr",
+                                    };
+                                    let unsupported_tip = obj.unsupported_reason.clone();
+
+                                    Some(
                                         div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(rgb(p_copy.text))
-                                            .when(is_selected, |d| d.font_weight(FontWeight::SEMIBOLD))
-                                            .child(table.table_name.clone()),
+                                            .id(("cmp-schema-obj", orig_idx))
+                                            .w_full()
+                                            .h(px(SCHEMA_TABLE_ROW_H))
+                                            .px_2()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .bg(rgb(row_bg))
+                                            .border_b_1()
+                                            .border_color(rgb(p_copy.grid_line))
+                                            .hover(|s| s.bg(rgb(p_copy.hover)))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(
+                                                move |this, _: &ClickEvent, _, cx| {
+                                                    this.session.selected_object_idx =
+                                                        Some(orig_idx);
+                                                    this.session.selected_table_idx = None;
+                                                    cx.notify();
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, _, cx| {
+                                                            cx.stop_propagation();
+                                                        },
+                                                    )
+                                                    .child(
+                                                        Checkbox::new(("cmp-obj-cb", orig_idx))
+                                                            .xsmall()
+                                                            .checked(obj.checked)
+                                                            .disabled(disabled)
+                                                            .accessibility_label(format!(
+                                                                "Select {} {}",
+                                                                obj.kind.label(),
+                                                                obj.name
+                                                            ))
+                                                            .on_change(cx.listener(
+                                                                move |this, _: &bool, _, cx| {
+                                                                    this.toggle_schema_object(
+                                                                        orig_idx, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(status_glyph_chip(
+                                                obj.status,
+                                                badge_fg,
+                                                badge_bg,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(rgb(p_copy.text))
+                                                    .when(is_selected, |d| {
+                                                        d.font_weight(FontWeight::SEMIBOLD)
+                                                    })
+                                                    .child(obj.name.clone()),
+                                            )
+                                            .when_some(unsupported_tip, |d, tip| {
+                                                d.child(
+                                                    div()
+                                                        .id(("cmp-obj-lock", orig_idx))
+                                                        .flex_none()
+                                                        .text_color(rgb(p_copy.warning))
+                                                        .tooltip(move |window, cx| {
+                                                            Tooltip::new(tip.clone())
+                                                                .build(window, cx)
+                                                        })
+                                                        .child(
+                                                            Icon::new(IconName::Lock)
+                                                                .size(px(11.)),
+                                                        ),
+                                                )
+                                            })
+                                            .child(compact_pill(
+                                                kind_tag,
+                                                p_copy.muted,
+                                                composite(p_copy.muted, 0.14, p_copy.panel),
+                                            ))
+                                            .into_any_element(),
                                     )
-                                    .when_some(unsupported_tip, |d, tip| {
-                                        d.child(
-                                            div()
-                                                .id(("cmp-tbl-lock", orig_idx))
-                                                .flex_none()
-                                                .text_color(rgb(p_copy.warning))
-                                                .tooltip(move |window, cx| {
-                                                    Tooltip::new(tip.clone()).build(window, cx)
-                                                })
-                                                .child(Icon::new(IconName::Lock).size(px(11.))),
-                                        )
-                                    })
-                                    .when(!table.items.is_empty(), |d| {
-                                        d.child(
-                                            div()
-                                                .flex_none()
-                                                .px_1p5()
-                                                .py(px(1.))
-                                                .rounded(px(7.))
-                                                .bg(rgb(composite(
-                                                    p_copy.muted,
-                                                    0.15,
-                                                    p_copy.panel,
-                                                )))
-                                                .text_size(px(10.))
-                                                .text_color(rgb(p_copy.text))
-                                                .child(table.items.len().to_string()),
-                                        )
-                                    })
-                                    .into_any_element(),
-                            )
+                                }
+                            }
                         })
                         .collect()
                 }),
@@ -1908,6 +2344,32 @@ impl CompareSyncView {
             .flex_1()
             .track_scroll(&self.schema_list_scroll)
             .into_any_element()
+        };
+
+        let kind_chip = |id: &'static str, label: &'static str, kind: SchemaObjectFilter| {
+            let active = self.object_filter == kind;
+            div()
+                .id(id)
+                .px_1p5()
+                .py(px(1.5))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .text_size(px(10.5))
+                .when(active, |d| {
+                    d.bg(rgb(p.accent))
+                        .text_color(rgb(p.on_accent))
+                        .font_weight(FontWeight::SEMIBOLD)
+                })
+                .when(!active, |d| {
+                    d.text_color(rgb(p.muted))
+                        .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.text)))
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.object_filter = kind;
+                    this.sync_selected_table_after_filter(cx);
+                    cx.notify();
+                }))
+                .child(label)
         };
 
         let left_pane = div()
@@ -1922,20 +2384,42 @@ impl CompareSyncView {
             .child(
                 div()
                     .flex_none()
-                    .px_2p5()
-                    .py_1p5()
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_1()
                     .border_b_1()
                     .border_color(rgb(p.border))
-                    .child(section_label("Tables", Some(filtered_indices.len()), cx)),
+                    .child(kind_chip("cmp-kind-all", "All", SchemaObjectFilter::All))
+                    .child(kind_chip(
+                        "cmp-kind-tables",
+                        "Tables",
+                        SchemaObjectFilter::Tables,
+                    ))
+                    .child(kind_chip(
+                        "cmp-kind-views",
+                        "Views",
+                        SchemaObjectFilter::Views,
+                    ))
+                    .child(kind_chip(
+                        "cmp-kind-routines",
+                        "Routines",
+                        SchemaObjectFilter::Routines,
+                    )),
             )
             .child(master_list);
 
-        let right_pane = match selected_orig_idx.and_then(|idx| diff.tables.get(idx).map(|t| (idx, t)))
+        let right_pane = if let Some((orig_idx, table)) =
+            selected_table_idx.and_then(|idx| diff.tables.get(idx).map(|t| (idx, t)))
         {
-            Some((orig_idx, table)) => {
-                self.render_schema_table_detail(orig_idx, table, cross_engine, p, cx)
-            }
-            None => div()
+            self.render_schema_table_detail(orig_idx, table, cross_engine, p, cx)
+        } else if let Some((orig_idx, obj)) =
+            selected_object_idx.and_then(|idx| diff.objects.get(idx).map(|o| (idx, o)))
+        {
+            self.render_schema_object_detail(orig_idx, obj, diff.target_engine, p, cx)
+        } else {
+            div()
                 .flex_1()
                 .min_w_0()
                 .h_full()
@@ -1944,8 +2428,8 @@ impl CompareSyncView {
                 .justify_center()
                 .text_xs()
                 .text_color(rgb(p.muted))
-                .child("Select a table to inspect schema differences")
-                .into_any_element(),
+                .child("Select an object to inspect schema differences")
+                .into_any_element()
         };
 
         div()
@@ -1965,6 +2449,236 @@ impl CompareSyncView {
                     .overflow_hidden()
                     .child(left_pane)
                     .child(right_pane),
+            )
+            .into_any_element()
+    }
+
+    fn render_schema_object_detail(
+        &self,
+        obj_idx: usize,
+        obj: &DdlObjectDiff,
+        target_engine: EngineKind,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mono = mono_font(cx);
+        let (badge_fg, badge_bg) = diff_status_badge_colors(obj.status, p);
+        let status_text = match obj.status {
+            DiffStatus::OnlySource => "Only Source",
+            DiffStatus::Different => "Different",
+            DiffStatus::OnlyTarget => "Only Target",
+            DiffStatus::Identical => "Identical",
+        };
+        let sync_action = match obj.status {
+            DiffStatus::Identical => "No changes",
+            DiffStatus::OnlySource => "CREATE",
+            DiffStatus::OnlyTarget => "DROP IF EXISTS",
+            DiffStatus::Different => match obj.kind {
+                DdlObjectKind::View if target_engine == EngineKind::Sqlite => "DROP + CREATE VIEW",
+                DdlObjectKind::View => "CREATE OR REPLACE VIEW",
+                DdlObjectKind::Trigger => "DROP + CREATE TRIGGER",
+                DdlObjectKind::Function | DdlObjectKind::Procedure
+                    if target_engine == EngineKind::Postgres =>
+                {
+                    "CREATE OR REPLACE"
+                }
+                DdlObjectKind::Function | DdlObjectKind::Procedure => "DROP + CREATE",
+            },
+        };
+
+        let src_text = obj
+            .source_ddl
+            .as_deref()
+            .unwrap_or(if obj.status == DiffStatus::OnlyTarget {
+                "-- Not present on Source"
+            } else {
+                "-- Definition hidden or unavailable on Source"
+            });
+        let tgt_text = obj
+            .target_ddl
+            .as_deref()
+            .unwrap_or(if obj.status == DiffStatus::OnlySource {
+                "-- Not present on Target"
+            } else {
+                "-- Definition hidden or unavailable on Target"
+            });
+
+        let (src_lines, tgt_lines) = match (obj.source_ddl.as_deref(), obj.target_ddl.as_deref()) {
+            (Some(s), Some(t)) => diff_ddl_lines(s, t),
+            _ => (
+                src_text
+                    .lines()
+                    .map(|l| manta_app::compare::schema_diff::DdlDiffLine {
+                        kind: if obj.status == DiffStatus::OnlySource {
+                            DiffLineKind::Added
+                        } else {
+                            DiffLineKind::Context
+                        },
+                        text: l.to_string(),
+                    })
+                    .collect(),
+                tgt_text
+                    .lines()
+                    .map(|l| manta_app::compare::schema_diff::DdlDiffLine {
+                        kind: if obj.status == DiffStatus::OnlyTarget {
+                            DiffLineKind::Removed
+                        } else {
+                            DiffLineKind::Context
+                        },
+                        text: l.to_string(),
+                    })
+                    .collect(),
+            ),
+        };
+
+        let render_code_pane = |id: &'static str,
+                                title: String,
+                                lines: Vec<manta_app::compare::schema_diff::DdlDiffLine>| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.panel))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_none()
+                        .px_2p5()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(rgb(p.border))
+                        .bg(rgb(p.sidebar))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.muted))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .id((id, obj_idx))
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .overflow_x_scroll()
+                        .p_2()
+                        .font_family(mono.clone())
+                        .text_size(px(MONO_SIZE))
+                        .children(lines.into_iter().map(|line| {
+                            let (bg, fg, prefix) = match line.kind {
+                                DiffLineKind::Added => (
+                                    Some(composite(p.success, 0.16, p.panel)),
+                                    p.text,
+                                    "+ ",
+                                ),
+                                DiffLineKind::Removed => (
+                                    Some(composite(p.danger, 0.16, p.panel)),
+                                    p.text,
+                                    "- ",
+                                ),
+                                DiffLineKind::Context => (None, p.text, "  "),
+                            };
+                            div()
+                                .w_full()
+                                .px_1()
+                                .when_some(bg, |d, c| d.bg(rgb(c)))
+                                .text_color(rgb(fg))
+                                .whitespace_nowrap()
+                                .child(format!("{prefix}{}", line.text))
+                        })),
+                )
+        };
+
+        let src_label = self
+            .session
+            .source
+            .spec
+            .as_ref()
+            .map_or_else(|| "Source".into(), |s| format!("Source ({})", s.connection_name));
+        let tgt_label = self
+            .session
+            .target
+            .spec
+            .as_ref()
+            .map_or_else(|| "Target".into(), |s| format!("Target ({})", s.connection_name));
+
+        let unsupported_banner = obj.unsupported_reason.as_ref().map(|reason| {
+            let (fg, border, bg) = warning_banner_colors(p);
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .rounded(px(5.))
+                .bg(rgb(bg))
+                .border_1()
+                .border_color(rgb(border))
+                .child(Icon::new(IconName::Lock).size(px(12.)).text_color(rgb(fg)))
+                .child(div().text_xs().text_color(rgb(p.text)).child(reason.clone()))
+        });
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(compact_pill(
+                                obj.kind.sql_keyword(),
+                                p.accent,
+                                composite(p.accent, 0.14, p.panel),
+                            ))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.text))
+                                    .child(obj.name.clone()),
+                            )
+                            .child(compact_pill(status_text, badge_fg, badge_bg)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(rgb(p.muted))
+                            .child(format!("Sync: {sync_action}")),
+                    ),
+            )
+            .children(unsupported_banner)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .gap_2()
+                    .overflow_hidden()
+                    .child(render_code_pane("cmp-ddl-src", src_label, src_lines))
+                    .child(render_code_pane("cmp-ddl-tgt", tgt_label, tgt_lines)),
             )
             .into_any_element()
     }
@@ -3549,6 +4263,7 @@ impl CompareSyncView {
                     .filter(|t| t.status != DiffStatus::Different && t.checked)
                     .count()
                     + c.selected_items
+                    + c.selected_objects
             }),
             CompareMode::Rows => self
                 .session
@@ -3919,6 +4634,43 @@ impl Render for CompareSyncView {
                 this.handle_escape(window, cx);
             }))
             .child(self.render_top_bar(&p, cx))
+            .when(self.saving_preset, |d| {
+                let name_empty = self.preset_name_input.read(cx).value().trim().is_empty();
+                d.child(
+                    sub_strip_frame(&p)
+                        .w_full()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.muted))
+                                .child("Save preset:"),
+                        )
+                        .child(
+                            div()
+                                .w(px(260.))
+                                .child(Input::new(&self.preset_name_input).xsmall()),
+                        )
+                        .child(
+                            primary_button("cmp-preset-save-ok", "Save", Some(IconName::Check))
+                                .xsmall()
+                                .disabled(name_empty)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.commit_save_preset(cx);
+                                })),
+                        )
+                        .child(
+                            ghost_button("cmp-preset-save-cancel", "Cancel", None)
+                                .xsmall()
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.saving_preset = false;
+                                    this.focus.focus(window, cx);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .child(self.render_filter_strip(&p, cx))
             .child(self.render_main_diff_pane(&p, cx))
             .child(self.render_bottom_sql_pane(&p, cx))
@@ -4139,6 +4891,7 @@ mod helpers {
         pub(super) compare_job: Option<AbortHandle>,
         pub(super) schema_diff: Option<SchemaDiff>,
         pub(super) selected_table_idx: Option<usize>,
+        pub(super) selected_object_idx: Option<usize>,
         pub(super) row_diff: Option<RowDiffResult>,
         pub(super) cached_script: Option<CompiledSyncScript>,
         pub(super) compare_error: Option<String>,
@@ -4173,6 +4926,7 @@ mod helpers {
             self.cancel_compare();
             self.schema_diff = None;
             self.selected_table_idx = None;
+            self.selected_object_idx = None;
             self.row_diff = None;
             self.cached_script = None;
             self.compare_error = None;
@@ -4829,6 +5583,201 @@ mod helpers {
         common
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub(super) enum SchemaObjectFilter {
+        #[default]
+        All,
+        Tables,
+        Views,
+        Routines,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum MasterRow {
+        GroupHeader { label: &'static str, count: usize },
+        Table(usize),
+        Object(usize),
+    }
+
+    pub(super) fn build_schema_master_rows(
+        diff: &SchemaDiff,
+        filters: StatusFilters,
+        object_filter: SchemaObjectFilter,
+        query: &str,
+    ) -> Vec<MasterRow> {
+        let q = query.trim().to_ascii_lowercase();
+        let mut rows = Vec::new();
+
+        if matches!(
+            object_filter,
+            SchemaObjectFilter::All | SchemaObjectFilter::Tables
+        ) {
+            let tbl_indices = filtered_schema_table_indices(diff, filters, query);
+            if !tbl_indices.is_empty() {
+                rows.push(MasterRow::GroupHeader {
+                    label: "Tables",
+                    count: tbl_indices.len(),
+                });
+                rows.extend(tbl_indices.into_iter().map(MasterRow::Table));
+            }
+        }
+
+        if matches!(
+            object_filter,
+            SchemaObjectFilter::All | SchemaObjectFilter::Views
+        ) {
+            let view_indices: Vec<usize> = diff
+                .objects
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| o.kind == DdlObjectKind::View && filters.matches(o.status))
+                .filter(|(_, o)| q.is_empty() || o.name.to_ascii_lowercase().contains(&q))
+                .map(|(idx, _)| idx)
+                .collect();
+            if !view_indices.is_empty() {
+                rows.push(MasterRow::GroupHeader {
+                    label: "Views",
+                    count: view_indices.len(),
+                });
+                rows.extend(view_indices.into_iter().map(MasterRow::Object));
+            }
+        }
+
+        if matches!(
+            object_filter,
+            SchemaObjectFilter::All | SchemaObjectFilter::Routines
+        ) {
+            let routine_indices: Vec<usize> = diff
+                .objects
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| o.kind != DdlObjectKind::View && filters.matches(o.status))
+                .filter(|(_, o)| q.is_empty() || o.name.to_ascii_lowercase().contains(&q))
+                .map(|(idx, _)| idx)
+                .collect();
+            if !routine_indices.is_empty() {
+                rows.push(MasterRow::GroupHeader {
+                    label: "Routines & Triggers",
+                    count: routine_indices.len(),
+                });
+                rows.extend(routine_indices.into_iter().map(MasterRow::Object));
+            }
+        }
+
+        rows
+    }
+
+    pub(super) fn apply_preset_to_session(
+        session: &mut CompareSessionState,
+        connections: &[ConnectionConfig],
+        preset: &ComparePreset,
+    ) -> Result<(), String> {
+        let Some(src_cfg) = connections
+            .iter()
+            .find(|c| c.id == preset.source.connection_id)
+        else {
+            let msg = format!(
+                "Preset \"{}\": Source connection no longer exists.",
+                preset.name
+            );
+            session.compare_error = Some(msg.clone());
+            return Err(msg);
+        };
+        let Some(tgt_cfg) = connections
+            .iter()
+            .find(|c| c.id == preset.target.connection_id)
+        else {
+            let msg = format!(
+                "Preset \"{}\": Target connection no longer exists.",
+                preset.name
+            );
+            session.compare_error = Some(msg.clone());
+            return Err(msg);
+        };
+
+        session.clear_stale_compare_state();
+        session.mode = preset.mode;
+
+        let mut src_ep = endpoint_from_config(src_cfg);
+        src_ep.database = preset.source.database.clone();
+        src_ep.schema = preset.source.schema.clone();
+        session.source.spec = Some(src_ep);
+        session.source.objects.clear();
+        session.source.objects_ready = false;
+
+        let mut tgt_ep = endpoint_from_config(tgt_cfg);
+        tgt_ep.database = preset.target.database.clone();
+        tgt_ep.schema = preset.target.schema.clone();
+        session.target.spec = Some(tgt_ep);
+        session.target.objects.clear();
+        session.target.objects_ready = false;
+
+        session.selected_row_table = preset.row_table.clone();
+        session.selected_key_columns = preset.key_columns.clone();
+        Ok(())
+    }
+
+    pub(super) async fn fetch_endpoint_ddl_objects(
+        drv: &dyn DriverAdapter,
+        ep: &EndpointSpec,
+        objs: &[ObjectSchema],
+    ) -> Vec<DdlObjectInput> {
+        let mut out = Vec::new();
+        let pg_schema = (ep.engine == EngineKind::Postgres)
+            .then_some(ep.schema.as_deref())
+            .flatten();
+
+        for obj in objs {
+            if !obj.kind.eq_ignore_ascii_case("view") {
+                continue;
+            }
+            if let Some(target_sc) = pg_schema
+                && obj.schema.as_deref() != Some(target_sc)
+            {
+                continue;
+            }
+            let view_schema = obj.schema.as_deref().or(ep.schema.as_deref());
+            if let Ok(Some(ddl)) = drv.view_definition(&ep.database, view_schema, &obj.name).await {
+                out.push(DdlObjectInput {
+                    kind: DdlObjectKind::View,
+                    name: obj.name.clone(),
+                    schema: obj.schema.clone().or_else(|| ep.schema.clone()),
+                    table: None,
+                    ddl: Some(ddl),
+                });
+            }
+        }
+
+        if let Ok(routines) = drv.list_routines(&ep.database).await {
+            for r in routines {
+                let kind = match r.kind {
+                    RoutineKind::Function => DdlObjectKind::Function,
+                    RoutineKind::Procedure => DdlObjectKind::Procedure,
+                    RoutineKind::Trigger => DdlObjectKind::Trigger,
+                    _ => continue,
+                };
+                if let Some(target_sc) = pg_schema
+                    && r.schema.as_deref() != Some(target_sc)
+                {
+                    continue;
+                }
+                let ddl = match drv.routine_definition(&ep.database, &r).await {
+                    Ok(Some(def)) => def.ddl,
+                    _ => None,
+                };
+                out.push(DdlObjectInput {
+                    kind,
+                    name: r.display_name(),
+                    schema: r.schema.clone(),
+                    table: r.table.clone(),
+                    ddl,
+                });
+            }
+        }
+
+        out
+    }
+
     pub(super) fn filtered_schema_table_indices(
         diff: &SchemaDiff,
         filters: StatusFilters,
@@ -4980,12 +5929,15 @@ mod tests {
     use std::pin::Pin;
     use std::time::Duration;
 
+    use manta_app::compare::presets::{ComparePreset, PresetEndpoint};
     use manta_app::compare::row_diff::{AlignedColumn, RowDiffEntry, RowDiffResult};
-    use manta_app::compare::schema_diff::{SchemaDiff, TableSchemaDiff};
+    use manta_app::compare::schema_diff::{
+        DdlObjectDiff, DdlObjectKind, SchemaDiff, TableSchemaDiff,
+    };
     use manta_app::compare::schema_sql::CompiledSyncScript;
     use manta_app::compare::{CompareMode, DiffStatus, EndpointSpec};
     use manta_app::ui::tokens::{DARK, LIGHT, contrast};
-    use manta_core::connection::{AccessMode, EngineKind, EnvTag};
+    use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag};
     use manta_core::driver::{
         CellEdit, ColumnInfo, DriverAdapter, DriverCapabilities, ObjectSchema, PageRequest,
         QueryResult, SchemaSummary, Value,
@@ -5828,5 +6780,121 @@ mod tests {
         assert!(cache.indices().is_empty());
         cache.recompute(None, StatusFilters::default(), "");
         assert!(cache.indices().is_empty());
+    }
+
+    #[test]
+    fn load_preset_missing_connection_sets_error_without_panicking() {
+        let mut session = CompareSessionState::default();
+        let mut cfg = ConnectionConfig::new("src-db", EngineKind::Postgres, EnvTag::Local);
+        cfg.id = "src-1".into();
+        let preset = ComparePreset {
+            id: "p1".into(),
+            name: "Staging → Prod".into(),
+            mode: CompareMode::Schema,
+            source: PresetEndpoint {
+                connection_id: "src-1".into(),
+                database: "app".into(),
+                schema: Some("public".into()),
+            },
+            target: PresetEndpoint {
+                connection_id: "deleted-tgt".into(),
+                database: "app".into(),
+                schema: Some("public".into()),
+            },
+            row_table: None,
+            key_columns: vec![],
+        };
+        let err = apply_preset_to_session(&mut session, &[cfg], &preset).unwrap_err();
+        assert!(err.contains("Target connection no longer exists"), "{err}");
+        assert_eq!(session.compare_error.as_deref(), Some(err.as_str()));
+    }
+
+    #[test]
+    fn grouped_master_rows_filter_by_object_kind_and_search() {
+        let diff = SchemaDiff {
+            source_engine: EngineKind::Postgres,
+            target_engine: EngineKind::Postgres,
+            source_schema: Some("public".into()),
+            target_schema: Some("public".into()),
+            tables: vec![TableSchemaDiff {
+                table_name: "orders".into(),
+                source: None,
+                target: None,
+                status: DiffStatus::OnlySource,
+                unsupported_reason: None,
+                checked: true,
+                items: vec![],
+            }],
+            objects: vec![
+                DdlObjectDiff {
+                    kind: DdlObjectKind::View,
+                    name: "v_active_orders".into(),
+                    schema: Some("public".into()),
+                    table: None,
+                    status: DiffStatus::Different,
+                    source_ddl: Some("CREATE VIEW v_active_orders AS SELECT 1".into()),
+                    target_ddl: Some("CREATE VIEW v_active_orders AS SELECT 2".into()),
+                    destructive: false,
+                    unsupported_reason: None,
+                    checked: true,
+                },
+                DdlObjectDiff {
+                    kind: DdlObjectKind::Trigger,
+                    name: "trg_audit".into(),
+                    schema: Some("public".into()),
+                    table: Some("orders".into()),
+                    status: DiffStatus::OnlySource,
+                    source_ddl: Some("CREATE TRIGGER trg_audit".into()),
+                    target_ddl: None,
+                    destructive: false,
+                    unsupported_reason: None,
+                    checked: true,
+                },
+            ],
+        };
+
+        let all = build_schema_master_rows(
+            &diff,
+            StatusFilters::default(),
+            SchemaObjectFilter::All,
+            "",
+        );
+        assert_eq!(
+            all,
+            vec![
+                MasterRow::GroupHeader {
+                    label: "Tables",
+                    count: 1
+                },
+                MasterRow::Table(0),
+                MasterRow::GroupHeader {
+                    label: "Views",
+                    count: 1
+                },
+                MasterRow::Object(0),
+                MasterRow::GroupHeader {
+                    label: "Routines & Triggers",
+                    count: 1
+                },
+                MasterRow::Object(1),
+            ]
+        );
+
+        let views_only = build_schema_master_rows(
+            &diff,
+            StatusFilters::default(),
+            SchemaObjectFilter::Views,
+            "active",
+        );
+        assert_eq!(
+            views_only,
+            vec![
+                MasterRow::GroupHeader {
+                    label: "Views",
+                    count: 1
+                },
+                MasterRow::Object(0),
+            ]
+        );
     }
 }
