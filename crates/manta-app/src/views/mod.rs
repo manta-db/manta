@@ -34,6 +34,7 @@ pub mod manta_bundle_dialog;
 pub mod mcp_dialog;
 pub mod plan_panel;
 pub mod plus_menu;
+pub mod profiles_dialog;
 pub mod query_editor;
 pub mod result_grid;
 pub mod right_dock;

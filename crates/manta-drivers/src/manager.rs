@@ -11,6 +11,7 @@ use manta_core::driver::{DriverAdapter, DriverProvider, DriverRegistry};
 use manta_core::{MantaError, Result};
 use tokio::sync::{Notify, OnceCell};
 
+use crate::profiles::{default_profiles_path, resolve_effective_connection};
 use crate::store::ConnectionStore;
 
 /// How often a retired driver checks whether its last user has let go.
@@ -157,6 +158,12 @@ impl ConnectionManager {
         {
             return Ok(TestOutcome::FileMissing);
         }
+        let (cfg, secrets) = tokio::task::spawn_blocking(move || {
+            let profiles_path = default_profiles_path();
+            resolve_effective_connection(cfg, secrets, profiles_path.as_deref())
+        })
+        .await
+        .map_err(|e| MantaError::Connection(format!("profile resolution failed: {e}")))??;
         let started = Instant::now();
         let driver = tokio::time::timeout(TEST_TIMEOUT, self.registry.connect(cfg, secrets))
             .await
@@ -254,7 +261,8 @@ impl DriverProvider for ConnectionManager {
                         MantaError::Connection(format!("unknown connection: {id}"))
                     })?;
                     let secrets = store.resolve_secrets(&id)?;
-                    Ok::<_, MantaError>((cfg, secrets))
+                    let profiles_path = default_profiles_path();
+                    resolve_effective_connection(cfg, secrets, profiles_path.as_deref())
                 })
                 .await
                 .map_err(|e| MantaError::Connection(format!("config load failed: {e}")))??;

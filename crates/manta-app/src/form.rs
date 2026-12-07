@@ -616,6 +616,11 @@ impl ConnectionForm {
         let (mut cfg, typed) = form.build()?;
         cfg.id = original.id.clone();
         cfg.secret_ref = original.secret_ref.clone();
+        cfg.credential_source = original.credential_source.clone();
+        cfg.credential_profile_id = original.credential_profile_id.clone();
+        if cfg.ssh.is_none() && cfg.tunnel_command.is_none() {
+            cfg.ssh_profile_id = original.ssh_profile_id.clone();
+        }
         let edit = |typed: Option<String>, clear: bool| match typed {
             Some(v) => SecretEdit::Set(v),
             None if clear => SecretEdit::Clear,

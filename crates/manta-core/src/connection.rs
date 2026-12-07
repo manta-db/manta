@@ -150,6 +150,38 @@ pub fn default_tunnel_ready_timeout_secs() -> u32 {
     DEFAULT_TUNNEL_READY_TIMEOUT_SECS
 }
 
+/// Dynamic secret source resolved at connect time instead of storing a static password.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CredentialSource {
+    /// Reads password from an environment variable (e.g. `DB_PASSWORD`).
+    Env { var: String },
+    /// Reads trimmed secret text from a local file (e.g. `/run/secrets/db_pass`).
+    File { path: PathBuf },
+    /// Executes a local command and reads trimmed stdout.
+    Command { command: String },
+    /// Fetches a secret via the 1Password CLI (`op read <reference>`).
+    OnePassword { reference: String },
+    /// Fetches a secret via HashiCorp Vault CLI (`vault kv get -field=<field> <path>`).
+    Vault { path: String, field: String },
+}
+
+/// Reusable named credential profile shared across connections.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialProfile {
+    pub id: String,
+    pub name: String,
+    pub source: CredentialSource,
+}
+
+/// Reusable named SSH tunnel profile shared across connections.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshTunnelProfile {
+    pub id: String,
+    pub name: String,
+    pub ssh: SshConfig,
+}
+
 /// Local command spawned to forward a loopback port to a remote database
 /// (e.g. `kubectl port-forward`, `cloud-sql-proxy`, `cloudflared`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +221,15 @@ pub struct ConnectionConfig {
     /// Seconds an agent read may run before the bridge cancels it; 0 means no limit.
     #[serde(default = "default_agent_query_timeout_secs")]
     pub agent_query_timeout_secs: u32,
+    /// Optional inline dynamic secret source (env, file, command, 1Password, Vault).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_source: Option<CredentialSource>,
+    /// Optional reference to a reusable [`CredentialProfile`] id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_profile_id: Option<String>,
+    /// Optional reference to a reusable [`SshTunnelProfile`] id (used when `ssh` is `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_profile_id: Option<String>,
 }
 
 /// Agent read time limit given to new and pre-existing connections.
@@ -274,6 +315,9 @@ impl ConnectionConfig {
             tags: Vec::new(),
             favorite: false,
             agent_query_timeout_secs: DEFAULT_AGENT_QUERY_TIMEOUT_SECS,
+            credential_source: None,
+            credential_profile_id: None,
+            ssh_profile_id: None,
         }
     }
 

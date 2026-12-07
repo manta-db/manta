@@ -18,6 +18,7 @@ pub mod mssql;
 pub mod mysql;
 #[cfg(feature = "postgres")]
 pub mod postgres;
+pub mod profiles;
 #[cfg(feature = "redis")]
 pub mod redis;
 pub mod sql_util;

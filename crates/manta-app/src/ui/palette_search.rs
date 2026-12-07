@@ -71,6 +71,8 @@ pub enum AppAction {
     OpenDataFile,
     /// Opens the `.manta` bundle export/import and Linked Connection Folders dialog.
     OpenMantaBundle,
+    /// Opens the Credential Profiles & Reusable SSH Tunnel Profiles dialog.
+    OpenProfiles,
     /// Opens the Settings dialog.
     OpenSettings,
     /// Opens the Keyboard Shortcuts reference dialog.

@@ -98,6 +98,7 @@ use crate::views::compare_sync::{CompareSyncEvent, CompareSyncView};
 use crate::views::data_file_view::{DataFileClosed, DataFileView};
 use crate::views::data_rewind_dialog::{DataRewindDialog, DataRewindEvent};
 use crate::views::manta_bundle_dialog::{MantaBundleDialog, MantaBundleEvent};
+use crate::views::profiles_dialog::{ProfilesDialog, ProfilesDialogEvent};
 use crate::views::transfer_dialog::{TransferDialog, TransferEvent};
 use crate::views::server_dashboard::{ServerDashboardEvent, ServerDashboardView};
 use crate::views::confirm_dialog::{self, CloseExportConfirm, DeleteConfirm, TableOpConfirm};
@@ -232,6 +233,8 @@ pub struct Shell {
     transfer_dialog: Option<(Entity<TransferDialog>, Subscription)>,
     /// Active Team Sync / `.manta` bundle export/import modal, when open.
     manta_bundle_dialog: Option<(Entity<MantaBundleDialog>, Subscription)>,
+    /// Active Credential & SSH Tunnel Profiles modal, when open.
+    profiles_dialog: Option<(Entity<ProfilesDialog>, Subscription)>,
     /// Standalone Data Files viewer (CSV/TSV/JSON/JSONL/XLSX without a DB connection).
     pub(crate) data_file_view: Option<(Entity<DataFileView>, Subscription)>,
     /// Cached `.sql` files + Git status per linked worktree folder (`"<conn>::<db>"`).
@@ -473,6 +476,7 @@ impl Shell {
             rewind_dialog: None,
             transfer_dialog: None,
             manta_bundle_dialog: None,
+            profiles_dialog: None,
             data_file_view: None,
             linked_sql_cache: HashMap::new(),
             rewind_restore_focus: None,
@@ -3343,6 +3347,7 @@ impl Shell {
             AppAction::OpenDbCli => self.launch_db_cli(window, cx),
             AppAction::OpenDataFile => self.open_data_file_picker(window, cx),
             AppAction::OpenMantaBundle => self.open_manta_bundle_dialog(window, cx),
+            AppAction::OpenProfiles => self.open_profiles_dialog(window, cx),
             AppAction::OpenSettings => self.open_settings_dialog(window, cx),
             AppAction::OpenShortcuts => self.open_shortcuts_dialog(window, cx),
         }
@@ -3416,6 +3421,11 @@ impl Shell {
             "Team Sync & .manta Bundles…",
             None,
             AppAction::OpenMantaBundle,
+        ));
+        items.push(action(
+            "Credential & SSH Tunnel Profiles…",
+            None,
+            AppAction::OpenProfiles,
         ));
         items.push(action(
             "Import Connections from Client…",
@@ -3689,6 +3699,7 @@ impl Shell {
             || self.rewind_dialog.is_some()
             || self.transfer_dialog.is_some()
             || self.manta_bundle_dialog.is_some()
+            || self.profiles_dialog.is_some()
             || self.mcp_dialog.is_some()
             || self.settings_dialog.is_some()
             || self.shortcuts_dialog.is_some()
@@ -3721,6 +3732,10 @@ impl Shell {
             return;
         }
         if let Some((dialog, _)) = &self.manta_bundle_dialog {
+            dialog.update(cx, |d, cx| d.focus_initial(window, cx));
+            return;
+        }
+        if let Some((dialog, _)) = &self.profiles_dialog {
             dialog.update(cx, |d, cx| d.focus_initial(window, cx));
             return;
         }
@@ -3821,6 +3836,9 @@ impl Shell {
             }
         } else if self.manta_bundle_dialog.is_some() {
             self.manta_bundle_dialog = None;
+            cx.notify();
+        } else if self.profiles_dialog.is_some() {
+            self.profiles_dialog = None;
             cx.notify();
         } else if let Some((dialog, _)) = &self.backup_dialog {
             if !dialog.read(cx).is_running() {
@@ -4324,6 +4342,7 @@ impl Shell {
             || self.rewind_dialog.is_some()
             || self.transfer_dialog.is_some()
             || self.manta_bundle_dialog.is_some()
+            || self.profiles_dialog.is_some()
             || self.has_active_view_modal_open(cx)
             || self
                 .form
@@ -4672,6 +4691,20 @@ impl Shell {
         });
         dlg.update(cx, |d, cx| d.focus_initial(window, cx));
         self.manta_bundle_dialog = Some((dlg, sub));
+        cx.notify();
+    }
+
+    pub(crate) fn open_profiles_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_modal_open(cx) {
+            return;
+        }
+        let dlg = cx.new(|cx| ProfilesDialog::new(window, cx));
+        let sub = cx.subscribe(&dlg, |this, _, _: &ProfilesDialogEvent, cx| {
+            this.profiles_dialog = None;
+            cx.notify();
+        });
+        dlg.update(cx, |d, cx| d.focus_initial(window, cx));
+        self.profiles_dialog = Some((dlg, sub));
         cx.notify();
     }
 
@@ -6622,6 +6655,9 @@ impl Render for Shell {
                 d.child(dialog.clone())
             })
             .when_some(self.manta_bundle_dialog.as_ref(), |d, (dialog, _)| {
+                d.child(dialog.clone())
+            })
+            .when_some(self.profiles_dialog.as_ref(), |d, (dialog, _)| {
                 d.child(dialog.clone())
             })
             .children(hoisted_modals)
