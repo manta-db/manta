@@ -44,15 +44,24 @@ use crate::ssh::SshTunnelManager;
 )]
 pub fn register_builtin_drivers(reg: &mut DriverRegistry, ssh: Arc<SshTunnelManager>) {
     #[cfg(any(feature = "sqlite", feature = "sqlcipher"))]
-    reg.register(
-        manta_core::connection::EngineKind::Sqlite,
-        Arc::new(|(cfg, secrets)| {
-            Box::pin(async move {
-                let drv = sqlite::SqliteDriver::connect(&cfg, &secrets).await?;
-                Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
-            })
-        }),
-    );
+    {
+        let ssh_sqlite = ssh.clone();
+        reg.register(
+            manta_core::connection::EngineKind::Sqlite,
+            Arc::new(move |(cfg, secrets)| {
+                let ssh_sqlite = ssh_sqlite.clone();
+                Box::pin(async move {
+                    let drv = sqlite::SqliteDriver::connect_with_ssh(
+                        &cfg,
+                        &secrets,
+                        Some(ssh_sqlite),
+                    )
+                    .await?;
+                    Ok(Arc::new(drv) as Arc<dyn manta_core::driver::DriverAdapter>)
+                })
+            }),
+        );
+    }
     #[cfg(feature = "duckdb")]
     reg.register(
         manta_core::connection::EngineKind::DuckDb,

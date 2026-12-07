@@ -103,6 +103,15 @@ pub fn tabs_for(kind: FormKind) -> &'static [FormTab] {
     }
 }
 
+/// The tabs for a specific engine (enables the Tunnel tab for Remote SQLite over SSH).
+pub fn tabs_for_engine(engine: EngineKind) -> &'static [FormTab] {
+    if engine == EngineKind::Sqlite {
+        &[FormTab::General, FormTab::Ssh, FormTab::Safety]
+    } else {
+        tabs_for(crate::form::form_kind(engine))
+    }
+}
+
 /// The tab a field lives on.
 pub fn field_tab(field: Field) -> FormTab {
     match field {

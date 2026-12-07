@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use async_trait::async_trait;
-use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets};
+use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets, SshConfig};
 use manta_core::driver::{
     CellEdit, ColumnInfo, ColumnOrigin, DataModel, DriverAdapter, DriverCapabilities, FailedRow,
     FailedStatement, ForeignKeyInfo, ImportBatchMsg, ImportedRow, IndexInfo, ObjectSchema,
@@ -184,8 +184,27 @@ fn read_only<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> 
     Ok(value)
 }
 
+struct RemoteSqliteSync {
+    ssh: Arc<crate::ssh::SshTunnelManager>,
+    ssh_cfg: SshConfig,
+    secrets: ResolvedSecrets,
+    remote_path: String,
+    local_temp_path: std::path::PathBuf,
+    sync_lock: tokio::sync::Mutex<()>,
+}
+
+impl Drop for RemoteSqliteSync {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.local_temp_path);
+        let p = self.local_temp_path.to_string_lossy();
+        let _ = std::fs::remove_file(format!("{p}-wal"));
+        let _ = std::fs::remove_file(format!("{p}-shm"));
+    }
+}
+
 pub struct SqliteDriver {
     conn: Arc<Mutex<Option<Connection>>>,
+    remote_sync: Option<Arc<RemoteSqliteSync>>,
 }
 
 /// Sets the flag when dropped while armed: the execution's future was cancelled.
@@ -246,14 +265,67 @@ fn register_regexp(conn: &Connection) -> std::result::Result<(), rusqlite::Error
 impl SqliteDriver {
     /// Opens the database at `cfg.file_path` (`:memory:` allowed).
     pub async fn connect(cfg: &ConnectionConfig, secrets: &ResolvedSecrets) -> Result<Self> {
-        let path = cfg
+        Self::connect_with_ssh(cfg, secrets, None).await
+    }
+
+    /// Opens the database at `cfg.file_path`, downloading a local working copy via SSH when
+    /// `cfg.ssh` is enabled and `ssh` is provided.
+    pub async fn connect_with_ssh(
+        cfg: &ConnectionConfig,
+        secrets: &ResolvedSecrets,
+        ssh: Option<Arc<crate::ssh::SshTunnelManager>>,
+    ) -> Result<Self> {
+        let configured_path = cfg
             .file_path
             .clone()
             .ok_or_else(|| MantaError::Connection("sqlite connection has no file path".into()))?;
+
+        let (open_path, remote_sync) = if let (Some(ssh_cfg), Some(ssh_mgr)) =
+            (cfg.ssh.as_ref().filter(|s| !s.host.trim().is_empty()), ssh)
+        {
+            let remote_path = configured_path.to_string_lossy().into_owned();
+            if remote_path.trim().is_empty() || remote_path == ":memory:" {
+                return Err(MantaError::Connection(
+                    "remote SQLite over SSH requires a remote file path".into(),
+                ));
+            }
+            let local_temp_path = std::env::temp_dir().join(format!(
+                "manta-remote-sqlite-{}.db",
+                uuid::Uuid::new_v4()
+            ));
+            if let Err(err) = ssh_mgr
+                .download_file(ssh_cfg, secrets, &remote_path, &local_temp_path)
+                .await
+            {
+                let _ = std::fs::remove_file(&local_temp_path);
+                return Err(err);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &local_temp_path,
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
+            let sync = Arc::new(RemoteSqliteSync {
+                ssh: ssh_mgr,
+                ssh_cfg: ssh_cfg.clone(),
+                secrets: secrets.clone(),
+                remote_path,
+                local_temp_path: local_temp_path.clone(),
+                sync_lock: tokio::sync::Mutex::new(()),
+            });
+            (local_temp_path, Some(sync))
+        } else {
+            (configured_path, None)
+        };
+
         let key = secrets.sqlcipher_key.clone();
+        let remote_for_drv = remote_sync.clone();
         tokio::task::spawn_blocking(move || {
-            let conn = Connection::open(&path)
-                .map_err(|e| MantaError::Connection(format!("open {}: {e}", path.display())))?;
+            let conn = Connection::open(&open_path)
+                .map_err(|e| MantaError::Connection(format!("open {}: {e}", open_path.display())))?;
             conn.busy_timeout(std::time::Duration::from_secs(5))
                 .map_err(db_err)?;
             apply_key(&conn, key.as_deref())?;
@@ -263,10 +335,34 @@ impl SqliteDriver {
             register_regexp(&conn).map_err(db_err)?;
             Ok(Self {
                 conn: Arc::new(Mutex::new(Some(conn))),
+                remote_sync: remote_for_drv,
             })
         })
         .await
         .map_err(|e| MantaError::Connection(format!("open task failed: {e}")))?
+    }
+
+    async fn sync_remote_if_needed(&self) -> Result<()> {
+        let Some(remote) = &self.remote_sync else {
+            return Ok(());
+        };
+        let _guard = remote.sync_lock.lock().await;
+        // Flush any WAL pages into the main DB file before uploading.
+        let _ = self
+            .with_conn(|conn| {
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                Ok(())
+            })
+            .await;
+        remote
+            .ssh
+            .upload_file(
+                &remote.ssh_cfg,
+                &remote.secrets,
+                &remote.local_temp_path,
+                &remote.remote_path,
+            )
+            .await
     }
 
     /// Runs `f` on the connection. Dropping the returned future aborts exactly this
@@ -727,29 +823,32 @@ impl DriverAdapter for SqliteDriver {
 
     async fn execute_write(&self, _database: &str, statement: &str) -> Result<QueryResult> {
         let statement = statement.to_string();
-        self.with_conn(move |conn| {
-            let start = Instant::now();
-            // `changes()` only covers the last statement; the delta covers the whole batch.
-            let before = conn.total_changes();
-            if let Err(e) = conn.execute_batch(&statement) {
+        let res = self
+            .with_conn(move |conn| {
+                let start = Instant::now();
+                // `changes()` only covers the last statement; the delta covers the whole batch.
+                let before = conn.total_changes();
+                if let Err(e) = conn.execute_batch(&statement) {
+                    if !conn.is_autocommit() {
+                        let _ = conn.execute_batch("ROLLBACK");
+                    }
+                    return Err(db_err(e));
+                }
                 if !conn.is_autocommit() {
                     let _ = conn.execute_batch("ROLLBACK");
+                    return Err(MantaError::QueryRejected(
+                        "statement left a transaction open".into(),
+                    ));
                 }
-                return Err(db_err(e));
-            }
-            if !conn.is_autocommit() {
-                let _ = conn.execute_batch("ROLLBACK");
-                return Err(MantaError::QueryRejected(
-                    "statement left a transaction open".into(),
-                ));
-            }
-            Ok(QueryResult {
-                rows_affected: conn.total_changes() - before,
-                execution_time_ms: start.elapsed().as_millis() as u64,
-                ..Default::default()
+                Ok(QueryResult {
+                    rows_affected: conn.total_changes() - before,
+                    execution_time_ms: start.elapsed().as_millis() as u64,
+                    ..Default::default()
+                })
             })
-        })
-        .await
+            .await?;
+        self.sync_remote_if_needed().await?;
+        Ok(res)
     }
 
     async fn execute_script(
@@ -760,7 +859,7 @@ impl DriverAdapter for SqliteDriver {
         row_limit: Option<usize>,
     ) -> Result<ScriptRunResult> {
         let statements = statements.to_vec();
-        self.with_conn(move |conn| {
+        let res = self.with_conn(move |conn| {
             let start = Instant::now();
             if statements.is_empty() {
                 return Ok(ScriptRunResult::default());
@@ -886,7 +985,11 @@ impl DriverAdapter for SqliteDriver {
                 outcomes,
             })
         })
-        .await
+        .await?;
+        if res.total_rows_affected > 0 || self.remote_sync.is_some() {
+            self.sync_remote_if_needed().await?;
+        }
+        Ok(res)
     }
 
     async fn apply_edits(&self, database: &str, table: &str, edits: &[CellEdit]) -> Result<u64> {
@@ -903,9 +1006,10 @@ impl DriverAdapter for SqliteDriver {
         let database = database.to_string();
         let table = table.to_string();
         let mutations = mutations.to_vec();
-        self.with_conn(move |conn| {
-            // Dropping `tx` on error rolls everything back.
-            let tx = conn.transaction().map_err(db_err)?;
+        let affected = self
+            .with_conn(move |conn| {
+                // Dropping `tx` on error rolls everything back.
+                let tx = conn.transaction().map_err(db_err)?;
             let mut affected = 0u64;
             for mutation in &mutations {
                 match mutation {
@@ -933,7 +1037,9 @@ impl DriverAdapter for SqliteDriver {
             tx.commit().map_err(db_err)?;
             Ok(affected)
         })
-        .await
+        .await?;
+        self.sync_remote_if_needed().await?;
+        Ok(affected)
     }
 
     async fn import_rows(
@@ -949,10 +1055,13 @@ impl DriverAdapter for SqliteDriver {
             ));
         }
         let database = database.to_string();
-        self.with_conn(move |conn| {
-            sqlite_import_rows(conn, &database, &plan, &mut rx, &progress_tx)
-        })
-        .await
+        let out = self
+            .with_conn(move |conn| {
+                sqlite_import_rows(conn, &database, &plan, &mut rx, &progress_tx)
+            })
+            .await?;
+        self.sync_remote_if_needed().await?;
+        Ok(out)
     }
 
     async fn import_sql(
@@ -964,16 +1073,19 @@ impl DriverAdapter for SqliteDriver {
         progress_tx: tokio::sync::mpsc::Sender<SqlImportProgress>,
     ) -> Result<SqlImportOutcome> {
         let _ = database;
-        self.with_conn(move |conn| {
-            sqlite_import_sql(
-                conn,
-                single_transaction,
-                continue_on_error,
-                &mut rx,
-                &progress_tx,
-            )
-        })
-        .await
+        let out = self
+            .with_conn(move |conn| {
+                sqlite_import_sql(
+                    conn,
+                    single_transaction,
+                    continue_on_error,
+                    &mut rx,
+                    &progress_tx,
+                )
+            })
+            .await?;
+        self.sync_remote_if_needed().await?;
+        Ok(out)
     }
 
     async fn close(&self) -> Result<()> {

@@ -82,6 +82,14 @@ fn tabs_per_kind() {
         tabs_for(FormKind::File),
         [FormTab::General, FormTab::Safety]
     );
+    assert_eq!(
+        manta_app::connection_dialog::tabs_for_engine(EngineKind::Sqlite),
+        [FormTab::General, FormTab::Ssh, FormTab::Safety]
+    );
+    assert_eq!(
+        manta_app::connection_dialog::tabs_for_engine(EngineKind::DuckDb),
+        [FormTab::General, FormTab::Safety]
+    );
 }
 
 #[test]

@@ -1277,6 +1277,11 @@ async fn open_socks5_tunnel(
     })
 }
 
+/// Quotes a POSIX shell argument safely using single quotes.
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 #[cfg(test)]
 mod socks5_tests {
     use super::*;
@@ -1365,9 +1370,4 @@ mod socks5_tests {
             "'/tmp/it'\\''s a db; rm -rf /'"
         );
     }
-}
-
-/// Quotes a POSIX shell argument safely using single quotes.
-fn shell_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }

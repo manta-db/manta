@@ -17,7 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_dialog::{
     FormTab, Picker, ResultTone, TabMarker, TestResult, TestState, first_error_tab, tab_marker,
-    tabs_for, test_result,
+    tabs_for_engine, test_result,
 };
 use manta_app::connection_url::{connection_url, parse_for_engine};
 use manta_app::form::{
@@ -32,7 +32,7 @@ use manta_app::ui::components::{
 use manta_app::ui::shortcuts::{
     ConfirmSelection, ENGINE_PICKER, SelectLeft, SelectNext, SelectPrev, SelectRight,
 };
-use manta_app::ui::theme_runtime::palette;
+use manta_app::ui::theme_runtime::{palette, with_alpha};
 use manta_app::ui::tokens::Palette;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag};
 use manta_drivers::manager::ConnectionManager;
@@ -1156,6 +1156,14 @@ impl ConnectionFormView {
 
     fn render_file_section(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
+        let remote_sqlite = self.model.engine == EngineKind::Sqlite
+            && (self.model.tunnel_mode == TunnelMode::Ssh
+                || self.model.ssh_profile_id.is_some());
+        let file_label = if remote_sqlite {
+            "Remote SQLite path"
+        } else {
+            "Database file"
+        };
         tab_body()
             .child(self.render_name_row(cx))
             .child(
@@ -1166,30 +1174,46 @@ impl ConnectionFormView {
                     .child(
                         self.field(
                             p,
-                            "Database file",
+                            file_label,
                             &self.inputs.file_path,
                             Some(Field::FilePath),
                         )
                         .flex_1(),
                     )
-                    .child(
-                        ghost_button("browse-file", "Browse…", Some(IconName::FolderOpen))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.pick_path(
-                                    false,
-                                    "Select database file",
-                                    window,
-                                    cx,
-                                    |view, path, window, cx| {
-                                        let path = path.display().to_string();
-                                        view.inputs.file_path.update(cx, |state, cx| {
-                                            state.set_value(path, window, cx)
-                                        });
-                                    },
-                                )
-                            })),
-                    ),
+                    .when(!remote_sqlite, |d| {
+                        d.child(
+                            ghost_button("browse-file", "Browse…", Some(IconName::FolderOpen))
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.pick_path(
+                                        false,
+                                        "Select database file",
+                                        window,
+                                        cx,
+                                        |view, path, window, cx| {
+                                            let path = path.display().to_string();
+                                            view.inputs.file_path.update(cx, |state, cx| {
+                                                state.set_value(path, window, cx)
+                                            });
+                                        },
+                                    )
+                                })),
+                        )
+                    }),
             )
+            .when(remote_sqlite, |d| {
+                d.child(
+                    div()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(px(5.))
+                        .bg(with_alpha(p.accent, 0.10))
+                        .border_1()
+                        .border_color(with_alpha(p.accent, 0.30))
+                        .text_size(px(11.))
+                        .text_color(rgb(p.text))
+                        .child("Remote SQLite over SSH: downloads a local working copy on connect and uploads writes atomically."),
+                )
+            })
             .when(self.model.engine == EngineKind::Sqlite, |d| {
                 d.child(self.secret_field(p, "SQLCipher key", Secret::SqlcipherKey, None, cx))
             })
@@ -1962,7 +1986,7 @@ impl ConnectionFormView {
     ) -> (TabBar, Div, AnyElement, Div) {
         let p = palette(cx);
         let kind = form_kind(self.model.engine);
-        let tabs = tabs_for(kind);
+        let tabs = tabs_for_engine(self.model.engine);
         let tab = if tabs.contains(&self.tab) {
             self.tab
         } else {
