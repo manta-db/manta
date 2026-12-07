@@ -67,6 +67,8 @@ pub struct HistoryDrawer {
     insights_sort: InsightsSort,
     insights: QueryInsights,
     insights_loaded: bool,
+    insights_error: Option<String>,
+    expanded_insight: Option<usize>,
     insights_gen: u64,
     insights_scroll: ScrollHandle,
     search: Entity<InputState>,
@@ -163,6 +165,8 @@ impl HistoryDrawer {
             insights_sort: InsightsSort::default(),
             insights: QueryInsights::default(),
             insights_loaded: false,
+            insights_error: None,
+            expanded_insight: None,
             insights_gen: 0,
             insights_scroll: ScrollHandle::new(),
             search,
@@ -237,8 +241,14 @@ impl HistoryDrawer {
                 }
                 drawer.insights_loaded = true;
                 match result {
-                    Ok(report) => drawer.insights = report,
-                    Err(e) => log::warn!("cannot compute query insights: {e}"),
+                    Ok(report) => {
+                        drawer.insights = report;
+                        drawer.insights_error = None;
+                    }
+                    Err(e) => {
+                        log::warn!("cannot compute query insights: {e}");
+                        drawer.insights_error = Some(e.to_string());
+                    }
                 }
                 cx.notify();
             })
@@ -678,6 +688,7 @@ impl HistoryDrawer {
                             .on_click(move |_, _, cx| {
                                 this.update(cx, |d, cx| {
                                     d.choices.scope = choice;
+                                    d.reload(cx);
                                     d.reload_insights(cx);
                                 })
                                 .ok();
@@ -857,7 +868,15 @@ impl HistoryDrawer {
             ));
 
         let body: AnyElement = if !self.insights_loaded {
-            div().into_any_element()
+            empty_state(p, "Loading query insights…").into_any_element()
+        } else if let Some(err) = self.insights_error.clone() {
+            manta_app::ui::components::error_state(
+                format!("Could not compute query insights: {err}"),
+                "insights-retry",
+                cx.listener(|this, _: &ClickEvent, _, cx| this.reload_insights(cx)),
+                cx,
+            )
+            .into_any_element()
         } else if self.insights.groups.is_empty() {
             empty_state(p, "No recorded runs in this period").into_any_element()
         } else {
@@ -876,6 +895,7 @@ impl HistoryDrawer {
                     let sample_for_load = g.sample_sql.clone();
                     let sample_for_copy = g.sample_sql.clone();
                     let delta = g.avg_ms_change_pct();
+                    let expanded = self.expanded_insight == Some(i);
                     div()
                         .id(("insight-group", i))
                         .px_2p5()
@@ -885,6 +905,15 @@ impl HistoryDrawer {
                         .border_color(rgb(p.border))
                         .bg(rgb(p.panel))
                         .hover(|s| s.bg(rgb(p.hover)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.expanded_insight = if this.expanded_insight == Some(i) {
+                                None
+                            } else {
+                                Some(i)
+                            };
+                            cx.notify();
+                        }))
                         .flex()
                         .flex_col()
                         .gap_1()
@@ -897,15 +926,20 @@ impl HistoryDrawer {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .truncate()
+                                        .when(!expanded, |d| d.truncate())
                                         .font_family(mono.clone())
                                         .text_size(px(11.5))
-                                        .child(preview(&g.fingerprint)),
+                                        .child(if expanded {
+                                            g.sample_sql.clone()
+                                        } else {
+                                            preview(&g.fingerprint)
+                                        }),
                                 )
                                 .child(
                                     ghost_button(("insight-load", i), "Load", None)
                                         .xsmall()
                                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                            cx.stop_propagation();
                                             cx.emit(DrawerEvent::Load(sample_for_load.clone()));
                                         })),
                                 )
@@ -917,6 +951,7 @@ impl HistoryDrawer {
                                     )
                                     .xsmall()
                                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             sample_for_copy.clone(),
                                         ));
@@ -972,13 +1007,17 @@ impl HistoryDrawer {
                         .when_some(g.last_error.as_ref(), |d, err| {
                             d.child(
                                 div()
-                                    .truncate()
+                                    .when(!expanded, |d| d.truncate())
                                     .text_size(px(10.5))
                                     .text_color(rgb(p.danger))
-                                    .child(format!(
-                                        "Last error: {}",
-                                        err.lines().next().unwrap_or(err)
-                                    )),
+                                    .child(if expanded {
+                                        format!("Last error: {err}")
+                                    } else {
+                                        format!(
+                                            "Last error: {}",
+                                            err.lines().next().unwrap_or(err)
+                                        )
+                                    }),
                             )
                         })
                 }))
@@ -1179,6 +1218,12 @@ impl Render for HistoryDrawer {
                     })),
             ],
         );
+        let on_runs = self.tab == HistoryTab::Runs;
+        let header_count = if on_runs {
+            Some(self.count as usize)
+        } else {
+            Some(self.insights.groups.len())
+        };
         let header = div()
             .flex_none()
             .flex()
@@ -1188,10 +1233,10 @@ impl Render for HistoryDrawer {
             .py_1()
             .border_b_1()
             .border_color(rgb(p.border))
-            .child(section_label("History", Some(self.count as usize), cx))
+            .child(section_label("History", header_count, cx))
             .child(mode_switch)
             .child(div().flex_1());
-        let header = if self.confirm_clear {
+        let header = if on_runs && self.confirm_clear {
             header
                 .child(div().text_size(px(11.)).child(clear_prompt(self.count)))
                 .child(primary_button("history-clear-yes", "Yes", None).on_click(
@@ -1223,14 +1268,16 @@ impl Render for HistoryDrawer {
                         },
                     )),
                 )
-                .child(
-                    icon_button("history-clear", IconName::Trash, "Delete the runs shown")
-                        .disabled(self.count == 0)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.confirm_clear = true;
-                            cx.notify();
-                        })),
-                )
+                .when(on_runs, |d| {
+                    d.child(
+                        icon_button("history-clear", IconName::Trash, "Delete the runs shown")
+                            .disabled(self.count == 0)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.confirm_clear = true;
+                                cx.notify();
+                            })),
+                    )
+                })
                 .child(
                     icon_button("history-close", IconName::Close, "Close (Esc)").on_click(
                         cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(DrawerEvent::Close)),
@@ -1263,8 +1310,15 @@ impl Render for HistoryDrawer {
             .bg(rgb(p.panel))
             // A press on the drawer keeps keyboard focus in it (the SQL view takes focus itself).
             .on_mouse_down(MouseButton::Left, focus_on_press(self.list_focus.clone()))
-            .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.move_selection(-1, cx)))
+            .on_action(cx.listener(|this, _: &SelectPrev, _, cx| {
+                if this.tab == HistoryTab::Runs {
+                    this.move_selection(-1, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
+                if this.tab != HistoryTab::Runs {
+                    return;
+                }
                 // From the search field, Down moves into the list.
                 if this.search.focus_handle(cx).is_focused(window) {
                     this.list_focus.focus(window, cx);
@@ -1272,9 +1326,21 @@ impl Render for HistoryDrawer {
                     this.move_selection(1, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &ConfirmSelection, _, cx| this.load_selected(cx)))
-            .on_action(cx.listener(|this, _: &CopyHistoryRun, _, cx| this.copy_selected(cx)))
-            .on_action(cx.listener(|this, _: &DeleteHistoryRun, _, cx| this.delete_selected(cx)))
+            .on_action(cx.listener(|this, _: &ConfirmSelection, _, cx| {
+                if this.tab == HistoryTab::Runs {
+                    this.load_selected(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CopyHistoryRun, _, cx| {
+                if this.tab == HistoryTab::Runs {
+                    this.copy_selected(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DeleteHistoryRun, _, cx| {
+                if this.tab == HistoryTab::Runs {
+                    this.delete_selected(cx);
+                }
+            }))
             // Esc answers "No" to the clear prompt, else closes the drawer.
             .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| this.escape(cx)))
             .on_action(cx.listener(|this, _: &Escape, _, cx| this.escape(cx)))

@@ -103,8 +103,15 @@ fn apply_normal_key(
     let ch = normalize_key_char(key, shift);
 
     if key == "escape" {
-        state.pending_op = None;
-        return consumed_move(cur, VimMode::Normal);
+        if state.pending_op.take().is_some() {
+            return consumed_move(cur, VimMode::Normal);
+        }
+        return VimOutcome {
+            new_text: None,
+            new_cursor: cur,
+            mode: VimMode::Normal,
+            consumed: false,
+        };
     }
 
     if let Some(op) = state.pending_op.take() {
@@ -711,5 +718,18 @@ mod tests {
         let del = apply_vim_key(&mut st, "line1", r.new_cursor, "d", false);
         assert_eq!(del.new_text.unwrap(), "e1");
         assert_eq!(del.mode, VimMode::Normal);
+    }
+
+    #[test]
+    fn escape_in_idle_normal_mode_does_not_consume() {
+        let mut st = VimState::default();
+        let idle = apply_vim_key(&mut st, "SELECT 1", 0, "escape", false);
+        assert!(!idle.consumed);
+
+        let _ = apply_vim_key(&mut st, "SELECT 1", 0, "d", false);
+        assert_eq!(st.pending_op, Some('d'));
+        let cancel_op = apply_vim_key(&mut st, "SELECT 1", 0, "escape", false);
+        assert!(cancel_op.consumed);
+        assert_eq!(st.pending_op, None);
     }
 }

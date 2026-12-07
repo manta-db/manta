@@ -4,45 +4,90 @@
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Sizable as _;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_app::geo_map::{MapDataset, MapGeometry, SpatialSource};
+use manta_app::geo_map::{MapDataset, MapGeometry, SpatialSource, project_uniform};
 use manta_app::ui::chrome::empty_state;
-use manta_app::ui::components::ghost_button;
-use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
+use manta_app::ui::components::{ghost_button, icon_button};
+use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette, save_ui_prefs, with_alpha};
 use manta_core::driver::QueryResult;
 
 pub struct MapPanel {
+    result: QueryResult,
+    spatial_cols: Vec<(usize, String)>,
+    selected_col: Option<usize>,
     dataset: Option<MapDataset>,
-    status: Option<String>,
+    exporting: bool,
+    status: Option<(bool, String)>,
 }
 
 impl MapPanel {
     pub fn new(result: &QueryResult) -> Self {
+        let spatial_cols = MapDataset::spatial_columns(result);
+        let selected_col = spatial_cols.first().map(|(i, _)| *i);
         Self {
+            result: result.clone(),
+            spatial_cols,
+            selected_col,
             dataset: MapDataset::from_result(result),
+            exporting: false,
             status: None,
         }
     }
 
+    pub fn has_features(&self) -> bool {
+        self.dataset
+            .as_ref()
+            .is_some_and(|ds| !ds.features.is_empty())
+    }
+
     pub fn set_result(&mut self, result: &QueryResult, cx: &mut Context<Self>) {
+        self.result = result.clone();
+        self.spatial_cols = MapDataset::spatial_columns(result);
+        self.selected_col = self.spatial_cols.first().map(|(i, _)| *i);
         self.dataset = MapDataset::from_result(result);
         self.status = None;
         cx.notify();
     }
 
+    fn select_column(&mut self, col_idx: usize, cx: &mut Context<Self>) {
+        self.selected_col = Some(col_idx);
+        self.dataset = MapDataset::from_geometry_column(&self.result, col_idx)
+            .or_else(|| MapDataset::from_result(&self.result));
+        self.status = None;
+        cx.notify();
+    }
+
     fn export_geojson(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exporting {
+            return;
+        }
         let Some(ds) = self.dataset.as_ref() else {
             return;
         };
         let geojson = ds.to_geojson();
-        let default_dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let default_dir = current_ui_prefs(cx)
+            .export_dir
+            .filter(|d| d.is_dir())
+            .or_else(dirs::download_dir)
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        self.exporting = true;
+        cx.notify();
         let rx = cx.prompt_for_new_path(&default_dir, Some("query_map.geojson"));
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(path))) = rx.await else {
+            let Ok(Ok(Some(mut path))) = rx.await else {
+                let _ = this.update(cx, |panel, cx| {
+                    panel.exporting = false;
+                    cx.notify();
+                });
                 return;
             };
+            if path.extension().is_none() {
+                path.set_extension("geojson");
+            }
             let res = cx
                 .background_executor()
                 .spawn({
@@ -51,9 +96,19 @@ impl MapPanel {
                 })
                 .await;
             let _ = this.update(cx, |panel, cx| {
+                panel.exporting = false;
                 panel.status = Some(match res {
-                    Ok(()) => format!("Exported GeoJSON to {}", path.display()),
-                    Err(e) => format!("GeoJSON export failed: {e}"),
+                    Ok(()) => {
+                        if let Some(parent) = path.parent().map(PathBuf::from) {
+                            save_ui_prefs(cx, |prefs| prefs.export_dir = Some(parent));
+                        }
+                        let name = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("query_map.geojson");
+                        (false, format!("Exported {name}"))
+                    }
+                    Err(e) => (true, format!("GeoJSON export failed: {e}")),
                 });
                 cx.notify();
             });
@@ -96,6 +151,10 @@ impl Render for MapPanel {
             if ds.truncated { " (capped)" } else { "" }
         );
 
+        let spatial_cols = self.spatial_cols.clone();
+        let has_multi_cols = spatial_cols.len() > 1;
+        let selected_col = self.selected_col;
+        let weak_col = cx.entity().downgrade();
         let toolbar = div()
             .flex_none()
             .px_3()
@@ -106,13 +165,36 @@ impl Render for MapPanel {
             .flex()
             .items_center()
             .gap_3()
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(p.text))
-                    .child(source_desc),
-            )
+            .when(has_multi_cols, |d| {
+                d.child(
+                    ghost_button("map-col-picker", source_desc.clone(), Some(IconName::ChevronDown))
+                        .xsmall()
+                        .dropdown_menu(move |mut m, _, _| {
+                            for (idx, name) in &spatial_cols {
+                                let idx = *idx;
+                                let w = weak_col.clone();
+                                m = m.item(
+                                    PopupMenuItem::new(name.clone())
+                                        .checked(selected_col == Some(idx))
+                                        .on_click(move |_, _, cx| {
+                                            w.update(cx, |this, cx| this.select_column(idx, cx))
+                                                .ok();
+                                        }),
+                                );
+                            }
+                            m
+                        }),
+                )
+            })
+            .when(!has_multi_cols, |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(p.text))
+                        .child(source_desc),
+                )
+            })
             .child(
                 div()
                     .text_xs()
@@ -129,12 +211,30 @@ impl Render for MapPanel {
                     .text_color(rgb(p.muted))
                     .child(bounds_desc),
             )
-            .when_some(self.status.clone(), |d, msg| {
-                d.child(div().text_xs().text_color(rgb(p.success)).child(msg))
+            .when_some(self.status.clone(), |d, (is_err, msg)| {
+                let color = if is_err { p.danger } else { p.success };
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(div().text_xs().text_color(rgb(color)).child(msg))
+                        .child(
+                            icon_button("map-dismiss-status", IconName::Close, "Dismiss")
+                                .xsmall()
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.status = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
             })
             .child(
                 ghost_button("map-export-geojson", "Export GeoJSON…", Some(IconName::Download))
                     .xsmall()
+                    .flex_none()
+                    .loading(self.exporting)
+                    .disabled(self.exporting)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.export_geojson(window, cx);
                     })),
@@ -150,30 +250,35 @@ impl Render for MapPanel {
             |_, _, _| {},
             move |bounds, _, window, _| {
                 window.paint_quad(fill(bounds, bg_color));
-                let pad = px(20.);
-                let inner_w = (f32::from(bounds.size.width) - 40.).max(20.);
-                let inner_h = (f32::from(bounds.size.height) - 40.).max(20.);
-                let origin_x = f32::from(bounds.origin.x + pad);
-                let origin_y = f32::from(bounds.origin.y + pad);
+                let w = f32::from(bounds.size.width);
+                let h = f32::from(bounds.size.height);
+                let pad = 20.0_f32;
+                let (gx0, gy0) = project_uniform(w, h, pad, 0.0, 0.0);
+                let (gx1, gy1) = project_uniform(w, h, pad, 1.0, 1.0);
+                let box_w = (gx1 - gx0).max(1.0);
+                let box_h = (gy1 - gy0).max(1.0);
+                let ox = f32::from(bounds.origin.x);
+                let oy = f32::from(bounds.origin.y);
 
-                // Graticule lines (4x4).
+                // Graticule lines (4x4) fitted to the uniform square region.
                 for step in 0..=4 {
                     let t = step as f32 / 4.0;
-                    let gx = px(origin_x + t * inner_w);
-                    let gy = px(origin_y + t * inner_h);
+                    let gx = px(ox + gx0 + t * box_w);
+                    let gy = px(oy + gy0 + t * box_h);
                     window.paint_quad(fill(
-                        Bounds::new(point(gx, bounds.origin.y + pad), size(px(1.), px(inner_h))),
+                        Bounds::new(point(gx, px(oy + gy0)), size(px(1.), px(box_h))),
                         grid_color,
                     ));
                     window.paint_quad(fill(
-                        Bounds::new(point(bounds.origin.x + pad, gy), size(px(inner_w), px(1.))),
+                        Bounds::new(point(px(ox + gx0), gy), size(px(box_w), px(1.))),
                         grid_color,
                     ));
                 }
 
                 let to_pt = |ll| {
                     let (nx, ny) = ds.project(ll);
-                    point(px(origin_x + nx * inner_w), px(origin_y + ny * inner_h))
+                    let (ux, uy) = project_uniform(w, h, pad, nx, ny);
+                    point(px(ox + ux), px(oy + uy))
                 };
 
                 for feat in &ds.features {

@@ -439,6 +439,30 @@ pub fn render_chart_png(
     crate::er::export::render_png(&svg)
 }
 
+/// Formats numeric min/mid/max X-axis ticks for Scatter plots using the true numeric domain.
+pub fn scatter_x_ticks(min: f64, max: f64) -> [String; 3] {
+    let mid = min + (max - min) * 0.5;
+    [
+        format_compact_num(min),
+        format_compact_num(mid),
+        format_compact_num(max),
+    ]
+}
+
+/// Truncates a categorical axis label to at most `max_chars` characters, appending `…` if cut.
+pub fn truncate_label(label: &str, max_chars: usize) -> String {
+    let count = label.chars().count();
+    if count <= max_chars {
+        label.to_string()
+    } else if max_chars <= 1 {
+        "…".to_string()
+    } else {
+        let mut out: String = label.chars().take(max_chars - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,5 +535,10 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("no numeric values"), "{err}");
+    }
+
+    #[test]
+    fn scatter_x_ticks_uses_numeric_domain_not_row_order() {
+        assert_eq!(scatter_x_ticks(10.0, 90.0), ["10", "50", "90"]);
     }
 }

@@ -7,12 +7,12 @@ use std::path::PathBuf;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Selectable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::chart::{
     ChartData, ChartKind, ChartSpec, build_chart_data, default_chart_spec, format_compact_num,
-    is_numeric_column, render_chart_png, y_ticks,
+    is_numeric_column, render_chart_png, scatter_x_ticks, truncate_label, y_ticks,
 };
 use manta_app::export::dialog::thousands;
 use manta_app::ui::chrome::{empty_state, segmented_switch, sub_strip_frame};
@@ -20,8 +20,8 @@ use manta_app::ui::components::{composite, ghost_button};
 use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette, save_ui_prefs};
 use manta_core::driver::QueryResult;
 
-/// Emitted after a chart PNG export finishes (message shown in QueryView status line).
-pub struct ChartStatusMessage(pub String);
+/// Emitted after a chart PNG export finishes (`(is_error, message)`).
+pub struct ChartStatusMessage(pub bool, pub String);
 
 impl EventEmitter<ChartStatusMessage> for ChartPanel {}
 
@@ -44,6 +44,10 @@ impl ChartPanel {
         };
         panel.set_result(result);
         panel
+    }
+
+    pub fn has_data(&self) -> bool {
+        self.data.as_ref().is_ok_and(|d| !d.points.is_empty())
     }
 
     /// Updates the chart from a newly arrived `QueryResult`, keeping the user's chart kind and
@@ -82,6 +86,9 @@ impl ChartPanel {
     }
 
     fn export_png(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.export_prompt.is_some() {
+            return;
+        }
         let (Ok(data), Some(spec)) = (&self.data, self.spec) else {
             return;
         };
@@ -123,10 +130,10 @@ impl ChartPanel {
                             .file_name()
                             .and_then(|s| s.to_str())
                             .unwrap_or("chart.png");
-                        cx.emit(ChartStatusMessage(format!("Saved {name}")));
+                        cx.emit(ChartStatusMessage(false, format!("Saved {name}")));
                     }
                     Err(err) => {
-                        cx.emit(ChartStatusMessage(format!("Chart export failed: {err}")));
+                        cx.emit(ChartStatusMessage(true, format!("Chart export failed: {err}")));
                     }
                 }
                 cx.notify();
@@ -173,28 +180,38 @@ impl Render for ChartPanel {
 
         let cols_x = self.columns.clone();
         let weak_x = cx.entity().downgrade();
-        let x_picker = ghost_button("chart-x-col", format!("X: {x_name}"), Some(IconName::ChevronDown))
-            .xsmall()
-            .dropdown_menu(move |mut m, _, _| {
-                for (i, (name, _)) in cols_x.iter().enumerate() {
-                    let w = weak_x.clone();
-                    m = m.item(
-                        PopupMenuItem::new(name.clone())
-                            .checked(i == spec.x_col)
-                            .on_click(move |_, _, cx| {
-                                w.update(cx, |this, cx| this.update_spec(|s| s.x_col = i, cx))
-                                    .ok();
-                            }),
-                    );
-                }
-                m
-            });
+        let x_picker = ghost_button(
+            "chart-x-col",
+            format!("X: {}", truncate_label(&x_name, 16)),
+            Some(IconName::ChevronDown),
+        )
+        .xsmall()
+        .max_w(px(150.))
+        .dropdown_menu(move |mut m, _, _| {
+            for (i, (name, _)) in cols_x.iter().enumerate() {
+                let w = weak_x.clone();
+                m = m.item(
+                    PopupMenuItem::new(name.clone())
+                        .checked(i == spec.x_col)
+                        .on_click(move |_, _, cx| {
+                            w.update(cx, |this, cx| this.update_spec(|s| s.x_col = i, cx))
+                                .ok();
+                        }),
+                );
+            }
+            m
+        });
 
         let cols_y = self.columns.clone();
         let weak_y = cx.entity().downgrade();
-        let y_picker = ghost_button("chart-y-col", format!("Y: {y_name}"), Some(IconName::ChevronDown))
-            .xsmall()
-            .dropdown_menu(move |mut m, _, _| {
+        let y_picker = ghost_button(
+            "chart-y-col",
+            format!("Y: {}", truncate_label(&y_name, 16)),
+            Some(IconName::ChevronDown),
+        )
+        .xsmall()
+        .max_w(px(150.))
+        .dropdown_menu(move |mut m, _, _| {
                 for (i, (name, is_num)) in cols_y.iter().enumerate() {
                     let w = weak_y.clone();
                     m = m.item(
@@ -232,6 +249,9 @@ impl Render for ChartPanel {
             .child(
                 ghost_button("chart-export-png", "Export PNG…", Some(IconName::Download))
                     .xsmall()
+                    .flex_none()
+                    .loading(self.export_prompt.is_some())
+                    .disabled(self.data.is_err() || self.export_prompt.is_some())
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.export_png(window, cx);
                     })),
@@ -263,17 +283,24 @@ impl Render for ChartPanel {
                     .children(ticks.into_iter().rev().map(|t| div().child(format_compact_num(t))));
 
                 let n = data.points.len();
-                let label_count = n.min(6);
-                let x_labels: Vec<String> = (0..label_count)
-                    .map(|k| {
-                        let idx = if label_count <= 1 {
-                            0
-                        } else {
-                            k * (n - 1) / (label_count - 1)
-                        };
-                        data.points[idx].label.chars().take(14).collect()
-                    })
-                    .collect();
+                let x_labels: Vec<String> =
+                    if kind == ChartKind::Scatter
+                        && let (Some(x_min), Some(x_max)) = (data.x_min, data.x_max)
+                    {
+                        scatter_x_ticks(x_min, x_max).into_iter().collect()
+                    } else {
+                        let label_count = n.min(6);
+                        (0..label_count)
+                            .map(|k| {
+                                let idx = if label_count <= 1 {
+                                    0
+                                } else {
+                                    k * (n - 1) / (label_count - 1)
+                                };
+                                truncate_label(&data.points[idx].label, 14)
+                            })
+                            .collect()
+                    };
 
                 let plot_canvas = canvas(
                     |_, _, _| {},

@@ -137,6 +137,7 @@ pub(crate) trait ResultGridHost: Sized + Render + 'static {
 /// state for interactive query result grids.
 pub(crate) struct ResultGridState {
     pub sampled_widths: Vec<f32>,
+    pub col_signature: Vec<String>,
     pub col_prefs: ColumnLayoutPrefs,
     pub list_scroll: UniformListScrollHandle,
     pub pinned_list_scroll: UniformListScrollHandle,
@@ -183,6 +184,9 @@ impl ResultGridState {
         );
         let state = Self {
             sampled_widths,
+            col_signature: initial_result
+                .map(|r| r.columns.iter().map(|c| c.name.clone()).collect())
+                .unwrap_or_default(),
             col_prefs: ColumnLayoutPrefs::default(),
             list_scroll: UniformListScrollHandle::new(),
             pinned_list_scroll: UniformListScrollHandle::new(),
@@ -305,7 +309,12 @@ pub(crate) fn on_new_result<V: ResultGridHost>(
     cx: &mut Context<V>,
 ) {
     let sampled: Vec<f32> = column_widths(result).into_iter().map(f32::from).collect();
+    let new_sig: Vec<String> = result.columns.iter().map(|c| c.name.clone()).collect();
     let grid = host.grid_state_mut();
+    if grid.col_signature != new_sig {
+        grid.col_prefs = ColumnLayoutPrefs::default();
+        grid.col_signature = new_sig;
+    }
     grid.sampled_widths = sampled;
     grid.selection.clear();
     grid.selected_cell = None;
@@ -1977,7 +1986,7 @@ impl ResultGrid {
             origin: ExportOrigin::Query {
                 sql: String::new(),
                 shown_rows: tab.result.rows.len(),
-                truncated: false,
+                truncated: tab.result.truncated,
             },
             engine: ctx.engine,
             subtitle: format!(
@@ -2098,14 +2107,15 @@ impl ResultGrid {
         } else {
             (f32::from(window.viewport_size().width) - 260.0).max(320.0)
         };
-        let available_right = (toolbar_px - 150.0 - 28.0).max(0.0);
+        let available_right = (toolbar_px - 180.0 - 52.0).max(0.0);
         let right_spec = [
-            (74.0, false), // 0: Export
-            (74.0, false), // 1: Copy
+            (78.0, false), // 0: Export
+            (92.0, false), // 1: Copy ▾
             (28.0, true),  // 2: Inspector
+            (28.0, true),  // 3: More menu (always rendered)
         ];
         let (inline_indices, overflow_indices) =
-            partition_toolbar_actions(available_right, &right_spec, 6.0, 28.0);
+            partition_toolbar_actions(available_right, &right_spec, 8.0, 0.0);
         let is_inline = |idx: usize| inline_indices.contains(&idx);
         let can_export = self.can_export();
         let has_rows = !tab.result.rows.is_empty() && !tab.result.columns.is_empty();
@@ -2230,6 +2240,11 @@ impl ResultGrid {
                     ghost_button("result-export", "Export", Some(IconName::Download))
                         .flex_none()
                         .disabled(!can_export)
+                        .tooltip(if can_export {
+                            "Export query results"
+                        } else {
+                            "No exportable rows"
+                        })
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.open_export(window, cx);
                         })),

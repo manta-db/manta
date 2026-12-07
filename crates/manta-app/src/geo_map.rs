@@ -53,7 +53,87 @@ pub struct MapDataset {
     pub truncated: bool,
 }
 
+/// Projects normalized `[0..1, 0..1]` Mercator coordinates into a centered square region inside
+/// `bounds_w × bounds_h` (with `pad` margin on all sides) so maps never stretch in wide panes.
+pub fn project_uniform(
+    bounds_w: f32,
+    bounds_h: f32,
+    pad: f32,
+    nx: f32,
+    ny: f32,
+) -> (f32, f32) {
+    let avail_w = (bounds_w - pad * 2.0).max(20.0);
+    let avail_h = (bounds_h - pad * 2.0).max(20.0);
+    let side = avail_w.min(avail_h);
+    let ox = pad + (avail_w - side) * 0.5;
+    let oy = pad + (avail_h - side) * 0.5;
+    (ox + nx * side, oy + ny * side)
+}
+
 impl MapDataset {
+    /// Lists all geometry/WKT/GeoJSON columns detected in `result`.
+    pub fn spatial_columns(result: &QueryResult) -> Vec<(usize, String)> {
+        if result.columns.is_empty() || result.rows.is_empty() {
+            return Vec::new();
+        }
+        result
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(col_idx, col)| {
+                let matches = result
+                    .rows
+                    .iter()
+                    .take(25)
+                    .filter_map(|r| r.get(col_idx))
+                    .any(|v| !parse_value_geometries(v).is_empty());
+                matches.then(|| (col_idx, col.name.clone()))
+            })
+            .collect()
+    }
+
+    /// Extracts spatial features from a specific geometry column index.
+    pub fn from_geometry_column(result: &QueryResult, col_idx: usize) -> Option<Self> {
+        let col = result.columns.get(col_idx)?;
+        let label_col = result.columns.iter().position(|c| {
+            let n = c.name.to_ascii_lowercase();
+            matches!(n.as_str(), "name" | "title" | "label" | "city" | "id")
+        });
+        let mut features = Vec::new();
+        let mut truncated = false;
+        for (row_idx, row) in result.rows.iter().enumerate() {
+            let Some(val) = row.get(col_idx) else {
+                continue;
+            };
+            let label = label_col
+                .and_then(|li| row.get(li))
+                .filter(|v| !matches!(v, Value::Null))
+                .map(ToString::to_string);
+            for geometry in parse_value_geometries(val) {
+                if features.len() >= MAX_MAP_FEATURES {
+                    truncated = true;
+                    break;
+                }
+                features.push(MapFeature {
+                    row_index: row_idx,
+                    label: label.clone(),
+                    geometry,
+                });
+            }
+            if truncated {
+                break;
+            }
+        }
+        if features.is_empty() {
+            return None;
+        }
+        build_dataset(
+            SpatialSource::GeometryColumn(col.name.clone()),
+            features,
+            truncated,
+        )
+    }
+
     /// Extracts spatial features from `result`, preferring geometry/WKT/GeoJSON columns first,
     /// then falling back to latitude/longitude column pairs.
     pub fn from_result(result: &QueryResult) -> Option<Self> {
@@ -490,5 +570,16 @@ mod tests {
             }
         );
         assert_eq!(ds2.features.len(), 2);
+    }
+
+    #[test]
+    fn project_uniform_preserves_square_aspect_in_wide_canvas() {
+        let (x0, y0) = project_uniform(600.0, 200.0, 16.0, 0.0, 0.0);
+        let (x1, y1) = project_uniform(600.0, 200.0, 16.0, 1.0, 1.0);
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        assert!((dx - dy).abs() < 1e-3, "dx={dx} dy={dy}");
+        assert!(x0 >= 16.0 && x1 <= 584.0);
+        assert!(y0 >= 16.0 && y1 <= 184.0);
     }
 }

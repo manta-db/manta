@@ -355,6 +355,7 @@ impl PlanPanel {
             "Copy the plan"
         };
         sub_strip_frame(p)
+            .overflow_hidden()
             .text_xs()
             .child(self.render_tabs(cx))
             .child(
@@ -381,6 +382,15 @@ impl PlanPanel {
                         this.toggle_pin_current(cx)
                     })),
             )
+            .when(!self.history.has_baseline(), |d| {
+                d.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(p.muted))
+                        .child("Run EXPLAIN again to compare"),
+                )
+            })
             .when_some(self.plan.summary.clone(), |d, summary| {
                 d.child(
                     div()
@@ -786,7 +796,7 @@ impl PlanPanel {
         div()
             .id("plan-tree")
             .size_full()
-            .overflow_y_scroll()
+            .overflow_scroll()
             .py_1()
             .text_size(px(12.))
             .children(rows.into_iter().enumerate().map(|(i, row)| {
@@ -794,6 +804,8 @@ impl PlanPanel {
                 let lines = card_lines(node);
                 let notable = matches!(node.severity, Severity::Medium | Severity::High);
                 let color = severity_color(p, node.severity);
+                let selected = self.selected == Some(i);
+                let node_id = i;
                 let summary = [lines.numbers, lines.time]
                     .into_iter()
                     .chain(lines.share)
@@ -805,7 +817,17 @@ impl PlanPanel {
                     .pl(px(12. + 18. * row.depth as f32))
                     .pr_3()
                     .py(px(3.))
-                    .hover(|s| s.bg(rgb(p.hover)))
+                    .cursor_pointer()
+                    .when(selected, |d| d.bg(rgb(p.selected)))
+                    .when(!selected, |d| d.hover(|s| s.bg(rgb(p.hover))))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        let next = if this.selected == Some(node_id) {
+                            None
+                        } else {
+                            Some(node_id)
+                        };
+                        this.select(next, window, cx);
+                    }))
                     .child(
                         div()
                             .flex()
@@ -1190,7 +1212,7 @@ impl PlanPanel {
                     .id("plan-compare-left")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_scroll()
                     .track_scroll(&self.compare_left_scroll)
                     .py_1()
                     .text_size(px(12.))
@@ -1209,7 +1231,7 @@ impl PlanPanel {
                     .id("plan-compare-right")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_scroll()
                     .track_scroll(&self.compare_right_scroll)
                     .py_1()
                     .text_size(px(12.))
@@ -1249,7 +1271,12 @@ impl Render for PlanPanel {
                 )
                 .children(self.selected.and_then(|i| self.render_detail(i, cx)))
                 .into_any_element(),
-            PlanTab::Tree => self.render_tree(cx),
+            PlanTab::Tree => div()
+                .size_full()
+                .flex()
+                .child(div().flex_1().min_w_0().h_full().child(self.render_tree(cx)))
+                .children(self.selected.and_then(|i| self.render_detail(i, cx)))
+                .into_any_element(),
             PlanTab::Raw => self.render_raw(cx),
             PlanTab::Compare => self.render_compare(cx),
         };

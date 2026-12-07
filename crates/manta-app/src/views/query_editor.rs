@@ -251,6 +251,10 @@ pub struct QueryView {
     generation: u64,
     /// Outcome line: `N rows · X ms`, `N rows affected · X ms` or `Cancelled`.
     status: Option<String>,
+    /// True when `status` carries an error (renders in `p.danger` instead of `p.muted`).
+    status_is_error: bool,
+    /// True when the current `self.error` came from SQL execution (enables `AI → Fix Error`).
+    last_error_is_query: bool,
     copied_feedback: bool,
     copied_seq: u64,
     error: Option<(QueryBottomTab, String)>,
@@ -408,6 +412,8 @@ impl QueryView {
             running: None,
             generation: 0,
             status: None,
+            status_is_error: false,
+            last_error_is_query: false,
             copied_feedback: false,
             copied_seq: 0,
             error: None,
@@ -953,19 +959,27 @@ impl QueryView {
         match result {
             Ok(run) => {
                 self.status = Some(run.summary());
+                self.status_is_error = false;
+                self.last_error_is_query = false;
                 if let Some(last) = run.last_result {
                     let generation = self.generation;
                     self.load_origin_schemas(&last.columns, generation, cx);
                     self.shown_sql = run.export_sql;
+                    self.sync_chart(&last, cx);
                     on_new_result(self, &last, cx);
                     self.bottom.finish_query(Some(last), false);
                 } else {
+                    self.chart = None;
+                    self.map_panel = None;
                     self.bottom.finish_query(None, false);
                     on_cleared_result(self, cx);
                 }
             }
             Err(err) => {
                 self.error = Some((QueryBottomTab::Results, err));
+                self.last_error_is_query = true;
+                self.chart = None;
+                self.map_panel = None;
                 self.bottom.finish_query(None, false);
                 on_cleared_result(self, cx);
             }
@@ -997,7 +1011,10 @@ impl QueryView {
             self.key.database,
             self.connection_name,
         );
+        self.status = Some("Sent SQL prompt to AI Agent".into());
+        self.status_is_error = false;
         cx.emit(AskAgentSql { prompt });
+        cx.notify();
     }
 
     fn toggle_vim_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1176,7 +1193,8 @@ impl QueryView {
             let cloned = result.clone();
             let panel = cx.new(|_| ChartPanel::new(cloned));
             let sub = cx.subscribe(&panel, |this, _, msg: &ChartStatusMessage, cx| {
-                this.status = Some(msg.0.clone());
+                this.status_is_error = msg.0;
+                this.status = Some(msg.1.clone());
                 cx.notify();
             });
             self.chart = Some((panel, sub));
@@ -1280,6 +1298,9 @@ impl QueryView {
             }
             Err(err) => {
                 self.error = Some((QueryBottomTab::Results, err));
+                self.last_error_is_query = true;
+                self.chart = None;
+                self.map_panel = None;
                 self.bottom.finish_query(None, false);
                 on_cleared_result(self, cx);
             }
@@ -1340,6 +1361,7 @@ impl QueryView {
                 }
             }
             Err(err) => {
+                self.last_error_is_query = false;
                 self.error = Some((
                     self.bottom.active_tab,
                     format!("Could not save {name}: {err}"),
@@ -1784,18 +1806,24 @@ impl QueryView {
         } else {
             (f32::from(window.viewport_size().width) - 260.0).max(320.0)
         };
-        let left_reserved = if self.naming.is_some() { 450.0 } else { 205.0 };
-        let available_right = (toolbar_px - left_reserved - 28.0).max(0.0);
+        let vim_extra = if self.vim_enabled { 112.0 } else { 0.0 };
+        let left_reserved = if self.naming.is_some() {
+            520.0
+        } else {
+            290.0 + vim_extra
+        };
+        let available_right = (toolbar_px - left_reserved - 64.0).max(0.0);
         let right_spec = [
-            (74.0, false),  // 0: Format
-            (86.0, false),  // 1: Save ▾
-            (74.0, false),  // 2: Export
-            (106.0, true),  // 3: Columns (pinned)
+            (78.0, false),  // 0: Format
+            (92.0, false),  // 1: Save ▾
+            (78.0, false),  // 2: Export
+            (110.0, true),  // 3: Columns (pinned)
             (28.0, true),   // 4: Inspector (pinned)
-            (118.0, true),  // 5: access_pill (pinned)
+            (28.0, true),   // 5: More menu (always rendered)
+            (122.0, true),  // 6: access_pill (pinned)
         ];
         let (inline_indices, overflow_indices) =
-            partition_toolbar_actions(available_right, &right_spec, 6.0, 28.0);
+            partition_toolbar_actions(available_right, &right_spec, 8.0, 0.0);
         let is_inline = |idx: usize| inline_indices.contains(&idx);
         let overflow_format = overflow_indices.contains(&0);
         let overflow_save = overflow_indices.contains(&1);
@@ -1913,24 +1941,29 @@ impl QueryView {
                     )
                 }),
             None => {
-                let vim_label = if self.vim_enabled {
-                    format!("VIM · {}", self.vim.mode.badge())
-                } else {
-                    "VIM".to_string()
-                };
-                let vim_badge = ghost_button("query-vim-toggle", vim_label, None)
-                    .xsmall()
-                    .selected(self.vim_enabled)
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.toggle_vim_mode(window, cx);
-                    }));
+                let vim_badge = self.vim_enabled.then(|| {
+                    let op_suffix = self
+                        .vim
+                        .pending_op
+                        .map(|op| format!(" ({op})"))
+                        .unwrap_or_default();
+                    let vim_label = format!("VIM · {}{op_suffix}", self.vim.mode.badge());
+                    ghost_button("query-vim-toggle", vim_label, None)
+                        .xsmall()
+                        .flex_none()
+                        .selected(true)
+                        .tooltip("Vim keybindings active (click or use … menu to disable)")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.toggle_vim_mode(window, cx);
+                        }))
+                });
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(vim_badge)
+                    .children(vim_badge)
                     .child(
                         div()
                             .flex_1()
@@ -1946,10 +1979,12 @@ impl QueryView {
         };
 
         let weak_ai = cx.entity().downgrade();
-        let has_error = self.error.is_some();
+        let has_error = self.error.is_some() && self.last_error_is_query;
         let ai_menu = ghost_button("query-ai-menu", "AI", Some(IconName::Bot))
             .xsmall()
             .flex_none()
+            .dropdown_caret(true)
+            .tooltip("Ask AI Agent to explain, optimize, or fix SQL")
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
                 let w_exp = weak_ai.clone();
                 let w_opt = weak_ai.clone();
@@ -2039,18 +2074,25 @@ impl QueryView {
             show_results_footer,
             self.status.as_deref(),
         );
-        let (max_icon, max_label, max_tip) = if self.bottom.results_maximized {
-            (
-                IconName::Minimize2,
-                "Restore Results",
-                "Restore editor and results split",
-            )
+        let (max_icon, max_tip) = if self.bottom.results_maximized {
+            (IconName::Minimize2, "Restore editor and results split")
         } else {
-            (
-                IconName::Maximize2,
-                "Maximize Results",
-                "Maximize results pane",
-            )
+            (IconName::Maximize2, "Maximize results pane")
+        };
+        let chart_has_data = self
+            .chart
+            .as_ref()
+            .is_some_and(|(panel, _)| panel.read(cx).has_data())
+            && !self.result_is_explain;
+        let map_has_data = self
+            .map_panel
+            .as_ref()
+            .is_some_and(|panel| panel.read(cx).has_features())
+            && !self.result_is_explain;
+        let status_color = if self.status_is_error {
+            p.danger
+        } else {
+            p.muted
         };
 
         sub_strip_frame(p)
@@ -2084,7 +2126,7 @@ impl QueryView {
                     "query-tab-charts",
                     "Charts",
                     None,
-                    self.chart.is_some() && !self.result_is_explain,
+                    chart_has_data,
                     active == QueryBottomTab::Charts,
                     false,
                     p,
@@ -2098,7 +2140,7 @@ impl QueryView {
                     "query-tab-map",
                     "Map",
                     None,
-                    self.map_panel.is_some() && !self.result_is_explain,
+                    map_has_data,
                     active == QueryBottomTab::Map,
                     false,
                     p,
@@ -2147,17 +2189,16 @@ impl QueryView {
                                 .min_w_0()
                                 .truncate()
                                 .text_xs()
-                                .text_color(rgb(p.muted))
+                                .text_color(rgb(status_color))
                                 .child(status),
                         )
                     }),
             )
             .child(
-                ghost_button("query-results-maximize", max_label, Some(max_icon))
+                icon_button("query-results-maximize", max_icon, max_tip)
                     .xsmall()
                     .flex_none()
                     .selected(self.bottom.results_maximized)
-                    .tooltip(max_tip)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.bottom.toggle_maximize();
                         cx.notify();
@@ -2413,9 +2454,14 @@ impl Render for QueryView {
             .filter(|(tab, _)| *tab == self.bottom.active_tab)
             .map(|(_, err)| err.clone());
         let editor_box = if maximized {
-            div().flex_none().h(px(0.)).overflow_hidden().child(
-                Editor::new(&self.editor).bordered(false).size_full(),
-            )
+            div()
+                .flex_none()
+                .h(px(0.))
+                .overflow_hidden()
+                .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    this.handle_vim_key(ev, window, cx);
+                }))
+                .child(Editor::new(&self.editor).bordered(false).size_full())
         } else {
             div()
                 .flex_none()
@@ -2424,6 +2470,21 @@ impl Render for QueryView {
                 .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                     this.handle_vim_key(ev, window, cx);
                 }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        if this.vim_enabled
+                            && (this.vim.visual_anchor.is_some() || this.vim.pending_op.is_some())
+                        {
+                            this.vim.visual_anchor = None;
+                            this.vim.pending_op = None;
+                            if this.vim.mode == manta_app::vim::VimMode::Visual {
+                                this.vim.mode = manta_app::vim::VimMode::Normal;
+                            }
+                            cx.notify();
+                        }
+                    }),
+                )
                 .child(Editor::new(&self.editor).bordered(false).size_full())
         };
         let dragging = self.dragging;
@@ -2465,7 +2526,33 @@ impl Render for QueryView {
                     self.grid.effective_grid_viewport_px(window)
                 };
                 let copied = self.copied_feedback.then_some("Copied");
+                let limit_pref = current_ui_prefs(cx).query_row_limit;
+                let weak_lim = cx.entity().downgrade();
+                let limit_picker = ghost_button(
+                    "query-row-limit-picker",
+                    format!("Limit: {}", limit_pref.label()),
+                    None,
+                )
+                .xsmall()
+                .flex_none()
+                .dropdown_caret(true)
+                .tooltip("Maximum rows fetched per query")
+                .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut m, _, _| {
+                    for preset in manta_app::ui::prefs::QueryRowLimit::ALL {
+                        let w = weak_lim.clone();
+                        m = m.item(
+                            PopupMenuItem::new(format!("{} rows", preset.label()))
+                                .checked(preset == limit_pref)
+                                .on_click(move |_, _, cx| {
+                                    save_ui_prefs(cx, move |p| p.query_row_limit = preset);
+                                    w.update(cx, |_, cx| cx.notify()).ok();
+                                }),
+                        );
+                    }
+                    m
+                });
                 render_result_status_footer(self, result, true, footer_w, copied, "query", cx)
+                    .child(limit_picker)
             });
         let bottom_pane = div()
             .flex_1()
