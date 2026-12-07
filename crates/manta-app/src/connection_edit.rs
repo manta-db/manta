@@ -35,6 +35,11 @@ pub fn classify_change(
             || old.ssh != new.ssh
             || old.tunnel_command != new.tunnel_command
             || old.tls != new.tls
+            || old.credential_profile_id != new.credential_profile_id
+            || old.credential_source != new.credential_source
+            || old.ssh_profile_id != new.ssh_profile_id
+            || old.aws_iam != new.aws_iam
+            || old.socks5_proxy != new.socks5_proxy
             || secrets_edited,
         became_read_only: new.access_mode == AccessMode::ReadOnly
             && old.access_mode != AccessMode::ReadOnly,
@@ -122,5 +127,76 @@ pub fn delete_outcome(store_result: Result<(), String>) -> DeleteOutcome {
     match store_result {
         Ok(()) => DeleteOutcome::Removed,
         Err(err) => DeleteOutcome::Failed(format!("Could not delete the connection: {err}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use manta_core::connection::{
+        AwsIamAuthConfig, CredentialSource, EngineKind, EnvTag, Socks5ProxyConfig, TlsConfig,
+    };
+
+    fn sample_cfg() -> ConnectionConfig {
+        ConnectionConfig {
+            id: "c1".into(),
+            name: "db".into(),
+            engine: EngineKind::Postgres,
+            env_tag: EnvTag::Local,
+            access_mode: AccessMode::ApprovalRequired,
+            host: Some("localhost".into()),
+            port: Some(5432),
+            username: Some("pg".into()),
+            default_database: Some("app".into()),
+            file_path: None,
+            ssh: None,
+            tunnel_command: None,
+            tls: TlsConfig::default(),
+            secret_ref: None,
+            project_repo_path: None,
+            favorite: false,
+            group: None,
+            tags: Vec::new(),
+            agent_query_timeout_secs: 30,
+            credential_profile_id: None,
+            credential_source: None,
+            ssh_profile_id: None,
+            aws_iam: None,
+            socks5_proxy: None,
+        }
+    }
+
+    #[test]
+    fn wave_d_fields_trigger_details_change() {
+        let base = sample_cfg();
+
+        let mut c1 = base.clone();
+        c1.credential_profile_id = Some("cred-1".into());
+        assert!(classify_change(&base, &c1, false).details);
+
+        let mut c2 = base.clone();
+        c2.credential_source = Some(CredentialSource::Env {
+            var: "DB_PASS".into(),
+        });
+        assert!(classify_change(&base, &c2, false).details);
+
+        let mut c3 = base.clone();
+        c3.ssh_profile_id = Some("ssh-1".into());
+        assert!(classify_change(&base, &c3, false).details);
+
+        let mut c4 = base.clone();
+        c4.aws_iam = Some(AwsIamAuthConfig {
+            region: "us-east-1".into(),
+            profile: None,
+        });
+        assert!(classify_change(&base, &c4, false).details);
+
+        let mut c5 = base.clone();
+        c5.socks5_proxy = Some(Socks5ProxyConfig {
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: None,
+        });
+        assert!(classify_change(&base, &c5, false).details);
     }
 }

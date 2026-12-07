@@ -62,8 +62,8 @@ impl fmt::Display for UrlError {
             }
             Self::Unsupported(scheme) => write!(
                 f,
-                "“{scheme}” URLs are not supported — PostgreSQL, MySQL, MariaDB and SQLite URLs \
-                 are supported"
+                "“{scheme}” URLs are not supported — PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, \
+                 ClickHouse, MSSQL, Redis and MongoDB URLs are supported"
             ),
             Self::MissingPath => f.write_str("The SQLite URL has no file path"),
             Self::BadPort => f.write_str("Port must be 1-65535"),
@@ -385,6 +385,29 @@ impl ConnectionForm {
             } else if ssh.password.is_some() {
                 self.ssh_auth = SshAuth::Password;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_url_error_mentions_all_engines() {
+        let msg = UrlError::Unsupported("oracle".into()).to_string();
+        for needle in [
+            "PostgreSQL",
+            "MySQL",
+            "MariaDB",
+            "SQLite",
+            "DuckDB",
+            "ClickHouse",
+            "MSSQL",
+            "Redis",
+            "MongoDB",
+        ] {
+            assert!(msg.contains(needle), "missing {needle} in: {msg}");
         }
     }
 }

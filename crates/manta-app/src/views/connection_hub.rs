@@ -3,6 +3,7 @@
 //! `+ New Connection` and `Import / Detect…` actions.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -60,41 +61,15 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                 ),
         )
         .when(has_connections, |d| {
+            let weak_cloud = cx.entity().downgrade();
+            let weak_prof = cx.entity().downgrade();
+            let weak_bundle = cx.entity().downgrade();
             d.child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(
-                        outline_button(
-                            "hub-cloud-discovery",
-                            "Cloud / RDS…",
-                            Some(IconName::Globe),
-                        )
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.open_cloud_discovery_dialog(window, cx);
-                        })),
-                    )
-                    .child(
-                        outline_button(
-                            "hub-profiles",
-                            "Profiles…",
-                            Some(IconName::Settings),
-                        )
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.open_profiles_dialog(window, cx);
-                        })),
-                    )
-                    .child(
-                        outline_button(
-                            "hub-manta-bundle",
-                            "Team / .manta…",
-                            Some(IconName::Folder),
-                        )
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.open_manta_bundle_dialog(window, cx);
-                        })),
-                    )
                     .child(
                         outline_button(
                             "hub-open-data-file",
@@ -114,6 +89,48 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.open_import_connections_dialog(ImportTab::Client, window, cx);
                         })),
+                    )
+                    .child(
+                        outline_button("hub-tools-menu", "Tools", Some(IconName::Settings))
+                            .dropdown_caret(true)
+                            .dropdown_menu(move |menu, _, _| {
+                                let weak_cloud = weak_cloud.clone();
+                                let weak_prof = weak_prof.clone();
+                                let weak_bundle = weak_bundle.clone();
+                                menu.item(
+                                    PopupMenuItem::new("Cloud / RDS Discovery…")
+                                        .icon(IconName::Globe)
+                                        .on_click(move |_, window, cx| {
+                                            weak_cloud
+                                                .update(cx, |this, cx| {
+                                                    this.open_cloud_discovery_dialog(window, cx);
+                                                })
+                                                .ok();
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("Credential & SSH Profiles…")
+                                        .icon(IconName::KeyRound)
+                                        .on_click(move |_, window, cx| {
+                                            weak_prof
+                                                .update(cx, |this, cx| {
+                                                    this.open_profiles_dialog(window, cx);
+                                                })
+                                                .ok();
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("Team Sync & .manta Bundles…")
+                                        .icon(IconName::Folder)
+                                        .on_click(move |_, window, cx| {
+                                            weak_bundle
+                                                .update(cx, |this, cx| {
+                                                    this.open_manta_bundle_dialog(window, cx);
+                                                })
+                                                .ok();
+                                        }),
+                                )
+                            }),
                     )
                     .child(
                         primary_button(
@@ -187,6 +204,26 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                     )
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.open_data_file_picker(window, cx);
+                    })),
+                )
+                .child(
+                    ghost_button(
+                        "hub-empty-cloud-discovery",
+                        "Cloud / RDS…",
+                        Some(IconName::Globe),
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.open_cloud_discovery_dialog(window, cx);
+                    })),
+                )
+                .child(
+                    ghost_button(
+                        "hub-empty-profiles",
+                        "Profiles…",
+                        Some(IconName::KeyRound),
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.open_profiles_dialog(window, cx);
                     })),
                 ),
         )

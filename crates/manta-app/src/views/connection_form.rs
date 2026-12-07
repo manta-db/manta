@@ -29,7 +29,9 @@ use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, composite, danger_button, engine_badge, env_dot, ghost_button, icon_button,
     primary_button,
 };
-use manta_app::ui::shortcuts::{ConfirmSelection, ENGINE_PICKER, SelectNext, SelectPrev};
+use manta_app::ui::shortcuts::{
+    ConfirmSelection, ENGINE_PICKER, SelectLeft, SelectNext, SelectPrev, SelectRight,
+};
 use manta_app::ui::theme_runtime::palette;
 use manta_app::ui::tokens::Palette;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag};
@@ -486,7 +488,7 @@ impl ConnectionFormView {
         let url_input = text_input(
             window,
             cx,
-            "postgres://user:password@host:5432/database",
+            url_placeholder_for(model.engine),
             false,
             "",
         );
@@ -874,6 +876,12 @@ impl ConnectionFormView {
                 .update(cx, |state, cx| state.set_value(form.port, window, cx));
         }
         self.model.engine = engine;
+        self.connect_by_url = false;
+        self.url_error = None;
+        self.url_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+            state.set_placeholder(url_placeholder_for(engine), window, cx);
+        });
         self.errors.clear();
         self.test.invalidate();
         self.test_result = None;
@@ -1182,7 +1190,9 @@ impl ConnectionFormView {
                             })),
                     ),
             )
-            .child(self.secret_field(p, "SQLCipher key", Secret::SqlcipherKey, None, cx))
+            .when(self.model.engine == EngineKind::Sqlite, |d| {
+                d.child(self.secret_field(p, "SQLCipher key", Secret::SqlcipherKey, None, cx))
+            })
             .child(self.render_org_section(cx))
     }
 
@@ -1319,25 +1329,41 @@ impl ConnectionFormView {
                         ),
                 )
             })
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        self.field(
-                            p,
-                            "AWS IAM Region (optional)",
-                            &self.inputs.aws_iam_region,
-                            None,
-                        )
-                        .flex_1()
-                        .min_w_0(),
+            .when(self.profiles.credential_profiles.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.muted))
+                        .child("Credential Profiles: none saved yet (manage in Hub → Tools → Profiles…)"),
+                )
+            })
+            .when(
+                matches!(
+                    self.model.engine,
+                    EngineKind::Postgres | EngineKind::MySql | EngineKind::MariaDb
+                ),
+                |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                self.field(
+                                    p,
+                                    "AWS IAM Region (optional)",
+                                    &self.inputs.aws_iam_region,
+                                    None,
+                                )
+                                .flex_1()
+                                .min_w_0(),
+                            )
+                            .child(
+                                self.field(p, "AWS Profile", &self.inputs.aws_iam_profile, None)
+                                    .flex_1()
+                                    .min_w_0(),
+                            ),
                     )
-                    .child(
-                        self.field(p, "AWS Profile", &self.inputs.aws_iam_profile, None)
-                            .flex_1()
-                            .min_w_0(),
-                    ),
+                },
             )
             .child(self.render_org_section(cx))
     }
@@ -1417,6 +1443,14 @@ impl ConnectionFormView {
                                         },
                                     )),
                             ),
+                    )
+                })
+                .when(self.profiles.ssh_profiles.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .child("SSH Tunnel Profiles: none saved yet (manage in Hub → Tools → Profiles…)"),
                     )
                 })
                 .when(selected_ssh.is_none(), |d| {
@@ -1981,7 +2015,7 @@ impl ConnectionFormView {
             .child(
                 ghost_button("test-connection", "Test connection", None)
                     .loading(self.test.running())
-                    .disabled(self.saving)
+                    .disabled(self.saving || self.url_blocks())
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.test_connection(cx))),
             )
             .child(self.render_footer_note(cx))
@@ -1998,6 +2032,7 @@ impl ConnectionFormView {
             .child(
                 primary_button("save-connection", save_label, None)
                     .loading(self.saving)
+                    .disabled(self.url_blocks())
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx))),
             );
         (tab_bar, body, footer_left, footer_right)
@@ -2117,11 +2152,41 @@ impl Render for ConnectionFormView {
                     this.picker.step(1);
                     cx.notify();
                 }))
+                .on_action(cx.listener(|this, _: &SelectLeft, _, cx| {
+                    this.picker.step(-1);
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|this, _: &SelectRight, _, cx| {
+                    this.picker.step(1);
+                    cx.notify();
+                }))
                 .on_action(cx.listener(|this, _: &ConfirmSelection, window, cx| {
                     this.go_to_form(window, cx)
                 }))
         })
+        .when(!picking, |d| {
+            d.on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                let primary = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
+                if primary && ev.keystroke.key.eq_ignore_ascii_case("enter") {
+                    this.save(cx);
+                }
+            }))
+        })
         .track_focus(&self.focus)
         .focus_trap("connection-dialog-trap", &self.focus)
+    }
+}
+
+fn url_placeholder_for(engine: EngineKind) -> &'static str {
+    match engine {
+        EngineKind::Postgres => "postgres://user:password@host:5432/database",
+        EngineKind::MySql => "mysql://user:password@host:3306/database",
+        EngineKind::MariaDb => "mariadb://user:password@host:3306/database",
+        EngineKind::ClickHouse => "clickhouse://user:password@host:8123/default",
+        EngineKind::MsSql => "mssql://user:password@host:1433/master",
+        EngineKind::Redis => "redis://:password@host:6379/0",
+        EngineKind::MongoDb => "mongodb://user:password@host:27017/admin",
+        EngineKind::Sqlite => "sqlite:///path/to/database.db",
+        EngineKind::DuckDb => "duckdb:///path/to/database.duckdb",
     }
 }

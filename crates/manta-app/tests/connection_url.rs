@@ -95,8 +95,8 @@ fn bad_input_errors() {
 #[test]
 fn error_texts() {
     assert_eq!(
-        UrlError::Unsupported("mongodb".into()).to_string(),
-        "“mongodb” URLs are not supported — PostgreSQL, MySQL, MariaDB and SQLite URLs are supported"
+        UrlError::Unsupported("oracle".into()).to_string(),
+        "“oracle” URLs are not supported — PostgreSQL, MySQL, MariaDB, SQLite, DuckDB, ClickHouse, MSSQL, Redis and MongoDB URLs are supported"
     );
     assert_eq!(UrlError::BadPort.to_string(), "Port must be 1-65535");
 }

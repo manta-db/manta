@@ -193,6 +193,14 @@ pub struct Shell {
     pub(crate) switcher_open: bool,
     /// Search input inside the Explorer Switcher popover.
     pub(crate) switcher_filter: Entity<InputState>,
+    /// Keyboard highlight index inside the Explorer Switcher popover.
+    pub(crate) switcher_highlight: usize,
+    /// Inline filename input for creating a new `.sql` file in a linked SQL folder.
+    pub(crate) new_sql_input: Option<(WorktreeKey, Entity<InputState>, Subscription)>,
+    /// Inline folder name input for creating a custom virtual table folder for an object.
+    pub(crate) new_folder_input: Option<(WorktreeKey, String, Entity<InputState>, Subscription)>,
+    /// Pending inline confirmation before deleting a non-empty virtual table folder.
+    pub(crate) confirm_delete_folder: Option<(WorktreeKey, String)>,
     /// Whether the Explorer header `⋯` actions popover is open.
     pub(crate) explorer_menu_open: bool,
     /// Whether the bottom-left Explorer Help popover is open.
@@ -437,8 +445,9 @@ impl Shell {
                     cx.notify();
                 }
             }),
-            cx.subscribe(&switcher_filter, |_, _, event: &InputEvent, cx| {
+            cx.subscribe(&switcher_filter, |shell, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
+                    shell.switcher_highlight = 0;
                     cx.notify();
                 }
             }),
@@ -475,6 +484,10 @@ impl Shell {
             tree_filter,
             switcher_open: false,
             switcher_filter,
+            switcher_highlight: 0,
+            new_sql_input: None,
+            new_folder_input: None,
+            confirm_delete_folder: None,
             explorer_menu_open: false,
             help_menu_open: false,
             version_copied: false,
@@ -1087,6 +1100,7 @@ impl Shell {
             self.explorer_menu_open = false;
             self.help_menu_open = false;
             self.row_menu = None;
+            self.switcher_highlight = 0;
             self.switcher_filter
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.switcher_filter.focus_handle(cx).focus(window, cx);
@@ -4672,6 +4686,158 @@ impl Shell {
         .detach();
     }
 
+    pub(crate) fn switcher_targets(&self, cx: &App) -> Vec<Result<WorktreeKey, String>> {
+        let query = self.switcher_filter.read(cx).value().to_string();
+        let query_lower = query.trim().to_lowercase();
+        let mut targets = Vec::new();
+        if let Some(conn_id) = self.state.selected_connection()
+            && let Some(Loadable::Ready(list)) = self.databases.get(conn_id)
+        {
+            for db in list {
+                if query_lower.is_empty() || db.to_lowercase().contains(&query_lower) {
+                    targets.push(Ok(WorktreeKey::new(conn_id.to_string(), db.clone())));
+                }
+            }
+        }
+        let filter = manta_app::connection_org::ConnectionFilter {
+            query,
+            favorites_only: false,
+            tag: None,
+        };
+        if let Loadable::Ready(list) = &self.connections {
+            for sec in manta_app::connection_org::build_sections(list, &filter) {
+                for conn in sec.items {
+                    targets.push(Err(conn.id.clone()));
+                }
+            }
+        }
+        targets
+    }
+
+    pub(crate) fn step_switcher_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.switcher_targets(cx).len();
+        if len > 0 {
+            self.switcher_highlight =
+                (self.switcher_highlight as isize + delta).rem_euclid(len as isize) as usize;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn confirm_switcher_highlight(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let targets = self.switcher_targets(cx);
+        let Some(target) = targets
+            .get(self.switcher_highlight)
+            .or_else(|| targets.first())
+            .cloned()
+        else {
+            return;
+        };
+        self.set_explorer_switcher_open(false, window, cx);
+        self.focus.focus(window, cx);
+        match target {
+            Ok(key) => self.select_worktree(key, cx),
+            Err(conn_id) => self.select_connection(conn_id, cx),
+        }
+    }
+
+    pub(crate) fn start_new_linked_sql_file(
+        &mut self,
+        key: WorktreeKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("query_name.sql"));
+        input.focus_handle(cx).focus(window, cx);
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.confirm_new_linked_sql_file(window, cx);
+            }
+        });
+        self.new_sql_input = Some((key, input, sub));
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_new_linked_sql_file(&mut self, cx: &mut Context<Self>) {
+        self.new_sql_input = None;
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_new_linked_sql_file(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((key, input, _)) = self.new_sql_input.take() else {
+            return;
+        };
+        let raw_name = input.read(cx).value().trim().to_string();
+        if raw_name.is_empty() {
+            cx.notify();
+            return;
+        }
+        let fkey = manta_app::workspace_folders::worktree_folder_key(
+            &key.connection_id,
+            &key.database,
+        );
+        let Some(root) = self.ui_prefs.linked_sql_folders.get(&fkey).cloned() else {
+            cx.notify();
+            return;
+        };
+        match manta_app::workspace_folders::create_linked_sql_file(&root, &raw_name) {
+            Ok(abs_path) => {
+                self.refresh_linked_sql_folder(&key, cx);
+                self.open_linked_sql_file(&key, abs_path, cx);
+            }
+            Err(err) => {
+                self.agent_error = Some(format!("Could not create SQL file: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn start_new_table_folder(
+        &mut self,
+        key: WorktreeKey,
+        object: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Folder name…"));
+        input.focus_handle(cx).focus(window, cx);
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.confirm_new_table_folder(window, cx);
+            }
+        });
+        self.new_folder_input = Some((key, object, input, sub));
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_new_table_folder(&mut self, cx: &mut Context<Self>) {
+        self.new_folder_input = None;
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_new_table_folder(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((key, object, input, _)) = self.new_folder_input.take() else {
+            return;
+        };
+        let folder = input.read(cx).value().trim().to_string();
+        if !folder.is_empty() {
+            self.assign_table_folder(&key, folder, object, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn assign_table_folder(
         &mut self,
         key: &WorktreeKey,
@@ -4731,6 +4897,7 @@ impl Shell {
         folder: String,
         cx: &mut Context<Self>,
     ) {
+        self.confirm_delete_folder = None;
         let fkey = manta_app::workspace_folders::worktree_folder_key(
             &key.connection_id,
             &key.database,

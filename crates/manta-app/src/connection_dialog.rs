@@ -137,7 +137,11 @@ pub fn tab_marker(form: &ConnectionForm, errors: &[FieldError], tab: FormTab) ->
     }
     let on = match tab {
         FormTab::General => false,
-        FormTab::Ssh => form.tunnel_mode != TunnelMode::Off,
+        FormTab::Ssh => {
+            form.tunnel_mode != TunnelMode::Off
+                || form.ssh_profile_id.is_some()
+                || !form.socks5_host.trim().is_empty()
+        }
         FormTab::Tls => form.tls_enabled,
         FormTab::Safety => {
             form.access_mode != AccessMode::ApprovalRequired || form.project_repo_path.is_some()
@@ -240,5 +244,24 @@ pub fn test_result(result: &manta_core::Result<TestOutcome>) -> TestResult {
             public_key_openssh: public_key_openssh.clone(),
         },
         Err(e) => TestResult::Line(ResultTone::Danger, e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use manta_core::connection::EngineKind;
+
+    #[test]
+    fn tunnel_marker_active_for_ssh_profile_or_socks5() {
+        let mut form = ConnectionForm::new(EngineKind::Postgres);
+        assert_eq!(tab_marker(&form, &[], FormTab::Ssh), TabMarker::None);
+
+        form.ssh_profile_id = Some("ssh-prof-1".into());
+        assert_eq!(tab_marker(&form, &[], FormTab::Ssh), TabMarker::On);
+
+        form.ssh_profile_id = None;
+        form.socks5_host = "127.0.0.1".into();
+        assert_eq!(tab_marker(&form, &[], FormTab::Ssh), TabMarker::On);
     }
 }

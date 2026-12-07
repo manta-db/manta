@@ -319,6 +319,26 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.open_import_connections_dialog(ImportTab::Client, window, cx)
                             })),
+                        )
+                        .child(
+                            ghost_button(
+                                "empty-open-data-file",
+                                "Open Data File…",
+                                Some(IconName::File),
+                            )
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.open_data_file_picker(window, cx);
+                            })),
+                        )
+                        .child(
+                            ghost_button(
+                                "empty-manta-bundle",
+                                "Team / .manta…",
+                                Some(IconName::Folder),
+                            )
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.open_manta_bundle_dialog(window, cx);
+                            })),
                         ),
                 )
                 .into_any_element()
@@ -767,11 +787,32 @@ fn render_switcher_popover(
     let has_results = has_dbs || !sections.is_empty();
     let pinned = shell.ui_prefs.explorer_pin_connections;
 
+    let highlight = shell.switcher_highlight;
+    let db_len = dbs.len();
+
     div()
         .w(px(SWITCHER_WIDTH))
         .flex()
         .flex_col()
         .gap_1p5()
+        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+            let key = ev.keystroke.key.to_ascii_lowercase();
+            match key.as_str() {
+                "down" => {
+                    this.step_switcher_highlight(1, cx);
+                    cx.stop_propagation();
+                }
+                "up" => {
+                    this.step_switcher_highlight(-1, cx);
+                    cx.stop_propagation();
+                }
+                "enter" => {
+                    this.confirm_switcher_highlight(window, cx);
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
+        }))
         .child(
             div().flex().items_center().gap_1().child(
                 div().flex_1().min_w_0().child(
@@ -816,6 +857,7 @@ fn render_switcher_popover(
                             .children(dbs.into_iter().enumerate().map(|(idx, db)| {
                                 let key = WorktreeKey::new(conn_id.clone(), db.clone());
                                 let is_active = active_key == Some(&key);
+                                let is_hi = highlight == idx;
                                 let badge = shell.state.badge_count(&key);
                                 let target = key.clone();
                                 div()
@@ -828,8 +870,8 @@ fn render_switcher_popover(
                                     .rounded(px(6.))
                                     .text_xs()
                                     .cursor_pointer()
-                                    .when(is_active, |r| r.bg(rgb(p.selected)))
-                                    .when(!is_active, |r| r.hover(|s| s.bg(rgb(p.hover))))
+                                    .when(is_active || is_hi, |r| r.bg(rgb(p.selected)))
+                                    .when(!is_active && !is_hi, |r| r.hover(|s| s.bg(rgb(p.hover))))
                                     .on_click(cx.listener(
                                         move |this, _: &ClickEvent, window, cx| {
                                             this.set_explorer_switcher_open(false, window, cx);
@@ -870,9 +912,28 @@ fn render_switcher_popover(
                 .when(has_dbs && !sections.is_empty(), |d| {
                     d.child(div().my_0p5().h(px(1.)).bg(rgb(p.border)))
                 })
-                .children(sections.into_iter().map(|sec| {
-                    render_switcher_connection_section(shell, p, sec, !query_lower.is_empty(), cx)
-                })),
+                .children(
+                    sections
+                        .into_iter()
+                        .scan(db_len, |offset, sec| {
+                            let start = *offset;
+                            *offset += sec.items.len();
+                            let hi_in_sec = highlight
+                                .checked_sub(start)
+                                .filter(|&i| i < sec.items.len());
+                            Some((sec, hi_in_sec))
+                        })
+                        .map(|(sec, hi_in_sec)| {
+                            render_switcher_connection_section(
+                                shell,
+                                p,
+                                sec,
+                                !query_lower.is_empty(),
+                                hi_in_sec,
+                                cx,
+                            )
+                        }),
+                ),
         )
         .child(
             div()
@@ -940,6 +1001,7 @@ fn render_switcher_connection_section(
     p: &Palette,
     section: ConnectionSection<'_>,
     force_expand: bool,
+    highlighted_idx: Option<usize>,
     cx: &Context<Shell>,
 ) -> Div {
     let prefix = match &section.kind {
@@ -993,8 +1055,9 @@ fn render_switcher_connection_section(
             })
         })
         .when(!collapsed, |d| {
-            d.children(section.items.into_iter().map(|conn| {
+            d.children(section.items.into_iter().enumerate().map(|(idx, conn)| {
                 let selected = shell.state.selected_connection() == Some(conn.id.as_str());
+                let is_hi = highlighted_idx == Some(idx);
                 let badge = shell.state.connection_badge_count(&conn.id);
                 let select_id = conn.id.clone();
                 let star_id = conn.id.clone();
@@ -1013,8 +1076,8 @@ fn render_switcher_connection_section(
                     .rounded(px(6.))
                     .text_xs()
                     .cursor_pointer()
-                    .when(selected, |r| r.bg(rgb(p.selected)))
-                    .when(!selected, |r| r.hover(|s| s.bg(rgb(p.hover))))
+                    .when(selected || is_hi, |r| r.bg(rgb(p.selected)))
+                    .when(!selected && !is_hi, |r| r.hover(|s| s.bg(rgb(p.hover))))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.set_explorer_switcher_open(false, window, cx);
                         this.focus.focus(window, cx);
@@ -1496,7 +1559,7 @@ fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<Shell>) -> 
                         .flex_none()
                         .my(px(-2.))
                         .when(!is_fav, |d| {
-                            d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.))
+                            d.hidden().group_hover(group.clone(), |s| s.flex())
                         })
                         .child(
                             icon_button(
@@ -1525,7 +1588,7 @@ fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<Shell>) -> 
                         .flex_none()
                         .my(px(-2.))
                         .when(!menu_open, |d| {
-                            d.opacity(0.).group_hover(group, |s| s.opacity(1.))
+                            d.hidden().group_hover(group, |s| s.flex())
                         })
                         .child(row_menu(conn, prefix, in_favorites, menu_open, cx)),
                 ),
@@ -1714,12 +1777,35 @@ fn render_active_database_tree(
         &agent_pairs,
     );
 
+    let q_lower = tree_query.trim().to_ascii_lowercase();
+    let fkey =
+        manta_app::workspace_folders::worktree_folder_key(&key.connection_id, &key.database);
+    let has_linked_sql_match = !q_lower.is_empty()
+        && shell.linked_sql_cache.get(&fkey).is_some_and(|files| {
+            files
+                .iter()
+                .any(|f| f.rel_path.to_ascii_lowercase().contains(&q_lower))
+        });
+    let has_table_folder_match = !q_lower.is_empty()
+        && shell
+            .ui_prefs
+            .table_folders
+            .get(&fkey)
+            .is_some_and(|folders| {
+                folders.iter().any(|(name, objs)| {
+                    name.to_ascii_lowercase().contains(&q_lower)
+                        || objs.iter().any(|o| o.to_ascii_lowercase().contains(&q_lower))
+                })
+            });
+
     if filtered.query_active
         && matches!(shell.objects.get(key), Some(Loadable::Ready(_)))
         && filtered.saved_query_ids.is_empty()
         && filtered.schemas.is_empty()
         && filtered.routines.is_empty()
         && filtered.agent_session_ids.is_empty()
+        && !has_linked_sql_match
+        && !has_table_folder_match
     {
         return div()
             .flex_1()
@@ -2179,7 +2265,7 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
                         .text_color(rgb(p.muted)),
                 )
                 .child(div().flex_1().min_w_0().truncate().child(schema.clone()));
-            let header = if engine == EngineKind::Postgres {
+            let header = if !matches!(engine, EngineKind::Redis | EngineKind::MongoDb) {
                 let weak_er = shell.clone();
                 let wk_er = key.clone();
                 let sc_er = schema.clone();
@@ -2460,7 +2546,7 @@ fn object_context_menu(
     shell: WeakEntity<Shell>,
     ctx: ObjectMenuCtx,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
-    move |menu, _, _| {
+    move |menu, _, cx| {
         let ObjectMenuCtx {
             key,
             engine,
@@ -2575,11 +2661,30 @@ fn object_context_menu(
                         })
                 })
                 .separator();
-            for folder_name in ["Core", "Analytics", "Archive"] {
+            let fkey = manta_app::workspace_folders::worktree_folder_key(
+                &key.connection_id,
+                &key.database,
+            );
+            let existing_folders: Vec<String> = shell
+                .upgrade()
+                .and_then(|s| s.read(cx).ui_prefs.table_folders.get(&fkey).cloned())
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            let in_any_folder = shell
+                .upgrade()
+                .and_then(|s| s.read(cx).ui_prefs.table_folders.get(&fkey).cloned())
+                .is_some_and(|m| m.values().any(|objs| objs.iter().any(|o| o == object)));
+            let mut folder_choices: Vec<String> = existing_folders;
+            for preset in ["Core", "Analytics", "Archive"] {
+                if !folder_choices.iter().any(|f| f == preset) {
+                    folder_choices.push(preset.to_string());
+                }
+            }
+            for folder in folder_choices {
                 let (shell_f, key_f, obj_f) = (shell.clone(), key.clone(), object.clone());
-                let folder = folder_name.to_string();
+                let label = format!("Folder: {folder}");
                 menu = menu.item(
-                    PopupMenuItem::new(format!("Folder: {folder_name}"))
+                    PopupMenuItem::new(label)
                         .icon(IconName::Folder)
                         .on_click(move |_, _, cx| {
                             shell_f
@@ -2596,6 +2701,25 @@ fn object_context_menu(
                 );
             }
             {
+                let (shell_nf, key_nf, obj_nf) = (shell.clone(), key.clone(), object.clone());
+                menu = menu.item(
+                    PopupMenuItem::new("New folder…")
+                        .icon(IconName::Plus)
+                        .on_click(move |_, window, cx| {
+                            shell_nf
+                                .update(cx, |this, cx| {
+                                    this.start_new_table_folder(
+                                        key_nf.clone(),
+                                        obj_nf.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .ok();
+                        }),
+                );
+            }
+            if in_any_folder {
                 let (shell_rm, key_rm, obj_rm) = (shell.clone(), key.clone(), object.clone());
                 menu = menu.item(
                     PopupMenuItem::new("Remove from folder")
@@ -2681,6 +2805,7 @@ fn linked_sql_folder_section(
         return div();
     }
 
+    let new_key = key.clone();
     let refresh_key = key.clone();
     let unlink_key = key.clone();
     let header = div()
@@ -2691,8 +2816,20 @@ fn linked_sql_folder_section(
         .pt_2()
         .pb(px(3.))
         .gap_1()
-        .child(section_label(&format!("SQL · {folder_title}"), Some(visible.len()), cx))
-        .child(div().flex_1())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .child(section_label(&format!("SQL · {folder_title}"), Some(visible.len()), cx)),
+        )
+        .child(
+            icon_button("linked-sql-new", IconName::Plus, "New .sql file")
+                .xsmall()
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.start_new_linked_sql_file(new_key.clone(), window, cx);
+                })),
+        )
         .child(
             icon_button(
                 "linked-sql-refresh",
@@ -2711,6 +2848,40 @@ fn linked_sql_folder_section(
                     this.unlink_sql_folder(&unlink_key, cx);
                 })),
         );
+
+    let new_sql_row = shell
+        .new_sql_input
+        .as_ref()
+        .filter(|(k, _, _)| k == key)
+        .map(|(_, input, _)| {
+            div()
+                .px_3()
+                .py_1()
+                .flex()
+                .items_center()
+                .gap_1()
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                        this.cancel_new_linked_sql_file(cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(div().flex_1().min_w_0().child(Input::new(input).small()))
+                .child(
+                    icon_button("linked-sql-new-ok", IconName::Check, "Create")
+                        .xsmall()
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.confirm_new_linked_sql_file(window, cx);
+                        })),
+                )
+                .child(
+                    icon_button("linked-sql-new-cancel", IconName::Close, "Cancel")
+                        .xsmall()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.cancel_new_linked_sql_file(cx);
+                        })),
+                )
+        });
 
     let rows: Vec<_> = visible
         .into_iter()
@@ -2755,6 +2926,7 @@ fn linked_sql_folder_section(
 
     div()
         .child(header)
+        .children(new_sql_row)
         .when(rows.is_empty(), |d| {
             d.child(
                 row(0)
@@ -2774,10 +2946,57 @@ fn table_folders_section(
     let p = palette(cx);
     let fkey =
         manta_app::workspace_folders::worktree_folder_key(&key.connection_id, &key.database);
+    let new_folder_row = shell
+        .new_folder_input
+        .as_ref()
+        .filter(|(k, _, _, _)| k == key)
+        .map(|(_, obj, input, _)| {
+            div()
+                .px_3()
+                .py_1()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(p.muted))
+                        .truncate()
+                        .child(format!("New folder for {obj}:")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                            if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                                this.cancel_new_table_folder(cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(div().flex_1().min_w_0().child(Input::new(input).small()))
+                        .child(
+                            icon_button("new-folder-ok", IconName::Check, "Create")
+                                .xsmall()
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.confirm_new_table_folder(window, cx);
+                                })),
+                        )
+                        .child(
+                            icon_button("new-folder-cancel", IconName::Close, "Cancel")
+                                .xsmall()
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.cancel_new_table_folder(cx);
+                                })),
+                        ),
+                )
+        });
+
     let Some(folders) = shell.ui_prefs.table_folders.get(&fkey) else {
-        return div();
+        return div().children(new_folder_row);
     };
-    if folders.is_empty() {
+    if folders.is_empty() && new_folder_row.is_none() {
         return div();
     }
     let q = tree_query.trim().to_ascii_lowercase();
@@ -2796,6 +3015,11 @@ fn table_folders_section(
         }
         let del_key = key.clone();
         let del_folder = folder_name.clone();
+        let is_confirming = shell
+            .confirm_delete_folder
+            .as_ref()
+            .is_some_and(|(k, f)| k == key && f == folder_name);
+        let non_empty = !objects.is_empty();
         let header = row(0)
             .id(SharedString::from(format!("table-folder-{folder_name}")))
             .child(
@@ -2811,17 +3035,42 @@ fn table_folders_section(
                     .font_weight(FontWeight::MEDIUM)
                     .child(folder_name.clone()),
             )
-            .child(
-                icon_button(
-                    SharedString::from(format!("del-table-folder-{folder_name}")),
-                    IconName::Close,
-                    "Delete virtual folder",
+            .when(is_confirming, |d| {
+                let k2 = del_key.clone();
+                let f2 = del_folder.clone();
+                d.child(
+                    ghost_button(
+                        SharedString::from(format!("confirm-del-folder-{folder_name}")),
+                        "Delete?",
+                        None,
+                    )
+                    .xsmall()
+                    .text_color(rgb(p.danger))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.delete_table_folder(&k2, f2.clone(), cx);
+                    })),
                 )
-                .xsmall()
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.delete_table_folder(&del_key, del_folder.clone(), cx);
-                })),
-            );
+            })
+            .when(!is_confirming, |d| {
+                let k2 = del_key.clone();
+                let f2 = del_folder.clone();
+                d.child(
+                    icon_button(
+                        SharedString::from(format!("del-table-folder-{folder_name}")),
+                        IconName::Close,
+                        "Delete virtual folder",
+                    )
+                    .xsmall()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if non_empty {
+                            this.confirm_delete_folder = Some((k2.clone(), f2.clone()));
+                            cx.notify();
+                        } else {
+                            this.delete_table_folder(&k2, f2.clone(), cx);
+                        }
+                    })),
+                )
+            });
 
         let obj_rows: Vec<_> = matched
             .into_iter()
@@ -2829,29 +3078,69 @@ fn table_folders_section(
             .map(|(i, obj)| {
                 let open_key = key.clone();
                 let open_obj = obj.clone();
+                let rm_key = key.clone();
+                let rm_obj = obj.clone();
+                let group = SharedString::from(format!("folder-obj-grp-{folder_name}-{i}"));
+                let shell_weak = cx.entity().downgrade();
+                let ctx_key = key.clone();
+                let ctx_obj = obj.clone();
                 row(1)
                     .id(SharedString::from(format!(
                         "folder-obj-{folder_name}-{i}"
                     )))
+                    .group(group.clone())
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(p.hover)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.focus.focus(window, cx);
                         this.open_object(&open_key, open_obj.clone(), cx);
                     }))
+                    .context_menu(move |menu, _, _| {
+                        let sw = shell_weak.clone();
+                        let ck = ctx_key.clone();
+                        let co = ctx_obj.clone();
+                        menu.item(
+                            PopupMenuItem::new("Remove from folder")
+                                .icon(IconName::FolderOpen)
+                                .on_click(move |_, _, cx| {
+                                    sw.update(cx, |this, cx| {
+                                        this.remove_table_folder_object(&ck, co.clone(), cx);
+                                    })
+                                    .ok();
+                                }),
+                        )
+                    })
                     .child(
                         Icon::new(IconName::Table)
                             .size(px(12.))
                             .text_color(rgb(p.muted)),
                     )
                     .child(div().flex_1().min_w_0().truncate().child(obj.clone()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .hidden()
+                            .group_hover(group, |s| s.flex())
+                            .child(
+                                icon_button(
+                                    SharedString::from(format!("rm-folder-obj-{folder_name}-{i}")),
+                                    IconName::Close,
+                                    "Remove from folder",
+                                )
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.remove_table_folder_object(&rm_key, rm_obj.clone(), cx);
+                                })),
+                            ),
+                    )
             })
             .collect();
 
         blocks.push(div().child(header).children(obj_rows));
     }
 
-    if blocks.is_empty() {
+    if blocks.is_empty() && new_folder_row.is_none() {
         return div();
     }
     div()
@@ -2864,6 +3153,7 @@ fn table_folders_section(
             None,
             cx,
         ))
+        .children(new_folder_row)
         .children(blocks)
 }
 

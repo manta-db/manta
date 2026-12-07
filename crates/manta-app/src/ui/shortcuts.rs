@@ -56,6 +56,10 @@ gpui_kit::actions!(
         SelectPrev,
         /// Moves a list highlight down (palette, "+" menu).
         SelectNext,
+        /// Moves a grid highlight left (engine picker).
+        SelectLeft,
+        /// Moves a grid highlight right (engine picker).
+        SelectRight,
         /// Runs the highlighted entry (palette, "+" menu).
         ConfirmSelection,
         /// Saves the Query tab's text as a saved query (Ctrl+S, Cmd+S on macOS).
@@ -379,6 +383,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("enter", ConfirmSelection, Some(PLUS_MENU)),
         KeyBinding::new("up", SelectPrev, Some(ENGINE_PICKER)),
         KeyBinding::new("down", SelectNext, Some(ENGINE_PICKER)),
+        KeyBinding::new("left", SelectLeft, Some(ENGINE_PICKER)),
+        KeyBinding::new("right", SelectRight, Some(ENGINE_PICKER)),
         KeyBinding::new("enter", ConfirmSelection, Some(ENGINE_PICKER)),
         KeyBinding::new(SAVE_QUERY_KEYS, SaveQuery, Some(QUERY_VIEW)),
         KeyBinding::new(RUN_KEYS, RunQuery, Some(QUERY_VIEW)),
@@ -858,6 +864,8 @@ fn default_bindings_filtered(overridden: &std::collections::HashSet<&str>) -> Ve
         KeyBinding::new("enter", ConfirmSelection, Some(PLUS_MENU)),
         KeyBinding::new("up", SelectPrev, Some(ENGINE_PICKER)),
         KeyBinding::new("down", SelectNext, Some(ENGINE_PICKER)),
+        KeyBinding::new("left", SelectLeft, Some(ENGINE_PICKER)),
+        KeyBinding::new("right", SelectRight, Some(ENGINE_PICKER)),
         KeyBinding::new("enter", ConfirmSelection, Some(ENGINE_PICKER)),
     ]);
     if !has("save_query") {
