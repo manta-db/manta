@@ -176,13 +176,17 @@ pub fn headline_metric_badge(snap: &AccountUsageSnapshot, mode: UsageDisplayMode
         .map(format_compact_tokens)
 }
 
-/// Picks the earliest non-empty reset text across windows (e.g. `"Resets in 3h 47m"`).
+/// Picks the nearest future reset text across windows (e.g. `"Resets in 2h 27m"`).
 pub fn snapshot_reset_caption(snap: &AccountUsageSnapshot) -> Option<String> {
     snap.windows
         .iter()
-        .filter_map(|w| w.reset_short.as_deref())
-        .next()
-        .map(|short| format!("Resets in {short}"))
+        .filter_map(|w| {
+            let short = w.reset_short.as_deref()?;
+            let ts = w.resets_at_secs.unwrap_or(i64::MAX);
+            Some((ts, short))
+        })
+        .min_by_key(|(ts, _)| *ts)
+        .map(|(_, short)| format!("Resets in {short}"))
 }
 
 #[cfg(test)]

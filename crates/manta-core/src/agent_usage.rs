@@ -4,6 +4,7 @@
 //! (`<codex_home>/sessions/**/*.jsonl`, `<claude_dir>/projects/**/*.jsonl`). Never makes
 //! undocumented network calls or panics on malformed/missing files.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -15,10 +16,10 @@ use serde_json::Value;
 
 use crate::agent::BuiltInAgent;
 
-const CLI_TIMEOUT: Duration = Duration::from_secs(5);
+const CLI_TIMEOUT: Duration = Duration::from_secs(12);
 const FIVE_HOURS_SECS: i64 = 5 * 3600;
 const SEVEN_DAYS_SECS: i64 = 7 * 86_400;
-const MAX_JSONL_FILES: usize = 64;
+const MAX_JSONL_FILES: usize = 256;
 
 /// A single rolling quota or local activity window (e.g. `5h`, `wk`, `Gemini 5h`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,9 +193,14 @@ pub fn parse_agy_usage_json(raw: &str, account_id: &str, now_secs: i64) -> Accou
             .get("name")
             .and_then(|v| v.as_str())
             .unwrap_or("Models");
-        let Some(gw) = group.get("windows").and_then(|v| v.as_array()) else {
+        let Some(gw) = group
+            .get("buckets")
+            .or_else(|| group.get("windows"))
+            .and_then(|v| v.as_array())
+        else {
             continue;
         };
+        let mut group_windows = Vec::new();
         for w in gw {
             let id = w
                 .get("id")
@@ -217,10 +223,12 @@ pub fn parse_agy_usage_json(raw: &str, account_id: &str, now_secs: i64) -> Accou
                 .get("reset_time")
                 .or_else(|| w.get("resetTime"))
                 .and_then(|v| v.as_str())
-                .and_then(parse_rfc3339_utc_secs);
+                .and_then(parse_rfc3339_utc_secs)
+                // Ignore epoch-0 sentinel (`1970-01-01T00:00:00Z`) returned for untouched buckets.
+                .filter(|&ts| ts > 0);
             let reset_short = resets_at_secs.map(|ts| format_relative_reset(ts, now_secs));
             let label = agy_window_label(&id, group_name);
-            windows.push(UsageWindow {
+            group_windows.push(UsageWindow {
                 id,
                 label,
                 used_percent: used_pct,
@@ -230,6 +238,9 @@ pub fn parse_agy_usage_json(raw: &str, account_id: &str, now_secs: i64) -> Accou
                 local_messages: None,
             });
         }
+        // Order shorter window (`5h`) ahead of `weekly` inside each group for clean 2-col pairing.
+        group_windows.sort_by_key(|w| if w.id.contains("5h") { 0u8 } else { 1u8 });
+        windows.extend(group_windows);
     }
 
     let status = if windows.is_empty() {
@@ -575,10 +586,11 @@ pub fn collect_claude_usage_from_dir(
 
     let cutoff_5h = now_secs - FIVE_HOURS_SECS;
     let cutoff_7d = now_secs - SEVEN_DAYS_SECS;
-    let mut tok_5h: u64 = 0;
-    let mut tok_7d: u64 = 0;
-    let mut msg_5h: u32 = 0;
-    let mut msg_7d: u32 = 0;
+    // Deduplicate streaming JSONL chunks by `requestId` / `message.id` so each API turn is counted
+    // once using its final usage totals (direct input + output + cache creation; excludes cached
+    // prompt re-reads which otherwise inflate counts by 20-40x).
+    let mut by_request: HashMap<String, (i64, u64)> = HashMap::new();
+    let mut anon_counter: u64 = 0;
 
     for file_path in files {
         // Skip files unmodified for > 7 days to keep scanning fast.
@@ -614,22 +626,43 @@ pub fn collect_claude_usage_from_dir(
             let Some(usage) = v.pointer("/message/usage").and_then(|u| u.as_object()) else {
                 continue;
             };
-            let tokens = usage.get("input_tokens").and_then(|n| n.as_u64()).unwrap_or(0)
+            let direct_tokens = usage.get("input_tokens").and_then(|n| n.as_u64()).unwrap_or(0)
                 + usage.get("output_tokens").and_then(|n| n.as_u64()).unwrap_or(0)
                 + usage
                     .get("cache_creation_input_tokens")
                     .and_then(|n| n.as_u64())
-                    .unwrap_or(0)
-                + usage
-                    .get("cache_read_input_tokens")
-                    .and_then(|n| n.as_u64())
                     .unwrap_or(0);
-            tok_7d = tok_7d.saturating_add(tokens);
-            msg_7d = msg_7d.saturating_add(1);
-            if ts >= cutoff_5h {
-                tok_5h = tok_5h.saturating_add(tokens);
-                msg_5h = msg_5h.saturating_add(1);
-            }
+
+            let req_key = v
+                .get("requestId")
+                .and_then(|r| r.as_str())
+                .or_else(|| v.pointer("/message/id").and_then(|r| r.as_str()))
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    anon_counter += 1;
+                    format!("anon-{anon_counter}")
+                });
+
+            by_request
+                .entry(req_key)
+                .and_modify(|(prev_ts, prev_tok)| {
+                    *prev_ts = (*prev_ts).max(ts);
+                    *prev_tok = (*prev_tok).max(direct_tokens);
+                })
+                .or_insert((ts, direct_tokens));
+        }
+    }
+
+    let mut tok_5h: u64 = 0;
+    let mut tok_7d: u64 = 0;
+    let mut msg_5h: u32 = 0;
+    let mut msg_7d: u32 = 0;
+    for (ts, tokens) in by_request.values() {
+        tok_7d = tok_7d.saturating_add(*tokens);
+        msg_7d = msg_7d.saturating_add(1);
+        if *ts >= cutoff_5h {
+            tok_5h = tok_5h.saturating_add(*tokens);
+            msg_5h = msg_5h.saturating_add(1);
         }
     }
 
@@ -756,24 +789,26 @@ mod tests {
     }
 
     #[test]
-    fn parses_agy_usage_json_groups_and_remaining_fractions() {
-        let now = parse_rfc3339_utc_secs("2026-12-08T00:00:00Z").unwrap();
+    fn parses_agy_usage_json_buckets_and_ignores_epoch_zero_reset() {
+        let now = parse_rfc3339_utc_secs("2026-12-07T19:23:00Z").unwrap();
         let fixture = r#"{
+            "status": "SUCCESS",
             "command": {
+                "name": "usage",
                 "data": {
                     "groups": [
                         {
                             "name": "Gemini Models",
-                            "windows": [
-                                {"id": "gemini-5h", "remaining_fraction": 0.53, "reset_time": "2026-12-08T03:47:00Z"},
-                                {"id": "gemini-weekly", "remaining_fraction": 0.61, "reset_time": "2026-12-11T02:00:00Z"}
+                            "buckets": [
+                                {"id": "gemini-weekly", "remaining_fraction": 0.5418, "reset_time": "2026-12-14T06:50:41Z"},
+                                {"id": "gemini-5h", "remaining_fraction": 0.2311, "reset_time": "2026-12-07T21:50:41Z"}
                             ]
                         },
                         {
                             "name": "Claude and GPT models",
-                            "windows": [
-                                {"id": "3p-5h", "remaining_fraction": 1.0, "reset_time": "2026-12-08T05:00:00Z"},
-                                {"id": "3p-weekly", "remaining_fraction": 0.5, "reset_time": "2026-12-11T02:00:00Z"}
+                            "buckets": [
+                                {"id": "3p-weekly", "remaining_fraction": 0.5, "reset_time": "2026-12-10T15:48:20Z"},
+                                {"id": "3p-5h", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"}
                             ]
                         }
                     ]
@@ -784,12 +819,16 @@ mod tests {
         let snap = parse_agy_usage_json(fixture, "system", now);
         assert_eq!(snap.status, UsageStatus::Ready);
         assert_eq!(snap.windows.len(), 4);
+        // 5h ordered before weekly in each group.
         assert_eq!(snap.windows[0].label, "Gemini 5h");
-        assert_eq!(snap.windows[0].used_percent, Some(47));
-        assert_eq!(snap.windows[0].reset_short.as_deref(), Some("3h 47m"));
+        assert_eq!(snap.windows[0].used_percent, Some(77));
+        assert_eq!(snap.windows[0].reset_short.as_deref(), Some("2h 27m"));
         assert_eq!(snap.windows[1].label, "Gemini wk");
-        assert_eq!(snap.windows[1].used_percent, Some(39));
+        assert_eq!(snap.windows[1].used_percent, Some(46));
+        assert_eq!(snap.windows[2].label, "Claude/GPT 5h");
         assert_eq!(snap.windows[2].used_percent, Some(0));
+        assert_eq!(snap.windows[2].resets_at_secs, None);
+        assert_eq!(snap.windows[2].reset_short, None);
         assert_eq!(snap.windows[3].label, "Claude/GPT wk");
         assert_eq!(snap.windows[3].used_percent, Some(50));
 
@@ -823,25 +862,28 @@ mod tests {
     }
 
     #[test]
-    fn aggregates_claude_5h_and_7d_local_activity_ignoring_corrupt_lines() {
+    fn aggregates_claude_5h_and_7d_deduplicating_streaming_chunks_and_ignoring_corrupt_lines() {
         let tmp = tempfile::tempdir().unwrap();
         let pdir = tmp.path().join("projects").join("manta");
         std::fs::create_dir_all(&pdir).unwrap();
         let now = parse_rfc3339_utc_secs("2026-12-08T10:00:00Z").unwrap();
         let jsonl = concat!(
             "{broken json\n",
-            r#"{"timestamp":"2026-12-08T08:00:00Z","message":{"usage":{"input_tokens":1000,"output_tokens":500,"cache_read_input_tokens":200}}}"#, "\n",
-            r#"{"timestamp":"2026-12-06T08:00:00Z","message":{"usage":{"input_tokens":5000,"output_tokens":1000}}}"#, "\n",
-            r#"{"timestamp":"2026-11-20T08:00:00Z","message":{"usage":{"input_tokens":99999}}}"#, "\n",
+            // Two streaming chunks for the same requestId — should count once with max direct tokens
+            // and exclude cache_read_input_tokens.
+            r#"{"requestId":"req-1","timestamp":"2026-12-08T08:00:00Z","message":{"usage":{"input_tokens":1000,"output_tokens":100,"cache_read_input_tokens":50000}}}"#, "\n",
+            r#"{"requestId":"req-1","timestamp":"2026-12-08T08:00:02Z","message":{"usage":{"input_tokens":1000,"output_tokens":500,"cache_read_input_tokens":50000}}}"#, "\n",
+            r#"{"requestId":"req-2","timestamp":"2026-12-06T08:00:00Z","message":{"usage":{"input_tokens":5000,"output_tokens":1000,"cache_creation_input_tokens":400}}}"#, "\n",
+            r#"{"requestId":"req-old","timestamp":"2026-11-20T08:00:00Z","message":{"usage":{"input_tokens":99999}}}"#, "\n",
         );
         std::fs::write(pdir.join("sess.jsonl"), jsonl).unwrap();
 
         let snap = collect_claude_usage_from_dir(tmp.path(), "work", now);
         assert_eq!(snap.status, UsageStatus::LocalActivityOnly);
         assert_eq!(snap.windows.len(), 2);
-        assert_eq!(snap.windows[0].local_tokens, Some(1700));
+        assert_eq!(snap.windows[0].local_tokens, Some(1500));
         assert_eq!(snap.windows[0].local_messages, Some(1));
-        assert_eq!(snap.windows[1].local_tokens, Some(7700));
+        assert_eq!(snap.windows[1].local_tokens, Some(7900));
         assert_eq!(snap.windows[1].local_messages, Some(2));
     }
 }

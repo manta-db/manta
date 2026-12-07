@@ -466,7 +466,13 @@ impl AgentRegistry {
         {
             return search.find_binary(&custom.to_string_lossy());
         }
-        search.find_binary(agent.default_binary())
+        if let Some(found) = search.find_binary(agent.default_binary()) {
+            return Some(found);
+        }
+        if matches!(agent, BuiltInAgent::Antigravity) {
+            return search.find_binary("antigravity");
+        }
+        None
     }
 
     /// Builds a launch spec and session bundle for one of the 10 built-in agents.

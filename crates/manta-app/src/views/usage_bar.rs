@@ -647,7 +647,7 @@ fn render_popover_account_switcher(
             .justify_center()
             .flex_none()
             .when(is_active, |d| {
-                d.child(div().w(px(7.)).h(px(7.)).rounded_full().bg(rgb(p.success)))
+                d.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(p.success)))
             });
 
         div()

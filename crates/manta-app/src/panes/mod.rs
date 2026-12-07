@@ -7017,7 +7017,9 @@ impl Shell {
     }
 
     fn start_usage_polling(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.refresh_ai_usage(window, cx);
+        // Run full login-shell PATH detection first so CLI tools installed in ~/.local/bin or
+        // ~/.gemini/antigravity-cli/bin are detected before the initial usage poll fires.
+        self.rescan_ai_agents_in_background(true, window, cx);
         self._tasks.push(cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()

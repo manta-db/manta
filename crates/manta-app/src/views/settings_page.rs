@@ -1596,7 +1596,7 @@ impl SettingsPage {
                 .flex_none()
                 .mt(px(3.))
                 .when(is_active, |d| {
-                    d.child(div().w(px(7.)).h(px(7.)).rounded_full().bg(rgb(p.success)))
+                    d.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(p.success)))
                 });
 
             div()
@@ -1788,9 +1788,14 @@ impl SettingsPage {
         });
 
         let header = if show_heading {
+            let cnt = if accounts.len() == 1 {
+                "1 profile".to_string()
+            } else {
+                format!("{} profiles", accounts.len())
+            };
             Some(Self::section_header(
                 "Accounts & Quota",
-                Some(format!("{} profiles", accounts.len())),
+                Some(cnt),
                 None,
                 can_add.then(|| {
                     primary_button(
@@ -1806,9 +1811,14 @@ impl SettingsPage {
                 p,
             ))
         } else {
+            let cnt = if accounts.len() == 1 {
+                "1 account".to_string()
+            } else {
+                format!("{} accounts", accounts.len())
+            };
             Some(Self::section_header(
                 provider.display_name(),
-                Some(format!("{} accounts", accounts.len())),
+                Some(cnt),
                 isolation_env_label(provider),
                 can_add.then(|| {
                     ghost_button(
