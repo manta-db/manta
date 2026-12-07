@@ -18,6 +18,7 @@ use manta_app::state::now_ms;
 use manta_app::table_prefs::{TablePrefsHandle, default_table_prefs_path};
 use manta_app::ui::assets::{MantaAssets, register_fonts};
 use manta_app::ui::prefs::{UiPrefs, default_ui_prefs_path};
+use manta_app::deep_link::parse_launch_args;
 use manta_app::ui::shortcuts::{bind_keys, rebind_keys};
 use manta_app::ui::theme_runtime::init_theme;
 use manta_bridge::{BridgeConfig, BridgeHandle, BridgeServer};
@@ -232,12 +233,13 @@ fn main() {
                     false
                 }
             };
+            let initial_launch = parse_launch_args(std::env::args().skip(1));
             gpui_kit::open_window(window_options(), cx, |window, cx| {
                 let prefs = init_theme(default_ui_prefs_path(), embedded_fonts, window, cx);
                 if !prefs.shortcut_overrides.is_empty() {
                     rebind_keys(&prefs.shortcut_overrides, cx);
                 }
-                cx.new(|cx| panes::Shell::new(services, prefs, window, cx))
+                cx.new(|cx| panes::Shell::new(services, prefs, initial_launch, window, cx))
             })
             .expect("failed to open the main window");
             cx.activate(true);

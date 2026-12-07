@@ -241,6 +241,8 @@ pub struct Shell {
     cloud_discovery_dialog: Option<(Entity<CloudDiscoveryDialog>, Subscription)>,
     /// Standalone Data Files viewer (CSV/TSV/JSON/JSONL/XLSX without a DB connection).
     pub(crate) data_file_view: Option<(Entity<DataFileView>, Subscription)>,
+    /// Deferred deep-link or CLI file launch target processed once connections load.
+    pending_launch: Option<manta_app::deep_link::LaunchTarget>,
     /// Cached `.sql` files + Git status per linked worktree folder (`"<conn>::<db>"`).
     pub(crate) linked_sql_cache: HashMap<String, Vec<manta_app::workspace_folders::LinkedSqlFile>>,
     /// Where keyboard focus returns when `rewind_dialog` closes.
@@ -352,6 +354,7 @@ impl Shell {
     pub fn new(
         mut services: Services,
         ui_prefs: UiPrefs,
+        initial_launch: Option<manta_app::deep_link::LaunchTarget>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -483,6 +486,7 @@ impl Shell {
             profiles_dialog: None,
             cloud_discovery_dialog: None,
             data_file_view: None,
+            pending_launch: initial_launch,
             linked_sql_cache: HashMap::new(),
             rewind_restore_focus: None,
             row_menu: None,
@@ -535,6 +539,7 @@ impl Shell {
         };
         shell.reload_connections(cx);
         shell.sync_linked_connection_folders_on_startup(cx);
+        shell.open_initial_data_file_if_requested(window, cx);
         shell.start_bridge_wiring(ui_events, window, cx);
         shell
     }
@@ -892,6 +897,7 @@ impl Shell {
             shell.sync_mcp_workspace_connections(cx);
             shell.sync_compare_connections(cx);
             shell.sync_card_connections(cx);
+            shell.apply_pending_launch(cx);
         });
     }
 
@@ -4787,6 +4793,129 @@ impl Shell {
         dlg.update(cx, |d, cx| d.focus_initial(window, cx));
         self.cloud_discovery_dialog = Some((dlg, sub));
         cx.notify();
+    }
+
+    fn open_initial_data_file_if_requested(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(manta_app::deep_link::LaunchTarget::OpenDataFile { path }) =
+            self.pending_launch.as_ref().cloned()
+        else {
+            return;
+        };
+        self.pending_launch = None;
+        cx.spawn_in(window, async move |this, cx| {
+            let opened = cx
+                .background_executor()
+                .spawn(async move { manta_app::data_file::DataFileDoc::open(&path) })
+                .await;
+            let _ = this.update_in(cx, |shell, window, cx| match opened {
+                Ok(doc) => {
+                    let view = cx.new(|cx| DataFileView::new(doc, window, cx));
+                    let sub = cx.subscribe(&view, |this, _, _: &DataFileClosed, cx| {
+                        this.data_file_view = None;
+                        cx.notify();
+                    });
+                    shell.data_file_view = Some((view, sub));
+                    cx.notify();
+                }
+                Err(err) => {
+                    shell.agent_error = Some(format!("Could not open data file: {err}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_pending_launch(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.pending_launch.take() else {
+            return;
+        };
+        let Loadable::Ready(list) = &self.connections else {
+            self.pending_launch = Some(target);
+            return;
+        };
+        match target {
+            manta_app::deep_link::LaunchTarget::OpenConnection {
+                connection,
+                database,
+                table,
+                query,
+            } => {
+                let Some(found) = list
+                    .iter()
+                    .find(|c| c.id == connection || c.name.eq_ignore_ascii_case(&connection))
+                    .cloned()
+                else {
+                    self.agent_error = Some(format!("Deep link connection '{connection}' not found"));
+                    return;
+                };
+                let db = database
+                    .or_else(|| found.default_database.clone())
+                    .unwrap_or_else(|| "main".into());
+                let wk = WorktreeKey::new(found.id.clone(), db);
+                self.select_connection(found.id.clone(), cx);
+                self.apply_select_worktree(wk.clone(), cx);
+                if let Some(tbl) = table {
+                    self.open_object(&wk, tbl, cx);
+                }
+                if let Some(sql) = query {
+                    self.open_query_with(&wk, sql, None, None, cx);
+                }
+            }
+            manta_app::deep_link::LaunchTarget::OpenDatabaseFile { engine, path } => {
+                if let Some(existing) = list
+                    .iter()
+                    .find(|c| c.engine == engine && c.file_path.as_deref() == Some(path.as_path()))
+                    .cloned()
+                {
+                    self.select_connection(existing.id, cx);
+                    return;
+                }
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Local DB")
+                    .to_string();
+                let mut cfg = ConnectionConfig::new(name, engine, manta_core::connection::EnvTag::Local);
+                cfg.file_path = Some(path);
+                let store = self.services.store.clone();
+                let job = self.services.runtime.spawn_blocking(move || {
+                    store
+                        .save(cfg, manta_core::connection::ResolvedSecrets::default())
+                        .map_err(LoadError::from)
+                });
+                Self::on_done(cx, job, |shell, res, cx| {
+                    if let Ok(saved) = res {
+                        shell.pending_launch = Some(
+                            manta_app::deep_link::LaunchTarget::OpenConnection {
+                                connection: saved.id,
+                                database: None,
+                                table: None,
+                                query: None,
+                            },
+                        );
+                        shell.reload_connections(cx);
+                    }
+                });
+            }
+            manta_app::deep_link::LaunchTarget::OpenSqlFile { path } => {
+                if let Some(first) = list.first().cloned() {
+                    let db = first
+                        .default_database
+                        .clone()
+                        .unwrap_or_else(|| "main".into());
+                    let wk = WorktreeKey::new(first.id.clone(), db);
+                    self.select_connection(first.id, cx);
+                    self.apply_select_worktree(wk.clone(), cx);
+                    self.open_linked_sql_file(&wk, path, cx);
+                }
+            }
+            manta_app::deep_link::LaunchTarget::OpenDataFile { .. } => {}
+        }
     }
 
     pub(crate) fn open_transfer_dialog(
