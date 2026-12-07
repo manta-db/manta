@@ -42,9 +42,9 @@ use manta_app::fk_nav::{FkTarget, PeekSet, PeekState, fk_target, origin_key};
 use manta_app::form::engine_label;
 use manta_app::history::{NewRun, Outcome, Source, TabStart, explain_source};
 use manta_app::query::{
-    QueryBottomState, QueryRun, RunTarget, SQL_FILE_MAX_BYTES, ScriptRun, editor_share_at,
-    exportable, read_sql_file, resolve_run_target, run_query_with_limit, run_script_with_limit,
-    run_target_text,
+    QueryBottomState, QueryRun, RunTarget, SQL_FILE_MAX_BYTES, ScriptResultEntry, ScriptRun,
+    editor_share_at, exportable, read_sql_file, resolve_run_target, run_query_with_limit,
+    run_script_with_limit, run_target_text,
 };
 pub use manta_app::query::QueryBottomTab;
 use manta_app::query_params::{bind_params, param_names};
@@ -260,6 +260,10 @@ pub struct QueryView {
     error: Option<(QueryBottomTab, String)>,
     /// Active bottom sub-tab (`Results | Explain | History`), cached `QueryResult`, and maximize state.
     bottom: QueryBottomState,
+    /// Per-statement results when a multi-statement script (`>= 2` statements) was run.
+    script_outcomes: Vec<ScriptResultEntry>,
+    /// Active tab inside `Results` when `script_outcomes.len() >= 2`.
+    active_result_tab: ScriptResultTab,
     /// True when `bottom.result` came from a typed `EXPLAIN …` run (not exportable as tabular rows).
     result_is_explain: bool,
     /// The bound SQL of the read result in `bottom.result` (what Export → All rows runs again).
@@ -418,6 +422,8 @@ impl QueryView {
             copied_seq: 0,
             error: None,
             bottom,
+            script_outcomes: Vec::new(),
+            active_result_tab: ScriptResultTab::Summary,
             result_is_explain: false,
             shown_sql: None,
             plan: None,
@@ -961,25 +967,67 @@ impl QueryView {
                 self.status = Some(run.summary());
                 self.status_is_error = false;
                 self.last_error_is_query = false;
-                if let Some(last) = run.last_result {
-                    let generation = self.generation;
-                    self.load_origin_schemas(&last.columns, generation, cx);
-                    self.shown_sql = run.export_sql;
-                    self.sync_chart(&last, cx);
-                    on_new_result(self, &last, cx);
-                    self.bottom.finish_query(Some(last), false);
+                if run.outcomes.len() >= 2 {
+                    let default_tab = default_script_result_tab(&run.outcomes);
+                    self.script_outcomes = run.outcomes;
+                    self.select_script_result_tab(default_tab, cx);
                 } else {
-                    self.chart = None;
-                    self.map_panel = None;
-                    self.bottom.finish_query(None, false);
-                    on_cleared_result(self, cx);
+                    self.script_outcomes.clear();
+                    self.active_result_tab = ScriptResultTab::Summary;
+                    if let Some(last) = run.last_result {
+                        let generation = self.generation;
+                        self.load_origin_schemas(&last.columns, generation, cx);
+                        self.shown_sql = run.export_sql;
+                        self.sync_chart(&last, cx);
+                        on_new_result(self, &last, cx);
+                        self.bottom.finish_query(Some(last), false);
+                    } else {
+                        self.chart = None;
+                        self.map_panel = None;
+                        self.bottom.finish_query(None, false);
+                        on_cleared_result(self, cx);
+                    }
                 }
             }
             Err(err) => {
+                self.script_outcomes.clear();
+                self.active_result_tab = ScriptResultTab::Summary;
                 self.error = Some((QueryBottomTab::Results, err));
                 self.last_error_is_query = true;
                 self.chart = None;
                 self.map_panel = None;
+                self.bottom.finish_query(None, false);
+                on_cleared_result(self, cx);
+            }
+        }
+    }
+
+    fn select_script_result_tab(&mut self, tab: ScriptResultTab, cx: &mut Context<Self>) {
+        self.active_result_tab = tab;
+        match tab {
+            ScriptResultTab::ResultSet(idx) => {
+                if let Some(entry) = self.script_outcomes.get(idx).cloned()
+                    && let Some(qr) = entry.outcome.result
+                {
+                    let generation = self.generation;
+                    self.load_origin_schemas(&qr.columns, generation, cx);
+                    self.shown_sql = entry.export_sql;
+                    self.sync_chart(&qr, cx);
+                    on_new_result(self, &qr, cx);
+                    self.bottom.finish_query(Some(qr), false);
+                    return;
+                }
+                self.active_result_tab = ScriptResultTab::Summary;
+                self.chart = None;
+                self.map_panel = None;
+                self.shown_sql = None;
+                self.bottom.finish_query(None, false);
+                on_cleared_result(self, cx);
+            }
+            ScriptResultTab::Summary => {
+                self.chart = None;
+                self.map_panel = None;
+                self.shown_sql = None;
                 self.bottom.finish_query(None, false);
                 on_cleared_result(self, cx);
             }
@@ -1269,6 +1317,8 @@ impl QueryView {
             Err(err) => (Outcome::Error(err.clone()), None),
         };
         self.record(outcome, duration_ms, cx);
+        self.script_outcomes.clear();
+        self.active_result_tab = ScriptResultTab::Summary;
         match result {
             Ok(run) => {
                 self.status = Some(run.summary());
@@ -2053,7 +2103,9 @@ impl QueryView {
     }
 
     fn shows_results_footer(&self) -> bool {
-        shows_results_footer(self.bottom.active_tab, self.bottom.result.is_some())
+        let on_summary =
+            self.script_outcomes.len() >= 2 && self.active_result_tab == ScriptResultTab::Summary;
+        !on_summary && shows_results_footer(self.bottom.active_tab, self.bottom.result.is_some())
     }
 
     fn render_bottom_sub_strip(&self, cx: &mut Context<Self>) -> Div {
@@ -2206,16 +2258,221 @@ impl QueryView {
             )
     }
 
+    fn render_script_result_strip(
+        &self,
+        p: &manta_app::ui::tokens::Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active = self.active_result_tab;
+        let pills = self
+            .script_outcomes
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.outcome.result.is_some())
+            .map(|(idx, entry)| {
+                let is_active = active == ScriptResultTab::ResultSet(idx);
+                let label = script_result_pill_label(entry);
+                div()
+                    .id(("query-script-res-tab", idx))
+                    .flex_none()
+                    .px_2()
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .when(is_active, |d| {
+                        d.bg(rgb(p.accent))
+                            .text_color(rgb(p.on_accent))
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!is_active, |d| {
+                        d.border_1()
+                            .border_color(rgb(p.border))
+                            .text_color(rgb(p.text))
+                            .hover(|s| s.bg(rgb(p.hover)))
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.select_script_result_tab(ScriptResultTab::ResultSet(idx), cx);
+                        cx.notify();
+                    }))
+                    .child(label)
+            });
+
+        let summary_active = active == ScriptResultTab::Summary;
+        let summary_label = format!("Summary ({} stmts)", self.script_outcomes.len());
+        let summary_pill = div()
+            .id("query-script-res-summary")
+            .flex_none()
+            .px_2()
+            .py(px(2.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .text_size(px(11.))
+            .when(summary_active, |d| {
+                d.bg(rgb(p.accent))
+                    .text_color(rgb(p.on_accent))
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(!summary_active, |d| {
+                d.border_1()
+                    .border_color(rgb(p.border))
+                    .text_color(rgb(p.muted))
+                    .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.text)))
+            })
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.select_script_result_tab(ScriptResultTab::Summary, cx);
+                cx.notify();
+            }))
+            .child(summary_label);
+
+        div()
+            .id("query-script-res-strip")
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .h(px(28.))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .overflow_x_scroll()
+            .bg(rgb(p.sidebar))
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .children(pills)
+            .child(summary_pill)
+            .into_any_element()
+    }
+
+    fn render_script_summary(
+        &self,
+        p: &manta_app::ui::tokens::Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mono = mono_font(cx);
+        div()
+            .id("query-script-summary-body")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(rgb(p.border))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(p.muted))
+                    .child(div().w(px(36.)).child("#"))
+                    .child(div().flex_1().min_w_0().child("Statement"))
+                    .child(div().w(px(130.)).child("Outcome"))
+                    .child(div().w(px(72.)).text_right().child("Time")),
+            )
+            .children(self.script_outcomes.iter().enumerate().map(|(idx, entry)| {
+                let has_rows = entry.outcome.result.is_some();
+                let outcome_text = if let Some(r) = &entry.outcome.result {
+                    let word = if r.rows.len() == 1 { "row" } else { "rows" };
+                    format!("{} {word}", r.rows.len())
+                } else {
+                    let n = entry.outcome.rows_affected;
+                    let word = if n == 1 { "row" } else { "rows" };
+                    format!("{n} {word} affected")
+                };
+                let row_bg = if idx % 2 == 1 { p.zebra } else { p.bg };
+                div()
+                    .id(("query-script-summary-row", idx))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.))
+                    .bg(rgb(row_bg))
+                    .when(has_rows, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(rgb(p.hover)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.select_script_result_tab(ScriptResultTab::ResultSet(idx), cx);
+                                cx.notify();
+                            }))
+                    })
+                    .text_xs()
+                    .child(
+                        div()
+                            .w(px(36.))
+                            .text_color(rgb(p.muted))
+                            .child(format!("#{}", entry.outcome.index)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_color(rgb(p.text))
+                            .child(entry.outcome.sql_preview.clone()),
+                    )
+                    .child(
+                        div()
+                            .w(px(130.))
+                            .text_color(rgb(if has_rows { p.accent } else { p.muted }))
+                            .child(outcome_text),
+                    )
+                    .child(
+                        div()
+                            .w(px(72.))
+                            .text_right()
+                            .text_color(rgb(p.muted))
+                            .child(format!("{} ms", entry.outcome.execution_time_ms)),
+                    )
+            }))
+            .into_any_element()
+    }
+
     fn render_bottom_body(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         match self.bottom.active_tab {
-            QueryBottomTab::Results => match &self.bottom.result {
-                Some(result) if result.columns.is_empty() => {
-                    empty_state(p, "No columns").into_any_element()
+            QueryBottomTab::Results => {
+                if self.script_outcomes.len() >= 2 {
+                    let inner: AnyElement = match self.active_result_tab {
+                        ScriptResultTab::Summary => self.render_script_summary(p, cx),
+                        ScriptResultTab::ResultSet(_) => match &self.bottom.result {
+                            Some(result) if result.columns.is_empty() => {
+                                empty_state(p, "No columns").into_any_element()
+                            }
+                            Some(_) => render_grid_frame(self, "query", window, cx),
+                            None => self.render_script_summary(p, cx),
+                        },
+                    };
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(self.render_script_result_strip(p, cx))
+                        .child(inner)
+                        .into_any_element()
+                } else {
+                    match &self.bottom.result {
+                        Some(result) if result.columns.is_empty() => {
+                            empty_state(p, "No columns").into_any_element()
+                        }
+                        Some(_) => render_grid_frame(self, "query", window, cx),
+                        None => div().into_any_element(),
+                    }
                 }
-                Some(_) => render_grid_frame(self, "query", window, cx),
-                None => div().into_any_element(),
-            },
+            }
             QueryBottomTab::Charts => match &self.chart {
                 Some((panel, _)) if !self.result_is_explain => panel.clone().into_any_element(),
                 _ => empty_state(p, "Run a query to visualize results as charts").into_any_element(),
@@ -2679,6 +2936,40 @@ pub fn file_label(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ScriptResultTab {
+    ResultSet(usize),
+    #[default]
+    Summary,
+}
+
+fn default_script_result_tab(outcomes: &[ScriptResultEntry]) -> ScriptResultTab {
+    outcomes
+        .iter()
+        .position(|e| e.outcome.result.is_some())
+        .map(ScriptResultTab::ResultSet)
+        .unwrap_or(ScriptResultTab::Summary)
+}
+
+fn script_result_pill_label(entry: &ScriptResultEntry) -> String {
+    let preview: String = if entry.outcome.sql_preview.chars().count() > 24 {
+        let head: String = entry.outcome.sql_preview.chars().take(23).collect();
+        format!("{head}…")
+    } else {
+        entry.outcome.sql_preview.clone()
+    };
+    let rows = entry
+        .outcome
+        .result
+        .as_ref()
+        .map_or(0, |r| r.rows.len());
+    let row_word = if rows == 1 { "row" } else { "rows" };
+    format!(
+        "#{} {} ({rows} {row_word} · {} ms)",
+        entry.outcome.index, preview, entry.outcome.execution_time_ms
+    )
+}
+
 fn shows_results_footer(active_tab: QueryBottomTab, has_result: bool) -> bool {
     active_tab == QueryBottomTab::Results && has_result
 }
@@ -2750,5 +3041,49 @@ mod tests {
             bottom_sub_strip_status(false, false, Some("2 rows affected · 3 ms")),
             Some("2 rows affected · 3 ms".to_string())
         );
+    }
+
+    #[test]
+    fn script_result_tab_defaults_to_first_result_set_or_summary() {
+        use manta_app::query::ScriptResultEntry;
+        use manta_core::driver::{QueryResult, ScriptStatementOutcome};
+
+        use super::{ScriptResultTab, default_script_result_tab, script_result_pill_label};
+
+        let write_entry = ScriptResultEntry {
+            outcome: ScriptStatementOutcome {
+                index: 1,
+                sql_preview: "UPDATE users SET active = 1".into(),
+                rows_affected: 3,
+                execution_time_ms: 2,
+                result: None,
+            },
+            export_sql: None,
+        };
+        assert_eq!(
+            default_script_result_tab(std::slice::from_ref(&write_entry)),
+            ScriptResultTab::Summary
+        );
+
+        let read_entry = ScriptResultEntry {
+            outcome: ScriptStatementOutcome {
+                index: 2,
+                sql_preview: "SELECT id, name FROM users ORDER BY id".into(),
+                rows_affected: 0,
+                execution_time_ms: 5,
+                result: Some(QueryResult {
+                    rows: vec![vec![], vec![]],
+                    ..Default::default()
+                }),
+            },
+            export_sql: Some("SELECT id, name FROM users ORDER BY id".into()),
+        };
+        assert_eq!(
+            default_script_result_tab(&[write_entry, read_entry.clone()]),
+            ScriptResultTab::ResultSet(1)
+        );
+        let label = script_result_pill_label(&read_entry);
+        assert!(label.starts_with("#2 SELECT id, name FROM us"), "{label}");
+        assert!(label.contains("(2 rows · 5 ms)"), "{label}");
     }
 }
