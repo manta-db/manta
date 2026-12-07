@@ -1040,7 +1040,7 @@ fn format_updated_ago(fetched_at_secs: Option<i64>) -> String {
         return "Not checked".to_string();
     };
     let delta = now_unix_secs().saturating_sub(ts);
-    if delta < 45 {
+    if delta < 60 {
         "Updated just now".to_string()
     } else if delta < 3600 {
         format!("Updated {}m ago", delta / 60)

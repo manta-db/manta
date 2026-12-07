@@ -149,17 +149,13 @@ pub fn format_snapshot_compact(snap: &AccountUsageSnapshot, mode: UsageDisplayMo
     }
 }
 
-/// Picks the headline metric badge shown on a Settings agent row (e.g. `"60%"` or `"42k"`).
+/// Picks the headline metric badge shown on a Settings agent row or Accounts row (e.g. `"60%"`).
+/// Always prefers the weekly window first so badge and progress bar stay aligned.
 pub fn headline_metric_badge(snap: &AccountUsageSnapshot, mode: UsageDisplayMode) -> Option<String> {
     if !matches!(snap.status, UsageStatus::Ready | UsageStatus::LocalActivityOnly) {
         return None;
     }
-    // Prefer a weekly percentage window if present, else highest percentage, else first local token window.
-    if let Some(wk) = snap
-        .windows
-        .iter()
-        .find(|w| w.used_percent.is_some() && w.id.contains("week"))
-    {
+    if let Some(wk) = snap.windows.iter().find(|w| w.id.contains("week")) {
         return Some(format_window_value(wk, mode));
     }
     if let Some(max_pct) = snap
@@ -172,8 +168,7 @@ pub fn headline_metric_badge(snap: &AccountUsageSnapshot, mode: UsageDisplayMode
     }
     snap.windows
         .first()
-        .and_then(|w| w.local_tokens)
-        .map(format_compact_tokens)
+        .map(|w| format_window_value(w, mode))
 }
 
 /// Picks the nearest future reset text across windows (e.g. `"Resets in 2h 27m"`).
