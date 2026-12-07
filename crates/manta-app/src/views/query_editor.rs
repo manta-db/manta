@@ -43,7 +43,8 @@ use manta_app::form::engine_label;
 use manta_app::history::{NewRun, Outcome, Source, TabStart, explain_source};
 use manta_app::query::{
     QueryBottomState, QueryRun, RunTarget, SQL_FILE_MAX_BYTES, ScriptRun, editor_share_at,
-    exportable, read_sql_file, resolve_run_target, run_query, run_script, run_target_text,
+    exportable, read_sql_file, resolve_run_target, run_query_with_limit, run_script_with_limit,
+    run_target_text,
 };
 pub use manta_app::query::QueryBottomTab;
 use manta_app::query_params::{bind_params, param_names};
@@ -78,6 +79,7 @@ use crate::library::Library;
 use crate::run_history::RunHistory;
 use crate::views::cell_inspector::CellInspector;
 use crate::views::chart_panel::{ChartPanel, ChartStatusMessage};
+use crate::views::map_panel::MapPanel;
 use crate::views::data_grid::{self, COPIED_FEEDBACK_DELAY};
 use crate::views::er_diagram::helpers::atomic_write_bytes;
 use crate::views::HoistedModalChanged;
@@ -257,6 +259,8 @@ pub struct QueryView {
     plan: Option<(Entity<PlanPanel>, Subscription)>,
     /// Result Charts panel over `bottom.result`, with its export status subscription.
     chart: Option<(Entity<ChartPanel>, Subscription)>,
+    /// Spatial Map View panel over `bottom.result`.
+    map_panel: Option<Entity<MapPanel>>,
     /// Preserved baseline history and active PlanTab across runs in this Query tab.
     plan_history: PlanHistory,
     plan_tab: PlanTab,
@@ -406,6 +410,7 @@ impl QueryView {
             shown_sql: None,
             plan: None,
             chart: None,
+            map_panel: None,
             plan_history: PlanHistory::default(),
             plan_tab: PlanTab::Diagram,
             grid,
@@ -824,10 +829,11 @@ impl QueryView {
                 let manager = self.manager.clone();
                 let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
                 let (engine, access) = (self.engine, self.access);
+                let row_limit = current_ui_prefs(cx).query_row_limit.as_usize();
                 let shown_sql = sql.clone();
                 let job = self.runtime.spawn(async move {
                     let driver = manager.driver(&conn).await?;
-                    run_query(&*driver, engine, access, &db, &sql).await
+                    run_query_with_limit(&*driver, engine, access, &db, &sql, row_limit).await
                 });
                 self.running = Some(job.abort_handle());
                 cx.spawn(async move |this, cx| {
@@ -899,9 +905,10 @@ impl QueryView {
         let manager = self.manager.clone();
         let (conn, db) = (self.key.connection_id.clone(), self.key.database.clone());
         let (engine, access) = (self.engine, self.access);
+        let row_limit = current_ui_prefs(cx).query_row_limit.as_usize();
         let job = self.runtime.spawn(async move {
             let driver = manager.driver(&conn).await?;
-            run_script(&*driver, engine, access, &db, &bound_stmts).await
+            run_script_with_limit(&*driver, engine, access, &db, &bound_stmts, row_limit).await
         });
         self.running = Some(job.abort_handle());
         cx.spawn(async move |this, cx| {
@@ -1140,6 +1147,11 @@ impl QueryView {
             });
             self.chart = Some((panel, sub));
         }
+        if let Some(map) = &self.map_panel {
+            map.update(cx, |m, cx| m.set_result(result, cx));
+        } else {
+            self.map_panel = Some(cx.new(|_| MapPanel::new(result)));
+        }
     }
 
     /// Snapshots the active `PlanPanel`'s baseline/pin state and sub-tab before clearing it.
@@ -1227,6 +1239,7 @@ impl QueryView {
                     self.bottom.finish_query(Some(run.result), has_plan);
                 } else {
                     self.chart = None;
+                    self.map_panel = None;
                     self.bottom.finish_query(None, false);
                     on_cleared_result(self, cx);
                 }
@@ -1999,6 +2012,20 @@ impl QueryView {
             )
             .child(
                 section_tab_item(
+                    "query-tab-map",
+                    "Map",
+                    None,
+                    self.map_panel.is_some() && !self.result_is_explain,
+                    active == QueryBottomTab::Map,
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.select_bottom_tab(QueryBottomTab::Map, false, window, cx);
+                })),
+            )
+            .child(
+                section_tab_item(
                     "query-tab-explain",
                     "Explain",
                     None,
@@ -2068,6 +2095,14 @@ impl QueryView {
             QueryBottomTab::Charts => match &self.chart {
                 Some((panel, _)) if !self.result_is_explain => panel.clone().into_any_element(),
                 _ => empty_state(p, "Run a query to visualize results as charts").into_any_element(),
+            },
+            QueryBottomTab::Map => match &self.map_panel {
+                Some(panel) if !self.result_is_explain => panel.clone().into_any_element(),
+                _ => empty_state(
+                    p,
+                    "Run a query with WKT, GeoJSON, or lat/lng columns to visualize on the map",
+                )
+                .into_any_element(),
             },
             QueryBottomTab::Explain => match &self.plan {
                 Some((panel, _)) => panel.clone().into_any_element(),

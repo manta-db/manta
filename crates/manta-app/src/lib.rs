@@ -16,6 +16,7 @@ pub mod explorer;
 pub mod export;
 pub mod fk_nav;
 pub mod form;
+pub mod geo_map;
 pub mod grid;
 pub mod grid_copy;
 pub mod grid_filter;

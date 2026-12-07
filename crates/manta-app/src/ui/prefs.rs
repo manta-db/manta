@@ -47,6 +47,46 @@ impl PageSize {
     }
 }
 
+/// Configurable row limit for SQL Query tab results (up to 500k rows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum QueryRowLimit {
+    #[default]
+    L1K = 1_000,
+    L10K = 10_000,
+    L50K = 50_000,
+    L100K = 100_000,
+    L500K = 500_000,
+}
+
+impl QueryRowLimit {
+    pub const ALL: [Self; 5] = [Self::L1K, Self::L10K, Self::L50K, Self::L100K, Self::L500K];
+
+    pub const fn as_usize(self) -> usize {
+        self as usize
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::L1K => "1K",
+            Self::L10K => "10K",
+            Self::L50K => "50K",
+            Self::L100K => "100K",
+            Self::L500K => "500K",
+        }
+    }
+
+    pub const fn from_u64(n: u64) -> Option<Self> {
+        match n {
+            1_000 => Some(Self::L1K),
+            10_000 => Some(Self::L10K),
+            50_000 => Some(Self::L50K),
+            100_000 => Some(Self::L100K),
+            500_000 => Some(Self::L500K),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum HistoryRetentionDays {
     D30 = 30,
@@ -93,6 +133,8 @@ pub struct UiPrefs {
     pub grid_density: GridDensity,
     /// Default page size for paginated table/query views.
     pub default_page_size: PageSize,
+    /// Maximum rows fetched per Query tab execution (1K..500K).
+    pub query_row_limit: QueryRowLimit,
     /// Editor share of the vertical split in Query tabs, clamped to `EDITOR_SHARE_MIN..=EDITOR_SHARE_MAX`.
     pub editor_share: f32,
     /// A Query tab opens with its History drawer shown.
@@ -143,6 +185,7 @@ impl Default for UiPrefs {
             right_dock_open: false,
             grid_density: GridDensity::default(),
             default_page_size: PageSize::default(),
+            query_row_limit: QueryRowLimit::default(),
             editor_share: DEFAULT_EDITOR_SHARE,
             history_open: false,
             history_share: DEFAULT_SHARE,
@@ -243,6 +286,13 @@ impl UiPrefs {
                 .or_else(|| serde_json::from_value(v.clone()).ok())
         }) {
             prefs.default_page_size = page_size;
+        }
+        if let Some(limit) = value.get("query_row_limit").and_then(|v| {
+            v.as_u64()
+                .and_then(QueryRowLimit::from_u64)
+                .or_else(|| serde_json::from_value(v.clone()).ok())
+        }) {
+            prefs.query_row_limit = limit;
         }
         if let Some(share) = value
             .get("editor_share")

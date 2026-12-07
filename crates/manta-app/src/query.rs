@@ -165,6 +165,19 @@ pub async fn run_query(
     database: &str,
     sql: &str,
 ) -> Result<QueryRun> {
+    run_query_with_limit(driver, engine, access, database, sql, QUERY_ROW_LIMIT).await
+}
+
+/// Like [`run_query`] with a caller-configured result row limit (up to 500k).
+pub async fn run_query_with_limit(
+    driver: &dyn DriverAdapter,
+    engine: EngineKind,
+    access: AccessMode,
+    database: &str,
+    sql: &str,
+    row_limit: usize,
+) -> Result<QueryRun> {
+    let cap = row_limit.clamp(1, 500_000);
     if engine == EngineKind::Redis || engine == EngineKind::MongoDb {
         let is_read = if engine == EngineKind::Redis {
             is_redis_read_query(sql)
@@ -175,7 +188,7 @@ pub async fn run_query(
             return Ok(QueryRun {
                 write: false,
                 result: driver
-                    .execute_read(database, sql, Some(QUERY_ROW_LIMIT))
+                    .execute_read(database, sql, Some(cap))
                     .await?,
             });
         }
@@ -194,7 +207,7 @@ pub async fn run_query(
         Ok(_) => Ok(QueryRun {
             write: false,
             result: driver
-                .execute_read(database, sql, Some(QUERY_ROW_LIMIT))
+                .execute_read(database, sql, Some(cap))
                 .await?,
         }),
         Err(err @ MantaError::SessionSwitchBlocked(_)) => Err(err),
@@ -460,6 +473,19 @@ pub async fn run_script(
     database: &str,
     statements: &[String],
 ) -> Result<ScriptRun> {
+    run_script_with_limit(driver, engine, access, database, statements, QUERY_ROW_LIMIT).await
+}
+
+/// Like [`run_script`] with a caller-configured result row limit (up to 500k).
+pub async fn run_script_with_limit(
+    driver: &dyn DriverAdapter,
+    engine: EngineKind,
+    access: AccessMode,
+    database: &str,
+    statements: &[String],
+    row_limit: usize,
+) -> Result<ScriptRun> {
+    let cap = row_limit.clamp(1, 500_000);
     let non_empty: Vec<String> = statements
         .iter()
         .map(|s| s.trim().to_string())
@@ -513,7 +539,7 @@ pub async fn run_script(
         let mut last_sql = None;
         for (idx, stmt) in non_empty.iter().enumerate() {
             let res = driver
-                .execute_read(database, stmt, Some(QUERY_ROW_LIMIT))
+                .execute_read(database, stmt, Some(cap))
                 .await
                 .map_err(|e| match e {
                     MantaError::Cancelled => MantaError::Cancelled,
@@ -541,7 +567,7 @@ pub async fn run_script(
         let mut total_affected = 0u64;
         let mut last_result = None;
         for (idx, stmt) in non_empty.iter().enumerate() {
-            let run = run_query(driver, engine, access, database, stmt)
+            let run = run_query_with_limit(driver, engine, access, database, stmt, cap)
                 .await
                 .map_err(|e| match e {
                     MantaError::Cancelled => MantaError::Cancelled,
@@ -566,7 +592,7 @@ pub async fn run_script(
     let wrap_tx = !script_has_explicit_tx(engine, &non_empty)
         && !script_has_non_tx_statement(engine, &non_empty);
     let res = driver
-        .execute_script(database, &non_empty, wrap_tx, Some(QUERY_ROW_LIMIT))
+        .execute_script(database, &non_empty, wrap_tx, Some(cap))
         .await?;
     Ok(ScriptRun {
         statements_executed: res.statements_executed,
@@ -614,6 +640,7 @@ pub enum QueryBottomTab {
     #[default]
     Results,
     Charts,
+    Map,
     Explain,
     History,
 }

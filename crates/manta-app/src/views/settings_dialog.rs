@@ -12,7 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec, segmented_switch};
 use manta_app::ui::components::{danger_button, ghost_button, section_label};
-use manta_app::ui::prefs::{HistoryRetentionDays, PageSize, ThemePref, UiPrefs};
+use manta_app::ui::prefs::{HistoryRetentionDays, PageSize, QueryRowLimit, ThemePref, UiPrefs};
 use manta_app::ui::theme_runtime::{mono_font, palette};
 use manta_app::ui::tokens::{GridDensity, Palette};
 
@@ -37,6 +37,7 @@ pub enum SettingsEvent {
     SetTheme(ThemePref),
     SetGridDensity(GridDensity),
     SetDefaultPageSize(PageSize),
+    SetQueryRowLimit(QueryRowLimit),
     SetExplorerPinConnections(bool),
     SetHistoryPaused(bool),
     SetHistoryRetentionDays(HistoryRetentionDays),
@@ -51,6 +52,7 @@ pub struct SettingsDialog {
     theme: ThemePref,
     grid_density: GridDensity,
     default_page_size: PageSize,
+    query_row_limit: QueryRowLimit,
     explorer_pin_connections: bool,
     history_paused: bool,
     history_retention_days: HistoryRetentionDays,
@@ -67,6 +69,7 @@ impl SettingsDialog {
             theme: prefs.theme,
             grid_density: prefs.grid_density,
             default_page_size: prefs.default_page_size,
+            query_row_limit: prefs.query_row_limit,
             explorer_pin_connections: prefs.explorer_pin_connections,
             history_paused: prefs.history_paused,
             history_retention_days: prefs.history_retention_days,
@@ -252,6 +255,23 @@ impl SettingsDialog {
             }),
         );
 
+        let query_limit_switch = segmented_switch(
+            p,
+            QueryRowLimit::ALL.into_iter().map(|limit| {
+                let id = SharedString::from(format!("settings-query-limit-{}", limit.as_usize()));
+                Button::new(id)
+                    .label(limit.label())
+                    .ghost()
+                    .xsmall()
+                    .selected(self.query_row_limit == limit)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.query_row_limit = limit;
+                        cx.emit(SettingsEvent::SetQueryRowLimit(limit));
+                        cx.notify();
+                    }))
+            }),
+        );
+
         let pin_switch = Switch::new("settings-pin-connections")
             .small()
             .checked(self.explorer_pin_connections)
@@ -284,6 +304,12 @@ impl SettingsDialog {
                 "Default Page Size",
                 "Rows fetched per page when opening a table",
                 page_size_switch,
+                p,
+            ))
+            .child(Self::setting_row(
+                "Query Result Row Limit",
+                "Maximum rows fetched per SQL query run (up to 500K)",
+                query_limit_switch,
                 p,
             ))
             .child(Self::setting_row(

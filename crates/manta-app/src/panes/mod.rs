@@ -6224,6 +6224,14 @@ impl Shell {
                     cx.notify();
                 }
             }
+            SettingsEvent::SetQueryRowLimit(limit) => {
+                if self.ui_prefs.query_row_limit != *limit {
+                    self.ui_prefs.query_row_limit = *limit;
+                    let l = *limit;
+                    save_ui_prefs(cx, move |prefs| prefs.query_row_limit = l);
+                    cx.notify();
+                }
+            }
             SettingsEvent::SetExplorerPinConnections(pinned) => {
                 if self.ui_prefs.explorer_pin_connections != *pinned {
                     self.ui_prefs.explorer_pin_connections = *pinned;
