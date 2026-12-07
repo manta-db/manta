@@ -126,6 +126,10 @@ pub struct UiPrefs {
     pub linked_sql_folders: BTreeMap<String, PathBuf>,
     /// Virtual sidebar table folders: `"<connection_id>::<database>"` -> `folder_name` -> `[object_ref]`.
     pub table_folders: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    /// Enables Vim modal editing (Normal / Insert / Visual) in the SQL Query Editor.
+    pub vim_mode: bool,
+    /// Custom keyboard shortcut overrides keyed by shortcut id -> GPUI keystroke string (e.g. `"ctrl-shift-k"`).
+    pub shortcut_overrides: BTreeMap<String, String>,
 }
 
 impl Default for UiPrefs {
@@ -152,6 +156,8 @@ impl Default for UiPrefs {
             import_mappings: BTreeMap::new(),
             linked_sql_folders: BTreeMap::new(),
             table_folders: BTreeMap::new(),
+            vim_mode: false,
+            shortcut_overrides: BTreeMap::new(),
         }
     }
 }
@@ -370,6 +376,18 @@ impl UiPrefs {
                 }
                 if !folder_map.is_empty() {
                     prefs.table_folders.insert(wt_key.clone(), folder_map);
+                }
+            }
+        }
+        if let Some(b) = value.get("vim_mode").and_then(|v| v.as_bool()) {
+            prefs.vim_mode = b;
+        }
+        if let Some(obj) = value.get("shortcut_overrides").and_then(|v| v.as_object()) {
+            for (k, v) in obj {
+                if let Some(binding) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    prefs
+                        .shortcut_overrides
+                        .insert(k.clone(), binding.to_string());
                 }
             }
         }

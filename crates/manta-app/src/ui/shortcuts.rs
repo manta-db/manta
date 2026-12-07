@@ -9,7 +9,13 @@
 //! [`allowed_in_terminal`] are bound in plain [`WORKSPACE`]. Ctrl+Shift+C/V are not bound at
 //! all, so they stay the terminal's copy and paste.
 
-use gpui_kit::{App, InteractiveElement, KeyBinding, Keystroke};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use gpui_kit::{
+    Action, App, InteractiveElement, KeyBinding, KeyBindingContextPredicate, Keystroke,
+    OperatingSystem,
+};
 
 gpui_kit::actions!(
     manta,
@@ -307,6 +313,21 @@ pub fn allowed_in_terminal(ks: &Keystroke) -> bool {
             .any(|k| ks.key.eq_ignore_ascii_case(k))
 }
 
+fn host_os() -> OperatingSystem {
+    if cfg!(target_os = "macos") {
+        OperatingSystem::Mac
+    } else if cfg!(target_os = "windows") {
+        OperatingSystem::Windows
+    } else {
+        OperatingSystem::Linux
+    }
+}
+
+/// Parses a dynamic keystroke string (`"ctrl-shift-k"`) for the current host OS.
+pub fn parse_dynamic_keystroke(keys: &str) -> Result<Keystroke, gpui_kit::InvalidKeystrokeError> {
+    Keystroke::parse_with_os(keys, host_os())
+}
+
 /// An app chord, in the context its terminal gating calls for.
 fn app_binding<A: gpui_kit::Action>(keys: &'static str, action: A) -> KeyBinding {
     let keystroke = Keystroke::parse(keys).expect("valid shortcut");
@@ -319,7 +340,20 @@ fn app_binding<A: gpui_kit::Action>(keys: &'static str, action: A) -> KeyBinding
     KeyBinding::new(keys, action, Some(&context))
 }
 
-/// Every app binding: the shortcuts, then list navigation inside the palette and "+" menu.
+/// Returns the effective keystroke string for `id`, falling back to `default` when absent or invalid.
+pub fn effective_binding<'a>(
+    overrides: &'a BTreeMap<String, String>,
+    id: &str,
+    default: &'a str,
+) -> &'a str {
+    overrides
+        .get(id)
+        .map(String::as_str)
+        .filter(|b| parse_dynamic_keystroke(b).is_ok())
+        .unwrap_or(default)
+}
+
+/// Every default app binding: the shortcuts, then list navigation inside the palette and "+" menu.
 pub fn key_bindings() -> Vec<KeyBinding> {
     vec![
         app_binding("ctrl-k", OpenPalette),
@@ -385,6 +419,28 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     ]
 }
 
+fn load_dynamic_binding(
+    keys: &str,
+    action: Box<dyn Action>,
+    context: Option<&str>,
+    cx: &App,
+) -> Option<KeyBinding> {
+    let pred = context
+        .and_then(|c| KeyBindingContextPredicate::parse(c).ok())
+        .map(Rc::new);
+    KeyBinding::load(keys, action, pred, false, None, cx).ok()
+}
+
+fn load_app_override(keys: &str, action: Box<dyn Action>, cx: &App) -> Option<KeyBinding> {
+    let ks = parse_dynamic_keystroke(keys).ok()?;
+    let context = if allowed_in_terminal(&ks) {
+        WORKSPACE.to_string()
+    } else {
+        format!("{WORKSPACE} && !{TERMINAL}")
+    };
+    load_dynamic_binding(keys, action, Some(&context), cx)
+}
+
 /// Makes `el` swallow every app shortcut, for a modal: they do nothing until it closes. Every
 /// modal calls this, so a new app shortcut only needs adding here.
 pub fn swallow_app_shortcuts<E: InteractiveElement>(el: E) -> E {
@@ -404,12 +460,20 @@ pub fn swallow_app_shortcuts<E: InteractiveElement>(el: E) -> E {
         .on_action(|_: &OpenShortcuts, _, _| {})
 }
 
-/// One entry in the Keyboard Shortcuts reference catalog.
+/// One entry in the Keyboard Shortcuts reference & customization catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShortcutEntry {
+    /// Stable customization id (empty when non-rebindable).
+    pub id: &'static str,
     pub action: &'static str,
     pub keys: &'static str,
     pub scope: &'static str,
+}
+
+impl ShortcutEntry {
+    pub fn rebindable(&self) -> bool {
+        !self.id.is_empty()
+    }
 }
 
 const fn os_chord(macos: &'static str, other: &'static str) -> &'static str {
@@ -420,155 +484,258 @@ const fn os_chord(macos: &'static str, other: &'static str) -> &'static str {
     }
 }
 
+/// Formats a GPUI keystroke string (`"ctrl-shift-k"`) into display form (`"Ctrl+Shift+K"`).
+pub fn format_binding_label(binding: &str) -> String {
+    binding
+        .split('-')
+        .filter(|p| !p.is_empty())
+        .map(|part| match part.to_ascii_lowercase().as_str() {
+            "ctrl" => "Ctrl".to_string(),
+            "cmd" => "Cmd".to_string(),
+            "alt" => "Alt".to_string(),
+            "shift" => "Shift".to_string(),
+            "enter" => "Enter".to_string(),
+            "escape" => "Esc".to_string(),
+            "space" => "Space".to_string(),
+            "backspace" => "Backspace".to_string(),
+            "delete" => "Delete".to_string(),
+            other if other.len() == 1 => other.to_ascii_uppercase(),
+            other => {
+                let mut c = other.chars();
+                match c.next() {
+                    Some(first) => format!("{}{}", first.to_ascii_uppercase(), c.as_str()),
+                    None => String::new(),
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// Converts a captured GPUI [`Keystroke`] into a persistable binding string, returning `None`
+/// for bare modifier keys or plain Escape (used to cancel recording).
+pub fn keystroke_to_binding(ks: &Keystroke) -> Option<String> {
+    let key = ks.key.to_ascii_lowercase();
+    if key.is_empty()
+        || matches!(
+            key.as_str(),
+            "control" | "shift" | "alt" | "platform" | "meta" | "super" | "escape"
+        )
+    {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if ks.modifiers.control {
+        parts.push("ctrl".to_string());
+    }
+    if ks.modifiers.platform {
+        parts.push("cmd".to_string());
+    }
+    if ks.modifiers.alt {
+        parts.push("alt".to_string());
+    }
+    if ks.modifiers.shift {
+        parts.push("shift".to_string());
+    }
+    parts.push(key);
+    let candidate = parts.join("-");
+    parse_dynamic_keystroke(&candidate).ok()?;
+    Some(candidate)
+}
+
+/// Effective display label for `entry`, honoring any custom override in `overrides`.
+pub fn effective_shortcut_label(
+    entry: &ShortcutEntry,
+    overrides: &BTreeMap<String, String>,
+) -> String {
+    if entry.rebindable()
+        && let Some(custom) = overrides.get(entry.id)
+        && parse_dynamic_keystroke(custom).is_ok()
+    {
+        return format_binding_label(custom);
+    }
+    entry.keys.to_string()
+}
+
 /// Complete OS-adapted reference list of Manta keyboard shortcuts.
 pub fn shortcut_reference_entries() -> Vec<ShortcutEntry> {
     vec![
         ShortcutEntry {
+            id: "open_palette",
             action: "Command Palette",
             keys: "Ctrl+K / Ctrl+Shift+P",
             scope: "Global",
         },
         ShortcutEntry {
+            id: "open_table",
             action: "Open Table",
             keys: "Ctrl+O",
             scope: "Global",
         },
         ShortcutEntry {
+            id: "new_query",
             action: "New Query",
             keys: "Ctrl+N",
             scope: "Global",
         },
         ShortcutEntry {
+            id: "open_approvals",
             action: "Open Approvals",
             keys: "Ctrl+Shift+A",
             scope: "Global",
         },
         ShortcutEntry {
+            id: "toggle_explorer",
             action: "Toggle Explorer",
             keys: "Ctrl+B",
             scope: "Global",
         },
         ShortcutEntry {
+            id: "toggle_right_dock",
             action: "Toggle Right Dock",
             keys: "Ctrl+Shift+B",
             scope: "Global",
         },
         ShortcutEntry {
+            id: "open_settings",
             action: "Settings",
             keys: SETTINGS_SHORTCUT_LABEL,
             scope: "Global",
         },
         ShortcutEntry {
+            id: "open_shortcuts",
             action: "Keyboard Shortcuts",
             keys: SHORTCUTS_SHORTCUT_LABEL,
             scope: "Global",
         },
         ShortcutEntry {
+            id: "export_data",
             action: "Export Data",
             keys: os_chord("Cmd+Shift+X", "Ctrl+Shift+X"),
             scope: "Global",
         },
         ShortcutEntry {
+            id: "import_file",
             action: "Import File",
             keys: os_chord("Cmd+Shift+I", "Ctrl+Shift+I"),
             scope: "Global",
         },
         ShortcutEntry {
+            id: "open_er_diagram",
             action: "Open ER Diagram",
             keys: ER_DIAGRAM_SHORTCUT_LABEL,
             scope: "Global",
         },
         ShortcutEntry {
+            id: "open_compare_sync",
             action: "Open Compare & Sync",
             keys: COMPARE_SYNC_SHORTCUT_LABEL,
             scope: "Global",
         },
         ShortcutEntry {
+            id: "",
             action: "Close Overlay / Modal",
             keys: "Esc",
             scope: "Global",
         },
         ShortcutEntry {
+            id: "run_query",
             action: "Run Query",
             keys: os_chord("Cmd+Enter", "Ctrl+Enter"),
             scope: "Query",
         },
         ShortcutEntry {
+            id: "run_all_queries",
             action: "Run All Queries",
             keys: os_chord("Cmd+Shift+Enter", "Ctrl+Shift+Enter"),
             scope: "Query",
         },
         ShortcutEntry {
+            id: "save_query",
             action: "Save Query",
             keys: os_chord("Cmd+S", "Ctrl+S"),
             scope: "Query",
         },
         ShortcutEntry {
+            id: "format_query",
             action: "Format SQL",
             keys: os_chord("Cmd+Shift+L", "Ctrl+Shift+L"),
             scope: "Query",
         },
         ShortcutEntry {
+            id: "explain_query",
             action: "Explain Query",
             keys: os_chord("Cmd+E", "Ctrl+E"),
             scope: "Query",
         },
         ShortcutEntry {
+            id: "explain_analyze",
             action: "Explain Analyze",
             keys: os_chord("Cmd+Shift+E", "Ctrl+Shift+E"),
             scope: "Query",
         },
         ShortcutEntry {
+            id: "toggle_history",
             action: "Toggle Query History",
             keys: os_chord("Cmd+Y", "Ctrl+Shift+H"),
             scope: "Query",
         },
         ShortcutEntry {
+            id: "",
             action: "Navigate Grid Cells",
             keys: "Arrow Keys",
             scope: "Grid",
         },
         ShortcutEntry {
+            id: "",
             action: "Toggle Cell Inspector",
             keys: "Space",
             scope: "Grid",
         },
         ShortcutEntry {
+            id: "",
             action: "Copy Cell / Selected Rows",
             keys: COPY_SHORTCUT_LABEL,
             scope: "Grid",
         },
         ShortcutEntry {
+            id: "find_in_grid",
             action: "Find & Replace",
             keys: os_chord("Cmd+F", "Ctrl+F"),
             scope: "Grid",
         },
         ShortcutEntry {
+            id: "commit_staged",
             action: "Commit Staged Edits",
             keys: os_chord("Cmd+S", "Ctrl+S"),
             scope: "Grid",
         },
         ShortcutEntry {
+            id: "undo_staged",
             action: "Undo Staged Edit",
             keys: os_chord("Cmd+Z", "Ctrl+Z"),
             scope: "Grid",
         },
         ShortcutEntry {
+            id: "",
             action: "Delete Selected Rows",
             keys: DELETE_SHORTCUT_LABEL,
             scope: "Grid",
         },
         ShortcutEntry {
+            id: "peek_reference",
             action: "Peek Foreign Key (Table)",
             keys: PEEK_SHORTCUT_LABEL,
             scope: "Grid",
         },
         ShortcutEntry {
+            id: "",
             action: "Peek Foreign Key (Query Result)",
             keys: QUERY_PEEK_SHORTCUT_LABEL,
             scope: "Grid",
         },
         ShortcutEntry {
+            id: "refresh_er",
             action: "Refresh ER Diagram",
             keys: os_chord("Cmd+R", "Ctrl+R"),
             scope: "ER Diagram",
@@ -600,6 +767,67 @@ pub fn filter_shortcut_entries(query: &str) -> Vec<ShortcutEntry> {
 /// Registers [`key_bindings`]; call once at startup.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys(key_bindings());
+}
+
+/// Applies custom shortcut overrides on top of defaults (last-bound-wins in GPUI).
+pub fn rebind_keys(overrides: &BTreeMap<String, String>, cx: &mut App) {
+    let mut custom = Vec::new();
+    for (id, keys) in overrides {
+        let binding = match id.as_str() {
+            "open_palette" => load_app_override(keys, Box::new(OpenPalette), cx),
+            "open_table" => load_app_override(keys, Box::new(OpenTable), cx),
+            "new_query" => load_app_override(keys, Box::new(NewQuery), cx),
+            "open_approvals" => load_app_override(keys, Box::new(OpenApprovals), cx),
+            "toggle_explorer" => load_app_override(keys, Box::new(ToggleExplorer), cx),
+            "toggle_right_dock" => load_app_override(keys, Box::new(ToggleRightDock), cx),
+            "export_data" => load_app_override(keys, Box::new(ExportData), cx),
+            "import_file" => load_app_override(keys, Box::new(ImportFile), cx),
+            "open_er_diagram" => load_app_override(keys, Box::new(OpenErDiagram), cx),
+            "open_compare_sync" => load_app_override(keys, Box::new(OpenCompareSync), cx),
+            "open_settings" => load_app_override(keys, Box::new(OpenSettings), cx),
+            "open_shortcuts" => load_app_override(keys, Box::new(OpenShortcuts), cx),
+            "save_query" => load_dynamic_binding(keys, Box::new(SaveQuery), Some(QUERY_VIEW), cx),
+            "run_query" => load_dynamic_binding(keys, Box::new(RunQuery), Some(QUERY_VIEW), cx),
+            "run_all_queries" => {
+                load_dynamic_binding(keys, Box::new(RunAllQueries), Some(QUERY_VIEW), cx)
+            }
+            "format_query" => {
+                load_dynamic_binding(keys, Box::new(FormatQuery), Some(QUERY_VIEW), cx)
+            }
+            "explain_query" => {
+                load_dynamic_binding(keys, Box::new(ExplainQuery), Some(QUERY_VIEW), cx)
+            }
+            "explain_analyze" => {
+                load_dynamic_binding(keys, Box::new(ExplainAnalyzeQuery), Some(QUERY_VIEW), cx)
+            }
+            "toggle_history" => {
+                load_dynamic_binding(keys, Box::new(ToggleHistory), Some(QUERY_VIEW), cx)
+            }
+            "peek_reference" => {
+                load_dynamic_binding(keys, Box::new(PeekReference), Some(TABLE_GRID), cx)
+            }
+            "commit_staged" => {
+                if let Some(b) =
+                    load_dynamic_binding(keys, Box::new(CommitStaged), Some(CELL_INSPECTOR), cx)
+                {
+                    custom.push(b);
+                }
+                load_dynamic_binding(keys, Box::new(CommitStaged), Some(TABLE_GRID), cx)
+            }
+            "find_in_grid" => load_dynamic_binding(keys, Box::new(FindInGrid), Some(TABLE_GRID), cx),
+            "undo_staged" => load_dynamic_binding(keys, Box::new(UndoStaged), Some(TABLE_GRID), cx),
+            "refresh_er" => {
+                load_dynamic_binding(keys, Box::new(RefreshErDiagram), Some(ER_DIAGRAM), cx)
+            }
+            _ => None,
+        };
+        if let Some(b) = binding {
+            custom.push(b);
+        }
+    }
+    if !custom.is_empty() {
+        cx.bind_keys(custom);
+    }
 }
 
 #[cfg(test)]
@@ -710,5 +938,25 @@ mod tests {
             open.predicate().unwrap().to_string(),
             format!("{WORKSPACE} && !{TERMINAL}")
         );
+    }
+
+    #[test]
+    fn custom_shortcut_overrides_apply_and_fallback_on_invalid() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("open_table".into(), "ctrl-shift-t".into());
+        overrides.insert("new_query".into(), "not-a-valid-chord---".into());
+
+        assert_eq!(effective_binding(&overrides, "open_table", "ctrl-o"), "ctrl-shift-t");
+        assert_eq!(effective_binding(&overrides, "new_query", "ctrl-n"), "ctrl-n");
+        assert_eq!(format_binding_label("ctrl-shift-t"), "Ctrl+Shift+T");
+
+        let entry = shortcut_reference_entries()
+            .into_iter()
+            .find(|e| e.id == "open_table")
+            .unwrap();
+        assert_eq!(effective_shortcut_label(&entry, &overrides), "Ctrl+Shift+T");
+
+        let ks = parse_dynamic_keystroke("ctrl-shift-k").unwrap();
+        assert_eq!(keystroke_to_binding(&ks).as_deref(), Some("ctrl-shift-k"));
     }
 }

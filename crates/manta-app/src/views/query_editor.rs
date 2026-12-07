@@ -64,6 +64,7 @@ use manta_app::ui::shortcuts::{
 };
 use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette, save_ui_prefs};
 use manta_app::ui::tokens::GridDensity;
+use manta_app::vim::{VimState, apply_vim_key, byte_offset_to_line_utf16_col};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{
     ColumnInfo, DriverProvider as _, ObjectSchema, PageRequest, QueryResult, Value,
@@ -295,6 +296,8 @@ pub struct QueryView {
     peek_task: Option<AbortHandle>,
     popover: Option<((usize, usize), FkTarget)>,
     popover_scroll: Option<(Pixels, Pixels)>,
+    vim_enabled: bool,
+    vim: VimState,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -374,9 +377,11 @@ impl QueryView {
                 _ => {}
             },
         )];
-        let editor_share = current_ui_prefs(cx)
+        let prefs = current_ui_prefs(cx);
+        let editor_share = prefs
             .editor_share
             .clamp(EDITOR_SHARE_MIN, EDITOR_SHARE_MAX);
+        let vim_enabled = prefs.vim_mode;
         let grid = ResultGridState::new(None, window, cx);
         let open_history = seed.start.is_none() && history.read(cx).open_by_default();
         let mut bottom = QueryBottomState::default();
@@ -427,6 +432,8 @@ impl QueryView {
             peek_task: None,
             popover: None,
             popover_scroll: None,
+            vim_enabled,
+            vim: VimState::default(),
             _subscriptions: subscriptions,
         };
         view.sync_params(window, cx);
@@ -950,6 +957,54 @@ impl QueryView {
                 on_cleared_result(self, cx);
             }
         }
+    }
+
+    fn toggle_vim_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.vim_enabled = !self.vim_enabled;
+        self.vim = VimState::default();
+        let enabled = self.vim_enabled;
+        save_ui_prefs(cx, move |p| p.vim_mode = enabled);
+        self.editor.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn handle_vim_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.vim_enabled {
+            return;
+        }
+        let m = &ev.keystroke.modifiers;
+        if m.control || m.platform || m.alt || m.function {
+            return;
+        }
+        let (text, cursor) = {
+            let ed = self.editor.read(cx);
+            (ed.value().to_string(), ed.cursor())
+        };
+        let outcome = apply_vim_key(&mut self.vim, &text, cursor, &ev.keystroke.key, m.shift);
+        if !outcome.consumed {
+            return;
+        }
+        let final_text = if let Some(new_text) = outcome.new_text {
+            self.editor.update(cx, |ed, cx| {
+                ed.replace_all(new_text.clone(), window, cx);
+            });
+            self.sync_params(window, cx);
+            cx.emit(DraftChanged(new_text.clone()));
+            new_text
+        } else {
+            text
+        };
+        let (line, col) = byte_offset_to_line_utf16_col(&final_text, outcome.new_cursor);
+        self.editor.update(cx, |ed, cx| {
+            ed.set_cursor_position(
+                gpui_kit::component::input::Position::new(line, col),
+                window,
+                cx,
+            );
+        });
+        window.prevent_default();
+        cx.stop_propagation();
+        cx.notify();
     }
 
     /// Formats the selected SQL range (if non-empty) or the entire editor buffer in place.
@@ -1700,6 +1755,7 @@ impl QueryView {
         let overflow_export = overflow_indices.contains(&2);
         let has_overflow_actions = overflow_format || overflow_save || overflow_export;
         let is_running = self.running.is_some();
+        let vim_on = self.vim_enabled;
         let weak_more = cx.entity().downgrade();
         let more_menu = icon_button("query-more-actions", IconName::Ellipsis, "More actions")
             .flex_none()
@@ -1758,7 +1814,17 @@ impl QueryView {
                     menu = menu.separator();
                 }
                 let w_density = weak_more.clone();
+                let w_vim = weak_more.clone();
                 menu.item(
+                    PopupMenuItem::new("Vim Mode")
+                        .checked(vim_on)
+                        .on_click(move |_, window, cx| {
+                            w_vim
+                                .update(cx, |this, cx| this.toggle_vim_mode(window, cx))
+                                .ok();
+                        }),
+                )
+                .item(
                     PopupMenuItem::new("Compact Rows")
                         .checked(density == GridDensity::Compact)
                         .on_click(move |_, _, cx| {
@@ -1799,15 +1865,37 @@ impl QueryView {
                             .child(err),
                     )
                 }),
-            None => div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_xs()
-                .text_color(rgb(p.muted))
-                .child(format!(
-                    "{RUN_SHORTCUT} runs statement · {RUN_ALL_SHORTCUT} runs all"
-                )),
+            None => {
+                let vim_label = if self.vim_enabled {
+                    format!("VIM · {}", self.vim.mode.badge())
+                } else {
+                    "VIM".to_string()
+                };
+                let vim_badge = ghost_button("query-vim-toggle", vim_label, None)
+                    .xsmall()
+                    .selected(self.vim_enabled)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.toggle_vim_mode(window, cx);
+                    }));
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(vim_badge)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .child(format!(
+                                "{RUN_SHORTCUT} runs statement · {RUN_ALL_SHORTCUT} runs all"
+                            )),
+                    )
+            }
         };
 
         let toolbar_probe =
@@ -2215,6 +2303,9 @@ impl Render for QueryView {
                 .flex_none()
                 .h(relative(self.editor_share))
                 .min_h(px(48.))
+                .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    this.handle_vim_key(ev, window, cx);
+                }))
                 .child(Editor::new(&self.editor).bordered(false).size_full())
         };
         let dragging = self.dragging;
