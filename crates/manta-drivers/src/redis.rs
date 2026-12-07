@@ -239,97 +239,12 @@ pub fn parse_db_index(db: &str) -> u32 {
 
 /// Tokenizes a single Redis CLI command line respecting `'...'`, `"..."`, and backslash escapes.
 pub fn parse_cli_tokens(input: &str) -> Result<Vec<String>> {
-    let mut tokens = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut has_token = false;
-
-    for ch in input.chars() {
-        if escaped {
-            match ch {
-                'n' => cur.push('\n'),
-                'r' => cur.push('\r'),
-                't' => cur.push('\t'),
-                other => cur.push(other),
-            }
-            escaped = false;
-            has_token = true;
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            } else {
-                cur.push(ch);
-            }
-            continue;
-        }
-        if in_double {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            } else {
-                cur.push(ch);
-            }
-            continue;
-        }
-        match ch {
-            '\\' => {
-                escaped = true;
-                has_token = true;
-            }
-            '\'' => {
-                in_single = true;
-                has_token = true;
-            }
-            '"' => {
-                in_double = true;
-                has_token = true;
-            }
-            c if c.is_whitespace() => {
-                if has_token {
-                    tokens.push(std::mem::take(&mut cur));
-                    has_token = false;
-                }
-            }
-            c => {
-                cur.push(c);
-                has_token = true;
-            }
-        }
-    }
-    if in_single || in_double {
-        return Err(MantaError::QueryRejected(
-            "unterminated quote in Redis command".into(),
-        ));
-    }
-    if has_token {
-        tokens.push(cur);
-    }
-    Ok(tokens)
+    manta_core::classifier::redis::parse_cli_tokens(input)
 }
 
 /// Strict allowlist of side-effect-free Redis commands permitted on `ReadOnly` connections.
 pub fn is_read_only_redis_command(tokens: &[String]) -> bool {
-    let Some(first) = tokens.first() else {
-        return false;
-    };
-    let cmd = first.to_ascii_uppercase();
-    match cmd.as_str() {
-        "PING" | "ECHO" | "TIME" | "DBSIZE" | "INFO" | "TYPE" | "TTL" | "PTTL" | "EXISTS"
-        | "GET" | "MGET" | "STRLEN" | "GETRANGE" | "SUBSTR" | "HGET" | "HMGET" | "HGETALL"
-        | "HKEYS" | "HVALS" | "HLEN" | "HEXISTS" | "LRANGE" | "LLEN" | "LINDEX" | "SMEMBERS"
-        | "SCARD" | "SISMEMBER" | "SRANDMEMBER" | "ZRANGE" | "ZREVRANGE" | "ZCARD" | "ZSCORE"
-        | "ZRANK" | "ZREVRANK" | "ZCOUNT" | "SCAN" | "HSCAN" | "SSCAN" | "ZSCAN" | "KEYS"
-        | "MEMORY" | "OBJECT" | "XLEN" | "XRANGE" | "XREVRANGE" => true,
-        "CONFIG" | "ACL" | "CLIENT" | "CLUSTER" | "SLOWLOG" => tokens
-            .get(1)
-            .is_some_and(|sub| matches!(sub.to_ascii_uppercase().as_str(), "GET" | "LIST" | "INFO" | "WHOAMI")),
-        _ => false,
-    }
+    manta_core::classifier::redis::is_read_only_redis_tokens(tokens)
 }
 
 /// Async Redis / Valkey adapter.

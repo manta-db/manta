@@ -52,6 +52,19 @@ impl EngineKind {
             Self::Redis => "RD",
         }
     }
+
+    /// Returns the implicit default database name when a connection has no `default_database` configured.
+    pub fn implicit_default_database(&self) -> Option<&'static str> {
+        match self {
+            Self::Sqlite | Self::DuckDb => Some("main"),
+            Self::ClickHouse => Some("default"),
+            Self::Redis => Some("db0"),
+            Self::MsSql => Some("master"),
+            Self::Postgres => Some("postgres"),
+            Self::MongoDb => Some("test"),
+            Self::MySql | Self::MariaDb => None,
+        }
+    }
 }
 
 /// Environment classification used for visual indicators and safety warnings.

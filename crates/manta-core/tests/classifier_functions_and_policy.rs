@@ -137,3 +137,153 @@ fn postgres_admin_and_sql_executing_functions_are_write() {
     assert_eq!(k("SELECT table_to_xml('t', true, false, '')"), Read);
     assert_eq!(k("SELECT pg_stat_get_numscans(1)"), Read);
 }
+
+#[test]
+fn mongo_mql_classifies_reads_writes_and_rejects_out_merge_and_trailing_commands() {
+    assert_eq!(
+        QueryClassifier::classify(MongoDb, r#"db.users.find({"active": true})"#).kind,
+        Read
+    );
+    assert_eq!(
+        QueryClassifier::classify(
+            MongoDb,
+            r#"db.getCollection("audit.logs").countDocuments({})"#
+        )
+        .kind,
+        Read
+    );
+    assert_eq!(
+        QueryClassifier::classify(
+            MongoDb,
+            r#"db.orders.aggregate([{"$match": {"total": {"$gt": 10}}}])"#
+        )
+        .kind,
+        Read
+    );
+    assert_eq!(
+        QueryClassifier::classify(
+            MongoDb,
+            r#"db.orders.aggregate([{"$match": {}}, {"$out": "pwned"}])"#
+        )
+        .kind,
+        Write
+    );
+    assert_eq!(
+        QueryClassifier::classify(
+            MongoDb,
+            r#"db.orders.aggregate([{"$merge": {"into": "pwned"}}])"#
+        )
+        .kind,
+        Write
+    );
+    assert_eq!(
+        QueryClassifier::classify(MongoDb, r#"db.runCommand({"ping": 1})"#).kind,
+        Read
+    );
+    assert_eq!(
+        QueryClassifier::classify(MongoDb, r#"db.runCommand({"drop": "users"})"#).kind,
+        Write
+    );
+    assert_eq!(
+        QueryClassifier::classify(
+            MongoDb,
+            r#"db.users.updateOne({"_id": "1"}, {"$set": {"ok": true}})"#
+        )
+        .kind,
+        Write
+    );
+    assert_eq!(
+        QueryClassifier::classify(MongoDb, "use admin").kind,
+        SessionSwitch
+    );
+    assert_eq!(
+        QueryClassifier::classify(MongoDb, r#"db.a.find({}); db.b.deleteMany({})"#).kind,
+        Unknown
+    );
+}
+
+#[test]
+fn redis_classifier_blocks_batches_session_switch_and_mutating_subcommands() {
+    assert_eq!(
+        QueryClassifier::classify(Redis, "SCAN 0 MATCH user:* COUNT 50").kind,
+        Read
+    );
+    assert_eq!(
+        QueryClassifier::classify(Redis, "CONFIG GET maxmemory").kind,
+        Read
+    );
+    assert_eq!(
+        QueryClassifier::classify(Redis, "MEMORY USAGE session:1").kind,
+        Read
+    );
+    assert_eq!(
+        QueryClassifier::classify(Redis, "SET user:1 \"alice\" EX 60").kind,
+        Write
+    );
+    assert_eq!(
+        QueryClassifier::classify(Redis, "CONFIG SET dir /tmp").kind,
+        Ddl
+    );
+    assert_eq!(QueryClassifier::classify(Redis, "FLUSHALL").kind, Ddl);
+    assert_eq!(
+        QueryClassifier::classify(Redis, "SELECT 2").kind,
+        SessionSwitch
+    );
+    assert_eq!(
+        QueryClassifier::classify(Redis, "GET a\nSET a 1").kind,
+        Unknown
+    );
+}
+
+#[test]
+fn clickhouse_mssql_duckdb_side_effects_are_gated() {
+    assert_eq!(
+        QueryClassifier::classify(
+            ClickHouse,
+            "SELECT * FROM url('http://169.254.169.254/latest', 'CSV')"
+        )
+        .kind,
+        Write
+    );
+    assert_eq!(
+        QueryClassifier::classify(ClickHouse, "SELECT 1 INTO OUTFILE '/tmp/leak.csv'").kind,
+        Write
+    );
+    assert_eq!(
+        QueryClassifier::classify(
+            MsSql,
+            "SELECT * FROM OPENROWSET('SQLNCLI', 'Server=evil;', 'SELECT 1')"
+        )
+        .kind,
+        Write
+    );
+    assert_eq!(
+        QueryClassifier::classify(MsSql, "EXEC xp_cmdshell 'whoami'").kind,
+        Write
+    );
+    assert_eq!(
+        QueryClassifier::classify(DuckDb, "SUMMARIZE orders").kind,
+        Read
+    );
+    assert_eq!(
+        QueryClassifier::classify(
+            DuckDb,
+            "SELECT postgres_execute('db', 'DROP TABLE x')"
+        )
+        .kind,
+        Write
+    );
+}
+
+#[test]
+fn implicit_default_database_matches_all_nine_engines() {
+    assert_eq!(Sqlite.implicit_default_database(), Some("main"));
+    assert_eq!(DuckDb.implicit_default_database(), Some("main"));
+    assert_eq!(ClickHouse.implicit_default_database(), Some("default"));
+    assert_eq!(Redis.implicit_default_database(), Some("db0"));
+    assert_eq!(MsSql.implicit_default_database(), Some("master"));
+    assert_eq!(Postgres.implicit_default_database(), Some("postgres"));
+    assert_eq!(MongoDb.implicit_default_database(), Some("test"));
+    assert_eq!(MySql.implicit_default_database(), None);
+    assert_eq!(MariaDb.implicit_default_database(), None);
+}
