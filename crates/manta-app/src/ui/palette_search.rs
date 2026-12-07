@@ -69,6 +69,8 @@ pub enum AppAction {
     OpenDbCli,
     /// Opens a standalone CSV/TSV/JSON/JSONL/XLSX file without a database connection.
     OpenDataFile,
+    /// Opens the `.manta` bundle export/import and Linked Connection Folders dialog.
+    OpenMantaBundle,
     /// Opens the Settings dialog.
     OpenSettings,
     /// Opens the Keyboard Shortcuts reference dialog.

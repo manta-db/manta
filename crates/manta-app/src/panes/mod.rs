@@ -97,6 +97,7 @@ use crate::views::command_palette::{self, PaletteState};
 use crate::views::compare_sync::{CompareSyncEvent, CompareSyncView};
 use crate::views::data_file_view::{DataFileClosed, DataFileView};
 use crate::views::data_rewind_dialog::{DataRewindDialog, DataRewindEvent};
+use crate::views::manta_bundle_dialog::{MantaBundleDialog, MantaBundleEvent};
 use crate::views::transfer_dialog::{TransferDialog, TransferEvent};
 use crate::views::server_dashboard::{ServerDashboardEvent, ServerDashboardView};
 use crate::views::confirm_dialog::{self, CloseExportConfirm, DeleteConfirm, TableOpConfirm};
@@ -229,6 +230,8 @@ pub struct Shell {
     rewind_dialog: Option<(Entity<DataRewindDialog>, Subscription)>,
     /// Active Copy / Transfer Table modal, when open.
     transfer_dialog: Option<(Entity<TransferDialog>, Subscription)>,
+    /// Active Team Sync / `.manta` bundle export/import modal, when open.
+    manta_bundle_dialog: Option<(Entity<MantaBundleDialog>, Subscription)>,
     /// Standalone Data Files viewer (CSV/TSV/JSON/JSONL/XLSX without a DB connection).
     pub(crate) data_file_view: Option<(Entity<DataFileView>, Subscription)>,
     /// Cached `.sql` files + Git status per linked worktree folder (`"<conn>::<db>"`).
@@ -469,6 +472,7 @@ impl Shell {
             backup_restore_focus: None,
             rewind_dialog: None,
             transfer_dialog: None,
+            manta_bundle_dialog: None,
             data_file_view: None,
             linked_sql_cache: HashMap::new(),
             rewind_restore_focus: None,
@@ -521,6 +525,7 @@ impl Shell {
             _watches: watches,
         };
         shell.reload_connections(cx);
+        shell.sync_linked_connection_folders_on_startup(cx);
         shell.start_bridge_wiring(ui_events, window, cx);
         shell
     }
@@ -3337,6 +3342,7 @@ impl Shell {
             AppAction::OpenServerDashboard => self.open_server_dashboard_in_active(window, cx),
             AppAction::OpenDbCli => self.launch_db_cli(window, cx),
             AppAction::OpenDataFile => self.open_data_file_picker(window, cx),
+            AppAction::OpenMantaBundle => self.open_manta_bundle_dialog(window, cx),
             AppAction::OpenSettings => self.open_settings_dialog(window, cx),
             AppAction::OpenShortcuts => self.open_shortcuts_dialog(window, cx),
         }
@@ -3405,6 +3411,11 @@ impl Shell {
             "Open Data File (CSV / JSON / XLSX)…",
             None,
             AppAction::OpenDataFile,
+        ));
+        items.push(action(
+            "Team Sync & .manta Bundles…",
+            None,
+            AppAction::OpenMantaBundle,
         ));
         items.push(action(
             "Import Connections from Client…",
@@ -3677,6 +3688,7 @@ impl Shell {
             || self.backup_dialog.is_some()
             || self.rewind_dialog.is_some()
             || self.transfer_dialog.is_some()
+            || self.manta_bundle_dialog.is_some()
             || self.mcp_dialog.is_some()
             || self.settings_dialog.is_some()
             || self.shortcuts_dialog.is_some()
@@ -3705,6 +3717,10 @@ impl Shell {
             return;
         }
         if let Some((dialog, _)) = &self.transfer_dialog {
+            dialog.update(cx, |d, cx| d.focus_initial(window, cx));
+            return;
+        }
+        if let Some((dialog, _)) = &self.manta_bundle_dialog {
             dialog.update(cx, |d, cx| d.focus_initial(window, cx));
             return;
         }
@@ -3803,6 +3819,9 @@ impl Shell {
                 self.transfer_dialog = None;
                 cx.notify();
             }
+        } else if self.manta_bundle_dialog.is_some() {
+            self.manta_bundle_dialog = None;
+            cx.notify();
         } else if let Some((dialog, _)) = &self.backup_dialog {
             if !dialog.read(cx).is_running() {
                 self.close_backup_restore_dialog(window, cx);
@@ -4304,6 +4323,7 @@ impl Shell {
             || self.backup_dialog.is_some()
             || self.rewind_dialog.is_some()
             || self.transfer_dialog.is_some()
+            || self.manta_bundle_dialog.is_some()
             || self.has_active_view_modal_open(cx)
             || self
                 .form
@@ -4595,6 +4615,63 @@ impl Shell {
         save_ui_prefs(cx, move |p| {
             manta_app::workspace_folders::delete_table_folder(&mut p.table_folders, &fkey, &folder);
         });
+        cx.notify();
+    }
+
+    fn sync_linked_connection_folders_on_startup(&mut self, cx: &mut Context<Self>) {
+        let folders = self.ui_prefs.linked_connection_folders.clone();
+        if folders.is_empty() {
+            return;
+        }
+        let store = self.services.store.clone();
+        cx.spawn(async move |this, cx| {
+            let changed = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut any = false;
+                    for folder in folders {
+                        if let Ok(rep) =
+                            manta_app::manta_bundle::sync_linked_connection_folder(&folder, &store)
+                            && (rep.added > 0 || rep.updated > 0)
+                        {
+                            any = true;
+                        }
+                    }
+                    any
+                })
+                .await;
+            if changed {
+                let _ = this.update(cx, |shell, cx| shell.reload_connections(cx));
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_manta_bundle_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_modal_open(cx) {
+            return;
+        }
+        let conns = match &self.connections {
+            Loadable::Ready(list) => list.clone(),
+            _ => Vec::new(),
+        };
+        let store = self.services.store.clone();
+        let dlg = cx.new(|cx| MantaBundleDialog::new(store, conns, window, cx));
+        let sub = cx.subscribe(&dlg, |this, _, event: &MantaBundleEvent, cx| match event {
+            MantaBundleEvent::ConnectionsChanged => {
+                this.reload_connections(cx);
+            }
+            MantaBundleEvent::Closed => {
+                this.manta_bundle_dialog = None;
+                cx.notify();
+            }
+        });
+        dlg.update(cx, |d, cx| d.focus_initial(window, cx));
+        self.manta_bundle_dialog = Some((dlg, sub));
         cx.notify();
     }
 
@@ -6542,6 +6619,9 @@ impl Render for Shell {
                 d.child(dialog.clone())
             })
             .when_some(self.transfer_dialog.as_ref(), |d, (dialog, _)| {
+                d.child(dialog.clone())
+            })
+            .when_some(self.manta_bundle_dialog.as_ref(), |d, (dialog, _)| {
                 d.child(dialog.clone())
             })
             .children(hoisted_modals)

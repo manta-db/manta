@@ -122,6 +122,7 @@ fn item_icon(item: &PaletteItem) -> IconName {
             AppAction::OpenServerDashboard => IconName::Server,
             AppAction::OpenDbCli => IconName::Terminal,
             AppAction::OpenDataFile => IconName::File,
+            AppAction::OpenMantaBundle => IconName::Folder,
             AppAction::OpenSettings => IconName::Settings,
             AppAction::OpenShortcuts => IconName::Keyboard,
         },

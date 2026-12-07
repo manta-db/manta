@@ -130,6 +130,8 @@ pub struct UiPrefs {
     pub vim_mode: bool,
     /// Custom keyboard shortcut overrides keyed by shortcut id -> GPUI keystroke string (e.g. `"ctrl-shift-k"`).
     pub shortcut_overrides: BTreeMap<String, String>,
+    /// Local folders containing plain `.manta` files synced into connections (e.g. Git repos).
+    pub linked_connection_folders: Vec<PathBuf>,
 }
 
 impl Default for UiPrefs {
@@ -158,6 +160,7 @@ impl Default for UiPrefs {
             table_folders: BTreeMap::new(),
             vim_mode: false,
             shortcut_overrides: BTreeMap::new(),
+            linked_connection_folders: Vec::new(),
         }
     }
 }
@@ -388,6 +391,20 @@ impl UiPrefs {
                     prefs
                         .shortcut_overrides
                         .insert(k.clone(), binding.to_string());
+                }
+            }
+        }
+        if let Some(arr) = value
+            .get("linked_connection_folders")
+            .and_then(|v| v.as_array())
+        {
+            for item in arr.iter().filter_map(|v| v.as_str()) {
+                let clean = item.trim();
+                if !clean.is_empty() {
+                    let p = PathBuf::from(clean);
+                    if !prefs.linked_connection_folders.contains(&p) {
+                        prefs.linked_connection_folders.push(p);
+                    }
                 }
             }
         }

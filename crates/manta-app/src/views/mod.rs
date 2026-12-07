@@ -30,6 +30,7 @@ pub mod import_dialog;
 pub mod import_sql_dialog;
 pub mod import_status;
 pub mod inline_picker;
+pub mod manta_bundle_dialog;
 pub mod mcp_dialog;
 pub mod plan_panel;
 pub mod plus_menu;

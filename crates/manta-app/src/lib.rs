@@ -22,6 +22,7 @@ pub mod grid_filter;
 pub mod grid_scroll;
 pub mod history;
 pub mod import;
+pub mod manta_bundle;
 pub mod mcp;
 pub mod plus_menu;
 pub mod project_detect;

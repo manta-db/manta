@@ -67,6 +67,16 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                     .gap_2()
                     .child(
                         outline_button(
+                            "hub-manta-bundle",
+                            "Team / .manta…",
+                            Some(IconName::Folder),
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.open_manta_bundle_dialog(window, cx);
+                        })),
+                    )
+                    .child(
+                        outline_button(
                             "hub-open-data-file",
                             "Open Data File…",
                             Some(IconName::File),
@@ -137,6 +147,16 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                     )
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.open_import_connections_dialog(ImportTab::Client, window, cx);
+                    })),
+                )
+                .child(
+                    ghost_button(
+                        "hub-empty-manta-bundle",
+                        "Team / .manta…",
+                        Some(IconName::Folder),
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.open_manta_bundle_dialog(window, cx);
                     })),
                 )
                 .child(
