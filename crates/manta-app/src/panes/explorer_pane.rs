@@ -1671,10 +1671,16 @@ fn render_section(
                 weak.update(cx, |this, cx| this.start_conn_drag(None, cx)).ok();
                 cx.new(|_| group.clone())
             })
-            // Drag handle: a muted glyph shown on hover.
+            // Drag handle: a muted glyph shown on hover, absolute in the header's left margin
+            // so it takes no row width (group headers stay aligned with Favorites/Ungrouped).
             .child(
                 div()
-                    .flex_none()
+                    .absolute()
+                    .left(px(-6.))
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
                     .text_size(px(10.))
                     .text_color(rgb(p.muted))
                     .invisible()
