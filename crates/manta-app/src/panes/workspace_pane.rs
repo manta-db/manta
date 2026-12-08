@@ -521,6 +521,7 @@ fn tab_row(
     cx: &mut Context<Shell>,
 ) -> Div {
     let p = palette(cx);
+    let (slot_key, len) = (key.clone(), worktree.layouts().tabs().len());
     let items = worktree
         .layouts()
         .tabs()
@@ -537,7 +538,29 @@ fn tab_row(
         .bg(rgb(canvas_color(&p)))
         .children(items)
         .child(plus_slot(shell, cx))
-        .child(div().flex_1())
+        .child(
+            div()
+                .id("tab-row-new-layout")
+                .flex_1()
+                .h_full()
+                .on_drag_move(cx.listener(
+                    move |this, e: &DragMoveEvent<DraggedTab>, _, cx| {
+                        if !e.bounds.contains(&e.event.position) {
+                            this.leave_drop_target(|t| matches!(t, DropTarget::NewLayout(_)), cx);
+                            return;
+                        }
+                        let dragged = e.drag(cx);
+                        if dragged.key != slot_key {
+                            return;
+                        }
+                        let tab = dragged.tab;
+                        this.set_drop_target(&slot_key, tab, Some(DropTarget::NewLayout(len)), cx);
+                    },
+                ))
+                .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
+                    this.drop_tab(dragged, DropAnchor::TabRow, window, cx);
+                })),
+        )
 }
 
 /// A layout's pill in the tab row, named by its lead pane (icon, title, running dot). The
@@ -556,6 +579,20 @@ fn layout_tab_item(
         .and_then(|id| worktree.tabs.iter().find(|t| t.id == id));
     let name = SharedString::from(format!("layout-tab-{}", layout.id.0));
     let (activate_key, close_key, id) = (key.clone(), key.clone(), layout.id);
+    let index = worktree
+        .layouts()
+        .tabs()
+        .iter()
+        .position(|l| l.id == id)
+        .unwrap_or_default();
+    let (move_key, reorder_key) = (key.clone(), key.clone());
+    let hovered = cx.has_active_drag()
+        && shell.tab_drag.as_ref().and_then(|d| d.target) == Some(DropTarget::Layout(id));
+    let payload = DraggedLayout {
+        key: key.clone(),
+        layout: id,
+        title: lead.map_or_else(SharedString::default, |t| tab_label(shell, key, t).into()),
+    };
     div()
         .id(name.clone())
         .group(name.clone())
@@ -572,8 +609,32 @@ fn layout_tab_item(
         .when(!active, |d| {
             d.text_color(rgb(p.muted)).hover(|s| s.bg(rgb(p.hover)))
         })
+        .when(hovered, |d| d.border_2().border_color(rgb(p.accent)))
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             this.activate_layout(&activate_key, id, window, cx);
+        }))
+        .on_drag(payload, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+        .on_drag_move(
+            cx.listener(move |this, e: &DragMoveEvent<DraggedTab>, _, cx| {
+                if !e.bounds.contains(&e.event.position) {
+                    this.leave_drop_target(|t| *t == DropTarget::Layout(id), cx);
+                    return;
+                }
+                let dragged = e.drag(cx);
+                if dragged.key != move_key {
+                    return;
+                }
+                let tab = dragged.tab;
+                this.set_drop_target(&move_key, tab, Some(DropTarget::Layout(id)), cx);
+            }),
+        )
+        .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
+            this.drop_tab(dragged, DropAnchor::TabRow, window, cx);
+        }))
+        .on_drop(cx.listener(move |this, dragged: &DraggedLayout, _, cx| {
+            if dragged.key == reorder_key {
+                this.drop_layout(dragged, index, cx);
+            }
         }))
         .when_some(lead, |d, tab| {
             d.child(Icon::new(tab_icon(shell, tab)).size_3p5().flex_none())
@@ -643,6 +704,34 @@ impl Render for DraggedTab {
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(p.text))
             .child(Icon::new(self.icon).size_3p5())
+            .child(self.title.clone())
+    }
+}
+
+/// A tab-row tab being dragged to a new place in the row.
+#[derive(Clone)]
+pub(crate) struct DraggedLayout {
+    pub key: WorktreeKey,
+    pub layout: LayoutId,
+    pub title: SharedString,
+}
+
+/// The ghost that follows the pointer: the tab's title on `selected` with `popover_border`.
+impl Render for DraggedLayout {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        div()
+            .flex()
+            .items_center()
+            .h(ui_rem(28.))
+            .px_3()
+            .corner_md()
+            .bg(rgb(p.selected))
+            .border_1()
+            .border_color(rgb(p.popover_border))
+            .shadow_lg()
+            .type_role(TypeRole::Body)
+            .text_color(rgb(p.text))
             .child(self.title.clone())
     }
 }

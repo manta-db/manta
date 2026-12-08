@@ -149,7 +149,7 @@ use crate::views::tabular_grid::{
 use crate::views::title_bar::{self, TitleBarProps};
 use crate::views::usage_bar;
 use explorer_pane::{ConnDropTarget, DraggedConnection, DraggedGroup};
-use workspace_pane::{DraggedTab, TabDrag};
+use workspace_pane::{DraggedLayout, DraggedTab, TabDrag};
 
 /// Size of a new agent PTY until the terminal view lays out and resizes it.
 const INITIAL_GRID: (u16, u16) = (80, 24);
@@ -2943,6 +2943,25 @@ impl Shell {
             target.is_some_and(|target| self.state.worktree_mut(&key).drop_tab(tab, target, onto));
         if moved {
             self.activate_tab(&key, tab, window, cx);
+        }
+    }
+
+    /// Moves the dragged tab-row tab to `index` of its worktree's row.
+    pub(crate) fn drop_layout(
+        &mut self,
+        dragged: &DraggedLayout,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.active_worktree_key() != Some(&dragged.key) {
+            return;
+        }
+        if self
+            .state
+            .worktree_mut(&dragged.key)
+            .reorder_layout(dragged.layout, index)
+        {
+            cx.notify();
         }
     }
 

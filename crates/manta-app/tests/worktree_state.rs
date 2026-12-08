@@ -790,6 +790,24 @@ fn a_drop_only_applies_where_it_landed() {
 }
 
 #[test]
+fn dropping_a_pane_on_the_tab_row_gives_it_its_own_tab() {
+    let mut wt = WorktreeState::default();
+    let a = wt.open_tab(table("a"));
+    let p = wt.open_tab(table("p"));
+    let la = wt.layouts().layout_of(a).unwrap();
+    assert!(wt.drop_tab(
+        p,
+        DropTarget::Pane(a, PaneDrop::Edge(SplitSide::Right)),
+        DropAnchor::Pane(a)
+    ));
+    assert_eq!(layout_panes(&wt), vec![vec![a, p]]);
+    assert!(wt.drop_tab(p, DropTarget::NewLayout(9), DropAnchor::TabRow));
+    assert_eq!(layout_panes(&wt), vec![vec![a], vec![p]]);
+    assert_eq!(wt.layouts().layout_of(a), Some(la));
+    assert_layout_valid(&wt);
+}
+
+#[test]
 fn pane_drops_split_at_an_edge_and_ignore_the_center() {
     let mut wt = WorktreeState::default();
     let a = wt.open_tab(table("a"));
