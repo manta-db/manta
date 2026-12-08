@@ -1,22 +1,16 @@
-//! Orca-style Bottom Usage Status Bar (`30px`) and Dual-Panel Floating Usage Popover:
-//! - Left Panel (`336px`): `Usage · all agents ↻` | `Used ↑↓`, `[ Detailed | Compact ]`, clean
-//!   flat provider rows with compact inline progress tracks, and footer links into Settings.
-//! - Right Flyout Panel (`352px`, side-by-side when a provider is selected): full-width stacked
-//!   progress bars (`5h`, `Weekly · resets in 3d`, `Gemini · 5h`, `Gemini · Weekly`, etc.) with
-//!   semantic utilization colors, plus 1-click inline `Accounts` switcher with checkmark & mini
-//!   progress bars.
+//! Usage meters for the status bar and the Usage panel of the right dock (overview card plus the
+//! open provider's detail card).
 
 use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::popover::Popover;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::settings_state::{SettingsRoute, SettingsSection};
 use manta_app::ui::brand::{agent_accent_color, agent_icon};
-use manta_app::ui::chrome::{TypeStyleExt, segmented_switch, ui_rem};
+use manta_app::ui::chrome::{TypeStyleExt, segmented_switch};
 use manta_app::ui::prefs::{UsageDisplayMode, UsagePopoverDensity};
 use manta_app::ui::theme_runtime::{palette, with_alpha};
 use manta_app::ui::tokens::{Palette, TypeRole};
@@ -31,10 +25,6 @@ use manta_core::agent_account::{
 use manta_core::agent_usage::{UsageStatus, UsageWindow, now_unix_secs};
 
 use crate::panes::Shell;
-
-pub const USAGE_BAR_HEIGHT: f32 = 30.;
-const LEFT_PANEL_WIDTH: f32 = 336.;
-const RIGHT_PANEL_WIDTH: f32 = 352.;
 
 pub fn meter_color(tone: UsageMeterTone, p: &Palette) -> u32 {
     match tone {
@@ -185,146 +175,25 @@ pub fn render_stacked_progress_rows(
         }))
 }
 
-pub fn render(
-    shell: &Shell,
-    bottom_left_radius: f32,
-    bottom_right_radius: f32,
-    cx: &mut Context<Shell>,
-) -> Div {
+/// The status bar's usage meters: mode badge plus one compact meter per tracked provider.
+pub fn render_status_meters(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     let p = palette(cx);
-    let usage_prefs = shell.ui_prefs.ai_usage;
     let providers = shell.usage_tracked_providers();
-
-    let bar_segments = build_bar_segments(shell, &providers, &p);
-    let trigger = Button::new("usage-bar-trigger")
-        .ghost()
-        .xsmall()
-        .selected(shell.usage_popover_open)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .px_1p5()
-                        .py(px(1.))
-                        .corner_sm()
-                        .bg(with_alpha(p.muted, 0.14))
-                        .type_role(TypeRole::Micro)
-                        .text_color(rgb(p.muted))
-                        .child(usage_prefs.display_mode.short_label()),
-                )
-                .children(bar_segments),
-        );
-
-    let weak = cx.entity().downgrade();
-    let popover = Popover::new("ai-usage-popover")
-        .anchor(Anchor::BottomLeft)
-        .appearance(false)
-        .overlay_closable(true)
-        .open(shell.usage_popover_open)
-        .on_open_change(move |open, _, cx| {
-            weak.update(cx, |this, cx| this.set_usage_popover_open(*open, cx))
-                .ok();
-        })
-        .trigger(trigger)
-        .when(shell.usage_popover_open, |pop| {
-            pop.child(render_dual_popover(shell, &providers, &p, cx))
-        });
-
-    let refresh_btn = div()
-        .id("usage-bar-refresh")
-        .w(px(22.))
-        .h(px(22.))
-        .corner_sm()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_color(rgb(p.muted))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.text)))
-        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-            this.refresh_ai_usage(window, cx);
-        }))
-        .child(refresh_icon(shell.usage_store.refreshing, px(12.), &p));
-
-    let mcp_active = shell.ui_prefs.mcp.enabled && shell.services.bridge.is_ok();
-    let right_status = div()
+    div()
         .flex()
         .items_center()
         .gap_2()
-        .type_role(TypeRole::Secondary)
-        .text_color(rgb(p.muted))
-        .when(shell.usage_store.refreshing, |d| {
-            d.child(
-                div()
-                    .px_1p5()
-                    .py(px(1.))
-                    .corner_sm()
-                    .bg(with_alpha(p.accent, 0.12))
-                    .type_role(TypeRole::Micro)
-                    .text_color(rgb(p.accent))
-                    .child("Syncing…"),
-            )
-        })
         .child(
             div()
-                .id("usage-bar-mcp-link")
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .px_2()
-                .py(px(2.))
+                .px_1p5()
+                .py(px(1.))
                 .corner_sm()
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.text)))
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.open_settings_route(
-                        SettingsRoute::section(SettingsSection::McpServer),
-                        window,
-                        cx,
-                    );
-                }))
-                .child(
-                    div()
-                        .w(px(6.))
-                        .h(px(6.))
-                        .rounded_full()
-                        .bg(rgb(if mcp_active { p.success } else { p.muted })),
-                )
-                .child(if mcp_active {
-                    "MCP Ready"
-                } else {
-                    "MCP Off"
-                }),
-        );
-
-    div()
-        .h(ui_rem(USAGE_BAR_HEIGHT))
-        .flex_none()
-        .px_2p5()
-        .bg(rgb(p.sidebar2))
-        .border_t_1()
-        .border_color(rgb(p.border))
-        .rounded_bl(px(bottom_left_radius))
-        .rounded_br(px(bottom_right_radius))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(popover)
-                .child(refresh_btn),
+                .bg(with_alpha(p.muted, 0.14))
+                .type_role(TypeRole::Micro)
+                .text_color(rgb(p.muted))
+                .child(shell.ui_prefs.ai_usage.display_mode.short_label()),
         )
-        .child(div().flex_none().child(right_status))
+        .children(build_bar_segments(shell, &providers, &p))
 }
 
 fn build_bar_segments(
@@ -416,33 +285,13 @@ fn build_bar_segments(
     out
 }
 
-/// Renders the Orca dual-panel floating popover: Left overview card + optional Right detail flyout.
-fn render_dual_popover(
-    shell: &Shell,
-    providers: &[BuiltInAgent],
-    p: &Palette,
-    cx: &mut Context<Shell>,
-) -> Div {
-    let left = render_left_overview_card(shell, providers, p, Some(LEFT_PANEL_WIDTH), cx);
-    let right = shell.usage_popover_provider.map(|provider| {
-        render_right_detail_card(shell, provider, p, Some(RIGHT_PANEL_WIDTH), cx)
-    });
-
-    div()
-        .flex()
-        .items_end()
-        .gap_2()
-        .child(left)
-        .children(right)
-}
-
 /// Usage panel body for the right dock: overview card plus the open provider's detail, full width.
 pub fn render_usage_panel(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     let p = palette(cx);
     let providers = shell.usage_tracked_providers();
     let detail = shell
         .usage_popover_provider
-        .map(|provider| render_right_detail_card(shell, provider, &p, None, cx));
+        .map(|provider| render_right_detail_card(shell, provider, &p, cx));
     div().flex_1().min_h_0().child(
         div()
             .id("usage-panel")
@@ -452,7 +301,7 @@ pub fn render_usage_panel(shell: &Shell, cx: &mut Context<Shell>) -> Div {
             .flex()
             .flex_col()
             .gap_2()
-            .child(render_left_overview_card(shell, &providers, &p, None, cx))
+            .child(render_left_overview_card(shell, &providers, &p, cx))
             .children(detail),
     )
 }
@@ -461,7 +310,6 @@ fn render_left_overview_card(
     shell: &Shell,
     providers: &[BuiltInAgent],
     p: &Palette,
-    width: Option<f32>,
     cx: &mut Context<Shell>,
 ) -> Div {
     let usage_prefs = shell.ui_prefs.ai_usage;
@@ -658,15 +506,9 @@ fn render_left_overview_card(
     });
 
     div()
-        .map(|d| match width {
-            Some(w) => d.w(ui_rem(w)),
-            None => d.w_full(),
-        })
+        .w_full()
         .corner_lg()
         .bg(rgb(p.popover))
-        .border_1()
-        .border_color(rgb(p.popover_border))
-        .shadow_lg()
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -691,7 +533,6 @@ fn render_left_overview_card(
                     "Usage details & history",
                     p,
                     cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.set_usage_popover_open(false, cx);
                         this.open_settings_route(
                             SettingsRoute::section(SettingsSection::Usage),
                             window,
@@ -704,7 +545,6 @@ fn render_left_overview_card(
                     "Manage Accounts…",
                     p,
                     cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.set_usage_popover_open(false, cx);
                         this.open_settings_route(
                             SettingsRoute::section(SettingsSection::Accounts),
                             window,
@@ -720,7 +560,6 @@ fn render_right_detail_card(
     shell: &Shell,
     provider: BuiltInAgent,
     p: &Palette,
-    width: Option<f32>,
     cx: &mut Context<Shell>,
 ) -> Div {
     let mode = shell.ui_prefs.ai_usage.display_mode;
@@ -782,15 +621,9 @@ fn render_right_detail_card(
     };
 
     let mut card = div()
-        .map(|d| match width {
-            Some(w) => d.w(ui_rem(w)),
-            None => d.w_full(),
-        })
+        .w_full()
         .corner_lg()
         .bg(rgb(p.popover))
-        .border_1()
-        .border_color(rgb(p.popover_border))
-        .shadow_lg()
         .overflow_hidden()
         .flex()
         .flex_col();
@@ -1004,7 +837,6 @@ fn render_right_detail_card(
                 "Manage Accounts…",
                 p,
                 cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.set_usage_popover_open(false, cx);
                     this.open_settings_route(SettingsRoute::agent_detail(provider), window, cx);
                 }),
             )));

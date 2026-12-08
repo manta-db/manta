@@ -64,6 +64,7 @@ use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::{TypeStyleExt as _, card_frame, env_label, prod_safety_strip};
 use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, PaletteTarget};
 use manta_app::settings_state::{SettingsRoute, SettingsSection};
+use manta_app::ui::window_chrome::CornerRadii;
 use manta_app::ui::prefs::{
     AiUsagePrefs, ConnectionViewPrefs, HistoryRetentionDays, PageSize, ThemePref, UiPrefs, UsagePopoverDensity,
     default_ui_prefs_path,
@@ -140,6 +141,7 @@ use crate::views::query_editor::{
 };
 use crate::views::result_grid::ResultGrid;
 use crate::views::right_dock;
+use crate::views::status_bar;
 use crate::views::routine_view::{RoutineEvent, RoutineView};
 use crate::views::settings_page::{McpSectionProps, SettingsEvent, SettingsPage, SettingsPaths};
 use crate::views::shell_slot::ShellSlot;
@@ -150,7 +152,6 @@ use crate::views::tabular_grid::{
     RequestInspectorToggle, SchemaDirtyChanged, TableSchemaChanged, TableView,
 };
 use crate::views::window_frame;
-use crate::views::usage_bar;
 use explorer_pane::{ConnDropTarget, DraggedConnection, DraggedGroup};
 use workspace_pane::{DraggedLayout, DraggedObject, DraggedTab, TabDrag};
 
@@ -312,7 +313,7 @@ pub struct Shell {
     delete_error: Option<String>,
     /// Every agent tab, keyed by `agent_session_id` and kept outside the per-worktree views so
     /// switching databases never drops a PTY.
-    agents: HashMap<String, AgentTab>,
+    pub(crate) agents: HashMap<String, AgentTab>,
     /// Interactive native DB CLI terminal tabs (`psql`, `mysql`, `sqlite3`, `duckdb`).
     cli_tabs: HashMap<(WorktreeKey, TabId), CliTab>,
     /// Views of Table and Schema tabs, with subscriptions for FK jumps, schema changes,
@@ -378,11 +379,9 @@ pub struct Shell {
     settings_page: Option<(Entity<SettingsPage>, Subscription)>,
     /// Where keyboard focus returns when `settings_page` closes.
     settings_restore_focus: Option<FocusHandle>,
-    /// Live AI agent usage snapshots for the bottom status bar, floating popover, and Settings.
+    /// Live AI agent usage snapshots for the status bar's meters, the Usage panel, and Settings.
     pub(crate) usage_store: UsageStore,
-    /// Whether the bottom-left Floating Usage Popover is open.
-    pub(crate) usage_popover_open: bool,
-    /// Active provider drilled into inside the Floating Usage Popover's inline account switcher.
+    /// Provider whose detail card the Usage panel shows below the overview.
     pub(crate) usage_popover_provider: Option<BuiltInAgent>,
     /// Active Keyboard Shortcuts modal, when open.
     shortcuts_dialog: Option<(Entity<ShortcutsDialog>, Subscription)>,
@@ -592,7 +591,6 @@ impl Shell {
             settings_page: None,
             settings_restore_focus: None,
             usage_store: UsageStore::default(),
-            usage_popover_open: false,
             usage_popover_provider: None,
             shortcuts_dialog: None,
             shortcuts_restore_focus: None,
@@ -955,7 +953,7 @@ impl Shell {
             .collect()
     }
 
-    fn connection(&self, id: &str) -> Option<&ConnectionConfig> {
+    pub(crate) fn connection(&self, id: &str) -> Option<&ConnectionConfig> {
         match &self.connections {
             Loadable::Ready(list) => list.iter().find(|c| c.id == id),
             _ => None,
@@ -4280,8 +4278,6 @@ impl Shell {
             if !consumed {
                 self.close_settings_page(window, cx);
             }
-        } else if self.usage_popover_open {
-            self.set_usage_popover_open(false, cx);
         } else if self.shortcuts_dialog.is_some() {
             self.close_shortcuts_dialog(window, cx);
         } else if let Some(confirm) = &self.table_confirm {
@@ -7477,7 +7473,6 @@ impl Shell {
         if self.plus_menu.open {
             self.set_plus_menu_open(false, window, cx);
         }
-        self.usage_popover_open = false;
         self.usage_popover_provider = None;
         self.dismiss_explorer_popovers();
 
@@ -7528,14 +7523,6 @@ impl Shell {
             restore.focus(window, cx);
             cx.notify();
         }
-    }
-
-    pub(crate) fn set_usage_popover_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        self.usage_popover_open = open;
-        if !open {
-            self.usage_popover_provider = None;
-        }
-        cx.notify();
     }
 
     pub(crate) fn toggle_usage_display_mode(&mut self, cx: &mut Context<Self>) {
@@ -8216,26 +8203,15 @@ impl Render for Shell {
             let waiting = waiting_count(self.state.ordered_cards());
             page.update(cx, |page, _| page.pending_approvals = waiting);
         }
-        let show_usage_bar = self.ui_prefs.ai_usage.show_bottom_bar && self.settings_page.is_none();
         // Surfaces that touch a window corner follow the frame's rounding (GPUI clips to
-        // rectangles, so each one rounds its own corner).
-        let explorer_bl = px(if explorer_visible && !show_usage_bar {
-            corners.bottom_left
-        } else {
-            0.
-        });
-        let center_bl = px(if !explorer_visible && !show_usage_bar {
-            corners.bottom_left
-        } else {
-            0.
-        });
-        let center_br = px(if !right_dock_visible && !show_usage_bar {
-            corners.bottom_right
-        } else {
-            0.
-        });
+        // rectangles, so each one rounds its own corner). The status bar owns the main column's
+        // bottom edge; the sidebar owns the bottom-left corner while it is visible.
+        let explorer_bl = px(if explorer_visible { corners.bottom_left } else { 0. });
         let main_tl = px(if explorer_visible { 0. } else { corners.top_left });
-        let main_br = px(if show_usage_bar { 0. } else { corners.bottom_right });
+        let main_corners = CornerRadii {
+            bottom_left: if explorer_visible { 0. } else { corners.bottom_left },
+            ..corners
+        };
         if right_dock_visible && self.right_dock.tab == RightDockTab::Inspector {
             self.sync_active_inspector(window, cx);
         }
@@ -8245,9 +8221,7 @@ impl Render for Shell {
         let database = (right_dock_visible && self.right_dock.tab == RightDockTab::Database)
             .then(|| pane_slot(&self.database_slot, px(0.), cx));
         let hoisted_modals = self.hoisted_view_modals(window, cx);
-        let center = workspace_pane::render(self, cx)
-            .rounded_bl(center_bl)
-            .rounded_br(center_br);
+        let center = workspace_pane::render(self, cx);
         div()
             .id("shell")
             .key_context(shortcuts::WORKSPACE)
@@ -8333,8 +8307,8 @@ impl Render for Shell {
                     .bg(rgb(canvas_color(&p)))
                     .rounded_tl(main_tl)
                     .rounded_tr(px(corners.top_right))
-                    .rounded_bl(center_bl)
-                    .rounded_br(main_br)
+                    .rounded_bl(px(main_corners.bottom_left))
+                    .rounded_br(px(main_corners.bottom_right))
                     .children(prod_strip.map(|strip| {
                         // Inset so the 2px strip stays inside the rounded top corners.
                         strip.w_auto().ml(main_tl).mr(px(corners.top_right))
@@ -8378,7 +8352,8 @@ impl Render for Shell {
                                         })),
                                 ),
                         ),
-                    );
+                    )
+                    .child(status_bar::render(self, main_corners, cx));
                 // A collapsed column renders nothing; the group keeps its width for when it
                 // reopens. `fixed` hands the freed space to the other column only.
                 h_resizable("manta-shell")
@@ -8397,14 +8372,6 @@ impl Render for Shell {
                     )
                     .child(resizable_panel().child(main_column))
             }))
-            .when(show_usage_bar, |d| {
-                d.child(usage_bar::render(
-                    self,
-                    corners.bottom_left,
-                    corners.bottom_right,
-                    cx,
-                ))
-            })
             .when(self.palette.open, |d| {
                 d.child(command_palette::render(&self.palette, cx))
             })

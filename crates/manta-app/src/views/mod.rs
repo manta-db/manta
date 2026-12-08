@@ -45,6 +45,7 @@ pub mod server_dashboard;
 pub mod settings_page;
 pub mod shell_slot;
 pub mod shortcuts_dialog;
+pub mod status_bar;
 pub mod structure_editor;
 pub mod tabular_grid;
 pub mod transfer_dialog;
