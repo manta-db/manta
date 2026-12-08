@@ -5,7 +5,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_app::state::{APPROVALS_EMPTY_TEXT, RightDockTab, waiting_count};
+use manta_app::state::{APPROVALS_EMPTY_TEXT, HistoryEntry, RightDockTab, waiting_count};
 use manta_app::ui::chrome::{CornerExt as _, TypeStyleExt as _, pane_header_frame};
 use manta_app::ui::components::{empty_view, icon_button};
 use manta_app::ui::shortcuts::CloseOverlay;
@@ -17,14 +17,38 @@ use crate::panes::workspace_pane::CARD_CONTENT_INSET;
 use crate::views::approval_drawer::{self, ApprovalCard};
 
 /// Every pending card, active worktree first, paired with the waiting count.
-fn collect_approvals(shell: &Shell) -> (Vec<Entity<ApprovalCard>>, usize) {
+fn collect_approvals(shell: &Shell) -> (Vec<(String, Entity<ApprovalCard>)>, usize) {
     let records = shell.state.ordered_cards();
     let waiting = waiting_count(records.iter().copied());
     let cards = records
         .into_iter()
-        .filter_map(|r| shell.cards.get(&r.request.id).map(|(card, _)| card.clone()))
+        .filter_map(|r| {
+            let id = r.request.id.clone();
+            shell.cards.get(&id).map(|(card, _)| (id, card.clone()))
+        })
         .collect();
     (cards, waiting)
+}
+
+/// The agent audit trail: the active worktree's, or every worktree's with none active; entries
+/// still shown as a finished card are left out.
+fn collect_history(shell: &Shell) -> Vec<&HistoryEntry> {
+    let mut worktrees: Vec<_> = match shell.state.active_worktree_key() {
+        Some(k) => shell.state.worktrees().filter(|(wk, _)| *wk == k).collect(),
+        None => shell.state.worktrees().collect(),
+    };
+    worktrees.sort_by(|(a, _), (b, _)| {
+        (&a.connection_id, &a.database).cmp(&(&b.connection_id, &b.database))
+    });
+    let flashing: Vec<&str> = worktrees
+        .iter()
+        .flat_map(|(_, wt)| wt.finished_cards.iter().map(|c| c.record.request.id.as_str()))
+        .collect();
+    worktrees
+        .iter()
+        .flat_map(|(_, wt)| wt.session_history.iter())
+        .filter(|h| h.approval_id.as_deref().is_none_or(|id| !flashing.contains(&id)))
+        .collect()
 }
 
 /// One pill per panel for the tab row. The active pill is filled; Approvals carries the pending
@@ -127,12 +151,26 @@ pub fn render(
             Some(el) => div().flex_1().min_h_0().flex().flex_col().child(el),
             None => placeholder("Database"),
         },
-        RightDockTab::History | RightDockTab::Usage => placeholder(tab.label()),
+        RightDockTab::History => approval_drawer::history_list(&collect_history(shell), cx),
+        RightDockTab::Usage => placeholder(tab.label()),
         RightDockTab::Inspector => match inspector {
             Some(el) => div().flex_1().min_h_0().flex().flex_col().child(el),
             None => placeholder("Select a cell, table, or session to inspect"),
         },
-        RightDockTab::Approvals => approval_drawer::content(cx, cards, APPROVALS_EMPTY_TEXT),
+        RightDockTab::Approvals => {
+            // A decided card is no longer a review target, so its highlight lapses with it.
+            let highlighted = shell
+                .highlighted_approval
+                .as_deref()
+                .filter(|id| shell.state.review_target_index(id).is_some());
+            approval_drawer::content(
+                cx,
+                cards,
+                highlighted,
+                &shell.approvals_scroll,
+                APPROVALS_EMPTY_TEXT,
+            )
+        }
     };
 
     div().size_full().child(

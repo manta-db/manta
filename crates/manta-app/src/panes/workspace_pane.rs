@@ -4,8 +4,8 @@
 //! `NewTable`, `Query`, `Result`, `ErDiagram`, `Routine`, `CompareSync`, `ServerDashboard`).
 //! Inactive layouts are not rendered; their views stay alive in the shell.
 //!
-//! Approval cards dock directly under their agent's pane while it is visible; undocked cards
-//! live in `RightDock` (`Approvals` tab).
+//! An agent pane with a pending approval shows a one-line strip with Review; the cards
+//! themselves live in `RightDock` (`Approvals` tab).
 
 use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
@@ -16,7 +16,7 @@ use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
 use manta_app::state::{
     DropAnchor, DropTarget, LayoutId, LayoutTab, PaneDrop, SplitAxis, SplitNode, SplitSide, TabId,
-    TabKind, TabState, WorktreeState, pane_drop_zone,
+    TabKind, TabState, WorktreeState, approval_strip_text, pane_drop_zone,
 };
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::{TypeStyleExt, card_frame, empty_state, pane_header_frame, ui_rem};
@@ -30,24 +30,64 @@ use manta_core::approval::ApprovalState;
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 
 use super::Shell;
-use crate::views::approval_drawer::{ApprovalCard, card_stack};
 use crate::views::connection_hub;
 use crate::views::import_status::{self, ImportToastActions};
 use crate::views::plus_menu::plus_menu;
 use crate::views::right_dock;
 use crate::views::routine_view::routine_icon;
 
-/// Card views of the worktree's approvals for which `keep(agent_session_id)` holds.
-fn card_views(
-    shell: &Shell,
+/// One line under an agent pane while it has a `Pending` approval (the oldest): what it wants and
+/// a Review button. Approve and Reject live only in the Approvals panel.
+fn approval_strip(
     worktree: &WorktreeState,
-    keep: impl Fn(&str) -> bool,
-) -> Vec<Entity<ApprovalCard>> {
-    worktree
+    agent_session_id: &str,
+    cx: &mut Context<Shell>,
+) -> Option<Div> {
+    let p = palette(cx);
+    let pending: Vec<_> = worktree
         .cards()
-        .filter(|r| keep(&r.request.agent_session_id))
-        .filter_map(|r| shell.cards.get(&r.request.id).map(|(card, _)| card.clone()))
-        .collect()
+        .filter(|r| {
+            r.request.agent_session_id == agent_session_id && r.state == ApprovalState::Pending
+        })
+        .collect();
+    let record = pending.first()?;
+    let id = record.request.id.clone();
+    Some(
+        div()
+            .mx_2()
+            .mb_2()
+            .px_2p5()
+            .py_1p5()
+            .flex()
+            .items_center()
+            .gap_2()
+            .corner_md()
+            .border_1()
+            .border_color(with_alpha(p.warning, 0.35))
+            .bg(with_alpha(p.warning, 0.06))
+            .type_role(TypeRole::Secondary)
+            .child(Icon::new(IconName::Pause).text_color(rgb(p.warning)))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(approval_strip_text(&record.request)),
+            )
+            .when(pending.len() > 1, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(p.muted))
+                        .child(format!("+{} more", pending.len() - 1)),
+                )
+            })
+            .child(div().flex_1())
+            .child(
+                outline_button(format!("review-{id}"), "Review", None).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| this.review_approval(id.clone(), cx),
+                )),
+            ),
+    )
 }
 
 fn render_agent_error_banner(shell: &Shell, cx: &mut Context<Shell>) -> Option<Div> {
@@ -1198,27 +1238,15 @@ fn pane_card(
                 None => empty_view(IconName::Bot, "This agent is no longer running", cx)
                     .into_any_element(),
             };
-            let cards = card_views(shell, worktree, |s| s == agent_session_id);
-            if cards.is_empty() {
-                agent
-            } else {
-                div()
+            match approval_strip(worktree, agent_session_id, cx) {
+                None => agent,
+                Some(strip) => div()
                     .size_full()
                     .flex()
                     .flex_col()
                     .child(div().flex_1().min_h_0().child(agent))
-                    .child(
-                        card_stack(
-                            SharedString::from(format!("docked-cards-{}", id.0)),
-                            cards,
-                        )
-                        .flex_none()
-                        .max_h(relative(0.6))
-                        .bg(rgb(p.terminal_bg))
-                        .border_t_1()
-                        .border_color(rgb(p.border)),
-                    )
-                    .into_any_element()
+                    .child(strip.flex_none().bg(rgb(p.terminal_bg)))
+                    .into_any_element(),
             }
         }
         TabKind::Table { .. } | TabKind::Schema { .. } => {

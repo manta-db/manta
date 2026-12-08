@@ -279,6 +279,9 @@ pub struct Shell {
     cloud_discovery_restore_focus: Option<FocusHandle>,
     /// Focus handle for the Right Dock so `Esc` works when the dock is focused.
     pub(crate) right_dock_focus: FocusHandle,
+    /// The approval the user sent here with Review; cleared once it is decided.
+    pub(crate) highlighted_approval: Option<String>,
+    pub(crate) approvals_scroll: ScrollHandle,
     /// Standalone Data Files viewer (CSV/TSV/JSON/JSONL/XLSX without a DB connection).
     pub(crate) data_file_view: Option<(Entity<DataFileView>, Subscription)>,
     /// Deferred deep-link or CLI file launch target processed once connections load.
@@ -557,6 +560,8 @@ impl Shell {
             cloud_discovery_dialog: None,
             cloud_discovery_restore_focus: None,
             right_dock_focus: cx.focus_handle(),
+            highlighted_approval: None,
+            approvals_scroll: ScrollHandle::new(),
             data_file_view: None,
             pending_launch: initial_launch,
             linked_sql_cache: HashMap::new(),
@@ -3171,6 +3176,15 @@ impl Shell {
         self.right_dock.open_tab(tab);
         self.sync_right_dock_pref(cx);
         cx.notify();
+    }
+
+    /// The strip's Review: opens the Approvals panel and brings the card into view, highlighted.
+    pub(crate) fn review_approval(&mut self, approval_id: String, cx: &mut Context<Self>) {
+        self.open_right_dock_tab(RightDockTab::Approvals, cx);
+        if let Some(i) = self.state.review_target_index(&approval_id) {
+            self.approvals_scroll.scroll_to_item(i);
+        }
+        self.highlighted_approval = Some(approval_id);
     }
 
     pub(crate) fn toggle_right_dock_tab(&mut self, tab: RightDockTab, cx: &mut Context<Self>) {

@@ -569,3 +569,25 @@ fn approval_strip_text_summarises_statement_and_preview_rows() {
     assert_eq!(s.chars().count(), 72);
     assert!(s.ends_with('…'));
 }
+
+#[test]
+fn review_target_index_follows_ordered_cards() {
+    let (a, b) = (db("a"), db("b"));
+    let mut ws = WorkspaceState::default();
+    for (id, k) in [("apr-a", &a), ("apr-b", &b)] {
+        ws.apply_approval_event(changed(&record(id, k, "s", ApprovalState::Pending)), NOW);
+    }
+    ws.select_worktree(a);
+    assert_eq!(ws.review_target_index("apr-a"), Some(0));
+    assert_eq!(ws.review_target_index("apr-b"), Some(1));
+    assert_eq!(ws.review_target_index("missing"), None);
+}
+
+#[test]
+fn review_target_index_is_none_once_decided() {
+    let a = db("a");
+    let mut ws = WorkspaceState::default();
+    ws.apply_approval_event(changed(&record("apr-a", &a, "s", ApprovalState::Pending)), NOW);
+    ws.apply_approval_event(changed(&record("apr-a", &a, "s", executed(1))), NOW + 1);
+    assert_eq!(ws.review_target_index("apr-a"), None);
+}

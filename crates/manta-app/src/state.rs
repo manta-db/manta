@@ -967,6 +967,13 @@ impl WorkspaceState {
         out
     }
 
+    /// Position of a `Pending` approval among [`Self::ordered_cards`], for scrolling to it.
+    pub fn review_target_index(&self, approval_id: &str) -> Option<usize> {
+        self.ordered_cards()
+            .iter()
+            .position(|r| r.request.id == approval_id && r.state == ApprovalState::Pending)
+    }
+
     /// Replaces every worktree's undecided and running cards with `pending` (all pending
     /// records, after the event stream lagged or at startup).
     pub fn resync_approvals(&mut self, pending: Vec<ApprovalRecord>) {

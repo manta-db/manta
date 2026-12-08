@@ -504,20 +504,16 @@ impl Render for ApprovalCard {
     }
 }
 
-/// Cards in a scrollable column (docked under an agent pane or inside the drawer).
-pub fn card_stack(id: impl Into<ElementId>, cards: Vec<Entity<ApprovalCard>>) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .flex_col()
-        .gap_2p5()
-        .p_2p5()
-        .overflow_y_scroll()
-        .children(cards)
-}
-
-/// Approvals body hosted inside the right panel: every pending card, or `empty_text`.
-pub fn content(cx: &App, cards: Vec<Entity<ApprovalCard>>, empty_text: &'static str) -> Div {
+/// Approvals body hosted inside the right panel: every pending card (each one scroll item,
+/// the `highlighted` one with a 2px accent border), or `empty_text`.
+pub fn content(
+    cx: &App,
+    cards: Vec<(String, Entity<ApprovalCard>)>,
+    highlighted: Option<&str>,
+    scroll: &ScrollHandle,
+    empty_text: &'static str,
+) -> Div {
+    let p = palette(cx);
     let body = if cards.is_empty() {
         div()
             .flex_1()
@@ -525,15 +521,49 @@ pub fn content(cx: &App, cards: Vec<Entity<ApprovalCard>>, empty_text: &'static 
             .child(empty_view(IconName::ShieldCheck, empty_text, cx))
             .into_any_element()
     } else {
-        card_stack("drawer-cards", cards)
+        div()
+            .id("drawer-cards")
             .flex_1()
             .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .p_2p5()
+            .overflow_y_scroll()
+            .track_scroll(scroll)
+            .children(cards.into_iter().map(|(id, card)| {
+                let on = highlighted == Some(id.as_str());
+                div()
+                    .corner_md()
+                    .border_2()
+                    .border_color(if on { rgb(p.accent).into() } else { transparent_black() })
+                    .child(card)
+            }))
             .into_any_element()
     };
     div().flex_1().min_h_0().flex().flex_col().child(body)
 }
 
-#[allow(dead_code)] // reused by the History panel
+/// The History panel body: `history` newest first, or a note when empty.
+pub fn history_list(history: &[&HistoryEntry], cx: &App) -> Div {
+    let body = if history.is_empty() {
+        div()
+            .flex_1()
+            .min_h_0()
+            .child(empty_view(IconName::Bot, "No agent activity yet", cx))
+            .into_any_element()
+    } else {
+        div()
+            .id("session-history")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .children(history.iter().rev().map(|e| history_row(cx, e)))
+            .into_any_element()
+    };
+    div().flex_1().min_h_0().flex().flex_col().child(body)
+}
+
 fn history_row(cx: &App, entry: &HistoryEntry) -> Div {
     let p = palette(cx);
     let color = if entry.outcome.starts_with('✓') || entry.outcome.starts_with("executed") {
