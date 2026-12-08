@@ -26,7 +26,8 @@ use manta_app::connection_edit::{
     classify_change, delete_outcome,
 };
 use manta_app::connection_org::{
-    ConnectionFilter, GroupError, SectionView, create_group, delete_group, group_section_key,
+    ConnectionFilter, GroupBy, GroupError, GroupOrder, SectionView, SortBy,
+    apply_connection_drop, create_group, delete_group, group_section_key, move_group,
     rename_group,
 };
 use manta_app::er::model::{collect_available_schemas, resolve_schema_filter};
@@ -145,6 +146,7 @@ use crate::views::tabular_grid::{
 };
 use crate::views::title_bar::{self, TitleBarProps};
 use crate::views::usage_bar;
+use explorer_pane::{ConnDropTarget, DraggedConnection, DraggedGroup};
 use workspace_pane::{DraggedTab, TabDrag};
 
 /// Size of a new agent PTY until the terminal view lays out and resizes it.
@@ -280,7 +282,6 @@ pub struct Shell {
     pub(crate) linked_sql_cache: HashMap<String, Vec<manta_app::workspace_folders::LinkedSqlFile>>,
     /// Where keyboard focus returns when `rewind_dialog` closes.
     rewind_restore_focus: Option<FocusHandle>,
-    /// Connection row whose menu (Favorite, Edit…, Delete…) is open.
     /// The open "delete connection" confirm dialog.
     delete_confirm: Option<DeleteConfirm>,
     /// The open "delete group" confirm dialog (the group still has connections).
@@ -289,6 +290,11 @@ pub struct Shell {
     pub(crate) group_edit: Option<GroupEdit>,
     /// `apply_org_edit` rewrites still running; the lists settle from disk when it hits 0.
     org_edits_in_flight: usize,
+    /// Where a dragged connection or group would land in the Connections sidebar.
+    pub(crate) conn_drop: Option<ConnDropTarget>,
+    /// The connection being dragged (dimmed in the list); stale once the drag ends, so it is
+    /// read only while `has_active_drag`.
+    pub(crate) conn_dragging: Option<String>,
     /// The open "close tab while exporting" confirm dialog.
     close_export_confirm: Option<CloseExportConfirm>,
     /// The open table lifecycle confirm dialog (`Rename`, `Truncate`, `Drop`).
@@ -552,6 +558,8 @@ impl Shell {
             group_delete_confirm: None,
             group_edit: None,
             org_edits_in_flight: 0,
+            conn_drop: None,
+            conn_dragging: None,
             close_export_confirm: None,
             table_confirm: None,
             table_op_generation: 0,
@@ -4325,6 +4333,106 @@ impl Shell {
             .ok();
         })
         .detach();
+    }
+
+    /// Connection rows can be dragged onto group headers: grouped by Group, no filter.
+    pub(crate) fn can_drop_into_groups(&self, cx: &App) -> bool {
+        self.ui_prefs.connection_view.group_by == GroupBy::Group
+            && !self.connection_filter(cx).is_active()
+    }
+
+    /// Connection rows can also be reordered among each other: manual sort on top of
+    /// `can_drop_into_groups`.
+    pub(crate) fn can_drag_connections(&self, cx: &App) -> bool {
+        self.can_drop_into_groups(cx) && self.ui_prefs.connection_view.sort_by == SortBy::Manual
+    }
+
+    /// Group headers can be dragged: manual group order on top of `can_drop_into_groups`.
+    pub(crate) fn can_drag_groups(&self, cx: &App) -> bool {
+        self.can_drop_into_groups(cx)
+            && self.ui_prefs.connection_view.group_order == GroupOrder::Manual
+    }
+
+    /// A sidebar drag starts: `id` is the dragged connection (`None` for a group).
+    pub(crate) fn start_conn_drag(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        self.conn_dragging = id;
+        self.conn_drop = None;
+        cx.notify();
+    }
+
+    /// Records where the sidebar drag would land.
+    pub(crate) fn set_conn_drop(&mut self, target: Option<ConnDropTarget>, cx: &mut Context<Self>) {
+        if self.conn_drop != target {
+            self.conn_drop = target;
+            cx.notify();
+        }
+    }
+
+    /// Forgets the sidebar drop target when `left` says the pointer left it.
+    pub(crate) fn leave_conn_drop(
+        &mut self,
+        left: impl Fn(&ConnDropTarget) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.conn_drop.as_ref().is_some_and(left) {
+            self.conn_drop = None;
+            cx.notify();
+        }
+    }
+
+    /// Whether dropping group `name` on `target` changes the group order.
+    pub(crate) fn group_drop_moves(&self, name: &str, target: &ConnDropTarget) -> bool {
+        let before = match target {
+            ConnDropTarget::GroupHeader(b) => Some(b.as_str()),
+            ConnDropTarget::GroupEnd => None,
+            ConnDropTarget::Row(_) => return false,
+        };
+        let mut groups = self.connection_groups.clone();
+        move_group(&mut groups, name, before);
+        groups != self.connection_groups
+    }
+
+    /// Drops `dragged` on the recorded row or group-header target.
+    pub(crate) fn drop_connection(&mut self, dragged: &DraggedConnection, cx: &mut Context<Self>) {
+        self.conn_dragging = None;
+        cx.notify();
+        let Some(ConnDropTarget::Row(pos)) = self.conn_drop.take() else {
+            return;
+        };
+        let Loadable::Ready(list) = &self.connections else {
+            return;
+        };
+        let id = dragged.id.clone();
+        if !apply_connection_drop(&mut list.clone(), &id, &pos) {
+            return;
+        }
+        self.apply_org_edit(
+            move |conns, _| {
+                apply_connection_drop(conns, &id, &pos);
+            },
+            cx,
+        );
+    }
+
+    /// Drops the dragged group before the recorded group header, or at the end.
+    pub(crate) fn drop_group(&mut self, dragged: &DraggedGroup, cx: &mut Context<Self>) {
+        self.conn_dragging = None;
+        cx.notify();
+        let Some(target) = self.conn_drop.take() else {
+            return;
+        };
+        if !self.group_drop_moves(&dragged.name, &target) {
+            return;
+        }
+        let name = dragged.name.clone();
+        let before = match target {
+            ConnDropTarget::GroupHeader(b) => Some(b),
+            _ => None,
+        };
+        self.apply_org_edit(
+            move |_, groups| move_group(groups, &name, before.as_deref()),
+            cx,
+        );
     }
 
     /// Adds group `name` to the sidebar. The error is shown inline by the caller.

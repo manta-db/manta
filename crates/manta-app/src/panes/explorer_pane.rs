@@ -19,8 +19,8 @@ use gpui_kit::component::{Icon, Selectable, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_org::{
-    ConnectionFilter, ConnectionSection, GroupBy, GroupOrder, SectionKind, SortBy, build_sections,
-    set_connection_group,
+    ConnectionFilter, ConnectionSection, DropPos, GroupBy, GroupOrder, SectionKind, SortBy,
+    build_sections, set_connection_group,
 };
 use manta_app::connection_url::copy_text;
 use manta_app::ui::prefs::ConnectionViewPrefs;
@@ -374,11 +374,21 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                     )
                     .into_any_element()
             } else {
+                let ungrouped_header = sections
+                    .iter()
+                    .any(|s| s.kind == SectionKind::Ungrouped && s.show_header);
+                let drop_tail = cx.has_active_drag() && shell.can_drop_into_groups(cx);
                 div()
                     .id("connection-list")
                     .flex_1()
                     .overflow_y_scroll()
                     .pb_2()
+                    .on_drop(cx.listener(|this, dragged: &DraggedConnection, _, cx| {
+                        this.drop_connection(dragged, cx);
+                    }))
+                    .on_drop(cx.listener(|this, dragged: &DraggedGroup, _, cx| {
+                        this.drop_group(dragged, cx);
+                    }))
                     .children({
                         // The new-group row goes after the last group section.
                         let new_row_at = sections
@@ -396,6 +406,9 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                             rows.insert(new_row_at, group_edit_row(shell, p).into_any_element());
                         }
                         rows
+                    })
+                    .when(drop_tail, |d| {
+                        d.child(list_drop_tail(shell, p, ungrouped_header, cx))
                     })
                     .into_any_element()
             }
@@ -1394,6 +1407,160 @@ struct ConnRowProps<'a> {
     pending_approvals: usize,
     active_tag: Option<&'a str>,
     show_tags: bool,
+    /// The row starts a drag.
+    draggable: bool,
+    /// The row is a before/after drop target.
+    reorder: bool,
+    /// The row is the one being dragged.
+    dimmed: bool,
+    /// Insertion bar on the row's top (`true`) or bottom (`false`) edge.
+    bar: Option<bool>,
+}
+
+/// A connection row being dragged in the sidebar: what the drop needs, plus the ghost's look.
+#[derive(Clone)]
+pub(crate) struct DraggedConnection {
+    pub id: String,
+    pub name: String,
+    pub engine: EngineKind,
+}
+
+/// A group header being dragged in the sidebar.
+#[derive(Clone)]
+pub(crate) struct DraggedGroup {
+    pub name: String,
+}
+
+/// Where a sidebar drag would land.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ConnDropTarget {
+    /// A dragged connection: before/after a row, or into a group.
+    Row(DropPos),
+    /// A dragged group: before this group.
+    GroupHeader(String),
+    /// A dragged group: after the last group.
+    GroupEnd,
+}
+
+/// The floating ghost of a dragged row or group header: row look, accent border, shadow.
+fn drag_ghost(p: &Palette) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .px_2()
+        .py(px(4.))
+        .rounded(px(7.))
+        .bg(rgb(p.popover))
+        .border_1()
+        .border_color(rgb(p.accent))
+        .shadow_lg()
+        .text_size(px(12.))
+        .text_color(rgb(p.text))
+}
+
+impl Render for DraggedConnection {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        drag_ghost(p)
+            .child(engine_badge(self.engine, px(18.), cx))
+            .child(self.name.clone())
+    }
+}
+
+impl Render for DraggedGroup {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        drag_ghost(p)
+            .child(
+                Icon::new(IconName::FolderClosed)
+                    .size(px(11.))
+                    .text_color(rgb(p.muted)),
+            )
+            .child(self.name.clone())
+    }
+}
+
+/// While a dragged connection is over the element, `target` is the drop target; leaving
+/// clears it.
+fn conn_drop_zone(
+    target: ConnDropTarget,
+    cx: &Context<Shell>,
+) -> impl Fn(&DragMoveEvent<DraggedConnection>, &mut Window, &mut App) + 'static {
+    cx.listener(move |this, e: &DragMoveEvent<DraggedConnection>, _, cx| {
+        if e.bounds.contains(&e.event.position) {
+            this.set_conn_drop(Some(target.clone()), cx);
+        } else {
+            this.leave_conn_drop(|t| *t == target, cx);
+        }
+    })
+}
+
+/// `conn_drop_zone` for a dragged group; a drop that would not move it shows nothing.
+fn group_drop_zone(
+    target: ConnDropTarget,
+    cx: &Context<Shell>,
+) -> impl Fn(&DragMoveEvent<DraggedGroup>, &mut Window, &mut App) + 'static {
+    cx.listener(move |this, e: &DragMoveEvent<DraggedGroup>, _, cx| {
+        if !e.bounds.contains(&e.event.position) {
+            this.leave_conn_drop(|t| *t == target, cx);
+            return;
+        }
+        let name = e.drag(cx).name.clone();
+        let target = this.group_drop_moves(&name, &target).then(|| target.clone());
+        this.set_conn_drop(target, cx);
+    })
+}
+
+/// Dashed accent outline and 13% accent fill on a targeted group header or drop area.
+fn drop_highlight<E: Styled>(el: E, p: &Palette) -> E {
+    el.border_1()
+        .border_dashed()
+        .border_color(rgb(p.accent))
+        .bg(with_alpha(p.accent, 0.13))
+}
+
+/// The 2px accent insertion line with a dot, on the top or bottom edge of its parent.
+fn drop_bar(p: &Palette, top: bool) -> Div {
+    div()
+        .absolute()
+        .left(px(4.))
+        .right(px(4.))
+        .h(px(2.))
+        .rounded(px(2.))
+        .bg(rgb(p.accent))
+        .when(top, |d| d.top(px(-2.)))
+        .when(!top, |d| d.bottom(px(-2.)))
+        .child(
+            div()
+                .absolute()
+                .left(px(-3.))
+                .top(px(-3.))
+                .size(px(8.))
+                .rounded_full()
+                .bg(rgb(p.accent)),
+        )
+}
+
+/// Space after the last section while dragging: a group dropped here goes last, a connection
+/// goes to Ungrouped. The group bar shows here only without an Ungrouped header to carry it.
+fn list_drop_tail(shell: &Shell, p: &Palette, ungrouped_header: bool, cx: &Context<Shell>) -> Div {
+    let into_ungrouped = ConnDropTarget::Row(DropPos::IntoGroup(None));
+    let target = shell.conn_drop.as_ref();
+    div()
+        .relative()
+        .mx(px(6.))
+        .h(px(24.))
+        .rounded(px(5.))
+        .when(target == Some(&into_ungrouped), |d| drop_highlight(d, p))
+        .when(
+            !ungrouped_header && target == Some(&ConnDropTarget::GroupEnd),
+            |d| d.child(drop_bar(p, true)),
+        )
+        .on_drag_move(conn_drop_zone(into_ungrouped, cx))
+        .when(shell.can_drag_groups(cx), |d| {
+            d.on_drag_move(group_drop_zone(ConnDropTarget::GroupEnd, cx))
+        })
 }
 
 fn render_section(
@@ -1443,8 +1610,35 @@ fn render_section(
             .group_edit
             .as_ref()
             .is_some_and(|e| e.target.as_deref() == group_name.as_deref());
+
+    // Drag and drop (full list only): group and Ungrouped headers take dragged connections
+    // (into that group) and dragged groups (before that group / last).
+    let conn_drop = if cx.has_active_drag() {
+        shell.conn_drop.as_ref()
+    } else {
+        None
+    };
+    let into_target = match &section.kind {
+        SectionKind::Group(name) => Some(Some(name.clone())),
+        SectionKind::Ungrouped => Some(None),
+        _ => None,
+    }
+    .filter(|_| interactive && section.show_header && shell.can_drop_into_groups(cx))
+    .map(|group| ConnDropTarget::Row(DropPos::IntoGroup(group)));
+    let group_target = match &section.kind {
+        SectionKind::Group(name) => Some(ConnDropTarget::GroupHeader(name.clone())),
+        SectionKind::Ungrouped => Some(ConnDropTarget::GroupEnd),
+        _ => None,
+    }
+    .filter(|_| interactive && section.show_header && shell.can_drag_groups(cx));
+    let header_lit = into_target.is_some() && conn_drop == into_target.as_ref();
+    let header_bar = group_target.is_some() && conn_drop == group_target.as_ref();
+    let drag_group = group_name.clone().filter(|_| shell.can_drag_groups(cx));
+
     let header = div()
-        .id(header_id)
+        .id(header_id.clone())
+        .group(header_id.clone())
+        .relative()
         .flex()
         .items_center()
         .gap_1()
@@ -1453,11 +1647,35 @@ fn render_section(
         .px_1p5()
         .py(px(3.))
         .rounded(px(5.))
+        // The 1px dashed outline replaces 1px of padding so the header keeps its size.
+        .when(header_lit, |d| drop_highlight(d, p).px(px(5.)).py(px(2.)))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(p.hover)))
+        .when(!header_lit, |d| d.hover(|s| s.bg(rgb(p.hover))))
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.toggle_connection_group(toggle_key.clone(), cx)
         }))
+        .when_some(into_target.clone(), |d, target| {
+            d.on_drag_move(conn_drop_zone(target, cx))
+        })
+        .when_some(group_target, |d, target| d.on_drag_move(group_drop_zone(target, cx)))
+        .when_some(drag_group, |d, name| {
+            let weak = cx.entity().downgrade();
+            d.on_drag(DraggedGroup { name }, move |group, _, _, cx| {
+                weak.update(cx, |this, cx| this.start_conn_drag(None, cx)).ok();
+                cx.new(|_| group.clone())
+            })
+            // Drag handle: a muted glyph shown on hover.
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(10.))
+                    .text_color(rgb(p.muted))
+                    .invisible()
+                    .group_hover(header_id.clone(), |s| s.visible())
+                    .child("⋮⋮"),
+            )
+        })
+        .when(header_bar, |d| d.child(drop_bar(p, true)))
         .child(
             Icon::new(if collapsed {
                 IconName::ChevronRight
@@ -1556,8 +1774,12 @@ fn render_section(
                         .border_1()
                         .border_dashed()
                         .border_color(rgb(p.border))
+                        .when(header_lit, |d| drop_highlight(d, p))
                         .text_size(px(11.))
                         .text_color(rgb(p.muted))
+                        .when_some(into_target.clone(), |d, target| {
+                            d.on_drag_move(conn_drop_zone(target, cx))
+                        })
                         .child("Drop connections here"),
                 )
             },
@@ -1569,9 +1791,21 @@ fn render_section(
                 (_, true) => "fav",
                 (_, false) => "row",
             };
+            let draggable = interactive && !in_favorites && shell.can_drop_into_groups(cx);
+            let reorder = draggable && shell.can_drag_connections(cx);
+            let dragged = shell.conn_dragging.as_deref().filter(|_| cx.has_active_drag());
             d.children(section.items.into_iter().map(|conn| {
                 let selected = shell.state.selected_connection() == Some(conn.id.as_str());
                 let badge = shell.state.connection_badge_count(&conn.id);
+                let bar = match conn_drop {
+                    Some(ConnDropTarget::Row(DropPos::Before(t))) if reorder && *t == conn.id => {
+                        Some(true)
+                    }
+                    Some(ConnDropTarget::Row(DropPos::After(t))) if reorder && *t == conn.id => {
+                        Some(false)
+                    }
+                    _ => None,
+                };
                 connection_row(
                     p,
                     ConnRowProps {
@@ -1582,6 +1816,10 @@ fn render_section(
                         groups: &shell.connection_groups,
                         active_tag: filter.tag.as_deref(),
                         show_tags,
+                        draggable,
+                        reorder,
+                        dimmed: draggable && dragged == Some(conn.id.as_str()),
+                        bar,
                     },
                     cx,
                 )
@@ -1621,6 +1859,10 @@ fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<Shell>) -> 
         pending_approvals,
         active_tag,
         show_tags,
+        draggable,
+        reorder,
+        dimmed,
+        bar,
     } = props;
     let id = conn.id.clone();
     let star_id = conn.id.clone();
@@ -1644,6 +1886,7 @@ fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<Shell>) -> 
     div()
         .id(group.clone())
         .group(group.clone())
+        .relative()
         .flex()
         .flex_col()
         .gap_0p5()
@@ -1656,10 +1899,55 @@ fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<Shell>) -> 
         .cursor_pointer()
         .when(selected, |d| d.bg(rgb(p.selected)))
         .when(!selected, |d| d.hover(|s| s.bg(rgb(p.hover))))
+        .when(dimmed, |d| d.opacity(0.35))
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             this.focus.focus(window, cx);
             this.select_connection(id.clone(), cx);
         }))
+        .when(draggable, |d| {
+            let weak = cx.entity().downgrade();
+            let payload = DraggedConnection {
+                id: conn.id.clone(),
+                name: conn.name.clone(),
+                engine: conn.engine,
+            };
+            d.on_drag(payload, move |dragged, _, _, cx| {
+                weak.update(cx, |this, cx| this.start_conn_drag(Some(dragged.id.clone()), cx))
+                    .ok();
+                cx.new(|_| dragged.clone())
+            })
+        })
+        .when(reorder, |d| {
+            let row_id = conn.id.clone();
+            d.on_drag_move(cx.listener(
+                move |this, e: &DragMoveEvent<DraggedConnection>, _, cx| {
+                    if !e.bounds.contains(&e.event.position) {
+                        this.leave_conn_drop(
+                            |t| {
+                                matches!(
+                                    t,
+                                    ConnDropTarget::Row(DropPos::Before(x) | DropPos::After(x))
+                                        if *x == row_id
+                                )
+                            },
+                            cx,
+                        );
+                        return;
+                    }
+                    // Over its own row the drop would do nothing.
+                    let target = (e.drag(cx).id != row_id).then(|| {
+                        let after = e.event.position.y > e.bounds.center().y;
+                        ConnDropTarget::Row(if after {
+                            DropPos::After(row_id.clone())
+                        } else {
+                            DropPos::Before(row_id.clone())
+                        })
+                    });
+                    this.set_conn_drop(target, cx);
+                },
+            ))
+        })
+        .when_some(bar, |d, top| d.child(drop_bar(p, top)))
         .context_menu(row_menu)
         .child(
             div()
