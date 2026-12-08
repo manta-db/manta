@@ -202,6 +202,9 @@ pub(crate) struct GroupEdit {
     pub target: Option<String>,
     pub input: Entity<InputState>,
     pub error: Option<String>,
+    /// Set once the input has had focus; a Blur before that is the popup menu handing
+    /// focus back, not the user leaving.
+    focused_once: bool,
     _sub: Subscription,
 }
 
@@ -293,8 +296,8 @@ pub struct Shell {
     group_delete_confirm: Option<GroupDeleteConfirm>,
     /// The inline new-group / rename-group input in the Connections sidebar.
     pub(crate) group_edit: Option<GroupEdit>,
-    /// Counts `apply_org_edit` calls so only the latest result settles the lists.
-    org_edit_seq: u64,
+    /// `apply_org_edit` rewrites still running; the lists settle from disk when it hits 0.
+    org_edits_in_flight: usize,
     /// The open "close tab while exporting" confirm dialog.
     close_export_confirm: Option<CloseExportConfirm>,
     /// The open table lifecycle confirm dialog (`Rename`, `Truncate`, `Drop`).
@@ -558,7 +561,7 @@ impl Shell {
             delete_confirm: None,
             group_delete_confirm: None,
             group_edit: None,
-            org_edit_seq: 0,
+            org_edits_in_flight: 0,
             close_export_confirm: None,
             table_confirm: None,
             table_op_generation: 0,
@@ -4314,8 +4317,7 @@ impl Shell {
             edit(&mut scratch, &mut self.connection_groups);
         }
         cx.notify();
-        self.org_edit_seq += 1;
-        let seq = self.org_edit_seq;
+        self.org_edits_in_flight += 1;
         let store = self.services.store.clone();
         let job = self
             .services
@@ -4324,30 +4326,22 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let outcome = job.await;
             this.update(cx, |shell, cx| {
-                // A newer edit is in flight: its result settles the lists, not this one.
-                let latest = shell.org_edit_seq == seq;
+                // Jobs finish in any order, so no single result is applied: once the last
+                // one is done, both files are re-read.
                 match outcome {
-                    Ok(Ok((list, groups))) => {
-                        if latest {
-                            shell.connections = Loadable::Ready(list);
-                            shell.connection_groups = groups;
-                        }
-                    }
-                    Ok(Err(err)) => shell.org_edit_failed(latest, err.to_string(), cx),
-                    Err(err) => shell.org_edit_failed(latest, err.to_string(), cx),
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => shell.delete_error = Some(format!("Couldn't save: {err}")),
+                    Err(err) => shell.delete_error = Some(format!("Couldn't save: {err}")),
+                }
+                shell.org_edits_in_flight -= 1;
+                if shell.org_edits_in_flight == 0 {
+                    shell.reload_connections(cx);
                 }
                 cx.notify();
             })
             .ok();
         })
         .detach();
-    }
-
-    fn org_edit_failed(&mut self, latest: bool, err: String, cx: &mut Context<Self>) {
-        if latest {
-            self.reload_connections(cx);
-        }
-        self.delete_error = Some(format!("Couldn't save: {err}"));
     }
 
     /// Adds group `name` to the sidebar. The error is shown inline by the caller.
@@ -4478,21 +4472,32 @@ impl Shell {
             window,
             |shell, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { .. } => shell.commit_group_edit(window, cx),
-                InputEvent::Blur => shell.cancel_group_edit(window, cx),
+                InputEvent::Focus => {
+                    if let Some(edit) = shell.group_edit.as_mut() {
+                        edit.focused_once = true;
+                    }
+                }
+                InputEvent::Blur => {
+                    if shell.group_edit.as_ref().is_some_and(|e| e.focused_once) {
+                        shell.cancel_group_edit(window, cx);
+                    }
+                }
                 InputEvent::Change => {
                     if let Some(edit) = shell.group_edit.as_mut() {
                         edit.error = None;
                         cx.notify();
                     }
                 }
-                _ => {}
             },
         );
-        input.focus_handle(cx).focus(window, cx);
+        // Deferred: the popup menu that opened this restores its own focus as it closes.
+        let handle = input.focus_handle(cx);
+        window.defer(cx, move |window, cx| handle.focus(window, cx));
         self.group_edit = Some(GroupEdit {
             target,
             input,
             error: None,
+            focused_once: false,
             _sub,
         });
         cx.notify();
