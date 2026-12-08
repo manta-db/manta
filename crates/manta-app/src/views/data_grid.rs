@@ -41,10 +41,6 @@ use manta_app::ui::tokens::{
 };
 use manta_core::driver::{ColumnInfo, QueryResult, Value};
 
-#[allow(dead_code)] // Retained for legacy callers until Task 12 removes remaining consumers.
-pub const ROW_HEIGHT: f32 = 28.;
-#[allow(dead_code)] // Retained for legacy callers until Task 12 removes remaining consumers.
-pub const MONO_SIZE: f32 = 11.5;
 /// Rows sampled when sizing columns.
 const WIDTH_SAMPLE: usize = 50;
 

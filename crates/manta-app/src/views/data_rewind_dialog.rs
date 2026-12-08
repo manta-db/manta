@@ -19,18 +19,18 @@ use manta_app::rewind::{
     format_snapshot_time, format_value_short,
 };
 use manta_app::state::now_ms;
-use manta_app::ui::chrome::{ModalKind, empty_state, modal_shell, modal_spec};
+use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, empty_state, modal_shell, modal_spec, ui_rem};
 use manta_app::ui::components::{
     COUNT_CHIP_ALPHA, composite, error_state, ghost_button, pill, primary_button,
 };
-use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
+use manta_app::ui::theme_runtime::{mono_font, mono_font_size, palette, with_alpha};
+use manta_app::ui::tokens::TypeRole;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::DriverProvider as _;
 use manta_drivers::manager::ConnectionManager;
 use tokio::runtime::Handle;
 
 use crate::Services;
-use crate::views::data_grid::MONO_SIZE;
 use crate::views::schema_inspector::highlighted_sql;
 
 const BODY_HEIGHT: f32 = 440.;
@@ -308,7 +308,7 @@ impl Render for DataRewindDialog {
                 Loadable::Failed(e) => {
                     list = list.child(
                         div()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.danger))
                             .p_2()
                             .child(e.to_string()),
@@ -348,7 +348,7 @@ impl Render for DataRewindDialog {
                                 }))
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .type_role(TypeRole::Body)
                                         .font_weight(if active {
                                             FontWeight::SEMIBOLD
                                         } else {
@@ -359,14 +359,14 @@ impl Render for DataRewindDialog {
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.muted))
                                         .child(summary),
                                 )
                                 .when(skipped > 0, |d| {
                                     d.child(
                                         div()
-                                            .text_xs()
+                                            .type_role(TypeRole::Secondary)
                                             .text_color(rgb(p.warning))
                                             .child(format!("{skipped} value(s) >1 MiB skipped")),
                                     )
@@ -377,7 +377,7 @@ impl Render for DataRewindDialog {
             }
 
             div()
-                .w(px(228.))
+                .w(ui_rem(228.))
                 .flex_none()
                 .flex()
                 .flex_col()
@@ -388,15 +388,14 @@ impl Render for DataRewindDialog {
                 .border_color(rgb(p.border))
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .type_role(TypeRole::GroupLabel)
                         .text_color(rgb(p.muted))
                         .child("SAVES (LAST 7 DAYS)"),
                 )
                 .child(list)
                 .child(
                     div()
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child("* Inserts are not auto-rewound."),
                 )
@@ -439,8 +438,7 @@ impl Render for DataRewindDialog {
                     .bg(rgb(p.panel))
                     .border_b_1()
                     .border_color(rgb(p.border))
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
+                    .type_role(TypeRole::ColHeader)
                     .text_color(rgb(p.muted))
                     .child(div().w(px(22.)).child(""))
                     .child(div().w(px(96.)).child("PK"))
@@ -542,7 +540,7 @@ impl Render for DataRewindDialog {
                                 div()
                                     .w(px(22.))
                                     .font_family(mono_font(cx))
-                                    .text_xs()
+                                    .text_size(px(mono_font_size(cx)))
                                     .text_color(rgb(if checked { p.accent } else { p.muted }))
                                     .child(if !can_select {
                                         "—"
@@ -556,7 +554,7 @@ impl Render for DataRewindDialog {
                                 div()
                                     .w(px(96.))
                                     .font_family(mono_font(cx))
-                                    .text_xs()
+                                    .text_size(px(mono_font_size(cx)))
                                     .text_color(rgb(p.text))
                                     .truncate()
                                     .child(pk_label),
@@ -564,7 +562,7 @@ impl Render for DataRewindDialog {
                             .child(
                                 div()
                                     .w(px(96.))
-                                    .text_xs()
+                                    .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.muted))
                                     .truncate()
                                     .child(col_text),
@@ -574,7 +572,7 @@ impl Render for DataRewindDialog {
                                     .flex_1()
                                     .min_w_0()
                                     .font_family(mono_font(cx))
-                                    .text_xs()
+                                    .text_size(px(mono_font_size(cx)))
                                     .text_color(rgb(if is_drifted { p.warning } else { p.muted }))
                                     .truncate()
                                     .child(cur_text),
@@ -584,7 +582,7 @@ impl Render for DataRewindDialog {
                                     .flex_1()
                                     .min_w_0()
                                     .font_family(mono_font(cx))
-                                    .text_xs()
+                                    .text_size(px(mono_font_size(cx)))
                                     .text_color(rgb(p.success))
                                     .truncate()
                                     .child(restore_text),
@@ -616,15 +614,14 @@ impl Render for DataRewindDialog {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .type_role(TypeRole::GroupLabel)
                                     .text_color(rgb(p.muted))
                                     .child("SQL PREVIEW"),
                             )
                             .when(drifted_count > 0, |d| {
                                 d.child(
                                     div()
-                                        .text_xs()
+                                        .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.warning))
                                         .child(format!(
                                             "{drifted_count} drifted row(s) unchecked by default"
@@ -638,7 +635,7 @@ impl Render for DataRewindDialog {
                             .max_h(px(110.))
                             .overflow_y_scroll()
                             .font_family(mono_font(cx))
-                            .text_size(px(MONO_SIZE))
+                            .text_size(px(mono_font_size(cx)))
                             .child(if preview_sql.is_empty() {
                                 div()
                                     .text_color(rgb(p.muted))
@@ -661,15 +658,18 @@ impl Render for DataRewindDialog {
         };
 
         let footer_note = if let Some(err) = &self.status_error {
-            div().text_xs().text_color(rgb(p.danger)).child(err.clone())
+            div()
+                .type_role(TypeRole::Secondary)
+                .text_color(rgb(p.danger))
+                .child(err.clone())
         } else if read_only {
             div()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.warning))
                 .child("Connection is read-only; restore is disabled.")
         } else {
             div()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .child("Runs in 1 transaction · does not undo triggers or cascades.")
         };
@@ -697,7 +697,7 @@ impl Render for DataRewindDialog {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child(format!(
                         "{} · {} · local encrypted",
@@ -715,7 +715,7 @@ impl Render for DataRewindDialog {
             .into_any_element();
 
         let body = div()
-            .h(px(BODY_HEIGHT))
+            .h(ui_rem(BODY_HEIGHT))
             .flex_shrink_1()
             .flex()
             .min_h_0()

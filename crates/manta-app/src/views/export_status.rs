@@ -15,8 +15,10 @@ use manta_app::export::dialog::{
     ExportDialogModel, failure_text, progress_label, rows_word, size_label,
 };
 use manta_app::export::run::{ExportProgress, ExportSummary};
+use manta_app::ui::chrome::TypeStyleExt as _;
 use manta_app::ui::components::{ghost_button, icon_button};
 use manta_app::ui::theme_runtime::{mono_font, palette};
+use manta_app::ui::tokens::TypeRole;
 
 const BAR_WIDTH: f32 = 180.;
 /// What the bar and the file name keep in a narrow pane.
@@ -93,7 +95,7 @@ pub fn render_strip(
             .py_1()
             .border_t_1()
             .border_color(rgb(p.border))
-            .text_size(px(11.))
+            .type_role(TypeRole::Secondary)
             .child(
                 div()
                     .flex()
@@ -157,7 +159,7 @@ pub struct ToastActions {
 /// (whose element must be `relative`); `None` while Idle or Running.
 pub fn render_toast(state: &ExportState, actions: ToastActions, cx: &App) -> Option<Stateful<Div>> {
     let p = palette(cx);
-    let detail = || div().text_size(px(11.)).text_color(rgb(p.muted));
+    let detail = || div().type_role(TypeRole::Secondary).text_color(rgb(p.muted));
     let (icon, color, title, detail) = match state {
         ExportState::Idle | ExportState::Running { .. } => return None,
         ExportState::Done(summary) => (
@@ -243,7 +245,7 @@ pub fn render_toast(state: &ExportState, actions: ToastActions, cx: &App) -> Opt
             .border_color(rgb(p.popover_border))
             .bg(rgb(p.popover))
             .shadow_lg()
-            .text_size(px(12.))
+            .type_role(TypeRole::Body)
             .text_color(rgb(p.text))
             .child(
                 Icon::new(icon)
@@ -259,7 +261,7 @@ pub fn render_toast(state: &ExportState, actions: ToastActions, cx: &App) -> Opt
                     .flex_1()
                     .min_w_0()
                     .gap_0p5()
-                    .child(div().truncate().child(title))
+                    .child(div().font_weight(FontWeight::MEDIUM).truncate().child(title))
                     .children(detail),
             )
             .children(button)

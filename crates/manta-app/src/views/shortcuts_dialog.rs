@@ -9,13 +9,14 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec};
+use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec, ui_rem};
 use manta_app::ui::components::{ghost_button, icon_button, kbd, section_label};
 use manta_app::ui::shortcuts::{
     effective_shortcut_label, filter_shortcut_entries, find_shortcut_conflict,
     keystroke_to_binding, rebind_keys, shortcut_reference_entries,
 };
 use manta_app::ui::theme_runtime::{current_ui_prefs, palette, save_ui_prefs, with_alpha};
+use manta_app::ui::tokens::TypeRole;
 
 const BODY_HEIGHT: f32 = 440.;
 
@@ -213,7 +214,7 @@ impl Render for ShortcutsDialog {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_sm()
+                    .type_role(TypeRole::Body)
                     .text_color(rgb(p.muted))
                     .child(format!("No shortcuts matching \"{}\"", query.trim())),
             );
@@ -238,7 +239,7 @@ impl Render for ShortcutsDialog {
 
                 let mut row_el = div()
                     .id(("shortcut-row", idx))
-                    .h(px(30.))
+                    .h(ui_rem(30.))
                     .px_2()
                     .rounded(px(6.))
                     .flex()
@@ -260,7 +261,7 @@ impl Render for ShortcutsDialog {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_sm()
+                            .type_role(TypeRole::Body)
                             .text_color(rgb(if entry.rebindable() { p.text } else { p.muted }))
                             .child(entry.action),
                     );
@@ -269,7 +270,7 @@ impl Render for ShortcutsDialog {
                     row_el = row_el.child(
                         div()
                             .flex_none()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(p.accent))
                             .child("Press keys… (Esc to cancel)"),
@@ -304,7 +305,7 @@ impl Render for ShortcutsDialog {
         }
 
         let body = div()
-            .h(px(BODY_HEIGHT))
+            .h(ui_rem(BODY_HEIGHT))
             .flex_shrink_1()
             .flex()
             .flex_col()
@@ -319,7 +320,7 @@ impl Render for ShortcutsDialog {
                         .border_b_1()
                         .border_color(rgb(p.border))
                         .bg(with_alpha(color, 0.1))
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(color))
                         .child(msg),
                 )
@@ -339,7 +340,7 @@ impl Render for ShortcutsDialog {
             format!("{shown} of {total} shortcuts")
         };
         let footer_left = div()
-            .text_size(px(11.))
+            .type_role(TypeRole::Secondary)
             .text_color(rgb(p.muted))
             .child(footer_text)
             .into_any_element();

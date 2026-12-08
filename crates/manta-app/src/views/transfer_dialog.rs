@@ -22,9 +22,10 @@ use manta_app::transfer::{
     build_transfer_plan, order_tables_by_fk, run_multi_table_transfer, run_table_transfer,
     validate_transfer_target,
 };
-use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec};
+use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec, ui_rem};
 use manta_app::ui::components::{danger_button, ghost_button, primary_button};
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
+use manta_app::ui::tokens::TypeRole;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
 use manta_core::driver::{DriverProvider as _, ObjectSchema};
 use manta_drivers::manager::ConnectionManager;
@@ -987,22 +988,29 @@ impl TransferDialog {
             .flex()
             .flex_col()
             .gap_3()
-            .text_xs()
+            .type_role(TypeRole::Body)
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(div().w(px(80.)).text_color(rgb(p.muted)).child("Target"))
+                    .child(
+                        div()
+                            .w(ui_rem(80.))
+                            .type_role(TypeRole::Body)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(p.text))
+                            .child("Target"),
+                    )
                     .child(conn_picker)
                     .child(db_picker),
             )
             .when_some(self.dbs_error.as_ref(), |d, err| {
                 d.child(
                     div()
-                        .pl(px(88.))
-                        .text_size(px(11.))
+                        .pl(ui_rem(88.))
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.warning))
                         .child(format!("Could not list target databases: {err}")),
                 )
@@ -1012,7 +1020,14 @@ impl TransferDialog {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().w(px(80.)).text_color(rgb(p.muted)).child("Table prefix"))
+                    .child(
+                        div()
+                            .w(ui_rem(80.))
+                            .type_role(TypeRole::Body)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(p.text))
+                            .child("Table prefix"),
+                    )
                     .child(
                         div()
                             .w(px(260.))
@@ -1184,7 +1199,7 @@ impl TransferDialog {
             None => format!("{} · {}", self.src_conn_name, self.src_key.database),
         };
         let subtitle = div()
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .text_color(rgb(p.muted))
             .child(src_scope)
             .into_any_element();
@@ -1329,7 +1344,7 @@ impl Render for TransferDialog {
             .flex()
             .flex_col()
             .gap_3()
-            .text_xs()
+            .type_role(TypeRole::Body)
             .child(
                 div()
                     .flex()
@@ -1340,7 +1355,13 @@ impl Render for TransferDialog {
                     .bg(rgb(p.sidebar2))
                     .border_1()
                     .border_color(rgb(p.border))
-                    .child(div().text_color(rgb(p.muted)).child("Source:"))
+                    .child(
+                        div()
+                            .type_role(TypeRole::Body)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(p.muted))
+                            .child("Source:"),
+                    )
                     .child(
                         div()
                             .font_family(mono.clone())
@@ -1360,15 +1381,22 @@ impl Render for TransferDialog {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(div().w(px(80.)).text_color(rgb(p.muted)).child("Target"))
+                    .child(
+                        div()
+                            .w(ui_rem(80.))
+                            .type_role(TypeRole::Body)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(p.text))
+                            .child("Target"),
+                    )
                     .child(conn_picker)
                     .child(db_picker),
             )
             .when_some(self.dbs_error.as_ref(), |d, err| {
                 d.child(
                     div()
-                        .pl(px(88.))
-                        .text_size(px(11.))
+                        .pl(ui_rem(88.))
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.warning))
                         .child(format!("Could not list target databases: {err}")),
                 )
@@ -1378,7 +1406,14 @@ impl Render for TransferDialog {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().w(px(80.)).text_color(rgb(p.muted)).child("Table name"))
+                    .child(
+                        div()
+                            .w(ui_rem(80.))
+                            .type_role(TypeRole::Body)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(p.text))
+                            .child("Table name"),
+                    )
                     .child(
                         div()
                             .w(px(260.))
@@ -1448,7 +1483,7 @@ impl Render for TransferDialog {
                             .child(
                                 div()
                                     .flex_1()
-                                    .child(Input::new(&self.prod_confirm_input).xsmall()),
+                                    .child(Input::new(&self.prod_confirm_input).small()),
                             ),
                     )
                 },
@@ -1584,7 +1619,7 @@ impl Render for TransferDialog {
         let weak_close = cx.entity().downgrade();
 
         let subtitle = div()
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .text_color(rgb(p.muted))
             .child(format!("{} · {}", self.src_conn_name, self.src_object))
             .into_any_element();

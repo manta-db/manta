@@ -16,11 +16,12 @@ use manta_app::manta_bundle::{
     BundleEntry, classify_bundle_duplicates, export_encrypted_manta, export_plain_manta,
     import_manta_str, is_encrypted_manta, strip_secret_refs, sync_linked_connection_folder,
 };
-use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec};
+use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec, ui_rem};
 use manta_app::ui::components::{
     danger_button, engine_badge, ghost_button, icon_button, pill, primary_button, section_label,
 };
 use manta_app::ui::theme_runtime::{current_ui_prefs, palette, save_ui_prefs, with_alpha};
+use manta_app::ui::tokens::TypeRole;
 use manta_core::connection::{ConnectionConfig, ResolvedSecrets};
 use manta_drivers::store::{ConnectionStore, SecretEdit, SecretEdits};
 
@@ -586,7 +587,7 @@ impl Render for MantaBundleDialog {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_sm()
+                                    .type_role(TypeRole::Body)
                                     .text_color(rgb(p.text))
                                     .child(format!(
                                         "Export {selected_count} of {} saved connection(s) as a portable .manta file.",
@@ -665,7 +666,7 @@ impl Render for MantaBundleDialog {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .truncate()
-                                                .text_xs()
+                                                .type_role(TypeRole::Body)
                                                 .text_color(rgb(p.text))
                                                 .child(conn.name.clone()),
                                         )
@@ -684,7 +685,7 @@ impl Render for MantaBundleDialog {
                     .when(!self.encrypt_export, |d| {
                         d.child(
                             div()
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child("Plain .manta strips all local keyring references — safe to commit to Git."),
                         )
@@ -749,7 +750,7 @@ impl Render for MantaBundleDialog {
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_xs()
+                                        .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.muted))
                                         .child(path.display().to_string()),
                                 )
@@ -763,7 +764,7 @@ impl Render for MantaBundleDialog {
                                 .gap_1p5()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.warning))
                                         .child("Encrypted AES-256-GCM bundle detected — enter passphrase to preview:"),
                                 )
@@ -809,7 +810,7 @@ impl Render for MantaBundleDialog {
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_xs()
+                                        .type_role(TypeRole::Body)
                                         .text_color(rgb(p.text))
                                         .child(entry.config.name.clone()),
                                 )
@@ -867,7 +868,7 @@ impl Render for MantaBundleDialog {
                 .p_4()
                 .child(
                     div()
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child("Link a Git or shared folder containing plain .manta files. Manta syncs team connections automatically while keeping your local passwords intact."),
                 )
@@ -895,7 +896,7 @@ impl Render for MantaBundleDialog {
                     d.child(
                         div()
                             .py_3()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child("No linked folders yet. Add a folder containing plain .manta files to sync with your team."),
                     )
@@ -931,7 +932,7 @@ impl Render for MantaBundleDialog {
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_xs()
+                                        .type_role(TypeRole::Body)
                                         .text_color(rgb(p.text))
                                         .child(folder.display().to_string()),
                                 )
@@ -973,7 +974,7 @@ impl Render for MantaBundleDialog {
                                     .child(
                                         div()
                                             .flex_1()
-                                            .text_size(px(11.))
+                                            .type_role(TypeRole::Secondary)
                                             .text_color(rgb(p.warning))
                                             .child("Stop syncing this folder? (Existing connections stay saved)"),
                                     )
@@ -1018,7 +1019,7 @@ impl Render for MantaBundleDialog {
                             .border_color(with_alpha(p.warning, 0.35))
                             .children(self.sync_warnings.iter().map(|w| {
                                 div()
-                                    .text_size(px(11.))
+                                    .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.warning))
                                     .child(format!("• {w}"))
                             })),
@@ -1034,7 +1035,7 @@ impl Render for MantaBundleDialog {
             .child(
                 div()
                     .id("manta-bundle-scroll")
-                    .max_h(px(380.))
+                    .max_h(ui_rem(380.))
                     .overflow_y_scroll()
                     .min_h_0()
                     .child(content),
@@ -1046,7 +1047,7 @@ impl Render for MantaBundleDialog {
                         .py_2()
                         .border_t_1()
                         .border_color(rgb(p.border))
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(if is_err { p.danger } else { p.success }))
                         .child(msg),
                 )

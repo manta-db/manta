@@ -55,7 +55,7 @@ use manta_app::state::{
 use manta_app::table_ops::{TableOpKind, TableOpState};
 use manta_app::table_prefs::default_table_prefs_path;
 use manta_app::ui::brand::agent_icon;
-use manta_app::ui::chrome::env_label;
+use manta_app::ui::chrome::{TypeStyleExt as _, env_label};
 use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, PaletteTarget};
 use manta_app::settings_state::{SettingsRoute, SettingsSection};
 use manta_app::ui::prefs::{
@@ -75,7 +75,7 @@ use manta_app::ui::theme_runtime::{
 };
 use manta_app::ui::tokens::{
     EXPLORER_DEFAULT_WIDTH, EXPLORER_MAX_WIDTH, EXPLORER_MIN_WIDTH, GridDensity,
-    RIGHT_DOCK_DEFAULT_WIDTH, RIGHT_DOCK_MAX_WIDTH, RIGHT_DOCK_MIN_WIDTH, UiScale,
+    RIGHT_DOCK_DEFAULT_WIDTH, RIGHT_DOCK_MAX_WIDTH, RIGHT_DOCK_MIN_WIDTH, TypeRole, UiScale,
 };
 use manta_core::agent::{AgentId, BuiltInAgent, SessionBundle};
 use manta_core::agent_account::{
@@ -7830,7 +7830,7 @@ impl Render for Shell {
                         .py_1()
                         .border_b_1()
                         .border_color(rgb(p.border))
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.danger))
                         .child(format!("Agent bridge unavailable: {err}")),
                 )

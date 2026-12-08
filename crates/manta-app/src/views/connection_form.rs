@@ -24,7 +24,7 @@ use manta_app::form::{
     ConnectionForm, Field, FieldError, FormKind, SshAuth, StoredSecrets, TunnelMode, default_port,
     engine_label, form_kind,
 };
-use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec};
+use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec, ui_rem};
 use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, composite, danger_button, engine_badge, env_dot, ghost_button, icon_button,
     primary_button,
@@ -33,7 +33,7 @@ use manta_app::ui::shortcuts::{
     ConfirmSelection, ENGINE_PICKER, SelectLeft, SelectNext, SelectPrev, SelectRight,
 };
 use manta_app::ui::theme_runtime::{palette, with_alpha};
-use manta_app::ui::tokens::Palette;
+use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag};
 use manta_drivers::manager::ConnectionManager;
 use manta_drivers::ssh::SshTunnelManager;
@@ -1024,7 +1024,12 @@ impl ConnectionFormView {
             .child(field_label(label, p))
             .child(Input::new(input).small().disabled(disabled))
             .when_some(error, |d, msg| {
-                d.child(div().text_xs().text_color(rgb(p.danger)).child(msg))
+                d.child(
+                    div()
+                        .type_role(TypeRole::Secondary)
+                        .text_color(rgb(p.danger))
+                        .child(msg),
+                )
             })
     }
 
@@ -1075,7 +1080,12 @@ impl ConnectionFormView {
                     }),
             )
             .when_some(error, |d, msg| {
-                d.child(div().text_xs().text_color(rgb(p.danger)).child(msg))
+                d.child(
+                    div()
+                        .type_role(TypeRole::Secondary)
+                        .text_color(rgb(p.danger))
+                        .child(msg),
+                )
             })
     }
 
@@ -1209,7 +1219,7 @@ impl ConnectionFormView {
                         .bg(with_alpha(p.accent, 0.10))
                         .border_1()
                         .border_color(with_alpha(p.accent, 0.30))
-                        .text_size(px(11.))
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.text))
                         .child("Remote SQLite over SSH: downloads a local working copy on connect and uploads writes atomically."),
                 )
@@ -1241,7 +1251,7 @@ impl ConnectionFormView {
                                 by_url == url,
                                 &p,
                             )
-                            .text_sm()
+                            .type_role(TypeRole::Body)
                             .child(label)
                             .on_click(cx.listener(
                                 move |this, _: &ClickEvent, window, cx| {
@@ -1260,7 +1270,12 @@ impl ConnectionFormView {
                         .child(field_label("URL", &p))
                         .child(Input::new(&self.url_input).small())
                         .when_some(self.url_error.clone(), |d, msg| {
-                            d.child(div().text_xs().text_color(rgb(p.danger)).child(msg))
+                            d.child(
+                                div()
+                                    .type_role(TypeRole::Secondary)
+                                    .text_color(rgb(p.danger))
+                                    .child(msg),
+                            )
                         }),
                 )
             })
@@ -1284,7 +1299,7 @@ impl ConnectionFormView {
                     div()
                         .flex()
                         .gap_2()
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .child(div().text_color(rgb(p.muted)).child("URL"))
                         .child(
                             div()
@@ -1356,7 +1371,7 @@ impl ConnectionFormView {
             .when(self.profiles.credential_profiles.is_empty(), |d| {
                 d.child(
                     div()
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child("Credential Profiles: none saved yet (manage in Hub → Tools → Profiles…)"),
                 )
@@ -1413,7 +1428,7 @@ impl ConnectionFormView {
                                 mode == m,
                                 &p,
                             )
-                            .text_sm()
+                            .type_role(TypeRole::Body)
                             .child(label)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.model.tunnel_mode = m;
@@ -1472,7 +1487,7 @@ impl ConnectionFormView {
                 .when(self.profiles.ssh_profiles.is_empty(), |d| {
                     d.child(
                         div()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child("SSH Tunnel Profiles: none saved yet (manage in Hub → Tools → Profiles…)"),
                     )
@@ -1533,7 +1548,7 @@ impl ConnectionFormView {
                                     ssh_auth == auth,
                                     &p,
                                 )
-                                .text_sm()
+                                .type_role(TypeRole::Body)
                                 .child(label)
                                 .on_click(cx.listener(
                                     move |this, _: &ClickEvent, _, cx| {
@@ -1566,7 +1581,7 @@ impl ConnectionFormView {
                 .when(ssh_auth == SshAuth::Agent, |d| {
                     d.child(
                         div()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child("Authenticates using keys loaded in your local ssh-agent."),
                     )
@@ -1630,7 +1645,7 @@ impl ConnectionFormView {
                                         jump_auth == auth,
                                         &p,
                                     )
-                                    .text_sm()
+                                    .type_role(TypeRole::Body)
                                     .child(label)
                                     .on_click(cx.listener(
                                         move |this, _: &ClickEvent, _, cx| {
@@ -1669,7 +1684,7 @@ impl ConnectionFormView {
                     .when(jump_auth == SshAuth::Agent, |d| {
                         d.child(
                             div()
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child("Uses keys loaded in your local ssh-agent for the jump host."),
                         )
@@ -1685,7 +1700,7 @@ impl ConnectionFormView {
                 ))
                 .child(
                     div()
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child(
                             "Runs locally before connecting. Supports {local_port}, {remote_host}, \
@@ -1842,7 +1857,7 @@ impl ConnectionFormView {
                 .w(px(220.))
                 .child(
                     div()
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child("0 = no limit"),
                 ),
@@ -1860,7 +1875,7 @@ impl ConnectionFormView {
                         .rounded(px(7.))
                         .bg(rgb(composite(p.warning, ACCESS_PILL_ALPHA, p.panel)))
                         .text_color(rgb(p.warning))
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .child(Icon::new(IconName::TriangleAlert).size_3().mt(px(2.)))
                         .child(div().flex_1().min_w_0().child(
                             "Warning: this is a prod connection. AI agents will be able to \
@@ -1881,7 +1896,7 @@ impl ConnectionFormView {
             .gap_2()
             .flex_1()
             .min_w_0()
-            .text_xs();
+            .type_role(TypeRole::Secondary);
         if let Some(status) = self.status.clone() {
             return note.child(div().truncate().text_color(rgb(p.danger)).child(status));
         }
@@ -1937,7 +1952,7 @@ fn segmented(p: &Palette) -> Div {
     div()
         .flex()
         .flex_none()
-        .h(px(28.))
+        .h(ui_rem(28.))
         .rounded(px(6.))
         .border_1()
         .border_color(rgb(p.border))
@@ -1969,7 +1984,7 @@ fn tab_body() -> Div {
 /// A field's label: readable text colour, a little heavier than body text.
 fn field_label(label: &'static str, p: &Palette) -> Div {
     div()
-        .text_xs()
+        .type_role(TypeRole::Body)
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(p.text))
         .child(label)

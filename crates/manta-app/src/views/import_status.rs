@@ -13,8 +13,10 @@ use manta_app::export::dialog::{rows_word, thousands};
 use manta_app::import::dialog::{ImportDataModel, ImportSqlModel};
 use manta_app::import::failed_writer::{FailedRowsFile, SqlErrorLogFile};
 use manta_app::import::run::{ImportFailure, ImportProgress, ImportSuccess, ImportSuccessKind};
+use manta_app::ui::chrome::TypeStyleExt as _;
 use manta_app::ui::components::{ghost_button, icon_button};
 use manta_app::ui::theme_runtime::{mono_font, palette};
+use manta_app::ui::tokens::TypeRole;
 
 const BAR_WIDTH: f32 = 180.;
 const MIN_BAR_WIDTH: f32 = 60.;
@@ -132,7 +134,7 @@ pub fn render_strip(
             .border_t_1()
             .border_color(rgb(p.border))
             .bg(rgb(p.tabbar))
-            .text_size(px(11.))
+            .type_role(TypeRole::Secondary)
             .child(
                 div()
                     .flex()
@@ -202,7 +204,7 @@ pub fn render_toast(
     cx: &App,
 ) -> Option<Stateful<Div>> {
     let p = palette(cx);
-    let detail_el = || div().text_size(px(11.)).text_color(rgb(p.muted));
+    let detail_el = || div().type_role(TypeRole::Secondary).text_color(rgb(p.muted));
 
     let (icon, color, title, detail, primary_btn, persistent) = match state {
         ImportWorktreeState::Running { .. } => return None,
@@ -361,7 +363,7 @@ pub fn render_toast(
             .border_color(rgb(p.popover_border))
             .bg(rgb(p.popover))
             .shadow_lg()
-            .text_size(px(12.))
+            .type_role(TypeRole::Body)
             .text_color(rgb(p.text))
             .child(
                 Icon::new(icon)

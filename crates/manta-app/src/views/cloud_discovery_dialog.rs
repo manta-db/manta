@@ -16,9 +16,10 @@ use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::manta_bundle::default_port_for_cloud_preset_engine;
-use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec};
+use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec, ui_rem};
 use manta_app::ui::components::{engine_badge, ghost_button, pill, primary_button, section_label};
-use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
+use manta_app::ui::theme_runtime::{mono_font, mono_font_size, palette, with_alpha};
+use manta_app::ui::tokens::TypeRole;
 use manta_core::connection::{
     ConnectionConfig, EngineKind, EnvTag, ResolvedSecrets, Socks5ProxyConfig, TlsConfig,
 };
@@ -135,11 +136,11 @@ fn format_aws_error(err: &str) -> String {
     }
 }
 
-fn field_label(text: &'static str, muted: u32) -> impl IntoElement {
+fn field_label(text: &'static str, color: u32) -> impl IntoElement {
     div()
-        .text_size(px(11.))
+        .type_role(TypeRole::Body)
         .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(muted))
+        .text_color(rgb(color))
         .child(text)
 }
 
@@ -579,7 +580,7 @@ impl Render for CloudDiscoveryDialog {
                                     .flex()
                                     .flex_col()
                                     .gap_1()
-                                    .child(field_label("AWS CLI profile", p.muted))
+                                    .child(field_label("AWS CLI profile", p.text))
                                     .child(Input::new(&self.aws_profile).small()),
                             )
                             .child(
@@ -588,7 +589,7 @@ impl Render for CloudDiscoveryDialog {
                                     .flex()
                                     .flex_col()
                                     .gap_1()
-                                    .child(field_label("AWS region", p.muted))
+                                    .child(field_label("AWS region", p.text))
                                     .child(Input::new(&self.aws_region).small()),
                             ),
                     )
@@ -644,7 +645,7 @@ impl Render for CloudDiscoveryDialog {
                                 .bg(rgb(p.panel))
                                 .border_1()
                                 .border_color(rgb(p.border))
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child("Requires AWS CLI (`aws`) installed and authenticated. Click Discover RDS / Aurora to scan your account."),
                         )
@@ -724,14 +725,14 @@ impl Render for CloudDiscoveryDialog {
                                         .flex_col()
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .type_role(TypeRole::Body)
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(rgb(p.text))
                                                 .child(inst.identifier.clone()),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.))
+                                                .type_role(TypeRole::Secondary)
                                                 .text_color(rgb(p.muted))
                                                 .truncate()
                                                 .child(format!(
@@ -876,7 +877,7 @@ impl Render for CloudDiscoveryDialog {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(field_label("Connection name", p.muted))
+                            .child(field_label("Connection name", p.text))
                             .child(Input::new(&self.conn_name).small()),
                     )
                     .child(
@@ -889,7 +890,7 @@ impl Render for CloudDiscoveryDialog {
                                     .flex()
                                     .flex_col()
                                     .gap_1()
-                                    .child(field_label(self.preset.target_label(), p.muted))
+                                    .child(field_label(self.preset.target_label(), p.text))
                                     .child(Input::new(&self.target_input).small()),
                             )
                             .child(
@@ -898,7 +899,7 @@ impl Render for CloudDiscoveryDialog {
                                     .flex()
                                     .flex_col()
                                     .gap_1()
-                                    .child(field_label(self.preset.aux_port_label(), p.muted))
+                                    .child(field_label(self.preset.aux_port_label(), p.text))
                                     .child(Input::new(&self.local_or_proxy_port).small()),
                             ),
                     )
@@ -913,7 +914,7 @@ impl Render for CloudDiscoveryDialog {
                                         .flex()
                                         .flex_col()
                                         .gap_1()
-                                        .child(field_label("Database host", p.muted))
+                                        .child(field_label("Database host", p.text))
                                         .child(Input::new(&self.db_host_input).small()),
                                 )
                                 .child(
@@ -922,7 +923,7 @@ impl Render for CloudDiscoveryDialog {
                                         .flex()
                                         .flex_col()
                                         .gap_1()
-                                        .child(field_label("DB port", p.muted))
+                                        .child(field_label("DB port", p.text))
                                         .child(Input::new(&self.db_port_input).small()),
                                 ),
                         )
@@ -937,7 +938,7 @@ impl Render for CloudDiscoveryDialog {
                                     .flex()
                                     .flex_col()
                                     .gap_1()
-                                    .child(field_label("Username", p.muted))
+                                    .child(field_label("Username", p.text))
                                     .child(Input::new(&self.db_user_input).small()),
                             )
                             .child(
@@ -946,7 +947,7 @@ impl Render for CloudDiscoveryDialog {
                                     .flex()
                                     .flex_col()
                                     .gap_1()
-                                    .child(field_label("Default database (optional)", p.muted))
+                                    .child(field_label("Default database (optional)", p.text))
                                     .child(Input::new(&self.db_name_input).small()),
                             ),
                     )
@@ -966,7 +967,7 @@ impl Render for CloudDiscoveryDialog {
                                         .border_1()
                                         .border_color(rgb(p.border))
                                         .font_family(mono_font(cx))
-                                        .text_size(px(11.))
+                                        .text_size(px(mono_font_size(cx)))
                                         .text_color(rgb(p.muted))
                                         .overflow_hidden()
                                         .child(cmd),
@@ -999,7 +1000,7 @@ impl Render for CloudDiscoveryDialog {
             .child(
                 div()
                     .id("cloud-discovery-scroll")
-                    .max_h(px(370.))
+                    .max_h(ui_rem(370.))
                     .overflow_y_scroll()
                     .min_h_0()
                     .child(content),
@@ -1011,7 +1012,7 @@ impl Render for CloudDiscoveryDialog {
                         .py_2()
                         .border_t_1()
                         .border_color(rgb(p.border))
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(if is_err { p.danger } else { p.success }))
                         .child(msg),
                 )
