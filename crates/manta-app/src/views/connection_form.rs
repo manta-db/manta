@@ -2,6 +2,7 @@
 //! GPUI-free [`ConnectionForm`]; this view owns the text inputs and saves through
 //! [`ConnectionStore`] off the UI thread.
 
+use manta_app::ui::chrome::CornerExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -1298,7 +1299,7 @@ impl ConnectionFormView {
                     div()
                         .px_2p5()
                         .py_1p5()
-                        .rounded(px(5.))
+                        .corner_sm()
                         .bg(with_alpha(p.accent, 0.10))
                         .border_1()
                         .border_color(with_alpha(p.accent, 0.30))
@@ -1955,7 +1956,7 @@ impl ConnectionFormView {
                         .gap_1p5()
                         .px_2p5()
                         .py_1p5()
-                        .rounded(px(7.))
+                        .corner_md()
                         .bg(rgb(composite(p.warning, ACCESS_PILL_ALPHA, p.panel)))
                         .text_color(rgb(p.warning))
                         .type_role(TypeRole::Secondary)
@@ -2036,7 +2037,7 @@ fn segmented(p: &Palette) -> Div {
         .flex()
         .flex_none()
         .h(ui_rem(28.))
-        .rounded(px(6.))
+        .corner_md()
         .border_1()
         .border_color(rgb(p.border))
         .overflow_hidden()

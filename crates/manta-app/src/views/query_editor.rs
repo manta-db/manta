@@ -13,6 +13,7 @@
 //! Explain (Ctrl+E) shows the plan of the selection (or the text) instead of rows; Explain
 //! Analyze (Ctrl+Shift+E, PostgreSQL and MySQL) really runs it, read-only, to measure it.
 
+use manta_app::ui::chrome::CornerExt as _;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -2282,7 +2283,7 @@ impl QueryView {
                     .flex_none()
                     .px_2()
                     .py(px(2.))
-                    .rounded(px(4.))
+                    .corner_sm()
                     .cursor_pointer()
                     .text_role(TypeRole::Body)
                     .when(is_active, |d| {
@@ -2311,7 +2312,7 @@ impl QueryView {
             .flex_none()
             .px_2()
             .py(px(2.))
-            .rounded(px(4.))
+            .corner_sm()
             .cursor_pointer()
             .text_role(TypeRole::Body)
             .when(summary_active, |d| {
@@ -2402,7 +2403,7 @@ impl QueryView {
                     .gap_2()
                     .px_2()
                     .py_1()
-                    .rounded(px(4.))
+                    .corner_sm()
                     .bg(rgb(row_bg))
                     .when(has_rows, |d| {
                         d.cursor_pointer()

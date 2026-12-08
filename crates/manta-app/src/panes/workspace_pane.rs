@@ -6,6 +6,7 @@
 //! Approval cards dock directly under their agent's pane while it is visible; undocked cards
 //! live in `RightDock` (`Approvals` tab).
 
+use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable as _};
@@ -258,7 +259,7 @@ fn render_pending_connection(
                         .child(
                             div()
                                 .p_2p5()
-                                .rounded(px(6.))
+                                .corner_md()
                                 .bg(rgb(p.bg))
                                 .border_1()
                                 .border_color(rgb(p.border))
@@ -317,7 +318,7 @@ fn render_pending_connection(
                         .child(
                             div()
                                 .p_2p5()
-                                .rounded(px(6.))
+                                .corner_md()
                                 .bg(rgb(p.bg))
                                 .border_1()
                                 .border_color(rgb(p.border))
@@ -771,7 +772,7 @@ impl Render for DraggedTab {
             .gap_1p5()
             .h(ui_rem(30.))
             .px_3()
-            .rounded_md()
+            .corner_md()
             .bg(rgb(p.selected))
             .border_1()
             .border_color(rgb(p.popover_border))
@@ -799,7 +800,7 @@ fn drop_overlay(zone: PaneDrop, cx: &mut Context<Shell>) -> Div {
     let edge = rgba((p.accent << 8) | 0xcc);
     let overlay = div()
         .absolute()
-        .rounded(px(3.))
+        .corner_sm()
         .border_1()
         .border_color(edge)
         .bg(fill);

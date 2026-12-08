@@ -4,6 +4,7 @@
 //!   `Missing` / `PK exists`), per-row restore checkboxes, highlighted SQL preview,
 //!   Read-Only guard, and atomic single-transaction Restore.
 
+use manta_app::ui::chrome::CornerExt as _;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
@@ -332,7 +333,7 @@ impl Render for DataRewindDialog {
                                 .id(SharedString::from(format!("rewind-snap-{id}")))
                                 .px_2p5()
                                 .py_2()
-                                .rounded(px(6.))
+                                .corner_md()
                                 .cursor_pointer()
                                 .border_1()
                                 .when(active, |d| {

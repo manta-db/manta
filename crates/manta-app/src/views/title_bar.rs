@@ -6,6 +6,7 @@
 //! window menu). The frame, its shadow and the resize edges come from gpui-component's
 //! `window_border`, which its `Root` draws around the window.
 
+use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::tooltip::Tooltip;
@@ -111,7 +112,7 @@ pub fn render(
                     .gap_1p5()
                     .px_2()
                     .py(px(3.))
-                    .rounded(px(6.))
+                    .corner_md()
                     .bg(rgb(p.panel))
                     .border_1()
                     .border_color(rgb(p.border))
@@ -143,7 +144,7 @@ pub fn render(
         .gap_1p5()
         .px(px(10.))
         .py(px(4.))
-        .rounded(px(7.))
+        .corner_md()
         .border_1()
         .border_color(rgb(p.border))
         .bg(rgb(p.popover))

@@ -1,6 +1,7 @@
 //! Compact 32px SubStrip filter pill bar, visual filter builder, saved filters, and
 //! conditional row/cell highlight rules for the Data Grid (`TableView`).
 
+use manta_app::ui::chrome::CornerExt as _;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -1343,7 +1344,7 @@ impl FilterBar {
                     .id("filter-builder-sql-preview")
                     .px_2()
                     .py_1()
-                    .rounded(px(5.))
+                    .corner_sm()
                     .bg(rgb(p.bg))
                     .border_1()
                     .border_color(rgb(p.border))
@@ -1402,7 +1403,7 @@ impl FilterBar {
                     div()
                         .px_2()
                         .py_1()
-                        .rounded(px(5.))
+                        .corner_sm()
                         .bg(with_alpha(p.danger, 0.10))
                         .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.danger))
@@ -1646,7 +1647,7 @@ impl FilterBar {
                         .gap_2()
                         .px_2()
                         .py_1p5()
-                        .rounded(px(6.))
+                        .corner_md()
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(p.hover)))
                         .when(!self.busy, |d| {
@@ -1670,7 +1671,7 @@ impl FilterBar {
                                             div()
                                                 .flex_none()
                                                 .px_1()
-                                                .rounded(px(4.))
+                                                .corner_sm()
                                                 .bg(with_alpha(p.muted, 0.15))
                                                 .type_role(TypeRole::Micro)
                                                 .text_color(rgb(p.muted))
@@ -1880,7 +1881,7 @@ impl FilterBar {
         let scope_toggle = div()
             .flex()
             .items_center()
-            .rounded(px(5.))
+            .corner_sm()
             .border_1()
             .border_color(rgb(p.border))
             .overflow_hidden()
@@ -1958,7 +1959,7 @@ impl FilterBar {
 
         div()
             .p_2()
-            .rounded(px(7.))
+            .corner_md()
             .border_1()
             .border_color(rgb(p.border))
             .bg(rgb(p.bg))
@@ -2611,7 +2612,7 @@ fn picker_option_row(
         .gap_2()
         .px_2()
         .py_1()
-        .rounded(px(5.))
+        .corner_sm()
         .cursor_pointer()
         .when(selected, |d| d.bg(rgb(p.selected)))
         .hover(|s| s.bg(rgb(p.hover)))

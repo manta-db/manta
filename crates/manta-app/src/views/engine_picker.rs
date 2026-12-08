@@ -1,6 +1,7 @@
 //! Step 1 of the New connection dialog: a search field and a grid of engine tiles. The
 //! state ([`manta_app::connection_dialog::Picker`]) lives on [`ConnectionFormView`].
 
+use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{Disableable as _, Icon};
@@ -83,7 +84,7 @@ fn tile(
         .gap_2()
         .py_3()
         .px_2()
-        .rounded(px(8.))
+        .corner_md()
         .border_1()
         .cursor_pointer()
         .when(selected, |d| {

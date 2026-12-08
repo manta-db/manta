@@ -2,6 +2,7 @@
 //! strip (engine, connection/database, working directory, access mode, environment) shown
 //! above it.
 
+use manta_app::ui::chrome::CornerExt as _;
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
@@ -128,7 +129,7 @@ impl AgentTab {
             .min_w_0()
             .px_1p5()
             .py_0p5()
-            .rounded(px(7.))
+            .corner_md()
             .border_1()
             .border_color(rgb(p.border))
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
@@ -243,7 +244,7 @@ impl CliTab {
                 div()
                     .px_1p5()
                     .py_0p5()
-                    .rounded(px(7.))
+                    .corner_md()
                     .border_1()
                     .border_color(rgb(p.border))
                     .font_family(mono_font(cx))
@@ -255,7 +256,7 @@ impl CliTab {
                     div()
                         .px_1p5()
                         .py_0p5()
-                        .rounded(px(7.))
+                        .corner_md()
                         .border_1()
                         .border_color(rgb(p.border))
                         .text_color(rgb(p.accent))

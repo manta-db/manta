@@ -5,6 +5,7 @@
 //! "+"; one menu state is shared and records which pane's menu is open.
 //! Entries and filtering come from [`manta_app::plus_menu`].
 
+use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::popover::Popover;
@@ -101,7 +102,7 @@ fn menu_row(
         .gap_2()
         .h(ui_rem(28.))
         .px_2()
-        .rounded(px(6.))
+        .corner_md()
         .type_role(TypeRole::Body)
         .text_color(rgb(if enabled { p.text } else { p.muted }))
         .when(enabled, |d| {

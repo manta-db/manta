@@ -2,6 +2,7 @@
 //! (TablePlus, DBeaver, DataGrip, Sequel Ace, Beekeeper, Navicat) and auto-detecting
 //! connections from a local project folder.
 
+use manta_app::ui::chrome::CornerExt as _;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -766,7 +767,7 @@ impl Render for ImportConnectionsDialog {
                         .gap_2()
                         .px_2p5()
                         .py_1p5()
-                        .rounded(px(7.))
+                        .corner_md()
                         .border_1()
                         .border_color(rgb(if checked { p.accent } else { p.border }))
                         .bg(rgb(if checked {
@@ -782,7 +783,7 @@ impl Render for ImportConnectionsDialog {
                             div()
                                 .size(px(15.))
                                 .flex_none()
-                                .rounded(px(4.))
+                                .corner_sm()
                                 .border_1()
                                 .border_color(rgb(if checked { p.accent } else { p.border }))
                                 .when(checked, |d| d.bg(rgb(p.accent)))
@@ -935,7 +936,7 @@ impl Render for ImportConnectionsDialog {
                     })
                     .child(
                         div()
-                            .rounded(px(8.))
+                            .corner_md()
                             .border_1()
                             .border_color(rgb(p.border))
                             .bg(rgb(p.sidebar))

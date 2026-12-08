@@ -1,5 +1,6 @@
 //! Keyboard Shortcuts modal dialog: live search filtering + click-to-rebind custom shortcuts.
 
+use manta_app::ui::chrome::CornerExt as _;
 use std::collections::BTreeMap;
 
 use gpui_kit::assets::IconName;
@@ -241,7 +242,7 @@ impl Render for ShortcutsDialog {
                     .id(("shortcut-row", idx))
                     .h(ui_rem(30.))
                     .px_2()
-                    .rounded(px(6.))
+                    .corner_md()
                     .flex()
                     .items_center()
                     .justify_between()

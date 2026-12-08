@@ -2,6 +2,7 @@
 //! on the library `Button`, whose theme is already mapped to our tokens
 //! (hover one shade, press darker, accent focus ring).
 
+use crate::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Icon, Sizable as _};
@@ -96,7 +97,7 @@ pub fn engine_badge(engine: EngineKind, size: Pixels, cx: &App) -> Div {
         .items_center()
         .justify_center()
         .size(size)
-        .rounded(px(7.0));
+        .corner_md();
     match resolve_engine_icon(engine, cx.asset_source().as_ref()) {
         BrandIcon::Svg(path) => {
             let inner = px(badge_inner_px(px_size));
@@ -262,7 +263,7 @@ pub fn section_label(text: &str, count: Option<usize>, cx: &App) -> Div {
                 .type_role(TypeRole::Micro)
                 .text_color(rgb(p.text))
                 .bg(with_alpha(p.muted, COUNT_CHIP_ALPHA))
-                .rounded(px(7.0))
+                .corner_md()
                 .px_1()
                 .child(n.to_string()),
         ),
@@ -276,7 +277,7 @@ pub fn kbd(keys: &str, cx: &App) -> Div {
     div()
         .px_1p5()
         .py_0p5()
-        .rounded(px(7.0))
+        .corner_md()
         .border_1()
         .border_color(rgb(p.border))
         .text_color(rgb(p.muted))
@@ -289,7 +290,7 @@ pub fn kbd(keys: &str, cx: &App) -> Div {
 pub fn card(cx: &App) -> Div {
     let p = palette(cx);
     div()
-        .rounded(px(10.0))
+        .corner_lg()
         .border_1()
         .border_color(rgb(p.border))
         .bg(rgb(p.panel))

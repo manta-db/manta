@@ -1,5 +1,6 @@
 //! Modal dialog for executing `.sql` / `.sql.gz` files against the active database.
 
+use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -124,7 +125,7 @@ impl Render for ImportSqlDialog {
                         .flex_none()
                         .px_2()
                         .py(px(1.))
-                        .rounded(px(99.))
+                        .rounded_full()
                         .border_1()
                         .border_color(with_alpha(p.danger, 0.55))
                         .bg(with_alpha(p.danger, 0.12))
@@ -171,7 +172,7 @@ impl Render for ImportSqlDialog {
                                         .gap_2()
                                         .px_2p5()
                                         .py_1()
-                                        .rounded(px(6.))
+                                        .corner_md()
                                         .border_1()
                                         .border_color(rgb(p.border))
                                         .bg(rgb(p.panel))
@@ -200,7 +201,7 @@ impl Render for ImportSqlDialog {
                                                 .flex_none()
                                                 .px_1p5()
                                                 .py(px(1.))
-                                                .rounded(px(99.))
+                                                .rounded_full()
                                                 .border_1()
                                                 .border_color(with_alpha(p.accent, 0.5))
                                                 .bg(with_alpha(p.accent, 0.12))
@@ -245,7 +246,7 @@ impl Render for ImportSqlDialog {
                                         .overflow_y_scroll()
                                         .overflow_x_scroll()
                                         .p_2p5()
-                                        .rounded(px(7.))
+                                        .corner_md()
                                         .border_1()
                                         .border_color(rgb(p.border))
                                         .bg(rgb(p.bg))
@@ -296,7 +297,7 @@ impl Render for ImportSqlDialog {
                                                         .justify_center()
                                                         .w(px(14.))
                                                         .h(px(14.))
-                                                        .rounded(px(3.))
+                                                        .corner_sm()
                                                         .border_1()
                                                         .border_color(rgb(if tx {
                                                             p.accent_fill
@@ -343,7 +344,7 @@ impl Render for ImportSqlDialog {
                                 .child(
                                     div()
                                         .flex()
-                                        .rounded(px(7.))
+                                        .corner_md()
                                         .border_1()
                                         .border_color(rgb(p.border))
                                         .overflow_hidden()
@@ -385,7 +386,7 @@ impl Render for ImportSqlDialog {
                                     .gap_1p5()
                                     .px_2p5()
                                     .py_2()
-                                    .rounded(px(6.))
+                                    .corner_md()
                                     .border_1()
                                     .border_color(with_alpha(p.danger, 0.45))
                                     .bg(with_alpha(p.danger, 0.11))

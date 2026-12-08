@@ -2,6 +2,7 @@
 //! three views. The diagram draws tinted cards in a top-down tree joined by curved
 //! connectors; Tree is an indented list with every condition; Raw is the engine's own output.
 
+use manta_app::ui::chrome::CornerExt as _;
 use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -270,7 +271,7 @@ impl PlanPanel {
             .gap_0p5()
             .px_1()
             .py_0p5()
-            .rounded(px(8.))
+            .corner_md()
             .bg(rgb(p.tabbar))
             .border_1()
             .border_color(rgb(p.border))
@@ -680,7 +681,7 @@ impl PlanPanel {
                 .mt_1()
                 .px_1p5()
                 .py_1()
-                .rounded(px(5.))
+                .corner_sm()
                 .bg(rgb(p.bg))
                 .font_family(mono.clone())
                 .text_size(px(mono_px))
@@ -853,7 +854,7 @@ impl PlanPanel {
                                     div()
                                         .flex_none()
                                         .px_1()
-                                        .rounded(px(4.))
+                                        .corner_sm()
                                         .type_role(TypeRole::Micro)
                                         .text_color(rgb(p.danger))
                                         .bg(rgb(composite(p.danger, 0.18, p.panel)))
@@ -1009,7 +1010,7 @@ impl PlanPanel {
                             .child(
                                 div()
                                     .px_1()
-                                    .rounded(px(4.))
+                                    .corner_sm()
                                     .font_family(mono.clone())
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(color))
@@ -1034,7 +1035,7 @@ impl PlanPanel {
                                 .gap_1()
                                 .px_1p5()
                                 .py(px(1.))
-                                .rounded(px(4.))
+                                .corner_sm()
                                 .bg(rgb(composite(p.warning, 0.16, p.sidebar2)))
                                 .text_color(rgb(p.warning))
                                 .child(Icon::new(IconName::TriangleAlert).xsmall())
@@ -1113,7 +1114,7 @@ impl PlanPanel {
                                         div()
                                             .flex_none()
                                             .px_1()
-                                            .rounded(px(4.))
+                                            .corner_sm()
                                             .type_role(TypeRole::Micro)
                                             .font_family(mono.clone())
                                             .text_color(rgb(color))

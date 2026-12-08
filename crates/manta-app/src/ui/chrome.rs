@@ -15,9 +15,25 @@ use super::shortcuts::{CloseOverlay, swallow_app_shortcuts};
 use super::theme_runtime::{palette, ui_scale_factor, with_alpha};
 use super::tokens::{
     MODAL_FOOTER_HEIGHT, MODAL_HEADER_HEIGHT, MODAL_LG_WIDTH, MODAL_MD_WIDTH, MODAL_SM_WIDTH,
-    Palette, STATUS_FOOTER_HEIGHT, SUB_STRIP_HEIGHT, TypeRole, VIEW_TOOLBAR_HEIGHT, env_color,
+    Palette, RADIUS_LG, RADIUS_MD, RADIUS_SM, STATUS_FOOTER_HEIGHT, SUB_STRIP_HEIGHT, TypeRole,
+    VIEW_TOOLBAR_HEIGHT, env_color,
     ui_rem_factor,
 };
+
+/// Corner radius scale: `corner_sm`/`corner_md`/`corner_lg`; use `rounded_full()` for pills.
+pub trait CornerExt: Styled {
+    fn corner_sm(self) -> Self {
+        self.rounded(px(RADIUS_SM))
+    }
+    fn corner_md(self) -> Self {
+        self.rounded(px(RADIUS_MD))
+    }
+    fn corner_lg(self) -> Self {
+        self.rounded(px(RADIUS_LG))
+    }
+}
+
+impl<T: Styled> CornerExt for T {}
 
 /// Converts a pixel size at 100% UI scale to a `rem` length against [`super::tokens::BASE_REM_PX`].
 pub const fn ui_rem(px_at_100: f32) -> Rems {
@@ -280,7 +296,7 @@ pub fn segmented_switch(p: &Palette, items: impl IntoIterator<Item = impl IntoEl
         .items_center()
         .gap(px(2.0))
         .p(px(2.0))
-        .rounded(px(7.0))
+        .corner_md()
         .bg(rgb(p.bg))
         .border_1()
         .border_color(rgb(p.border))
@@ -327,7 +343,7 @@ pub fn section_tab_item(
         .when_some(count, |d, n| {
             let badge = div()
                 .px_1()
-                .rounded(px(7.0))
+                .corner_md()
                 .type_role(TypeRole::Micro)
                 .child(n.to_string());
             let badge = if accent_badge {
@@ -418,7 +434,7 @@ pub fn modal_shell(
         .id(panel_id)
         .w(px(panel_w))
         .max_h(px(max_h))
-        .rounded(px(12.0))
+        .corner_lg()
         .border_1()
         .border_color(rgb(p.popover_border))
         .bg(rgb(p.popover))

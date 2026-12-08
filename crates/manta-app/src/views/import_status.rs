@@ -1,6 +1,7 @@
 //! Workspace-scoped import progress strip and completion/failure toasts (mirroring
 //! `export_status.rs`).
 
+use manta_app::ui::chrome::CornerExt as _;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -162,14 +163,14 @@ pub fn render_strip(
                     .w(px(BAR_WIDTH))
                     .min_w(px(MIN_BAR_WIDTH))
                     .h(px(5.))
-                    .rounded(px(9.))
+                    .corner_lg()
                     .overflow_hidden()
                     .bg(rgb(p.selected))
                     .child(
                         div()
                             .h_full()
                             .w(relative(share))
-                            .rounded(px(9.))
+                            .corner_lg()
                             .bg(rgb(p.accent)),
                     ),
             )
@@ -358,7 +359,7 @@ pub fn render_toast(
             .gap_2p5()
             .px_3()
             .py_2p5()
-            .rounded(px(8.))
+            .corner_md()
             .border_1()
             .border_color(rgb(p.popover_border))
             .bg(rgb(p.popover))

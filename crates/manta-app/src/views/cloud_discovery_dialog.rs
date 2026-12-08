@@ -4,6 +4,7 @@
 //! - Tab 2: Quick setup for Google Cloud SQL Auth Proxy, Cloudflare Access (`cloudflared`), and
 //!   SOCKS5 proxy connections.
 
+use manta_app::ui::chrome::CornerExt as _;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -641,7 +642,7 @@ impl Render for CloudDiscoveryDialog {
                         d.child(
                             div()
                                 .p_3()
-                                .rounded(px(6.))
+                                .corner_md()
                                 .bg(rgb(p.panel))
                                 .border_1()
                                 .border_color(rgb(p.border))
@@ -702,7 +703,7 @@ impl Render for CloudDiscoveryDialog {
                                 .gap_2()
                                 .px_2()
                                 .py_1()
-                                .rounded(px(6.))
+                                .corner_md()
                                 .bg(rgb(p.panel))
                                 .border_1()
                                 .border_color(rgb(p.border))
@@ -962,7 +963,7 @@ impl Render for CloudDiscoveryDialog {
                                     div()
                                         .px_2p5()
                                         .py_1p5()
-                                        .rounded(px(6.))
+                                        .corner_md()
                                         .bg(rgb(p.panel))
                                         .border_1()
                                         .border_color(rgb(p.border))

@@ -7,6 +7,7 @@
 //! the dialog, Enter exports (except in the table-name field, and on Cancel it cancels), Esc
 //! cancels.
 
+use manta_app::ui::chrome::CornerExt as _;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
@@ -194,7 +195,7 @@ impl ExportDialog {
             .flex()
             .flex_wrap()
             .flex_none()
-            .rounded(px(7.))
+            .corner_md()
             .border_1()
             .border_color(rgb(p.border))
             .overflow_hidden()
@@ -468,7 +469,7 @@ impl ExportDialog {
             .overflow_scroll()
             .px_2p5()
             .py_2()
-            .rounded(px(6.))
+            .corner_md()
             .border_1()
             .border_color(rgb(p.border))
             .bg(rgb(p.bg))
@@ -550,7 +551,7 @@ impl Render for ExportDialog {
                 .gap_2()
                 .px_2p5()
                 .py_1p5()
-                .rounded(px(6.))
+                .corner_md()
                 .border_1()
                 .border_color(rgb(composite(p.warning, 0.4, p.popover)))
                 .bg(rgb(composite(p.warning, 0.12, p.popover)))
@@ -724,7 +725,7 @@ impl Choice {
                     m.child(div().size(px(7.)).rounded_full().bg(rgb(p.accent)))
                 }),
             (false, true) => mark
-                .rounded(px(3.))
+                .corner_sm()
                 .border_color(rgb(p.accent_fill))
                 .bg(rgb(p.accent_fill))
                 .child(
@@ -732,13 +733,13 @@ impl Choice {
                         .size(px(10.))
                         .text_color(rgb(p.on_accent)),
                 ),
-            (false, false) => mark.rounded(px(3.)).border_color(rgb(p.muted)),
+            (false, false) => mark.corner_sm().border_color(rgb(p.muted)),
         };
         element
             .flex()
             .items_center()
             .gap_2()
-            .rounded(px(4.))
+            .corner_sm()
             .when(focused, |e| e.focus_ring_style(window, cx))
             .when(self.disabled, |e| e.opacity(0.5))
             .child(mark)

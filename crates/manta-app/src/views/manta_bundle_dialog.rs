@@ -1,6 +1,7 @@
 //! Modal dialog for `.manta` connection export/import (plain Git-safe or AES-256-GCM
 //! encrypted) and Linked Connection Folder team sync.
 
+use manta_app::ui::chrome::CornerExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -640,7 +641,7 @@ impl Render for MantaBundleDialog {
                                         .gap_2()
                                         .px_2()
                                         .py_1()
-                                        .rounded(px(6.))
+                                        .corner_md()
                                         .bg(rgb(p.panel))
                                         .border_1()
                                         .border_color(rgb(p.border))
@@ -800,7 +801,7 @@ impl Render for MantaBundleDialog {
                                 .gap_2()
                                 .px_2()
                                 .py_1()
-                                .rounded(px(6.))
+                                .corner_md()
                                 .bg(rgb(p.panel))
                                 .border_1()
                                 .border_color(rgb(p.border))
@@ -913,7 +914,7 @@ impl Render for MantaBundleDialog {
                         .gap_1p5()
                         .px_2()
                         .py_1p5()
-                        .rounded(px(6.))
+                        .corner_md()
                         .bg(rgb(p.panel))
                         .border_1()
                         .border_color(rgb(p.border))
@@ -1013,7 +1014,7 @@ impl Render for MantaBundleDialog {
                             .flex_col()
                             .gap_1()
                             .p_2()
-                            .rounded(px(6.))
+                            .corner_md()
                             .bg(with_alpha(p.warning, 0.1))
                             .border_1()
                             .border_color(with_alpha(p.warning, 0.35))

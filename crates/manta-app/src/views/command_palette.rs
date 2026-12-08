@@ -4,6 +4,7 @@
 //! a click outside closes. Items and ranking come from [`manta_app::ui::palette_search`]; the
 //! shell gathers the items when the palette opens.
 
+use manta_app::ui::chrome::CornerExt as _;
 use std::cell::Cell;
 
 use gpui_kit::assets::IconName;
@@ -212,7 +213,7 @@ pub fn render(state: &PaletteState, cx: &mut Context<Shell>) -> Stateful<Div> {
         .max_w(relative(0.9))
         .flex()
         .flex_col()
-        .rounded(px(12.))
+        .corner_lg()
         .border_1()
         .border_color(rgb(p.popover_border))
         .bg(rgb(p.popover))
@@ -242,7 +243,7 @@ pub fn render(state: &PaletteState, cx: &mut Context<Shell>) -> Stateful<Div> {
                             .gap_1()
                             .px_2()
                             .py_0p5()
-                            .rounded(px(7.))
+                            .corner_md()
                             .bg(rgb(p.selected))
                             .type_role(TypeRole::Micro)
                             .child(Icon::new(IconName::Table).size_3())
@@ -324,7 +325,7 @@ fn row(
         .gap_2()
         .h(ui_rem(30.))
         .px_2()
-        .rounded(px(7.))
+        .corner_md()
         .type_role(TypeRole::Body)
         .cursor_pointer()
         .when(highlighted, |d| d.bg(rgb(p.selected)))

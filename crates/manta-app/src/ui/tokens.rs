@@ -288,6 +288,9 @@ impl<'de> serde::Deserialize<'de> for UiScale {
     }
 }
 
+pub const RADIUS_SM: f32 = 4.0;
+pub const RADIUS_MD: f32 = 7.0;
+pub const RADIUS_LG: f32 = 11.0;
 pub const TITLE_BAR_HEIGHT: f32 = 38.0;
 pub const TAB_STRIP_HEIGHT: f32 = 36.0;
 pub const VIEW_TOOLBAR_HEIGHT: f32 = 38.0;

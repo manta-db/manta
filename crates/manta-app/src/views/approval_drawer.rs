@@ -7,6 +7,7 @@
 //! The card only records the decision through [`ApprovalManager::decide`]; the bridge runs the
 //! approved statement (and re-checks an edited one against the policy).
 
+use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
@@ -365,7 +366,7 @@ impl ApprovalCard {
             .bordered(false)
             .readonly(!editing || !self.enabled());
         div()
-            .rounded(px(7.))
+            .corner_md()
             .border_1()
             .border_color(rgb(if editing { p.accent } else { p.border }))
             .bg(rgb(p.bg))
@@ -442,7 +443,7 @@ impl Render for ApprovalCard {
                 d.child(
                     div()
                         .h(px(140.))
-                        .rounded(px(7.))
+                        .corner_md()
                         .overflow_hidden()
                         .border_1()
                         .border_color(rgb(p.border))

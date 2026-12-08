@@ -6,6 +6,7 @@
 //!   commands with database/table scope, live SQL preview, Read-Only safety gates, Open in Query,
 //!   and inline output display.
 
+use manta_app::ui::chrome::CornerExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -1664,7 +1665,7 @@ impl ServerDashboardView {
             .flex_col()
             .gap_2()
             .p_3()
-            .rounded(px(8.))
+            .corner_md()
             .bg(rgb(p.panel))
             .border_1()
             .border_color(rgb(p.border))
@@ -1714,7 +1715,7 @@ impl ServerDashboardView {
                 .items_center()
                 .gap_2()
                 .p_2()
-                .rounded(px(6.))
+                .corner_md()
                 .bg(rgb(composite(p.warning, 0.12, p.bg)))
                 .border_1()
                 .border_color(rgb(p.warning))
@@ -1766,7 +1767,7 @@ impl ServerDashboardView {
                         .flex_col()
                         .gap_1()
                         .p_3()
-                        .rounded(px(8.))
+                        .corner_md()
                         .bg(rgb(composite(p.success, 0.08, p.bg)))
                         .border_1()
                         .border_color(rgb(p.success))
@@ -1797,7 +1798,7 @@ impl ServerDashboardView {
                 }
                 Err(err) => div()
                     .p_3()
-                    .rounded(px(8.))
+                    .corner_md()
                     .bg(rgb(composite(p.danger, 0.08, p.bg)))
                     .border_1()
                     .border_color(rgb(p.danger))
@@ -1849,7 +1850,7 @@ impl ServerDashboardView {
                                 .id(("sd-role-row", i))
                                 .px_2p5()
                                 .py_1p5()
-                                .rounded(px(6.))
+                                .corner_md()
                                 .cursor_pointer()
                                 .when(selected, |d| {
                                     d.bg(rgb(p.selected))
@@ -1943,7 +1944,7 @@ impl ServerDashboardView {
                 .max_h(px(140.))
                 .overflow_y_scroll()
                 .p_2()
-                .rounded(px(6.))
+                .corner_md()
                 .bg(rgb(p.panel))
                 .border_1()
                 .border_color(rgb(p.border))
@@ -2033,7 +2034,7 @@ impl ServerDashboardView {
                     .flex_col()
                     .gap_2()
                     .p_3()
-                    .rounded(px(8.))
+                    .corner_md()
                     .bg(rgb(p.sidebar2))
                     .border_1()
                     .border_color(rgb(p.border))
@@ -2144,7 +2145,7 @@ impl ServerDashboardView {
                     .child(match &sql_res {
                         Ok(sql) => div()
                             .p_2()
-                            .rounded(px(6.))
+                            .corner_md()
                             .bg(rgb(p.panel))
                             .border_1()
                             .border_color(rgb(p.border))
@@ -2300,7 +2301,7 @@ fn sub_tab_button(
         .id(id)
         .px_2()
         .py_1()
-        .rounded(px(5.))
+        .corner_sm()
         .type_role(TypeRole::Body)
         .cursor_pointer()
         .when(active, |d| {

@@ -20,7 +20,8 @@ use super::theme_store::{
     slugify_theme_id,
 };
 use super::tokens::{
-    BASE_REM_PX, DARK, DEFAULT_MONO_FONT_SIZE, LIGHT, Palette, UiScale, clamp_mono_font_size,
+    BASE_REM_PX, DARK, DEFAULT_MONO_FONT_SIZE, LIGHT, Palette, RADIUS_LG, RADIUS_MD, UiScale,
+    clamp_mono_font_size,
     contrast,
 };
 use super::window_chrome::{ChromeOs, WINDOW_RADIUS};
@@ -606,8 +607,8 @@ fn apply(window: &mut Window, cx: &mut App) {
         theme.font_size = px(BASE_REM_PX * ui_scale.factor());
         theme.mono_font_size = px(mono_size);
         theme.highlight_theme = Arc::new(hl);
-        theme.radius = px(7.);
-        theme.radius_lg = px(10.);
+        theme.radius = px(RADIUS_MD);
+        theme.radius_lg = px(RADIUS_LG);
         // Rounds the client-side window frame (`window_border`); only Linux draws one.
         if ChromeOs::current() == ChromeOs::Linux {
             theme.window_radius = px(WINDOW_RADIUS);

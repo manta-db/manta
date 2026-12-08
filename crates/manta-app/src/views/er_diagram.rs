@@ -2,6 +2,7 @@
 //! with 36px toolbar, live card dragging & persisted layout, Crow's Foot curves, inline search,
 //! pinned Focus mode, 260px collapsible Right Inspector, and atomic SVG/PNG/Mermaid export.
 
+use manta_app::ui::chrome::CornerExt as _;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
@@ -1125,7 +1126,7 @@ impl ErDiagramView {
             .gap_1()
             .px_2()
             .py(px(2.5))
-            .rounded(px(6.))
+            .corner_md()
             .bg(rgb(p.bg))
             .border_1()
             .border_color(rgb(p.border))
@@ -1417,7 +1418,7 @@ impl ErDiagramView {
                         .gap_1()
                         .px_1p5()
                         .py(px(2.5))
-                        .rounded(px(6.))
+                        .corner_md()
                         .border_1()
                         .whitespace_nowrap()
                         .cursor_pointer()
@@ -1448,7 +1449,7 @@ impl ErDiagramView {
                         .gap_1()
                         .px_1p5()
                         .py(px(2.5))
-                        .rounded(px(6.))
+                        .corner_md()
                         .border_1()
                         .whitespace_nowrap()
                         .when(focus_active, |d| {
@@ -1497,7 +1498,7 @@ impl ErDiagramView {
                         .truncate()
                         .px_1p5()
                         .py(px(2.5))
-                        .rounded(px(6.))
+                        .corner_md()
                         .bg(rgb(p.panel))
                         .border_1()
                         .border_color(rgb(p.border))
@@ -2249,7 +2250,7 @@ impl ErDiagramView {
             .gap_0p5()
             .px_1()
             .py_0p5()
-            .rounded(px(8.))
+            .corner_md()
             .bg(rgb(p.tabbar))
             .border_1()
             .border_color(rgb(p.border))
@@ -2358,7 +2359,7 @@ impl ErDiagramView {
                 .gap_2p5()
                 .px_3()
                 .py_2()
-                .rounded(px(8.))
+                .corner_md()
                 .border_1()
                 .border_color(rgb(p.popover_border))
                 .bg(rgb(p.popover))
@@ -2546,7 +2547,7 @@ impl ErDiagramView {
         div()
             .id((id_prefix, idx))
             .p_2()
-            .rounded(px(6.))
+            .corner_md()
             .bg(rgb(p.panel))
             .border_1()
             .border_color(rgb(p.border))
@@ -2623,7 +2624,7 @@ impl ErDiagramView {
                 d.child(
                     div()
                         .px_1()
-                        .rounded(px(4.))
+                        .corner_sm()
                         .bg(rgb(p.panel))
                         .border_1()
                         .border_color(rgb(p.border))
@@ -2929,7 +2930,7 @@ impl ErDiagramView {
                     .child(
                         div()
                             .p_2()
-                            .rounded(px(6.))
+                            .corner_md()
                             .bg(rgb(p.panel))
                             .border_1()
                             .border_color(rgb(p.border))
@@ -3184,7 +3185,7 @@ fn inspector_heading(title: &'static str, count: Option<usize>, p: &Palette) -> 
         Some(n) => d.child(
             div()
                 .px_1()
-                .rounded(px(7.))
+                .corner_md()
                 .bg(rgb(composite(p.muted, 0.15, p.sidebar2)))
                 .type_role(TypeRole::Micro)
                 .text_color(rgb(p.text))
@@ -3199,7 +3200,7 @@ fn inspector_chip(label: impl Into<SharedString>, fg: u32, bg: u32) -> Div {
         .flex_none()
         .px_1p5()
         .py(px(1.))
-        .rounded(px(4.))
+        .corner_sm()
         .bg(rgb(bg))
         .type_role(TypeRole::Micro)
         .font_weight(FontWeight::SEMIBOLD)
@@ -3254,7 +3255,7 @@ fn render_external_fk_card(
     div()
         .id(("er-ins-ext", idx))
         .p_2()
-        .rounded(px(6.))
+        .corner_md()
         .bg(rgb(p.panel))
         .border_1()
         .border_color(rgb(p.border))
@@ -3294,7 +3295,7 @@ fn render_index_card(idx: &IndexInfo, p: &Palette, mono: SharedString) -> Div {
     div()
         .px_2()
         .py_1p5()
-        .rounded(px(5.))
+        .corner_sm()
         .bg(rgb(p.panel))
         .border_1()
         .border_color(rgb(p.border))

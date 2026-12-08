@@ -2,6 +2,7 @@
 //! runs of this database under day headers (newest first, loaded a page at a time); on the
 //! right the selected run's whole SQL, its details and Load.
 
+use manta_app::ui::chrome::CornerExt as _;
 use chrono::Local;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -493,7 +494,7 @@ impl HistoryDrawer {
             .py_1p5()
             .flex()
             .gap_2()
-            .rounded(px(6.))
+            .corner_md()
             .cursor_pointer()
             .when(selected, |d| {
                 d.bg(rgb(p.selected))
@@ -551,7 +552,7 @@ impl HistoryDrawer {
                                     div()
                                         .flex_none()
                                         .px_1()
-                                        .rounded(px(4.))
+                                        .corner_sm()
                                         .border_1()
                                         .border_color(rgb(p.border))
                                         .type_role(TypeRole::Micro)
@@ -790,7 +791,7 @@ impl HistoryDrawer {
                 .min_w(px(130.))
                 .px_2p5()
                 .py_1p5()
-                .rounded(px(6.))
+                .corner_md()
                 .bg(rgb(p.sidebar2))
                 .border_1()
                 .border_color(rgb(p.border))
@@ -823,7 +824,7 @@ impl HistoryDrawer {
                             d.child(
                                 div()
                                     .px_1()
-                                    .rounded(px(4.))
+                                    .corner_sm()
                                     .type_role(TypeRole::Micro)
                                     .font_family(mono.clone())
                                     .text_color(rgb(color))
@@ -901,7 +902,7 @@ impl HistoryDrawer {
                         .id(("insight-group", i))
                         .px_2p5()
                         .py_1p5()
-                        .rounded(px(6.))
+                        .corner_md()
                         .border_1()
                         .border_color(rgb(p.border))
                         .bg(rgb(p.panel))
@@ -977,7 +978,7 @@ impl HistoryDrawer {
                                     d.child(
                                         div()
                                             .px_1()
-                                            .rounded(px(4.))
+                                            .corner_sm()
                                             .text_color(rgb(p.danger))
                                             .bg(rgb(composite(p.danger, 0.14, p.panel)))
                                             .child(format!(
@@ -997,7 +998,7 @@ impl HistoryDrawer {
                                     d.child(
                                         div()
                                             .px_1()
-                                            .rounded(px(4.))
+                                            .corner_sm()
                                             .font_family(mono.clone())
                                             .text_color(rgb(color))
                                             .bg(rgb(composite(color, 0.14, p.panel)))
@@ -1121,7 +1122,7 @@ impl HistoryDrawer {
                 div()
                     .flex_1()
                     .min_h(px(64.))
-                    .rounded(px(6.))
+                    .corner_md()
                     .border_1()
                     .border_color(rgb(p.border))
                     .overflow_hidden()

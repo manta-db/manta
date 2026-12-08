@@ -1,6 +1,7 @@
 //! Modal dialog for copying / transferring a table (schema + data) to another database or
 //! connection — including cross-engine type conversion with live DDL preview and warnings.
 
+use manta_app::ui::chrome::CornerExt as _;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -830,7 +831,7 @@ impl TransferDialog {
             match &self.all_tables {
                 Err(err) => div()
                     .p_2()
-                    .rounded(px(6.))
+                    .corner_md()
                     .bg(with_alpha(p.danger, 0.12))
                     .text_color(rgb(p.danger))
                     .child(err.clone())
@@ -843,7 +844,7 @@ impl TransferDialog {
                 Ok(tables) => {
                     let show_progress = self.running || self.multi_outcome.is_some();
                     div()
-                        .rounded(px(6.))
+                        .corner_md()
                         .border_1()
                         .border_color(rgb(p.border))
                         .overflow_hidden()
@@ -1094,7 +1095,7 @@ impl TransferDialog {
                         .items_center()
                         .gap_2()
                         .p_2()
-                        .rounded(px(6.))
+                        .corner_md()
                         .bg(with_alpha(p.danger, 0.10))
                         .border_1()
                         .border_color(rgb(p.danger))
@@ -1114,7 +1115,7 @@ impl TransferDialog {
                 Ok(sum) => d.child(
                     div()
                         .p_2()
-                        .rounded(px(6.))
+                        .corner_md()
                         .bg(with_alpha(
                             if sum.tables_failed == 0 {
                                 p.success
@@ -1143,7 +1144,7 @@ impl TransferDialog {
                 Err(err) => d.child(
                     div()
                         .p_2()
-                        .rounded(px(6.))
+                        .corner_md()
                         .bg(with_alpha(p.danger, 0.12))
                         .text_color(rgb(p.danger))
                         .child(err.clone()),
@@ -1351,7 +1352,7 @@ impl Render for TransferDialog {
                     .items_center()
                     .gap_2()
                     .p_2()
-                    .rounded(px(6.))
+                    .corner_md()
                     .bg(rgb(p.sidebar2))
                     .border_1()
                     .border_color(rgb(p.border))
@@ -1471,7 +1472,7 @@ impl Render for TransferDialog {
                             .items_center()
                             .gap_2()
                             .p_2()
-                            .rounded(px(6.))
+                            .corner_md()
                             .bg(with_alpha(p.danger, 0.10))
                             .border_1()
                             .border_color(with_alpha(p.danger, 0.45))
@@ -1506,7 +1507,7 @@ impl Render for TransferDialog {
                             d.child(
                                 div()
                                     .p_2()
-                                    .rounded(px(6.))
+                                    .corner_md()
                                     .bg(with_alpha(p.warning, 0.12))
                                     .border_1()
                                     .border_color(with_alpha(p.warning, 0.45))
@@ -1531,7 +1532,7 @@ impl Render for TransferDialog {
                                     .max_h(px(150.))
                                     .overflow_y_scroll()
                                     .p_2()
-                                    .rounded(px(6.))
+                                    .corner_md()
                                     .bg(rgb(p.bg))
                                     .border_1()
                                     .border_color(rgb(p.border))
@@ -1558,7 +1559,7 @@ impl Render for TransferDialog {
                 Ok(sum) => d.child(
                     div()
                         .p_2()
-                        .rounded(px(6.))
+                        .corner_md()
                         .bg(with_alpha(p.success, 0.12))
                         .text_color(rgb(p.success))
                         .child(format!(
@@ -1570,7 +1571,7 @@ impl Render for TransferDialog {
                 Err(err) => d.child(
                     div()
                         .p_2()
-                        .rounded(px(6.))
+                        .corner_md()
                         .bg(with_alpha(p.danger, 0.12))
                         .text_color(rgb(p.danger))
                         .child(err.clone()),

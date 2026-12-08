@@ -2,6 +2,7 @@
 //! inline edits staged until committed) and a Structure view powered by [`StructureEditor`].
 //! A Schema tab hosts [`StructureEditor`] alone. All driver calls run on the tokio runtime.
 
+use manta_app::ui::chrome::CornerExt as _;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -5163,7 +5164,7 @@ impl TableView {
                     .gap_1p5()
                     .px_3()
                     .py_1p5()
-                    .rounded(px(8.))
+                    .corner_md()
                     .border_1()
                     .border_color(rgb(p.popover_border))
                     .bg(rgb(p.popover))
@@ -5320,7 +5321,7 @@ impl TableView {
                 div()
                     .px_3()
                     .py_2()
-                    .rounded(px(7.))
+                    .corner_md()
                     .border_1()
                     .border_color(rgb(composite(p.danger, 0.40, p.popover)))
                     .bg(rgb(composite(p.danger, 0.10, p.popover)))
@@ -5337,7 +5338,7 @@ impl TableView {
                     .overflow_y_scroll()
                     .overflow_x_scroll()
                     .p_2p5()
-                    .rounded(px(7.))
+                    .corner_md()
                     .bg(rgb(p.bg))
                     .border_1()
                     .border_color(rgb(p.border))

@@ -6,6 +6,7 @@
 //!   semantic utilization colors, plus 1-click inline `Accounts` switcher with checkmark & mini
 //!   progress bars.
 
+use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::popover::Popover;
@@ -208,7 +209,7 @@ pub fn render(
                     div()
                         .px_1p5()
                         .py(px(1.))
-                        .rounded(px(4.))
+                        .corner_sm()
                         .bg(with_alpha(p.muted, 0.14))
                         .type_role(TypeRole::Micro)
                         .text_color(rgb(p.muted))
@@ -236,7 +237,7 @@ pub fn render(
         .id("usage-bar-refresh")
         .w(px(22.))
         .h(px(22.))
-        .rounded(px(5.))
+        .corner_sm()
         .flex()
         .items_center()
         .justify_center()
@@ -260,7 +261,7 @@ pub fn render(
                 div()
                     .px_1p5()
                     .py(px(1.))
-                    .rounded(px(4.))
+                    .corner_sm()
                     .bg(with_alpha(p.accent, 0.12))
                     .type_role(TypeRole::Micro)
                     .text_color(rgb(p.accent))
@@ -275,7 +276,7 @@ pub fn render(
                 .gap_1p5()
                 .px_2()
                 .py(px(2.))
-                .rounded(px(5.))
+                .corner_sm()
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.text)))
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -472,7 +473,7 @@ fn render_left_overview_card(
                         .id("pop-usage-refresh")
                         .w(px(22.))
                         .h(px(22.))
-                        .rounded(px(5.))
+                        .corner_sm()
                         .flex()
                         .items_center()
                         .justify_center()
@@ -571,7 +572,7 @@ fn render_left_overview_card(
             .id(("pop-usage-agent", agent as usize))
             .px_2p5()
             .py_2p5()
-            .rounded(px(9.))
+            .corner_lg()
             .when(selected, |d| d.bg(rgb(p.selected)))
             .flex()
             .items_center()
@@ -636,7 +637,7 @@ fn render_left_overview_card(
 
     div()
         .w(ui_rem(LEFT_PANEL_WIDTH))
-        .rounded(px(12.))
+        .corner_lg()
         .bg(rgb(p.popover))
         .border_1()
         .border_color(rgb(p.popover_border))
@@ -756,7 +757,7 @@ fn render_right_detail_card(
 
     let mut card = div()
         .w(ui_rem(RIGHT_PANEL_WIDTH))
-        .rounded(px(12.))
+        .corner_lg()
         .bg(rgb(p.popover))
         .border_1()
         .border_color(rgb(p.popover_border))
@@ -802,7 +803,7 @@ fn render_right_detail_card(
         let metrics_box = div()
             .mx_3()
             .p_3()
-            .rounded(px(10.))
+            .corner_lg()
             .bg(rgb(p.panel))
             .border_1()
             .border_color(rgb(p.border))
@@ -860,7 +861,7 @@ fn render_right_detail_card(
                 .id(("pop-flyout-acct", idx))
                 .px_2p5()
                 .py_2()
-                .rounded(px(8.))
+                .corner_md()
                 .when(is_active, |d| d.bg(rgb(p.selected)))
                 .flex()
                 .items_center()
@@ -1077,7 +1078,7 @@ fn popover_footer_link(
         .id(id)
         .px_2p5()
         .py_2()
-        .rounded(px(7.))
+        .corner_md()
         .flex()
         .items_center()
         .justify_between()

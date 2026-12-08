@@ -6,6 +6,7 @@
 //! zebra rows; cells in the mono font with numbers right-aligned and NULL italic muted;
 //! staged cells get the accent tint with an inset border; the selected row is `selected`.
 
+use manta_app::ui::chrome::CornerExt as _;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
@@ -83,7 +84,7 @@ impl Render for DraggedColumn {
             .gap_1p5()
             .h(ui_rem(28.))
             .px_2p5()
-            .rounded_md()
+            .corner_md()
             .bg(rgb(p.selected))
             .border_1()
             .border_color(rgb(p.popover_border))
@@ -676,7 +677,7 @@ pub fn fk_arrow(p: &Palette, id: usize, tooltip: String) -> Stateful<Div> {
         .my_auto()
         .w(px(16.))
         .h(px(16.))
-        .rounded(px(3.))
+        .corner_sm()
         .flex()
         .items_center()
         .justify_center()
@@ -841,7 +842,7 @@ pub fn rich_cell_value(p: &Palette, kind: RichKind, value: &Value, staged: bool)
                     .truncate()
                     .px_1p5()
                     .py(px(1.))
-                    .rounded(px(4.))
+                    .corner_sm()
                     .bg(with_alpha(p.accent, 0.12))
                     .border_1()
                     .border_color(with_alpha(p.accent, 0.25))
@@ -877,7 +878,7 @@ pub fn rich_cell_value(p: &Palette, kind: RichKind, value: &Value, staged: bool)
                     .gap_1()
                     .px_1p5()
                     .py(px(1.))
-                    .rounded(px(4.))
+                    .corner_sm()
                     .bg(with_alpha(p.muted, 0.14))
                     .border_1()
                     .border_color(rgb(p.border))
@@ -912,7 +913,7 @@ pub fn cell_trigger_button(
         .my_auto()
         .w(px(16.))
         .h(px(16.))
-        .rounded(px(3.))
+        .corner_sm()
         .flex()
         .items_center()
         .justify_center()
@@ -2044,7 +2045,7 @@ impl Render for ColumnsPopover {
                     .gap_1()
                     .px_1p5()
                     .py_1()
-                    .rounded(px(5.))
+                    .corner_sm()
                     .hover(|s| s.bg(rgb(p.hover)))
                     .child(
                         Checkbox::new(("col-vis-cb", col_idx))

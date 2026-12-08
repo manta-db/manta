@@ -1,4 +1,5 @@
 use manta_app::ui::tokens::{
+    RADIUS_LG, RADIUS_MD, RADIUS_SM,
     BASE_REM_PX, DARK, DEFAULT_MONO_FONT_SIZE, EXPLORER_DEFAULT_WIDTH, EXPLORER_MAX_WIDTH,
     EXPLORER_MIN_WIDTH, GridDensity, LIGHT, MAX_MONO_FONT_SIZE, MIN_MONO_FONT_SIZE,
     MODAL_FOOTER_HEIGHT, MODAL_HEADER_HEIGHT, MODAL_LG_WIDTH, MODAL_MD_WIDTH, MODAL_SM_WIDTH,
@@ -132,6 +133,7 @@ fn hover_differs_from_the_surfaces_it_lights() {
 #[test]
 fn layout_dimension_tokens_match_spec() {
     assert_eq!(TITLE_BAR_HEIGHT, 38.0);
+    assert_eq!((RADIUS_SM, RADIUS_MD, RADIUS_LG), (4.0, 7.0, 11.0));
     assert_eq!(TAB_STRIP_HEIGHT, 36.0);
     assert_eq!(VIEW_TOOLBAR_HEIGHT, 38.0);
     assert_eq!(SUB_STRIP_HEIGHT, 34.0);
@@ -273,6 +275,46 @@ fn no_sub_11px_hardcoded_text_outside_zoomed_canvases() {
     assert!(
         offenders.is_empty(),
         "disallowed legacy typography or sub-11px hardcoded text:\n{}",
+        offenders.join("\n")
+    );
+}
+
+#[test]
+fn no_literal_corner_radii_outside_zoomed_canvases() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let zoomed_canvases = [
+        src.join("views/er_diagram.rs"),
+        src.join("views/plan_panel.rs"),
+    ];
+    let mut files = Vec::new();
+    collect_rs(&src, &mut files);
+    files.sort();
+
+    let mut offenders = Vec::new();
+    for file in files {
+        let is_zoomed_canvas = zoomed_canvases.iter().any(|p| p == &file);
+        let text = std::fs::read_to_string(&file).unwrap();
+        for (i, line) in text.lines().enumerate() {
+            let literal = !is_zoomed_canvas
+                && line.match_indices(".rounded(px(").any(|(at, pat)| {
+                    line[at + pat.len()..].starts_with(|c: char| c.is_ascii_digit())
+                });
+            let legacy = [
+                ".rounded_sm()",
+                ".rounded_md()",
+                ".rounded_lg()",
+                ".rounded_xl()",
+            ]
+            .iter()
+            .any(|pat| line.contains(pat));
+            if literal || legacy {
+                offenders.push(format!("{}:{}: {}", file.display(), i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "use CornerExt (corner_sm/md/lg) or rounded_full():\n{}",
         offenders.join("\n")
     );
 }

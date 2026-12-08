@@ -3,6 +3,7 @@
 //! button has keyboard focus when a dialog opens; Esc takes it. While one is open the app
 //! shortcuts do nothing and a click outside the panel only keeps focus in it.
 
+use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Disableable as _, Sizable as _};
@@ -371,7 +372,7 @@ pub fn render_table_op(
                 div()
                     .id("table-op-sql-preview")
                     .p_2p5()
-                    .rounded(px(7.))
+                    .corner_md()
                     .bg(rgb(p.bg))
                     .border_1()
                     .border_color(rgb(p.border))
@@ -390,7 +391,7 @@ pub fn render_table_op(
                     .overflow_y_scroll()
                     .px_3()
                     .py_2()
-                    .rounded(px(7.))
+                    .corner_md()
                     .border_1()
                     .border_color(rgb(composite(p.danger, 0.40, p.popover)))
                     .bg(rgb(composite(p.danger, 0.10, p.popover)))

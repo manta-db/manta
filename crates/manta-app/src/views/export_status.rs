@@ -2,6 +2,7 @@
 //! then a toast in the tab body's bottom-right corner (Done and Cancelled hide themselves
 //! after 6 s, Failed stays until dismissed or retried).
 
+use manta_app::ui::chrome::CornerExt as _;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -126,10 +127,10 @@ pub fn render_strip(
                     .w(px(BAR_WIDTH))
                     .min_w(px(MIN_BAR_WIDTH))
                     .h(px(5.))
-                    .rounded(px(9.))
+                    .corner_lg()
                     .overflow_hidden()
                     .bg(rgb(p.selected))
-                    .child(fill.rounded(px(9.)).bg(rgb(p.accent))),
+                    .child(fill.corner_lg().bg(rgb(p.accent))),
             )
             .child(
                 div()
@@ -240,7 +241,7 @@ pub fn render_toast(state: &ExportState, actions: ToastActions, cx: &App) -> Opt
             .gap_2p5()
             .px_3()
             .py_2p5()
-            .rounded(px(8.))
+            .corner_md()
             .border_1()
             .border_color(rgb(p.popover_border))
             .bg(rgb(p.popover))

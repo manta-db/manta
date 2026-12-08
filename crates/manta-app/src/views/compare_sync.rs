@@ -10,6 +10,7 @@
 //! 5. Sticky Footer Bar (36px), in-tab Confirmation Overlay (with DB name input for `EnvTag::Prod`),
 //!    and bottom-left tab-local Toast.
 
+use manta_app::ui::chrome::CornerExt as _;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
@@ -1642,7 +1643,7 @@ impl CompareSyncView {
             .gap_1()
             .px_1p5()
             .py(px(2.))
-            .rounded(px(6.))
+            .corner_md()
             .bg(rgb(p.bg))
             .border_1()
             .border_color(rgb(p.border))
@@ -1776,7 +1777,7 @@ impl CompareSyncView {
                 .gap_1()
                 .px_2()
                 .py(px(2.))
-                .rounded(px(5.))
+                .corner_sm()
                 .border_1()
                 .border_color(rgb(border))
                 .bg(rgb(bg))
@@ -2215,7 +2216,7 @@ impl CompareSyncView {
                                                         .flex_none()
                                                         .px_1p5()
                                                         .py(px(1.))
-                                                        .rounded(px(7.))
+                                                        .corner_md()
                                                         .bg(rgb(composite(
                                                             p_copy.muted,
                                                             0.15,
@@ -2360,7 +2361,7 @@ impl CompareSyncView {
                 .id(id)
                 .px_1p5()
                 .py(px(1.5))
-                .rounded(px(4.))
+                .corner_sm()
                 .cursor_pointer()
                 .type_role(TypeRole::Micro)
                 .when(active, |d| {
@@ -2549,7 +2550,7 @@ impl CompareSyncView {
                 .h_full()
                 .flex()
                 .flex_col()
-                .rounded(px(6.))
+                .corner_md()
                 .border_1()
                 .border_color(rgb(p.border))
                 .bg(rgb(p.panel))
@@ -2623,7 +2624,7 @@ impl CompareSyncView {
                 .gap_2()
                 .px_3()
                 .py_1p5()
-                .rounded(px(5.))
+                .corner_sm()
                 .bg(rgb(bg))
                 .border_1()
                 .border_color(rgb(border))
@@ -2940,7 +2941,7 @@ impl CompareSyncView {
                             .gap_1()
                             .px_1p5()
                             .py(px(1.))
-                            .rounded(px(4.))
+                            .corner_sm()
                             .bg(rgb(wbg))
                             .type_role(TypeRole::Micro)
                             .font_weight(FontWeight::SEMIBOLD)
@@ -2971,7 +2972,7 @@ impl CompareSyncView {
             .child(
                 div()
                     .w_full()
-                    .rounded(px(7.))
+                    .corner_md()
                     .border_1()
                     .border_color(rgb(p.border))
                     .bg(rgb(p.panel))
@@ -3041,7 +3042,7 @@ impl CompareSyncView {
             .child(section_label("Columns", Some(obj.columns.len()), cx))
             .child(
                 div()
-                    .rounded(px(7.))
+                    .corner_md()
                     .border_1()
                     .border_color(rgb(p.border))
                     .bg(rgb(p.panel))
@@ -3094,7 +3095,7 @@ impl CompareSyncView {
                 d.child(section_label("Indexes", Some(obj.indexes.len()), cx))
                     .child(
                         div()
-                            .rounded(px(7.))
+                            .corner_md()
                             .border_1()
                             .border_color(rgb(p.border))
                             .bg(rgb(p.panel))
@@ -3142,7 +3143,7 @@ impl CompareSyncView {
                 ))
                 .child(
                     div()
-                        .rounded(px(7.))
+                        .corner_md()
                         .border_1()
                         .border_color(rgb(p.border))
                         .bg(rgb(p.panel))
@@ -3450,7 +3451,7 @@ impl CompareSyncView {
                                 .id(("cmp-key-opt", i))
                                 .px_2()
                                 .py_1()
-                                .rounded(px(5.))
+                                .corner_sm()
                                 .hover(|s| s.bg(rgb(p_copy.hover)))
                                 .cursor_pointer()
                                 .flex()
@@ -3569,7 +3570,7 @@ impl CompareSyncView {
                     .id("compare-where-wrap")
                     .flex_1()
                     .min_w(px(140.))
-                    .rounded(px(6.))
+                    .corner_md()
                     .when(where_err.is_some(), |d| {
                         d.border_1().border_color(rgb(p.danger))
                     })
@@ -4370,7 +4371,7 @@ impl CompareSyncView {
             .child(
                 div()
                     .p_2p5()
-                    .rounded(px(8.))
+                    .corner_md()
                     .bg(rgb(p.bg))
                     .border_1()
                     .border_color(rgb(p.border))
@@ -4432,7 +4433,7 @@ impl CompareSyncView {
                         .overflow_y_scroll()
                         .overflow_x_scroll()
                         .p_2p5()
-                        .rounded(px(7.))
+                        .corner_md()
                         .bg(rgb(p.bg))
                         .border_1()
                         .border_color(rgb(p.border))
@@ -4446,7 +4447,7 @@ impl CompareSyncView {
                 d.child(
                     div()
                         .p_2p5()
-                        .rounded(px(8.))
+                        .corner_md()
                         .border_1()
                         .border_color(rgb(border))
                         .bg(rgb(bg))
@@ -4475,7 +4476,7 @@ impl CompareSyncView {
                 d.child(
                     div()
                         .p_2p5()
-                        .rounded(px(8.))
+                        .corner_md()
                         .border_1()
                         .border_color(rgb(border))
                         .bg(rgb(bg))
@@ -4608,7 +4609,7 @@ impl CompareSyncView {
                 .max_w(relative(0.88))
                 .px_3()
                 .py_2()
-                .rounded(px(8.))
+                .corner_md()
                 .border_1()
                 .border_color(rgb(p.popover_border))
                 .bg(rgb(p.popover))
@@ -4745,7 +4746,7 @@ fn compact_pill(label: impl Into<SharedString>, fg: u32, bg: u32) -> Div {
         .flex_none()
         .px_1p5()
         .py(px(1.))
-        .rounded(px(4.))
+        .corner_sm()
         .bg(rgb(bg))
         .type_role(TypeRole::Micro)
         .font_weight(FontWeight::SEMIBOLD)
@@ -4758,7 +4759,7 @@ fn status_glyph_chip(status: DiffStatus, fg: u32, bg: u32) -> Div {
         .flex_none()
         .w(px(18.))
         .h(px(16.))
-        .rounded(px(4.))
+        .corner_sm()
         .bg(rgb(bg))
         .flex()
         .items_center()

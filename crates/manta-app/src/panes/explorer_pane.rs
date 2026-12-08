@@ -7,6 +7,7 @@
 //!   live search/favorites/tag filtering, 1-click star toggle, `⋯` / right-click menus, `+ New`,
 //!   and `Import / Detect…`.
 
+use manta_app::ui::chrome::CornerExt as _;
 use std::collections::{HashMap, HashSet};
 
 use gpui_kit::assets::IconName;
@@ -517,7 +518,7 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                                     .gap_1()
                                     .px_1p5()
                                     .py(px(1.))
-                                    .rounded(px(5.))
+                                    .corner_sm()
                                     .bg(rgb(composite(p.accent, ACCESS_PILL_ALPHA, p.sidebar)))
                                     .text_color(rgb(p.accent))
                                     .type_role(TypeRole::Micro)
@@ -656,7 +657,7 @@ fn switcher_header(
             .min_w_0()
             .h(ui_rem(SUB_STRIP_HEIGHT))
             .px_1p5()
-            .rounded(px(6.))
+            .corner_md()
             .flex()
             .items_center()
             .gap_1p5()
@@ -903,7 +904,7 @@ fn render_switcher_popover(
                                     .gap_1p5()
                                     .px_2()
                                     .py_1()
-                                    .rounded(px(6.))
+                                    .corner_md()
                                     .type_role(TypeRole::Body)
                                     .cursor_pointer()
                                     .when(is_active || is_hi, |r| r.bg(rgb(p.selected)))
@@ -1071,7 +1072,7 @@ fn render_switcher_connection_section(
                     .id(SharedString::from(format!("sw-sec-{}", section.key)))
                     .px_2()
                     .py_1()
-                    .rounded(px(5.))
+                    .corner_sm()
                     .flex()
                     .items_center()
                     .gap_1()
@@ -1112,7 +1113,7 @@ fn render_switcher_connection_section(
                     .gap_1p5()
                     .px_2()
                     .py_1()
-                    .rounded(px(6.))
+                    .corner_md()
                     .type_role(TypeRole::Body)
                     .cursor_pointer()
                     .when(selected || is_hi, |r| r.bg(rgb(p.selected)))
@@ -1465,7 +1466,7 @@ fn drag_ghost(p: &Palette) -> Div {
         .gap_1p5()
         .px_2()
         .py(px(4.))
-        .rounded(px(7.))
+        .corner_md()
         .bg(rgb(p.popover))
         .border_1()
         .border_color(rgb(p.accent))
@@ -1542,7 +1543,7 @@ fn drop_bar(p: &Palette, top: bool) -> Div {
         .left(px(4.))
         .right(px(4.))
         .h(px(2.))
-        .rounded(px(2.))
+        .corner_sm()
         .bg(rgb(p.accent))
         .when(top, |d| d.top(px(-2.)))
         .when(!top, |d| d.bottom(px(-2.)))
@@ -1566,7 +1567,7 @@ fn list_drop_tail(shell: &Shell, p: &Palette, ungrouped_header: bool, cx: &Conte
         .relative()
         .mx(px(6.))
         .h(px(24.))
-        .rounded(px(5.))
+        .corner_sm()
         .when(target == Some(&into_ungrouped), |d| drop_highlight(d, p))
         .when(
             !ungrouped_header && target == Some(&ConnDropTarget::GroupEnd),
@@ -1661,7 +1662,7 @@ fn render_section(
         .mt_1()
         .px_1p5()
         .py(px(3.))
-        .rounded(px(5.))
+        .corner_sm()
         // The 1px dashed outline replaces 1px of padding so the header keeps its size.
         .when(header_lit, |d| drop_highlight(d, p).px(px(5.)).py(px(2.)))
         .cursor_pointer()
@@ -1790,7 +1791,7 @@ fn render_section(
                         .my(px(2.))
                         .px_2()
                         .py(px(4.))
-                        .rounded(px(7.))
+                        .corner_md()
                         .border_1()
                         .border_dashed()
                         .border_color(rgb(p.border))
@@ -1914,7 +1915,7 @@ fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<Shell>) -> 
         .my(px(1.))
         .px_2()
         .py(px(if show_tags { 6. } else { 4. }))
-        .rounded(px(7.))
+        .corner_md()
         .type_role(TypeRole::Body)
         .cursor_pointer()
         .when(selected, |d| d.bg(rgb(p.selected)))
@@ -2057,7 +2058,7 @@ fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<Shell>) -> 
                             .truncate()
                             .px_1()
                             .py(px(0.5))
-                            .rounded(px(4.))
+                            .corner_sm()
                             .type_role(TypeRole::Micro)
                             .bg(rgb(if is_active {
                                 composite(p.accent, ACCESS_PILL_ALPHA, p.sidebar)
@@ -2346,7 +2347,7 @@ fn row(depth: usize) -> Div {
         .pl(px(8. + INDENT * depth as f32))
         .pr_2()
         .py_1()
-        .rounded(px(7.))
+        .corner_md()
         .type_role(TypeRole::Body)
 }
 
@@ -2375,7 +2376,7 @@ fn section_count_heading(
                     .type_role(TypeRole::Micro)
                     .text_color(rgb(p.text))
                     .bg(with_alpha(p.muted, COUNT_CHIP_ALPHA))
-                    .rounded(px(7.0))
+                    .corner_md()
                     .px_1()
                     .child(format!("{shown}/{total}")),
             )
@@ -2393,7 +2394,7 @@ fn section_count_heading(
         .pl(px(8. + INDENT * depth as f32))
         .pr_2()
         .py(px(3.))
-        .rounded(px(6.))
+        .corner_md()
         .when(!query_active, |d| {
             d.cursor_pointer()
                 .hover(|s| s.bg(rgb(p.hover)))
@@ -3435,7 +3436,7 @@ fn linked_sql_folder_section(
         .pl(px(8.))
         .pr_2()
         .py(px(3.))
-        .rounded(px(6.))
+        .corner_md()
         .gap_1()
         .when(!force_expand, |d| {
             d.cursor_pointer()

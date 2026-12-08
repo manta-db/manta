@@ -1,6 +1,7 @@
 //! Modal dialog for reusable Credential Profiles (Env, File, Command, 1Password CLI `op`,
 //! HashiCorp Vault) and reusable SSH Tunnel Profiles, plus `$ENV_VAR` reference.
 
+use manta_app::ui::chrome::CornerExt as _;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -719,7 +720,7 @@ impl Render for ProfilesDialog {
                             .gap_1p5()
                             .px_2()
                             .py_1p5()
-                            .rounded(px(6.))
+                            .corner_md()
                             .bg(rgb(p.panel))
                             .border_1()
                             .border_color(rgb(if is_editing { p.accent } else { p.border }))
@@ -997,7 +998,7 @@ impl Render for ProfilesDialog {
                             .gap_1p5()
                             .px_2()
                             .py_1p5()
-                            .rounded(px(6.))
+                            .corner_md()
                             .bg(rgb(p.panel))
                             .border_1()
                             .border_color(rgb(if is_editing { p.accent } else { p.border }))

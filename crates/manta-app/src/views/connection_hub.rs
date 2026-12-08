@@ -2,6 +2,7 @@
 //! connection cards with 1-click connect (auto-resolving the initial database), plus
 //! `+ New Connection` and `Import / Detect…` actions.
 
+use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable as _};
@@ -304,7 +305,7 @@ fn connection_section(
                         .type_role(TypeRole::Micro)
                         .text_color(rgb(p.text))
                         .bg(with_alpha(p.muted, COUNT_CHIP_ALPHA))
-                        .rounded(px(7.0))
+                        .corner_md()
                         .px_1p5()
                         .py(px(1.0))
                         .child(items.len().to_string()),
@@ -461,7 +462,7 @@ fn connection_card(
                                 .gap_1()
                                 .px_1p5()
                                 .py(px(1.))
-                                .rounded(px(5.))
+                                .corner_sm()
                                 .bg(rgb(p.sidebar))
                                 .type_role(TypeRole::Micro)
                                 .text_color(rgb(p.muted))
@@ -476,7 +477,7 @@ fn connection_card(
                         .truncate()
                         .px_1()
                         .py(px(0.5))
-                        .rounded(px(4.))
+                        .corner_sm()
                         .type_role(TypeRole::Micro)
                         .bg(rgb(composite(p.accent, ACCESS_PILL_ALPHA, p.panel)))
                         .text_color(rgb(p.accent))

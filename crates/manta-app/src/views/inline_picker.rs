@@ -2,6 +2,7 @@
 //! `Timestamp`). Emits [`InlinePickerEvent::Commit`] or [`InlinePickerEvent::Cancel`] for its
 //! host (`TableView`).
 
+use manta_app::ui::chrome::CornerExt as _;
 use std::collections::HashSet;
 
 use chrono::{Datelike as _, Duration, FixedOffset, Local, NaiveDate, NaiveTime, Utc};
@@ -554,7 +555,7 @@ impl InlinePicker {
                     div()
                         .px_1p5()
                         .py_1()
-                        .rounded(px(5.))
+                        .corner_sm()
                         .hover(|s| s.bg(rgb(p.hover)))
                         .child(
                             Checkbox::new(("inline-set-cb", i))
@@ -653,7 +654,7 @@ impl InlinePicker {
                 .id(id)
                 .px_1p5()
                 .py_0p5()
-                .rounded(px(4.))
+                .corner_sm()
                 .cursor_pointer()
                 .type_role(TypeRole::Micro)
                 .font_weight(if active {
@@ -708,7 +709,7 @@ impl InlinePicker {
                             div()
                                 .id("inline-tz-offset")
                                 .px_1()
-                                .rounded(px(4.))
+                                .corner_sm()
                                 .bg(with_alpha(p.muted, 0.14))
                                 .font_family(mono.clone())
                                 .type_role(TypeRole::Micro)
@@ -727,7 +728,7 @@ impl InlinePicker {
                     .items_center()
                     .gap_0p5()
                     .p_0p5()
-                    .rounded(px(5.))
+                    .corner_sm()
                     .bg(rgb(p.bg))
                     .border_1()
                     .border_color(rgb(p.border))
@@ -799,7 +800,7 @@ impl InlinePicker {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(5.))
+                            .corner_sm()
                             .cursor_pointer()
                             .font_family(mono.clone())
                             .type_role(TypeRole::Secondary)
@@ -982,7 +983,7 @@ fn picker_row(id: impl Into<ElementId>, selected: bool, p: &Palette) -> Stateful
         .gap_2()
         .px_2()
         .py_1()
-        .rounded(px(5.))
+        .corner_sm()
         .cursor_pointer()
         .when(selected, |d| d.bg(rgb(p.selected)))
         .hover(|s| s.bg(rgb(p.hover)))

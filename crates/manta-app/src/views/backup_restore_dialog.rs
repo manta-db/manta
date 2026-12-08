@@ -1,6 +1,7 @@
 //! Unified Backup & Restore modal dialog for PostgreSQL, MySQL, MariaDB, and SQLite.
 //! Reuses each connection's saved SSH tunnel, TLS configuration, and keyring credentials.
 
+use manta_app::ui::chrome::CornerExt as _;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -860,7 +861,7 @@ impl Render for BackupRestoreDialog {
                 .gap_2()
                 .px_2p5()
                 .py_1p5()
-                .rounded(px(7.))
+                .corner_md()
                 .border_1()
                 .border_color(rgb(p.border))
                 .bg(rgb(p.panel))
@@ -874,7 +875,7 @@ impl Render for BackupRestoreDialog {
             ToolStatus::Checking => div()
                 .px_2p5()
                 .py_1p5()
-                .rounded(px(7.))
+                .corner_md()
                 .border_1()
                 .border_color(rgb(p.border))
                 .bg(rgb(p.panel))
@@ -892,7 +893,7 @@ impl Render for BackupRestoreDialog {
                     .gap_2()
                     .px_2p5()
                     .py_1p5()
-                    .rounded(px(7.))
+                    .corner_md()
                     .border_1()
                     .border_color(rgb(p.border))
                     .bg(rgb(p.panel))
@@ -923,7 +924,7 @@ impl Render for BackupRestoreDialog {
                 .gap_1()
                 .px_2p5()
                 .py_2()
-                .rounded(px(7.))
+                .corner_md()
                 .border_1()
                 .border_color(with_alpha(p.warning, 0.45))
                 .bg(rgb(composite(p.warning, ACCESS_PILL_ALPHA, p.panel)))
@@ -1001,7 +1002,7 @@ impl Render for BackupRestoreDialog {
                 .child(
                     div()
                         .p_3()
-                        .rounded(px(8.))
+                        .corner_md()
                         .border_1()
                         .border_color(with_alpha(p.accent, 0.45))
                         .bg(rgb(p.sidebar))
@@ -1039,7 +1040,7 @@ impl Render for BackupRestoreDialog {
                                 .h(px(160.))
                                 .overflow_y_scroll()
                                 .p_2p5()
-                                .rounded(px(8.))
+                                .corner_md()
                                 .border_1()
                                 .border_color(rgb(p.border))
                                 .bg(rgb(p.terminal_bg))
@@ -1257,7 +1258,7 @@ impl Render for BackupRestoreDialog {
                                                 .max_h(px(110.))
                                                 .overflow_y_scroll()
                                                 .p_2()
-                                                .rounded(px(7.))
+                                                .corner_md()
                                                 .border_1()
                                                 .border_color(rgb(p.border))
                                                 .bg(rgb(p.sidebar))
@@ -1317,7 +1318,7 @@ impl Render for BackupRestoreDialog {
                                                             .gap_2()
                                                             .px_1p5()
                                                             .py_0p5()
-                                                            .rounded(px(5.))
+                                                            .corner_sm()
                                                             .cursor_pointer()
                                                             .hover(|s| s.bg(rgb(p.hover)))
                                                             .on_click(cx.listener(
@@ -1335,7 +1336,7 @@ impl Render for BackupRestoreDialog {
                                                             .child(
                                                                 div()
                                                                     .size(px(14.))
-                                                                    .rounded(px(3.5))
+                                                                    .corner_sm()
                                                                     .border_1()
                                                                     .border_color(rgb(if checked {
                                                                         p.accent
@@ -1401,7 +1402,7 @@ impl Render for BackupRestoreDialog {
                                     .gap_2()
                                     .px_3()
                                     .py_2()
-                                    .rounded(px(8.))
+                                    .corner_md()
                                     .border_1()
                                     .border_color(with_alpha(p.danger, 0.45))
                                     .bg(rgb(composite(p.danger, ACCESS_PILL_ALPHA, p.panel)))
@@ -1518,7 +1519,7 @@ impl Render for BackupRestoreDialog {
                             d.child(
                                 div()
                                     .p_3()
-                                    .rounded(px(8.))
+                                    .corner_md()
                                     .border_1()
                                     .border_color(with_alpha(p.danger, 0.45))
                                     .bg(rgb(composite(p.danger, ACCESS_PILL_ALPHA, p.panel)))
@@ -1557,7 +1558,7 @@ impl Render for BackupRestoreDialog {
         let outcome_banner = self.outcome.as_ref().map(|outcome| match outcome {
             RunOutcome::BackupDone(sum) => div()
                 .p_2p5()
-                .rounded(px(8.))
+                .corner_md()
                 .border_1()
                 .border_color(with_alpha(p.success, 0.4))
                 .bg(rgb(composite(p.success, ACCESS_PILL_ALPHA, p.panel)))
@@ -1585,7 +1586,7 @@ impl Render for BackupRestoreDialog {
                 ),
             RunOutcome::RestoreDone(sum) => div()
                 .p_2p5()
-                .rounded(px(8.))
+                .corner_md()
                 .border_1()
                 .border_color(with_alpha(p.success, 0.4))
                 .bg(rgb(composite(p.success, ACCESS_PILL_ALPHA, p.panel)))
@@ -1615,7 +1616,7 @@ impl Render for BackupRestoreDialog {
                 }),
             RunOutcome::Cancelled => div()
                 .p_2p5()
-                .rounded(px(8.))
+                .corner_md()
                 .border_1()
                 .border_color(with_alpha(p.warning, 0.4))
                 .bg(rgb(composite(p.warning, ACCESS_PILL_ALPHA, p.panel)))
@@ -1624,7 +1625,7 @@ impl Render for BackupRestoreDialog {
                 .child("Operation cancelled. No partial backup file was kept."),
             RunOutcome::Failed(err) => div()
                 .p_2p5()
-                .rounded(px(8.))
+                .corner_md()
                 .border_1()
                 .border_color(with_alpha(p.danger, 0.45))
                 .bg(rgb(composite(p.danger, ACCESS_PILL_ALPHA, p.panel)))
@@ -1669,7 +1670,7 @@ impl Render for BackupRestoreDialog {
                     .mt_3()
                     .px_2p5()
                     .py_1p5()
-                    .rounded(px(8.))
+                    .corner_md()
                     .border_1()
                     .border_color(rgb(p.border))
                     .bg(rgb(p.sidebar))
