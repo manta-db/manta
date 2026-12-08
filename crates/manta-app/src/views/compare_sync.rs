@@ -4301,6 +4301,37 @@ impl CompareSyncView {
         } else {
             "Apply Sync…"
         };
+        let measured = f32::from(self.toolbar_width.get());
+        let (open_in_menu, apply_in_menu) =
+            compare_footer_folds(if measured > 0.0 { measured } else { 800.0 });
+        let apply_label_menu = apply_label;
+        let apply_blocked = block_reason.is_some();
+        let weak_more = cx.entity().downgrade();
+        let more_menu = icon_button("compare-footer-more", IconName::Ellipsis, "More actions")
+            .xsmall()
+            .flex_none()
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                if apply_in_menu {
+                    let w = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(apply_label_menu)
+                            .disabled(apply_blocked)
+                            .on_click(move |_, window, cx| {
+                                w.update(cx, |this, cx| this.open_confirm_overlay(window, cx))
+                                    .ok();
+                            }),
+                    );
+                }
+                let w = weak_more.clone();
+                menu.item(
+                    PopupMenuItem::new("Open in Query")
+                        .icon(IconName::Code)
+                        .disabled(!open_enabled)
+                        .on_click(move |_, _, cx| {
+                            w.update(cx, |this, cx| this.open_in_query(cx)).ok();
+                        }),
+                )
+            });
         let apply_btn = if destructive_count > 0 {
             danger_button("compare-apply-sync", apply_label, Some(IconName::Play))
         } else {
@@ -4355,16 +4386,19 @@ impl CompareSyncView {
                     .flex_none()
                     .items_center()
                     .gap_2()
-                    .child(
-                        ghost_button("compare-open-query", "Open in Query", Some(IconName::Code))
-                            .xsmall()
-                            .disabled(!open_enabled)
-                            .tooltip("Open generated SQL in a Query tab on Target")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.open_in_query(cx);
-                            })),
-                    )
-                    .child(apply_btn),
+                    .when(!open_in_menu, |d| {
+                        d.child(
+                            ghost_button("compare-open-query", "Open in Query", Some(IconName::Code))
+                                .xsmall()
+                                .disabled(!open_enabled)
+                                .tooltip("Open generated SQL in a Query tab on Target")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.open_in_query(cx);
+                                })),
+                        )
+                    })
+                    .when(!apply_in_menu, |d| d.child(apply_btn))
+                    .when(open_in_menu, |d| d.child(more_menu)),
             )
     }
 
@@ -4736,6 +4770,12 @@ impl CompareSyncView {
                 ),
         )
     }
+}
+
+/// Which footer actions fold into the footer's `⋯` at `width_px`: `(Open in Query, Apply Sync
+/// too)`. The summary truncates first; Apply Sync stays visible down to 200px.
+fn compare_footer_folds(width_px: f32) -> (bool, bool) {
+    (width_px < 300.0, width_px < 200.0)
 }
 
 /// A control in the Compare & Sync pane header, in fold-last-first order.
@@ -6094,7 +6134,16 @@ mod helpers {
 
 #[cfg(test)]
 mod header_tests {
-    use super::{CompareControl::*, compare_header_partition};
+    use super::{CompareControl::*, compare_footer_folds, compare_header_partition};
+
+    #[test]
+    fn footer_folds_at_300_and_200() {
+        assert_eq!(compare_footer_folds(300.0), (false, false));
+        assert_eq!(compare_footer_folds(299.9), (true, false));
+        assert_eq!(compare_footer_folds(200.0), (true, false));
+        assert_eq!(compare_footer_folds(199.9), (true, true));
+        assert_eq!(compare_footer_folds(140.0), (true, true));
+    }
 
     #[test]
     fn header_folds_at_boundaries_and_keeps_more() {
