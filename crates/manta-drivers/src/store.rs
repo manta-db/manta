@@ -5,7 +5,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use manta_core::connection::{ConnectionConfig, EngineKind, ResolvedSecrets, SshAuthMethod};
+use manta_core::connection::{
+    ConnectionConfig, EngineKind, ResolvedSecrets, SshAuthMethod, normalize_group,
+};
 use manta_core::{MantaError, Result};
 use serde::{Deserialize, Serialize};
 
@@ -228,6 +230,32 @@ pub fn applicable_secrets(cfg: &ConnectionConfig, s: ResolvedSecrets) -> Resolve
     out
 }
 
+#[derive(Serialize, Deserialize)]
+struct GroupsFile {
+    version: u32,
+    groups: Vec<String>,
+}
+
+fn has_group(groups: &[String], name: &str) -> bool {
+    let name = name.to_lowercase();
+    groups.iter().any(|g| g.to_lowercase() == name)
+}
+
+/// Drops blank and case-insensitive duplicate names from `stored` (first casing wins), then
+/// appends each group used by `connections` that is not yet present, in array order.
+pub fn reconcile_groups(stored: Vec<String>, connections: &[ConnectionConfig]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let used = connections
+        .iter()
+        .filter_map(|c| c.group.as_deref().and_then(normalize_group));
+    for name in stored.iter().filter_map(|g| normalize_group(g)).chain(used) {
+        if !has_group(&out, &name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
 /// Persists connection configs as JSON and their secrets in a [`SecretStore`].
 pub struct ConnectionStore {
     config_path: PathBuf,
@@ -252,6 +280,93 @@ impl ConnectionStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(e.into()),
         }
+    }
+
+    fn groups_path(&self) -> PathBuf {
+        self.config_path.with_file_name("connection_groups.json")
+    }
+
+    fn read_groups(&self) -> Result<Vec<String>> {
+        match std::fs::read(self.groups_path()) {
+            Ok(bytes) => serde_json::from_slice::<GroupsFile>(&bytes)
+                .map(|f| f.groups)
+                .map_err(|e| {
+                    MantaError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Stored group names (ordered) plus any group used by a connection but not yet stored.
+    pub fn list_groups(&self) -> Result<Vec<String>> {
+        Ok(reconcile_groups(self.read_groups()?, &self.list()?))
+    }
+
+    /// Applies `edit` to the connection list and group list and persists both. `edit` may
+    /// reorder or regroup connections but not add or remove them; that, or case-insensitive
+    /// duplicate group names, is rejected before anything is written. Secrets are untouched.
+    pub fn rewrite<F>(&self, edit: F) -> Result<(Vec<ConnectionConfig>, Vec<String>)>
+    where
+        F: FnOnce(&mut Vec<ConnectionConfig>, &mut Vec<String>),
+    {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = self.list()?;
+        let mut groups = reconcile_groups(self.read_groups()?, &all);
+        let sorted_ids = |v: &[ConnectionConfig]| {
+            let mut ids: Vec<String> = v.iter().map(|c| c.id.clone()).collect();
+            ids.sort();
+            ids
+        };
+        let before = sorted_ids(&all);
+        edit(&mut all, &mut groups);
+        if sorted_ids(&all) != before {
+            return Err(MantaError::Connection("connection set changed".into()));
+        }
+        let mut seen: Vec<String> = Vec::new();
+        for g in &groups {
+            if has_group(&seen, g) {
+                return Err(MantaError::Connection("duplicate group name".into()));
+            }
+            seen.push(g.clone());
+        }
+        self.write_all(&all)?;
+        let json = serde_json::to_vec_pretty(&GroupsFile {
+            version: 1,
+            groups: groups.clone(),
+        })
+        .map_err(|e| MantaError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+        write_atomic(&self.groups_path(), &json)?;
+        Ok((all, groups))
+    }
+
+    /// Inserts `copy` (new id/name already set) right after `id`, with a copy of `id`'s
+    /// secrets under a fresh `secret_ref` (`None` when `id` has no secrets).
+    pub fn duplicate(&self, id: &str, mut copy: ConnectionConfig) -> Result<ConnectionConfig> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = self.list()?;
+        let idx = all
+            .iter()
+            .position(|c| c.id == id)
+            .ok_or_else(|| MantaError::Connection(format!("unknown connection: {id}")))?;
+        let blob = match &all[idx].secret_ref {
+            Some(r) => self.secrets.get(r)?,
+            None => None,
+        };
+        copy.secret_ref = None;
+        if let Some(blob) = blob {
+            let key = uuid::Uuid::new_v4().to_string();
+            self.secrets.set(&key, &blob)?;
+            copy.secret_ref = Some(key);
+        }
+        all.insert(idx + 1, copy.clone());
+        if let Err(e) = self.write_all(&all) {
+            if let Some(key) = &copy.secret_ref {
+                let _ = self.secrets.delete(key);
+            }
+            return Err(e);
+        }
+        Ok(copy)
     }
 
     pub fn get(&self, id: &str) -> Result<Option<ConnectionConfig>> {
