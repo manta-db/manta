@@ -7,7 +7,6 @@ resolver = "2"
 authors = ["Manta Maintainers"]
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/manta-db/manta"
-homepage = "https://github.com/manta-db/manta"
 
 [workspace.dependencies]
 tokio = "1.54"

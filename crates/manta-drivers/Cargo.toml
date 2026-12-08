@@ -5,7 +5,6 @@ edition = "2024"
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 
 [features]
 default = ["sqlite", "postgres", "mysql", "duckdb", "clickhouse", "mssql", "redis", "mongodb"]
@@ -42,7 +41,7 @@ rustls-pemfile = "2"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tiberius = { version = "0.13", optional = true, default-features = false, features = ["tds73", "rustls", "chrono", "rust_decimal"] }
-tokio = { workspace = true, features = ["sync", "rt", "net", "io-util", "time", "macros", "process"] }
+tokio = { workspace = true, features = ["fs", "sync", "rt", "net", "io-util", "time", "macros", "process"] }
 tokio-postgres = { version = "0.7", optional = true }
 tokio-postgres-rustls = { version = "0.14", optional = true, features = ["ring"] }
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
