@@ -238,6 +238,56 @@ fn palette_is_dark_and_metrics_at_extremes() {
     assert_eq!(blend_rgb(0xffffff, 0x000000, 0.5), 0x808080);
 }
 
+#[test]
+fn no_sub_11px_hardcoded_text_outside_zoomed_canvases() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let zoomed_canvases = [
+        src.join("views/er_diagram.rs"),
+        src.join("views/plan_panel.rs"),
+    ];
+    let mut files = Vec::new();
+    collect_rs(&src, &mut files);
+    files.sort();
+
+    let mut offenders = Vec::new();
+    for file in files {
+        let is_zoomed_canvas = zoomed_canvases.iter().any(|p| p == &file);
+        let text = std::fs::read_to_string(&file).unwrap();
+        for (i, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if !is_zoomed_canvas
+                && [".text_size(px(9", ".text_size(px(10", ".text_size(px(11"]
+                    .iter()
+                    .any(|pat| line.contains(pat))
+            {
+                offenders.push(format!("{}:{}: {trimmed}", file.display(), i + 1));
+            }
+            if [".text_xs()", ".text_sm()", ".text_base()", "FontWeight::BOLD"]
+                .iter()
+                .any(|pat| line.contains(pat))
+            {
+                offenders.push(format!("{}:{}: {trimmed}", file.display(), i + 1));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "disallowed legacy typography or sub-11px hardcoded text:\n{}",
+        offenders.join("\n")
+    );
+}
+
+fn collect_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            collect_rs(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}
+
 /// `fg` composited at `alpha` over the opaque `bg`.
 fn blend(fg: u32, bg: u32, alpha: f32) -> u32 {
     let ch = |shift: u32| {
