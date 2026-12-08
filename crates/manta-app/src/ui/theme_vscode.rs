@@ -198,8 +198,11 @@ fn try_import_manta_theme(
     obj.get("core")?;
 
     if let Ok(mut def) = serde_json::from_value::<ThemeDefinition>(root.clone()) {
-        if def.name.trim().is_empty() {
+        let trimmed = def.name.trim();
+        if trimmed.is_empty() {
             def.name = normalized_fallback_name(fallback_name);
+        } else {
+            def.name = trimmed.to_string();
         }
         def.built_in = false;
         def.id = slugify_theme_id(&def.name, existing_ids);
@@ -1013,6 +1016,22 @@ mod tests {
         assert_eq!(dracula_imported.overrides, dracula.overrides);
         assert!(!dracula_imported.built_in);
         assert_ne!(dracula_imported.id, "dracula");
+    }
+
+    #[test]
+    fn import_manta_json_trims_name_on_full_round_trip() {
+        let mut orig = find_built_in("dracula").unwrap();
+        orig.name = "  Spaced Dracula  ".to_string();
+        let exported = export_theme_json(&orig).unwrap();
+        let imported = import_theme_json(&exported, "Fallback", &[]).unwrap();
+        assert_eq!(imported.name, "Spaced Dracula");
+        assert_eq!(imported.id, "spaced-dracula");
+
+        orig.name = "   ".to_string();
+        let blank_exported = export_theme_json(&orig).unwrap();
+        let blank_imported = import_theme_json(&blank_exported, "My Fallback", &[]).unwrap();
+        assert_eq!(blank_imported.name, "My Fallback");
+        assert_eq!(blank_imported.id, "my-fallback");
     }
 
     #[test]

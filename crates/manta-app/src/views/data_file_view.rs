@@ -1,6 +1,7 @@
 //! Standalone Data Files view (no database connection required): inspect, filter, find & replace,
 //! deduplicate, view column statistics, and save CSV / TSV / JSON / JSONL (XLSX opens read-only).
 
+use std::cell::RefCell;
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -19,12 +20,15 @@ use manta_app::ui::chrome::{
     TypeStyleExt, empty_state, status_footer_frame, sub_strip_frame, ui_rem, view_toolbar_frame,
 };
 use manta_app::ui::components::{danger_button, ghost_button, icon_button, pill, primary_button};
-use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette, save_ui_prefs, with_alpha};
-use manta_app::ui::tokens::TypeRole;
+use manta_app::ui::theme_runtime::{
+    current_ui_prefs, mono_font, mono_font_size, palette, save_ui_prefs, ui_scale_factor,
+    with_alpha,
+};
+use manta_app::ui::tokens::{GridMetrics, TypeRole};
 use manta_core::connection::EngineKind;
 use manta_core::driver::QueryResult;
 
-use crate::views::data_grid::{self, WheelGlide, column_widths};
+use crate::views::data_grid::{self, WheelGlide, column_widths_with_metrics};
 
 pub enum DataFileEvent {
     Closed,
@@ -40,7 +44,7 @@ pub struct DataFileView {
     doc: DataFileDoc,
     connections: Vec<(String, String, EngineKind)>,
     filtered: QueryResult,
-    col_widths: Vec<Pixels>,
+    col_widths: RefCell<(GridMetrics, Vec<Pixels>)>,
     filter_input: Entity<InputState>,
     show_sql: bool,
     sql_input: Entity<InputState>,
@@ -70,7 +74,8 @@ impl DataFileView {
         cx: &mut Context<Self>,
     ) -> Self {
         let filtered = doc.result.clone();
-        let col_widths = column_widths(&filtered);
+        let m = Self::grid_metrics(cx);
+        let col_widths = RefCell::new((m, column_widths_with_metrics(&filtered, m)));
         let filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter rows (or column:term)…")
         });
@@ -135,11 +140,27 @@ impl DataFileView {
         cx.notify();
     }
 
+    fn grid_metrics(cx: &App) -> GridMetrics {
+        current_ui_prefs(cx)
+            .grid_density
+            .metrics(mono_font_size(cx), ui_scale_factor(cx))
+    }
+
+    fn widths_for(&self, m: GridMetrics) -> Vec<Pixels> {
+        let mut cache = self.col_widths.borrow_mut();
+        if cache.0 != m {
+            cache.1 = column_widths_with_metrics(&self.filtered, m);
+            cache.0 = m;
+        }
+        cache.1.clone()
+    }
+
     fn refresh_filtered(&mut self, cx: &mut Context<Self>) {
         let query = self.filter_input.read(cx).value().to_string();
         let indices = self.doc.filtered_indices(&query);
         self.filtered = self.doc.view_for_indices(&indices);
-        self.col_widths = column_widths(&self.filtered);
+        let m = Self::grid_metrics(cx);
+        *self.col_widths.borrow_mut() = (m, column_widths_with_metrics(&self.filtered, m));
         cx.notify();
     }
 
@@ -174,7 +195,9 @@ impl DataFileView {
                         let count = qr.rows.len();
                         let ms = qr.execution_time_ms;
                         this.filtered = qr;
-                        this.col_widths = column_widths(&this.filtered);
+                        let m = Self::grid_metrics(cx);
+                        *this.col_widths.borrow_mut() =
+                            (m, column_widths_with_metrics(&this.filtered, m));
                         this.sql_active = true;
                         this.status = Some((
                             true,
@@ -693,29 +716,35 @@ impl Render for DataFileView {
         let grid: AnyElement = if self.filtered.columns.is_empty() {
             empty_state(&p, "Empty file — no columns found").into_any_element()
         } else {
-            let widths = self.col_widths.clone();
-            let header = data_grid::header_row(
+            let m = Self::grid_metrics(cx);
+            let widths = self.widths_for(m);
+            let header = data_grid::header_row_with_metrics(
                 &p,
+                m,
                 self.filtered.columns.iter().enumerate().map(|(c, col)| {
-                    data_grid::header_cell(&p, c, widths[c], col, false, None)
+                    data_grid::header_cell_with_metrics(&p, m, c, widths[c], col, false, None)
                 }),
             );
             let rows = uniform_list(
                 "df-rows",
                 self.filtered.rows.len(),
-                cx.processor(move |this, range: Range<usize>, window, _cx| {
-                    data_grid::read_only_rows(
+                cx.processor(move |this, range: Range<usize>, window, cx| {
+                    let m = Self::grid_metrics(cx);
+                    let widths = this.widths_for(m);
+                    data_grid::read_only_rows_with_metrics(
                         &p,
+                        m,
                         &this.filtered,
-                        &this.col_widths,
+                        &widths,
                         range,
                         &this.h_scroll,
                         window,
                     )
                 }),
             );
-            data_grid::frame(
+            data_grid::frame_with_metrics(
                 cx,
+                m,
                 header,
                 rows,
                 &widths,

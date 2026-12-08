@@ -2379,10 +2379,10 @@ impl QueryView {
                     .border_color(rgb(p.border))
                     .type_role(TypeRole::GroupLabel)
                     .text_color(rgb(p.muted))
-                    .child(div().w(px(36.)).child("#"))
+                    .child(div().w(ui_rem(36.)).child("#"))
                     .child(div().flex_1().min_w_0().child("Statement"))
-                    .child(div().w(px(130.)).child("Outcome"))
-                    .child(div().w(px(72.)).text_right().child("Time")),
+                    .child(div().w(ui_rem(130.)).child("Outcome"))
+                    .child(div().w(ui_rem(72.)).text_right().child("Time")),
             )
             .children(self.script_outcomes.iter().enumerate().map(|(idx, entry)| {
                 let has_rows = entry.outcome.result.is_some();
@@ -2415,7 +2415,7 @@ impl QueryView {
                     .type_role(TypeRole::Body)
                     .child(
                         div()
-                            .w(px(36.))
+                            .w(ui_rem(36.))
                             .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child(format!("#{}", entry.outcome.index)),
@@ -2432,14 +2432,14 @@ impl QueryView {
                     )
                     .child(
                         div()
-                            .w(px(130.))
+                            .w(ui_rem(130.))
                             .type_role(TypeRole::Secondary)
                             .text_color(rgb(if has_rows { p.accent } else { p.muted }))
                             .child(outcome_text),
                     )
                     .child(
                         div()
-                            .w(px(72.))
+                            .w(ui_rem(72.))
                             .text_right()
                             .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))

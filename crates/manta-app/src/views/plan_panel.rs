@@ -24,10 +24,12 @@ use manta_app::explain::{Plan, Severity};
 use manta_app::ui::chrome::{TypeStyleExt, empty_state, segmented_switch, sub_strip_frame, ui_rem};
 use manta_app::ui::components::{composite, icon_button};
 use manta_app::ui::shortcuts::CloseOverlay;
-use manta_app::ui::theme_runtime::{mono_font, mono_font_size, palette};
+use manta_app::ui::theme_runtime::{
+    current_ui_prefs, mono_font, mono_font_size, palette, ui_scale_factor,
+};
 use manta_app::ui::tokens::{Palette, TypeRole};
 
-use crate::views::data_grid::{self, WheelGlide, column_widths};
+use crate::views::data_grid::{self, WheelGlide, column_widths_with_metrics};
 
 /// The plan was copied to the clipboard; the Query tab says so in its status line.
 pub struct PlanCopied;
@@ -885,32 +887,44 @@ impl PlanPanel {
     fn render_raw(&self, cx: &mut Context<Self>) -> AnyElement {
         if let Some(table) = &self.plan.table {
             let p = palette(cx);
-            let widths = column_widths(table);
-            let header = data_grid::header_row(
+            let m = current_ui_prefs(cx)
+                .grid_density
+                .metrics(mono_font_size(cx), ui_scale_factor(cx));
+            let widths = column_widths_with_metrics(table, m);
+            let header = data_grid::header_row_with_metrics(
                 &p,
+                m,
                 table.columns.iter().enumerate().map(|(c, column)| {
-                    data_grid::header_cell(&p, c, widths[c], column, false, None)
+                    data_grid::header_cell_with_metrics(&p, m, c, widths[c], column, false, None)
                 }),
             );
             let rows = uniform_list(
                 "plan-raw-rows",
                 table.rows.len(),
                 cx.processor(
-                    move |this, range: Range<usize>, window, _cx| match &this.plan.table {
-                        Some(table) => data_grid::read_only_rows(
-                            &p,
-                            table,
-                            &column_widths(table),
-                            range,
-                            &this.raw_h,
-                            window,
-                        ),
+                    move |this, range: Range<usize>, window, cx| match &this.plan.table {
+                        Some(table) => {
+                            let m = current_ui_prefs(cx)
+                                .grid_density
+                                .metrics(mono_font_size(cx), ui_scale_factor(cx));
+                            let widths = column_widths_with_metrics(table, m);
+                            data_grid::read_only_rows_with_metrics(
+                                &p,
+                                m,
+                                table,
+                                &widths,
+                                range,
+                                &this.raw_h,
+                                window,
+                            )
+                        }
                         None => Vec::new(),
                     },
                 ),
             );
-            return data_grid::frame(
+            return data_grid::frame_with_metrics(
                 cx,
+                m,
                 header,
                 rows,
                 &widths,

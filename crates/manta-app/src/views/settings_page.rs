@@ -687,6 +687,7 @@ impl SettingsPage {
         };
 
         let dir = themes_dir(cx)
+            .filter(|d| d.is_dir())
             .or_else(dirs::document_dir)
             .or_else(dirs::home_dir)
             .unwrap_or_default();

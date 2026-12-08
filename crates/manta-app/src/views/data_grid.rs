@@ -24,7 +24,7 @@ use gpui_kit::*;
 use manta_app::grid::{
     CellKind, ColumnSpan, GRID_CELL_PADDING_PX, GRID_GAP_PX, GRID_KEY_ICON_PX,
     GRID_RESIZE_MAX_COL_PX, GRID_RESIZE_MIN_COL_PX, GRID_SORT_ICON_PX, ResolvedColumns,
-    SelectionStats, cell_preview, cell_style_kind, column_width, column_width_with_metrics,
+    SelectionStats, cell_preview, cell_style_kind, column_width_with_metrics,
     format_stats_clipboard, format_stats_pill, format_stats_tooltip, gutter_row_at_y,
     header_name_budget, row_is_zebra, row_number_column_width_with_metrics, row_number_label,
     visible_columns,
@@ -36,9 +36,7 @@ use manta_app::rich_value::{DetectedImage, RichKind, detect_image_format};
 use manta_app::table_prefs::ColumnLayoutPrefs;
 use manta_app::ui::chrome::{TypeStyleExt, ui_rem};
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::{
-    DEFAULT_MONO_FONT_SIZE, GridDensity, GridMetrics, Palette, TypeRole,
-};
+use manta_app::ui::tokens::{GridDensity, GridMetrics, Palette, TypeRole};
 use manta_core::driver::{ColumnInfo, QueryResult, Value};
 
 /// Rows sampled when sizing columns.
@@ -177,26 +175,6 @@ pub fn auto_fit_column_width_with_metrics(
         .clamp(GRID_RESIZE_MIN_COL_PX, GRID_RESIZE_MAX_COL_PX)
 }
 
-/// Column widths fitted to the header (name, type and icons) and a sample of the cells.
-pub fn column_widths(result: &QueryResult) -> Vec<Pixels> {
-    result
-        .columns
-        .iter()
-        .enumerate()
-        .map(|(c, column)| {
-            let widest = result
-                .rows
-                .iter()
-                .take(WIDTH_SAMPLE)
-                .filter_map(|row| row.get(c))
-                .map(|v| cell_preview(v).chars().count())
-                .max()
-                .unwrap_or(0);
-            px(column_width(&column.name, &column.data_type, widest))
-        })
-        .collect()
-}
-
 /// Column widths scaled by [`GridMetrics`] and fitted to the header and a sample of the cells.
 pub fn column_widths_with_metrics(result: &QueryResult, m: GridMetrics) -> Vec<Pixels> {
     result
@@ -307,29 +285,10 @@ fn header_cell_shell(p: &Palette, c: usize, width: Pixels) -> Stateful<Div> {
         .border_color(rgb(p.grid_line))
 }
 
-/// Header cell of column `c`, left-aligned: key icon when `pk`, the name, the type in muted
-/// text, and the `sort` arrow at the end. When space is short the type is truncated first,
-/// then the name (it gets a fixed budget, see [`header_name_budget`]); the icons never shrink.
-pub fn header_cell(
-    p: &Palette,
-    c: usize,
-    width: Pixels,
-    column: &ColumnInfo,
-    pk: bool,
-    sort: Option<(IconName, Option<usize>)>,
-) -> Stateful<Div> {
-    header_cell_with_metrics(
-        p,
-        GridDensity::Standard.metrics(DEFAULT_MONO_FONT_SIZE, 1.0),
-        c,
-        width,
-        column,
-        pk,
-        sort,
-    )
-}
-
-/// Metrics-aware header cell of column `c` without interactive drag-resize handles.
+/// Metrics-aware header cell of column `c` without interactive drag-resize handles, left-aligned:
+/// key icon when `pk`, the name, the type in muted text, and the `sort` arrow at the end. When
+/// space is short the type is truncated first, then the name (it gets a fixed budget, see
+/// [`header_name_budget`]); the icons never shrink.
 pub fn header_cell_with_metrics(
     p: &Palette,
     m: GridMetrics,
@@ -652,15 +611,6 @@ pub fn header_cell_interactive(
         .when_some(drop_bar_overlay, |d, overlay| d.child(overlay))
 }
 
-/// Header row styled at [`GridDensity::Standard`] default metrics.
-pub fn header_row(p: &Palette, cells: impl IntoIterator<Item = impl IntoElement>) -> Div {
-    header_row_with_metrics(
-        p,
-        GridDensity::Standard.metrics(DEFAULT_MONO_FONT_SIZE, 1.0),
-        cells,
-    )
-}
-
 /// Header row styled at `m.header_height`.
 pub fn header_row_with_metrics(
     p: &Palette,
@@ -684,29 +634,6 @@ pub enum RowTone {
     Selected,
     Draft,
     Deleted,
-}
-
-/// Body row `index`: `selected` fill, else zebra on odd rows and `hover` under the pointer.
-pub fn body_row(p: &Palette, index: usize, selected: bool) -> Div {
-    body_row_with_tone(
-        p,
-        index,
-        if selected {
-            RowTone::Selected
-        } else {
-            RowTone::Normal
-        },
-    )
-}
-
-/// Body row `index` styled according to [`RowTone`] at [`GridDensity::Standard`] default metrics.
-pub fn body_row_with_tone(p: &Palette, index: usize, tone: RowTone) -> Div {
-    body_row_with_metrics(
-        p,
-        index,
-        tone,
-        GridDensity::Standard.metrics(DEFAULT_MONO_FONT_SIZE, 1.0),
-    )
 }
 
 /// Body row `index` styled according to [`RowTone`] and [`GridMetrics`].
@@ -783,34 +710,10 @@ impl Default for BodyCellOptions {
     }
 }
 
-/// Body cell holding `value` (numbers right-aligned; optional conditional highlight tint
-/// beneath staged-edit tint and inset border; 2px focused cell outline on top). Add the
-/// content with [`cell_value`], [`rich_cell_value`], or an editor; `id` must be unique
-/// within the grid.
-pub fn body_cell(
-    p: &Palette,
-    id: usize,
-    width: Pixels,
-    value: &Value,
-    staged: bool,
-    selected_cell: bool,
-    highlight_bg: Option<(u32, f32)>,
-) -> Stateful<Div> {
-    body_cell_with_metrics(
-        p,
-        id,
-        width,
-        value,
-        BodyCellOptions {
-            staged,
-            selected_cell,
-            highlight_bg,
-            cell_px: GridDensity::Standard.cell_px(),
-        },
-    )
-}
-
-/// Metrics-aware variant of [`body_cell`], applying `opts.cell_px` horizontal padding.
+/// Metrics-aware body cell holding `value` (numbers right-aligned; optional conditional highlight
+/// tint beneath staged-edit tint and inset border; 2px focused cell outline on top), applying
+/// `opts.cell_px` horizontal padding. Add content with [`cell_value`], [`rich_cell_value`], or
+/// an editor; `id` must be unique within the grid.
 pub fn body_cell_with_metrics(
     p: &Palette,
     id: usize,
@@ -1058,30 +961,16 @@ pub fn default_cell_value(p: &Palette) -> Div {
         .child("DEFAULT")
 }
 
-/// Rows `range` of `result`, without any interaction; only the columns in view of `h_scroll`
-/// are built.
-pub fn read_only_rows(
+/// Rows `range` of `result`, without any interaction, styled at [`GridMetrics`]; only the
+/// columns in view of `h_scroll` are built.
+pub fn read_only_rows_with_metrics(
     p: &Palette,
+    m: GridMetrics,
     result: &QueryResult,
     widths: &[Pixels],
     range: Range<usize>,
     h_scroll: &ScrollHandle,
     window: &Window,
-) -> Vec<AnyElement> {
-    read_only_rows_with(p, result, widths, range, h_scroll, window, |_, _, cell| {
-        cell.into_any_element()
-    })
-}
-
-/// Rows `range` of `result`, passing each body cell through `decorate(row, col, cell)`.
-pub fn read_only_rows_with(
-    p: &Palette,
-    result: &QueryResult,
-    widths: &[Pixels],
-    range: Range<usize>,
-    h_scroll: &ScrollHandle,
-    window: &Window,
-    mut decorate: impl FnMut(usize, usize, Stateful<Div>) -> AnyElement,
 ) -> Vec<AnyElement> {
     let columns = result.columns.len();
     let span = columns_in_view(widths, h_scroll, window);
@@ -1094,11 +983,25 @@ pub fn read_only_rows_with(
                 .skip(span.range.start)
                 .take(span.range.len())
                 .map(|(c, value)| {
-                    let cell = body_cell(p, r * columns + c, widths[c], value, false, false, None)
-                        .child(cell_value(p, value, false));
-                    decorate(r, c, cell)
+                    body_cell_with_metrics(
+                        p,
+                        r * columns + c,
+                        widths[c],
+                        value,
+                        BodyCellOptions {
+                            staged: false,
+                            selected_cell: false,
+                            highlight_bg: None,
+                            cell_px: m.cell_px,
+                        },
+                    )
+                    .child(cell_value(p, value, false))
+                    .into_any_element()
                 });
-            Some(spanned_row(body_row(p, r, false), &span, cells).into_any_element())
+            Some(
+                spanned_row(body_row_with_metrics(p, r, RowTone::Normal, m), &span, cells)
+                    .into_any_element(),
+            )
         })
         .collect()
 }
@@ -1812,10 +1715,11 @@ pub fn width_probe<V: 'static>(slot: Rc<Cell<Pixels>>, weak: WeakEntity<V>) -> i
     .size_full()
 }
 
-/// Legacy single-zone grid frame wrapper kept for existing callers.
+/// Single-zone [`GridMetrics`]-aware grid frame wrapper for read-only secondary grids.
 #[allow(clippy::too_many_arguments)]
-pub fn frame(
+pub fn frame_with_metrics(
     cx: &App,
+    metrics: GridMetrics,
     header: Div,
     rows: UniformList,
     widths: &[Pixels],
@@ -1831,7 +1735,7 @@ pub fn frame(
         rows,
         None,
         GridFrameState {
-            metrics: GridDensity::Standard.metrics(DEFAULT_MONO_FONT_SIZE, 1.0),
+            metrics,
             scroll_total_width: widths.iter().copied().sum(),
             list_scroll,
             h_scroll,

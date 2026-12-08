@@ -54,6 +54,10 @@ const COPIED_RESET_DELAY: Duration = Duration::from_secs(2);
 const PREVIEW_MAX_HEIGHT: f32 = 220.;
 const POPOVER_LIST_MAX_HEIGHT: f32 = 220.;
 const ROW_MIN_HEIGHT: f32 = 30.;
+
+fn row_min_height(mono_px: f32) -> f32 {
+    (mono_px * 2.2).round().max(ROW_MIN_HEIGHT)
+}
 const ADDED_BG_ALPHA: f32 = 0.07;
 const ADDED_HOVER_ALPHA: f32 = 0.09;
 const ERROR_BANNER_BG_ALPHA: f32 = 0.10;
@@ -1286,6 +1290,7 @@ impl StructureEditor {
     ) -> Div {
         let mono = mono_font(cx);
         let mono_px = mono_font_size(cx);
+        let min_h = row_min_height(mono_px);
         let caps = self.state.capabilities();
         let read_only = self.is_read_only();
         let sqlite_alter = self.state.engine == EngineKind::Sqlite && !self.state.is_create();
@@ -1415,6 +1420,7 @@ impl StructureEditor {
                     ("col-null", id),
                     col_state.nullable_changed,
                     false,
+                    min_h,
                     p,
                 )
                 .flex_none()
@@ -1464,6 +1470,7 @@ impl StructureEditor {
                     ("col-pk", id),
                     col_state.pk_changed,
                     false,
+                    min_h,
                     p,
                 )
                 .flex_none()
@@ -1514,6 +1521,7 @@ impl StructureEditor {
                     ("col-auto", id),
                     col_state.auto_changed,
                     false,
+                    min_h,
                     p,
                 )
                 .flex_none()
@@ -1599,6 +1607,7 @@ impl StructureEditor {
                     i,
                     col_state.row,
                     !row_issues.is_empty(),
+                    min_h,
                     p,
                 )
                 .font_family(mono.clone())
@@ -1636,7 +1645,8 @@ impl StructureEditor {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_editing = self.editing == Some(target);
-        let base = grid_cell_shell(id, staged && !is_editing, false, p)
+        let min_h = row_min_height(mono_font_size(cx));
+        let base = grid_cell_shell(id, staged && !is_editing, false, min_h, p)
             .flex_1()
             .min_w_0();
 
@@ -1814,6 +1824,7 @@ impl StructureEditor {
     ) -> Div {
         let mono = mono_font(cx);
         let mono_px = mono_font_size(cx);
+        let min_h = row_min_height(mono_px);
         let caps = self.state.capabilities();
         let read_only = self.is_read_only();
         let effective_cols: Vec<String> = self
@@ -1930,7 +1941,7 @@ impl StructureEditor {
                 } else {
                     None
                 };
-                let unique_cell = grid_cell_shell(("idx-uniq", id), false, false, p)
+                let unique_cell = grid_cell_shell(("idx-uniq", id), false, false, min_h, p)
                     .flex_none()
                     .w(px(62.))
                     .justify_center()
@@ -1952,7 +1963,7 @@ impl StructureEditor {
                     ));
 
                 // Primary cell
-                let primary_cell = grid_cell_shell(("idx-pk", id), false, false, p)
+                let primary_cell = grid_cell_shell(("idx-pk", id), false, false, min_h, p)
                     .flex_none()
                     .w(px(64.))
                     .justify_center()
@@ -2009,6 +2020,7 @@ impl StructureEditor {
                     i,
                     row_state,
                     !row_issues.is_empty(),
+                    min_h,
                     p,
                 )
                 .font_family(mono.clone())
@@ -2034,6 +2046,7 @@ impl StructureEditor {
     ) -> Div {
         let mono = mono_font(cx);
         let mono_px = mono_font_size(cx);
+        let min_h = row_min_height(mono_px);
         let caps = self.state.capabilities();
         let read_only = self.is_read_only();
         let effective_cols: Vec<String> = self
@@ -2143,7 +2156,7 @@ impl StructureEditor {
                             fk.referenced_columns.join(", ")
                         )
                     };
-                    grid_cell_shell(("fk-refs", id), false, false, p)
+                    grid_cell_shell(("fk-refs", id), false, false, min_h, p)
                         .flex_1()
                         .min_w_0()
                         .child(
@@ -2225,6 +2238,7 @@ impl StructureEditor {
                     i,
                     row_state,
                     !row_issues.is_empty(),
+                    min_h,
                     p,
                 )
                 .font_family(mono.clone())
@@ -2518,7 +2532,8 @@ impl StructureEditor {
                 .into_any_element()
         };
 
-        grid_cell_shell(("fk-refs", fk_id), false, false, p)
+        let min_h = row_min_height(mono_font_size(cx));
+        grid_cell_shell(("fk-refs", fk_id), false, false, min_h, p)
             .flex_1()
             .min_w_0()
             .px_1()
@@ -2540,7 +2555,8 @@ impl StructureEditor {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let cell = grid_cell_shell(id, false, false, p)
+        let min_h = row_min_height(mono_font_size(cx));
+        let cell = grid_cell_shell(id, false, false, min_h, p)
             .flex_none()
             .w(px(110.));
 
@@ -3180,6 +3196,7 @@ fn row_container(
     index: usize,
     state: RowState,
     invalid: bool,
+    min_h: f32,
     p: &Palette,
 ) -> Stateful<Div> {
     let mut row = div()
@@ -3189,7 +3206,7 @@ fn row_container(
         .items_center()
         .w_full()
         .min_w_0()
-        .min_h(px(ROW_MIN_HEIGHT))
+        .min_h(px(min_h))
         .border_b_1()
         .border_color(rgb(p.grid_line));
 
@@ -3241,6 +3258,7 @@ fn grid_cell_shell(
     id: (&'static str, u64),
     staged: bool,
     last: bool,
+    min_h: f32,
     p: &Palette,
 ) -> Stateful<Div> {
     div()
@@ -3249,7 +3267,7 @@ fn grid_cell_shell(
         .flex()
         .items_center()
         .h_full()
-        .min_h(px(ROW_MIN_HEIGHT))
+        .min_h(px(min_h))
         .px_2p5()
         .py_1()
         .when(!last, |d| d.border_r_1().border_color(rgb(p.grid_line)))
@@ -3380,8 +3398,9 @@ impl StructureEditor {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let cols_text = selected_cols.join(", ");
+        let min_h = row_min_height(mono_font_size(cx));
         if !editable {
-            return grid_cell_shell(cell_id, false, false, p)
+            return grid_cell_shell(cell_id, false, false, min_h, p)
                 .flex_1()
                 .min_w_0()
                 .child(
@@ -3414,7 +3433,7 @@ impl StructureEditor {
             .w_full();
         let selected_owned = selected_cols.to_vec();
         let all_owned = all_cols.to_vec();
-        grid_cell_shell(cell_id, false, false, p)
+        grid_cell_shell(cell_id, false, false, min_h, p)
             .flex_1()
             .min_w_0()
             .px_1()
@@ -4159,5 +4178,12 @@ mod tests {
     fn embedded_structure_editor_suppresses_standalone_toolbar() {
         assert!(super::EditorChrome::StandaloneTab.shows_standalone_toolbar());
         assert!(!super::EditorChrome::EmbeddedInTable.shows_standalone_toolbar());
+    }
+
+    #[test]
+    fn row_min_height_scales_with_mono_font_size() {
+        assert_eq!(super::row_min_height(12.0), 30.0);
+        assert_eq!(super::row_min_height(13.0), 30.0);
+        assert_eq!(super::row_min_height(18.0), 40.0);
     }
 }

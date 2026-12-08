@@ -10,6 +10,7 @@
 //! 5. Sticky Footer Bar (36px), in-tab Confirmation Overlay (with DB name input for `EnvTag::Prod`),
 //!    and bottom-left tab-local Toast.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -42,7 +43,7 @@ use manta_app::compare::{
     sync_capability,
 };
 use manta_app::form::engine_label;
-use manta_app::grid::{cell_preview, check_filter, column_width, object_ref};
+use manta_app::grid::{cell_preview, check_filter, column_width_with_metrics, object_ref};
 use manta_app::ui::chrome::{
     ModalKind, TypeStyleExt, access_mode_label, env_label, modal_shell, modal_spec,
     segmented_switch, status_footer_frame, sub_strip_frame, ui_rem, view_toolbar_frame,
@@ -52,8 +53,12 @@ use manta_app::ui::components::{
     icon_button, primary_button, section_label,
 };
 use manta_app::ui::shortcuts::{COMPARE_SYNC, CloseOverlay};
-use manta_app::ui::theme_runtime::{mono_font, mono_font_size, palette};
-use manta_app::ui::tokens::{Palette, STATUS_FOOTER_HEIGHT, TypeRole, env_color};
+use manta_app::ui::theme_runtime::{
+    current_ui_prefs, mono_font, mono_font_size, palette, ui_scale_factor,
+};
+use manta_app::ui::tokens::{
+    GridMetrics, Palette, STATUS_FOOTER_HEIGHT, TypeRole, env_color,
+};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
 use manta_core::driver::{
     DriverAdapter, DriverProvider as _, ObjectSchema, QueryResult, RoutineKind, ScriptRunResult,
@@ -75,7 +80,6 @@ const SQL_PANE_DEFAULT_H: f32 = 160.0;
 const SQL_PREVIEW_MAX_STMTS: usize = 300;
 const SCHEMA_MASTER_W: f32 = 250.0;
 const SCHEMA_TABLE_ROW_H: f32 = 30.0;
-const ROWS_GRID_ROW_H: f32 = 28.0;
 const COPIED_RESET_DELAY: Duration = Duration::from_secs(2);
 const TOAST_AUTO_DISMISS: Duration = Duration::from_secs(8);
 
@@ -151,7 +155,7 @@ pub struct CompareSyncView {
     schema_list_scroll: UniformListScrollHandle,
     rows_list_scroll: UniformListScrollHandle,
     rows_h_scroll: ScrollHandle,
-    row_col_widths: Vec<Pixels>,
+    row_col_widths: RefCell<Option<(GridMetrics, Vec<Pixels>)>>,
     row_display_order: Vec<usize>,
     /// Cached filtered row-entry indices for the Rows grid. Recomputed only when
     /// `row_diff`, the status filters, or the search query change — never per frame.
@@ -274,7 +278,7 @@ impl CompareSyncView {
             schema_list_scroll: UniformListScrollHandle::new(),
             rows_list_scroll: UniformListScrollHandle::new(),
             rows_h_scroll: ScrollHandle::new(),
-            row_col_widths: Vec::new(),
+            row_col_widths: RefCell::new(None),
             row_display_order: Vec::new(),
             row_filter_cache: RowFilterCache::default(),
             focus: cx.focus_handle(),
@@ -324,7 +328,7 @@ impl CompareSyncView {
         if reset_needed {
             self.session.clear_stale_compare_state();
             self.keys_popover_open = false;
-            self.row_col_widths.clear();
+            *self.row_col_widths.borrow_mut() = None;
             self.row_display_order.clear();
             self.row_filter_cache.clear();
         } else {
@@ -361,7 +365,7 @@ impl CompareSyncView {
         self.keys_popover_open = false;
         self.where_error = None;
         self.session.clear_stale_compare_state();
-        self.row_col_widths.clear();
+        *self.row_col_widths.borrow_mut() = None;
         self.row_display_order.clear();
         self.row_filter_cache.clear();
 
@@ -387,7 +391,7 @@ impl CompareSyncView {
         self.keys_popover_open = false;
         self.where_error = None;
         self.session.clear_stale_compare_state();
-        self.row_col_widths.clear();
+        *self.row_col_widths.borrow_mut() = None;
         self.row_display_order.clear();
         self.row_filter_cache.clear();
 
@@ -415,7 +419,7 @@ impl CompareSyncView {
         self.keys_popover_open = false;
         self.where_error = None;
         self.session.clear_stale_compare_state();
-        self.row_col_widths.clear();
+        *self.row_col_widths.borrow_mut() = None;
         self.row_display_order.clear();
         self.row_filter_cache.clear();
 
@@ -437,7 +441,7 @@ impl CompareSyncView {
         if had_confirm && !self.session.confirm_open {
             cx.emit(HoistedModalChanged);
         }
-        self.row_col_widths.clear();
+        *self.row_col_widths.borrow_mut() = None;
         self.row_display_order.clear();
         self.row_filter_cache.clear();
 
@@ -814,7 +818,11 @@ impl CompareSyncView {
                 match res {
                     Ok(diff) => {
                         this.row_display_order = build_rows_display_order(&diff);
-                        this.row_col_widths = compute_rows_col_widths(&diff, &this.row_display_order);
+                        let m = current_ui_prefs(cx)
+                            .grid_density
+                            .metrics(mono_font_size(cx), ui_scale_factor(cx));
+                        *this.row_col_widths.borrow_mut() =
+                            Some((m, compute_rows_col_widths(&diff, &this.row_display_order, m)));
                         this.session.row_diff = Some(diff);
                         this.refresh_row_filter_cache(cx);
                         this.session.recompile_script();
@@ -3375,7 +3383,7 @@ impl CompareSyncView {
                             .on_click(move |_, _, cx| {
                                 w.update(cx, |this, cx| {
                                     this.session.select_common_table(&name);
-                                    this.row_col_widths.clear();
+                                    *this.row_col_widths.borrow_mut() = None;
                                     this.row_display_order.clear();
                                     cx.notify();
                                 })
@@ -3451,7 +3459,7 @@ impl CompareSyncView {
                                 .gap_2()
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.session.toggle_key_column(&col_name);
-                                    this.row_col_widths.clear();
+                                    *this.row_col_widths.borrow_mut() = None;
                                     this.row_display_order.clear();
                                     cx.notify();
                                 }))
@@ -3479,7 +3487,8 @@ impl CompareSyncView {
                                                             move |this, _: &bool, _, cx| {
                                                                 this.session
                                                                     .toggle_key_column(&col_name2);
-                                                                this.row_col_widths.clear();
+                                                                *this.row_col_widths.borrow_mut() =
+                                                                    None;
                                                                 this.row_display_order.clear();
                                                                 cx.notify();
                                                             },
@@ -3619,10 +3628,18 @@ impl CompareSyncView {
     ) -> AnyElement {
         let mono = mono_font(cx);
         let mono_px = mono_font_size(cx);
-        let widths = if self.row_col_widths.len() == self.row_display_order.len() + 2 {
-            self.row_col_widths.clone()
-        } else {
-            compute_rows_col_widths(diff, &self.row_display_order)
+        let m = current_ui_prefs(cx)
+            .grid_density
+            .metrics(mono_px, ui_scale_factor(cx));
+        let widths = {
+            let mut cache = self.row_col_widths.borrow_mut();
+            let valid = cache.as_ref().is_some_and(|(cm, cw)| {
+                *cm == m && cw.len() == self.row_display_order.len() + 2
+            });
+            if !valid {
+                *cache = Some((m, compute_rows_col_widths(diff, &self.row_display_order, m)));
+            }
+            cache.as_ref().map(|(_, cw)| cw.clone()).unwrap_or_default()
         };
         let total_w: Pixels = widths.iter().copied().sum();
         let display_order = self.row_display_order.clone();
@@ -3633,7 +3650,7 @@ impl CompareSyncView {
         let header = div()
             .flex()
             .flex_none()
-            .h(px(ROWS_GRID_ROW_H))
+            .h(px(m.header_height))
             .bg(rgb(p.thead))
             .border_b_1()
             .border_color(rgb(p.border))
@@ -3673,7 +3690,7 @@ impl CompareSyncView {
                     .w(w)
                     .h_full()
                     .flex_none()
-                    .px_2()
+                    .px(px(m.cell_px))
                     .flex()
                     .items_center()
                     .gap_1()
@@ -3772,7 +3789,7 @@ impl CompareSyncView {
                                 .w(w)
                                 .h_full()
                                 .flex_none()
-                                .px_2()
+                                .px(px(m.cell_px))
                                 .flex()
                                 .items_center()
                                 .border_r_1()
@@ -3797,7 +3814,7 @@ impl CompareSyncView {
                             div()
                                 .id(("cmp-row-tr", orig_idx))
                                 .w_full()
-                                .h(px(ROWS_GRID_ROW_H))
+                                .h(px(m.row_height))
                                 .flex()
                                 .items_center()
                                 .bg(rgb(row_bg))
@@ -3892,7 +3909,7 @@ impl CompareSyncView {
                     .child(
                         div()
                             .absolute()
-                            .top(px(ROWS_GRID_ROW_H))
+                            .top(px(m.header_height))
                             .right_0()
                             .bottom_0()
                             .w(Scrollbar::width())
@@ -5935,10 +5952,12 @@ mod helpers {
     pub(super) fn compute_rows_col_widths(
         diff: &RowDiffResult,
         display_order: &[usize],
+        m: GridMetrics,
     ) -> Vec<Pixels> {
         let mut widths = Vec::with_capacity(display_order.len() + 2);
-        widths.push(px(38.0));
-        widths.push(px(36.0));
+        let ui_scale = (m.type_char_px / (11.0 * 0.56)).max(1.0);
+        widths.push(px((38.0 * ui_scale).round()));
+        widths.push(px((36.0 * ui_scale).round()));
         for &col_idx in display_order {
             let col = &diff.compared_columns[col_idx];
             let widest = diff
@@ -5964,8 +5983,13 @@ mod helpers {
                 })
                 .max()
                 .unwrap_or(0);
-            let w = column_width(&col.target_info.name, &col.target_info.data_type, widest)
-                .clamp(100.0, 280.0);
+            let w = column_width_with_metrics(
+                &col.target_info.name,
+                &col.target_info.data_type,
+                widest,
+                m,
+            )
+            .clamp(100.0, 280.0);
             widths.push(px(w));
         }
         widths
@@ -6944,6 +6968,86 @@ mod tests {
                 },
                 MasterRow::Object(0),
             ]
+        );
+    }
+
+    #[test]
+    fn compute_rows_col_widths_scales_with_grid_metrics() {
+        use gpui_kit::px;
+        use manta_app::ui::tokens::GridDensity;
+
+        let diff = RowDiffResult {
+            table_name: "items".into(),
+            source_engine: EngineKind::Postgres,
+            target_engine: EngineKind::Postgres,
+            source_schema: None,
+            target_schema: None,
+            key_columns: vec![],
+            key_col_indices: vec![],
+            compared_columns: vec![AlignedColumn {
+                source_idx: 0,
+                target_idx: 0,
+                target_info: ColumnInfo {
+                    name: "description".into(),
+                    data_type: "varchar".into(),
+                    nullable: true,
+                    is_primary_key: false,
+                    default_value: None,
+                    is_auto_generated: false,
+                    origin: None,
+                    is_generated: false,
+                    on_update_expr: None,
+                    enum_values: Vec::new(),
+                },
+                source_info: ColumnInfo {
+                    name: "description".into(),
+                    data_type: "varchar".into(),
+                    nullable: true,
+                    is_primary_key: false,
+                    default_value: None,
+                    is_auto_generated: false,
+                    origin: None,
+                    is_generated: false,
+                    on_update_expr: None,
+                    enum_values: Vec::new(),
+                },
+                writable: true,
+            }],
+            source_only_columns: vec![],
+            target_only_columns: vec![],
+            entries: vec![RowDiffEntry {
+                status: DiffStatus::OnlySource,
+                key_display: "1".into(),
+                source_values: vec![Value::Text("x".repeat(26))],
+                target_values: vec![],
+                changed_col_indices: vec![],
+                checked: true,
+            }],
+            source_rows_read: 1,
+            target_rows_read: 0,
+            source_truncated: false,
+            target_truncated: false,
+            duplicate_source_keys: 0,
+            duplicate_target_keys: 0,
+        };
+        let order = vec![0];
+        let m13 = GridDensity::Standard.metrics(13.0, 1.0);
+        let m18 = GridDensity::Standard.metrics(18.0, 1.0);
+        let m13_scaled = GridDensity::Standard.metrics(13.0, 1.3);
+
+        let w13 = compute_rows_col_widths(&diff, &order, m13);
+        let w18 = compute_rows_col_widths(&diff, &order, m18);
+        let w13_scaled = compute_rows_col_widths(&diff, &order, m13_scaled);
+
+        assert_eq!(w13[0], px(38.0));
+        assert_eq!(w13[1], px(36.0));
+        assert!(f32::from(w13_scaled[0]) > f32::from(w13[0]));
+        assert!(f32::from(w13_scaled[1]) > f32::from(w13[1]));
+        assert!(
+            f32::from(w18[2]) > f32::from(w13[2]),
+            "expected 18px mono width {:?} > 13px {:?}",
+            w18[2],
+            w13[2]
         );
     }
 }
