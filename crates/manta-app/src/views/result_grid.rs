@@ -23,8 +23,8 @@ use manta_app::fk_nav::FkTarget;
 use manta_app::form::engine_label;
 use manta_app::grid::{
     ResolvedColumns, SelectionStats, compute_selection_stats, nudge_column_order,
-    reorder_column_layout, resolve_columns, row_number_column_width, scroll_x_to_reveal_resolved,
-    unhide_and_reveal_column,
+    reorder_column_layout, resolve_columns, row_number_column_width_with_metrics,
+    scroll_x_to_reveal_resolved, unhide_and_reveal_column,
 };
 use manta_app::grid_copy::{CopyFormat, format_cell, format_in_list, format_rows_with_col};
 use manta_app::rich_value::{RichKind, classify_column};
@@ -40,8 +40,10 @@ use manta_app::ui::shortcuts::{
     CloseOverlay, CopyGridCell, PeekReference, QUERY_RESULT_GRID, SelectCellDown, SelectCellLeft,
     SelectCellRight, SelectCellUp, ToggleInspector,
 };
-use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette, with_alpha};
-use manta_app::ui::tokens::GridDensity;
+use manta_app::ui::theme_runtime::{
+    current_ui_prefs, mono_font, mono_font_size, palette, ui_scale_factor, with_alpha,
+};
+use manta_app::ui::tokens::{DEFAULT_MONO_FONT_SIZE, GridDensity, GridMetrics};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{ColumnInfo, ObjectSchema, QueryResult, Value};
 use manta_drivers::manager::ConnectionManager;
@@ -55,8 +57,8 @@ use crate::views::cell_inspector::{
 use crate::views::data_grid::{
     self, BodyCellOptions, COPIED_FEEDBACK_DELAY, ColumnPopoverItem, ColumnsPopover,
     ColumnsPopoverEvent, GridFrameState, HeaderResizeCallbacks, PinnedGridZone, WheelGlide,
-    auto_fit_column_width, column_popover_items, column_widths, quick_stats_pill,
-    selection_col_index,
+    auto_fit_column_width_with_metrics, column_popover_items, column_widths_with_metrics,
+    quick_stats_pill, selection_col_index,
 };
 use crate::views::HoistedModalChanged;
 use crate::views::export_controller::{ExportController, ExportSource};
@@ -133,10 +135,17 @@ pub(crate) trait ResultGridHost: Sized + Render + 'static {
     }
 }
 
+fn grid_metrics(cx: &App) -> GridMetrics {
+    current_ui_prefs(cx)
+        .grid_density
+        .metrics(mono_font_size(cx), ui_scale_factor(cx))
+}
+
 /// Shared wide-column layout, keyboard selection, `ColumnsPopover`, and read-only `CellInspector`
 /// state for interactive query result grids.
 pub(crate) struct ResultGridState {
-    pub sampled_widths: Vec<f32>,
+    pub sampled_widths: RefCell<Vec<f32>>,
+    pub sampled_metrics: Cell<GridMetrics>,
     pub col_signature: Vec<String>,
     pub col_prefs: ColumnLayoutPrefs,
     pub list_scroll: UniformListScrollHandle,
@@ -163,8 +172,14 @@ impl ResultGridState {
         window: &mut Window,
         cx: &mut Context<V>,
     ) -> Self {
+        let m = grid_metrics(cx);
         let sampled_widths = initial_result
-            .map(|r| column_widths(r).into_iter().map(f32::from).collect())
+            .map(|r| {
+                column_widths_with_metrics(r, m)
+                    .into_iter()
+                    .map(f32::from)
+                    .collect()
+            })
             .unwrap_or_default();
         let columns_popover = cx.new(|cx| ColumnsPopover::new(Vec::new(), window, cx));
         let inspector = cx.new(|cx| CellInspector::new(window, cx));
@@ -183,7 +198,8 @@ impl ResultGridState {
             },
         );
         let state = Self {
-            sampled_widths,
+            sampled_widths: RefCell::new(sampled_widths),
+            sampled_metrics: Cell::new(m),
             col_signature: initial_result
                 .map(|r| r.columns.iter().map(|c| c.name.clone()).collect())
                 .unwrap_or_default(),
@@ -208,10 +224,10 @@ impl ResultGridState {
         if let Some(result) = initial_result {
             let resolved = resolve_columns(
                 &result.columns,
-                &state.sampled_widths,
+                &state.sampled_widths.borrow(),
                 &state.col_prefs,
                 960.0,
-                gutter_px_for(result),
+                gutter_px_for(result, m),
             );
             let items = column_popover_items(&result.columns, &state.col_prefs, &resolved);
             state
@@ -219,6 +235,19 @@ impl ResultGridState {
                 .update(cx, |pop, cx| pop.set_columns(items, cx));
         }
         state
+    }
+
+    fn ensure_sampled_widths(&self, result: &QueryResult, m: GridMetrics) {
+        if self.sampled_metrics.get() != m
+            || self.sampled_widths.borrow().len() != result.columns.len()
+        {
+            let widths = column_widths_with_metrics(result, m)
+                .into_iter()
+                .map(f32::from)
+                .collect();
+            *self.sampled_widths.borrow_mut() = widths;
+            self.sampled_metrics.set(m);
+        }
     }
 
     pub fn effective_grid_viewport_px(&self, window: &Window) -> f32 {
@@ -230,24 +259,30 @@ impl ResultGridState {
         }
     }
 
-    pub fn resolve(&self, result: &QueryResult, viewport_px: f32) -> ResolvedColumns {
+    pub fn resolve(
+        &self,
+        result: &QueryResult,
+        viewport_px: f32,
+        m: GridMetrics,
+    ) -> ResolvedColumns {
+        self.ensure_sampled_widths(result, m);
         resolve_columns(
             &result.columns,
-            &self.sampled_widths,
+            &self.sampled_widths.borrow(),
             &self.col_prefs,
             viewport_px,
-            gutter_px_for(result),
+            gutter_px_for(result, m),
         )
     }
 
-    pub fn resolve_fallback(&self, result: &QueryResult) -> ResolvedColumns {
+    pub fn resolve_fallback(&self, result: &QueryResult, m: GridMetrics) -> ResolvedColumns {
         let measured = f32::from(self.grid_viewport_width.get());
         let viewport_px = if measured > 0.0 { measured } else { 960.0 };
-        self.resolve(result, viewport_px)
+        self.resolve(result, viewport_px, m)
     }
 
-    pub fn visible_reading_order(&self, result: &QueryResult) -> Vec<usize> {
-        let resolved = self.resolve_fallback(result);
+    pub fn visible_reading_order(&self, result: &QueryResult, m: GridMetrics) -> Vec<usize> {
+        let resolved = self.resolve_fallback(result, m);
         resolved
             .pinned_indices
             .into_iter()
@@ -260,19 +295,20 @@ impl ResultGridState {
         result: &QueryResult,
         resolved: &ResolvedColumns,
         window: &Window,
+        m: GridMetrics,
     ) -> f32 {
         let bounds_w = f32::from(self.h_scroll.bounds().size.width);
         if bounds_w > 0.0 {
             return bounds_w;
         }
         (self.effective_grid_viewport_px(window)
-            - gutter_px_for(result)
+            - gutter_px_for(result, m)
             - resolved.pinned_total_px)
             .max(1.0)
     }
 
-    pub fn selection_stats(&self, result: &QueryResult) -> Option<SelectionStats> {
-        let fallback_col = self.visible_reading_order(result).into_iter().next();
+    pub fn selection_stats(&self, result: &QueryResult, m: GridMetrics) -> Option<SelectionStats> {
+        let fallback_col = self.visible_reading_order(result, m).into_iter().next();
         compute_result_selection_stats(result, &self.selection, self.selected_cell, fallback_col)
     }
 }
@@ -299,8 +335,8 @@ pub(crate) fn compute_result_selection_stats(
     compute_selection_stats(col_name, values)
 }
 
-fn gutter_px_for(result: &QueryResult) -> f32 {
-    row_number_column_width(1, result.rows.len(), 0)
+fn gutter_px_for(result: &QueryResult, m: GridMetrics) -> f32 {
+    row_number_column_width_with_metrics(1, result.rows.len(), 0, m)
 }
 
 pub(crate) fn on_new_result<V: ResultGridHost>(
@@ -308,14 +344,19 @@ pub(crate) fn on_new_result<V: ResultGridHost>(
     result: &QueryResult,
     cx: &mut Context<V>,
 ) {
-    let sampled: Vec<f32> = column_widths(result).into_iter().map(f32::from).collect();
+    let m = grid_metrics(cx);
+    let sampled: Vec<f32> = column_widths_with_metrics(result, m)
+        .into_iter()
+        .map(f32::from)
+        .collect();
     let new_sig: Vec<String> = result.columns.iter().map(|c| c.name.clone()).collect();
     let grid = host.grid_state_mut();
     if grid.col_signature != new_sig {
         grid.col_prefs = ColumnLayoutPrefs::default();
         grid.col_signature = new_sig;
     }
-    grid.sampled_widths = sampled;
+    *grid.sampled_widths.borrow_mut() = sampled;
+    grid.sampled_metrics.set(m);
     grid.selection.clear();
     grid.selected_cell = None;
     grid.context_cell = None;
@@ -324,7 +365,7 @@ pub(crate) fn on_new_result<V: ResultGridHost>(
     grid.pinned_list_scroll
         .scroll_to_item(0, ScrollStrategy::Top);
     grid.inspector_dirty = true;
-    let resolved = grid.resolve_fallback(result);
+    let resolved = grid.resolve_fallback(result, m);
     let items = column_popover_items(&result.columns, &grid.col_prefs, &resolved);
     grid.columns_popover
         .update(cx, |pop, cx| pop.set_columns(items, cx));
@@ -332,7 +373,7 @@ pub(crate) fn on_new_result<V: ResultGridHost>(
 
 pub(crate) fn on_cleared_result<V: ResultGridHost>(host: &mut V, cx: &mut Context<V>) {
     let grid = host.grid_state_mut();
-    grid.sampled_widths.clear();
+    grid.sampled_widths.borrow_mut().clear();
     grid.selection.clear();
     grid.selected_cell = None;
     grid.context_cell = None;
@@ -344,10 +385,11 @@ pub(crate) fn on_cleared_result<V: ResultGridHost>(host: &mut V, cx: &mut Contex
 }
 
 pub(crate) fn sync_columns_popover<V: ResultGridHost>(host: &mut V, cx: &mut Context<V>) {
+    let m = grid_metrics(cx);
     let items: Vec<ColumnPopoverItem> = match host.result_data() {
         Some(result) => {
             let grid = host.grid_state();
-            let resolved = grid.resolve_fallback(result);
+            let resolved = grid.resolve_fallback(result, m);
             column_popover_items(&result.columns, &grid.col_prefs, &resolved)
         }
         None => Vec::new(),
@@ -365,7 +407,7 @@ pub(crate) fn toggle_column_visible<V: ResultGridHost>(
     let Some(result) = host.result_data() else {
         return;
     };
-    let resolved = host.grid_state().resolve_fallback(result);
+    let resolved = host.grid_state().resolve_fallback(result, grid_metrics(cx));
     let visible_count = resolved.pinned_indices.len() + resolved.scroll_indices.len();
     let grid = host.grid_state_mut();
     if let Some(pos) = grid.col_prefs.hidden.iter().position(|n| n == col_name) {
@@ -448,7 +490,7 @@ pub(crate) fn hide_column<V: ResultGridHost>(
     let Some(result) = host.result_data() else {
         return;
     };
-    let resolved = host.grid_state().resolve_fallback(result);
+    let resolved = host.grid_state().resolve_fallback(result, grid_metrics(cx));
     let visible_count = resolved.pinned_indices.len() + resolved.scroll_indices.len();
     let grid = host.grid_state_mut();
     if visible_count <= 1 || grid.col_prefs.hidden.iter().any(|n| n == col_name) {
@@ -488,9 +530,11 @@ pub(crate) fn reveal_and_unhide_column<V: ResultGridHost>(
     if col >= result.columns.len() {
         return;
     }
+    let m = grid_metrics(cx);
     let grid = host.grid_state_mut();
     let viewport_px = grid.effective_grid_viewport_px(window);
-    let gutter_px = gutter_px_for(&result);
+    let gutter_px = gutter_px_for(&result, m);
+    grid.ensure_sampled_widths(&result, m);
     let scrolled = -f32::from(grid.h_scroll.offset().x);
     let approx_scroll_vp = {
         let bounds_w = f32::from(grid.h_scroll.bounds().size.width);
@@ -500,17 +544,20 @@ pub(crate) fn reveal_and_unhide_column<V: ResultGridHost>(
             (viewport_px - gutter_px).max(1.0)
         }
     };
-    let (changed, resolved, _) = unhide_and_reveal_column(
-        &result.columns,
-        &grid.sampled_widths,
-        &mut grid.col_prefs,
-        col,
-        viewport_px,
-        gutter_px,
-        scrolled,
-        approx_scroll_vp,
-    );
-    let scroll_vp = grid.effective_scroll_viewport_px(&result, &resolved, window);
+    let (changed, resolved, _) = {
+        let sampled = grid.sampled_widths.borrow();
+        unhide_and_reveal_column(
+            &result.columns,
+            &sampled,
+            &mut grid.col_prefs,
+            col,
+            viewport_px,
+            gutter_px,
+            scrolled,
+            approx_scroll_vp,
+        )
+    };
+    let scroll_vp = grid.effective_scroll_viewport_px(&result, &resolved, window, m);
     let offset = grid.h_scroll.offset();
     let cur_scrolled = -f32::from(offset.x);
     if let Some(target_x) = scroll_x_to_reveal_resolved(&resolved, col, cur_scrolled, scroll_vp)
@@ -722,9 +769,10 @@ pub(crate) fn gutter_row_clicked<V: ResultGridHost>(
     if row >= result.rows.len() {
         return;
     }
+    let m = grid_metrics(cx);
     let fallback_col = host
         .grid_state()
-        .visible_reading_order(result)
+        .visible_reading_order(result, m)
         .into_iter()
         .next()
         .unwrap_or(0);
@@ -772,9 +820,10 @@ pub(crate) fn ensure_cell_selected<V: ResultGridHost>(
     if result.columns.is_empty() || result.rows.is_empty() {
         return;
     }
+    let m = grid_metrics(cx);
     let first_col = host
         .grid_state()
-        .visible_reading_order(result)
+        .visible_reading_order(result, m)
         .into_iter()
         .next()
         .unwrap_or(0);
@@ -794,8 +843,9 @@ pub(crate) fn move_selected_cell<V: ResultGridHost>(
     if result.rows.is_empty() || result.columns.is_empty() {
         return;
     }
+    let m = grid_metrics(cx);
     let grid = host.grid_state();
-    let resolved = grid.resolve(&result, grid.effective_grid_viewport_px(window));
+    let resolved = grid.resolve(&result, grid.effective_grid_viewport_px(window), m);
     let visible_order: Vec<usize> = resolved
         .pinned_indices
         .iter()
@@ -825,7 +875,7 @@ pub(crate) fn move_selected_cell<V: ResultGridHost>(
     grid.pinned_list_scroll
         .scroll_to_item(next_row, ScrollStrategy::Nearest);
     let offset = grid.h_scroll.offset();
-    let viewport = grid.effective_scroll_viewport_px(&result, &resolved, window);
+    let viewport = grid.effective_scroll_viewport_px(&result, &resolved, window, m);
     let scrolled = -f32::from(offset.x);
     if let Some(target) = scroll_x_to_reveal_resolved(&resolved, next_col, scrolled, viewport)
         && target != scrolled
@@ -1113,7 +1163,8 @@ pub(crate) fn render_columns_popover_button<V: ResultGridHost>(
     let grid = host.grid_state();
     let (total_cols, hidden_cols, pinned_cols) = match host.result_data() {
         Some(result) if !result.columns.is_empty() => {
-            let resolved = grid.resolve(result, grid.effective_grid_viewport_px(window));
+            let m = grid_metrics(cx);
+            let resolved = grid.resolve(result, grid.effective_grid_viewport_px(window), m);
             (
                 result.columns.len(),
                 resolved.hidden_count,
@@ -1191,7 +1242,7 @@ fn build_header_menu<V: ResultGridHost>(
     let grid = host.grid_state();
     let is_pinned = grid.col_prefs.pinned.iter().any(|p| p == &col_name);
     let has_custom_width = grid.col_prefs.widths.contains_key(&col_name);
-    let resolved = grid.resolve_fallback(result);
+    let resolved = grid.resolve_fallback(result, grid_metrics(cx));
     let visible_count = resolved.pinned_indices.len() + resolved.scroll_indices.len();
     let weak = view.downgrade();
 
@@ -1374,7 +1425,7 @@ fn render_rows_for_zone<V: ResultGridHost>(
     range: Range<usize>,
     pinned_zone: bool,
     resolved: &ResolvedColumns,
-    density: GridDensity,
+    m: GridMetrics,
     window: &mut Window,
     cx: &mut Context<V>,
 ) -> Vec<AnyElement> {
@@ -1435,8 +1486,8 @@ fn render_rows_for_zone<V: ResultGridHost>(
                     (false, true) => Some(px(22.)),
                     (false, false) => None,
                 };
-                let cell = data_grid::body_cell_with_density(
-                    p,
+                let cell = data_grid::body_cell_with_metrics(
+                    &p,
                     cell_id,
                     px(resolved.effective_widths[c]),
                     value,
@@ -1444,7 +1495,7 @@ fn render_rows_for_zone<V: ResultGridHost>(
                         staged: false,
                         selected_cell: is_selected_cell,
                         highlight_bg: None,
-                        density,
+                        cell_px: m.cell_px,
                     },
                 )
                 .when_some(right_pad, |d, pr| d.pr(pr))
@@ -1465,11 +1516,11 @@ fn render_rows_for_zone<V: ResultGridHost>(
                         right_click_cell(this, r, c, window, cx);
                     }),
                 )
-                .child(data_grid::rich_cell_value(p, kind, value, false))
+                .child(data_grid::rich_cell_value(&p, kind, value, false))
                 .when(show_expand, |d| {
                     d.child(
                         data_grid::cell_trigger_button(
-                            p,
+                            &p,
                             cell_id,
                             IconName::Maximize2,
                             "Inspect cell  Space",
@@ -1484,7 +1535,7 @@ fn render_rows_for_zone<V: ResultGridHost>(
                 })
                 .when_some(fk_target, |d, target| {
                     let tip = target.tooltip();
-                    d.child(data_grid::fk_arrow(p, cell_id, tip).on_click(cx.listener(
+                    d.child(data_grid::fk_arrow(&p, cell_id, tip).on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             this.open_jump(target.clone(), cx);
@@ -1494,7 +1545,7 @@ fn render_rows_for_zone<V: ResultGridHost>(
                 let cell_el = cell.into_any_element();
                 host.render_cell_popover(r, c, cell_el, cell_id, cx)
             });
-            let row_el = data_grid::body_row_with_density(p, r, tone, density);
+            let row_el = data_grid::body_row_with_metrics(&p, r, tone, m);
             Some(match &span {
                 None => row_el.children(cells).into_any_element(),
                 Some(span) => data_grid::spanned_row(row_el, span, cells).into_any_element(),
@@ -1514,12 +1565,12 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
         return div().into_any_element();
     };
     if result.columns.is_empty() {
-        return empty_state(p, "No columns").into_any_element();
+        return empty_state(&p, "No columns").into_any_element();
     }
-    let density = current_ui_prefs(cx).grid_density;
+    let m = grid_metrics(cx);
     let grid = host.grid_state();
     let viewport_px = grid.effective_grid_viewport_px(window);
-    let resolved = Rc::new(grid.resolve(result, viewport_px));
+    let resolved = Rc::new(grid.resolve(result, viewport_px, m));
 
     let col_names: Rc<Vec<String>> =
         Rc::new(result.columns.iter().map(|c| c.name.clone()).collect());
@@ -1552,8 +1603,9 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
         };
         weak_fit
             .update(cx, |this, cx| {
+                let m = grid_metrics(cx);
                 if let Some(res) = this.result_data() {
-                    let w = auto_fit_column_width(res, col_idx);
+                    let w = auto_fit_column_width_with_metrics(res, col_idx, m);
                     this.grid_state_mut().col_prefs.widths.insert(col_name, w);
                     sync_columns_popover(this, cx);
                     cx.notify();
@@ -1605,8 +1657,8 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
     let make_header_cell = |c: usize, in_pinned: bool| {
         let column = &result.columns[c];
         data_grid::header_cell_interactive(
-            p,
-            density,
+            &p,
+            m,
             c,
             px(resolved.effective_widths[c]),
             column,
@@ -1616,9 +1668,9 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
         )
     };
 
-    let scroll_header = data_grid::header_row_with_density(
-        p,
-        density,
+    let scroll_header = data_grid::header_row_with_metrics(
+        &p,
+        m,
         resolved
             .scroll_indices
             .iter()
@@ -1652,13 +1704,13 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
         format!("{id_prefix}-rows"),
         total_rows,
         cx.processor(move |this, range: Range<usize>, window, cx| {
-            render_rows_for_zone(this, range, false, &resolved_scroll, density, window, cx)
+            render_rows_for_zone(this, range, false, &resolved_scroll, m, window, cx)
         }),
     );
     let pinned = (!resolved.pinned_indices.is_empty()).then(|| {
-        let pinned_header = data_grid::header_row_with_density(
-            p,
-            density,
+        let pinned_header = data_grid::header_row_with_metrics(
+            &p,
+            m,
             resolved
                 .pinned_indices
                 .iter()
@@ -1670,7 +1722,7 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
             format!("{id_prefix}-pinned-rows"),
             total_rows,
             cx.processor(move |this, range: Range<usize>, window, cx| {
-                render_rows_for_zone(this, range, true, &resolved_pinned, density, window, cx)
+                render_rows_for_zone(this, range, true, &resolved_pinned, m, window, cx)
             }),
         );
         PinnedGridZone {
@@ -1701,7 +1753,7 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
         scroll_rows,
         pinned,
         GridFrameState {
-            density,
+            metrics: m,
             scroll_total_width: px(resolved.scroll_total_px),
             list_scroll: &grid.list_scroll,
             h_scroll: &grid.h_scroll,
@@ -1769,10 +1821,21 @@ pub(crate) fn single_origin_table(columns: &[ColumnInfo]) -> Option<&str> {
 
 struct CompactGrid {
     result: QueryResult,
-    widths: Vec<Pixels>,
+    widths_cache: RefCell<(GridMetrics, Vec<Pixels>)>,
     list_scroll: UniformListScrollHandle,
     wheel: WheelGlide,
     h_scroll: ScrollHandle,
+}
+
+impl CompactGrid {
+    fn widths_for(&self, m: GridMetrics) -> Vec<Pixels> {
+        let mut cache = self.widths_cache.borrow_mut();
+        if cache.0 != m {
+            cache.1 = column_widths_with_metrics(&self.result, m);
+            cache.0 = m;
+        }
+        cache.1.clone()
+    }
 }
 
 #[derive(Clone)]
@@ -1813,9 +1876,11 @@ impl EventEmitter<HoistedModalChanged> for ResultGrid {}
 impl ResultGrid {
     /// Creates a bare grid with zero toolbar/footer chrome for [`ApprovalCard`] `--preview` tables.
     pub fn new_compact(result: QueryResult) -> Self {
+        let default_m = GridDensity::Standard.metrics(DEFAULT_MONO_FONT_SIZE, 1.0);
+        let widths = column_widths_with_metrics(&result, default_m);
         Self {
             inner: ResultGridInner::Compact(CompactGrid {
-                widths: column_widths(&result),
+                widths_cache: RefCell::new((default_m, widths)),
                 result,
                 list_scroll: UniformListScrollHandle::new(),
                 wheel: WheelGlide::default(),
@@ -2008,18 +2073,19 @@ impl ResultGrid {
     fn render_compact(&self, compact: &CompactGrid, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         if compact.result.columns.is_empty() {
-            return empty_state(p, "No columns").into_any_element();
+            return empty_state(&p, "No columns").into_any_element();
         }
-        let density = current_ui_prefs(cx).grid_density;
-        let header = data_grid::header_row_with_density(
-            p,
-            density,
+        let m = grid_metrics(cx);
+        let widths = compact.widths_for(m);
+        let header = data_grid::header_row_with_metrics(
+            &p,
+            m,
             compact.result.columns.iter().enumerate().map(|(c, column)| {
-                data_grid::header_cell_with_density(
-                    p,
-                    density,
+                data_grid::header_cell_with_metrics(
+                    &p,
+                    m,
                     c,
-                    compact.widths[c],
+                    widths[c],
                     column,
                     column.is_primary_key,
                     None,
@@ -2034,10 +2100,10 @@ impl ResultGrid {
                     return Vec::new();
                 };
                 let p = palette(cx);
-                let density = current_ui_prefs(cx).grid_density;
+                let m = grid_metrics(cx);
+                let widths = compact.widths_for(m);
                 let columns = compact.result.columns.len();
-                let span =
-                    data_grid::columns_in_view(&compact.widths, &compact.h_scroll, window);
+                let span = data_grid::columns_in_view(&widths, &compact.h_scroll, window);
                 range
                     .filter_map(|r| {
                         let row = compact.result.rows.get(r)?;
@@ -2048,27 +2114,27 @@ impl ResultGrid {
                             .take(span.range.len())
                             .map(|(c, value)| {
                                 let kind = classify_column(&compact.result.columns[c], value);
-                                data_grid::body_cell_with_density(
-                                    p,
+                                data_grid::body_cell_with_metrics(
+                                    &p,
                                     r * columns + c,
-                                    compact.widths[c],
+                                    widths[c],
                                     value,
                                     BodyCellOptions {
                                         staged: false,
                                         selected_cell: false,
                                         highlight_bg: None,
-                                        density,
+                                        cell_px: m.cell_px,
                                     },
                                 )
-                                .child(data_grid::rich_cell_value(p, kind, value, false))
+                                .child(data_grid::rich_cell_value(&p, kind, value, false))
                             });
                         Some(
                             data_grid::spanned_row(
-                                data_grid::body_row_with_density(
-                                    p,
+                                data_grid::body_row_with_metrics(
+                                    &p,
                                     r,
                                     data_grid::RowTone::Normal,
-                                    density,
+                                    m,
                                 ),
                                 &span,
                                 cells,
@@ -2085,8 +2151,8 @@ impl ResultGrid {
             rows,
             None,
             GridFrameState {
-                density,
-                scroll_total_width: compact.widths.iter().copied().sum(),
+                metrics: m,
+                scroll_total_width: widths.iter().copied().sum(),
                 list_scroll: &compact.list_scroll,
                 h_scroll: &compact.h_scroll,
                 wheel: &compact.wheel,
@@ -2227,7 +2293,7 @@ impl ResultGrid {
             data_grid::width_probe(tab.toolbar_width.clone(), cx.entity().downgrade());
         let has_inline_foldable = (0..=1).any(is_inline);
 
-        view_toolbar_frame(p)
+        view_toolbar_frame(&p)
             .relative()
             .w_full()
             .min_w_0()
@@ -2310,19 +2376,26 @@ pub(crate) fn render_result_status_footer<V: ResultGridHost>(
 ) -> Div {
     let p = palette(cx);
     let summary = format_result_footer_summary(result, always_show_ms);
-    let stats = host.grid_state().selection_stats(result);
+    let stats = host.grid_state().selection_stats(result, grid_metrics(cx));
     let weak = cx.entity().downgrade();
     let status = copied_status.map(str::to_string);
-    status_footer_frame(p)
+    status_footer_frame(&p)
         .overflow_hidden()
-        .child(div().flex_none().whitespace_nowrap().child(summary))
+        .child(
+            div()
+                .flex_none()
+                .whitespace_nowrap()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(p.text))
+                .child(summary),
+        )
         .when_some(stats, |d, stats| {
             let w = weak.clone();
             d.child(quick_stats_pill(
                 format!("{id_prefix}-quick-stats"),
                 &stats,
                 footer_width_px,
-                p,
+                &p,
                 mono_font(cx),
                 move |_, cx| {
                     w.update(cx, |this, cx| this.on_grid_status("Copied".into(), cx))

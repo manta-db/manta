@@ -1,8 +1,10 @@
 use manta_app::ui::tokens::{
-    DARK, EXPLORER_DEFAULT_WIDTH, EXPLORER_MAX_WIDTH, EXPLORER_MIN_WIDTH, GridDensity, LIGHT,
+    BASE_REM_PX, DARK, DEFAULT_MONO_FONT_SIZE, EXPLORER_DEFAULT_WIDTH, EXPLORER_MAX_WIDTH,
+    EXPLORER_MIN_WIDTH, GridDensity, LIGHT, MAX_MONO_FONT_SIZE, MIN_MONO_FONT_SIZE,
     MODAL_FOOTER_HEIGHT, MODAL_HEADER_HEIGHT, MODAL_LG_WIDTH, MODAL_MD_WIDTH, MODAL_SM_WIDTH,
     RIGHT_DOCK_DEFAULT_WIDTH, RIGHT_DOCK_MAX_WIDTH, RIGHT_DOCK_MIN_WIDTH, STATUS_FOOTER_HEIGHT,
-    SUB_STRIP_HEIGHT, TAB_STRIP_HEIGHT, TITLE_BAR_HEIGHT, VIEW_TOOLBAR_HEIGHT, contrast, env_color,
+    SUB_STRIP_HEIGHT, TAB_STRIP_HEIGHT, TITLE_BAR_HEIGHT, TypeRole, UiScale, VIEW_TOOLBAR_HEIGHT,
+    blend_rgb, clamp_mono_font_size, contrast, env_color, luminance, ui_rem_factor,
 };
 use manta_core::connection::EnvTag;
 
@@ -129,13 +131,13 @@ fn hover_differs_from_the_surfaces_it_lights() {
 
 #[test]
 fn layout_dimension_tokens_match_spec() {
-    assert_eq!(TITLE_BAR_HEIGHT, 36.0);
-    assert_eq!(TAB_STRIP_HEIGHT, 34.0);
-    assert_eq!(VIEW_TOOLBAR_HEIGHT, 36.0);
-    assert_eq!(SUB_STRIP_HEIGHT, 32.0);
-    assert_eq!(STATUS_FOOTER_HEIGHT, 28.0);
-    assert_eq!(MODAL_HEADER_HEIGHT, 40.0);
-    assert_eq!(MODAL_FOOTER_HEIGHT, 44.0);
+    assert_eq!(TITLE_BAR_HEIGHT, 38.0);
+    assert_eq!(TAB_STRIP_HEIGHT, 36.0);
+    assert_eq!(VIEW_TOOLBAR_HEIGHT, 38.0);
+    assert_eq!(SUB_STRIP_HEIGHT, 34.0);
+    assert_eq!(STATUS_FOOTER_HEIGHT, 30.0);
+    assert_eq!(MODAL_HEADER_HEIGHT, 44.0);
+    assert_eq!(MODAL_FOOTER_HEIGHT, 46.0);
     assert_eq!(MODAL_SM_WIDTH, 420.0);
     assert_eq!(MODAL_MD_WIDTH, 560.0);
     assert_eq!(MODAL_LG_WIDTH, 760.0);
@@ -156,7 +158,7 @@ fn grid_density_metrics_and_toggle() {
             GridDensity::Standard.mono_size(),
             GridDensity::Standard.cell_px(),
         ),
-        (28.0, 11.5, 10.0)
+        (32.0, 13.0, 10.0)
     );
     assert_eq!(
         (
@@ -164,10 +166,126 @@ fn grid_density_metrics_and_toggle() {
             GridDensity::Compact.mono_size(),
             GridDensity::Compact.cell_px(),
         ),
-        (24.0, 11.0, 8.0)
+        (26.0, 12.0, 8.0)
     );
     assert_eq!(GridDensity::Standard.toggled(), GridDensity::Compact);
     assert_eq!(GridDensity::Compact.toggled(), GridDensity::Standard);
+}
+
+#[test]
+fn type_role_scale_floor_and_ordering() {
+    assert_eq!(BASE_REM_PX, 15.0);
+    assert!((ui_rem_factor(BASE_REM_PX) - 1.0).abs() < 1e-6);
+    for role in TypeRole::ALL {
+        assert!(role.px_at_100() >= 11.0, "{role:?} below 11px floor");
+        assert!((role.rem_factor() * BASE_REM_PX - role.px_at_100()).abs() < 1e-4);
+    }
+    assert!(TypeRole::PageTitle.px_at_100() > TypeRole::ModalTitle.px_at_100());
+    assert!(TypeRole::ModalTitle.px_at_100() > TypeRole::SectionTitle.px_at_100());
+    assert!(TypeRole::SectionTitle.px_at_100() > TypeRole::Body.px_at_100());
+    assert!(TypeRole::Body.px_at_100() > TypeRole::ColHeader.px_at_100());
+    assert!(TypeRole::ColHeader.px_at_100() > TypeRole::Secondary.px_at_100());
+    assert!(TypeRole::Secondary.px_at_100() > TypeRole::GroupLabel.px_at_100());
+    assert_eq!(TypeRole::GroupLabel.px_at_100(), 11.0);
+    assert_eq!(TypeRole::Micro.px_at_100(), 11.0);
+}
+
+#[test]
+fn ui_scale_stepping_and_factors() {
+    assert_eq!(UiScale::default(), UiScale::S100);
+    assert_eq!(UiScale::ALL.len(), 5);
+    assert_eq!(UiScale::S90.step_down(), UiScale::S90);
+    assert_eq!(UiScale::S100.step_up(), UiScale::S110);
+    assert_eq!(UiScale::S130.step_up(), UiScale::S130);
+    assert_eq!(UiScale::S110.percent(), 110);
+    assert_eq!(UiScale::S110.label(), "110%");
+    assert!((UiScale::S130.factor() - 1.3).abs() < 1e-5);
+    assert_eq!(UiScale::from_percent(120), Some(UiScale::S120));
+    assert_eq!(UiScale::from_percent(500), None);
+    assert_eq!(serde_json::from_str::<UiScale>("120").unwrap(), UiScale::S120);
+    assert_eq!(serde_json::from_str::<UiScale>("\"s120\"").unwrap(), UiScale::S120);
+    assert_eq!(serde_json::to_string(&UiScale::S110).unwrap(), "\"s110\"");
+    assert!(serde_json::from_str::<UiScale>("500").is_err());
+}
+
+#[test]
+fn mono_font_size_clamping() {
+    assert_eq!(DEFAULT_MONO_FONT_SIZE, 13.0);
+    assert_eq!(MIN_MONO_FONT_SIZE, 12.0);
+    assert_eq!(MAX_MONO_FONT_SIZE, 18.0);
+    assert_eq!(clamp_mono_font_size(f32::NAN), 13.0);
+    assert_eq!(clamp_mono_font_size(f32::INFINITY), 13.0);
+    assert_eq!(clamp_mono_font_size(8.0), 12.0);
+    assert_eq!(clamp_mono_font_size(24.0), 18.0);
+    assert_eq!(clamp_mono_font_size(14.3), 14.5);
+}
+
+#[test]
+fn palette_is_dark_and_metrics_at_extremes() {
+    let std_def = GridDensity::Standard.metrics(13.0, 1.0);
+    assert_eq!((std_def.mono_px, std_def.row_height, std_def.cell_px), (13.0, 32.0, 10.0));
+    assert_eq!(std_def.row_num_px, 11.5);
+    let cmp_def = GridDensity::Compact.metrics(13.0, 1.0);
+    assert_eq!((cmp_def.mono_px, cmp_def.row_height, cmp_def.cell_px), (12.0, 26.0, 8.0));
+    let max_m = GridDensity::Standard.metrics(18.0, 1.3);
+    assert_eq!(max_m.row_height, 39.0);
+    assert!(max_m.header_height >= 37.0);
+    assert!(max_m.char_px > std_def.char_px);
+    assert!(max_m.type_char_px > std_def.type_char_px);
+    assert!(DARK.is_dark() && !LIGHT.is_dark());
+    assert!(luminance(DARK.bg) < 0.5);
+    assert!(luminance(LIGHT.bg) >= 0.5);
+    assert_eq!(blend_rgb(0xffffff, 0x000000, 0.5), 0x808080);
+}
+
+#[test]
+fn no_sub_11px_hardcoded_text_outside_zoomed_canvases() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let zoomed_canvases = [
+        src.join("views/er_diagram.rs"),
+        src.join("views/plan_panel.rs"),
+    ];
+    let mut files = Vec::new();
+    collect_rs(&src, &mut files);
+    files.sort();
+
+    let mut offenders = Vec::new();
+    for file in files {
+        let is_zoomed_canvas = zoomed_canvases.iter().any(|p| p == &file);
+        let text = std::fs::read_to_string(&file).unwrap();
+        for (i, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if !is_zoomed_canvas
+                && [".text_size(px(9", ".text_size(px(10", ".text_size(px(11"]
+                    .iter()
+                    .any(|pat| line.contains(pat))
+            {
+                offenders.push(format!("{}:{}: {trimmed}", file.display(), i + 1));
+            }
+            if [".text_xs()", ".text_sm()", ".text_base()", "FontWeight::BOLD"]
+                .iter()
+                .any(|pat| line.contains(pat))
+            {
+                offenders.push(format!("{}:{}: {trimmed}", file.display(), i + 1));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "disallowed legacy typography or sub-11px hardcoded text:\n{}",
+        offenders.join("\n")
+    );
+}
+
+fn collect_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            collect_rs(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
 }
 
 /// `fg` composited at `alpha` over the opaque `bg`.

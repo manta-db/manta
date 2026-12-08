@@ -22,10 +22,10 @@ use gpui_kit::*;
 use manta_app::export::dialog::{ExportDialogModel, ExportOrigin, RowsChoice, thousands};
 use manta_app::export::writer::preview;
 use manta_app::export::{Delimiter, ExportFormat, ExportSettings};
-use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec};
+use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec, ui_rem};
 use manta_app::ui::components::{composite, ghost_button, kbd, primary_button};
-use manta_app::ui::theme_runtime::{mono_font, palette, save_ui_prefs};
-use manta_app::ui::tokens::Palette;
+use manta_app::ui::theme_runtime::{mono_font, mono_font_size, palette, save_ui_prefs};
+use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_core::driver::{ColumnInfo, ObjectSchema, Value};
 
 const LABEL_WIDTH: f32 = 96.;
@@ -266,7 +266,7 @@ impl ExportDialog {
                                     d.child(
                                         div()
                                             .pl(px(24.))
-                                            .text_xs()
+                                            .type_role(TypeRole::Secondary)
                                             .text_color(rgb(p.muted))
                                             .child(hint),
                                     )
@@ -330,7 +330,7 @@ impl ExportDialog {
                         ))
                         .child(
                             div()
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child("(Excel on Windows)"),
                         ),
@@ -366,7 +366,12 @@ impl ExportDialog {
                 ))
                 // Why Export… is off, where the keyboard user is.
                 .when_some(self.model.can_export().err(), |d, reason| {
-                    d.child(div().text_xs().text_color(rgb(p.muted)).child(reason))
+                    d.child(
+                        div()
+                            .type_role(TypeRole::Secondary)
+                            .text_color(rgb(p.muted))
+                            .child(reason),
+                    )
                 })
                 .child(option_row(
                     "Rows per INSERT",
@@ -400,7 +405,7 @@ impl ExportDialog {
                             .when(!known, |d| {
                                 d.child(
                                     div()
-                                        .text_xs()
+                                        .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.muted))
                                         .child("(table structure not loaded)"),
                                 )
@@ -409,31 +414,31 @@ impl ExportDialog {
                 }),
             ExportFormat::Xlsx => options.child(
                 div()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child("Single worksheet \"Data\" with header row and typed numbers/booleans."),
             ),
             ExportFormat::Markdown => options.child(
                 div()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child("GitHub-flavored Markdown table with escaped pipes and line breaks."),
             ),
             ExportFormat::Html => options.child(
                 div()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child("Standalone UTF-8 HTML document with clean table styling."),
             ),
             ExportFormat::Xml => options.child(
                 div()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child("UTF-8 XML document (<rows><row>…) with nil=\"true\" for NULLs."),
             ),
             ExportFormat::Parquet => options.child(
                 div()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child("Typed columnar Apache Parquet (.parquet) written via embedded DuckDB."),
             ),
@@ -468,7 +473,7 @@ impl ExportDialog {
             .border_color(rgb(p.border))
             .bg(rgb(p.bg))
             .font_family(mono_font(cx))
-            .text_size(px(11.))
+            .text_size(px(mono_font_size(cx)))
             .text_color(rgb(p.text))
             .children(
                 text.lines()
@@ -493,11 +498,17 @@ fn option_row(label: &'static str, control: impl IntoElement, p: &Palette) -> Di
         .flex_wrap()
         .items_center()
         .gap_2p5()
-        .child(div().text_color(rgb(p.muted)).child(label))
+        .child(
+            div()
+                .type_role(TypeRole::Body)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(p.muted))
+                .child(label),
+        )
         .child(control)
 }
 
-/// One section: the muted label column and its content.
+/// One section: the label column and its content.
 fn section(label: &'static str, content: impl IntoElement, p: &Palette) -> Div {
     div()
         .flex()
@@ -506,9 +517,11 @@ fn section(label: &'static str, content: impl IntoElement, p: &Palette) -> Div {
         .child(
             div()
                 .flex_none()
-                .w(px(LABEL_WIDTH))
+                .w(ui_rem(LABEL_WIDTH))
                 .pt_1()
-                .text_color(rgb(p.muted))
+                .type_role(TypeRole::Body)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(p.text))
                 .child(label),
         )
         .child(
@@ -553,7 +566,7 @@ impl Render for ExportDialog {
             .id("export-dialog-subtitle")
             .flex_1()
             .min_w_0()
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .text_color(rgb(p.muted))
             .truncate()
             .child(subtitle.clone())
@@ -570,20 +583,20 @@ impl Render for ExportDialog {
             .gap_3()
             .px(px(18.))
             .py_3()
-            .text_sm()
-            .child(section("Format", format, p))
-            .when_some(self.render_rows(p, cx), |d, rows| {
-                d.child(section("Rows", rows, p))
+            .type_role(TypeRole::Body)
+            .child(section("Format", format, &p))
+            .when_some(self.render_rows(&p, cx), |d, rows| {
+                d.child(section("Rows", rows, &p))
             })
-            .child(section("Options", self.render_options(p, cx), p))
+            .child(section("Options", self.render_options(&p, cx), &p))
             .children(staged)
-            .child(self.render_preview(p, cx));
+            .child(self.render_preview(&p, cx));
 
         let footer_left = div()
             .flex()
             .items_center()
             .gap_1()
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .text_color(rgb(p.muted))
             .child(kbd("Enter", cx))
             .child("Export ·")

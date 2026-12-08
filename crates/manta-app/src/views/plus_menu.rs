@@ -15,9 +15,11 @@ use gpui_kit::*;
 use manta_app::plus_menu::{PlusAction, PlusAgentItem, PlusEntry};
 use manta_app::state::GroupId;
 use manta_app::ui::brand::agent_icon;
+use manta_app::ui::chrome::{TypeStyleExt as _, ui_rem};
 use manta_app::ui::components::{icon_button, kbd};
 use manta_app::ui::shortcuts::{ConfirmSelection, PLUS_MENU, SelectNext, SelectPrev};
 use manta_app::ui::theme_runtime::palette;
+use manta_app::ui::tokens::TypeRole;
 use manta_core::agent::AgentId;
 
 use crate::panes::Shell;
@@ -97,10 +99,10 @@ fn menu_row(
         .flex()
         .items_center()
         .gap_2()
-        .h(px(28.))
+        .h(ui_rem(28.))
         .px_2()
         .rounded(px(6.))
-        .text_sm()
+        .type_role(TypeRole::Body)
         .text_color(rgb(if enabled { p.text } else { p.muted }))
         .when(enabled, |d| {
             d.cursor_pointer().hover(|s| s.bg(rgb(p.hover)))
@@ -174,7 +176,7 @@ pub fn plus_menu(
             div()
                 .px_2()
                 .py_1p5()
-                .text_sm()
+                .type_role(TypeRole::Body)
                 .text_color(rgb(palette(cx).muted))
                 .child("No matches")
                 .into_any_element(),
@@ -216,7 +218,7 @@ pub fn plus_menu(
                 .on_action(cx.listener(|this, _: &ConfirmSelection, window, cx| {
                     this.confirm_plus_highlight(window, cx)
                 }))
-                .w(px(MENU_WIDTH))
+                .w(ui_rem(MENU_WIDTH))
                 .flex()
                 .flex_col()
                 .child(
@@ -253,7 +255,7 @@ fn entry_row(
             row.base
                 // "not found" sits where an agent's chevron would; a shortcut keeps its place.
                 .when(entry.shortcut.is_none(), |d| {
-                    d.children(hint.map(|h| div().flex_none().text_xs().child(h)))
+                    d.children(hint.map(|h| div().flex_none().type_role(TypeRole::Micro).child(h)))
                 })
                 .children(entry.shortcut.map(|s| kbd(s, cx)))
                 .when_some(hint, |d, hint| {
@@ -311,7 +313,7 @@ fn custom_submenu(
         .track_focus(&menu.custom.focus_handle(cx))
         .child(
             div()
-                .w(px(SUBMENU_WIDTH))
+                .w(ui_rem(SUBMENU_WIDTH))
                 .flex()
                 .flex_col()
                 .child(div().pb_1p5().child(Input::new(&menu.custom).small()))

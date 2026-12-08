@@ -16,12 +16,12 @@ use manta_app::import::dialog::{ImportDataModel, TargetMode};
 use manta_app::import::run::DataImportRequest;
 use manta_app::import::tabular::sample_file;
 use manta_app::import::{CsvImportDefaults, ImportFileKind};
-use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec};
+use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec, ui_rem};
 use manta_app::ui::components::{danger_button, ghost_button, kbd, primary_button};
 use manta_app::ui::theme_runtime::{
-    current_ui_prefs, mono_font, palette, save_ui_prefs, with_alpha,
+    current_ui_prefs, mono_font, mono_font_size, palette, save_ui_prefs, with_alpha,
 };
-use manta_app::ui::tokens::Palette;
+use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_core::connection::{EngineKind, EnvTag};
 use manta_core::driver::RowErrorPolicy;
 
@@ -267,7 +267,7 @@ impl ImportDialog {
                     .child(
                         div()
                             .flex_none()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child(size_label(self.model.probe.file_size)),
                     )
@@ -280,7 +280,7 @@ impl ImportDialog {
                             .border_1()
                             .border_color(with_alpha(p.accent, 0.5))
                             .bg(with_alpha(p.accent, 0.12))
-                            .text_size(px(10.))
+                            .type_role(TypeRole::Micro)
                             .text_color(rgb(p.accent))
                             .child(fmt_badge),
                     )
@@ -348,7 +348,7 @@ impl ImportDialog {
                                     .py_1()
                                     .rounded(px(5.))
                                     .font_family(mono_font(cx))
-                                    .text_xs()
+                                    .type_role(TypeRole::Body)
                                     .cursor_pointer()
                                     .when(selected, |d| d.bg(rgb(p.selected)))
                                     .hover(|d| d.bg(rgb(p.hover)))
@@ -411,7 +411,7 @@ impl ImportDialog {
                                                 .py_1()
                                                 .rounded(px(5.))
                                                 .font_family(mono_font(cx))
-                                                .text_xs()
+                                                .type_role(TypeRole::Body)
                                                 .cursor_pointer()
                                                 .when(selected, |d| d.bg(rgb(p.selected)))
                                                 .hover(|d| d.bg(rgb(p.hover)))
@@ -594,7 +594,7 @@ impl ImportDialog {
                 .py_1()
                 .border_b_1()
                 .border_color(rgb(p.grid_line))
-                .text_xs()
+                .type_role(TypeRole::Body)
                 .child(
                     div()
                         .w(px(160.))
@@ -608,7 +608,7 @@ impl ImportDialog {
                         .min_w_0()
                         .truncate()
                         .font_family(mono_font(cx))
-                        .text_size(px(11.))
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child(m.sample.clone()),
                 )
@@ -639,7 +639,7 @@ impl ImportDialog {
                                         .px_2()
                                         .py_1()
                                         .rounded(px(5.))
-                                        .text_xs()
+                                        .type_role(TypeRole::Body)
                                         .text_color(rgb(p.muted))
                                         .cursor_pointer()
                                         .when(cur_target.is_none(), |d| d.bg(rgb(p.selected)))
@@ -666,7 +666,7 @@ impl ImportDialog {
                                         .px_2()
                                         .py_1()
                                         .rounded(px(5.))
-                                        .text_xs()
+                                        .type_role(TypeRole::Body)
                                         .cursor_pointer()
                                         .when(selected, |d| d.bg(rgb(p.selected)))
                                         .hover(|d| d.bg(rgb(p.hover)))
@@ -687,7 +687,7 @@ impl ImportDialog {
                                         .child(
                                             div()
                                                 .flex_none()
-                                                .text_size(px(10.))
+                                                .type_role(TypeRole::Micro)
                                                 .text_color(rgb(p.muted))
                                                 .child(cdesc),
                                         )
@@ -717,7 +717,7 @@ impl ImportDialog {
                             .bg(rgb(p.thead))
                             .border_b_1()
                             .border_color(rgb(p.border))
-                            .text_size(px(11.))
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child(
                                 div()
@@ -771,7 +771,7 @@ impl ImportDialog {
                         .border_1()
                         .border_color(with_alpha(p.warning, 0.45))
                         .bg(with_alpha(p.warning, 0.12))
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .child(
                             Icon::new(IconName::TriangleAlert)
                                 .size_3p5()
@@ -803,7 +803,7 @@ impl ImportDialog {
                     .py_1()
                     .border_b_1()
                     .border_color(rgb(p.grid_line))
-                    .text_xs()
+                    .type_role(TypeRole::Body)
                     .child(
                         div()
                             .w(px(130.))
@@ -812,8 +812,8 @@ impl ImportDialog {
                             .text_color(rgb(p.muted))
                             .child(col.source_name.clone()),
                     )
-                    .child(div().w(px(160.)).child(Input::new(name_in).xsmall()))
-                    .child(div().w(px(150.)).child(Input::new(type_in).xsmall()))
+                    .child(div().w(px(160.)).child(Input::new(name_in).small()))
+                    .child(div().w(px(150.)).child(Input::new(type_in).small()))
                     .child(
                         Checkbox::new(("imp-col-null", idx))
                             .label("Nullable")
@@ -849,7 +849,7 @@ impl ImportDialog {
                     .bg(rgb(p.thead))
                     .border_b_1()
                     .border_color(rgb(p.border))
-                    .text_size(px(11.))
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child(format!(
                         "Inferred columns ({} sampled rows)",
@@ -882,7 +882,7 @@ impl ImportDialog {
                         .border_color(rgb(p.border))
                         .bg(rgb(p.panel))
                         .font_family(mono_font(cx))
-                        .text_size(px(11.))
+                        .text_size(px(mono_font_size(cx)))
                         .child(self.model.ddl_preview()),
                 )
             })
@@ -922,7 +922,7 @@ impl ImportDialog {
                     .bg(rgb(p.thead))
                     .border_b_1()
                     .border_color(rgb(p.border))
-                    .text_size(px(11.))
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child("Data preview (first rows)")
                     .child(if !self.model.sample.malformed_in_sample.is_empty() {
@@ -946,7 +946,7 @@ impl ImportDialog {
                         d.child(
                             div()
                                 .p_2p5()
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child("No columns mapped yet."),
                         )
@@ -967,8 +967,7 @@ impl ImportDialog {
                                         .truncate()
                                         .border_r_1()
                                         .border_color(rgb(p.grid_line))
-                                        .text_size(px(11.))
-                                        .font_weight(FontWeight::MEDIUM)
+                                        .type_role(TypeRole::ColHeader)
                                         .child(name.clone())
                                 })),
                         )
@@ -999,7 +998,7 @@ impl ImportDialog {
                                                 .border_r_1()
                                                 .border_color(rgb(p.grid_line))
                                                 .font_family(mono_font(cx))
-                                                .text_size(px(11.))
+                                                .text_size(px(mono_font_size(cx)))
                                                 .when(is_null, |c| {
                                                     c.text_color(rgb(p.muted)).italic()
                                                 })
@@ -1030,7 +1029,13 @@ impl ImportDialog {
                         cx.notify();
                     })),
             )
-            .child(div().text_xs().text_color(rgb(p.muted)).child("On error:"))
+            .child(
+                div()
+                    .type_role(TypeRole::Body)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(p.muted))
+                    .child("On error:"),
+            )
             .child(
                 div()
                     .flex()
@@ -1093,7 +1098,7 @@ impl ImportDialog {
                 .border_1()
                 .border_color(with_alpha(p.danger, 0.45))
                 .bg(with_alpha(p.danger, 0.11))
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .child(format!(
                     "Production connection: type \"{expected}\" below to confirm importing into this table."
                 ))
@@ -1135,7 +1140,7 @@ impl Render for ImportDialog {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .truncate()
                     .child(self.subtitle.clone()),
@@ -1150,7 +1155,7 @@ impl Render for ImportDialog {
                         .border_1()
                         .border_color(with_alpha(p.danger, 0.55))
                         .bg(with_alpha(p.danger, 0.12))
-                        .text_size(px(10.))
+                        .type_role(TypeRole::Micro)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(p.danger))
                         .child("PROD"),
@@ -1168,17 +1173,17 @@ impl Render for ImportDialog {
             .gap_3()
             .px_4()
             .py_3()
-            .text_size(px(12.))
-            .child(self.render_file_row(p, cx))
-            .child(self.render_target_row(p, cx))
-            .children(self.render_csv_options(p, cx))
+            .type_role(TypeRole::Body)
+            .child(self.render_file_row(&p, cx))
+            .child(self.render_target_row(&p, cx))
+            .children(self.render_csv_options(&p, cx))
             .child(match self.model.target_mode {
-                TargetMode::Existing => self.render_mapping_section(p, cx),
-                TargetMode::New => self.render_new_table_section(p, cx),
+                TargetMode::Existing => self.render_mapping_section(&p, cx),
+                TargetMode::New => self.render_new_table_section(&p, cx),
             })
-            .child(self.render_data_preview(p, cx))
-            .child(self.render_safety_row(p, cx))
-            .children(self.render_prod_guard(p));
+            .child(self.render_data_preview(&p, cx))
+            .child(self.render_safety_row(&p, cx))
+            .children(self.render_prod_guard(&p));
 
         let footer_left = div()
             .flex()
@@ -1189,7 +1194,7 @@ impl Render for ImportDialog {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(if validation.is_some() {
                         p.warning
                     } else {
@@ -1243,9 +1248,10 @@ impl Render for ImportDialog {
 
 fn row_label(p: &Palette, text: &'static str) -> Div {
     div()
-        .w(px(LABEL_W))
+        .w(ui_rem(LABEL_W))
         .flex_none()
-        .text_xs()
-        .text_color(rgb(p.muted))
+        .type_role(TypeRole::Body)
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(p.text))
         .child(text)
 }

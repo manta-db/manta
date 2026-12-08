@@ -11,8 +11,10 @@ use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
+use gpui_kit::base::actions::Cancel;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
@@ -20,19 +22,34 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::mcp::{McpClientPreset, client_snippet};
 use manta_app::settings_state::{
-    SettingsGroup, SettingsRoute, SettingsSection, search_settings, step_back_on_escape,
+    SettingsGroup, SettingsRoute, SettingsSection, ThemeEditorDraftState, escape_settings_route,
+    format_hex_rgb, navigate_settings_route, parse_hex_rgb, search_settings, step_mono_font_size,
 };
 use manta_app::ui::brand::agent_icon;
-use manta_app::ui::chrome::segmented_switch;
+use manta_app::ui::chrome::{TypeStyleExt as _, segmented_switch, ui_rem};
 use manta_app::ui::components::{
-    access_pill, danger_button, engine_badge, env_dot, ghost_button, pill, primary_button,
+    access_pill, danger_button, engine_badge, env_dot, ghost_button, outline_button, pill,
+    primary_button,
 };
 use manta_app::ui::prefs::{
     AiAgentPrefs, AiUsagePrefs, HistoryRetentionDays, PageSize, QueryRowLimit, ThemePref, UiPrefs,
     UsageDisplayMode, UsagePopoverDensity,
 };
-use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::{GridDensity, Palette, TITLE_BAR_HEIGHT};
+use manta_app::ui::shortcuts::CloseOverlay;
+use manta_app::ui::theme_catalog::{
+    CoreColorField, ThemeDefinition, ThemeKind, derive_palette,
+};
+use manta_app::ui::theme_runtime::{
+    active_theme_def, all_themes, apply_preview_theme, clear_preview_theme, current_ui_prefs,
+    delete_custom_theme_and_fallback, hsla_from_rgb, mono_font, mono_font_size, palette,
+    save_custom_theme_and_activate, themes_dir, ui_scale, with_alpha,
+};
+use manta_app::ui::theme_store::{export_theme_json, slugify_theme_id};
+use manta_app::ui::theme_vscode::import_theme_json;
+use manta_app::ui::tokens::{
+    DEFAULT_MONO_FONT_SIZE, GridDensity, MAX_MONO_FONT_SIZE, MIN_MONO_FONT_SIZE, Palette,
+    TITLE_BAR_HEIGHT, TypeRole, UiScale, contrast,
+};
 use manta_app::usage_state::{
     UsageStore, format_snapshot_compact, headline_metric_badge, meter_tone,
     snapshot_reset_caption, visual_fill_fraction,
@@ -54,9 +71,72 @@ const CONTENT_MAX_WIDTH: f32 = 720.;
 #[derive(Debug, Clone)]
 pub struct SettingsPaths {
     pub ui_prefs: Option<PathBuf>,
+    pub themes_dir: Option<PathBuf>,
     pub table_prefs: Option<PathBuf>,
     pub history_db: PathBuf,
     pub data_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThemeGalleryFilter {
+    All,
+    Dark,
+    Light,
+    Custom,
+}
+
+impl ThemeGalleryFilter {
+    const ALL: [Self; 4] = [Self::All, Self::Dark, Self::Light, Self::Custom];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::Custom => "Custom",
+        }
+    }
+
+    fn matches(self, def: &ThemeDefinition) -> bool {
+        match self {
+            Self::All => true,
+            Self::Dark => def.kind == ThemeKind::Dark,
+            Self::Light => def.kind == ThemeKind::Light,
+            Self::Custom => !def.built_in,
+        }
+    }
+}
+
+fn hsla_to_u32(color: Hsla) -> u32 {
+    let rgba = Rgba::from(color);
+    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (r << 16) | (g << 8) | b
+}
+
+struct SwatchControls {
+    field: CoreColorField,
+    picker: Entity<ColorPickerState>,
+    hex_input: Entity<InputState>,
+    _picker_sub: Subscription,
+    _hex_sub: Subscription,
+}
+
+struct ThemeEditorDraft {
+    state: ThemeEditorDraftState,
+    name_input: Entity<InputState>,
+    _name_sub: Subscription,
+    swatches: Vec<SwatchControls>,
+}
+
+impl ThemeEditorDraft {
+    fn swatch(&self, field: CoreColorField) -> &SwatchControls {
+        self.swatches
+            .iter()
+            .find(|s| s.field == field)
+            .expect("all 12 core color fields exist in draft")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +154,13 @@ pub struct McpSectionProps {
 
 pub enum SettingsEvent {
     SetTheme(ThemePref),
+    SetThemeSelection {
+        id: String,
+        kind: ThemeKind,
+    },
+    SetUiScale(UiScale),
+    SetMonoFontSize(f32),
+    ThemeCatalogChanged,
     SetGridDensity(GridDensity),
     SetDefaultPageSize(PageSize),
     SetQueryRowLimit(QueryRowLimit),
@@ -114,8 +201,13 @@ pub struct SettingsPage {
     search_input: Entity<InputState>,
     search_query: String,
     _search_sub: Subscription,
-    theme: ThemePref,
-    grid_density: GridDensity,
+    theme_filter: ThemeGalleryFilter,
+    confirm_delete_theme: Option<String>,
+    theme_import_error: Option<String>,
+    theme_imported_banner: Option<(String, String)>,
+    theme_editor_draft: Option<ThemeEditorDraft>,
+    theme_editor_error: Option<String>,
+    theme_editor_notice: Option<String>,
     default_page_size: PageSize,
     query_row_limit: QueryRowLimit,
     explorer_pin_connections: bool,
@@ -179,13 +271,19 @@ impl SettingsPage {
             InputState::new(window, cx).placeholder("Account label (e.g. Work, Personal)")
         });
 
+        let active_def = active_theme_def(cx);
         let mut page = Self {
             route: initial_route,
             search_input,
             search_query: String::new(),
             _search_sub,
-            theme: prefs.theme,
-            grid_density: prefs.grid_density,
+            theme_filter: ThemeGalleryFilter::All,
+            confirm_delete_theme: None,
+            theme_import_error: None,
+            theme_imported_banner: None,
+            theme_editor_draft: None,
+            theme_editor_error: None,
+            theme_editor_notice: None,
             default_page_size: prefs.default_page_size,
             query_row_limit: prefs.query_row_limit,
             explorer_pin_connections: prefs.explorer_pin_connections,
@@ -215,6 +313,9 @@ impl SettingsPage {
         if let Some(agent) = initial_route.agent_detail {
             page.load_agent_inputs(agent, window, cx);
         }
+        if initial_route.theme_editor {
+            page.open_theme_editor(&active_def, true, window, cx);
+        }
         page
     }
 
@@ -223,17 +324,408 @@ impl SettingsPage {
     }
 
     pub fn navigate(&mut self, route: SettingsRoute, window: &mut Window, cx: &mut Context<Self>) {
-        self.route = route;
-        self.search_query.clear();
+        let exited_editor = {
+            let mut draft_state = self.theme_editor_draft.as_ref().map(|d| d.state.clone());
+            let mut next_route = self.route;
+            let exited = navigate_settings_route(
+                &mut next_route,
+                &mut self.search_query,
+                &mut draft_state,
+                route,
+            );
+            self.route = next_route;
+            exited
+        };
+        if exited_editor {
+            self.theme_editor_draft = None;
+            self.theme_editor_error = None;
+            self.theme_editor_notice = None;
+            clear_preview_theme(window, cx);
+        }
         self.search_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.adding_account_for = None;
         self.confirm_reset_layouts = false;
+        self.confirm_delete_theme = None;
         self.mcp_confirm_regen = false;
         if let Some(agent) = route.agent_detail {
             self.load_agent_inputs(agent, window, cx);
         }
+        if route.theme_editor && self.theme_editor_draft.is_none() {
+            let active = active_theme_def(cx);
+            self.open_theme_editor(&active, true, window, cx);
+            return;
+        }
         cx.notify();
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.theme_editor_draft.take().is_some() || self.route.theme_editor {
+            self.route.theme_editor = false;
+            self.theme_editor_error = None;
+            self.theme_editor_notice = None;
+            clear_preview_theme(window, cx);
+        }
+        cx.emit(SettingsEvent::Closed);
+    }
+
+    pub fn trigger_import_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme_import_error = None;
+        self.confirm_delete_theme = None;
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import Theme (.json / VS Code JSONC)".into()),
+        });
+        let bg = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let path = match rx.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Err(err)) => {
+                    this.update(cx, |this, cx| {
+                        this.theme_import_error =
+                            Some(format!("Could not open theme file picker: {err}"));
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+                _ => None,
+            };
+            let Some(path) = path else {
+                return;
+            };
+            let read_path = path.clone();
+            let raw = bg.spawn(async move { std::fs::read_to_string(&read_path) }).await;
+            let contents = match raw {
+                Ok(text) => text,
+                Err(err) => {
+                    this.update(cx, |this, cx| {
+                        this.theme_import_error = Some(format!(
+                            "Could not read {}: {err}",
+                            path.display()
+                        ));
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+            };
+            let fallback_name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Imported Theme")
+                .to_string();
+
+            this.update_in(cx, |this, window, cx| {
+                let existing_ids: Vec<String> = all_themes(cx)
+                    .into_iter()
+                    .filter(|t| !t.built_in)
+                    .map(|t| t.id)
+                    .collect();
+                match import_theme_json(&contents, &fallback_name, &existing_ids) {
+                    Ok(def) => match save_custom_theme_and_activate(def, window, cx) {
+                        Ok(saved) => {
+                            this.theme_import_error = None;
+                            this.theme_imported_banner =
+                                Some((saved.id.clone(), saved.name.clone()));
+                            this.theme_filter = ThemeGalleryFilter::All;
+                            cx.emit(SettingsEvent::ThemeCatalogChanged);
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            this.theme_import_error = Some(err);
+                            cx.notify();
+                        }
+                    },
+                    Err(err) => {
+                        this.theme_import_error = Some(err);
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_theme_editor(
+        &mut self,
+        source: &ThemeDefinition,
+        as_new: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing_ids: Vec<String> = all_themes(cx)
+            .into_iter()
+            .filter(|t| !t.built_in)
+            .map(|t| t.id)
+            .collect();
+        let state = if as_new {
+            ThemeEditorDraftState::clone_as_new(source, &existing_ids)
+        } else {
+            ThemeEditorDraftState::from_customize(source, &existing_ids)
+        };
+        let preview_def = state.current.clone();
+
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Theme name"));
+        name_input.update(cx, |inp, cx| inp.set_value(state.current.name.clone(), window, cx));
+        let _name_sub = cx.subscribe(&name_input, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change)
+                && let Some(draft) = &mut this.theme_editor_draft
+            {
+                draft.state.set_name(input.read(cx).value().to_string());
+                this.theme_editor_notice = None;
+                this.theme_editor_error = None;
+                cx.notify();
+            }
+        });
+
+        let mut swatches = Vec::with_capacity(CoreColorField::ALL.len());
+        for field in CoreColorField::ALL {
+            let initial_rgb = field.get(&state.current.core);
+            let picker = cx.new(|cx| {
+                let mut st = ColorPickerState::new(window, cx);
+                st.set_value(hsla_from_rgb(initial_rgb), window, cx);
+                st
+            });
+            let hex_input = cx.new(|cx| InputState::new(window, cx).placeholder("#RRGGBB"));
+            hex_input.update(cx, |inp, cx| {
+                inp.set_value(format_hex_rgb(initial_rgb), window, cx);
+            });
+
+            let hex_for_picker = hex_input.clone();
+            let _picker_sub = cx.subscribe_in(
+                &picker,
+                window,
+                move |this, _, ev: &ColorPickerEvent, window, cx| {
+                    let ColorPickerEvent::Change(Some(color)) = ev else {
+                        return;
+                    };
+                    let rgb_val = hsla_to_u32(*color);
+                    let mut preview = None;
+                    if let Some(draft) = &mut this.theme_editor_draft
+                        && field.get(&draft.state.current.core) != rgb_val
+                    {
+                        draft.state.set_core_color(field, rgb_val);
+                        hex_for_picker.update(cx, |inp, cx| {
+                            inp.set_value(format_hex_rgb(rgb_val), window, cx);
+                        });
+                        preview = Some(draft.state.current.clone());
+                    }
+                    if let Some(def) = preview {
+                        this.theme_editor_notice = None;
+                        this.theme_editor_error = None;
+                        apply_preview_theme(def, window, cx);
+                        cx.notify();
+                    }
+                },
+            );
+
+            let picker_for_hex = picker.clone();
+            let _hex_sub = cx.subscribe_in(
+                &hex_input,
+                window,
+                move |this, input, ev: &InputEvent, window, cx| match ev {
+                    InputEvent::Change => {
+                        let raw = input.read(cx).value().to_string();
+                        if let Some(rgb_val) = parse_hex_rgb(&raw, false) {
+                            let mut preview = None;
+                            if let Some(draft) = &mut this.theme_editor_draft
+                                && field.get(&draft.state.current.core) != rgb_val
+                            {
+                                draft.state.set_core_color(field, rgb_val);
+                                picker_for_hex.update(cx, |p, cx| {
+                                    p.set_value(hsla_from_rgb(rgb_val), window, cx);
+                                });
+                                preview = Some(draft.state.current.clone());
+                            }
+                            if let Some(def) = preview {
+                                this.theme_editor_notice = None;
+                                this.theme_editor_error = None;
+                                apply_preview_theme(def, window, cx);
+                                cx.notify();
+                            }
+                        }
+                    }
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        let raw = input.read(cx).value().to_string();
+                        if let Some(rgb_val) = parse_hex_rgb(&raw, true) {
+                            let formatted = format_hex_rgb(rgb_val);
+                            if raw != formatted {
+                                input.update(cx, |inp, cx| inp.set_value(formatted, window, cx));
+                            }
+                            let mut preview = None;
+                            if let Some(draft) = &mut this.theme_editor_draft {
+                                if field.get(&draft.state.current.core) != rgb_val {
+                                    draft.state.set_core_color(field, rgb_val);
+                                    preview = Some(draft.state.current.clone());
+                                }
+                                picker_for_hex.update(cx, |p, cx| {
+                                    p.set_value(hsla_from_rgb(rgb_val), window, cx);
+                                });
+                            }
+                            if let Some(def) = preview {
+                                this.theme_editor_notice = None;
+                                this.theme_editor_error = None;
+                                apply_preview_theme(def, window, cx);
+                                cx.notify();
+                            }
+                        } else if let Some(draft) = &this.theme_editor_draft {
+                            let fallback = format_hex_rgb(field.get(&draft.state.current.core));
+                            input.update(cx, |inp, cx| inp.set_value(fallback, window, cx));
+                        }
+                    }
+                    _ => {}
+                },
+            );
+
+            swatches.push(SwatchControls {
+                field,
+                picker,
+                hex_input,
+                _picker_sub,
+                _hex_sub,
+            });
+        }
+
+        self.theme_editor_draft = Some(ThemeEditorDraft {
+            state,
+            name_input,
+            _name_sub,
+            swatches,
+        });
+        self.route = SettingsRoute::theme_editor();
+        self.search_query.clear();
+        self.search_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.confirm_delete_theme = None;
+        self.theme_imported_banner = None;
+        self.theme_editor_error = None;
+        self.theme_editor_notice = None;
+        apply_preview_theme(preview_def, window, cx);
+        cx.notify();
+    }
+
+    fn revert_theme_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = &mut self.theme_editor_draft else {
+            return;
+        };
+        draft.state.revert();
+        let snap = draft.state.current.clone();
+        draft
+            .name_input
+            .update(cx, |inp, cx| inp.set_value(snap.name.clone(), window, cx));
+        for sw in &draft.swatches {
+            let rgb_val = sw.field.get(&snap.core);
+            sw.picker
+                .update(cx, |p, cx| p.set_value(hsla_from_rgb(rgb_val), window, cx));
+            sw.hex_input.update(cx, |inp, cx| {
+                inp.set_value(format_hex_rgb(rgb_val), window, cx);
+            });
+        }
+        self.theme_editor_error = None;
+        self.theme_editor_notice = None;
+        apply_preview_theme(snap, window, cx);
+        cx.notify();
+    }
+
+    fn save_theme_editor(&mut self, as_copy: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let existing_ids: Vec<String> = all_themes(cx)
+            .into_iter()
+            .filter(|t| !t.built_in)
+            .map(|t| t.id)
+            .collect();
+        let Some(draft) = &mut self.theme_editor_draft else {
+            return;
+        };
+        let typed_name = draft.name_input.read(cx).value().to_string();
+        draft.state.set_name(typed_name);
+        let candidate = draft.state.prepared_for_save(as_copy, &existing_ids);
+
+        match save_custom_theme_and_activate(candidate, window, cx) {
+            Ok(saved) => {
+                draft.state.existing_id = Some(saved.id.clone());
+                draft.state.initial = saved.clone();
+                draft.state.current = saved.clone();
+                draft
+                    .name_input
+                    .update(cx, |inp, cx| inp.set_value(saved.name.clone(), window, cx));
+                self.theme_editor_error = None;
+                self.theme_editor_notice = Some(format!("Saved \"{}\"", saved.name));
+                cx.emit(SettingsEvent::ThemeCatalogChanged);
+                cx.notify();
+            }
+            Err(err) => {
+                self.theme_editor_error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    fn export_theme_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let existing_ids: Vec<String> = all_themes(cx)
+            .into_iter()
+            .filter(|t| !t.built_in)
+            .map(|t| t.id)
+            .collect();
+        let Some(draft) = &mut self.theme_editor_draft else {
+            return;
+        };
+        let typed_name = draft.name_input.read(cx).value().to_string();
+        draft.state.set_name(typed_name);
+        let snapshot = draft.state.prepared_for_save(false, &existing_ids);
+        let json = match export_theme_json(&snapshot) {
+            Ok(json) => json,
+            Err(err) => {
+                self.theme_editor_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+
+        let dir = themes_dir(cx)
+            .filter(|d| d.is_dir())
+            .or_else(dirs::document_dir)
+            .or_else(dirs::home_dir)
+            .unwrap_or_default();
+        let suggested = format!("{}.json", slugify_theme_id(&snapshot.name, &[]));
+        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+        let bg = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let path = match rx.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Err(err)) => {
+                    this.update(cx, |this, cx| {
+                        this.theme_editor_error =
+                            Some(format!("Could not open export dialog: {err}"));
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+                _ => return,
+            };
+            let write_path = path.clone();
+            let res = bg.spawn(async move { std::fs::write(&write_path, json) }).await;
+            this.update(cx, |this, cx| match res {
+                Ok(()) => {
+                    this.theme_editor_error = None;
+                    this.theme_editor_notice =
+                        Some(format!("Exported to {}", path.display()));
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.theme_editor_error =
+                        Some(format!("Failed to export {}: {err}", path.display()));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn sync_detected_agents(
@@ -266,14 +758,54 @@ impl SettingsPage {
         cx.notify();
     }
 
+    fn handle_escape_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.handle_escape(window, cx) {
+            self.close_settings(window, cx);
+        }
+        cx.stop_propagation();
+    }
+
     pub fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(draft) = &self.theme_editor_draft {
+            let mut closed_picker = false;
+            for sw in &draft.swatches {
+                if sw.picker.read(cx).is_open() {
+                    sw.picker.update(cx, |p, cx| p.set_open(false, cx));
+                    closed_picker = true;
+                }
+            }
+            if closed_picker {
+                self.focus.focus(window, cx);
+                cx.notify();
+                return true;
+            }
+        }
         if self.adding_account_for.is_some() {
             self.adding_account_for = None;
             cx.notify();
             return true;
         }
+        if self.confirm_delete_theme.is_some() {
+            self.confirm_delete_theme = None;
+            cx.notify();
+            return true;
+        }
         let had_search = !self.search_query.is_empty();
-        if step_back_on_escape(&mut self.search_query, &mut self.route) {
+        let (consumed, clear_preview) = {
+            let mut draft_state = self.theme_editor_draft.as_ref().map(|d| d.state.clone());
+            escape_settings_route(
+                &mut self.search_query,
+                &mut self.route,
+                &mut draft_state,
+            )
+        };
+        if consumed {
+            if clear_preview {
+                self.theme_editor_draft = None;
+                self.theme_editor_error = None;
+                self.theme_editor_notice = None;
+                clear_preview_theme(window, cx);
+            }
             if had_search {
                 self.search_input
                     .update(cx, |inp, cx| inp.set_value("", window, cx));
@@ -429,14 +961,13 @@ impl SettingsPage {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(18.))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .type_role(TypeRole::PageTitle)
                             .text_color(rgb(p.text))
                             .child(title),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child(subtitle),
                     ),
@@ -479,7 +1010,7 @@ impl SettingsPage {
                     .gap_0p5()
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_role(TypeRole::Body)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(p.text))
                             .child(title.into()),
@@ -487,7 +1018,7 @@ impl SettingsPage {
                     .when_some(description, |d, desc| {
                         d.child(
                             div()
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child(desc),
                         )
@@ -521,8 +1052,7 @@ impl SettingsPage {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .type_role(TypeRole::SectionTitle)
                                     .text_color(rgb(p.text))
                                     .child(title.into()),
                             )
@@ -535,14 +1065,19 @@ impl SettingsPage {
                                         .bg(rgb(p.hover))
                                         .border_1()
                                         .border_color(rgb(p.border))
-                                        .text_size(px(10.5))
+                                        .type_role(TypeRole::Micro)
                                         .text_color(rgb(p.muted))
                                         .child(cnt),
                                 )
                             }),
                     )
                     .when_some(subtitle, |d, sub| {
-                        d.child(div().text_xs().text_color(rgb(p.muted)).child(sub))
+                        d.child(
+                            div()
+                                .type_role(TypeRole::Secondary)
+                                .text_color(rgb(p.muted))
+                                .child(sub),
+                        )
                     }),
             )
             .children(trailing)
@@ -553,17 +1088,17 @@ impl SettingsPage {
     fn render_sidebar(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let back_btn = div()
             .id("settings-back-to-app")
-            .h(px(TOPBAR_HEIGHT))
+            .h(ui_rem(TOPBAR_HEIGHT))
             .px_3p5()
             .flex()
             .items_center()
             .gap_2()
-            .text_size(px(12.5))
+            .type_role(TypeRole::Body)
             .text_color(rgb(p.muted))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.text)))
-            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                cx.emit(SettingsEvent::Closed);
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.close_settings(window, cx);
             }))
             .child(Icon::new(IconName::ArrowLeft).size_3p5())
             .child("Back to app");
@@ -601,7 +1136,7 @@ impl SettingsPage {
                             .py(px(1.))
                             .rounded(px(4.))
                             .bg(rgb(p.hover))
-                            .text_size(px(10.))
+                            .type_role(TypeRole::Micro)
                             .text_color(rgb(p.muted))
                             .child(if cfg!(target_os = "macos") {
                                 "⌘F"
@@ -620,14 +1155,14 @@ impl SettingsPage {
                         self.search_query.trim().is_empty() && self.route.section == section;
                     div()
                         .id(SharedString::from(format!("settings-nav-{section:?}")))
-                        .h(px(32.))
+                        .h(ui_rem(32.))
                         .px_2p5()
                         .rounded(px(7.))
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .text_size(px(12.5))
+                        .text_role(TypeRole::Body)
                         .cursor_pointer()
                         .when(active, |d| {
                             d.bg(rgb(p.selected))
@@ -657,7 +1192,7 @@ impl SettingsPage {
                                     .py(px(1.))
                                     .rounded(px(4.))
                                     .bg(with_alpha(p.muted, 0.14))
-                                    .text_size(px(9.5))
+                                    .text_role(TypeRole::Micro)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(p.muted))
                                     .child(badge),
@@ -674,8 +1209,7 @@ impl SettingsPage {
                         .px_2p5()
                         .pt_2()
                         .pb_1()
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .type_role(TypeRole::GroupLabel)
                         .text_color(rgb(p.muted))
                         .child(group.title()),
                 )
@@ -683,7 +1217,7 @@ impl SettingsPage {
         });
 
         div()
-            .w(px(SIDEBAR_WIDTH))
+            .w(ui_rem(SIDEBAR_WIDTH))
             .flex_none()
             .h_full()
             .bg(rgb(p.sidebar))
@@ -714,7 +1248,7 @@ impl SettingsPage {
                 .flex()
                 .items_center()
                 .gap_2()
-                .text_size(px(12.5))
+                .text_role(TypeRole::Body)
                 .child(div().text_color(rgb(p.muted)).child("Settings"))
                 .child(div().text_color(rgb(p.muted)).child("/"))
                 .child(
@@ -728,7 +1262,7 @@ impl SettingsPage {
                 .flex()
                 .items_center()
                 .gap_2()
-                .text_size(px(12.5))
+                .text_role(TypeRole::Body)
                 .child(div().text_color(rgb(p.muted)).child("Settings"))
                 .child(div().text_color(rgb(p.muted)).child("/"))
                 .child(
@@ -751,12 +1285,53 @@ impl SettingsPage {
                         .font_weight(FontWeight::MEDIUM)
                         .child(agent.display_name()),
                 )
+        } else if self.route.theme_editor {
+            let editor_crumb = if self
+                .theme_editor_draft
+                .as_ref()
+                .is_some_and(|d| d.state.existing_id.is_some())
+            {
+                "Edit Theme"
+            } else {
+                "New Theme"
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_role(TypeRole::Body)
+                .child(div().text_color(rgb(p.muted)).child("Settings"))
+                .child(div().text_color(rgb(p.muted)).child("/"))
+                .child(
+                    div()
+                        .id("settings-crumb-appearance")
+                        .px_1()
+                        .rounded(px(4.))
+                        .text_color(rgb(p.muted))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.text)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.navigate(
+                                SettingsRoute::section(SettingsSection::Appearance),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child("Appearance & General"),
+                )
+                .child(div().text_color(rgb(p.muted)).child("/"))
+                .child(
+                    div()
+                        .text_color(rgb(p.text))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(editor_crumb),
+                )
         } else {
             div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .text_size(px(12.5))
+                .text_role(TypeRole::Body)
                 .child(div().text_color(rgb(p.muted)).child("Settings"))
                 .child(div().text_color(rgb(p.muted)).child("/"))
                 .child(
@@ -768,7 +1343,7 @@ impl SettingsPage {
         };
 
         div()
-            .h(px(TOPBAR_HEIGHT))
+            .h(ui_rem(TOPBAR_HEIGHT))
             .flex_none()
             .px_5()
             .border_b_1()
@@ -790,8 +1365,8 @@ impl SettingsPage {
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.text)))
                     .tooltip(|w, cx| Tooltip::new("Back to app (Esc)").build(w, cx))
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                        cx.emit(SettingsEvent::Closed);
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.close_settings(window, cx);
                     }))
                     .child(Icon::new(IconName::Close).size_4()),
             )
@@ -807,7 +1382,7 @@ impl SettingsPage {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_sm()
+                .type_role(TypeRole::Body)
                 .text_color(rgb(p.muted))
                 .child(format!(
                     "No settings matching \"{}\"",
@@ -819,6 +1394,7 @@ impl SettingsPage {
             let route = SettingsRoute {
                 section: item.section,
                 agent_detail: item.agent_detail,
+                theme_editor: false,
             };
             div()
                 .id(("settings-search-hit", idx))
@@ -848,7 +1424,7 @@ impl SettingsPage {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_size(px(13.))
+                                        .text_role(TypeRole::Body)
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(p.text))
                                         .child(item.title),
@@ -859,14 +1435,14 @@ impl SettingsPage {
                                         .py(px(1.))
                                         .rounded(px(4.))
                                         .bg(rgb(p.hover))
-                                        .text_size(px(10.))
+                                        .type_role(TypeRole::Micro)
                                         .text_color(rgb(p.muted))
                                         .child(item.section.label()),
                                 ),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child(item.description),
                         ),
@@ -934,7 +1510,7 @@ impl SettingsPage {
                     .bg(rgb(p.hover))
                     .border_1()
                     .border_color(rgb(p.border))
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.text))
                     .child(default_label),
                 false,
@@ -1040,7 +1616,7 @@ impl SettingsPage {
                                         .gap_2()
                                         .child(
                                             div()
-                                                .text_size(px(13.))
+                                                .text_role(TypeRole::Body)
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(rgb(if dimmed || !enabled {
                                                     p.muted
@@ -1061,7 +1637,7 @@ impl SettingsPage {
                                 .child(
                                     div()
                                         .font_family(mono.clone())
-                                        .text_size(px(11.))
+                                        .type_role(TypeRole::Micro)
                                         .text_color(rgb(p.muted))
                                         .truncate()
                                         .child(cmd_preview),
@@ -1086,7 +1662,7 @@ impl SettingsPage {
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
-                                    .text_size(px(11.))
+                                    .type_role(TypeRole::Micro)
                                     .text_color(rgb(p.muted))
                                     .child(acct_label)
                                     .when_some(headline_bar, |c, (fill, col)| {
@@ -1152,7 +1728,7 @@ impl SettingsPage {
                     div()
                         .px_4()
                         .py_4()
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child("No built-in CLI agents detected on PATH. Click any provider below to set a custom binary path."),
                 )
@@ -1216,7 +1792,7 @@ impl SettingsPage {
                                     .gap_2()
                                     .child(
                                         div()
-                                            .text_size(px(13.))
+                                            .text_role(TypeRole::Body)
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(if prof.enabled { p.text } else { p.muted }))
                                             .child(prof.name.clone()),
@@ -1233,7 +1809,7 @@ impl SettingsPage {
                             .child(
                                 div()
                                     .font_family(mono.clone())
-                                    .text_size(px(11.))
+                                    .type_role(TypeRole::Micro)
                                     .text_color(rgb(p.muted))
                                     .truncate()
                                     .child(prof.command.clone()),
@@ -1392,8 +1968,7 @@ impl SettingsPage {
                                     .gap_2()
                                     .child(
                                         div()
-                                            .text_base()
-                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .type_role(TypeRole::ModalTitle)
                                             .text_color(rgb(p.text))
                                             .child(agent.display_name()),
                                     )
@@ -1413,7 +1988,7 @@ impl SettingsPage {
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.muted))
                                     .child(env_caption),
                             ),
@@ -1467,7 +2042,7 @@ impl SettingsPage {
                     None,
                     div()
                         .font_family(mono.clone())
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child(path.display().to_string()),
                     true,
@@ -1490,11 +2065,11 @@ impl SettingsPage {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.muted))
                                     .child("Binary Path Override"),
                             )
-                            .child(Input::new(&self.builtin_bin_input).xsmall()),
+                            .child(Input::new(&self.builtin_bin_input).small()),
                     )
                     .child(
                         div()
@@ -1503,11 +2078,11 @@ impl SettingsPage {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.muted))
                                     .child("Extra CLI Arguments"),
                             )
-                            .child(Input::new(&self.builtin_args_input).xsmall()),
+                            .child(Input::new(&self.builtin_args_input).small()),
                     )
                     .child(
                         div()
@@ -1635,7 +2210,7 @@ impl SettingsPage {
                                                 .gap_2()
                                                 .child(
                                                     div()
-                                                        .text_size(px(13.))
+                                                        .text_role(TypeRole::Body)
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(rgb(p.text))
                                                         .child(acct.label.clone()),
@@ -1661,7 +2236,7 @@ impl SettingsPage {
                                             d.child(
                                                 div()
                                                     .font_family(mono.clone())
-                                                    .text_size(px(11.))
+                                                    .type_role(TypeRole::Micro)
                                                     .text_color(rgb(p.muted))
                                                     .truncate()
                                                     .child(meta),
@@ -1747,7 +2322,7 @@ impl SettingsPage {
                         d.child(
                             div()
                                 .pl(px(24.))
-                                .text_size(px(11.))
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child(format_snapshot_compact(s, self.ai_usage.display_mode)),
                         )
@@ -1997,15 +2572,14 @@ impl SettingsPage {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(div().text_xs().text_color(rgb(p.muted)).child(label))
+                .child(div().type_role(TypeRole::Secondary).text_color(rgb(p.muted)).child(label))
                 .child(
                     div()
-                        .text_size(px(18.))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .type_role(TypeRole::PageTitle)
                         .text_color(rgb(p.text))
                         .child(value),
                 )
-                .child(div().text_size(px(11.)).text_color(rgb(p.muted)).child(sub))
+                .child(div().type_role(TypeRole::Micro).text_color(rgb(p.muted)).child(sub))
         };
 
         let kpi_strip = div()
@@ -2053,17 +2627,17 @@ impl SettingsPage {
                             p,
                         ))
                         .when_some(sync_note, |d, note| {
-                            d.child(div().text_size(px(11.)).text_color(rgb(p.muted)).child(note))
+                            d.child(div().type_role(TypeRole::Secondary).text_color(rgb(p.muted)).child(note))
                         })
                         .into_any_element()
                 }
                 Some(s) => div()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child(format_snapshot_compact(s, self.ai_usage.display_mode))
                     .into_any_element(),
                 None => div()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child("Not fetched yet — click Refresh Now.")
                     .into_any_element(),
@@ -2102,8 +2676,7 @@ impl SettingsPage {
                                                 .gap_2()
                                                 .child(
                                                     div()
-                                                        .text_size(px(13.5))
-                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .type_role(TypeRole::SectionTitle)
                                                         .text_color(rgb(p.text))
                                                         .child(agent.display_name()),
                                                 )
@@ -2117,7 +2690,7 @@ impl SettingsPage {
                                         .when_some(reset_cap, |d, r| {
                                             d.child(
                                                 div()
-                                                    .text_size(px(11.))
+                                                    .type_role(TypeRole::Micro)
                                                     .text_color(rgb(p.muted))
                                                     .child(r),
                                             )
@@ -2129,7 +2702,7 @@ impl SettingsPage {
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child("Accounts")
                                 .child(Icon::new(IconName::ChevronRight).size_3p5()),
@@ -2247,10 +2820,10 @@ impl SettingsPage {
                     None,
                     div()
                         .font_family(mono.clone())
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .truncate()
-                        .max_w(px(360.))
+                        .max_w(ui_rem(360.))
                         .child(sock),
                     true,
                     p,
@@ -2282,7 +2855,7 @@ impl SettingsPage {
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child(self.mcp_preset.hint()),
                 )
@@ -2294,7 +2867,7 @@ impl SettingsPage {
                         .border_color(rgb(p.border))
                         .bg(rgb(p.bg))
                         .font_family(mono.clone())
-                        .text_size(px(11.))
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(if snippet.is_some() { p.text } else { p.muted }))
                         .child(snippet.clone().unwrap_or_else(|| {
                             "Enable MCP Server to generate a token and client config.".to_string()
@@ -2332,7 +2905,7 @@ impl SettingsPage {
                                 .gap_1p5()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.warning))
                                         .child("Revoke old token?"),
                                 )
@@ -2376,7 +2949,7 @@ impl SettingsPage {
                 div()
                     .px_4()
                     .py_4()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child("No saved connections yet."),
             )
@@ -2407,7 +2980,7 @@ impl SettingsPage {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(12.5))
+                                    .type_role(TypeRole::Body)
                                     .text_color(rgb(if checked { p.text } else { p.muted }))
                                     .child(conn.name.clone()),
                             )
@@ -2490,10 +3063,22 @@ impl SettingsPage {
             )
     }
 
-    // ─── Section 5: Appearance & General ──────────────────────────────────────
+    // ─── Section 5: Appearance & General + Live Theme Editor ──────────────────
 
     fn render_appearance_section(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let theme_switch = segmented_switch(
+        let prefs = current_ui_prefs(cx);
+        let active_def = active_theme_def(cx);
+        let themes = all_themes(cx);
+        let current_scale = ui_scale(cx);
+        let current_mono = mono_font_size(cx);
+        let mono = mono_font(cx);
+
+        let all_count = themes.len();
+        let dark_count = themes.iter().filter(|t| t.kind == ThemeKind::Dark).count();
+        let light_count = themes.iter().filter(|t| t.kind == ThemeKind::Light).count();
+        let custom_count = themes.iter().filter(|t| !t.built_in).count();
+
+        let mode_switch = segmented_switch(
             p,
             [
                 (ThemePref::System, "settings-theme-system", "System"),
@@ -2506,14 +3091,527 @@ impl SettingsPage {
                     .label(label)
                     .xsmall()
                     .ghost()
-                    .selected(self.theme == pref)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.theme = pref;
+                    .selected(prefs.theme == pref)
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                         cx.emit(SettingsEvent::SetTheme(pref));
+                    }))
+            }),
+        );
+
+        let active_for_new = active_def.clone();
+        let gallery_top_row = div()
+            .px_4()
+            .py_3()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .text_role(TypeRole::Body)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(p.text))
+                            .child("Mode"),
+                    )
+                    .child(mode_switch),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        outline_button("settings-import-theme", "Import Theme…", Some(IconName::Import))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.trigger_import_theme(window, cx);
+                            })),
+                    )
+                    .child(
+                        primary_button("settings-new-theme", "New Theme", Some(IconName::Plus))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.open_theme_editor(&active_for_new, true, window, cx);
+                            })),
+                    ),
+            );
+
+        let filter_switch = segmented_switch(
+            p,
+            ThemeGalleryFilter::ALL.into_iter().map(|filter| {
+                let count = match filter {
+                    ThemeGalleryFilter::All => all_count,
+                    ThemeGalleryFilter::Dark => dark_count,
+                    ThemeGalleryFilter::Light => light_count,
+                    ThemeGalleryFilter::Custom => custom_count,
+                };
+                Button::new(SharedString::from(format!("settings-theme-filter-{filter:?}")))
+                    .label(format!("{} ({count})", filter.label()))
+                    .xsmall()
+                    .ghost()
+                    .selected(self.theme_filter == filter)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.theme_filter = filter;
+                        this.confirm_delete_theme = None;
                         cx.notify();
                     }))
             }),
         );
+
+        let filter_row = div()
+            .px_4()
+            .py_2p5()
+            .border_t_1()
+            .border_color(rgb(p.border))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(filter_switch)
+            .when(prefs.theme == ThemePref::System, |d| {
+                d.child(
+                    div()
+                        .type_role(TypeRole::Micro)
+                        .text_color(rgb(p.muted))
+                        .child("System switches between System Dark and System Light."),
+                )
+            });
+
+        let filtered: Vec<(usize, ThemeDefinition)> = themes
+            .into_iter()
+            .filter(|def| self.theme_filter.matches(def))
+            .enumerate()
+            .collect();
+
+        let gallery_grid = if filtered.is_empty() {
+            div()
+                .p_6()
+                .border_t_1()
+                .border_color(rgb(p.border))
+                .flex()
+                .items_center()
+                .justify_center()
+                .type_role(TypeRole::Secondary)
+                .text_color(rgb(p.muted))
+                .child("No custom themes yet. Click New Theme or Import Theme… to create one.")
+        } else {
+            let rows = filtered.chunks(3).map(|chunk| {
+                let mut row_div = div().flex().items_stretch().gap_3();
+                for (idx, def) in chunk {
+                    let idx = *idx;
+                    let card_p = derive_palette(def);
+                    let is_active = def.id == active_def.id;
+                    let is_sys_dark =
+                        prefs.theme == ThemePref::System && def.id == prefs.dark_theme_id;
+                    let is_sys_light =
+                        prefs.theme == ThemePref::System && def.id == prefs.light_theme_id;
+                    let highlighted = is_active || is_sys_dark || is_sys_light;
+                    let confirming_del =
+                        self.confirm_delete_theme.as_deref() == Some(def.id.as_str());
+
+                    let select_id = def.id.clone();
+                    let select_kind = def.kind;
+                    let edit_def = def.clone();
+                    let del_prompt_id = def.id.clone();
+                    let del_confirm_id = def.id.clone();
+
+                    let preview_strip = div()
+                        .h(ui_rem(42.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(card_p.border))
+                        .bg(rgb(card_p.bg))
+                        .overflow_hidden()
+                        .flex()
+                        .child(
+                            div()
+                                .w(ui_rem(28.))
+                                .h_full()
+                                .bg(rgb(card_p.sidebar))
+                                .border_r_1()
+                                .border_color(rgb(card_p.border))
+                                .p_1p5()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(div().h(px(3.)).w_full().rounded(px(2.)).bg(rgb(card_p.accent)))
+                                .child(
+                                    div()
+                                        .h(px(2.))
+                                        .w(px(12.))
+                                        .rounded(px(1.))
+                                        .bg(with_alpha(card_p.muted, 0.5)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .bg(rgb(card_p.panel))
+                                .px_2()
+                                .py_1p5()
+                                .flex()
+                                .flex_col()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .h(px(3.))
+                                                .w(px(18.))
+                                                .rounded(px(2.))
+                                                .bg(rgb(def.core.sql_keyword)),
+                                        )
+                                        .child(
+                                            div()
+                                                .h(px(3.))
+                                                .w(px(22.))
+                                                .rounded(px(2.))
+                                                .bg(rgb(def.core.sql_string)),
+                                        )
+                                        .child(
+                                            div()
+                                                .h(px(3.))
+                                                .w(px(14.))
+                                                .rounded(px(2.))
+                                                .bg(with_alpha(card_p.text, 0.7)),
+                                        ),
+                                )
+                                .child(
+                                    div().flex().items_center().gap_1().children(
+                                        [
+                                            def.core.sidebar,
+                                            def.core.panel,
+                                            def.core.accent,
+                                            def.core.sql_keyword,
+                                            def.core.sql_string,
+                                        ]
+                                        .into_iter()
+                                        .map(|dot| {
+                                            div()
+                                                .w(px(8.))
+                                                .h(px(8.))
+                                                .rounded_full()
+                                                .bg(rgb(dot))
+                                                .border_1()
+                                                .border_color(rgb(card_p.border))
+                                        }),
+                                    ),
+                                ),
+                        );
+
+                    let kind_chip = div()
+                        .px_1p5()
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(rgb(p.hover))
+                        .type_role(TypeRole::Micro)
+                        .text_color(rgb(p.muted))
+                        .child(match def.kind {
+                            ThemeKind::Dark => "Dark",
+                            ThemeKind::Light => "Light",
+                        });
+
+                    let badges = div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(kind_chip)
+                        .when(!def.built_in, |d| {
+                            d.child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(with_alpha(p.muted, 0.14))
+                                    .type_role(TypeRole::Micro)
+                                    .text_color(rgb(p.muted))
+                                    .child("Custom"),
+                            )
+                        })
+                        .when(is_active, |d| {
+                            d.child(pill(
+                                "Active",
+                                None,
+                                p.accent,
+                                with_alpha(p.accent, 0.16),
+                            ))
+                        })
+                        .when(is_sys_dark, |d| {
+                            d.child(pill(
+                                "System Dark",
+                                None,
+                                p.text,
+                                with_alpha(p.muted, 0.16),
+                            ))
+                        })
+                        .when(is_sys_light, |d| {
+                            d.child(pill(
+                                "System Light",
+                                None,
+                                p.text,
+                                with_alpha(p.muted, 0.16),
+                            ))
+                        });
+
+                    let actions = div()
+                        .pt_1()
+                        .border_t_1()
+                        .border_color(rgb(p.border))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(if confirming_del {
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .child(
+                                    danger_button(
+                                        SharedString::from(format!("theme-del-yes-{idx}")),
+                                        "Delete",
+                                        None,
+                                    )
+                                    .xsmall()
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                        if let Err(err) = delete_custom_theme_and_fallback(
+                                            &del_confirm_id,
+                                            window,
+                                            cx,
+                                        ) {
+                                            this.theme_import_error = Some(err);
+                                        } else {
+                                            this.theme_import_error = None;
+                                            if this
+                                                .theme_imported_banner
+                                                .as_ref()
+                                                .is_some_and(|(id, _)| id == &del_confirm_id)
+                                            {
+                                                this.theme_imported_banner = None;
+                                            }
+                                            cx.emit(SettingsEvent::ThemeCatalogChanged);
+                                        }
+                                        this.confirm_delete_theme = None;
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("theme-del-no-{idx}")))
+                                        .label("Cancel")
+                                        .xsmall()
+                                        .ghost()
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.confirm_delete_theme = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .child(
+                                    Button::new(SharedString::from(format!("theme-customize-{idx}")))
+                                        .label("Customize")
+                                        .xsmall()
+                                        .ghost()
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, window, cx| {
+                                                this.open_theme_editor(&edit_def, false, window, cx);
+                                            },
+                                        )),
+                                )
+                                .when(!def.built_in, |d| {
+                                    d.child(
+                                        Button::new(SharedString::from(format!("theme-delete-{idx}")))
+                                            .icon(IconName::Trash)
+                                            .xsmall()
+                                            .ghost()
+                                            .tooltip("Delete custom theme")
+                                            .on_click(cx.listener(
+                                                move |this, _: &ClickEvent, _, cx| {
+                                                    this.confirm_delete_theme =
+                                                        Some(del_prompt_id.clone());
+                                                    cx.notify();
+                                                },
+                                            )),
+                                    )
+                                })
+                                .into_any_element()
+                        });
+
+                    let card = div()
+                        .id(("settings-theme-card", idx))
+                        .flex_1()
+                        .min_w_0()
+                        .p_2p5()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(if highlighted {
+                            rgb(p.accent)
+                        } else {
+                            rgb(p.border)
+                        })
+                        .bg(if highlighted {
+                            with_alpha(p.accent, 0.06)
+                        } else {
+                            rgb(p.bg)
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(p.hover)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.confirm_delete_theme = None;
+                            this.theme_import_error = None;
+                            cx.emit(SettingsEvent::SetThemeSelection {
+                                id: select_id.clone(),
+                                kind: select_kind,
+                            });
+                            cx.notify();
+                        }))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(preview_strip)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_role(TypeRole::Body)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(p.text))
+                                        .truncate()
+                                        .child(def.name.clone()),
+                                )
+                                .child(badges),
+                        )
+                        .child(actions);
+
+                    row_div = row_div.child(card);
+                }
+                for _ in chunk.len()..3 {
+                    row_div = row_div.child(div().flex_1().min_w_0());
+                }
+                row_div
+            });
+
+            div()
+                .p_4()
+                .border_t_1()
+                .border_color(rgb(p.border))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .children(rows)
+        };
+
+        let gallery_card = Self::card(p)
+            .child(gallery_top_row)
+            .child(filter_row)
+            .child(gallery_grid);
+
+        let scale_switch = segmented_switch(
+            p,
+            UiScale::ALL.into_iter().map(|scale| {
+                Button::new(SharedString::from(format!("settings-ui-scale-{}", scale.percent())))
+                    .label(scale.label())
+                    .xsmall()
+                    .ghost()
+                    .selected(current_scale == scale)
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.emit(SettingsEvent::SetUiScale(scale));
+                    }))
+            }),
+        );
+
+        let mono_is_default = (current_mono - DEFAULT_MONO_FONT_SIZE).abs() < 0.05;
+        let mono_label = if current_mono.fract().abs() < 0.05 {
+            format!("{current_mono:.0}px")
+        } else {
+            format!("{current_mono:.1}px")
+        };
+
+        let mono_stepper = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when(!mono_is_default, |d| {
+                d.child(
+                    ghost_button("settings-mono-reset", "Reset", None).on_click(cx.listener(
+                        |_, _: &ClickEvent, _, cx| {
+                            cx.emit(SettingsEvent::SetMonoFontSize(DEFAULT_MONO_FONT_SIZE));
+                        },
+                    )),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .rounded(px(7.))
+                    .bg(rgb(p.bg))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .child(
+                        Button::new("settings-mono-dec")
+                            .label("−")
+                            .xsmall()
+                            .ghost()
+                            .disabled(current_mono <= MIN_MONO_FONT_SIZE + 0.01)
+                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                cx.emit(SettingsEvent::SetMonoFontSize(step_mono_font_size(
+                                    current_mono,
+                                    -1,
+                                )));
+                            })),
+                    )
+                    .child(
+                        div()
+                            .min_w(ui_rem(46.))
+                            .text_center()
+                            .font_family(mono)
+                            .text_role(TypeRole::Body)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(p.text))
+                            .child(mono_label),
+                    )
+                    .child(
+                        Button::new("settings-mono-inc")
+                            .label("+")
+                            .xsmall()
+                            .ghost()
+                            .disabled(current_mono >= MAX_MONO_FONT_SIZE - 0.01)
+                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                cx.emit(SettingsEvent::SetMonoFontSize(step_mono_font_size(
+                                    current_mono,
+                                    1,
+                                )));
+                            })),
+                    ),
+            );
 
         let density_switch = segmented_switch(
             p,
@@ -2527,14 +3625,118 @@ impl SettingsPage {
                     .label(label)
                     .xsmall()
                     .ghost()
-                    .selected(self.grid_density == density)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.grid_density = density;
+                    .selected(prefs.grid_density == density)
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                         cx.emit(SettingsEvent::SetGridDensity(density));
-                        cx.notify();
                     }))
             }),
         );
+
+        let scale_hint = if cfg!(target_os = "macos") {
+            "Scales interface text, chrome toolbars, and dialog widths (⌘= / ⌘- / ⌘0)."
+        } else {
+            "Scales interface text, chrome toolbars, and dialog widths (Ctrl+= / Ctrl+- / Ctrl+0)."
+        };
+
+        let typography_card = Self::card(p)
+            .child(Self::card_row(
+                "UI Scale",
+                Some(scale_hint.into()),
+                scale_switch,
+                false,
+                p,
+            ))
+            .child(Self::card_row(
+                "Data & Code Font Size",
+                Some("Applies to Data Grid, SQL Editor, Cell Inspector, and Agent Terminal.".into()),
+                mono_stepper,
+                true,
+                p,
+            ))
+            .child(Self::card_row(
+                "Grid Density",
+                Some("Row height in data tables and query result grids.".into()),
+                density_switch,
+                true,
+                p,
+            ));
+
+        let imported_banner = self.theme_imported_banner.as_ref().map(|(id, name)| {
+            let target_id = id.clone();
+            div()
+                .px_3()
+                .py_2()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(with_alpha(p.success, 0.35))
+                .bg(with_alpha(p.success, 0.1))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .type_role(TypeRole::Secondary)
+                        .text_color(rgb(p.success))
+                        .child(format!("Imported \"{name}\" and activated it.")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            outline_button("settings-edit-imported-theme", "Edit in Theme Editor", None)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    if let Some(def) =
+                                        all_themes(cx).into_iter().find(|t| t.id == target_id)
+                                    {
+                                        this.open_theme_editor(&def, false, window, cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("settings-dismiss-imported-banner")
+                                .icon(IconName::Close)
+                                .xsmall()
+                                .ghost()
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.theme_imported_banner = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+        });
+
+        let error_banner = self.theme_import_error.as_ref().map(|err| {
+            div()
+                .px_3()
+                .py_2()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(with_alpha(p.danger, 0.35))
+                .bg(with_alpha(p.danger, 0.1))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .type_role(TypeRole::Secondary)
+                        .text_color(rgb(p.danger))
+                        .child(err.clone()),
+                )
+                .child(
+                    Button::new("settings-dismiss-import-err")
+                        .icon(IconName::Close)
+                        .xsmall()
+                        .ghost()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.theme_import_error = None;
+                            cx.notify();
+                        })),
+                )
+        });
 
         div()
             .flex()
@@ -2542,33 +3744,493 @@ impl SettingsPage {
             .gap_6()
             .child(Self::page_hero(
                 "Appearance & General",
-                "Customize Manta's color theme and grid row density across workspaces.",
+                "Personalize color themes, import VS Code themes, and tune typography scaling.",
                 None,
                 p,
             ))
+            .children(error_banner)
+            .children(imported_banner)
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .child(Self::section_header("Appearance", None, None, None, p))
-                .child(
-                    Self::card(p)
-                        .child(Self::card_row(
-                            "Theme",
-                            Some("Color palette for workspace, editors, and agent terminals.".into()),
-                            theme_switch,
-                            false,
-                            p,
+                    .child(Self::section_header(
+                        "Theme Gallery",
+                        Some(format!("{all_count} themes")),
+                        Some("Click a theme to preview and activate it across chrome, SQL editor, and terminals."),
+                        None,
+                        p,
+                    ))
+                    .child(gallery_card),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(Self::section_header(
+                        "Typography & Scaling",
+                        None,
+                        None,
+                        None,
+                        p,
+                    ))
+                    .child(typography_card),
+            )
+    }
+
+    fn render_theme_editor(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let Some(draft) = &self.theme_editor_draft else {
+            return self.render_appearance_section(p, cx);
+        };
+        let mono = mono_font(cx);
+        let preview_p = derive_palette(&draft.state.current);
+        let is_dirty = draft.state.is_dirty();
+        let is_existing_custom = draft.state.existing_id.is_some();
+
+        let header = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        ghost_button("theme-editor-back", "Appearance", Some(IconName::ArrowLeft))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.navigate(
+                                    SettingsRoute::section(SettingsSection::Appearance),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        div()
+                            .type_role(TypeRole::ModalTitle)
+                            .text_color(rgb(p.text))
+                            .child(if is_existing_custom {
+                                "Edit Theme"
+                            } else {
+                                "New Theme"
+                            }),
+                    )
+                    .when(is_dirty, |d| {
+                        d.child(pill(
+                            "Unsaved",
+                            None,
+                            p.warning,
+                            with_alpha(p.warning, 0.14),
                         ))
-                        .child(Self::card_row(
-                            "Grid Density",
-                            Some("Row height in data tables and query result grids.".into()),
-                            density_switch,
-                            true,
-                            p,
-                        )),
-                ),
-        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        ghost_button("theme-editor-revert", "Revert", Some(IconName::RotateCcw))
+                            .disabled(!is_dirty)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.revert_theme_editor(window, cx);
+                            })),
+                    )
+                    .child(
+                        outline_button("theme-editor-export", "Export JSON", Some(IconName::Download))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.export_theme_editor(window, cx);
+                            })),
+                    )
+                    .child(
+                        outline_button("theme-editor-save-copy", "Save as Copy", Some(IconName::Copy))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.save_theme_editor(true, window, cx);
+                            })),
+                    )
+                    .child(
+                        primary_button("theme-editor-save", "Save", Some(IconName::Check))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.save_theme_editor(false, window, cx);
+                            })),
+                    ),
+            );
+
+        let kind_switch = segmented_switch(
+            p,
+            [
+                (ThemeKind::Dark, "theme-editor-kind-dark", "Dark"),
+                (ThemeKind::Light, "theme-editor-kind-light", "Light"),
+            ]
+            .into_iter()
+            .map(|(kind, id, label)| {
+                Button::new(id)
+                    .label(label)
+                    .xsmall()
+                    .ghost()
+                    .selected(draft.state.current.kind == kind)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        let preview = if let Some(draft) = &mut this.theme_editor_draft {
+                            draft.state.set_kind(kind);
+                            Some(draft.state.current.clone())
+                        } else {
+                            None
+                        };
+                        if let Some(def) = preview {
+                            this.theme_editor_notice = None;
+                            this.theme_editor_error = None;
+                            apply_preview_theme(def, window, cx);
+                            cx.notify();
+                        }
+                    }))
+            }),
+        );
+
+        let identity_card = Self::card(p)
+            .child(Self::card_row(
+                "Theme Name",
+                Some("Displayed in the Theme Gallery and saved as a JSON filename slug.".into()),
+                div()
+                    .w(ui_rem(240.))
+                    .child(Input::new(&draft.name_input).small()),
+                false,
+                p,
+            ))
+            .child(Self::card_row(
+                "Base Mode",
+                Some("Determines dark/light derivation defaults and System slot pairing.".into()),
+                kind_switch,
+                true,
+                p,
+            ));
+
+        let aa_badge = |label: &'static str, fg: u32, bg: u32| {
+            let ratio = contrast(fg, bg);
+            let pass = ratio >= 4.5;
+            let color = if pass { p.success } else { p.warning };
+            let text = if pass {
+                format!("{label} {ratio:.1}:1 AA")
+            } else {
+                format!("{label} {ratio:.1}:1 Low")
+            };
+            pill(text, None, color, with_alpha(color, 0.14))
+        };
+
+        let comment_color = draft
+            .state
+            .current
+            .overrides
+            .sql_comment
+            .unwrap_or(preview_p.muted);
+
+        let preview_card = Self::card(p)
+            .child(
+                div()
+                    .px_4()
+                    .py_2p5()
+                    .border_b_1()
+                    .border_color(rgb(p.border))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_role(TypeRole::Body)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(p.text))
+                            .child("Live Preview"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .child(aa_badge("Text/Panel", preview_p.text, preview_p.panel))
+                            .child(aa_badge("Muted/Selected", preview_p.muted, preview_p.selected))
+                            .child(aa_badge(
+                                "Accent/OnAccent",
+                                preview_p.on_accent,
+                                preview_p.accent_fill,
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .p_3()
+                    .bg(rgb(preview_p.bg))
+                    .flex()
+                    .items_stretch()
+                    .gap_3()
+                    .child(
+                        div()
+                            .w(ui_rem(140.))
+                            .flex_none()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(preview_p.border))
+                            .bg(rgb(preview_p.sidebar))
+                            .p_2()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .type_role(TypeRole::GroupLabel)
+                                    .text_color(rgb(preview_p.muted))
+                                    .child("TABLES"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.))
+                                    .bg(rgb(preview_p.selected))
+                                    .text_role(TypeRole::Secondary)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(preview_p.text))
+                                    .child("invoices"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .type_role(TypeRole::Secondary)
+                                    .text_color(rgb(preview_p.muted))
+                                    .child("customers"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(preview_p.border))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .px_2p5()
+                                            .py_1()
+                                            .bg(rgb(preview_p.thead))
+                                            .border_b_1()
+                                            .border_color(rgb(preview_p.grid_line))
+                                            .flex()
+                                            .items_center()
+                                            .gap_4()
+                                            .type_role(TypeRole::ColHeader)
+                                            .text_color(rgb(preview_p.text))
+                                            .child("id")
+                                            .child("status")
+                                            .child("total"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2p5()
+                                            .py_1()
+                                            .bg(rgb(preview_p.panel))
+                                            .flex()
+                                            .items_center()
+                                            .gap_4()
+                                            .font_family(mono.clone())
+                                            .type_role(TypeRole::Secondary)
+                                            .child(div().text_color(rgb(preview_p.text)).child("42"))
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .rounded(px(4.))
+                                                    .bg(with_alpha(
+                                                        preview_p.staged,
+                                                        preview_p.staged_bg_alpha,
+                                                    ))
+                                                    .border_1()
+                                                    .border_color(with_alpha(
+                                                        preview_p.staged,
+                                                        preview_p.staged_border_alpha,
+                                                    ))
+                                                    .text_color(rgb(preview_p.staged_text))
+                                                    .child("paid"),
+                                            )
+                                            .child(
+                                                div().text_color(rgb(preview_p.muted)).child("$128.00"),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(preview_p.border))
+                                    .bg(rgb(preview_p.panel))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(mono.clone())
+                                            .type_role(TypeRole::Secondary)
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(draft.state.current.core.sql_keyword))
+                                                    .child("SELECT"),
+                                            )
+                                            .child(div().text_color(rgb(preview_p.text)).child("id,"))
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(draft.state.current.core.sql_string))
+                                                    .child("'paid'"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(draft.state.current.core.sql_keyword))
+                                                    .child("FROM"),
+                                            )
+                                            .child(div().text_color(rgb(preview_p.text)).child("invoices"))
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(comment_color))
+                                                    .child("-- active"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(px(6.))
+                                            .bg(rgb(preview_p.accent_fill))
+                                            .text_role(TypeRole::Micro)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(preview_p.on_accent))
+                                            .child("Apply"),
+                                    ),
+                            ),
+                    ),
+            );
+
+        let swatch_groups: [(&'static str, &[CoreColorField]); 3] = [
+            (
+                "Surfaces",
+                &[
+                    CoreColorField::Bg,
+                    CoreColorField::Sidebar,
+                    CoreColorField::Panel,
+                    CoreColorField::Border,
+                ],
+            ),
+            (
+                "Text & Accent",
+                &[
+                    CoreColorField::Text,
+                    CoreColorField::Muted,
+                    CoreColorField::Accent,
+                ],
+            ),
+            (
+                "Semantics & SQL Syntax",
+                &[
+                    CoreColorField::Success,
+                    CoreColorField::Warning,
+                    CoreColorField::Danger,
+                    CoreColorField::SqlKeyword,
+                    CoreColorField::SqlString,
+                ],
+            ),
+        ];
+
+        let group_sections = swatch_groups.into_iter().map(|(group_title, fields)| {
+            let rows = fields.iter().enumerate().map(|(idx, field)| {
+                let sw = draft.swatch(*field);
+                let rgb_val = field.get(&draft.state.current.core);
+                div()
+                    .px_4()
+                    .py_2p5()
+                    .when(idx > 0, |d| d.border_t_1().border_color(rgb(p.border)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .w(ui_rem(14.))
+                                    .h(ui_rem(14.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(rgb_val))
+                                    .border_1()
+                                    .border_color(rgb(p.border)),
+                            )
+                            .child(
+                                div()
+                                    .text_role(TypeRole::Body)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(p.text))
+                                    .child(field.label()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(ui_rem(96.))
+                                    .font_family(mono.clone())
+                                    .child(Input::new(&sw.hex_input).small()),
+                            )
+                            .child(
+                                ColorPicker::new(&sw.picker)
+                                    .small()
+                                    .accessibility_label(field.label()),
+                            ),
+                    )
+            });
+
+            div()
+                .flex()
+                .flex_col()
+                .child(Self::section_header(group_title, None, None, None, p))
+                .child(Self::card(p).children(rows))
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(header)
+            .when_some(self.theme_editor_error.clone(), |d, err| {
+                d.child(warning_banner(p.danger, err))
+            })
+            .when_some(self.theme_editor_notice.clone(), |d, msg| {
+                d.child(warning_banner(p.success, msg))
+            })
+            .child(identity_card)
+            .child(preview_card)
+            .children(group_sections)
     }
 
     // ─── Section 6: Data Grid & Explorer ──────────────────────────────────────
@@ -2765,7 +4427,7 @@ impl SettingsPage {
                 .when(self.layouts_reset_done, |d| {
                     d.child(
                         div()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.success))
                             .child("Reset complete"),
                     )
@@ -2790,6 +4452,11 @@ impl SettingsPage {
             .ui_prefs
             .as_ref()
             .map_or_else(|| "Not persisted".to_string(), |p| p.display().to_string());
+        let themes_dir_str = self
+            .paths
+            .themes_dir
+            .as_ref()
+            .map_or_else(|| "Not persisted".to_string(), |p| p.display().to_string());
         let table_prefs_str = self
             .paths
             .table_prefs
@@ -2801,6 +4468,7 @@ impl SettingsPage {
 
         let path_rows = [
             ("UI Preferences", ui_prefs_str),
+            ("Custom Themes", themes_dir_str),
             ("Table Preferences", table_prefs_str),
             ("Query History DB", history_db_str),
             ("Agent Session Bundles", sessions_str),
@@ -2856,7 +4524,7 @@ impl SettingsPage {
                                         .gap_0p5()
                                         .child(
                                             div()
-                                                .text_size(px(12.5))
+                                                .text_role(TypeRole::Body)
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(rgb(p.text))
                                                 .child(label),
@@ -2864,7 +4532,7 @@ impl SettingsPage {
                                         .child(
                                             div()
                                                 .font_family(mono.clone())
-                                                .text_size(px(11.))
+                                                .type_role(TypeRole::Micro)
                                                 .text_color(rgb(p.muted))
                                                 .truncate()
                                                 .child(path),
@@ -2902,7 +4570,7 @@ fn warning_banner(color: u32, text: String) -> Div {
         .border_1()
         .border_color(with_alpha(color, 0.35))
         .bg(with_alpha(color, 0.1))
-        .text_xs()
+        .type_role(TypeRole::Secondary)
         .text_color(rgb(color))
         .child(text)
 }
@@ -2912,20 +4580,26 @@ impl Render for SettingsPage {
         let p = palette(cx);
 
         let body_content = if !self.search_query.trim().is_empty() {
-            self.render_search_results(p, cx)
+            self.render_search_results(&p, cx)
         } else {
             match self.route.section {
                 SettingsSection::Agents => match self.route.agent_detail {
-                    Some(agent) => self.render_agent_detail(agent, p, cx),
-                    None => self.render_agents_master(p, cx),
+                    Some(agent) => self.render_agent_detail(agent, &p, cx),
+                    None => self.render_agents_master(&p, cx),
                 },
-                SettingsSection::Accounts => self.render_accounts_section(p, cx),
-                SettingsSection::Usage => self.render_usage_section(p, cx),
-                SettingsSection::McpServer => self.render_mcp_section(p, cx),
-                SettingsSection::Appearance => self.render_appearance_section(p, cx),
-                SettingsSection::DataGrid => self.render_grid_section(p, cx),
-                SettingsSection::QueryHistory => self.render_history_section(p, cx),
-                SettingsSection::Storage => self.render_storage_section(p, cx),
+                SettingsSection::Accounts => self.render_accounts_section(&p, cx),
+                SettingsSection::Usage => self.render_usage_section(&p, cx),
+                SettingsSection::McpServer => self.render_mcp_section(&p, cx),
+                SettingsSection::Appearance => {
+                    if self.route.theme_editor && self.theme_editor_draft.is_some() {
+                        self.render_theme_editor(&p, cx)
+                    } else {
+                        self.render_appearance_section(&p, cx)
+                    }
+                }
+                SettingsSection::DataGrid => self.render_grid_section(&p, cx),
+                SettingsSection::QueryHistory => self.render_history_section(&p, cx),
+                SettingsSection::Storage => self.render_storage_section(&p, cx),
             }
         };
 
@@ -2933,6 +4607,15 @@ impl Render for SettingsPage {
             .id("settings-full-page")
             .track_focus(&self.focus)
             .focus_trap("settings-page-trap", &self.focus)
+            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+                this.handle_escape_action(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                this.handle_escape_action(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Cancel, window, cx| {
+                this.handle_escape_action(window, cx);
+            }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let is_find = ev.keystroke.key == "f"
                     && (ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform);
@@ -2942,14 +4625,14 @@ impl Render for SettingsPage {
                 }
             }))
             .absolute()
-            .top(px(TITLE_BAR_HEIGHT))
+            .top(ui_rem(TITLE_BAR_HEIGHT))
             .left_0()
             .right_0()
             .bottom_0()
             .bg(rgb(p.bg))
             .flex()
             .overflow_hidden()
-            .child(self.render_sidebar(p, cx))
+            .child(self.render_sidebar(&p, cx))
             .child(
                 div()
                     .flex_1()
@@ -2957,7 +4640,7 @@ impl Render for SettingsPage {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(self.render_topbar(p, cx))
+                    .child(self.render_topbar(&p, cx))
                     .child(
                         div()
                             .id("settings-page-scroll")
@@ -2969,12 +4652,88 @@ impl Render for SettingsPage {
                             .child(
                                 div()
                                     .w_full()
-                                    .max_w(px(CONTENT_MAX_WIDTH))
+                                    .max_w(ui_rem(CONTENT_MAX_WIDTH))
                                     .mx_auto()
                                     .pb_8()
                                     .child(body_content),
                             ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use manta_app::settings_state::{
+        SettingsRoute, SettingsSection, ThemeEditorDraftState, escape_settings_route,
+        navigate_settings_route,
+    };
+    use manta_app::ui::theme_catalog::{CoreColorField, apply_core_edit, find_built_in};
+
+    #[test]
+    fn draft_from_built_in_starts_in_memory_without_existing_id() {
+        let dracula = find_built_in("dracula").expect("dracula built-in preset exists");
+        let draft = ThemeEditorDraftState::from_customize(&dracula, &[]);
+
+        assert_eq!(draft.existing_id, None);
+        assert_eq!(draft.current.name, "Dracula Copy");
+        assert!(!draft.current.built_in);
+        assert_eq!(draft.initial, draft.current);
+    }
+
+    #[test]
+    fn draft_revert_restores_initial_snapshot() {
+        let manta_dark = find_built_in("manta-dark").expect("manta-dark built-in preset exists");
+        let mut draft = ThemeEditorDraftState::from_customize(&manta_dark, &[]);
+        let initial_core = draft.initial.core;
+        let initial_overrides = draft.initial.overrides.clone();
+
+        apply_core_edit(&mut draft.current, CoreColorField::Bg, 0x101112);
+        apply_core_edit(&mut draft.current, CoreColorField::Accent, 0x3366ff);
+        assert_ne!(draft.current.core, initial_core);
+        assert_ne!(draft.current.overrides, initial_overrides);
+
+        draft.revert();
+        assert_eq!(draft.current.core, initial_core);
+        assert_eq!(draft.current.overrides, initial_overrides);
+    }
+
+    #[test]
+    fn leaving_theme_editor_route_clears_draft() {
+        let dracula = find_built_in("dracula").expect("dracula built-in preset exists");
+
+        // Leaving via section switch clears draft and signals clear_preview_theme.
+        let mut route = SettingsRoute::theme_editor();
+        let mut query = "bg".to_string();
+        let mut draft = Some(ThemeEditorDraftState::from_customize(&dracula, &[]));
+        let clear_preview = navigate_settings_route(
+            &mut route,
+            &mut query,
+            &mut draft,
+            SettingsRoute::section(SettingsSection::DataGrid),
+        );
+        assert!(clear_preview);
+        assert!(!route.theme_editor);
+        assert_eq!(route.section, SettingsSection::DataGrid);
+        assert!(draft.is_none());
+
+        // Leaving via Esc (after clearing active search query first) resets route.theme_editor = false
+        // and signals clear_preview_theme.
+        let mut route = SettingsRoute::theme_editor();
+        let mut query = "accent".to_string();
+        let mut draft = Some(ThemeEditorDraftState::from_customize(&dracula, &[]));
+
+        let (consumed, clear_preview) = escape_settings_route(&mut query, &mut route, &mut draft);
+        assert!(consumed);
+        assert!(!clear_preview);
+        assert!(route.theme_editor);
+        assert!(draft.is_some());
+
+        let (consumed, clear_preview) = escape_settings_route(&mut query, &mut route, &mut draft);
+        assert!(consumed);
+        assert!(clear_preview);
+        assert!(!route.theme_editor);
+        assert_eq!(route.section, SettingsSection::Appearance);
+        assert!(draft.is_none());
     }
 }

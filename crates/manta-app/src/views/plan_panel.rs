@@ -21,13 +21,15 @@ use manta_app::explain::layout::{
     step_zoom, wheel_zoom_steps,
 };
 use manta_app::explain::{Plan, Severity};
-use manta_app::ui::chrome::{empty_state, segmented_switch, sub_strip_frame};
+use manta_app::ui::chrome::{TypeStyleExt, empty_state, segmented_switch, sub_strip_frame, ui_rem};
 use manta_app::ui::components::{composite, icon_button};
 use manta_app::ui::shortcuts::CloseOverlay;
-use manta_app::ui::theme_runtime::{mono_font, palette};
-use manta_app::ui::tokens::Palette;
+use manta_app::ui::theme_runtime::{
+    current_ui_prefs, mono_font, mono_font_size, palette, ui_scale_factor,
+};
+use manta_app::ui::tokens::{Palette, TypeRole};
 
-use crate::views::data_grid::{self, WheelGlide, column_widths};
+use crate::views::data_grid::{self, WheelGlide, column_widths_with_metrics};
 
 /// The plan was copied to the clipboard; the Query tab says so in its status line.
 pub struct PlanCopied;
@@ -272,7 +274,7 @@ impl PlanPanel {
             .bg(rgb(p.tabbar))
             .border_1()
             .border_color(rgb(p.border))
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .child(
                 icon_button("plan-zoom-out", IconName::ZoomOut, "Zoom out")
                     .xsmall()
@@ -343,7 +345,7 @@ impl PlanPanel {
             };
             items.push(segment("plan-tab-compare", label, PlanTab::Compare));
         }
-        segmented_switch(p, items)
+        segmented_switch(&p, items)
     }
 
     fn render_bar(&self, cx: &mut Context<Self>) -> Div {
@@ -354,9 +356,9 @@ impl PlanPanel {
         } else {
             "Copy the plan"
         };
-        sub_strip_frame(p)
+        sub_strip_frame(&p)
             .overflow_hidden()
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .child(self.render_tabs(cx))
             .child(
                 Button::new("plan-pin-current")
@@ -453,7 +455,7 @@ impl PlanPanel {
         .size_full();
         let cards = layout.boxes.iter().enumerate().map(|(i, b)| {
             let lines = card_lines(b.node);
-            let color = severity_color(p, b.node.severity);
+            let color = severity_color(&p, b.node.severity);
             let mono_line = |text: String| {
                 div()
                     .truncate()
@@ -654,13 +656,13 @@ impl PlanPanel {
         let node = rows.get(index)?.node;
         let p = palette(cx);
         let mono = mono_font(cx);
-        let color = severity_color(p, node.severity);
+        let mono_px = mono_font_size(cx);
+        let color = severity_color(&p, node.severity);
         let heading = |text: &'static str| {
             div()
                 .pt_3()
                 .pb_1()
-                .text_size(px(10.))
-                .font_weight(FontWeight::SEMIBOLD)
+                .type_role(TypeRole::GroupLabel)
                 .text_color(rgb(p.muted))
                 .child(text)
         };
@@ -681,7 +683,7 @@ impl PlanPanel {
                 .rounded(px(5.))
                 .bg(rgb(p.bg))
                 .font_family(mono.clone())
-                .text_size(px(11.))
+                .text_size(px(mono_px))
                 .child(text.clone())
         };
         let mut time = Vec::new();
@@ -727,7 +729,7 @@ impl PlanPanel {
             div()
                 .id("plan-detail")
                 .flex_none()
-                .w(px(DETAIL_W))
+                .w(ui_rem(DETAIL_W))
                 .h_full()
                 .overflow_y_scroll()
                 .px_3()
@@ -735,7 +737,7 @@ impl PlanPanel {
                 .bg(rgb(p.sidebar2))
                 .border_l_1()
                 .border_color(rgb(p.border))
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .child(
                     div()
                         .flex()
@@ -746,8 +748,7 @@ impl PlanPanel {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .type_role(TypeRole::SectionTitle)
                                 .child(node.op.clone()),
                         )
                         .child(
@@ -798,12 +799,12 @@ impl PlanPanel {
             .size_full()
             .overflow_scroll()
             .py_1()
-            .text_size(px(12.))
+            .type_role(TypeRole::Body)
             .children(rows.into_iter().enumerate().map(|(i, row)| {
                 let node = row.node;
                 let lines = card_lines(node);
                 let notable = matches!(node.severity, Severity::Medium | Severity::High);
-                let color = severity_color(p, node.severity);
+                let color = severity_color(&p, node.severity);
                 let selected = self.selected == Some(i);
                 let node_id = i;
                 let summary = [lines.numbers, lines.time]
@@ -853,7 +854,7 @@ impl PlanPanel {
                                         .flex_none()
                                         .px_1()
                                         .rounded(px(4.))
-                                        .text_xs()
+                                        .type_role(TypeRole::Micro)
                                         .text_color(rgb(p.danger))
                                         .bg(rgb(composite(p.danger, 0.18, p.panel)))
                                         .child(badge),
@@ -863,7 +864,7 @@ impl PlanPanel {
                             .child(
                                 div()
                                     .flex_none()
-                                    .text_xs()
+                                    .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.muted))
                                     .child(summary),
                             ),
@@ -873,7 +874,7 @@ impl PlanPanel {
                             .pl(px(20.))
                             .truncate()
                             .font_family(mono.clone())
-                            .text_size(px(11.))
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child(line.clone())
                     }))
@@ -886,32 +887,44 @@ impl PlanPanel {
     fn render_raw(&self, cx: &mut Context<Self>) -> AnyElement {
         if let Some(table) = &self.plan.table {
             let p = palette(cx);
-            let widths = column_widths(table);
-            let header = data_grid::header_row(
-                p,
+            let m = current_ui_prefs(cx)
+                .grid_density
+                .metrics(mono_font_size(cx), ui_scale_factor(cx));
+            let widths = column_widths_with_metrics(table, m);
+            let header = data_grid::header_row_with_metrics(
+                &p,
+                m,
                 table.columns.iter().enumerate().map(|(c, column)| {
-                    data_grid::header_cell(p, c, widths[c], column, false, None)
+                    data_grid::header_cell_with_metrics(&p, m, c, widths[c], column, false, None)
                 }),
             );
             let rows = uniform_list(
                 "plan-raw-rows",
                 table.rows.len(),
                 cx.processor(
-                    |this, range: Range<usize>, window, _cx| match &this.plan.table {
-                        Some(table) => data_grid::read_only_rows(
-                            p,
-                            table,
-                            &column_widths(table),
-                            range,
-                            &this.raw_h,
-                            window,
-                        ),
+                    move |this, range: Range<usize>, window, cx| match &this.plan.table {
+                        Some(table) => {
+                            let m = current_ui_prefs(cx)
+                                .grid_density
+                                .metrics(mono_font_size(cx), ui_scale_factor(cx));
+                            let widths = column_widths_with_metrics(table, m);
+                            data_grid::read_only_rows_with_metrics(
+                                &p,
+                                m,
+                                table,
+                                &widths,
+                                range,
+                                &this.raw_h,
+                                window,
+                            )
+                        }
                         None => Vec::new(),
                     },
                 ),
             );
-            return data_grid::frame(
+            return data_grid::frame_with_metrics(
                 cx,
+                m,
                 header,
                 rows,
                 &widths,
@@ -930,7 +943,7 @@ impl PlanPanel {
             .px_3()
             .py_2()
             .font_family(mono_font(cx))
-            .text_size(px(12.))
+            .text_size(px(mono_font_size(cx)))
             .children(
                 self.plan
                     .raw
@@ -943,17 +956,17 @@ impl PlanPanel {
         let p = palette(cx);
         let mono = mono_font(cx);
         let (Some(base), Some(cur)) = (&self.history.baseline, &self.history.current) else {
-            return empty_state(p, "Run Explain twice to compare plans").into_any_element();
+            return empty_state(&p, "Run Explain twice to compare plans").into_any_element();
         };
         if self.history.waiting_for_next_run() {
             return empty_state(
-                p,
+                &p,
                 "Baseline pinned — edit your query and run Explain again to compare",
             )
             .into_any_element();
         }
         let Some(cmp) = &self.comparison else {
-            return empty_state(p, "Run Explain twice to compare plans").into_any_element();
+            return empty_state(&p, "Run Explain twice to compare plans").into_any_element();
         };
 
         let verdict_color = |v: DeltaVerdict| match v {
@@ -972,7 +985,7 @@ impl PlanPanel {
             .bg(rgb(p.sidebar2))
             .border_b_1()
             .border_color(rgb(p.border))
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .child(
                 div()
                     .flex()
@@ -1101,7 +1114,7 @@ impl PlanPanel {
                                             .flex_none()
                                             .px_1()
                                             .rounded(px(4.))
-                                            .text_size(px(10.))
+                                            .type_role(TypeRole::Micro)
                                             .font_family(mono.clone())
                                             .text_color(rgb(color))
                                             .bg(rgb(composite(color, 0.16, p.panel)))
@@ -1112,7 +1125,7 @@ impl PlanPanel {
                                 .child(
                                     div()
                                         .flex_none()
-                                        .text_xs()
+                                        .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.muted))
                                         .child(summary),
                                 ),
@@ -1122,7 +1135,7 @@ impl PlanPanel {
                                 .pl(px(18.))
                                 .truncate()
                                 .font_family(mono.clone())
-                                .text_size(px(11.))
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child(line.clone())
                         }))
@@ -1141,7 +1154,7 @@ impl PlanPanel {
             .bg(rgb(p.tabbar))
             .border_b_1()
             .border_color(rgb(p.border))
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1190,7 +1203,7 @@ impl PlanPanel {
             .bg(rgb(p.tabbar))
             .border_b_1()
             .border_color(rgb(p.border))
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1215,7 +1228,7 @@ impl PlanPanel {
                     .overflow_scroll()
                     .track_scroll(&self.compare_left_scroll)
                     .py_1()
-                    .text_size(px(12.))
+                    .type_role(TypeRole::Body)
                     .children(render_rows("plan-cmp-base", &cmp.baseline_rows)),
             );
 
@@ -1234,7 +1247,7 @@ impl PlanPanel {
                     .overflow_scroll()
                     .track_scroll(&self.compare_right_scroll)
                     .py_1()
-                    .text_size(px(12.))
+                    .type_role(TypeRole::Body)
                     .children(render_rows("plan-cmp-cur", &cmp.current_rows)),
             );
 

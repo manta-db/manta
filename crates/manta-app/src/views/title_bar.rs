@@ -12,9 +12,10 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::ui::assets::APP_LOGO_ASSET;
+use manta_app::ui::chrome::{TypeStyleExt, ui_rem};
 use manta_app::ui::components::{env_dot, icon_button, kbd};
 use manta_app::ui::theme_runtime::palette;
-use manta_app::ui::tokens::{TITLE_BAR_HEIGHT, contrast};
+use manta_app::ui::tokens::{TITLE_BAR_HEIGHT, TypeRole, contrast};
 use manta_app::ui::window_chrome::{
     ChromeLayout, ChromeOs, chrome_layout, title_bar_breadcrumb,
 };
@@ -93,7 +94,8 @@ pub fn render(
                 .flex_none()
                 .items_center()
                 .gap_1p5()
-                .font_weight(FontWeight::SEMIBOLD)
+                .type_role(TypeRole::SectionTitle)
+                .text_color(rgb(p.text))
                 .child(img(APP_LOGO_ASSET).size(px(20.)).flex_none())
                 .child("Manta"),
         )
@@ -103,7 +105,7 @@ pub fn render(
                     .id("title-breadcrumb")
                     .ml_2()
                     .min_w_0()
-                    .max_w(px(260.))
+                    .max_w(ui_rem(260.))
                     .flex()
                     .items_center()
                     .gap_1p5()
@@ -122,7 +124,7 @@ pub fn render(
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_xs()
+                            .type_role(TypeRole::Body)
                             .text_color(rgb(p.text))
                             .child(crumb.label()),
                     )
@@ -133,9 +135,9 @@ pub fn render(
     let search = div()
         .id("title-search")
         .flex_initial()
-        .w(px(320.))
-        .min_w(px(200.))
-        .max_w(px(360.))
+        .w(ui_rem(320.))
+        .min_w(ui_rem(200.))
+        .max_w(ui_rem(360.))
         .flex()
         .items_center()
         .gap_1p5()
@@ -213,8 +215,8 @@ pub fn render(
                     .absolute()
                     .top(px(-3.))
                     .right(px(-3.))
-                    .min_w(px(14.))
-                    .h(px(14.))
+                    .min_w(ui_rem(16.))
+                    .h(ui_rem(16.))
                     .px(px(3.))
                     .flex()
                     .items_center()
@@ -222,7 +224,7 @@ pub fn render(
                     .rounded_full()
                     .bg(rgb(p.accent_fill))
                     .text_color(rgb(p.on_accent))
-                    .text_size(px(9.))
+                    .type_role(TypeRole::Micro)
                     .font_weight(FontWeight::SEMIBOLD)
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .child(props.pending.to_string()),
@@ -234,7 +236,7 @@ pub fn render(
     div()
         .id("title-bar")
         .flex_none()
-        .h(px(TITLE_BAR_HEIGHT))
+        .h(ui_rem(TITLE_BAR_HEIGHT))
         .pl(px(if IS_MACOS { TRAFFIC_LIGHTS_WIDTH } else { 12. }))
         .when(!props.chrome.show_controls, |d| d.pr_3())
         .flex()
@@ -245,7 +247,7 @@ pub fn render(
         .bg(rgb(p.bg))
         .border_b_1()
         .border_color(rgb(p.border))
-        .text_size(px(12.))
+        .type_role(TypeRole::Secondary)
         .when(IS_WINDOWS, |d| {
             d.window_control_area(WindowControlArea::Drag)
         })

@@ -7,8 +7,10 @@ use gpui_kit::component::{Disableable as _, Icon};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::form::{EngineProfile, engine_label};
+use manta_app::ui::chrome::TypeStyleExt as _;
 use manta_app::ui::components::{composite, engine_badge, ghost_button, primary_button};
 use manta_app::ui::theme_runtime::palette;
+use manta_app::ui::tokens::TypeRole;
 
 use crate::views::connection_form::ConnectionFormView;
 
@@ -29,7 +31,7 @@ pub fn render_body(view: &ConnectionFormView, cx: &mut Context<ConnectionFormVie
         return body.child(
             div()
                 .py_3()
-                .text_sm()
+                .type_role(TypeRole::Body)
                 .text_color(rgb(p.muted))
                 .child(format!(
                     "No engine matches “{}”",
@@ -49,7 +51,7 @@ pub fn render_body(view: &ConnectionFormView, cx: &mut Context<ConnectionFormVie
         if headings {
             body = body.child(
                 div()
-                    .text_xs()
+                    .type_role(TypeRole::GroupLabel)
                     .text_color(rgb(p.muted))
                     .child(group[0].category.label().to_uppercase()),
             );
@@ -92,7 +94,7 @@ fn tile(
             d.border_color(rgb(p.border)).hover(|s| s.bg(rgb(p.hover)))
         })
         .child(engine_badge(engine, px(28.), cx))
-        .child(div().text_sm().child(engine_label(engine)))
+        .child(div().type_role(TypeRole::Body).child(engine_label(engine)))
         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
             this.picker.select(engine);
             if event.click_count() >= 2 {

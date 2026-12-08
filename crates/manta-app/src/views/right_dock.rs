@@ -5,7 +5,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::*;
 use manta_app::state::{HistoryEntry, RightDockTab, drawer_empty_text, waiting_count};
-use manta_app::ui::chrome::section_tab_item;
+use manta_app::ui::chrome::{section_tab_item, ui_rem};
 use manta_app::ui::components::{empty_view, icon_button};
 use manta_app::ui::shortcuts::CloseOverlay;
 use manta_app::ui::theme_runtime::palette;
@@ -109,7 +109,7 @@ pub fn render(shell: &Shell, inspector: Option<AnyElement>, cx: &mut Context<She
     let active_tab = shell.right_dock.tab;
 
     let header = div()
-        .h(px(TAB_STRIP_HEIGHT))
+        .h(ui_rem(TAB_STRIP_HEIGHT))
         .flex()
         .flex_none()
         .items_center()
@@ -125,7 +125,7 @@ pub fn render(shell: &Shell, inspector: Option<AnyElement>, cx: &mut Context<She
                 false,
                 active_tab == RightDockTab::Inspector,
                 false,
-                p,
+                &p,
             )
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.open_right_dock_tab(RightDockTab::Inspector, cx);
@@ -139,7 +139,7 @@ pub fn render(shell: &Shell, inspector: Option<AnyElement>, cx: &mut Context<She
                 false,
                 active_tab == RightDockTab::Approvals,
                 true,
-                p,
+                &p,
             )
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.open_right_dock_tab(RightDockTab::Approvals, cx);

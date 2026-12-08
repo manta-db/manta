@@ -12,11 +12,12 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec};
+use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec, ui_rem};
 use manta_app::ui::components::{
     danger_button, ghost_button, icon_button, pill, primary_button, section_label,
 };
 use manta_app::ui::theme_runtime::{palette, with_alpha};
+use manta_app::ui::tokens::TypeRole;
 use manta_core::connection::{CredentialProfile, CredentialSource, SshConfig, SshTunnelProfile};
 use manta_drivers::profiles::{ProfilesData, default_profiles_path, resolve_credential_source};
 use uuid::Uuid;
@@ -522,11 +523,11 @@ fn describe_source(src: &CredentialSource) -> String {
     }
 }
 
-fn field_label(text: &'static str, muted: u32) -> impl IntoElement {
+fn field_label(text: &'static str, color: u32) -> impl IntoElement {
     div()
-        .text_size(px(11.))
+        .type_role(TypeRole::Body)
         .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(muted))
+        .text_color(rgb(color))
         .child(text)
 }
 
@@ -582,7 +583,7 @@ impl Render for ProfilesDialog {
                     .p_4()
                     .child(
                         div()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child("Tip: Connection host, username, database, and SSH fields also expand $ENV_VAR and ${ENV_VAR:-fallback} automatically at connect time."),
                     )
@@ -612,7 +613,7 @@ impl Render for ProfilesDialog {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(field_label("Profile name", p.muted))
+                            .child(field_label("Profile name", p.text))
                             .child(Input::new(&self.cred_name).small()),
                     )
                     .child(
@@ -620,7 +621,7 @@ impl Render for ProfilesDialog {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(field_label(self.cred_kind.arg_label(), p.muted))
+                            .child(field_label(self.cred_kind.arg_label(), p.text))
                             .child(
                                 div()
                                     .flex()
@@ -654,7 +655,7 @@ impl Render for ProfilesDialog {
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .child(field_label("Vault field", p.muted))
+                                .child(field_label("Vault field", p.text))
                                 .child(Input::new(&self.cred_vault_field).small()),
                         )
                     })
@@ -697,7 +698,7 @@ impl Render for ProfilesDialog {
                         d.child(
                             div()
                                 .py_3()
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child("No saved credential profiles yet. Add one above to reuse across connections."),
                         )
@@ -740,7 +741,7 @@ impl Render for ProfilesDialog {
                                                     .gap_1p5()
                                                     .child(
                                                         div()
-                                                            .text_xs()
+                                                            .type_role(TypeRole::Body)
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .text_color(rgb(p.text))
                                                             .child(prof.name.clone()),
@@ -756,7 +757,7 @@ impl Render for ProfilesDialog {
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(11.))
+                                                    .type_role(TypeRole::Secondary)
                                                     .text_color(rgb(p.muted))
                                                     .truncate()
                                                     .child(describe_source(&prof.source)),
@@ -812,7 +813,7 @@ impl Render for ProfilesDialog {
                                         .child(
                                             div()
                                                 .flex_1()
-                                                .text_size(px(11.))
+                                                .type_role(TypeRole::Secondary)
                                                 .text_color(rgb(p.warning))
                                                 .child(format!(
                                                     "Used by {ref_count} connection(s). Delete anyway?"
@@ -861,7 +862,7 @@ impl Render for ProfilesDialog {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(field_label("Profile name", p.muted))
+                            .child(field_label("Profile name", p.text))
                             .child(Input::new(&self.ssh_name).small()),
                     )
                     .child(
@@ -874,7 +875,7 @@ impl Render for ProfilesDialog {
                                     .flex()
                                     .flex_col()
                                     .gap_1()
-                                    .child(field_label("SSH host", p.muted))
+                                    .child(field_label("SSH host", p.text))
                                     .child(Input::new(&self.ssh_host).small()),
                             )
                             .child(
@@ -883,7 +884,7 @@ impl Render for ProfilesDialog {
                                     .flex()
                                     .flex_col()
                                     .gap_1()
-                                    .child(field_label("Port", p.muted))
+                                    .child(field_label("Port", p.text))
                                     .child(Input::new(&self.ssh_port).small()),
                             ),
                     )
@@ -892,7 +893,7 @@ impl Render for ProfilesDialog {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(field_label("SSH username", p.muted))
+                            .child(field_label("SSH username", p.text))
                             .child(Input::new(&self.ssh_user).small()),
                     )
                     .child(
@@ -900,7 +901,7 @@ impl Render for ProfilesDialog {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(field_label("Private key path (optional)", p.muted))
+                            .child(field_label("Private key path (optional)", p.text))
                             .child(
                                 div()
                                     .flex()
@@ -976,7 +977,7 @@ impl Render for ProfilesDialog {
                         d.child(
                             div()
                                 .py_3()
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child("No saved SSH tunnel profiles yet. Add a bastion above to share across connections."),
                         )
@@ -1023,7 +1024,7 @@ impl Render for ProfilesDialog {
                                                     .gap_1p5()
                                                     .child(
                                                         div()
-                                                            .text_xs()
+                                                            .type_role(TypeRole::Body)
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .text_color(rgb(p.text))
                                                             .child(prof.name.clone()),
@@ -1039,7 +1040,7 @@ impl Render for ProfilesDialog {
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(11.))
+                                                    .type_role(TypeRole::Secondary)
                                                     .text_color(rgb(p.muted))
                                                     .truncate()
                                                     .child(format!(
@@ -1095,7 +1096,7 @@ impl Render for ProfilesDialog {
                                         .child(
                                             div()
                                                 .flex_1()
-                                                .text_size(px(11.))
+                                                .type_role(TypeRole::Secondary)
                                                 .text_color(rgb(p.warning))
                                                 .child(format!(
                                                     "Used by {ref_count} connection(s). Delete anyway?"
@@ -1140,7 +1141,7 @@ impl Render for ProfilesDialog {
             .child(
                 div()
                     .id("profiles-dialog-scroll")
-                    .max_h(px(360.))
+                    .max_h(ui_rem(360.))
                     .overflow_y_scroll()
                     .min_h_0()
                     .child(content),
@@ -1152,7 +1153,7 @@ impl Render for ProfilesDialog {
                         .py_2()
                         .border_t_1()
                         .border_color(rgb(p.border))
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(if is_err { p.danger } else { p.success }))
                         .child(msg),
                 )

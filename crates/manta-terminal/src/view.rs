@@ -30,9 +30,16 @@ const FONT_FALLBACKS: &[&str] = &[
     "Menlo",
     "Consolas",
 ];
-const FONT_SIZE: f32 = 13.;
-const LINE_HEIGHT: f32 = 18.;
+const DEFAULT_FONT_SIZE: f32 = 13.0;
 const PADDING: f32 = 4.;
+
+/// Computes the terminal line height in pixels from `font_size` per the typography spec.
+pub fn line_height_for(font_size: f32) -> f32 {
+    if !font_size.is_finite() || font_size <= 0.0 {
+        return (DEFAULT_FONT_SIZE * 1.38).round().max(DEFAULT_FONT_SIZE + 4.0);
+    }
+    (font_size * 1.38).round().max(font_size + 4.0)
+}
 
 fn color(c: [u8; 3]) -> Hsla {
     rgb(u32::from_be_bytes([0, c[0], c[1], c[2]])).into()
@@ -85,6 +92,7 @@ pub struct TerminalView {
     session: PtySession,
     palette: TerminalPalette,
     font_family: SharedString,
+    font_size: f32,
     focus: FocusHandle,
     /// IME preedit (composition in progress): drawn at the cursor, not sent to the PTY.
     marked: Option<String>,
@@ -125,6 +133,7 @@ impl TerminalView {
             session,
             palette: TERMINAL_DARK,
             font_family: FONT_FAMILY.into(),
+            font_size: DEFAULT_FONT_SIZE,
             focus: cx.focus_handle(),
             marked: None,
             cell: None,
@@ -154,6 +163,29 @@ impl TerminalView {
         }
     }
 
+    /// Current terminal font size in pixels (`13.0` by default).
+    pub fn font_size(&self) -> f32 {
+        self.font_size
+    }
+
+    /// Current terminal line height in pixels derived from [`Self::font_size`].
+    pub fn line_height(&self) -> f32 {
+        line_height_for(self.font_size)
+    }
+
+    /// Updates the terminal font size, clearing cached cell metrics and notifying when the
+    /// change is at least `0.01px` so the PTY grid reflows on the next layout.
+    pub fn set_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        if !size.is_finite() || size <= 0.0 {
+            return;
+        }
+        if (self.font_size - size).abs() >= 0.01 {
+            self.font_size = size;
+            self.cell = None;
+            cx.notify();
+        }
+    }
+
     pub fn session(&self) -> &PtySession {
         &self.session
     }
@@ -161,10 +193,6 @@ impl TerminalView {
     /// `Some(code)` once the child exited (see [`PtyEvent::Exited`]).
     pub fn exit_status(&self) -> Option<Option<i32>> {
         self.exit
-    }
-
-    fn line_height(&self) -> Pixels {
-        self.cell.map_or(px(LINE_HEIGHT), |c| c.height)
     }
 
     /// Called from prepaint with the grid bounds: measures the cell once and resizes the PTY
@@ -175,19 +203,21 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Size<Pixels> {
+        let font_size = self.font_size;
+        let line_height = self.line_height();
         let cell = *self.cell.get_or_insert_with(|| {
             let run = text_run(&self.font_family, 1, self.palette.fg, false, false, false);
             let width = window
                 .text_system()
-                .shape_line("M".into(), px(FONT_SIZE), &[run], None)
+                .shape_line("M".into(), px(font_size), &[run], None)
                 .width();
             size(
                 if width > px(0.) {
                     width
                 } else {
-                    px(FONT_SIZE * 0.6)
+                    px(font_size * 0.6)
                 },
-                px(LINE_HEIGHT),
+                px(line_height),
             )
         });
         self.origin = bounds.origin;
@@ -331,7 +361,7 @@ impl TerminalView {
     }
 
     fn scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
-        let line_height = self.line_height();
+        let line_height = self.cell.map_or_else(|| px(self.line_height()), |c| c.height);
         self.scroll_remainder += event.delta.pixel_delta(line_height).y;
         let lines = (self.scroll_remainder / line_height) as i32;
         if lines == 0 {
@@ -457,6 +487,7 @@ impl Render for TerminalView {
         let style = GridStyle {
             palette: self.palette,
             family: self.font_family.clone(),
+            font_size: self.font_size,
             focused,
         };
         let layout_entity = cx.entity();
@@ -594,6 +625,7 @@ fn row_segments(line: &[TerminalCell], fg_at: impl Fn(usize) -> [u8; 3]) -> Vec<
 struct GridStyle {
     palette: TerminalPalette,
     family: SharedString,
+    font_size: f32,
     focused: bool,
 }
 
@@ -609,10 +641,11 @@ fn paint_grid(
     let GridStyle {
         palette,
         family,
+        font_size,
         focused,
     } = style;
     let focused = *focused;
-    let font_size = px(FONT_SIZE);
+    let font_size = px(*font_size);
     let at = |row: usize, col: usize| {
         point(
             origin.x + cell.width * col as f32,
@@ -711,5 +744,20 @@ fn paint_grid(
             color(palette.bg),
         ));
         let _ = shaped.paint(origin, cell.height, TextAlign::Left, None, window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::line_height_for;
+
+    #[test]
+    fn terminal_line_height_formula_matches_spec() {
+        assert_eq!(line_height_for(13.0), 18.0);
+        assert_eq!(line_height_for(16.0), 22.0);
+        assert_eq!(line_height_for(18.0), 25.0);
+        assert_eq!(line_height_for(12.0), 17.0);
+        assert_eq!(line_height_for(0.0), 18.0);
+        assert_eq!(line_height_for(f32::NAN), 18.0);
     }
 }

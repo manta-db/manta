@@ -1,16 +1,31 @@
-//! Active theme: resolves the palette from the Light/Dark/System preference,
-//! derives the `gpui-component` theme from it and follows OS appearance changes.
+//! Active theme: resolves the palette, syntax highlight theme, terminal palette,
+//! and typography scale from `UiPrefs`, custom themes, and optional live preview,
+//! applying them to `gpui-component` and following OS appearance changes.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use gpui_kit::component::highlighter::{HighlightTheme, SyntaxColors, ThemeStyle};
 use gpui_kit::component::{Theme, ThemeColor, ThemeMode};
 use gpui_kit::{App, Global, Hsla, Rgba, SharedString, Window, WindowAppearance, px, rgb};
+use manta_terminal::colors::{TERMINAL_DARK, TerminalPalette};
 
 use super::prefs::{PrefsWriter, ThemePref, UiPrefs};
-use super::tokens::{DARK, LIGHT, Palette, contrast};
+use super::theme_catalog::{
+    DEFAULT_DARK_THEME_ID, DEFAULT_LIGHT_THEME_ID, ThemeDefinition, ThemeKind, built_in_themes,
+    derive_palette, derive_terminal_palette, find_built_in, mix_rgb,
+};
+use super::theme_store::{
+    default_themes_dir, delete_custom_theme, load_custom_themes, save_custom_theme,
+    slugify_theme_id,
+};
+use super::tokens::{
+    BASE_REM_PX, DARK, DEFAULT_MONO_FONT_SIZE, LIGHT, Palette, UiScale, clamp_mono_font_size,
+    contrast,
+};
 use super::window_chrome::{ChromeOs, WINDOW_RADIUS};
 
-/// Palette for `pref`; `System` follows the OS appearance.
+/// Legacy static palette resolver for `pref`; `System` follows the OS appearance.
 pub fn resolve_palette(pref: ThemePref, os_dark: bool) -> &'static Palette {
     match pref {
         ThemePref::Dark => &DARK,
@@ -20,6 +35,47 @@ pub fn resolve_palette(pref: ThemePref, os_dark: bool) -> &'static Palette {
     }
 }
 
+fn default_dark_theme() -> ThemeDefinition {
+    find_built_in(DEFAULT_DARK_THEME_ID)
+        .or_else(|| built_in_themes().into_iter().next())
+        .expect("built-in themes non-empty")
+}
+
+/// Pure theme resolver for `prefs` + OS appearance + loaded custom themes.
+///
+/// Under `ThemePref::System`, `os_dark = true` resolves `prefs.dark_theme_id` and
+/// `os_dark = false` resolves `prefs.light_theme_id`. Missing, deleted, or
+/// opposite-kind theme IDs silently fall back to `"manta-dark"` / `"manta-light"`.
+pub fn resolve_theme_for_prefs(
+    prefs: &UiPrefs,
+    os_dark: bool,
+    custom: &[ThemeDefinition],
+) -> ThemeDefinition {
+    let want_dark = match prefs.theme {
+        ThemePref::Dark => true,
+        ThemePref::Light => false,
+        ThemePref::System => os_dark,
+    };
+    let (id, want_kind, fallback_id) = if want_dark {
+        (
+            prefs.dark_theme_id.as_str(),
+            ThemeKind::Dark,
+            DEFAULT_DARK_THEME_ID,
+        )
+    } else {
+        (
+            prefs.light_theme_id.as_str(),
+            ThemeKind::Light,
+            DEFAULT_LIGHT_THEME_ID,
+        )
+    };
+    find_built_in(id)
+        .or_else(|| custom.iter().find(|t| t.id == id).cloned())
+        .filter(|t| t.kind == want_kind)
+        .or_else(|| find_built_in(fallback_id))
+        .unwrap_or_else(default_dark_theme)
+}
+
 fn is_dark(appearance: WindowAppearance) -> bool {
     matches!(
         appearance,
@@ -27,30 +83,164 @@ fn is_dark(appearance: WindowAppearance) -> bool {
     )
 }
 
-/// The theme preference and the palette it currently resolves to.
+fn syntax_style(rgb_hex: u32, italic: bool) -> Option<ThemeStyle> {
+    let hex = format!("#{:06x}", rgb_hex & 0x00ff_ffff);
+    let value = if italic {
+        serde_json::json!({ "color": hex, "font_style": "italic" })
+    } else {
+        serde_json::json!({ "color": hex })
+    };
+    serde_json::from_value(value).ok()
+}
+
+fn apply_syntax_colors(def: &ThemeDefinition, syntax: &mut SyntaxColors) {
+    let c = &def.core;
+    let o = &def.overrides;
+
+    let keyword = syntax_style(c.sql_keyword, false);
+    syntax.keyword = keyword;
+    syntax.preproc = keyword;
+    syntax.operator = syntax_style(o.sql_operator.unwrap_or(c.sql_keyword), false);
+
+    let string = syntax_style(c.sql_string, false);
+    syntax.string = string;
+    syntax.string_escape = string;
+    syntax.string_regex = string;
+
+    let comment = syntax_style(o.sql_comment.unwrap_or(c.muted), true);
+    syntax.comment = comment;
+    syntax.comment_doc = comment;
+
+    let number = syntax_style(o.sql_number.unwrap_or(c.warning), false);
+    syntax.number = number;
+    syntax.boolean = number;
+    syntax.constant = number;
+
+    let function = syntax_style(o.sql_function.unwrap_or(c.accent), false);
+    syntax.function = function;
+    syntax.constructor = function;
+
+    let ty = syntax_style(
+        o.sql_type
+            .unwrap_or_else(|| mix_rgb(c.sql_keyword, c.success, 0.5)),
+        false,
+    );
+    syntax.type_ = ty;
+    syntax.enum_ = ty;
+    syntax.attribute = ty;
+
+    let text = syntax_style(c.text, false);
+    syntax.variable = text;
+    syntax.property = text;
+    syntax.primary = text;
+
+    let punct = syntax_style(c.muted, false);
+    syntax.punctuation = punct;
+    syntax.punctuation_bracket = punct;
+    syntax.punctuation_delimiter = punct;
+}
+
+/// Maps `CoreThemeColors` and `ThemeOverrides` into `gpui-component`'s [`HighlightTheme`]
+/// and [`SyntaxColors`] per spec §6.1.
+pub fn build_highlight_theme(def: &ThemeDefinition, p: &Palette) -> HighlightTheme {
+    let mut theme = match def.kind {
+        ThemeKind::Dark => (*HighlightTheme::default_dark()).clone(),
+        ThemeKind::Light => (*HighlightTheme::default_light()).clone(),
+    };
+    theme.name = def.name.clone();
+    theme.appearance = match def.kind {
+        ThemeKind::Dark => ThemeMode::Dark,
+        ThemeKind::Light => ThemeMode::Light,
+    };
+
+    theme.style.editor_background = Some(hsla_from_rgb(p.panel));
+    theme.style.editor_foreground = Some(hsla_from_rgb(p.text));
+    theme.style.editor_gutter_background = Some(hsla_from_rgb(p.panel));
+    theme.style.editor_active_line = Some(hsla_from_rgb(p.hover));
+    theme.style.editor_line_number = Some(hsla_from_rgb(p.muted));
+    theme.style.editor_active_line_number = Some(hsla_from_rgb(p.text));
+    apply_syntax_colors(def, &mut theme.style.syntax);
+
+    theme
+}
+
+/// Active resolved theme state stored in GPUI globals.
 pub struct ActiveTheme {
     pub pref: ThemePref,
-    pub palette: &'static Palette,
+    pub def: ThemeDefinition,
+    pub palette: Palette,
+    pub terminal_palette: TerminalPalette,
+    pub ui_scale: UiScale,
+    pub mono_font_size: f32,
 }
 
 impl Global for ActiveTheme {}
 
-/// Startup facts the runtime needs again on every switch.
+/// Startup facts and theme library state the runtime needs across switches.
 struct ThemeSettings {
     prefs_path: Option<PathBuf>,
+    themes_dir: Option<PathBuf>,
     /// Inter and JetBrains Mono were registered; otherwise keep the system fonts
     /// (GPUI panics on a family it cannot find).
     embedded_fonts: bool,
     /// The one writer of `ui.json` (theme switch and column toggles alike).
     writer: PrefsWriter,
+    custom_themes: Vec<ThemeDefinition>,
+    preview: Option<ThemeDefinition>,
 }
 
 impl Global for ThemeSettings {}
 
-/// Colours of the active palette (dark until the theme is initialized).
-pub fn palette(cx: &App) -> &'static Palette {
+/// Active UI palette by value (dark until the theme is initialized).
+pub fn palette(cx: &App) -> Palette {
     cx.try_global::<ActiveTheme>()
-        .map_or(&DARK, |active| active.palette)
+        .map_or(DARK, |active| active.palette)
+}
+
+/// Active terminal ANSI/fg/bg/cursor palette (dark until the theme is initialized).
+pub fn terminal_palette(cx: &App) -> TerminalPalette {
+    cx.try_global::<ActiveTheme>()
+        .map_or(TERMINAL_DARK, |active| active.terminal_palette)
+}
+
+/// Active UI scale preset (`100%` until initialized).
+pub fn ui_scale(cx: &App) -> UiScale {
+    cx.try_global::<ActiveTheme>()
+        .map_or(UiScale::default(), |active| active.ui_scale)
+}
+
+/// Active UI scale multiplier (`1.0` until initialized).
+pub fn ui_scale_factor(cx: &App) -> f32 {
+    ui_scale(cx).factor()
+}
+
+/// Active monospace font size in pixels (`13.0` until initialized).
+pub fn mono_font_size(cx: &App) -> f32 {
+    cx.try_global::<ActiveTheme>()
+        .map_or(DEFAULT_MONO_FONT_SIZE, |active| active.mono_font_size)
+}
+
+/// Active theme definition (or `"manta-dark"` before initialization).
+pub fn active_theme_def(cx: &App) -> ThemeDefinition {
+    cx.try_global::<ActiveTheme>()
+        .map(|active| active.def.clone())
+        .unwrap_or_else(default_dark_theme)
+}
+
+/// All available themes: the 14 built-in presets followed by loaded custom themes.
+pub fn all_themes(cx: &App) -> Vec<ThemeDefinition> {
+    let mut themes = built_in_themes();
+    if let Some(settings) = cx.try_global::<ThemeSettings>() {
+        themes.extend(settings.custom_themes.iter().cloned());
+    }
+    themes
+}
+
+/// Directory holding custom/imported theme JSON files (`<config_dir>/manta/themes`).
+pub fn themes_dir(cx: &App) -> Option<PathBuf> {
+    cx.try_global::<ThemeSettings>()
+        .and_then(|s| s.themes_dir.clone())
+        .or_else(default_themes_dir)
 }
 
 /// The mono family: JetBrains Mono when the embedded fonts registered, else the theme's
@@ -81,8 +271,61 @@ pub fn with_alpha(color: u32, alpha: f32) -> Rgba {
     }
 }
 
-/// Applies the saved preference to the window and follows OS appearance changes
-/// while the preference is `System`. Call once, before the first view renders.
+/// Converts a `0xRRGGBB` integer to GPUI `Hsla`.
+pub fn hsla_from_rgb(rgb_hex: u32) -> Hsla {
+    rgb(rgb_hex & 0x00ff_ffff).into()
+}
+
+fn sort_custom_themes(themes: &mut [ThemeDefinition]) {
+    themes.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+fn update_prefs_for_theme_selection(prefs: &mut UiPrefs, id: &str, kind: ThemeKind) {
+    match kind {
+        ThemeKind::Dark => {
+            prefs.dark_theme_id = id.to_string();
+            if prefs.light_theme_id == id {
+                prefs.light_theme_id = DEFAULT_LIGHT_THEME_ID.to_string();
+            }
+            if prefs.theme == ThemePref::Light {
+                prefs.theme = ThemePref::Dark;
+            }
+        }
+        ThemeKind::Light => {
+            prefs.light_theme_id = id.to_string();
+            if prefs.dark_theme_id == id {
+                prefs.dark_theme_id = DEFAULT_DARK_THEME_ID.to_string();
+            }
+            if prefs.theme == ThemePref::Dark {
+                prefs.theme = ThemePref::Light;
+            }
+        }
+    }
+}
+
+fn has_preview(cx: &App) -> bool {
+    cx.try_global::<ThemeSettings>()
+        .is_some_and(|s| s.preview.is_some())
+}
+
+fn try_theme_settings_mut(cx: &mut App) -> Option<&mut ThemeSettings> {
+    cx.has_global::<ThemeSettings>()
+        .then(|| cx.global_mut::<ThemeSettings>())
+}
+
+fn clear_preview_slot(cx: &mut App) -> bool {
+    try_theme_settings_mut(cx)
+        .and_then(|s| s.preview.take())
+        .is_some()
+}
+
+/// Applies the saved preferences and custom themes to the window and follows OS appearance
+/// changes while the preference is `System`. Call once, before the first view renders.
 /// Returns the prefs it loaded, so the shell need not read the file again.
 pub fn init_theme(
     prefs_path: Option<PathBuf>,
@@ -91,33 +334,205 @@ pub fn init_theme(
     cx: &mut App,
 ) -> UiPrefs {
     let prefs = prefs_path.as_deref().map(UiPrefs::load).unwrap_or_default();
-    let pref = prefs.theme;
+    let themes_dir = prefs_path
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| d.join("themes"))
+        .or_else(default_themes_dir);
+    let custom_themes = themes_dir
+        .as_deref()
+        .map(load_custom_themes)
+        .unwrap_or_default();
+
     cx.set_global(ThemeSettings {
         prefs_path,
+        themes_dir,
         embedded_fonts,
         writer: PrefsWriter::new(prefs.clone()),
+        custom_themes,
+        preview: None,
     });
-    set_theme_pref(pref, window, cx);
+    apply(window, cx);
     window
         .observe_window_appearance(|window, cx| {
-            let pref = cx.global::<ActiveTheme>().pref;
+            let pref = cx
+                .try_global::<ActiveTheme>()
+                .map(|active| active.pref)
+                .unwrap_or_default();
             if pref == ThemePref::System {
-                apply(pref, window, cx);
+                apply(window, cx);
             }
         })
         .detach();
     prefs
 }
 
-/// Switches the theme, repaints every window and remembers the choice. The first
-/// call (at startup, from the saved preference) does not write the file.
+/// Switches the theme mode (`System` / `Light` / `Dark`), repaints every window and
+/// persists the choice.
 pub fn set_theme_pref(pref: ThemePref, window: &mut Window, cx: &mut App) {
-    let previous = cx.try_global::<ActiveTheme>().map(|active| active.pref);
-    apply(pref, window, cx);
-    if previous.is_none_or(|p| p == pref) {
+    let previous = current_ui_prefs(cx).theme;
+    if previous == pref
+        && cx.try_global::<ActiveTheme>().is_some_and(|a| a.pref == pref)
+        && !has_preview(cx)
+    {
         return;
     }
-    save_ui_prefs(cx, |prefs| prefs.theme = pref);
+    clear_preview_slot(cx);
+    if previous != pref {
+        save_ui_prefs(cx, |prefs| prefs.theme = pref);
+    }
+    apply(window, cx);
+}
+
+fn persist_theme_selection_prefs(id: &str, kind: ThemeKind, cx: &mut App) -> bool {
+    let before = current_ui_prefs(cx);
+    let mut after = before.clone();
+    update_prefs_for_theme_selection(&mut after, id, kind);
+    if after == before {
+        return false;
+    }
+    let id_owned = id.to_string();
+    save_ui_prefs(cx, move |prefs| {
+        update_prefs_for_theme_selection(prefs, &id_owned, kind);
+    });
+    true
+}
+
+/// Selects a theme by `id` and `kind` per spec §6.5:
+/// - Under `System`: updates `dark_theme_id` for Dark themes or `light_theme_id` for Light themes.
+/// - Under explicit `Dark` / `Light`: activates the chosen theme immediately (switching mode if needed).
+pub fn set_theme_selection(id: &str, kind: ThemeKind, window: &mut Window, cx: &mut App) {
+    let changed = persist_theme_selection_prefs(id, kind, cx);
+    let had_preview = clear_preview_slot(cx);
+    if !changed && !had_preview {
+        return;
+    }
+    apply(window, cx);
+}
+
+/// Sets and persists the global UI zoom scale (`90%..=130%`).
+pub fn set_ui_scale(scale: UiScale, window: &mut Window, cx: &mut App) {
+    if current_ui_prefs(cx).ui_scale == scale
+        && cx
+            .try_global::<ActiveTheme>()
+            .is_some_and(|a| a.ui_scale == scale)
+    {
+        return;
+    }
+    save_ui_prefs(cx, |prefs| prefs.ui_scale = scale);
+    apply(window, cx);
+}
+
+/// Sets and persists the monospace font size (clamped to `12.0..=18.0`, `0.5px` step).
+pub fn set_mono_font_size(size: f32, window: &mut Window, cx: &mut App) {
+    let clamped = clamp_mono_font_size(size);
+    if (current_ui_prefs(cx).mono_font_size - clamped).abs() < f32::EPSILON
+        && cx
+            .try_global::<ActiveTheme>()
+            .is_some_and(|a| (a.mono_font_size - clamped).abs() < f32::EPSILON)
+    {
+        return;
+    }
+    save_ui_prefs(cx, |prefs| prefs.mono_font_size = clamped);
+    apply(window, cx);
+}
+
+/// Applies an unsaved live-editor theme preview to the window without persisting it.
+pub fn apply_preview_theme(def: ThemeDefinition, window: &mut Window, cx: &mut App) {
+    if let Some(settings) = try_theme_settings_mut(cx) {
+        settings.preview = Some(def);
+    }
+    apply(window, cx);
+}
+
+/// Clears any active live-editor preview and restores the persisted theme.
+pub fn clear_preview_theme(window: &mut Window, cx: &mut App) {
+    if !clear_preview_slot(cx) {
+        return;
+    }
+    apply(window, cx);
+}
+
+/// Saves `def` to `<themes_dir>/<id>.json`, updates the in-memory theme catalog, clears any
+/// active preview, and activates the saved theme.
+pub fn save_custom_theme_and_activate(
+    mut def: ThemeDefinition,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<ThemeDefinition, String> {
+    let dir = themes_dir(cx).ok_or_else(|| "Custom themes directory is unavailable".to_string())?;
+    def.built_in = false;
+    let collides_built_in = built_in_themes()
+        .iter()
+        .any(|t| t.id.eq_ignore_ascii_case(&def.id));
+    if def.id.trim().is_empty() || collides_built_in {
+        let existing_ids: Vec<String> = cx
+            .try_global::<ThemeSettings>()
+            .map(|s| s.custom_themes.iter().map(|t| t.id.clone()).collect())
+            .unwrap_or_default();
+        def.id = slugify_theme_id(&def.name, &existing_ids);
+    }
+
+    save_custom_theme(&dir, &def)
+        .map_err(|err| format!("Failed to save theme '{}': {err}", def.name))?;
+
+    if let Some(settings) = try_theme_settings_mut(cx) {
+        if let Some(slot) = settings.custom_themes.iter_mut().find(|t| t.id == def.id) {
+            *slot = def.clone();
+        } else {
+            settings.custom_themes.push(def.clone());
+        }
+        sort_custom_themes(&mut settings.custom_themes);
+        settings.preview = None;
+    }
+
+    persist_theme_selection_prefs(&def.id, def.kind, cx);
+
+    apply(window, cx);
+    Ok(def)
+}
+
+/// Deletes a custom theme by `id` from disk and memory, falling back to `"manta-dark"` or
+/// `"manta-light"` if it was selected in `UiPrefs`.
+pub fn delete_custom_theme_and_fallback(
+    id: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<(), String> {
+    if built_in_themes()
+        .iter()
+        .any(|t| t.id.eq_ignore_ascii_case(id))
+    {
+        return Err(format!("Cannot delete built-in theme '{id}'"));
+    }
+    let dir = themes_dir(cx).ok_or_else(|| "Custom themes directory is unavailable".to_string())?;
+    delete_custom_theme(&dir, id)
+        .map_err(|err| format!("Failed to delete theme '{id}': {err}"))?;
+
+    if let Some(settings) = try_theme_settings_mut(cx) {
+        settings.custom_themes.retain(|t| t.id != id);
+        if settings.preview.as_ref().is_some_and(|p| p.id == id) {
+            settings.preview = None;
+        }
+    }
+
+    let prefs_now = current_ui_prefs(cx);
+    let reset_dark = prefs_now.dark_theme_id == id;
+    let reset_light = prefs_now.light_theme_id == id;
+    if reset_dark || reset_light {
+        save_ui_prefs(cx, |prefs| {
+            if reset_dark {
+                prefs.dark_theme_id = DEFAULT_DARK_THEME_ID.to_string();
+            }
+            if reset_light {
+                prefs.light_theme_id = DEFAULT_LIGHT_THEME_ID.to_string();
+            }
+        });
+    }
+
+    apply(window, cx);
+    Ok(())
 }
 
 /// The persisted prefs including unwritten changes; the defaults before the theme is initialized.
@@ -143,34 +558,54 @@ pub fn save_ui_prefs(cx: &App, change: impl FnOnce(&mut UiPrefs)) {
         .detach();
 }
 
-fn apply(pref: ThemePref, window: &mut Window, cx: &mut App) {
-    let dark = match pref {
-        ThemePref::Dark => true,
-        ThemePref::Light => false,
-        ThemePref::System => is_dark(window.appearance()),
-    };
-    let palette = resolve_palette(pref, dark);
-    cx.set_global(ActiveTheme { pref, palette });
-    let embedded_fonts = cx
+fn apply(window: &mut Window, cx: &mut App) {
+    let prefs = current_ui_prefs(cx);
+    let os_dark = is_dark(window.appearance());
+    let (embedded_fonts, def) = cx
         .try_global::<ThemeSettings>()
-        .is_some_and(|s| s.embedded_fonts);
+        .map(|s| {
+            let resolved = s
+                .preview
+                .clone()
+                .unwrap_or_else(|| resolve_theme_for_prefs(&prefs, os_dark, &s.custom_themes));
+            (s.embedded_fonts, resolved)
+        })
+        .unwrap_or_else(|| (false, resolve_theme_for_prefs(&prefs, os_dark, &[])));
 
-    // Load the library's base theme for the mode (syntax highlighting, chart
-    // colours), then lay our tokens over it in a second edit, as `Theme::update`
-    // requires after a mode switch.
-    let mode = if dark {
-        ThemeMode::Dark
-    } else {
-        ThemeMode::Light
+    let pal = derive_palette(&def);
+    let term_pal = derive_terminal_palette(&def, &pal);
+    let hl = build_highlight_theme(&def, &pal);
+    let ui_scale = prefs.ui_scale;
+    let mono_size = clamp_mono_font_size(prefs.mono_font_size);
+
+    let mode = match def.kind {
+        ThemeKind::Dark => ThemeMode::Dark,
+        ThemeKind::Light => ThemeMode::Light,
     };
+
+    cx.set_global(ActiveTheme {
+        pref: prefs.theme,
+        def,
+        palette: pal,
+        terminal_palette: term_pal,
+        ui_scale,
+        mono_font_size: mono_size,
+    });
+
+    // Load the library's base theme for the mode (syntax status defaults, chart
+    // colours), then lay our tokens, typography scale, and HighlightTheme over it
+    // in a second edit, as `Theme::update` requires after a mode switch.
     Theme::change(mode, Some(window), cx);
-    let overrides = component_colors(palette);
+    let overrides = component_colors(&pal);
     Theme::update(cx, |theme| {
         apply_component_colors(&overrides, &mut theme.colors);
         if embedded_fonts {
             theme.font_family = "Inter".into();
             theme.mono_font_family = "JetBrains Mono".into();
         }
+        theme.font_size = px(BASE_REM_PX * ui_scale.factor());
+        theme.mono_font_size = px(mono_size);
+        theme.highlight_theme = Arc::new(hl);
         theme.radius = px(7.);
         theme.radius_lg = px(10.);
         // Rounds the client-side window frame (`window_border`); only Linux draws one.
@@ -470,4 +905,288 @@ pub fn apply_component_colors(o: &ThemeColorOverrides, c: &mut ThemeColor) {
     c.drop_target = ha(o.ring, 0.15);
     c.overlay = ha(0x000000, 0.45);
     c.chart_grid = h(o.table_row_border);
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{FontStyle, HighlightStyle, Hsla, rgb};
+
+    use super::*;
+    use crate::ui::prefs::{ThemePref, UiPrefs};
+    use crate::ui::theme_catalog::{
+        CoreThemeColors, DEFAULT_DARK_THEME_ID, DEFAULT_LIGHT_THEME_ID, ThemeDefinition,
+        ThemeKind, ThemeOverrides, derive_palette, find_built_in,
+    };
+
+    fn sample_custom_theme(id: &str, kind: ThemeKind) -> ThemeDefinition {
+        let mut def = find_built_in(match kind {
+            ThemeKind::Dark => DEFAULT_DARK_THEME_ID,
+            ThemeKind::Light => DEFAULT_LIGHT_THEME_ID,
+        })
+        .expect("default theme exists");
+        def.id = id.to_string();
+        def.name = format!("Custom {id}");
+        def.built_in = false;
+        def
+    }
+
+    #[test]
+    fn resolve_theme_respects_system_pair_and_falls_back_on_deleted_id() {
+        let custom_dark = sample_custom_theme("custom-obsidian", ThemeKind::Dark);
+        let custom_light = sample_custom_theme("custom-cream", ThemeKind::Light);
+        let custom = [custom_dark.clone(), custom_light.clone()];
+
+        let mut prefs = UiPrefs {
+            theme: ThemePref::System,
+            dark_theme_id: "dracula".to_string(),
+            light_theme_id: "catppuccin-latte".to_string(),
+            ..UiPrefs::default()
+        };
+
+        assert_eq!(resolve_theme_for_prefs(&prefs, true, &custom).id, "dracula");
+        assert_eq!(
+            resolve_theme_for_prefs(&prefs, false, &custom).id,
+            "catppuccin-latte"
+        );
+
+        // Custom themes are resolved when referenced by id.
+        prefs.dark_theme_id = "custom-obsidian".to_string();
+        prefs.light_theme_id = "custom-cream".to_string();
+        assert_eq!(
+            resolve_theme_for_prefs(&prefs, true, &custom).id,
+            "custom-obsidian"
+        );
+        assert_eq!(
+            resolve_theme_for_prefs(&prefs, false, &custom).id,
+            "custom-cream"
+        );
+
+        // Explicit modes ignore os_dark.
+        prefs.theme = ThemePref::Dark;
+        assert_eq!(
+            resolve_theme_for_prefs(&prefs, false, &custom).id,
+            "custom-obsidian"
+        );
+        prefs.theme = ThemePref::Light;
+        assert_eq!(
+            resolve_theme_for_prefs(&prefs, true, &custom).id,
+            "custom-cream"
+        );
+
+        // Deleted or unknown IDs fall back silently to manta-dark / manta-light.
+        prefs.theme = ThemePref::System;
+        prefs.dark_theme_id = "deleted-dark".to_string();
+        prefs.light_theme_id = "deleted-light".to_string();
+        assert_eq!(
+            resolve_theme_for_prefs(&prefs, true, &custom).id,
+            DEFAULT_DARK_THEME_ID
+        );
+        assert_eq!(
+            resolve_theme_for_prefs(&prefs, false, &custom).id,
+            DEFAULT_LIGHT_THEME_ID
+        );
+    }
+
+    #[test]
+    fn build_highlight_theme_maps_editor_and_sql_syntax_colors() {
+        let def = ThemeDefinition {
+            id: "test-syntax".to_string(),
+            name: "Test Syntax".to_string(),
+            kind: ThemeKind::Dark,
+            built_in: false,
+            core: CoreThemeColors {
+                bg: 0x101214,
+                sidebar: 0x15171a,
+                panel: 0x202124,
+                border: 0x303236,
+                text: 0xe1e2e3,
+                muted: 0x778899,
+                accent: 0x4488ff,
+                success: 0x33aa55,
+                warning: 0xddaa22,
+                danger: 0xee4455,
+                sql_keyword: 0xabcdef,
+                sql_string: 0x123456,
+            },
+            overrides: ThemeOverrides {
+                sql_comment: Some(0x112233),
+                ..ThemeOverrides::default()
+            },
+        };
+        let p = derive_palette(&def);
+        let hl = build_highlight_theme(&def, &p);
+
+        assert_eq!(
+            hl.style.editor_background,
+            Some(Hsla::from(rgb(p.panel))),
+            "editor_background should match p.panel"
+        );
+        assert_eq!(
+            hl.style.editor_foreground,
+            Some(Hsla::from(rgb(p.text))),
+            "editor_foreground should match p.text"
+        );
+        assert_eq!(
+            hl.style.editor_gutter_background,
+            Some(Hsla::from(rgb(p.panel)))
+        );
+        assert_eq!(hl.style.editor_active_line, Some(Hsla::from(rgb(p.hover))));
+        assert_eq!(hl.style.editor_line_number, Some(Hsla::from(rgb(p.muted))));
+        assert_eq!(
+            hl.style.editor_active_line_number,
+            Some(Hsla::from(rgb(p.text)))
+        );
+
+        let kw = HighlightStyle::from(hl.style.syntax.keyword.expect("keyword style set"));
+        assert_eq!(kw.color, Some(Hsla::from(rgb(def.core.sql_keyword))));
+        let op = HighlightStyle::from(hl.style.syntax.operator.expect("operator fallback set"));
+        assert_eq!(op.color, Some(Hsla::from(rgb(def.core.sql_keyword))));
+
+        let st = HighlightStyle::from(hl.style.syntax.string.expect("string style set"));
+        assert_eq!(st.color, Some(Hsla::from(rgb(def.core.sql_string))));
+
+        let num = HighlightStyle::from(hl.style.syntax.number.expect("number fallback set"));
+        assert_eq!(num.color, Some(Hsla::from(rgb(def.core.warning))));
+
+        let func = HighlightStyle::from(hl.style.syntax.function.expect("function fallback set"));
+        assert_eq!(func.color, Some(Hsla::from(rgb(def.core.accent))));
+
+        let ty = HighlightStyle::from(hl.style.syntax.type_.expect("type fallback set"));
+        assert_eq!(
+            ty.color,
+            Some(Hsla::from(rgb(mix_rgb(
+                def.core.sql_keyword,
+                def.core.success,
+                0.5
+            ))))
+        );
+
+        let var = HighlightStyle::from(hl.style.syntax.variable.expect("variable style set"));
+        assert_eq!(var.color, Some(Hsla::from(rgb(def.core.text))));
+
+        let punct = HighlightStyle::from(hl.style.syntax.punctuation.expect("punctuation set"));
+        assert_eq!(punct.color, Some(Hsla::from(rgb(def.core.muted))));
+
+        let comment = HighlightStyle::from(hl.style.syntax.comment.expect("comment style set"));
+        assert_eq!(comment.color, Some(Hsla::from(rgb(0x112233))));
+        assert_eq!(comment.font_style, Some(FontStyle::Italic));
+
+        // Overrides take precedence; without overrides.sql_comment, comment falls back to core.muted (italic).
+        let mut fallback_def = def;
+        fallback_def.overrides.sql_comment = None;
+        fallback_def.overrides.sql_operator = Some(0x654321);
+        fallback_def.overrides.sql_type = Some(0x224466);
+        let fallback_hl = build_highlight_theme(&fallback_def, &p);
+        let fallback_comment =
+            HighlightStyle::from(fallback_hl.style.syntax.comment.expect("comment fallback set"));
+        assert_eq!(
+            fallback_comment.color,
+            Some(Hsla::from(rgb(fallback_def.core.muted)))
+        );
+        assert_eq!(fallback_comment.font_style, Some(FontStyle::Italic));
+        let override_op =
+            HighlightStyle::from(fallback_hl.style.syntax.operator.expect("operator override"));
+        assert_eq!(override_op.color, Some(Hsla::from(rgb(0x654321))));
+        let override_ty =
+            HighlightStyle::from(fallback_hl.style.syntax.type_.expect("type override"));
+        assert_eq!(override_ty.color, Some(Hsla::from(rgb(0x224466))));
+    }
+
+    #[test]
+    fn theme_selection_updates_system_pair_or_switches_explicit_mode() {
+        let mut prefs = UiPrefs::default();
+        assert_eq!(prefs.theme, ThemePref::System);
+
+        update_prefs_for_theme_selection(&mut prefs, "dracula", ThemeKind::Dark);
+        assert_eq!(prefs.theme, ThemePref::System);
+        assert_eq!(prefs.dark_theme_id, "dracula");
+        assert_eq!(prefs.light_theme_id, DEFAULT_LIGHT_THEME_ID);
+
+        update_prefs_for_theme_selection(&mut prefs, "catppuccin-latte", ThemeKind::Light);
+        assert_eq!(prefs.theme, ThemePref::System);
+        assert_eq!(prefs.dark_theme_id, "dracula");
+        assert_eq!(prefs.light_theme_id, "catppuccin-latte");
+
+        prefs.theme = ThemePref::Dark;
+        update_prefs_for_theme_selection(&mut prefs, "github-light", ThemeKind::Light);
+        assert_eq!(prefs.theme, ThemePref::Light);
+        assert_eq!(prefs.light_theme_id, "github-light");
+
+        update_prefs_for_theme_selection(&mut prefs, "tokyo-night", ThemeKind::Dark);
+        assert_eq!(prefs.theme, ThemePref::Dark);
+        assert_eq!(prefs.dark_theme_id, "tokyo-night");
+    }
+
+    #[test]
+    fn resolve_theme_falls_back_when_slot_references_opposite_kind() {
+        let custom_dark = sample_custom_theme("custom-obsidian", ThemeKind::Dark);
+        let custom_light = sample_custom_theme("custom-cream", ThemeKind::Light);
+        let custom = [custom_dark, custom_light];
+
+        // Light built-in/custom IDs in `dark_theme_id` and Dark IDs in `light_theme_id`
+        // must be rejected by kind and fall back to manta-dark / manta-light.
+        let prefs = UiPrefs {
+            theme: ThemePref::System,
+            dark_theme_id: "catppuccin-latte".to_string(),
+            light_theme_id: "dracula".to_string(),
+            ..UiPrefs::default()
+        };
+        assert_eq!(
+            resolve_theme_for_prefs(&prefs, true, &custom).id,
+            DEFAULT_DARK_THEME_ID
+        );
+        assert_eq!(
+            resolve_theme_for_prefs(&prefs, false, &custom).id,
+            DEFAULT_LIGHT_THEME_ID
+        );
+
+        let custom_cross_prefs = UiPrefs {
+            theme: ThemePref::Dark,
+            dark_theme_id: "custom-cream".to_string(),
+            light_theme_id: "custom-obsidian".to_string(),
+            ..UiPrefs::default()
+        };
+        assert_eq!(
+            resolve_theme_for_prefs(&custom_cross_prefs, true, &custom).id,
+            DEFAULT_DARK_THEME_ID
+        );
+
+        let light_mode_cross_prefs = UiPrefs {
+            theme: ThemePref::Light,
+            ..custom_cross_prefs
+        };
+        assert_eq!(
+            resolve_theme_for_prefs(&light_mode_cross_prefs, false, &custom).id,
+            DEFAULT_LIGHT_THEME_ID
+        );
+    }
+
+    #[test]
+    fn theme_selection_resets_opposite_slot_on_kind_flip() {
+        // Flipping an existing custom theme from Dark to Light under System mode clears
+        // the stale dark_theme_id back to manta-dark.
+        let mut prefs = UiPrefs {
+            theme: ThemePref::System,
+            dark_theme_id: "my-theme".to_string(),
+            light_theme_id: "catppuccin-latte".to_string(),
+            ..UiPrefs::default()
+        };
+        update_prefs_for_theme_selection(&mut prefs, "my-theme", ThemeKind::Light);
+        assert_eq!(prefs.theme, ThemePref::System);
+        assert_eq!(prefs.light_theme_id, "my-theme");
+        assert_eq!(prefs.dark_theme_id, DEFAULT_DARK_THEME_ID);
+
+        // Mirror: flipping from Light to Dark resets light_theme_id to manta-light
+        // and switches explicit Light mode to Dark.
+        let mut prefs_light = UiPrefs {
+            theme: ThemePref::Light,
+            dark_theme_id: "dracula".to_string(),
+            light_theme_id: "my-theme".to_string(),
+            ..UiPrefs::default()
+        };
+        update_prefs_for_theme_selection(&mut prefs_light, "my-theme", ThemeKind::Dark);
+        assert_eq!(prefs_light.theme, ThemePref::Dark);
+        assert_eq!(prefs_light.dark_theme_id, "my-theme");
+        assert_eq!(prefs_light.light_theme_id, DEFAULT_LIGHT_THEME_ID);
+    }
 }

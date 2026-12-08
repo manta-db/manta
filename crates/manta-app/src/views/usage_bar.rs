@@ -15,10 +15,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::settings_state::{SettingsRoute, SettingsSection};
 use manta_app::ui::brand::{agent_accent_color, agent_icon};
-use manta_app::ui::chrome::segmented_switch;
+use manta_app::ui::chrome::{TypeStyleExt, segmented_switch, ui_rem};
 use manta_app::ui::prefs::{UsageDisplayMode, UsagePopoverDensity};
 use manta_app::ui::theme_runtime::{palette, with_alpha};
-use manta_app::ui::tokens::Palette;
+use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_app::usage_state::{
     UsageMeterTone, format_snapshot_compact, format_window_value, headline_metric_badge,
     meter_tone, snapshot_reset_caption, visual_fill_fraction,
@@ -156,7 +156,7 @@ pub fn render_stacked_progress_rows(
                                 .min_w_0()
                                 .child(
                                     div()
-                                        .text_size(px(12.5))
+                                        .type_role(TypeRole::Secondary)
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(p.text))
                                         .child(title),
@@ -164,7 +164,7 @@ pub fn render_stacked_progress_rows(
                                 .when_some(meta_suffix, |d, suf| {
                                     d.child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .type_role(TypeRole::Secondary)
                                             .text_color(rgb(p.muted))
                                             .truncate()
                                             .child(suf),
@@ -173,7 +173,7 @@ pub fn render_stacked_progress_rows(
                         )
                         .child(
                             div()
-                                .text_size(px(12.5))
+                                .type_role(TypeRole::Secondary)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(p.text))
                                 .flex_none()
@@ -194,7 +194,7 @@ pub fn render(
     let usage_prefs = shell.ui_prefs.ai_usage;
     let providers = shell.usage_tracked_providers();
 
-    let bar_segments = build_bar_segments(shell, &providers, p);
+    let bar_segments = build_bar_segments(shell, &providers, &p);
     let trigger = Button::new("usage-bar-trigger")
         .ghost()
         .xsmall()
@@ -210,8 +210,7 @@ pub fn render(
                         .py(px(1.))
                         .rounded(px(4.))
                         .bg(with_alpha(p.muted, 0.14))
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
+                        .type_role(TypeRole::Micro)
                         .text_color(rgb(p.muted))
                         .child(usage_prefs.display_mode.short_label()),
                 )
@@ -230,7 +229,7 @@ pub fn render(
         })
         .trigger(trigger)
         .when(shell.usage_popover_open, |pop| {
-            pop.child(render_dual_popover(shell, &providers, p, cx))
+            pop.child(render_dual_popover(shell, &providers, &p, cx))
         });
 
     let refresh_btn = div()
@@ -247,14 +246,14 @@ pub fn render(
         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
             this.refresh_ai_usage(window, cx);
         }))
-        .child(refresh_icon(shell.usage_store.refreshing, px(12.), p));
+        .child(refresh_icon(shell.usage_store.refreshing, px(12.), &p));
 
     let mcp_active = shell.ui_prefs.mcp.enabled && shell.services.bridge.is_ok();
     let right_status = div()
         .flex()
         .items_center()
         .gap_2()
-        .text_size(px(11.))
+        .type_role(TypeRole::Secondary)
         .text_color(rgb(p.muted))
         .when(shell.usage_store.refreshing, |d| {
             d.child(
@@ -263,7 +262,7 @@ pub fn render(
                     .py(px(1.))
                     .rounded(px(4.))
                     .bg(with_alpha(p.accent, 0.12))
-                    .text_size(px(10.5))
+                    .type_role(TypeRole::Micro)
                     .text_color(rgb(p.accent))
                     .child("Syncing…"),
             )
@@ -301,7 +300,7 @@ pub fn render(
         );
 
     div()
-        .h(px(USAGE_BAR_HEIGHT))
+        .h(ui_rem(USAGE_BAR_HEIGHT))
         .flex_none()
         .px_2p5()
         .bg(rgb(p.sidebar2))
@@ -379,7 +378,7 @@ fn build_bar_segments(
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .text_size(px(11.))
+                .type_role(TypeRole::Secondary)
                 .child(
                     Icon::new(agent_icon(&AgentId::BuiltIn(agent)))
                         .size_3()
@@ -393,7 +392,7 @@ fn build_bar_segments(
                 .child(
                     div()
                         .text_color(rgb(p.text))
-                        .font_weight(FontWeight::MEDIUM)
+                        .font_weight(FontWeight::SEMIBOLD)
                         .child(summary_text),
                 )
                 .into_any_element(),
@@ -403,7 +402,7 @@ fn build_bar_segments(
     if out.is_empty() {
         out.push(
             div()
-                .text_size(px(11.))
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .child(if shell.usage_store.refreshing {
                     "Checking agent usage…"
@@ -458,14 +457,13 @@ fn render_left_overview_card(
                 .gap_1p5()
                 .child(
                     div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .type_role(TypeRole::SectionTitle)
                         .text_color(rgb(p.text))
                         .child("Usage"),
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child("· all agents"),
                 )
@@ -558,12 +556,12 @@ fn render_left_overview_card(
                 }
             }
             Some(s) => div()
-                .text_size(px(11.))
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .child(format_snapshot_compact(s, mode))
                 .into_any_element(),
             None => div()
-                .text_size(px(11.))
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .child("Waiting for usage…")
                 .into_any_element(),
@@ -604,7 +602,7 @@ fn render_left_overview_card(
                             .child(agent_icon_tile(agent, 20., 11.))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .type_role(TypeRole::Body)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(p.text))
                                     .child(agent.display_name()),
@@ -612,7 +610,7 @@ fn render_left_overview_card(
                             .when(acct_label != "System", |d| {
                                 d.child(
                                     div()
-                                        .text_size(px(11.))
+                                        .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.muted))
                                         .child(format!("· {acct_label}")),
                                 )
@@ -620,7 +618,7 @@ fn render_left_overview_card(
                             .when_some(reset, |d, r| {
                                 d.child(
                                     div()
-                                        .text_size(px(11.))
+                                        .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.muted))
                                         .truncate()
                                         .child(r),
@@ -637,7 +635,7 @@ fn render_left_overview_card(
     });
 
     div()
-        .w(px(LEFT_PANEL_WIDTH))
+        .w(ui_rem(LEFT_PANEL_WIDTH))
         .rounded(px(12.))
         .bg(rgb(p.popover))
         .border_1()
@@ -735,24 +733,29 @@ fn render_right_detail_card(
                 .gap_2p5()
                 .child(render_stacked_progress_rows(&s.windows, mode, 5., p))
                 .when_some(sync_note, |d, note| {
-                    d.child(div().text_size(px(10.5)).text_color(rgb(p.muted)).child(note))
+                    d.child(
+                        div()
+                            .type_role(TypeRole::Secondary)
+                            .text_color(rgb(p.muted))
+                            .child(note),
+                    )
                 })
                 .into_any_element()
         }
         Some(s) => div()
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .text_color(rgb(p.muted))
             .child(format_snapshot_compact(s, mode))
             .into_any_element(),
         None => div()
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .text_color(rgb(p.muted))
             .child("Not checked yet — click Refresh.")
             .into_any_element(),
     };
 
     let mut card = div()
-        .w(px(RIGHT_PANEL_WIDTH))
+        .w(ui_rem(RIGHT_PANEL_WIDTH))
         .rounded(px(12.))
         .bg(rgb(p.popover))
         .border_1()
@@ -784,15 +787,14 @@ fn render_right_detail_card(
                     .child(agent_icon_tile(provider, 22., 12.))
                     .child(
                         div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .type_role(TypeRole::SectionTitle)
                             .text_color(rgb(p.text))
                             .child(provider.display_name()),
                     ),
             )
             .child(
                 div()
-                    .text_size(px(11.))
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child(updated_caption),
             );
@@ -815,7 +817,7 @@ fn render_right_detail_card(
                     .gap_2()
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .type_role(TypeRole::Body)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(p.text))
                             .truncate()
@@ -899,7 +901,7 @@ fn render_right_detail_card(
                                 .flex_col()
                                 .child(
                                     div()
-                                        .text_size(px(12.))
+                                        .type_role(TypeRole::Body)
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(p.text))
                                         .truncate()
@@ -908,7 +910,7 @@ fn render_right_detail_card(
                                 .when_some(secondary_sub, |d, sub| {
                                     d.child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .type_role(TypeRole::Secondary)
                                             .text_color(rgb(p.muted))
                                             .truncate()
                                             .child(sub),
@@ -925,7 +927,7 @@ fn render_right_detail_card(
                         .child(div().w(px(26.)).child(progress_track(fill, col, 4., p)))
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .type_role(TypeRole::Secondary)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(p.text))
                                 .child(val),
@@ -933,7 +935,7 @@ fn render_right_detail_card(
                         .into_any_element(),
                     _ => div()
                         .flex_none()
-                        .text_size(px(11.))
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child("Not checked")
                         .into_any_element(),
@@ -954,7 +956,7 @@ fn render_right_detail_card(
                     .flex()
                     .items_center()
                     .justify_between()
-                    .text_size(px(11.))
+                    .type_role(TypeRole::Secondary)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(p.muted))
                     .child("Accounts")
@@ -996,15 +998,14 @@ fn render_right_detail_card(
                             .child(agent_icon_tile(provider, 22., 12.))
                             .child(
                                 div()
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .type_role(TypeRole::SectionTitle)
                                     .text_color(rgb(p.text))
                                     .child(provider.display_name()),
                             ),
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child(updated_caption),
                     ),
@@ -1039,14 +1040,14 @@ fn render_inline_metric_chip(
         .flex()
         .items_center()
         .gap_1p5()
-        .text_size(px(11.))
+        .type_role(TypeRole::Secondary)
         .child(div().text_color(rgb(p.muted)).child(w.label.clone()))
         .when(show_bar, |d| {
             d.child(div().w(px(28.)).child(progress_track(fill, color, 4., p)))
         })
         .child(
             div()
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(p.text))
                 .child(val),
         )
@@ -1080,7 +1081,7 @@ fn popover_footer_link(
         .flex()
         .items_center()
         .justify_between()
-        .text_size(px(12.))
+        .type_role(TypeRole::Body)
         .text_color(rgb(p.text))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(p.hover)))

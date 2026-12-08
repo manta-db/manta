@@ -35,6 +35,13 @@ pub struct Palette {
     pub danger: u32,
 }
 
+impl Palette {
+    /// Returns `true` when the primary background luminance is dark (`< 0.5`).
+    pub fn is_dark(&self) -> bool {
+        luminance(self.bg) < 0.5
+    }
+}
+
 pub const DARK: Palette = Palette {
     bg: 0x161618,
     sidebar: 0x1d1d20,
@@ -107,13 +114,187 @@ pub fn env_color(tag: EnvTag) -> u32 {
     }
 }
 
-pub const TITLE_BAR_HEIGHT: f32 = 36.0;
-pub const TAB_STRIP_HEIGHT: f32 = 34.0;
-pub const VIEW_TOOLBAR_HEIGHT: f32 = 36.0;
-pub const SUB_STRIP_HEIGHT: f32 = 32.0;
-pub const STATUS_FOOTER_HEIGHT: f32 = 28.0;
-pub const MODAL_HEADER_HEIGHT: f32 = 40.0;
-pub const MODAL_FOOTER_HEIGHT: f32 = 44.0;
+pub const BASE_REM_PX: f32 = 15.0;
+pub const DEFAULT_MONO_FONT_SIZE: f32 = 13.0;
+pub const MIN_MONO_FONT_SIZE: f32 = 12.0;
+pub const MAX_MONO_FONT_SIZE: f32 = 18.0;
+
+/// Clamp a mono font size to `12.0..=18.0` rounded to the nearest `0.5px`
+/// (falling back to [`DEFAULT_MONO_FONT_SIZE`] for non-finite inputs).
+pub fn clamp_mono_font_size(size: f32) -> f32 {
+    if !size.is_finite() {
+        return DEFAULT_MONO_FONT_SIZE;
+    }
+    let clamped = size.clamp(MIN_MONO_FONT_SIZE, MAX_MONO_FONT_SIZE);
+    (clamped * 2.0).round() * 0.5
+}
+
+/// Convert a pixel size at 100% UI scale to a `rem` multiplier against [`BASE_REM_PX`].
+pub const fn ui_rem_factor(px_at_100: f32) -> f32 {
+    px_at_100 / BASE_REM_PX
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TypeRole {
+    PageTitle,
+    ModalTitle,
+    SectionTitle,
+    Body,
+    ColHeader,
+    Secondary,
+    GroupLabel,
+    Micro,
+}
+
+impl TypeRole {
+    pub const ALL: [Self; 8] = [
+        Self::PageTitle,
+        Self::ModalTitle,
+        Self::SectionTitle,
+        Self::Body,
+        Self::ColHeader,
+        Self::Secondary,
+        Self::GroupLabel,
+        Self::Micro,
+    ];
+
+    pub const fn px_at_100(self) -> f32 {
+        match self {
+            Self::PageTitle => 20.0,
+            Self::ModalTitle => 16.0,
+            Self::SectionTitle => 13.5,
+            Self::Body => 13.0,
+            Self::ColHeader => 12.5,
+            Self::Secondary => 12.0,
+            Self::GroupLabel => 11.0,
+            Self::Micro => 11.0,
+        }
+    }
+
+    pub const fn rem_factor(self) -> f32 {
+        ui_rem_factor(self.px_at_100())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiScale {
+    S90,
+    #[default]
+    S100,
+    S110,
+    S120,
+    S130,
+}
+
+impl UiScale {
+    pub const ALL: [Self; 5] = [Self::S90, Self::S100, Self::S110, Self::S120, Self::S130];
+
+    pub const fn percent(self) -> u16 {
+        match self {
+            Self::S90 => 90,
+            Self::S100 => 100,
+            Self::S110 => 110,
+            Self::S120 => 120,
+            Self::S130 => 130,
+        }
+    }
+
+    pub const fn factor(self) -> f32 {
+        self.percent() as f32 / 100.0
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::S90 => "90%",
+            Self::S100 => "100%",
+            Self::S110 => "110%",
+            Self::S120 => "120%",
+            Self::S130 => "130%",
+        }
+    }
+
+    pub const fn step_up(self) -> Self {
+        match self {
+            Self::S90 => Self::S100,
+            Self::S100 => Self::S110,
+            Self::S110 => Self::S120,
+            Self::S120 | Self::S130 => Self::S130,
+        }
+    }
+
+    pub const fn step_down(self) -> Self {
+        match self {
+            Self::S90 | Self::S100 => Self::S90,
+            Self::S110 => Self::S100,
+            Self::S120 => Self::S110,
+            Self::S130 => Self::S120,
+        }
+    }
+
+    pub const fn from_percent(pct: u16) -> Option<Self> {
+        match pct {
+            90 => Some(Self::S90),
+            100 => Some(Self::S100),
+            110 => Some(Self::S110),
+            120 => Some(Self::S120),
+            130 => Some(Self::S130),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for UiScale {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct UiScaleVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for UiScaleVisitor {
+            type Value = UiScale;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a UI scale string (\"s90\"..\"s130\") or integer percentage (90..=130)")
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                u16::try_from(v)
+                    .ok()
+                    .and_then(UiScale::from_percent)
+                    .ok_or_else(|| E::invalid_value(serde::de::Unexpected::Unsigned(v), &self))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                u16::try_from(v)
+                    .ok()
+                    .and_then(UiScale::from_percent)
+                    .ok_or_else(|| E::invalid_value(serde::de::Unexpected::Signed(v), &self))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "s90" | "90" | "90%" => Ok(UiScale::S90),
+                    "s100" | "100" | "100%" => Ok(UiScale::S100),
+                    "s110" | "110" | "110%" => Ok(UiScale::S110),
+                    "s120" | "120" | "120%" => Ok(UiScale::S120),
+                    "s130" | "130" | "130%" => Ok(UiScale::S130),
+                    _ => Err(E::invalid_value(serde::de::Unexpected::Str(v), &self)),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(UiScaleVisitor)
+    }
+}
+
+pub const TITLE_BAR_HEIGHT: f32 = 38.0;
+pub const TAB_STRIP_HEIGHT: f32 = 36.0;
+pub const VIEW_TOOLBAR_HEIGHT: f32 = 38.0;
+pub const SUB_STRIP_HEIGHT: f32 = 34.0;
+pub const STATUS_FOOTER_HEIGHT: f32 = 30.0;
+pub const MODAL_HEADER_HEIGHT: f32 = 44.0;
+pub const MODAL_FOOTER_HEIGHT: f32 = 46.0;
 pub const MODAL_SM_WIDTH: f32 = 420.0;
 pub const MODAL_MD_WIDTH: f32 = 560.0;
 pub const MODAL_LG_WIDTH: f32 = 760.0;
@@ -124,6 +305,17 @@ pub const RIGHT_DOCK_DEFAULT_WIDTH: f32 = 360.0;
 pub const RIGHT_DOCK_MIN_WIDTH: f32 = 280.0;
 pub const RIGHT_DOCK_MAX_WIDTH: f32 = 560.0;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridMetrics {
+    pub mono_px: f32,
+    pub row_num_px: f32,
+    pub row_height: f32,
+    pub header_height: f32,
+    pub cell_px: f32,
+    pub char_px: f32,
+    pub type_char_px: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GridDensity {
@@ -133,18 +325,43 @@ pub enum GridDensity {
 }
 
 impl GridDensity {
-    pub const fn row_height(self) -> f32 {
-        match self {
-            Self::Standard => 28.0,
-            Self::Compact => 24.0,
+    pub fn metrics(self, base_mono_px: f32, ui_scale: f32) -> GridMetrics {
+        let base_mono_px = clamp_mono_font_size(base_mono_px);
+        let ui_scale = if ui_scale.is_finite() && ui_scale > 0.0 {
+            ui_scale
+        } else {
+            1.0
+        };
+        let mono_px = match self {
+            Self::Standard => base_mono_px,
+            Self::Compact => (base_mono_px - 1.0).max(11.0),
+        };
+        let row_num_px = (mono_px - 1.5).max(10.5);
+        let row_height = match self {
+            Self::Standard => (mono_px * 2.15).round().max(32.0),
+            Self::Compact => (mono_px * 2.0).round().max(26.0),
+        };
+        let header_height = (12.5 * ui_scale * 2.3).round().max(30.0);
+        let cell_px = self.cell_px();
+        let char_px = mono_px * 0.61;
+        let type_char_px = 11.0 * ui_scale * 0.56;
+        GridMetrics {
+            mono_px,
+            row_num_px,
+            row_height,
+            header_height,
+            cell_px,
+            char_px,
+            type_char_px,
         }
     }
 
-    pub const fn mono_size(self) -> f32 {
-        match self {
-            Self::Standard => 11.5,
-            Self::Compact => 11.0,
-        }
+    pub fn row_height(self) -> f32 {
+        self.metrics(DEFAULT_MONO_FONT_SIZE, 1.0).row_height
+    }
+
+    pub fn mono_size(self) -> f32 {
+        self.metrics(DEFAULT_MONO_FONT_SIZE, 1.0).mono_px
     }
 
     pub const fn cell_px(self) -> f32 {
@@ -188,15 +405,33 @@ pub const ER_CLUSTER_SWATCHES: [HighlightColor; 6] = [
 /// Returns `(rgb, alpha)` calibrated so compositing the highlight tint over row surfaces
 /// keeps WCAG AA (`>= 4.5`) text contrast in both dark and light themes.
 pub fn highlight_tint(palette: &Palette, color: HighlightColor) -> (u32, f32) {
-    let alpha = if luminance(palette.bg) < 0.5 {
-        0.15
-    } else {
-        0.11
-    };
-    (highlight_swatch_rgb(color), alpha)
+    let rgb = highlight_swatch_rgb(color);
+    let mut pct = if palette.is_dark() { 15u32 } else { 11u32 };
+    while pct > 6 {
+        let alpha = pct as f32 / 100.0;
+        let bg_ok = contrast(palette.text, blend_rgb(rgb, palette.bg, alpha)) >= 4.5;
+        let zebra_ok = contrast(palette.text, blend_rgb(rgb, palette.zebra, alpha)) >= 4.5;
+        if bg_ok && zebra_ok {
+            return (rgb, alpha);
+        }
+        pct -= 1;
+    }
+    (rgb, 0.06)
 }
 
-fn luminance(c: u32) -> f32 {
+/// Composite `fg` at `alpha` (`0.0..=1.0`) over opaque `bg` (`0xRRGGBB`).
+pub fn blend_rgb(fg: u32, bg: u32, alpha: f32) -> u32 {
+    let alpha = alpha.clamp(0.0, 1.0);
+    let ch = |shift: u32| {
+        let f = ((fg >> shift) & 0xff) as f32;
+        let b = ((bg >> shift) & 0xff) as f32;
+        ((f * alpha + b * (1.0 - alpha)).round().clamp(0.0, 255.0) as u32) << shift
+    };
+    ch(16) | ch(8) | ch(0)
+}
+
+/// WCAG relative luminance for an `0xRRGGBB` colour (`0.0..=1.0`).
+pub fn luminance(c: u32) -> f32 {
     let lin = |shift: u32| {
         let v = ((c >> shift) & 0xff) as f32 / 255.0;
         if v <= 0.03928 {
@@ -231,23 +466,13 @@ mod tests {
         HighlightColor::Pink,
     ];
 
-    /// `fg` composited at `alpha` over the opaque `bg`.
-    fn blend(fg: u32, bg: u32, alpha: f32) -> u32 {
-        let ch = |shift: u32| {
-            let f = ((fg >> shift) & 0xff) as f32;
-            let b = ((bg >> shift) & 0xff) as f32;
-            ((f * alpha + b * (1.0 - alpha)).round() as u32) << shift
-        };
-        ch(16) | ch(8) | ch(0)
-    }
-
     #[test]
     fn highlight_tints_keep_aa_text_contrast_in_dark_and_light() {
         for (name, p) in [("dark", DARK), ("light", LIGHT)] {
             for color in ALL_HIGHLIGHT_COLORS {
                 let (rgb, alpha) = highlight_tint(&p, color);
                 for (surface_name, surface) in [("bg", p.bg), ("zebra", p.zebra)] {
-                    let blended = blend(rgb, surface, alpha);
+                    let blended = blend_rgb(rgb, surface, alpha);
                     let r = contrast(p.text, blended);
                     assert!(
                         r >= 4.5,
@@ -256,5 +481,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn highlight_tint_steps_alpha_down_for_warm_light_surfaces() {
+        let warm_light = Palette {
+            bg: 0xfdf6e3,
+            zebra: 0xf5eedc,
+            text: 0x53686f,
+            ..LIGHT
+        };
+        let (rgb, alpha) = highlight_tint(&warm_light, HighlightColor::Red);
+        assert!(alpha < 0.11, "expected stepped-down alpha, got {alpha}");
+        assert!(alpha >= 0.06);
+        assert!(contrast(warm_light.text, blend_rgb(rgb, warm_light.bg, alpha)) >= 4.5);
+        assert!(contrast(warm_light.text, blend_rgb(rgb, warm_light.zebra, alpha)) >= 4.5);
     }
 }

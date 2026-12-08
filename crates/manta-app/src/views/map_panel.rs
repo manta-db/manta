@@ -9,9 +9,10 @@ use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::geo_map::{MapDataset, MapGeometry, SpatialSource, project_uniform};
-use manta_app::ui::chrome::empty_state;
+use manta_app::ui::chrome::{TypeStyleExt, empty_state};
 use manta_app::ui::components::{ghost_button, icon_button};
 use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette, save_ui_prefs, with_alpha};
+use manta_app::ui::tokens::TypeRole;
 use manta_core::driver::QueryResult;
 
 pub struct MapPanel {
@@ -129,7 +130,7 @@ impl Render for MapPanel {
                 .items_center()
                 .justify_center()
                 .child(empty_state(
-                    p,
+                    &p,
                     "No spatial columns detected — select WKT/EWKT (POINT, LINESTRING, POLYGON), GeoJSON, or lat/lng columns.",
                 ))
                 .into_any_element();
@@ -189,7 +190,7 @@ impl Render for MapPanel {
             .when(!has_multi_cols, |d| {
                 d.child(
                     div()
-                        .text_xs()
+                        .type_role(TypeRole::Body)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(p.text))
                         .child(source_desc),
@@ -197,7 +198,7 @@ impl Render for MapPanel {
             })
             .child(
                 div()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child(count_desc),
             )
@@ -207,7 +208,7 @@ impl Render for MapPanel {
                     .min_w_0()
                     .truncate()
                     .font_family(mono)
-                    .text_size(px(11.))
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child(bounds_desc),
             )
@@ -218,7 +219,12 @@ impl Render for MapPanel {
                         .flex()
                         .items_center()
                         .gap_1()
-                        .child(div().text_xs().text_color(rgb(color)).child(msg))
+                        .child(
+                            div()
+                                .type_role(TypeRole::Secondary)
+                                .text_color(rgb(color))
+                                .child(msg),
+                        )
                         .child(
                             icon_button("map-dismiss-status", IconName::Close, "Dismiss")
                                 .xsmall()

@@ -5,28 +5,41 @@ use gpui_kit::component::{Selectable, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::fk_nav::{FkTarget, PeekState};
-use manta_app::ui::tokens::Palette;
+use manta_app::ui::chrome::TypeStyleExt;
+use manta_app::ui::theme_runtime::mono_font_size;
+use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_core::driver::Value;
 
-use crate::views::data_grid::MONO_SIZE;
-
 /// Renders the contents of a peek (loading, referenced row fields, empty, or error).
-pub fn peek_body(p: &Palette, state: &PeekState, table: &str, mono: SharedString) -> Div {
+pub fn peek_body(
+    p: &Palette,
+    state: &PeekState,
+    table: &str,
+    mono: SharedString,
+    cx: &App,
+) -> Div {
     let body = div().flex().flex_col().gap_1();
     match state {
-        PeekState::Loading => {
-            body.child(div().text_xs().text_color(rgb(p.muted)).child("Loading…"))
-        }
+        PeekState::Loading => body.child(
+            div()
+                .type_role(TypeRole::Secondary)
+                .text_color(rgb(p.muted))
+                .child("Loading…"),
+        ),
         PeekState::Missing => body.child(
             div()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .child(format!("No matching row in {table}")),
         ),
-        PeekState::Failed(err) => {
-            body.child(div().text_xs().text_color(rgb(p.danger)).child(err.clone()))
-        }
+        PeekState::Failed(err) => body.child(
+            div()
+                .type_role(TypeRole::Secondary)
+                .text_color(rgb(p.danger))
+                .child(err.clone()),
+        ),
         PeekState::Row(columns, values) => {
+            let mono_px = mono_font_size(cx);
             body.children(columns.iter().enumerate().map(|(i, col)| {
                 let val = values.get(i).unwrap_or(&Value::Null);
                 div()
@@ -35,7 +48,7 @@ pub fn peek_body(p: &Palette, state: &PeekState, table: &str, mono: SharedString
                     .gap_0p5()
                     .child(
                         div()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .truncate()
                             .child(col.name.clone()),
@@ -43,7 +56,7 @@ pub fn peek_body(p: &Palette, state: &PeekState, table: &str, mono: SharedString
                     .child(
                         div()
                             .font_family(mono.clone())
-                            .text_size(px(MONO_SIZE))
+                            .text_size(px(mono_px))
                             .when(*val == Value::Null, |d| d.italic().text_color(rgb(p.muted)))
                             .child(val.to_string()),
                     )
@@ -59,6 +72,7 @@ pub fn peek_popover_card(
     target: &FkTarget,
     state: &PeekState,
     mono: SharedString,
+    cx: &App,
     on_open_tab: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
     div()
@@ -72,8 +86,7 @@ pub fn peek_popover_card(
                 .pb_1p5()
                 .border_b_1()
                 .border_color(rgb(p.border))
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
+                .type_role(TypeRole::SectionTitle)
                 .truncate()
                 .child(target.tab_title()),
         )
@@ -82,7 +95,7 @@ pub fn peek_popover_card(
                 .id("fk-peek-popover-body")
                 .max_h(px(260.))
                 .overflow_y_scroll()
-                .child(peek_body(p, state, &target.table, mono)),
+                .child(peek_body(p, state, &target.table, mono, cx)),
         )
         .child(
             div()
@@ -99,7 +112,12 @@ pub fn peek_popover_card(
                         .ghost()
                         .on_click(on_open_tab),
                 )
-                .child(div().text_xs().text_color(rgb(p.muted)).child("Esc")),
+                .child(
+                    div()
+                        .type_role(TypeRole::Micro)
+                        .text_color(rgb(p.muted))
+                        .child("Esc"),
+                ),
         )
 }
 

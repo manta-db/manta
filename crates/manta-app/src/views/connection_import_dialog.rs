@@ -18,11 +18,12 @@ use manta_app::connection_import::{
     ClientKind, ImportCandidate, ScanReport, import_from_file, scan_client_default_paths,
 };
 use manta_app::project_detect::detect_project_connections;
-use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec};
+use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec, ui_rem};
 use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, composite, engine_badge, env_dot, ghost_button, pill, primary_button,
 };
 use manta_app::ui::theme_runtime::palette;
+use manta_app::ui::tokens::TypeRole;
 use manta_core::connection::{ConnectionConfig, EngineKind, normalize_group};
 use manta_drivers::store::ConnectionStore;
 use tokio::runtime::Handle;
@@ -644,7 +645,7 @@ impl Render for ImportConnectionsDialog {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_xs()
+                                    .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.muted))
                                     .child(path_note),
                             )
@@ -699,7 +700,7 @@ impl Render for ImportConnectionsDialog {
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child(
                             "Scans .env*, docker-compose*.yml, prisma/schema.prisma, config/database.yml, and SQLite files.",
@@ -710,11 +711,11 @@ impl Render for ImportConnectionsDialog {
 
         let list_view: AnyElement = if self.scanning {
             div()
-                .h(px(LIST_HEIGHT))
+                .h(ui_rem(LIST_HEIGHT))
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_xs()
+                .type_role(TypeRole::Body)
                 .text_color(rgb(p.muted))
                 .child("Scanning…")
                 .into_any_element()
@@ -733,19 +734,19 @@ impl Render for ImportConnectionsDialog {
                 }
             };
             div()
-                .h(px(LIST_HEIGHT))
+                .h(ui_rem(LIST_HEIGHT))
                 .flex()
                 .items_center()
                 .justify_center()
                 .px_4()
-                .text_xs()
+                .type_role(TypeRole::Body)
                 .text_color(rgb(p.muted))
                 .child(empty_msg)
                 .into_any_element()
         } else {
             div()
                 .id("import-candidates-list")
-                .h(px(LIST_HEIGHT))
+                .h(ui_rem(LIST_HEIGHT))
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
@@ -811,7 +812,7 @@ impl Render for ImportConnectionsDialog {
                                         .gap_1p5()
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .type_role(TypeRole::Body)
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .truncate()
                                                 .child(cfg.name.clone()),
@@ -820,7 +821,7 @@ impl Render for ImportConnectionsDialog {
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.muted))
                                         .truncate()
                                         .child(summary),
@@ -906,7 +907,7 @@ impl Render for ImportConnectionsDialog {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .type_role(TypeRole::Secondary)
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(p.muted))
                                         .child(format!(
@@ -948,8 +949,9 @@ impl Render for ImportConnectionsDialog {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(rgb(p.muted))
+                                    .type_role(TypeRole::Body)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(p.text))
                                     .child("Group:"),
                             )
                             .child(
@@ -960,7 +962,12 @@ impl Render for ImportConnectionsDialog {
                             ),
                     )
                     .when_some(self.skipped_summary.clone(), |d, summary| {
-                        d.child(div().text_xs().text_color(rgb(p.muted)).child(summary))
+                        d.child(
+                            div()
+                                .type_role(TypeRole::Secondary)
+                                .text_color(rgb(p.muted))
+                                .child(summary),
+                        )
                     })
                     .when(!self.warnings.is_empty(), |d| {
                         d.child(
@@ -969,7 +976,10 @@ impl Render for ImportConnectionsDialog {
                                 .flex_col()
                                 .gap_0p5()
                                 .children(self.warnings.iter().take(3).cloned().map(|w| {
-                                    div().text_xs().text_color(rgb(p.warning)).child(w)
+                                    div()
+                                        .type_role(TypeRole::Secondary)
+                                        .text_color(rgb(p.warning))
+                                        .child(w)
                                 })),
                         )
                     }),
@@ -980,7 +990,7 @@ impl Render for ImportConnectionsDialog {
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.danger))
                 .child(status)
                 .into_any_element()

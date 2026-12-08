@@ -17,12 +17,13 @@ use manta_app::state::{
     TabState, WorktreeState, pane_drop_zone,
 };
 use manta_app::ui::brand::agent_icon;
-use manta_app::ui::chrome::empty_state;
+use manta_app::ui::chrome::{TypeStyleExt, empty_state, ui_rem};
 use manta_app::ui::components::{
     card, empty_view, engine_badge, env_dot, focus_on_press, ghost_button, icon_button,
     outline_button, primary_button,
 };
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
+use manta_app::ui::tokens::{TAB_STRIP_HEIGHT, TypeRole};
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 
 use super::Shell;
@@ -63,7 +64,7 @@ fn render_agent_error_banner(shell: &Shell, cx: &mut Context<Shell>) -> Option<D
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_xs()
+                    .type_role(TypeRole::Body)
                     .text_color(rgb(p.danger))
                     .child(err),
             )
@@ -193,8 +194,7 @@ fn render_pending_connection(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
+                .type_role(TypeRole::SectionTitle)
                 .truncate()
                 .child(conn.name.clone()),
         )
@@ -208,7 +208,7 @@ fn render_pending_connection(
     let body = match shell.databases.get(&conn.id) {
         None | Some(Loadable::Loading) => card(cx)
             .w_full()
-            .max_w(px(460.))
+            .max_w(ui_rem(460.))
             .p_5()
             .flex()
             .flex_col()
@@ -216,7 +216,7 @@ fn render_pending_connection(
             .child(header)
             .child(
                 div()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child("Connecting and resolving databases…"),
             )
@@ -225,7 +225,7 @@ fn render_pending_connection(
         Some(Loadable::Failed(err)) => {
             let mut panel = card(cx)
                 .w_full()
-                .max_w(px(520.))
+                .max_w(ui_rem(520.))
                 .p_5()
                 .flex()
                 .flex_col()
@@ -248,11 +248,11 @@ fn render_pending_connection(
                     panel
                         .child(
                             div()
-                                .text_sm()
+                                .type_role(TypeRole::Body)
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(format!("First connection to SSH host {host}:{port}")),
                         )
-                        .child(div().text_xs().text_color(rgb(p.muted)).child(
+                        .child(div().type_role(TypeRole::Secondary).text_color(rgb(p.muted)).child(
                             "Its host key is not known yet. Verify that this fingerprint matches the server before trusting it:",
                         ))
                         .child(
@@ -263,7 +263,7 @@ fn render_pending_connection(
                                 .border_1()
                                 .border_color(rgb(p.border))
                                 .font_family(mono_font(cx))
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .child(fingerprint.clone()),
                         )
                         .child(
@@ -306,12 +306,12 @@ fn render_pending_connection(
                     panel
                         .child(
                             div()
-                                .text_sm()
+                                .type_role(TypeRole::Body)
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(p.warning))
                                 .child(format!("SSH host key changed for {host}:{port}")),
                         )
-                        .child(div().text_xs().text_color(rgb(p.muted)).child(
+                        .child(div().type_role(TypeRole::Secondary).text_color(rgb(p.muted)).child(
                             "The server's host key does not match the one on record. Verify the fingerprint with your administrator before retrying.",
                         ))
                         .child(
@@ -322,7 +322,7 @@ fn render_pending_connection(
                                 .border_1()
                                 .border_color(rgb(p.border))
                                 .font_family(mono_font(cx))
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .child(fingerprint.clone()),
                         )
                         .child(
@@ -352,7 +352,7 @@ fn render_pending_connection(
                     panel
                         .child(
                             div()
-                                .text_xs()
+                                .type_role(TypeRole::Body)
                                 .text_color(rgb(p.danger))
                                 .child(msg.clone()),
                         )
@@ -501,14 +501,14 @@ fn schema_dirty(shell: &Shell, key: &WorktreeKey, tab: &TabState, cx: &App) -> b
     }
 }
 
-/// The strip's background row (34px tall, like a tab).
+/// The strip's background row (`TAB_STRIP_HEIGHT` tall, like a tab).
 fn strip_frame(cx: &mut Context<Shell>) -> Div {
     let p = palette(cx);
     div()
         .flex()
         .flex_none()
         .items_center()
-        .h(px(34.))
+        .h(ui_rem(TAB_STRIP_HEIGHT))
         .bg(rgb(p.tabbar))
         .border_b_1()
         .border_color(rgb(p.border))
@@ -520,7 +520,7 @@ fn plus_slot(shell: &Shell, group: Option<GroupId>, cx: &mut Context<Shell>) -> 
         .flex()
         .flex_none()
         .items_center()
-        .h(px(34.))
+        .h(ui_rem(TAB_STRIP_HEIGHT))
         .px_1p5()
         .child(plus_menu(shell, &shell.plus_menu, group, cx))
 }
@@ -579,28 +579,33 @@ fn tab_strip(
                     .flex_none()
                     .items_center()
                     .gap_1p5()
-                    .h(px(34.))
+                    .h(ui_rem(TAB_STRIP_HEIGHT))
                     .pl_3()
                     .pr_1p5()
                     .border_r_1()
                     .border_color(rgb(p.border))
-                    .text_sm()
                     .cursor_pointer()
-                    .text_color(rgb(if shown { p.text } else { p.muted }))
                     .when(shown, |d| {
-                        d.bg(rgb(p.panel)).child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .right_0()
-                                .bottom_0()
-                                .h(px(2.))
-                                .when(focused, |d| d.bg(rgb(p.accent)))
-                                // Grey: `muted` at half strength over the `panel` fill.
-                                .when(!focused, |d| d.bg(rgb(p.muted)).opacity(0.5)),
-                        )
+                        d.type_role(TypeRole::SectionTitle)
+                            .text_color(rgb(p.text))
+                            .bg(rgb(p.panel))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .h(px(2.))
+                                    .when(focused, |d| d.bg(rgb(p.accent)))
+                                    // Grey: `muted` at half strength over the `panel` fill.
+                                    .when(!focused, |d| d.bg(rgb(p.muted)).opacity(0.5)),
+                            )
                     })
-                    .when(!shown, |d| d.hover(|s| s.bg(rgb(p.hover))))
+                    .when(!shown, |d| {
+                        d.type_role(TypeRole::Body)
+                            .text_color(rgb(p.muted))
+                            .hover(|s| s.bg(rgb(p.hover)))
+                    })
                     .when(dragging, |d| d.opacity(0.4))
                     .when_some(bar, |d, left| {
                         d.child(
@@ -642,7 +647,7 @@ fn tab_strip(
                     .child(Icon::new(tab_icon(shell, tab)).size_3p5().flex_none())
                     .child(
                         div()
-                            .max_w(px(260.))
+                            .max_w(ui_rem(260.))
                             .truncate()
                             .child(tab_label(shell, key, tab)),
                     )
@@ -764,14 +769,15 @@ impl Render for DraggedTab {
             .flex()
             .items_center()
             .gap_1p5()
-            .h(px(30.))
+            .h(ui_rem(30.))
             .px_3()
             .rounded_md()
             .bg(rgb(p.selected))
             .border_1()
             .border_color(rgb(p.popover_border))
             .shadow_lg()
-            .text_sm()
+            .type_role(TypeRole::Body)
+            .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(p.text))
             .child(Icon::new(self.icon).size_3p5())
             .child(self.title.clone())
@@ -1142,36 +1148,36 @@ fn pane(
         TabKind::Table { .. } | TabKind::Schema { .. } => {
             match shell.tables.get(&(key.clone(), id)) {
                 Some((view, _)) => view.clone().into_any_element(),
-                None => empty_state(p, "Loading…").into_any_element(),
+                None => empty_state(&p, "Loading…").into_any_element(),
             }
         }
         TabKind::NewTable { .. } => match shell.new_tables.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
-            None => empty_state(p, "Loading…").into_any_element(),
+            None => empty_state(&p, "Loading…").into_any_element(),
         },
         TabKind::Query { .. } => match shell.queries.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
-            None => empty_state(p, "Loading…").into_any_element(),
+            None => empty_state(&p, "Loading…").into_any_element(),
         },
         TabKind::Result { .. } => match shell.results.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
-            None => empty_state(p, "Loading…").into_any_element(),
+            None => empty_state(&p, "Loading…").into_any_element(),
         },
         TabKind::ErDiagram { .. } => match shell.er_diagrams.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
-            None => empty_state(p, "Loading…").into_any_element(),
+            None => empty_state(&p, "Loading…").into_any_element(),
         },
         TabKind::Routine { .. } => match shell.routine_views.get(&(key.clone(), id)) {
             Some(view) => view.clone().into_any_element(),
-            None => empty_state(p, "Loading…").into_any_element(),
+            None => empty_state(&p, "Loading…").into_any_element(),
         },
         TabKind::CompareSync => match shell.compare_syncs.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
-            None => empty_state(p, "Loading…").into_any_element(),
+            None => empty_state(&p, "Loading…").into_any_element(),
         },
         TabKind::ServerDashboard => match shell.server_dashboards.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
-            None => empty_state(p, "Loading…").into_any_element(),
+            None => empty_state(&p, "Loading…").into_any_element(),
         },
         TabKind::Cli { .. } => match shell.cli_tabs.get(&(key.clone(), id)) {
             Some(cli) => cli.render(cx).into_any_element(),

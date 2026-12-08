@@ -11,14 +11,15 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::backup::temp_secrets::TempSecretDir;
 use manta_app::state::TabId;
-use manta_app::ui::chrome::sub_strip_frame;
+use manta_app::ui::chrome::{TypeStyleExt as _, sub_strip_frame};
 use manta_app::ui::components::{access_pill, engine_badge, env_dot, pill};
-use manta_app::ui::theme_runtime::{mono_font, palette, terminal_font, with_alpha};
-use manta_app::ui::tokens::{LIGHT, Palette};
+use manta_app::ui::theme_runtime::{
+    mono_font, mono_font_size, palette, terminal_font, terminal_palette, with_alpha,
+};
+use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_core::agent::AgentId;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
 use manta_drivers::ssh::ActiveTunnel;
-use manta_terminal::colors::{TERMINAL_DARK, TERMINAL_LIGHT};
 use manta_terminal::view::TerminalView;
 
 /// What the status strip shows; set at launch and, like the token's scope, updated when the
@@ -57,14 +58,16 @@ pub struct AgentTab {
     pub _exit_watch: Subscription,
 }
 
-/// Gives `terminal` the palette of the active theme and the terminal font. Call when the
-/// terminal is created and whenever the theme changes.
+/// Gives `terminal` the palette, font family and font size of the active theme. Call when the
+/// terminal is created and whenever the theme or mono font size changes.
 pub fn style_terminal(terminal: &Entity<TerminalView>, cx: &mut App) {
-    let light = palette(cx).terminal_bg == LIGHT.terminal_bg;
+    let pal = terminal_palette(cx);
     let font = terminal_font(cx);
+    let font_size = mono_font_size(cx);
     terminal.update(cx, |view, cx| {
-        view.set_palette(if light { TERMINAL_LIGHT } else { TERMINAL_DARK }, cx);
+        view.set_palette(pal, cx);
         view.set_font_family(font, cx);
+        view.set_font_size(font_size, cx);
     });
 }
 
@@ -96,7 +99,7 @@ impl AgentTab {
             .child(self.status_strip(cx))
             .when(self.status.cli_missing, |d| {
                 d.child(
-                    strip(p)
+                    strip(&p)
                         .text_color(rgb(p.warning))
                         .child("`manta` CLI not found next to the app — build it with `cargo build -p manta-cli`"),
                 )
@@ -151,7 +154,7 @@ impl AgentTab {
                     .font_family(mono_font(cx))
                     .child(path),
             );
-        strip(p)
+        strip(&p)
             .text_color(rgb(p.muted))
             .child(
                 div()
@@ -176,7 +179,7 @@ impl AgentTab {
 }
 
 fn strip(p: &Palette) -> Div {
-    sub_strip_frame(p).gap_3().text_xs()
+    sub_strip_frame(p).gap_3().type_role(TypeRole::Secondary)
 }
 
 /// Status strip metadata for an interactive native database CLI terminal (`psql`, `mysql`,
@@ -221,7 +224,7 @@ impl CliTab {
     pub fn render(&self, cx: &App) -> Div {
         let p = palette(cx);
         let s = &self.status;
-        let header = strip(p)
+        let header = strip(&p)
             .text_color(rgb(p.muted))
             .child(
                 div()

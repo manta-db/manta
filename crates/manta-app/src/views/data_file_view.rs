@@ -1,6 +1,7 @@
 //! Standalone Data Files view (no database connection required): inspect, filter, find & replace,
 //! deduplicate, view column statistics, and save CSV / TSV / JSON / JSONL (XLSX opens read-only).
 
+use std::cell::RefCell;
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -15,13 +16,19 @@ use manta_app::data_file::{DataFileDoc, MAX_DATA_FILE_ROWS};
 use manta_app::export::dialog::thousands;
 use manta_app::export::options::Delimiter;
 use manta_app::import::DataFormat;
-use manta_app::ui::chrome::{empty_state, status_footer_frame, sub_strip_frame, view_toolbar_frame};
+use manta_app::ui::chrome::{
+    TypeStyleExt, empty_state, status_footer_frame, sub_strip_frame, ui_rem, view_toolbar_frame,
+};
 use manta_app::ui::components::{danger_button, ghost_button, icon_button, pill, primary_button};
-use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette, save_ui_prefs, with_alpha};
+use manta_app::ui::theme_runtime::{
+    current_ui_prefs, mono_font, mono_font_size, palette, save_ui_prefs, ui_scale_factor,
+    with_alpha,
+};
+use manta_app::ui::tokens::{GridMetrics, TypeRole};
 use manta_core::connection::EngineKind;
 use manta_core::driver::QueryResult;
 
-use crate::views::data_grid::{self, WheelGlide, column_widths};
+use crate::views::data_grid::{self, WheelGlide, column_widths_with_metrics};
 
 pub enum DataFileEvent {
     Closed,
@@ -37,7 +44,7 @@ pub struct DataFileView {
     doc: DataFileDoc,
     connections: Vec<(String, String, EngineKind)>,
     filtered: QueryResult,
-    col_widths: Vec<Pixels>,
+    col_widths: RefCell<(GridMetrics, Vec<Pixels>)>,
     filter_input: Entity<InputState>,
     show_sql: bool,
     sql_input: Entity<InputState>,
@@ -67,7 +74,8 @@ impl DataFileView {
         cx: &mut Context<Self>,
     ) -> Self {
         let filtered = doc.result.clone();
-        let col_widths = column_widths(&filtered);
+        let m = Self::grid_metrics(cx);
+        let col_widths = RefCell::new((m, column_widths_with_metrics(&filtered, m)));
         let filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter rows (or column:term)…")
         });
@@ -132,11 +140,27 @@ impl DataFileView {
         cx.notify();
     }
 
+    fn grid_metrics(cx: &App) -> GridMetrics {
+        current_ui_prefs(cx)
+            .grid_density
+            .metrics(mono_font_size(cx), ui_scale_factor(cx))
+    }
+
+    fn widths_for(&self, m: GridMetrics) -> Vec<Pixels> {
+        let mut cache = self.col_widths.borrow_mut();
+        if cache.0 != m {
+            cache.1 = column_widths_with_metrics(&self.filtered, m);
+            cache.0 = m;
+        }
+        cache.1.clone()
+    }
+
     fn refresh_filtered(&mut self, cx: &mut Context<Self>) {
         let query = self.filter_input.read(cx).value().to_string();
         let indices = self.doc.filtered_indices(&query);
         self.filtered = self.doc.view_for_indices(&indices);
-        self.col_widths = column_widths(&self.filtered);
+        let m = Self::grid_metrics(cx);
+        *self.col_widths.borrow_mut() = (m, column_widths_with_metrics(&self.filtered, m));
         cx.notify();
     }
 
@@ -171,7 +195,9 @@ impl DataFileView {
                         let count = qr.rows.len();
                         let ms = qr.execution_time_ms;
                         this.filtered = qr;
-                        this.col_widths = column_widths(&this.filtered);
+                        let m = Self::grid_metrics(cx);
+                        *this.col_widths.borrow_mut() =
+                            (m, column_widths_with_metrics(&this.filtered, m));
                         this.sql_active = true;
                         this.status = Some((
                             true,
@@ -401,7 +427,7 @@ impl Render for DataFileView {
             "Remove exact duplicate rows"
         };
 
-        let toolbar = view_toolbar_frame(p)
+        let toolbar = view_toolbar_frame(&p)
             .w_full()
             .min_w_0()
             .flex_wrap()
@@ -415,8 +441,7 @@ impl Render for DataFileView {
                     .child(
                         div()
                             .font_family(mono.clone())
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .type_role(TypeRole::SectionTitle)
                             .child(title),
                     )
                     .child(pill(
@@ -550,9 +575,9 @@ impl Render for DataFileView {
             );
 
         let discard_banner = self.confirm_discard.then(|| {
-            sub_strip_frame(p)
+            sub_strip_frame(&p)
                 .bg(with_alpha(p.warning, 0.12))
-                .text_xs()
+                .type_role(TypeRole::Body)
                 .child(
                     div()
                         .flex_1()
@@ -591,9 +616,9 @@ impl Render for DataFileView {
         });
 
         let sql_strip = self.show_sql.then(|| {
-            sub_strip_frame(p)
+            sub_strip_frame(&p)
                 .w_full()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .gap_1p5()
                 .child(pill(
                     "DuckDB",
@@ -674,8 +699,8 @@ impl Render for DataFileView {
                     m
                 });
 
-            sub_strip_frame(p)
-                .text_xs()
+            sub_strip_frame(&p)
+                .type_role(TypeRole::Secondary)
                 .child(col_picker)
                 .child(div().w(px(170.)).child(Input::new(&self.find_input).xsmall()))
                 .child(div().w(px(170.)).child(Input::new(&self.replace_input).xsmall()))
@@ -689,31 +714,37 @@ impl Render for DataFileView {
         });
 
         let grid: AnyElement = if self.filtered.columns.is_empty() {
-            empty_state(p, "Empty file — no columns found").into_any_element()
+            empty_state(&p, "Empty file — no columns found").into_any_element()
         } else {
-            let widths = self.col_widths.clone();
-            let header = data_grid::header_row(
-                p,
+            let m = Self::grid_metrics(cx);
+            let widths = self.widths_for(m);
+            let header = data_grid::header_row_with_metrics(
+                &p,
+                m,
                 self.filtered.columns.iter().enumerate().map(|(c, col)| {
-                    data_grid::header_cell(p, c, widths[c], col, false, None)
+                    data_grid::header_cell_with_metrics(&p, m, c, widths[c], col, false, None)
                 }),
             );
             let rows = uniform_list(
                 "df-rows",
                 self.filtered.rows.len(),
-                cx.processor(|this, range: Range<usize>, window, _cx| {
-                    data_grid::read_only_rows(
-                        p,
+                cx.processor(move |this, range: Range<usize>, window, cx| {
+                    let m = Self::grid_metrics(cx);
+                    let widths = this.widths_for(m);
+                    data_grid::read_only_rows_with_metrics(
+                        &p,
+                        m,
                         &this.filtered,
-                        &this.col_widths,
+                        &widths,
                         range,
                         &this.h_scroll,
                         window,
                     )
                 }),
             );
-            data_grid::frame(
+            data_grid::frame_with_metrics(
                 cx,
+                m,
                 header,
                 rows,
                 &widths,
@@ -761,21 +792,31 @@ impl Render for DataFileView {
                     .flex()
                     .justify_between()
                     .py(px(2.))
-                    .child(div().text_color(rgb(p.muted)).child(k))
-                    .child(div().font_family(mono.clone()).child(v))
+                    .child(
+                        div()
+                            .type_role(TypeRole::Secondary)
+                            .text_color(rgb(p.muted))
+                            .child(k),
+                    )
+                    .child(
+                        div()
+                            .type_role(TypeRole::Body)
+                            .font_family(mono.clone())
+                            .child(v),
+                    )
             };
 
             div()
                 .id("df-stats-drawer")
                 .flex_none()
-                .w(px(260.))
+                .w(ui_rem(260.))
                 .h_full()
                 .overflow_y_scroll()
                 .bg(rgb(p.sidebar2))
                 .border_l_1()
                 .border_color(rgb(p.border))
                 .p_3()
-                .text_xs()
+                .type_role(TypeRole::Body)
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -786,7 +827,7 @@ impl Render for DataFileView {
                         .justify_between()
                         .child(
                             div()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .type_role(TypeRole::GroupLabel)
                                 .text_color(rgb(p.muted))
                                 .child("COLUMN STATS"),
                         )
@@ -794,7 +835,7 @@ impl Render for DataFileView {
                 )
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child(format!(
                             "Stats cover full loaded file ({} rows)",
@@ -813,7 +854,7 @@ impl Render for DataFileView {
                             d.child(
                                 div()
                                     .pt_2()
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .type_role(TypeRole::GroupLabel)
                                     .text_color(rgb(p.muted))
                                     .child("TOP VALUES"),
                             )
@@ -826,17 +867,23 @@ impl Render for DataFileView {
                                         div()
                                             .min_w_0()
                                             .truncate()
+                                            .type_role(TypeRole::Body)
                                             .font_family(mono.clone())
                                             .child(val),
                                     )
-                                    .child(div().text_color(rgb(p.muted)).child(format!("{cnt}")))
+                                    .child(
+                                        div()
+                                            .type_role(TypeRole::Secondary)
+                                            .text_color(rgb(p.muted))
+                                            .child(format!("{cnt}")),
+                                    )
                             }))
                         })
                 })
         });
 
-        let footer = status_footer_frame(p)
-            .text_xs()
+        let footer = status_footer_frame(&p)
+            .type_role(TypeRole::Secondary)
             .text_color(rgb(p.muted))
             .child(format!(
                 "{} / {} rows · {} cols{}",

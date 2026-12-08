@@ -14,7 +14,8 @@ use crate::export::{ExportSettings, SqlOptions};
 use crate::history::DEFAULT_SHARE;
 use crate::import::CsvImportDefaults;
 use crate::mcp::McpSettings;
-use crate::ui::tokens::GridDensity;
+use crate::ui::theme_catalog::{DEFAULT_DARK_THEME_ID, DEFAULT_LIGHT_THEME_ID};
+use crate::ui::tokens::{DEFAULT_MONO_FONT_SIZE, GridDensity, UiScale, clamp_mono_font_size};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -302,6 +303,14 @@ impl AiAgentPrefs {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UiPrefs {
     pub theme: ThemePref,
+    /// Selected dark theme preset id (used when resolved mode is dark).
+    pub dark_theme_id: String,
+    /// Selected light theme preset id (used when resolved mode is light).
+    pub light_theme_id: String,
+    /// Global UI zoom scale (90%..=130%).
+    pub ui_scale: UiScale,
+    /// Monospace font size in pixels for editors, grids, and terminal (clamped to `12.0..=18.0`).
+    pub mono_font_size: f32,
     /// Whether the unified left Explorer sidebar is collapsed.
     pub explorer_collapsed: bool,
     /// Whether the Connections section in the unified Explorer stays pinned open.
@@ -365,6 +374,10 @@ impl Default for UiPrefs {
     fn default() -> Self {
         Self {
             theme: ThemePref::default(),
+            dark_theme_id: DEFAULT_DARK_THEME_ID.to_string(),
+            light_theme_id: DEFAULT_LIGHT_THEME_ID.to_string(),
+            ui_scale: UiScale::default(),
+            mono_font_size: DEFAULT_MONO_FONT_SIZE,
             explorer_collapsed: false,
             explorer_pin_connections: false,
             right_dock_open: false,
@@ -445,6 +458,27 @@ impl UiPrefs {
             .and_then(|v| serde_json::from_value(v.clone()).ok())
         {
             prefs.theme = t;
+        }
+        if let Some(id) = parse_non_empty_trimmed(&value, "dark_theme_id") {
+            prefs.dark_theme_id = id;
+        }
+        if let Some(id) = parse_non_empty_trimmed(&value, "light_theme_id") {
+            prefs.light_theme_id = id;
+        }
+        if let Some(scale) = value.get("ui_scale").and_then(|v| {
+            v.as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .and_then(UiScale::from_percent)
+                .or_else(|| serde_json::from_value(v.clone()).ok())
+        }) {
+            prefs.ui_scale = scale;
+        }
+        if let Some(size) = value
+            .get("mono_font_size")
+            .and_then(|v| v.as_f64())
+            .filter(|size| size.is_finite())
+        {
+            prefs.mono_font_size = clamp_mono_font_size(size as f32);
         }
         if let Some(b) = value.get("explorer_collapsed").and_then(|v| v.as_bool()) {
             prefs.explorer_collapsed = b;
@@ -701,6 +735,16 @@ impl UiPrefs {
         f.sync_all()?;
         std::fs::rename(&tmp, path)
     }
+}
+
+/// Returns the trimmed string at `key` if it is a non-empty JSON string.
+fn parse_non_empty_trimmed(value: &serde_json::Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// `export` read leaf by leaf: a leaf the option types reject (wrong type, unknown variant) keeps
@@ -1028,6 +1072,55 @@ mod tests {
         assert_eq!(
             removed.ai_agents.active_account_id(BuiltInAgent::ClaudeCode),
             SYSTEM_ACCOUNT_ID
+        );
+    }
+
+    #[test]
+    fn appearance_prefs_round_trip() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("ui.json");
+        let want = UiPrefs {
+            dark_theme_id: "dracula".into(),
+            light_theme_id: "github-light".into(),
+            ui_scale: UiScale::S120,
+            mono_font_size: 15.5,
+            ..UiPrefs::default()
+        };
+        want.save(&p).unwrap();
+        assert_eq!(UiPrefs::load(&p), want);
+    }
+
+    #[test]
+    fn appearance_prefs_load_is_backwards_compatible_and_tolerant() {
+        let legacy = load_text(r#"{"theme": "dark"}"#);
+        assert_eq!(legacy.theme, ThemePref::Dark);
+        assert_eq!(legacy.dark_theme_id, "manta-dark");
+        assert_eq!(legacy.light_theme_id, "manta-light");
+        assert_eq!(legacy.ui_scale, UiScale::S100);
+        assert_eq!(legacy.mono_font_size, 13.0);
+
+        let corrupt = load_text(
+            r#"{"ui_scale": 500, "mono_font_size": "bogus", "dark_theme_id": "   ", "light_theme_id": 123, "vim_mode": true}"#,
+        );
+        assert_eq!(corrupt.dark_theme_id, "manta-dark");
+        assert_eq!(corrupt.light_theme_id, "manta-light");
+        assert_eq!(corrupt.ui_scale, UiScale::S100);
+        assert_eq!(corrupt.mono_font_size, 13.0);
+        assert!(corrupt.vim_mode);
+
+        assert_eq!(load_text(r#"{"mono_font_size": 99.0}"#).mono_font_size, 18.0);
+        assert_eq!(load_text(r#"{"mono_font_size": 4.0}"#).mono_font_size, 12.0);
+        assert_eq!(load_text(r#"{"ui_scale": 120}"#).ui_scale, UiScale::S120);
+        assert_eq!(load_text(r#"{"ui_scale": "s120"}"#).ui_scale, UiScale::S120);
+        assert_eq!(
+            load_text(r#"{"dark_theme_id": "  nord  ", "light_theme_id": " solarized "}"#)
+                .dark_theme_id,
+            "nord"
+        );
+        assert_eq!(
+            load_text(r#"{"dark_theme_id": "  nord  ", "light_theme_id": " solarized "}"#)
+                .light_theme_id,
+            "solarized"
         );
     }
 }

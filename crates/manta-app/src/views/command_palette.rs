@@ -12,12 +12,14 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::ui::brand::agent_icon;
+use manta_app::ui::chrome::{TypeStyleExt as _, ui_rem};
 use manta_app::ui::components::{kbd, section_label};
 use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, PaletteTarget, search};
 use manta_app::ui::shortcuts::{
     COMMAND_PALETTE, CloseOverlay, ConfirmSelection, SelectNext, SelectPrev, swallow_app_shortcuts,
 };
 use manta_app::ui::theme_runtime::palette;
+use manta_app::ui::tokens::TypeRole;
 
 use crate::panes::Shell;
 use crate::views::routine_view::routine_icon;
@@ -107,6 +109,11 @@ fn item_icon(item: &PaletteItem) -> IconName {
             AppAction::ThemeLight => IconName::Sun,
             AppAction::ThemeDark => IconName::Moon,
             AppAction::ThemeSystem => IconName::Monitor,
+            AppAction::SwitchTheme => IconName::Palette,
+            AppAction::ImportTheme => IconName::Import,
+            AppAction::ZoomIn => IconName::ZoomIn,
+            AppAction::ZoomOut => IconName::ZoomOut,
+            AppAction::ZoomReset => IconName::RotateCcw,
             AppAction::ToggleExplorer => IconName::PanelLeftClose,
             AppAction::ToggleRightDock => IconName::PanelRightClose,
             AppAction::OpenConnectionHub => IconName::Server,
@@ -175,7 +182,7 @@ pub fn render(state: &PaletteState, cx: &mut Context<Shell>) -> Stateful<Div> {
             div()
                 .px_2()
                 .py_3()
-                .text_sm()
+                .type_role(TypeRole::Body)
                 .text_color(rgb(p.muted))
                 .child("No matches")
                 .into_any_element(),
@@ -201,7 +208,7 @@ pub fn render(state: &PaletteState, cx: &mut Context<Shell>) -> Stateful<Div> {
             window.prevent_default();
             cx.stop_propagation();
         })
-        .w(px(WIDTH))
+        .w(ui_rem(WIDTH))
         .max_w(relative(0.9))
         .flex()
         .flex_col()
@@ -237,7 +244,7 @@ pub fn render(state: &PaletteState, cx: &mut Context<Shell>) -> Stateful<Div> {
                             .py_0p5()
                             .rounded(px(7.))
                             .bg(rgb(p.selected))
-                            .text_xs()
+                            .type_role(TypeRole::Micro)
                             .child(Icon::new(IconName::Table).size_3())
                             .child("Tables"),
                     )
@@ -248,7 +255,7 @@ pub fn render(state: &PaletteState, cx: &mut Context<Shell>) -> Stateful<Div> {
                 .id("command-palette-list")
                 .track_scroll(&state.scroll)
                 .overflow_y_scroll()
-                .max_h(px(LIST_MAX_HEIGHT))
+                .max_h(ui_rem(LIST_MAX_HEIGHT))
                 .p_1p5()
                 .flex()
                 .flex_col()
@@ -263,7 +270,7 @@ pub fn render(state: &PaletteState, cx: &mut Context<Shell>) -> Stateful<Div> {
                 .py_1p5()
                 .border_t_1()
                 .border_color(rgb(p.border))
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .child(hint("↑↓", "move", cx))
                 .child(hint("Enter", "open", cx))
@@ -315,10 +322,10 @@ fn row(
         .flex()
         .items_center()
         .gap_2()
-        .h(px(30.))
+        .h(ui_rem(30.))
         .px_2()
         .rounded(px(7.))
-        .text_sm()
+        .type_role(TypeRole::Body)
         .cursor_pointer()
         .when(highlighted, |d| d.bg(rgb(p.selected)))
         .when(!highlighted, |d| d.hover(|s| s.bg(rgb(p.hover))))
@@ -343,7 +350,7 @@ fn row(
                 .flex_none()
                 .max_w(px(220.))
                 .truncate()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .child(s)
         }))

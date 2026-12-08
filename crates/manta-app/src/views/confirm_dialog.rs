@@ -11,13 +11,13 @@ use gpui_kit::*;
 use manta_app::connection_edit::{DeleteImpact, delete_message};
 use manta_app::state::TabId;
 use manta_app::table_ops::{TableOpKind, TableOpState};
-use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec};
+use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec};
 use manta_app::ui::components::{composite, danger_button, env_dot, ghost_button, primary_button};
-use manta_app::ui::theme_runtime::{mono_font, palette};
+use manta_app::ui::theme_runtime::{mono_font, mono_font_size, palette};
+use manta_app::ui::tokens::TypeRole;
 use manta_core::connection::{EnvTag, WorktreeKey};
 
 use crate::panes::Shell;
-use crate::views::data_grid::MONO_SIZE;
 use crate::views::schema_inspector::highlighted_sql;
 
 /// The open dialog; owned by the shell. Holds no secret, only what it shows.
@@ -46,7 +46,7 @@ pub fn render(
     let body = div()
         .px_4()
         .py_3()
-        .text_sm()
+        .type_role(TypeRole::Body)
         .child(delete_message(state.impact));
     let footer_right = div()
         .flex()
@@ -110,7 +110,7 @@ pub fn render_group_delete(
 ) -> impl IntoElement {
     let (size, policy, allow_esc) = modal_spec(ModalKind::Confirm, false, false);
     let shell = cx.entity().downgrade();
-    let body = div().px_4().py_3().text_sm().child(format!(
+    let body = div().px_4().py_3().type_role(TypeRole::Body).child(format!(
         "{} {} Ungrouped.",
         state.count,
         if state.count == 1 {
@@ -183,7 +183,7 @@ pub fn render_close_export(
     let body = div()
         .px_4()
         .py_3()
-        .text_sm()
+        .type_role(TypeRole::Body)
         .child("An export is running. Cancel it and close?");
     let footer_right = div()
         .flex()
@@ -317,13 +317,13 @@ pub fn render_table_op(
                 div()
                     .min_w_0()
                     .font_family(mono_font(cx))
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .truncate()
                     .child(state.state.object.clone()),
             )
         })
-        .child(div().text_sm().child(consequence))
+        .child(div().type_role(TypeRole::Body).child(consequence))
         .when(shows_input, |d| {
             let prompt = if state.state.kind == TableOpKind::Rename {
                 "New table name".to_string()
@@ -344,14 +344,25 @@ pub fn render_table_op(
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().text_xs().text_color(rgb(p.muted)).child(prompt))
+                    .child(
+                        div()
+                            .type_role(TypeRole::Body)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(p.text))
+                            .child(prompt),
+                    )
                     .child(
                         div()
                             .font_family(mono_font(cx))
                             .child(Input::new(&state.input).small().disabled(state.running)),
                     )
                     .when_some(validation_line, |col, (msg, color)| {
-                        col.child(div().text_xs().text_color(rgb(color)).child(msg))
+                        col.child(
+                            div()
+                                .type_role(TypeRole::Secondary)
+                                .text_color(rgb(color))
+                                .child(msg),
+                        )
                     }),
             )
         })
@@ -366,7 +377,7 @@ pub fn render_table_op(
                     .border_color(rgb(p.border))
                     .overflow_x_scroll()
                     .font_family(mono_font(cx))
-                    .text_size(px(MONO_SIZE))
+                    .text_size(px(mono_font_size(cx)))
                     .text_color(rgb(p.text))
                     .child(div().whitespace_nowrap().child(highlighted_sql(sql, cx))),
             )
@@ -383,7 +394,7 @@ pub fn render_table_op(
                     .border_1()
                     .border_color(rgb(composite(p.danger, 0.40, p.popover)))
                     .bg(rgb(composite(p.danger, 0.10, p.popover)))
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.danger))
                     .child(err.clone()),
             )

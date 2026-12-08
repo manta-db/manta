@@ -17,10 +17,11 @@ use manta_app::rich_value::{
     ParsedTemporal, RichKind, TzMode, column_has_timezone, format_temporal, parse_temporal,
     temporal_now,
 };
+use manta_app::ui::chrome::{TypeStyleExt as _, ui_rem};
 use manta_app::ui::components::{ghost_button, icon_button, primary_button};
 use manta_app::ui::shortcuts::CloseOverlay;
-use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::Palette;
+use manta_app::ui::theme_runtime::{mono_font, mono_font_size, palette, with_alpha};
+use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_core::driver::{ColumnInfo, Value};
 
 pub(crate) const ENUM_SEARCH_THRESHOLD: usize = 8;
@@ -294,7 +295,7 @@ impl InlinePicker {
     fn container(&self, width: f32, cx: &mut Context<Self>) -> Div {
         div()
             .track_focus(&self.focus_handle)
-            .w(px(width))
+            .w(ui_rem(width))
             .flex()
             .flex_col()
             .gap_1p5()
@@ -324,7 +325,7 @@ impl InlinePicker {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_xs()
+                    .type_role(TypeRole::Body)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(p.text))
                     .child(self.column.name.clone()),
@@ -332,7 +333,7 @@ impl InlinePicker {
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(10.))
+                    .type_role(TypeRole::Micro)
                     .text_color(rgb(p.muted))
                     .child("Esc"),
             )
@@ -358,7 +359,7 @@ impl InlinePicker {
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .type_role(TypeRole::Body)
                                 .italic()
                                 .text_color(rgb(p.muted))
                                 .child("Set NULL"),
@@ -448,7 +449,7 @@ impl InlinePicker {
                     .child(
                         div()
                             .font_family(mono)
-                            .text_xs()
+                            .text_size(px(mono_font_size(cx)))
                             .font_weight(if active {
                                 FontWeight::SEMIBOLD
                             } else {
@@ -497,7 +498,7 @@ impl InlinePicker {
                                 .min_w_0()
                                 .truncate()
                                 .font_family(mono.clone())
-                                .text_xs()
+                                .text_size(px(mono_font_size(cx)))
                                 .text_color(rgb(p.text))
                                 .child(val.to_string()),
                         )
@@ -579,7 +580,7 @@ impl InlinePicker {
             .child(self.render_header(p))
             .child(
                 div()
-                    .text_size(px(11.))
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child(format!("{selected_count} selected")),
             )
@@ -654,7 +655,7 @@ impl InlinePicker {
                 .py_0p5()
                 .rounded(px(4.))
                 .cursor_pointer()
-                .text_size(px(10.))
+                .type_role(TypeRole::Micro)
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -693,7 +694,7 @@ impl InlinePicker {
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child(match self.kind {
                                 RichKind::Date => "Date",
@@ -710,7 +711,7 @@ impl InlinePicker {
                                 .rounded(px(4.))
                                 .bg(with_alpha(p.muted, 0.14))
                                 .font_family(mono.clone())
-                                .text_size(px(10.))
+                                .type_role(TypeRole::Micro)
                                 .text_color(rgb(p.muted))
                                 .tooltip(|window, cx| {
                                     Tooltip::new("Timezone offset preserved on Apply")
@@ -757,7 +758,7 @@ impl InlinePicker {
                             div()
                                 .flex_1()
                                 .text_center()
-                                .text_xs()
+                                .type_role(TypeRole::Body)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(p.text))
                                 .child(month_year_label(self.view_year, self.view_month)),
@@ -777,12 +778,11 @@ impl InlinePicker {
                         .gap_0p5()
                         .children(WEEKDAYS.iter().map(|wd| {
                             div()
-                                .h(px(20.))
+                                .h(ui_rem(20.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_size(px(10.))
-                                .font_weight(FontWeight::MEDIUM)
+                                .type_role(TypeRole::Micro)
                                 .text_color(rgb(p.muted))
                                 .child(*wd)
                         })),
@@ -795,14 +795,14 @@ impl InlinePicker {
                         let date = cell.date;
                         div()
                             .id(("inline-cal-day", idx))
-                            .h(px(26.))
+                            .h(ui_rem(26.))
                             .flex()
                             .items_center()
                             .justify_center()
                             .rounded(px(5.))
                             .cursor_pointer()
                             .font_family(mono.clone())
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .when(is_selected, |d| {
                                 d.bg(rgb(p.accent_fill))
                                     .text_color(rgb(p.on_accent))
@@ -847,7 +847,7 @@ impl InlinePicker {
                         .child(
                             div()
                                 .flex_none()
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child("Time"),
                         )
@@ -860,7 +860,12 @@ impl InlinePicker {
                         ),
                 )
                 .when_some(self.time_error.clone(), |d, err| {
-                    d.child(div().text_xs().text_color(rgb(p.danger)).child(err))
+                    d.child(
+                        div()
+                            .type_role(TypeRole::Secondary)
+                            .text_color(rgb(p.danger))
+                            .child(err),
+                    )
                 })
         });
 
@@ -941,7 +946,7 @@ impl InlinePicker {
             .child(
                 div()
                     .py_2()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child("No quick-picker available for this column type."),
             )
@@ -957,13 +962,13 @@ impl Render for InlinePicker {
         let mono = mono_font(cx);
 
         match self.kind {
-            RichKind::Bool => self.render_bool(p, mono, cx),
-            RichKind::Enum => self.render_enum(p, mono, cx),
-            RichKind::Set => self.render_set(p, mono, cx),
+            RichKind::Bool => self.render_bool(&p, mono, cx),
+            RichKind::Enum => self.render_enum(&p, mono, cx),
+            RichKind::Set => self.render_set(&p, mono, cx),
             RichKind::Date | RichKind::Time | RichKind::Timestamp => {
-                self.render_temporal(p, mono, cx)
+                self.render_temporal(&p, mono, cx)
             }
-            _ => self.render_fallback(p, cx),
+            _ => self.render_fallback(&p, cx),
         }
     }
 }
@@ -986,7 +991,7 @@ fn picker_row(id: impl Into<ElementId>, selected: bool, p: &Palette) -> Stateful
 fn empty_list_note(p: &Palette, message: &'static str) -> AnyElement {
     div()
         .py_3()
-        .text_xs()
+        .type_role(TypeRole::Secondary)
         .text_color(rgb(p.muted))
         .text_center()
         .child(message)

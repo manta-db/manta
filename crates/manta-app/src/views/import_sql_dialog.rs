@@ -11,9 +11,10 @@ use manta_app::export::dialog::size_label;
 use manta_app::import::ImportFileKind;
 use manta_app::import::dialog::ImportSqlModel;
 use manta_app::import::run::SqlImportRequest;
-use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec};
+use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec, ui_rem};
 use manta_app::ui::components::{danger_button, ghost_button, kbd, primary_button};
-use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
+use manta_app::ui::theme_runtime::{mono_font, mono_font_size, palette, with_alpha};
+use manta_app::ui::tokens::TypeRole;
 use manta_core::connection::EnvTag;
 
 const LABEL_W: f32 = 86.;
@@ -112,7 +113,7 @@ impl Render for ImportSqlDialog {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .truncate()
                     .child(self.subtitle.clone()),
@@ -127,7 +128,7 @@ impl Render for ImportSqlDialog {
                         .border_1()
                         .border_color(with_alpha(p.danger, 0.55))
                         .bg(with_alpha(p.danger, 0.12))
-                        .text_size(px(10.))
+                        .type_role(TypeRole::Micro)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(p.danger))
                         .child("PROD"),
@@ -145,7 +146,7 @@ impl Render for ImportSqlDialog {
             .gap_3()
             .px_4()
             .py_3()
-            .text_size(px(12.))
+            .type_role(TypeRole::Body)
                         // Source file chip
                         .child(
                             div()
@@ -154,10 +155,11 @@ impl Render for ImportSqlDialog {
                                 .gap_2p5()
                                 .child(
                                     div()
-                                        .w(px(LABEL_W))
+                                        .w(ui_rem(LABEL_W))
                                         .flex_none()
-                                        .text_xs()
-                                        .text_color(rgb(p.muted))
+                                        .type_role(TypeRole::Body)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(p.text))
                                         .child("Source file"),
                                 )
                                 .child(
@@ -189,7 +191,7 @@ impl Render for ImportSqlDialog {
                                         .child(
                                             div()
                                                 .flex_none()
-                                                .text_xs()
+                                                .type_role(TypeRole::Secondary)
                                                 .text_color(rgb(p.muted))
                                                 .child(size_label(self.model.probe.file_size)),
                                         )
@@ -202,7 +204,7 @@ impl Render for ImportSqlDialog {
                                                 .border_1()
                                                 .border_color(with_alpha(p.accent, 0.5))
                                                 .bg(with_alpha(p.accent, 0.12))
-                                                .text_size(px(10.))
+                                                .type_role(TypeRole::Micro)
                                                 .text_color(rgb(p.accent))
                                                 .child(badge),
                                         )
@@ -228,7 +230,7 @@ impl Render for ImportSqlDialog {
                                 .gap_1()
                                 .child(
                                     div()
-                                        .text_size(px(11.))
+                                        .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.muted))
                                         .child(if gzip {
                                             "Preview (first 30 lines, decompressed)"
@@ -248,7 +250,7 @@ impl Render for ImportSqlDialog {
                                         .border_color(rgb(p.border))
                                         .bg(rgb(p.bg))
                                         .font_family(mono_font(cx))
-                                        .text_size(px(11.))
+                                        .text_size(px(mono_font_size(cx)))
                                         .child(self.model.preview_text.clone()),
                                 ),
                         )
@@ -260,10 +262,11 @@ impl Render for ImportSqlDialog {
                                 .gap_2p5()
                                 .child(
                                     div()
-                                        .w(px(LABEL_W))
+                                        .w(ui_rem(LABEL_W))
                                         .flex_none()
-                                        .text_xs()
-                                        .text_color(rgb(p.muted))
+                                        .type_role(TypeRole::Body)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(p.text))
                                         .child("Execution"),
                                 )
                                 .child(
@@ -310,13 +313,13 @@ impl Render for ImportSqlDialog {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .type_role(TypeRole::Body)
                                                         .child("Wrap in a single transaction"),
                                                 ),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.))
+                                                .type_role(TypeRole::Secondary)
                                                 .text_color(rgb(p.muted))
                                                 .child("Dumps often contain their own BEGIN/COMMIT or DDL statements."),
                                         ),
@@ -330,10 +333,11 @@ impl Render for ImportSqlDialog {
                                 .gap_2p5()
                                 .child(
                                     div()
-                                        .w(px(LABEL_W))
+                                        .w(ui_rem(LABEL_W))
                                         .flex_none()
-                                        .text_xs()
-                                        .text_color(rgb(p.muted))
+                                        .type_role(TypeRole::Body)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(p.text))
                                         .child("On error"),
                                 )
                                 .child(
@@ -385,7 +389,7 @@ impl Render for ImportSqlDialog {
                                     .border_1()
                                     .border_color(with_alpha(p.danger, 0.45))
                                     .bg(with_alpha(p.danger, 0.11))
-                                    .text_xs()
+                                    .type_role(TypeRole::Secondary)
                                     .child(format!(
                                         "Production database: statements will execute against \"{}\" on a dedicated connection (cross-database USE / ATTACH is blocked). Type \"{}\" to confirm.",
                                         self.model.database, self.model.database

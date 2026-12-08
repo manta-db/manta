@@ -24,14 +24,15 @@ use manta_app::backup::{
     rewrite_extension,
 };
 use manta_app::grid::object_ref;
-use manta_app::ui::chrome::{ModalKind, modal_shell, modal_spec};
+use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec};
 use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, composite, danger_button, engine_badge, env_dot, ghost_button, pill,
     primary_button,
 };
 use manta_app::ui::theme_runtime::{
-    current_ui_prefs, mono_font, palette, save_ui_prefs, with_alpha,
+    current_ui_prefs, mono_font, mono_font_size, palette, save_ui_prefs, with_alpha,
 };
+use manta_app::ui::tokens::TypeRole;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
 use manta_core::driver::DriverProvider as _;
 use manta_drivers::manager::ConnectionManager;
@@ -866,7 +867,7 @@ impl Render for BackupRestoreDialog {
                 .child(div().size(px(7.)).rounded_full().bg(rgb(p.success)))
                 .child(
                     div()
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.text))
                         .child("SQLite native engine (built-in — no external CLI required)"),
                 ),
@@ -877,7 +878,7 @@ impl Render for BackupRestoreDialog {
                 .border_1()
                 .border_color(rgb(p.border))
                 .bg(rgb(p.panel))
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .child("Detecting database CLI tool…"),
             ToolStatus::Ready(info) => {
@@ -901,7 +902,7 @@ impl Render for BackupRestoreDialog {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .font_family(mono_font(cx))
                             .text_color(rgb(p.text))
                             .child(ver),
@@ -939,7 +940,7 @@ impl Render for BackupRestoreDialog {
                         .child(
                             div()
                                 .flex_1()
-                                .text_xs()
+                                .type_role(TypeRole::Body)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(p.warning))
                                 .child(format!("'{tool}' was not found on PATH")),
@@ -953,7 +954,12 @@ impl Render for BackupRestoreDialog {
                                 })),
                         ),
                 )
-                .child(div().text_xs().text_color(rgb(p.text)).child(hint.clone())),
+                .child(
+                    div()
+                        .type_role(TypeRole::Secondary)
+                        .text_color(rgb(p.text))
+                        .child(hint.clone()),
+                ),
         };
 
         let custom_tool_row = self.show_custom_tool.then(|| {
@@ -1004,13 +1010,12 @@ impl Render for BackupRestoreDialog {
                         .gap_1p5()
                         .child(
                             div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .type_role(TypeRole::SectionTitle)
                                 .child(heading),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .font_family(mono_font(cx))
                                 .text_color(rgb(p.muted))
                                 .child(format!("{bytes} processed · {secs:.1} s elapsed")),
@@ -1023,7 +1028,7 @@ impl Render for BackupRestoreDialog {
                         .gap_1()
                         .child(
                             div()
-                                .text_xs()
+                                .type_role(TypeRole::Body)
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(p.muted))
                                 .child("Output log"),
@@ -1039,7 +1044,7 @@ impl Render for BackupRestoreDialog {
                                 .border_color(rgb(p.border))
                                 .bg(rgb(p.terminal_bg))
                                 .font_family(mono_font(cx))
-                                .text_xs()
+                                .text_size(px(mono_font_size(cx)))
                                 .text_color(rgb(p.muted))
                                 .flex()
                                 .flex_col()
@@ -1072,7 +1077,7 @@ impl Render for BackupRestoreDialog {
                                 .gap_1()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .type_role(TypeRole::Body)
                                         .font_weight(FontWeight::MEDIUM)
                                         .child("Format"),
                                 )
@@ -1100,7 +1105,7 @@ impl Render for BackupRestoreDialog {
                                 .gap_1()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .type_role(TypeRole::Body)
                                         .font_weight(FontWeight::MEDIUM)
                                         .child("Output file"),
                                 )
@@ -1205,7 +1210,7 @@ impl Render for BackupRestoreDialog {
                                             .gap_2()
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .type_role(TypeRole::Body)
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .child("Tables"),
                                             )
@@ -1262,7 +1267,7 @@ impl Render for BackupRestoreDialog {
                                                 .when(self.loading_tables, |d| {
                                                     d.child(
                                                         div()
-                                                            .text_xs()
+                                                            .type_role(TypeRole::Secondary)
                                                             .text_color(rgb(p.muted))
                                                             .child("Loading tables…"),
                                                     )
@@ -1278,7 +1283,7 @@ impl Render for BackupRestoreDialog {
                                                                 .gap_2()
                                                                 .child(
                                                                     div()
-                                                                        .text_xs()
+                                                                        .type_role(TypeRole::Secondary)
                                                                         .text_color(rgb(p.muted))
                                                                         .child("No tables loaded."),
                                                                 )
@@ -1355,7 +1360,7 @@ impl Render for BackupRestoreDialog {
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .text_xs()
+                                                                    .type_role(TypeRole::Body)
                                                                     .font_family(mono_font(cx))
                                                                     .truncate()
                                                                     .child(name.clone()),
@@ -1400,7 +1405,7 @@ impl Render for BackupRestoreDialog {
                                     .border_1()
                                     .border_color(with_alpha(p.danger, 0.45))
                                     .bg(rgb(composite(p.danger, ACCESS_PILL_ALPHA, p.panel)))
-                                    .text_xs()
+                                    .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.danger))
                                     .child(Icon::new(IconName::ShieldAlert).size(px(14.)))
                                     .child(
@@ -1418,7 +1423,7 @@ impl Render for BackupRestoreDialog {
                                 .gap_1()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .type_role(TypeRole::Body)
                                         .font_weight(FontWeight::MEDIUM)
                                         .child("Backup file to restore"),
                                 )
@@ -1454,7 +1459,7 @@ impl Render for BackupRestoreDialog {
                                 .when_some(self.restore_probe.clone(), |d, res| match res {
                                     Ok(probe) => d.child(
                                         div()
-                                            .text_xs()
+                                            .type_role(TypeRole::Secondary)
                                             .text_color(rgb(p.success))
                                             .child(format!(
                                                 "Detected: {} · {}",
@@ -1463,7 +1468,10 @@ impl Render for BackupRestoreDialog {
                                             )),
                                     ),
                                     Err(err) => d.child(
-                                        div().text_xs().text_color(rgb(p.danger)).child(err),
+                                        div()
+                                            .type_role(TypeRole::Secondary)
+                                            .text_color(rgb(p.danger))
+                                            .child(err),
                                     ),
                                 }),
                         )
@@ -1522,16 +1530,21 @@ impl Render for BackupRestoreDialog {
                                             .flex()
                                             .items_center()
                                             .gap_1p5()
-                                            .text_xs()
+                                            .type_role(TypeRole::Body)
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(p.danger))
                                             .child(Icon::new(IconName::TriangleAlert).size(px(13.)))
                                             .child("Production database restore"),
                                     )
-                                    .child(div().text_xs().text_color(rgb(p.text)).child(format!(
-                                        "Type '{}' below to enable Restore:",
-                                        self.worktree.database
-                                    )))
+                                    .child(
+                                        div()
+                                            .type_role(TypeRole::Secondary)
+                                            .text_color(rgb(p.text))
+                                            .child(format!(
+                                                "Type '{}' below to enable Restore:",
+                                                self.worktree.database
+                                            )),
+                                    )
                                     .child(Input::new(&self.prod_confirm).small()),
                             )
                         })
@@ -1553,7 +1566,7 @@ impl Render for BackupRestoreDialog {
                 .gap_0p5()
                 .child(
                     div()
-                        .text_xs()
+                        .type_role(TypeRole::Body)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(p.success))
                         .child(format!(
@@ -1564,7 +1577,7 @@ impl Render for BackupRestoreDialog {
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .font_family(mono_font(cx))
                         .text_color(rgb(p.muted))
                         .truncate()
@@ -1581,7 +1594,7 @@ impl Render for BackupRestoreDialog {
                 .gap_0p5()
                 .child(
                     div()
-                        .text_xs()
+                        .type_role(TypeRole::Body)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(p.success))
                         .child(format!(
@@ -1593,7 +1606,7 @@ impl Render for BackupRestoreDialog {
                 .when_some(sum.pre_restore_backup.as_ref(), |d, bak| {
                     d.child(
                         div()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .font_family(mono_font(cx))
                             .text_color(rgb(p.muted))
                             .truncate()
@@ -1606,7 +1619,7 @@ impl Render for BackupRestoreDialog {
                 .border_1()
                 .border_color(with_alpha(p.warning, 0.4))
                 .bg(rgb(composite(p.warning, ACCESS_PILL_ALPHA, p.panel)))
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.warning))
                 .child("Operation cancelled. No partial backup file was kept."),
             RunOutcome::Failed(err) => div()
@@ -1615,7 +1628,7 @@ impl Render for BackupRestoreDialog {
                 .border_1()
                 .border_color(with_alpha(p.danger, 0.45))
                 .bg(rgb(composite(p.danger, ACCESS_PILL_ALPHA, p.panel)))
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.danger))
                 .child(err.clone()),
         });
@@ -1666,7 +1679,7 @@ impl Render for BackupRestoreDialog {
                     .child(engine_badge(self.conn.engine, px(18.), cx))
                     .child(
                         div()
-                            .text_xs()
+                            .type_role(TypeRole::Body)
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(self.conn.name.clone()),
                     )
@@ -1675,7 +1688,7 @@ impl Render for BackupRestoreDialog {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child(target_subtitle),
                     )
@@ -1743,7 +1756,7 @@ impl Render for BackupRestoreDialog {
             .flex_1()
             .min_w_0()
             .truncate()
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .text_color(rgb(if self.status_error.is_some() {
                 p.danger
             } else {

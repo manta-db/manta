@@ -59,7 +59,7 @@ use manta_app::state::{
 use manta_app::table_ops::{TableOpKind, TableOpState};
 use manta_app::table_prefs::default_table_prefs_path;
 use manta_app::ui::brand::agent_icon;
-use manta_app::ui::chrome::env_label;
+use manta_app::ui::chrome::{TypeStyleExt as _, env_label};
 use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, PaletteTarget};
 use manta_app::settings_state::{SettingsRoute, SettingsSection};
 use manta_app::ui::prefs::{
@@ -70,14 +70,16 @@ use manta_app::usage_state::UsageStore;
 use manta_app::ui::shortcuts::{
     self, CloseOverlay, ExportData, ImportFile, NewQuery, OpenApprovals, OpenCompareSync,
     OpenConnectionHub, OpenErDiagram, OpenPalette, OpenSettings, OpenShortcuts, OpenTable,
-    ToggleCompactDensity, ToggleExplorer, ToggleRightDock,
+    ToggleCompactDensity, ToggleExplorer, ToggleRightDock, ZoomIn, ZoomOut, ZoomReset,
 };
 use manta_app::ui::theme_runtime::{
-    ActiveTheme, current_ui_prefs, palette, save_ui_prefs, set_theme_pref,
+    ActiveTheme, clear_preview_theme, current_ui_prefs, palette, save_ui_prefs,
+    set_mono_font_size, set_theme_pref, set_theme_selection, set_ui_scale, themes_dir, ui_scale,
+    ui_scale_factor,
 };
 use manta_app::ui::tokens::{
     EXPLORER_DEFAULT_WIDTH, EXPLORER_MAX_WIDTH, EXPLORER_MIN_WIDTH, GridDensity,
-    RIGHT_DOCK_DEFAULT_WIDTH, RIGHT_DOCK_MAX_WIDTH, RIGHT_DOCK_MIN_WIDTH,
+    RIGHT_DOCK_DEFAULT_WIDTH, RIGHT_DOCK_MAX_WIDTH, RIGHT_DOCK_MIN_WIDTH, TypeRole, UiScale,
 };
 use manta_core::agent::{AgentId, BuiltInAgent, SessionBundle};
 use manta_core::agent_account::{
@@ -3320,6 +3322,12 @@ impl Shell {
         cx.notify();
     }
 
+    fn apply_ui_scale(&mut self, scale: UiScale, window: &mut Window, cx: &mut Context<Self>) {
+        self.ui_prefs.ui_scale = scale;
+        set_ui_scale(scale, window, cx);
+        cx.notify();
+    }
+
     /// The "+" menu's entries for its current search.
     pub(crate) fn plus_entries(&self, cx: &App) -> Vec<PlusEntry> {
         let query = self.plus_menu.search.read(cx).value().to_string();
@@ -3504,6 +3512,24 @@ impl Shell {
             AppAction::ThemeLight => set_theme_pref(ThemePref::Light, window, cx),
             AppAction::ThemeDark => set_theme_pref(ThemePref::Dark, window, cx),
             AppAction::ThemeSystem => set_theme_pref(ThemePref::System, window, cx),
+            AppAction::SwitchTheme => self.open_settings_route(
+                SettingsRoute::section(SettingsSection::Appearance),
+                window,
+                cx,
+            ),
+            AppAction::ImportTheme => {
+                self.open_settings_route(
+                    SettingsRoute::section(SettingsSection::Appearance),
+                    window,
+                    cx,
+                );
+                if let Some((page, _)) = &self.settings_page {
+                    page.update(cx, |p, cx| p.trigger_import_theme(window, cx));
+                }
+            }
+            AppAction::ZoomIn => self.apply_ui_scale(ui_scale(cx).step_up(), window, cx),
+            AppAction::ZoomOut => self.apply_ui_scale(ui_scale(cx).step_down(), window, cx),
+            AppAction::ZoomReset => self.apply_ui_scale(UiScale::S100, window, cx),
             AppAction::ToggleExplorer => self.toggle_explorer(cx),
             AppAction::ToggleRightDock => self.toggle_right_dock(cx),
             AppAction::OpenConnectionHub => self.open_connection_hub(cx),
@@ -3718,6 +3744,34 @@ impl Shell {
             let current = (theme == Some(pref)).then(|| "current".to_string());
             items.push(action(title, current, act));
         }
+        let active_theme_name = cx.try_global::<ActiveTheme>().map(|t| t.def.name.clone());
+        items.push(action(
+            "Appearance: Switch Theme…",
+            active_theme_name,
+            AppAction::SwitchTheme,
+        ));
+        items.push(action(
+            "Appearance: Import Theme…",
+            None,
+            AppAction::ImportTheme,
+        ));
+        let scale = ui_scale(cx);
+        let scale_label = Some(scale.label().to_string());
+        items.push(action(
+            "Zoom In (UI Scale)",
+            scale_label.clone(),
+            AppAction::ZoomIn,
+        ));
+        items.push(action(
+            "Zoom Out (UI Scale)",
+            scale_label,
+            AppAction::ZoomOut,
+        ));
+        items.push(action(
+            "Reset UI Scale (100%)",
+            (scale != UiScale::S100).then(|| scale.label().to_string()),
+            AppAction::ZoomReset,
+        ));
         items.push(action("Toggle Explorer", None, AppAction::ToggleExplorer));
         items.push(action(
             "Toggle Right Dock",
@@ -7359,6 +7413,7 @@ impl Shell {
         let prefs = current_ui_prefs(cx);
         let paths = SettingsPaths {
             ui_prefs: default_ui_prefs_path(),
+            themes_dir: themes_dir(cx),
             table_prefs: default_table_prefs_path(),
             history_db: self.services.data_dir.join("history.db"),
             data_dir: self.services.data_dir.clone(),
@@ -7394,6 +7449,7 @@ impl Shell {
 
     fn close_settings_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_page.take().is_some() {
+            clear_preview_theme(window, cx);
             let restore = self
                 .settings_restore_focus
                 .take()
@@ -7681,6 +7737,23 @@ impl Shell {
             SettingsEvent::SetTheme(pref) => {
                 self.ui_prefs.theme = *pref;
                 set_theme_pref(*pref, window, cx);
+            }
+            SettingsEvent::SetThemeSelection { id, kind } => {
+                set_theme_selection(id, *kind, window, cx);
+                self.ui_prefs = current_ui_prefs(cx);
+                cx.notify();
+            }
+            SettingsEvent::SetUiScale(scale) => {
+                self.apply_ui_scale(*scale, window, cx);
+            }
+            SettingsEvent::SetMonoFontSize(size) => {
+                set_mono_font_size(*size, window, cx);
+                self.ui_prefs = current_ui_prefs(cx);
+                cx.notify();
+            }
+            SettingsEvent::ThemeCatalogChanged => {
+                self.ui_prefs = current_ui_prefs(cx);
+                cx.notify();
             }
             SettingsEvent::SetGridDensity(density) => {
                 if self.ui_prefs.grid_density != *density {
@@ -8158,6 +8231,15 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &OpenShortcuts, window, cx| {
                 this.open_shortcuts_dialog(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &ZoomIn, window, cx| {
+                this.apply_ui_scale(ui_scale(cx).step_up(), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, window, cx| {
+                this.apply_ui_scale(ui_scale(cx).step_down(), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ZoomReset, window, cx| {
+                this.apply_ui_scale(UiScale::S100, window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &CloseOverlay, window, cx| this.close_overlay(window, cx)),
             )
@@ -8192,20 +8274,23 @@ impl Render for Shell {
                         .py_1()
                         .border_b_1()
                         .border_color(rgb(p.border))
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.danger))
                         .child(format!("Agent bridge unavailable: {err}")),
                 )
             })
             .child(
-                div().flex_1().min_h_0().child(
+                div().flex_1().min_h_0().child({
+                    let scale = ui_scale_factor(cx);
                     // A collapsed column renders nothing; the group keeps its width for when
                     // it reopens. `fixed` hands the freed space to the workspace only.
                     h_resizable("manta-panes")
                         .child(
                             resizable_panel()
-                                .size(px(EXPLORER_DEFAULT_WIDTH))
-                                .size_range(px(EXPLORER_MIN_WIDTH)..px(EXPLORER_MAX_WIDTH))
+                                .size(px(EXPLORER_DEFAULT_WIDTH * scale))
+                                .size_range(
+                                    px(EXPLORER_MIN_WIDTH * scale)..px(EXPLORER_MAX_WIDTH * scale),
+                                )
                                 .fixed()
                                 .visible(explorer_visible)
                                 .children(explorer_visible.then(|| {
@@ -8215,15 +8300,18 @@ impl Render for Shell {
                         .child(resizable_panel().child(center))
                         .child(
                             resizable_panel()
-                                .size(px(RIGHT_DOCK_DEFAULT_WIDTH))
-                                .size_range(px(RIGHT_DOCK_MIN_WIDTH)..px(RIGHT_DOCK_MAX_WIDTH))
+                                .size(px(RIGHT_DOCK_DEFAULT_WIDTH * scale))
+                                .size_range(
+                                    px(RIGHT_DOCK_MIN_WIDTH * scale)
+                                        ..px(RIGHT_DOCK_MAX_WIDTH * scale),
+                                )
                                 .fixed()
                                 .visible(right_dock_visible)
                                 .children(right_dock_visible.then(|| {
                                     right_dock::render(self, inspector, cx).rounded_br(dock_br)
                                 })),
-                        ),
-                ),
+                        )
+                }),
             )
             .when(show_usage_bar, |d| {
                 d.child(usage_bar::render(

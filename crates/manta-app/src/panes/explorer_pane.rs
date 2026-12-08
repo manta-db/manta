@@ -29,16 +29,17 @@ use manta_app::explorer::{
     group_routines, kind_heading, shows_schema_level, tree_schemas,
 };
 use manta_app::grid::{object_ref, split_object_ref};
+use manta_app::state::TabKind;
 use manta_app::table_ops::TableOpKind;
 use manta_app::ui::brand::agent_icon;
-use manta_app::ui::chrome::{empty_state, prod_safety_strip, status_footer_frame};
+use manta_app::ui::chrome::{TypeStyleExt, empty_state, prod_safety_strip, status_footer_frame, ui_rem};
 use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, COUNT_CHIP_ALPHA, composite, empty_view, engine_badge, env_dot,
     error_state, ghost_button, icon_button, kbd, primary_button, section_label,
 };
 use manta_app::ui::shortcuts::SHORTCUTS_SHORTCUT_LABEL;
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::{Palette, STATUS_FOOTER_HEIGHT, SUB_STRIP_HEIGHT};
+use manta_app::ui::tokens::{Palette, STATUS_FOOTER_HEIGHT, SUB_STRIP_HEIGHT, TypeRole};
 use manta_core::agent::{AgentId, BuiltInAgent};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::RoutineInfo;
@@ -102,7 +103,7 @@ impl RenderOnce for PopoverTrigger {
 pub(crate) fn approval_badge(p: &Palette, count: usize) -> Div {
     div()
         .flex_none()
-        .text_xs()
+        .type_role(TypeRole::Micro)
         .text_color(rgb(p.warning))
         .child(format!("⚠ {count}"))
 }
@@ -152,8 +153,8 @@ fn explorer_footer(shell: &Shell, cx: &mut Context<Shell>) -> Div {
         .p_1p5()
         .when(shell.help_menu_open, |pop| pop.child(render_help_menu(cx)));
 
-    status_footer_frame(p)
-        .h(px(STATUS_FOOTER_HEIGHT))
+    status_footer_frame(&p)
+        .h(ui_rem(STATUS_FOOTER_HEIGHT))
         .px_2()
         .gap_1()
         .justify_between()
@@ -174,7 +175,7 @@ fn explorer_footer(shell: &Shell, cx: &mut Context<Shell>) -> Div {
         .child(
             div()
                 .flex_none()
-                .text_size(px(11.))
+                .type_role(TypeRole::Micro)
                 .text_color(rgb(if shell.version_copied {
                     p.accent
                 } else {
@@ -213,7 +214,7 @@ fn render_help_menu(cx: &mut Context<Shell>) -> Div {
     let p = palette(cx);
     let version_row_label = concat!("Manta v", env!("CARGO_PKG_VERSION"));
     div()
-        .w(px(HELP_MENU_WIDTH))
+        .w(ui_rem(HELP_MENU_WIDTH))
         .flex()
         .flex_col()
         .child(
@@ -235,7 +236,7 @@ fn render_help_menu(cx: &mut Context<Shell>) -> Div {
             IconName::BookOpen,
             "Docs",
             DOCS_URL,
-            p,
+            &p,
             cx,
         ))
         .child(help_url_item(
@@ -243,7 +244,7 @@ fn render_help_menu(cx: &mut Context<Shell>) -> Div {
             IconName::ScrollText,
             "Changelog",
             CHANGELOG_URL,
-            p,
+            &p,
             cx,
         ))
         .child(help_url_item(
@@ -251,7 +252,7 @@ fn render_help_menu(cx: &mut Context<Shell>) -> Div {
             IconName::MessageSquare,
             "Send Feedback / Issues",
             ISSUES_URL,
-            p,
+            &p,
             cx,
         ))
         .child(div().my_1().h(px(1.)).bg(rgb(p.border)))
@@ -260,7 +261,7 @@ fn render_help_menu(cx: &mut Context<Shell>) -> Div {
             IconName::Github,
             "GitHub",
             GITHUB_URL,
-            p,
+            &p,
             cx,
         ))
         .child(div().my_1().h(px(1.)).bg(rgb(p.border)))
@@ -269,7 +270,7 @@ fn render_help_menu(cx: &mut Context<Shell>) -> Div {
                 .child(
                     div()
                         .flex_none()
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child("Copy"),
                 )
@@ -289,7 +290,7 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     let has_connections = matches!(&shell.connections, Loadable::Ready(list) if !list.is_empty());
 
     let body = match &shell.connections {
-        Loadable::Loading => empty_state(p, "Loading connections…").into_any_element(),
+        Loadable::Loading => empty_state(&p, "Loading connections…").into_any_element(),
         Loadable::Failed(err) => error_state(
             format!("Could not read connections: {err}"),
             "retry-connections",
@@ -365,7 +366,7 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                     .px_3()
                     .child(
                         div()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child("No matching connections"),
                     )
@@ -402,17 +403,17 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                         let mut rows: Vec<AnyElement> = sections
                             .into_iter()
                             .map(|sec| {
-                                render_section(shell, p, "conn", true, sec, &filter, cx)
+                                render_section(shell, &p, "conn", true, sec, &filter, cx)
                                     .into_any_element()
                             })
                             .collect();
                         if shell.group_edit.as_ref().is_some_and(|e| e.target.is_none()) {
-                            rows.insert(new_row_at, group_edit_row(shell, p).into_any_element());
+                            rows.insert(new_row_at, group_edit_row(shell, &p).into_any_element());
                         }
                         rows
                     })
                     .when(drop_tail, |d| {
-                        d.child(list_drop_tail(shell, p, ungrouped_header, cx))
+                        d.child(list_drop_tail(shell, &p, ungrouped_header, cx))
                     })
                     .into_any_element()
             }
@@ -425,7 +426,7 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     let active_tag = shell.conn_filter_tag.clone();
     let can_new_group = view_prefs.group_by == GroupBy::Group && !filter.is_active();
 
-    pane_shell(p)
+    pane_shell(&p)
         .child(
             div()
                 .flex()
@@ -519,7 +520,7 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                                     .rounded(px(5.))
                                     .bg(rgb(composite(p.accent, ACCESS_PILL_ALPHA, p.sidebar)))
                                     .text_color(rgb(p.accent))
-                                    .text_size(px(10.))
+                                    .type_role(TypeRole::Micro)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.conn_filter_tag = None;
@@ -539,7 +540,7 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                     .pl(px(14.))
                     .pr_2()
                     .pb_1()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.danger))
                     .child(err),
             )
@@ -563,20 +564,20 @@ fn render_connected(shell: &Shell, conn: &ConnectionConfig, cx: &mut Context<She
     let show_filter = active_key.is_some();
 
     let body = match shell.databases.get(&conn.id) {
-        None | Some(Loadable::Loading) => empty_state(p, "Loading databases…").into_any_element(),
+        None | Some(Loadable::Loading) => empty_state(&p, "Loading databases…").into_any_element(),
         Some(Loadable::Failed(err)) => {
             database_error(&conn.id, err, cx).into_any_element()
         }
         Some(Loadable::Ready(dbs)) if dbs.is_empty() => {
-            empty_state(p, "No databases").into_any_element()
+            empty_state(&p, "No databases").into_any_element()
         }
         Some(Loadable::Ready(_)) => match active_key.as_ref() {
             Some(key) => render_active_database_tree(shell, conn, key, &tree_query, cx),
-            None => empty_state(p, "Select a database from the switcher above").into_any_element(),
+            None => empty_state(&p, "Select a database from the switcher above").into_any_element(),
         },
     };
 
-    pane_shell(p)
+    pane_shell(&p)
         .children(prod_safety_strip(conn.env_tag))
         .child(switcher_header(shell, conn, active_key.as_ref(), cx))
         .when(shell.ui_prefs.explorer_pin_connections, |d| {
@@ -589,7 +590,7 @@ fn render_connected(shell: &Shell, conn: &ConnectionConfig, cx: &mut Context<She
                     .py_1()
                     .border_b_1()
                     .border_color(rgb(p.border))
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.danger))
                     .child(err),
             )
@@ -597,7 +598,7 @@ fn render_connected(shell: &Shell, conn: &ConnectionConfig, cx: &mut Context<She
         .when(show_filter, |d| {
             d.child(
                 div()
-                    .h(px(SUB_STRIP_HEIGHT))
+                    .h(ui_rem(SUB_STRIP_HEIGHT))
                     .flex_none()
                     .px_2()
                     .flex()
@@ -653,7 +654,7 @@ fn switcher_header(
             .id("explorer-switcher-trigger")
             .flex_1()
             .min_w_0()
-            .h(px(34.))
+            .h(ui_rem(SUB_STRIP_HEIGHT))
             .px_1p5()
             .rounded(px(6.))
             .flex()
@@ -679,22 +680,23 @@ fn switcher_header(
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_xs()
+                                    .type_role(TypeRole::Body)
                                     .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.text))
                                     .child(conn.name.clone()),
                             )
                             .child(env_dot(conn.env_tag, cx).flex_none()),
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .truncate()
                             .child(db_subtitle),
                     ),
             )
             .when(other_pending > 0, |d| {
-                d.child(approval_badge(p, other_pending))
+                d.child(approval_badge(&p, other_pending))
             })
             .child(
                 Icon::new(IconName::ChevronDown)
@@ -761,7 +763,7 @@ fn switcher_header(
         });
 
     div()
-        .h(px(44.))
+        .h(ui_rem(44.))
         .flex_none()
         .pl_2()
         .pr_1p5()
@@ -825,7 +827,7 @@ fn render_switcher_popover(
     let db_len = dbs.len();
 
     div()
-        .w(px(SWITCHER_WIDTH))
+        .w(ui_rem(SWITCHER_WIDTH))
         .flex()
         .flex_col()
         .gap_1p5()
@@ -870,7 +872,7 @@ fn render_switcher_popover(
                         div()
                             .px_2()
                             .py_3()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child("No matching connections or databases"),
                     )
@@ -902,7 +904,7 @@ fn render_switcher_popover(
                                     .px_2()
                                     .py_1()
                                     .rounded(px(6.))
-                                    .text_xs()
+                                    .type_role(TypeRole::Body)
                                     .cursor_pointer()
                                     .when(is_active || is_hi, |r| r.bg(rgb(p.selected)))
                                     .when(!is_active && !is_hi, |r| r.hover(|s| s.bg(rgb(p.hover))))
@@ -928,10 +930,13 @@ fn render_switcher_popover(
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .when(is_active, |t| t.font_weight(FontWeight::SEMIBOLD))
+                                            .when(is_active, |t| {
+                                                t.font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(p.text))
+                                            })
                                             .child(db),
                                     )
-                                    .when(badge > 0, |r| r.child(approval_badge(p, badge)))
+                                    .when(badge > 0, |r| r.child(approval_badge(&p, badge)))
                                     .when(is_active, |r| {
                                         r.child(
                                             Icon::new(IconName::Check)
@@ -960,7 +965,7 @@ fn render_switcher_popover(
                         .map(|(sec, hi_in_sec)| {
                             render_switcher_connection_section(
                                 shell,
-                                p,
+                                &p,
                                 sec,
                                 !query_lower.is_empty(),
                                 hi_in_sec,
@@ -1108,7 +1113,7 @@ fn render_switcher_connection_section(
                     .px_2()
                     .py_1()
                     .rounded(px(6.))
-                    .text_xs()
+                    .type_role(TypeRole::Body)
                     .cursor_pointer()
                     .when(selected || is_hi, |r| r.bg(rgb(p.selected)))
                     .when(!selected && !is_hi, |r| r.hover(|s| s.bg(rgb(p.hover))))
@@ -1123,7 +1128,10 @@ fn render_switcher_connection_section(
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .when(selected, |t| t.font_weight(FontWeight::SEMIBOLD))
+                            .when(selected, |t| {
+                                t.font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.text))
+                            })
                             .child(conn.name.clone()),
                     )
                     .child(env_dot(conn.env_tag, cx).flex_none())
@@ -1194,7 +1202,7 @@ fn render_header_menu(
     let reconnect_id = conn_id.to_string();
     let edit_id = conn_id.to_string();
 
-    let mut d = div().w(px(MENU_WIDTH)).flex().flex_col();
+    let mut d = div().w(ui_rem(MENU_WIDTH)).flex().flex_col();
     if let Some(key) = active_key {
         let (wk_nt, wk_er, wk_cmp, wk_srv, wk_imp, wk_bak, wk_rst) = (
             key.clone(),
@@ -1397,7 +1405,7 @@ fn pinned_connections_strip(shell: &Shell, cx: &Context<Shell>) -> Div {
                 .overflow_y_scroll()
                 .pb_1()
                 .children(sections.into_iter().map(|sec| {
-                    render_section(shell, p, "pin", false, sec, &filter, cx)
+                    render_section(shell, &p, "pin", false, sec, &filter, cx)
                 })),
         )
 }
@@ -1462,14 +1470,14 @@ fn drag_ghost(p: &Palette) -> Div {
         .border_1()
         .border_color(rgb(p.accent))
         .shadow_lg()
-        .text_size(px(12.))
+        .type_role(TypeRole::Body)
         .text_color(rgb(p.text))
 }
 
 impl Render for DraggedConnection {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
-        drag_ghost(p)
+        drag_ghost(&p)
             .child(engine_badge(self.engine, px(18.), cx))
             .child(self.name.clone())
     }
@@ -1478,7 +1486,7 @@ impl Render for DraggedConnection {
 impl Render for DraggedGroup {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
-        drag_ghost(p)
+        drag_ghost(&p)
             .child(
                 Icon::new(IconName::FolderClosed)
                     .size(px(11.))
@@ -1681,7 +1689,7 @@ fn render_section(
                     .bottom_0()
                     .flex()
                     .items_center()
-                    .text_size(px(10.))
+                    .type_role(TypeRole::Micro)
                     .text_color(rgb(p.muted))
                     .invisible()
                     .group_hover(header_id.clone(), |s| s.visible())
@@ -1706,15 +1714,14 @@ fn render_section(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(px(11.))
-                .font_weight(FontWeight::MEDIUM)
+                .type_role(TypeRole::GroupLabel)
                 .text_color(rgb(p.muted))
                 .child(section.title.clone()),
         )
         .child(
             div()
                 .flex_none()
-                .text_size(px(10.))
+                .type_role(TypeRole::Micro)
                 .text_color(rgb(p.muted))
                 .child(count.to_string()),
         );
@@ -1788,7 +1795,7 @@ fn render_section(
                         .border_dashed()
                         .border_color(rgb(p.border))
                         .when(header_lit, |d| drop_highlight(d, p))
-                        .text_size(px(11.))
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .when_some(into_target.clone(), |d, target| {
                             d.on_drag_move(conn_drop_zone(target, cx))
@@ -1856,7 +1863,7 @@ fn group_edit_row(shell: &Shell, p: &Palette) -> Div {
             d.child(
                 div()
                     .px_1p5()
-                    .text_size(px(10.))
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.danger))
                     .child(err),
             )
@@ -1908,7 +1915,7 @@ fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<Shell>) -> 
         .px_2()
         .py(px(if show_tags { 6. } else { 4. }))
         .rounded(px(7.))
-        .text_size(px(12.))
+        .type_role(TypeRole::Body)
         .cursor_pointer()
         .when(selected, |d| d.bg(rgb(p.selected)))
         .when(!selected, |d| d.hover(|s| s.bg(rgb(p.hover))))
@@ -1968,7 +1975,17 @@ fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<Shell>) -> 
                 .items_center()
                 .gap_1p5()
                 .child(engine_badge(conn.engine, px(18.), cx))
-                .child(div().flex_1().min_w_0().truncate().child(conn.name.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .when(selected, |d| {
+                            d.font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.text))
+                        })
+                        .child(conn.name.clone()),
+                )
                 .child(env_dot(conn.env_tag, cx).flex_none())
                 .when(pending_approvals > 0, |d| {
                     d.child(approval_badge(p, pending_approvals))
@@ -2041,7 +2058,7 @@ fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<Shell>) -> 
                             .px_1()
                             .py(px(0.5))
                             .rounded(px(4.))
-                            .text_size(px(10.))
+                            .type_role(TypeRole::Micro)
                             .bg(rgb(if is_active {
                                 composite(p.accent, ACCESS_PILL_ALPHA, p.sidebar)
                             } else {
@@ -2058,7 +2075,7 @@ fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<Shell>) -> 
                     .when(overflow_tags > 0, |d| {
                         d.child(
                             div()
-                                .text_size(px(10.))
+                                .type_role(TypeRole::Micro)
                                 .text_color(rgb(p.muted))
                                 .child(format!("+{overflow_tags}")),
                         )
@@ -2283,7 +2300,7 @@ fn render_active_database_tree(
             .px_3()
             .child(
                 div()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child("No matching items"),
             )
@@ -2330,7 +2347,7 @@ fn row(depth: usize) -> Div {
         .pr_2()
         .py_1()
         .rounded(px(7.))
-        .text_size(px(12.))
+        .type_role(TypeRole::Body)
 }
 
 fn section_count_heading(
@@ -2348,12 +2365,12 @@ fn section_count_heading(
             .flex()
             .items_center()
             .gap_1p5()
-            .text_size(px(10.0))
-            .font_weight(FontWeight::SEMIBOLD)
+            .type_role(TypeRole::GroupLabel)
             .text_color(rgb(p.muted))
             .child(text.to_uppercase())
             .child(
                 div()
+                    .type_role(TypeRole::Micro)
                     .text_color(rgb(p.text))
                     .bg(with_alpha(p.muted, COUNT_CHIP_ALPHA))
                     .rounded(px(7.0))
@@ -2368,7 +2385,7 @@ fn section_count_heading(
         .items_center()
         .pl(px(14. + INDENT * depth as f32))
         .pr_2()
-        .pt_2()
+        .pt_3()
         .pb(px(3.))
         .child(label)
         .child(div().flex_1())
@@ -2413,7 +2430,7 @@ fn live_agents(
                     .child(
                         div()
                             .flex_none()
-                            .text_size(px(10.))
+                            .type_role(TypeRole::Micro)
                             .text_color(rgb(if running { p.success } else { p.muted }))
                             .child(if running { "● running" } else { "exited" }),
                     ),
@@ -2480,7 +2497,7 @@ fn saved_queries(
                     .child(
                         div()
                             .flex_none()
-                            .text_xs()
+                            .type_role(TypeRole::Micro)
                             .text_color(rgb(p.danger))
                             .child("Delete?"),
                     )
@@ -2602,7 +2619,7 @@ fn object_tree(
                 .gap_1()
                 .child(
                     div()
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.danger))
                         .child(err.to_string()),
                 )
@@ -2646,6 +2663,16 @@ fn object_tree(
             let with_schema = shows_schema_level(&key.database, &all_schemas);
             let visible_schemas = tree_schemas(&filtered.schemas, &filtered.routines);
             let mut routine_groups = group_routines(&filtered.routines);
+            let active_object = shell
+                .state
+                .worktree(key)
+                .and_then(|wt| wt.active_tab.and_then(|id| wt.tabs.iter().find(|t| t.id == id)))
+                .and_then(|tab| match &tab.kind {
+                    TabKind::Table { object, .. } | TabKind::Schema { object } => {
+                        Some(object.as_str())
+                    }
+                    _ => None,
+                });
 
             div().children(visible_schemas.into_iter().map(|schema| {
                 let empty_group = SchemaGroup {
@@ -2667,6 +2694,7 @@ fn object_tree(
                         routines,
                         with_schema,
                         query_active: filtered.query_active,
+                        active_object,
                         object_totals: &totals.objects,
                         routine_totals: &totals.routines,
                     },
@@ -2702,6 +2730,7 @@ struct SchemaGroupCtx<'a> {
     routines: Vec<RoutineGroup>,
     with_schema: bool,
     query_active: bool,
+    active_object: Option<&'a str>,
     object_totals: &'a HashMap<(Option<String>, String), usize>,
     routine_totals: &'a HashMap<(Option<String>, manta_core::driver::RoutineKind), usize>,
 }
@@ -2715,6 +2744,7 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
         routines,
         with_schema,
         query_active,
+        active_object,
         object_totals,
         routine_totals,
     } = ctx;
@@ -2848,15 +2878,33 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
                     let object = object_ref(engine, group.schema.as_deref(), name);
                     let menu_object = object.clone();
                     let target = key.clone();
+                    let is_active = active_object == Some(object.as_str());
                     row(depth)
                         .id(SharedString::from(format!(
                             "object-{}-{object}",
                             key.as_slug()
                         )))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(p.hover)))
-                        .child(Icon::new(icon).size(px(13.)).text_color(rgb(p.muted)))
-                        .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                        .when(is_active, |r| r.bg(rgb(p.selected)))
+                        .when(!is_active, |r| r.hover(|s| s.bg(rgb(p.hover))))
+                        .child(
+                            Icon::new(icon).size(px(13.)).text_color(rgb(if is_active {
+                                p.accent
+                            } else {
+                                p.muted
+                            })),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .when(is_active, |d| {
+                                    d.font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.text))
+                                })
+                                .child(name.clone()),
+                        )
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.focus.focus(window, cx);
                             this.open_object(&target, object.clone(), cx);
@@ -3403,7 +3451,7 @@ fn linked_sql_folder_section(
                     d.child(
                         div()
                             .flex_none()
-                            .text_size(px(10.))
+                            .type_role(TypeRole::Micro)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(status_color))
                             .child(st.badge()),
@@ -3447,7 +3495,7 @@ fn table_folders_section(
                 .gap_1()
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .truncate()
                         .child(format!("New folder for {obj}:")),
@@ -3655,7 +3703,13 @@ fn retry_button(
 /// Inline error for a failed database list, with the SSH host-key prompt when applicable.
 fn database_error(id: &str, err: &LoadError, cx: &Context<Shell>) -> Div {
     let p = palette(cx);
-    let box_ = div().px_3().py_3().flex().flex_col().gap_2().text_xs();
+    let box_ = div()
+        .px_3()
+        .py_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .type_role(TypeRole::Secondary);
     let retry = {
         let id = id.to_string();
         retry_button(
@@ -3683,7 +3737,8 @@ fn database_error(id: &str, err: &LoadError, cx: &Context<Shell>) -> Div {
             };
             box_.child(
                 div()
-                    .text_sm()
+                    .type_role(TypeRole::Body)
+                    .font_weight(FontWeight::MEDIUM)
                     .child(format!("First connection to SSH host {host}:{port}")),
             )
             .child(
@@ -3719,7 +3774,8 @@ fn database_error(id: &str, err: &LoadError, cx: &Context<Shell>) -> Div {
         } => box_
             .child(
                 div()
-                    .text_sm()
+                    .type_role(TypeRole::Body)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(p.warning))
                     .child(format!("SSH host key changed for {host}:{port}")),
             )
