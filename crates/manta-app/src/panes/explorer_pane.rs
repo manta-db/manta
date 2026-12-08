@@ -20,7 +20,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_org::{
     ConnectionFilter, ConnectionSection, GroupBy, GroupOrder, SectionKind, SortBy, build_sections,
+    set_connection_group,
 };
+use manta_app::connection_url::copy_text;
 use manta_app::ui::prefs::ConnectionViewPrefs;
 use manta_app::explorer::{
     FilteredExplorer, LoadError, Loadable, RoutineGroup, SchemaGroup, filter_explorer_tree,
@@ -42,7 +44,7 @@ use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeK
 use manta_core::driver::RoutineInfo;
 use manta_drivers::sql_util::quote_qualified;
 
-use super::{RowMenuKey, Shell};
+use super::Shell;
 use crate::views::backup_restore_dialog::BackupRestoreTab;
 use crate::views::connection_import_dialog::ImportTab;
 use crate::views::plus_menu::menu_item;
@@ -1387,10 +1389,9 @@ fn pinned_connections_strip(shell: &Shell, cx: &Context<Shell>) -> Div {
 struct ConnRowProps<'a> {
     prefix: &'static str,
     conn: &'a ConnectionConfig,
-    in_favorites: bool,
+    groups: &'a [String],
     selected: bool,
     pending_approvals: usize,
-    menu_open: bool,
     active_tag: Option<&'a str>,
     show_tags: bool,
 }
@@ -1571,20 +1572,14 @@ fn render_section(
             d.children(section.items.into_iter().map(|conn| {
                 let selected = shell.state.selected_connection() == Some(conn.id.as_str());
                 let badge = shell.state.connection_badge_count(&conn.id);
-                let menu_key = RowMenuKey {
-                    in_favorites,
-                    id: conn.id.clone(),
-                };
-                let menu_open = shell.row_menu.as_ref() == Some(&menu_key);
                 connection_row(
                     p,
                     ConnRowProps {
                         prefix,
                         conn,
-                        in_favorites,
                         selected,
                         pending_approvals: badge,
-                        menu_open,
+                        groups: &shell.connection_groups,
                         active_tag: filter.tag.as_deref(),
                         show_tags,
                     },
@@ -1617,23 +1612,21 @@ fn group_edit_row(shell: &Shell, p: &Palette) -> Div {
         })
 }
 
-fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<Shell>) -> Stateful<Div> {
+fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<Shell>) -> impl IntoElement {
     let ConnRowProps {
         prefix,
         conn,
-        in_favorites,
+        groups,
         selected,
         pending_approvals,
-        menu_open,
         active_tag,
         show_tags,
     } = props;
     let id = conn.id.clone();
     let star_id = conn.id.clone();
-    let menu_key = RowMenuKey {
-        in_favorites,
-        id: conn.id.clone(),
-    };
+    let row_weak = cx.entity().downgrade();
+    let row_menu = connection_menu(row_weak.clone(), conn, groups.to_vec());
+    let button_menu = connection_menu(row_weak, conn, groups.to_vec());
     let group = SharedString::from(format!("{prefix}-conn-{}", conn.id));
     let is_fav = conn.favorite;
     let tags = &conn.tags;
@@ -1667,12 +1660,7 @@ fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<Shell>) -> 
             this.focus.focus(window, cx);
             this.select_connection(id.clone(), cx);
         }))
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                this.set_row_menu(menu_key.clone(), true, cx)
-            }),
-        )
+        .context_menu(row_menu)
         .child(
             div()
                 .flex()
@@ -1717,10 +1705,17 @@ fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<Shell>) -> 
                     div()
                         .flex_none()
                         .my(px(-2.))
-                        .when(!menu_open, |d| {
-                            d.invisible().group_hover(group, |s| s.visible())
-                        })
-                        .child(row_menu(conn, prefix, in_favorites, menu_open, cx)),
+                        .invisible()
+                        .group_hover(group, |s| s.visible())
+                        .child(
+                            icon_button(
+                                SharedString::from(format!("{prefix}-conn-actions-{}", conn.id)),
+                                IconName::Ellipsis,
+                                "Connection actions",
+                            )
+                            .xsmall()
+                            .dropdown_menu(button_menu),
+                        ),
                 ),
         )
         .when(visible_tags > 0, |d| {
@@ -1771,97 +1766,137 @@ fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<Shell>) -> 
         })
 }
 
-fn row_menu(
+/// The connection actions menu (right-click on a row, or its `⋯` button).
+fn connection_menu(
+    shell: WeakEntity<Shell>,
     conn: &ConnectionConfig,
-    prefix: &'static str,
-    in_favorites: bool,
-    open: bool,
-    cx: &Context<Shell>,
-) -> Popover {
-    let weak = cx.entity().downgrade();
-    let key = RowMenuKey {
-        in_favorites,
-        id: conn.id.clone(),
-    };
-    let fav_key = key.clone();
-    let edit_key = key.clone();
-    let delete_key = key.clone();
-    let (fav_id, edit_id, delete_id) = (conn.id.clone(), conn.id.clone(), conn.id.clone());
+    groups: Vec<String>,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    let id = conn.id.clone();
     let is_fav = conn.favorite;
-
-    Popover::new(SharedString::from(format!("{prefix}-conn-menu-{}", conn.id)))
-        .anchor(Anchor::TopLeft)
-        .open(open)
-        .on_open_change(move |open, _, cx| {
-            weak.update(cx, |shell, cx| shell.set_row_menu(key.clone(), *open, cx))
-                .ok();
-        })
-        .trigger(
-            icon_button(
-                SharedString::from(format!("{prefix}-conn-actions-{}", conn.id)),
-                IconName::Ellipsis,
-                "Connection actions",
-            )
-            .xsmall()
-            .selected(open),
+    let current_group = conn.group.clone();
+    let can_copy = copy_text(conn).is_some();
+    move |menu, window, cx| {
+        let (connect, copy, duplicate, fav, edit, delete) = (
+            shell.clone(),
+            shell.clone(),
+            shell.clone(),
+            shell.clone(),
+            shell.clone(),
+            shell.clone(),
+        );
+        let (connect_id, copy_id, duplicate_id, fav_id, edit_id, delete_id) = (
+            id.clone(),
+            id.clone(),
+            id.clone(),
+            id.clone(),
+            id.clone(),
+            id.clone(),
+        );
+        let (move_shell, move_id) = (shell.clone(), id.clone());
+        let (groups, current_group) = (groups.clone(), current_group.clone());
+        menu.item(
+            PopupMenuItem::new("Connect")
+                .icon(IconName::Play)
+                .on_click(move |_, _, cx| {
+                    let id = connect_id.clone();
+                    connect.update(cx, |this, cx| this.select_connection(id, cx)).ok();
+                }),
         )
-        .p_1p5()
-        .child(
-            div()
-                .w(px(MENU_WIDTH))
-                .flex()
-                .flex_col()
-                .child(
-                    menu_item(
-                        SharedString::from(format!("{prefix}-conn-fav-{}", conn.id)),
-                        if is_fav {
-                            IconName::StarOff
-                        } else {
-                            IconName::Star
-                        },
-                        if is_fav {
-                            "Remove from Favorites"
-                        } else {
-                            "Add to Favorites"
-                        },
-                        cx,
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            this.set_row_menu(fav_key.clone(), false, cx);
-                            this.toggle_favorite(fav_id.clone(), cx);
-                        },
-                    )),
-                )
-                .child(
-                    menu_item(
-                        SharedString::from(format!("{prefix}-conn-edit-{}", conn.id)),
-                        IconName::Pencil,
-                        "Edit…",
-                        cx,
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| {
-                            this.set_row_menu(edit_key.clone(), false, cx);
-                            this.open_edit_form(edit_id.clone(), window, cx);
-                        },
-                    )),
-                )
-                .child(
-                    menu_item(
-                        SharedString::from(format!("{prefix}-conn-delete-{}", conn.id)),
-                        IconName::Trash,
-                        "Delete…",
-                        cx,
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| {
-                            this.set_row_menu(delete_key.clone(), false, cx);
-                            this.request_delete(delete_id.clone(), window, cx);
-                        },
-                    )),
-                ),
+        .item(
+            PopupMenuItem::new("Copy URL")
+                .icon(IconName::Copy)
+                .disabled(!can_copy)
+                .on_click(move |_, _, cx| {
+                    copy.update(cx, |this, cx| this.copy_connection_url(&copy_id, cx))
+                        .ok();
+                }),
         )
+        .item(
+            PopupMenuItem::new("Duplicate")
+                .icon(IconName::SquarePlus)
+                .on_click(move |_, window, cx| {
+                    let id = duplicate_id.clone();
+                    duplicate
+                        .update(cx, |this, cx| this.duplicate_connection(id, window, cx))
+                        .ok();
+                }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(if is_fav {
+                "Remove from Favorites"
+            } else {
+                "Add to Favorites"
+            })
+            .icon(if is_fav {
+                IconName::StarOff
+            } else {
+                IconName::Star
+            })
+            .on_click(move |_, _, cx| {
+                let id = fav_id.clone();
+                fav.update(cx, |this, cx| this.toggle_favorite(id, cx)).ok();
+            }),
+        )
+        .submenu_with_icon(
+            Some(Icon::new(IconName::Folder)),
+            "Move to group",
+            window,
+            cx,
+            move |sub, _, _| {
+                let entries = groups
+                    .iter()
+                    .map(|g| (g.clone(), Some(g.clone())))
+                    .chain([("Ungrouped".to_string(), None)]);
+                entries.fold(sub, |sub, (label, target)| {
+                    let is_current = match (&target, &current_group) {
+                        (Some(t), Some(c)) => t.to_lowercase() == c.to_lowercase(),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    let (shell, id) = (move_shell.clone(), move_id.clone());
+                    sub.item(
+                        PopupMenuItem::new(label)
+                            .checked(is_current)
+                            .on_click(move |_, _, cx| {
+                                let (id, target) = (id.clone(), target.clone());
+                                shell
+                                    .update(cx, |this, cx| {
+                                        this.apply_org_edit(
+                                            move |conns, _| {
+                                                set_connection_group(conns, &id, target.as_deref());
+                                            },
+                                            cx,
+                                        )
+                                    })
+                                    .ok();
+                            }),
+                    )
+                })
+            },
+        )
+        .item(
+            PopupMenuItem::new("Edit…")
+                .icon(IconName::Pencil)
+                .on_click(move |_, window, cx| {
+                    let id = edit_id.clone();
+                    edit.update(cx, |this, cx| this.open_edit_form(id, window, cx))
+                        .ok();
+                }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new("Delete…")
+                .icon(IconName::Trash)
+                .on_click(move |_, window, cx| {
+                    let id = delete_id.clone();
+                    delete
+                        .update(cx, |this, cx| this.request_delete(id, window, cx))
+                        .ok();
+                }),
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------

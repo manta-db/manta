@@ -171,14 +171,6 @@ struct ActiveImport {
     _hide: Option<Task<()>>,
 }
 
-/// Identifies which rendered instance of a connection row owns an open `⋯` popover
-/// (a favorited connection appears in both Favorites and its group).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RowMenuKey {
-    pub in_favorites: bool,
-    pub id: String,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveInspectorKind {
     Table,
@@ -289,7 +281,6 @@ pub struct Shell {
     /// Where keyboard focus returns when `rewind_dialog` closes.
     rewind_restore_focus: Option<FocusHandle>,
     /// Connection row whose menu (Favorite, Edit…, Delete…) is open.
-    row_menu: Option<RowMenuKey>,
     /// The open "delete connection" confirm dialog.
     delete_confirm: Option<DeleteConfirm>,
     /// The open "delete group" confirm dialog (the group still has connections).
@@ -557,7 +548,6 @@ impl Shell {
             pending_launch: initial_launch,
             linked_sql_cache: HashMap::new(),
             rewind_restore_focus: None,
-            row_menu: None,
             delete_confirm: None,
             group_delete_confirm: None,
             group_edit: None,
@@ -1164,7 +1154,6 @@ impl Shell {
         if open {
             self.explorer_menu_open = false;
             self.help_menu_open = false;
-            self.row_menu = None;
             self.switcher_highlight = 0;
             self.switcher_filter
                 .update(cx, |input, cx| input.set_value("", window, cx));
@@ -1178,7 +1167,6 @@ impl Shell {
         if open {
             self.switcher_open = false;
             self.help_menu_open = false;
-            self.row_menu = None;
         }
         self.explorer_menu_open = open;
         cx.notify();
@@ -1188,7 +1176,6 @@ impl Shell {
         if open {
             self.switcher_open = false;
             self.explorer_menu_open = false;
-            self.row_menu = None;
         }
         self.help_menu_open = open;
         cx.notify();
@@ -1226,7 +1213,6 @@ impl Shell {
         self.switcher_open = false;
         self.explorer_menu_open = false;
         self.help_menu_open = false;
-        self.row_menu = None;
     }
 
     pub(crate) fn toggle_pin_connections(&mut self, cx: &mut Context<Self>) {
@@ -4115,9 +4101,6 @@ impl Shell {
             self.set_explorer_menu_open(false, cx);
         } else if self.help_menu_open {
             self.set_help_menu_open(false, cx);
-        } else if self.row_menu.is_some() {
-            self.row_menu = None;
-            cx.notify();
         } else {
             cx.propagate();
         }
@@ -4629,6 +4612,58 @@ impl Shell {
         .detach();
     }
 
+    /// Copies the connection's URL (no credentials) or file path to the clipboard.
+    pub(crate) fn copy_connection_url(&self, id: &str, cx: &mut Context<Self>) {
+        if let Some(text) = self.connection(id).and_then(manta_app::connection_url::copy_text) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    /// Saves a copy of connection `id` (own secrets copy, no favorite) and opens it for editing.
+    pub(crate) fn duplicate_connection(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Loadable::Ready(list) = &self.connections else {
+            return;
+        };
+        let Some(source) = list.iter().find(|c| c.id == id) else {
+            return;
+        };
+        let mut copy = source.clone();
+        copy.id = uuid::Uuid::new_v4().to_string();
+        copy.name = manta_app::connection_org::duplicate_name(&source.name, list);
+        copy.favorite = false;
+        copy.secret_ref = None;
+        let new_id = copy.id.clone();
+        let store = self.services.store.clone();
+        let job = self
+            .services
+            .runtime
+            .spawn_blocking(move || store.duplicate(&id, copy));
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = job.await;
+            this.update_in(cx, |shell, window, cx| match outcome {
+                Ok(Ok(_)) => {
+                    shell.reload_connections(cx);
+                    shell.open_edit_form(new_id, window, cx);
+                }
+                Ok(Err(err)) => {
+                    shell.delete_error = Some(format!("Couldn't duplicate: {err}"));
+                    cx.notify();
+                }
+                Err(err) => {
+                    shell.delete_error = Some(format!("Couldn't duplicate: {err}"));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Opens the unified Import & Detect Connections modal on `tab`.
     pub(crate) fn open_import_connections_dialog(
         &mut self,
@@ -4819,20 +4854,6 @@ impl Shell {
             restore.focus(window, cx);
             cx.notify();
         }
-    }
-
-    /// Opens (`open`) or closes the menu of a rendered connection row. Closing only affects that
-    /// row's menu, so another row's menu opened meanwhile stays open.
-    pub(crate) fn set_row_menu(&mut self, key: RowMenuKey, open: bool, cx: &mut Context<Self>) {
-        if open {
-            self.switcher_open = false;
-            self.explorer_menu_open = false;
-            self.help_menu_open = false;
-            self.row_menu = Some(key);
-        } else if self.row_menu.as_ref() == Some(&key) {
-            self.row_menu = None;
-        }
-        cx.notify();
     }
 
     /// Asks to delete connection `id` (row menu Delete…, the edit form's Delete): opens the
@@ -6186,9 +6207,6 @@ impl Shell {
                     .is_some_and(|(key, _)| key.connection_id == id)
                 {
                     self.saved_delete = None;
-                }
-                if self.row_menu.as_ref().is_some_and(|k| k.id == id) {
-                    self.row_menu = None;
                 }
                 // Cancel & drop any per-worktree imports / modals belonging to the deleted connection.
                 for (k, active) in &mut self.imports {

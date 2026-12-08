@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use manta_core::connection::EngineKind;
+use manta_core::connection::{ConnectionConfig, EngineKind};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
 use crate::form::{ConnectionForm, FormKind, SshAuth, TunnelMode, engine_label, form_kind};
@@ -314,6 +314,17 @@ pub fn connection_url(form: &ConnectionForm) -> Option<String> {
     Some(url)
 }
 
+/// What "Copy URL" puts on the clipboard: the server URL (no credentials) or the file path.
+pub fn copy_text(cfg: &ConnectionConfig) -> Option<String> {
+    if form_kind(cfg.engine) == FormKind::Server {
+        connection_url(&ConnectionForm::from_config(cfg))
+    } else {
+        cfg.file_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+    }
+}
+
 /// Parses `text` as a URL for the form's `engine`. MySQL and MariaDB accept each other's
 /// scheme; the fill then carries `engine`.
 pub fn parse_for_engine(text: &str, engine: EngineKind) -> Result<UrlFill, UrlError> {
@@ -409,5 +420,33 @@ mod tests {
         ] {
             assert!(msg.contains(needle), "missing {needle} in: {msg}");
         }
+    }
+
+    fn cfg(engine: EngineKind) -> manta_core::connection::ConnectionConfig {
+        manta_core::connection::ConnectionConfig::new("x", engine, manta_core::connection::EnvTag::Local)
+    }
+
+    #[test]
+    fn copy_text_server_has_no_credentials() {
+        let mut c = cfg(EngineKind::Postgres);
+        c.host = Some("db".into());
+        c.port = Some(5432);
+        c.username = Some("u".into());
+        c.default_database = Some("app".into());
+        let text = copy_text(&c).unwrap();
+        assert_eq!(text, "postgresql://db:5432/app");
+        assert!(!text.contains("u@"));
+    }
+
+    #[test]
+    fn copy_text_file_engine_is_path() {
+        let mut c = cfg(EngineKind::Sqlite);
+        c.file_path = Some("/tmp/a.db".into());
+        assert_eq!(copy_text(&c).as_deref(), Some("/tmp/a.db"));
+    }
+
+    #[test]
+    fn copy_text_blank_host_is_none() {
+        assert_eq!(copy_text(&cfg(EngineKind::Postgres)), None);
     }
 }
