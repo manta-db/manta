@@ -42,6 +42,8 @@ gpui_kit::actions!(
         ToggleExplorer,
         /// Opens or closes the unified right dock (Ctrl+Shift+B).
         ToggleRightDock,
+        /// Closes the focused pane (Ctrl+W; not while a terminal has focus).
+        ClosePane,
         /// Opens the Connection Hub view (Palette / Switcher).
         OpenConnectionHub,
         /// Toggles compact grid density (Palette / Toolbar menu).
@@ -403,6 +405,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         app_binding("ctrl-shift-a", OpenApprovals),
         app_binding("ctrl-b", ToggleExplorer),
         app_binding("ctrl-shift-b", ToggleRightDock),
+        app_binding("ctrl-w", ClosePane),
         app_binding(EXPORT_KEYS, ExportData),
         app_binding(IMPORT_KEYS, ImportFile),
         app_binding(ER_DIAGRAM_KEYS, OpenErDiagram),
@@ -494,6 +497,7 @@ pub fn swallow_app_shortcuts<E: InteractiveElement>(el: E) -> E {
         .on_action(|_: &OpenApprovals, _, _| {})
         .on_action(|_: &ToggleExplorer, _, _| {})
         .on_action(|_: &ToggleRightDock, _, _| {})
+        .on_action(|_: &ClosePane, _, _| {})
         .on_action(|_: &OpenConnectionHub, _, _| {})
         .on_action(|_: &ToggleCompactDensity, _, _| {})
         .on_action(|_: &ExportData, _, _| {})
@@ -660,6 +664,12 @@ pub fn shortcut_reference_entries() -> Vec<ShortcutEntry> {
             id: "toggle_right_dock",
             action: "Toggle Right Dock",
             keys: "Ctrl+Shift+B",
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "close_pane",
+            action: "Close Pane",
+            keys: "Ctrl+W",
             scope: "Global",
         },
         ShortcutEntry {
@@ -904,6 +914,9 @@ fn default_bindings_filtered(overridden: &std::collections::HashSet<&str>) -> Ve
     if !has("toggle_right_dock") {
         out.push(app_binding("ctrl-shift-b", ToggleRightDock));
     }
+    if !has("close_pane") {
+        out.push(app_binding("ctrl-w", ClosePane));
+    }
     if !has("export_data") {
         out.push(app_binding(EXPORT_KEYS, ExportData));
     }
@@ -1045,6 +1058,7 @@ pub fn effective_key_bindings(overrides: &BTreeMap<String, String>, cx: &App) ->
             "open_approvals" => load_app_override(keys, Box::new(OpenApprovals), cx),
             "toggle_explorer" => load_app_override(keys, Box::new(ToggleExplorer), cx),
             "toggle_right_dock" => load_app_override(keys, Box::new(ToggleRightDock), cx),
+            "close_pane" => load_app_override(keys, Box::new(ClosePane), cx),
             "export_data" => load_app_override(keys, Box::new(ExportData), cx),
             "import_file" => load_app_override(keys, Box::new(ImportFile), cx),
             "open_er_diagram" => load_app_override(keys, Box::new(OpenErDiagram), cx),

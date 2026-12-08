@@ -2,7 +2,7 @@ use std::any::Any as _;
 
 use gpui_kit::{KeyBinding, Keystroke};
 use manta_app::ui::shortcuts::{
-    COMPARE_SYNC, COMPARE_SYNC_SHORTCUT_LABEL, CopyGridCell, DeleteGridRows, ENGINE_PICKER,
+    COMPARE_SYNC, ClosePane, COMPARE_SYNC_SHORTCUT_LABEL, CopyGridCell, DeleteGridRows, ENGINE_PICKER,
     ER_DIAGRAM, ER_DIAGRAM_SHORTCUT_LABEL, OpenCompareSync, OpenConnectionHub, OpenErDiagram,
     OpenSettings, OpenShortcuts, PeekReference, QUERY_RESULT_GRID, QUERY_VIEW, RefreshErDiagram,
     RunQuery, SelectCellDown, SelectCellLeft, SelectCellRight, SelectCellUp, TABLE_GRID, TERMINAL,
@@ -438,4 +438,19 @@ fn filter_shortcut_entries_matches_action_keys_and_scope() {
     assert!(by_scope.iter().any(|e| e.scope.eq_ignore_ascii_case("query")));
 
     assert!(filter_shortcut_entries("zzzz_no_such_shortcut", &empty).is_empty());
+}
+
+#[test]
+fn close_pane_is_bound_and_terminal_gated() {
+    assert!(!allowed_in_terminal(&ks("ctrl-w")));
+    let bindings = key_bindings();
+    let close = bindings
+        .iter()
+        .find(|b| b.action().type_id() == ClosePane.type_id())
+        .expect("ClosePane binding");
+    assert!(is_chord(close, "ctrl-w"));
+    assert_eq!(
+        close.predicate().unwrap().to_string(),
+        format!("{WORKSPACE} && !{TERMINAL}")
+    );
 }

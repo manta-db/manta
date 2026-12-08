@@ -68,7 +68,7 @@ use manta_app::ui::prefs::{
 };
 use manta_app::usage_state::UsageStore;
 use manta_app::ui::shortcuts::{
-    self, CloseOverlay, ExportData, ImportFile, NewQuery, OpenApprovals, OpenCompareSync,
+    self, CloseOverlay, ClosePane, ExportData, ImportFile, NewQuery, OpenApprovals, OpenCompareSync,
     OpenConnectionHub, OpenErDiagram, OpenPalette, OpenSettings, OpenShortcuts, OpenTable,
     ToggleCompactDensity, ToggleExplorer, ToggleRightDock, ZoomIn, ZoomOut, ZoomReset,
 };
@@ -2848,6 +2848,21 @@ impl Shell {
 
     /// "Close Others": closes the other panes of `tab`'s layout, leaving any pane with a running
     /// export open (no confirm).
+    /// Moves pane `tab` into a new layout at the end of the tab row and focuses it.
+    pub(crate) fn move_to_new_tab(
+        &mut self,
+        key: &WorktreeKey,
+        tab: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let wt = self.state.worktree_mut(key);
+        let end = wt.layouts().tabs().len();
+        if wt.move_to_new_layout(tab, end) {
+            self.activate_tab(key, tab, window, cx);
+        }
+    }
+
     pub(crate) fn close_others(&mut self, key: &WorktreeKey, tab: TabId, cx: &mut Context<Self>) {
         let others = self
             .state
@@ -8249,6 +8264,14 @@ impl Render for Shell {
             )
             .on_action(cx.listener(|this, _: &ToggleExplorer, _, cx| this.toggle_explorer(cx)))
             .on_action(cx.listener(|this, _: &ToggleRightDock, _, cx| this.toggle_right_dock(cx)))
+            .on_action(cx.listener(|this, _: &ClosePane, window, cx| {
+                let Some(key) = this.state.active_worktree_key().cloned() else {
+                    return;
+                };
+                if let Some(tab) = this.state.worktree(&key).and_then(|wt| wt.active_tab()) {
+                    this.request_close_tab(&key, tab, window, cx);
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &OpenConnectionHub, _, cx| this.open_connection_hub(cx)),
             )

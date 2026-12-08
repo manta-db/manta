@@ -779,22 +779,35 @@ fn drop_overlay(zone: PaneDrop, cx: &mut Context<Shell>) -> Div {
     }
 }
 
-/// The pane header's context menu: Close, Close Others (disabled when the pane is alone in
-/// its layout).
-fn tab_menu(
+/// The pane header's context menu: Move to New Tab and Close Others are disabled when the
+/// pane is alone in its layout.
+fn pane_menu(
     shell: WeakEntity<Shell>,
     key: WorktreeKey,
-    tab: TabId,
+    pane: TabId,
     has_others: bool,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _, _| {
+        let (move_shell, move_key) = (shell.clone(), key.clone());
         let (close_shell, close_key) = (shell.clone(), key.clone());
         let (others_shell, others_key) = (shell.clone(), key.clone());
-        menu.item(PopupMenuItem::new("Close").icon(IconName::Close).on_click(
+        menu.item(
+            PopupMenuItem::new("Move to New Tab")
+                .disabled(!has_others)
+                .on_click(move |_, window, cx| {
+                    move_shell
+                        .update(cx, |shell, cx| {
+                            shell.move_to_new_tab(&move_key, pane, window, cx)
+                        })
+                        .ok();
+                }),
+        )
+        .separator()
+        .item(PopupMenuItem::new("Close").icon(IconName::Close).on_click(
             move |_, window, cx| {
                 close_shell
                     .update(cx, |shell, cx| {
-                        shell.request_close_tab(&close_key, tab, window, cx)
+                        shell.request_close_tab(&close_key, pane, window, cx)
                     })
                     .ok();
             },
@@ -804,7 +817,7 @@ fn tab_menu(
                 .disabled(!has_others)
                 .on_click(move |_, _, cx| {
                     others_shell
-                        .update(cx, |shell, cx| shell.close_others(&others_key, tab, cx))
+                        .update(cx, |shell, cx| shell.close_others(&others_key, pane, cx))
                         .ok();
                 }),
         )
@@ -1070,7 +1083,7 @@ fn pane_header(
             })),
         )
         .on_drag(payload, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
-        .context_menu(tab_menu(cx.entity().downgrade(), key.clone(), id, has_others))
+        .context_menu(pane_menu(cx.entity().downgrade(), key.clone(), id, has_others))
 }
 
 /// How far a card's view sits in from the card's left, right and bottom edges: GPUI clips to
