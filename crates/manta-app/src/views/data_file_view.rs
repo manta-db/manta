@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::chart::format_compact_num;
@@ -17,14 +17,15 @@ use manta_app::export::dialog::thousands;
 use manta_app::export::options::Delimiter;
 use manta_app::import::DataFormat;
 use manta_app::ui::chrome::{
-    TypeStyleExt, empty_state, status_footer_frame, sub_strip_frame, ui_rem, view_toolbar_frame,
+    TypeStyleExt, card_frame, empty_state, pane_footer_frame, pane_header_frame, sub_strip_frame,
+    ui_rem,
 };
 use manta_app::ui::components::{danger_button, ghost_button, icon_button, pill, primary_button};
 use manta_app::ui::theme_runtime::{
     current_ui_prefs, mono_font, mono_font_size, palette, save_ui_prefs, ui_scale_factor,
     with_alpha,
 };
-use manta_app::ui::tokens::{GridMetrics, TypeRole};
+use manta_app::ui::tokens::{CARD_GAP, GridMetrics, RADIUS_LG, TypeRole, canvas_color};
 use manta_core::connection::EngineKind;
 use manta_core::driver::QueryResult;
 
@@ -416,159 +417,161 @@ impl Render for DataFileView {
         } else {
             "Save changes in place (Ctrl+S)"
         };
-        let edit_tooltip = if self.doc.read_only {
-            "XLSX files are read-only — use Save As… to convert to CSV/JSON first"
-        } else {
-            "Find and replace text (Ctrl+F)"
-        };
-        let dedup_tooltip = if self.doc.read_only {
-            "XLSX files are read-only — use Save As… to convert to CSV/JSON first"
-        } else {
-            "Remove exact duplicate rows"
-        };
 
-        let toolbar = view_toolbar_frame(&p)
-            .w_full()
-            .min_w_0()
-            .flex_wrap()
-            .h_auto()
-            .py_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .font_family(mono.clone())
-                            .type_role(TypeRole::SectionTitle)
-                            .child(title),
-                    )
-                    .child(pill(
-                        fmt_label,
-                        None,
-                        if self.doc.read_only { p.warning } else { p.accent },
-                        with_alpha(if self.doc.read_only { p.warning } else { p.accent }, 0.14),
-                    )),
-            )
-            .child(
-                div()
-                    .w(px(200.))
-                    .child(Input::new(&self.filter_input).xsmall()),
-            )
-            .child(
-                ghost_button("df-toggle-replace", "Find & Replace", Some(IconName::Search))
-                    .xsmall()
-                    .selected(self.show_replace)
-                    .disabled(self.doc.read_only)
-                    .tooltip(edit_tooltip)
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.show_replace = !this.show_replace;
-                        if this.show_replace {
-                            this.find_input.focus_handle(cx).focus(window, cx);
-                        }
-                        cx.notify();
-                    })),
-            )
-            .child(
-                ghost_button("df-dedup", "Deduplicate", Some(IconName::BroomSparkles))
-                    .xsmall()
-                    .disabled(self.doc.read_only)
-                    .tooltip(dedup_tooltip)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.run_dedup(cx);
-                    })),
-            )
-            .child(
-                ghost_button("df-stats", "Column Stats", Some(IconName::Columns3))
-                    .xsmall()
-                    .selected(self.show_stats)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.show_stats = !this.show_stats;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                ghost_button("df-toggle-sql", "SQL Query", Some(IconName::Terminal))
-                    .xsmall()
-                    .selected(self.show_sql || self.sql_active)
-                    .tooltip("Run DuckDB SQL queries over this file (table `data`)")
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.show_sql = !this.show_sql;
-                        if this.show_sql {
-                            this.sql_input.focus_handle(cx).focus(window, cx);
-                        }
-                        cx.notify();
-                    })),
-            )
-            .child(div().flex_1().min_w(px(8.)))
-            .when(!self.connections.is_empty(), |d| {
-                let conns = self.connections.clone();
-                let weak_imp = cx.entity().downgrade();
-                let tip = if self.sql_active {
-                    "Import current SQL result into a database connection"
-                } else {
-                    "Import this data file into a database connection"
-                };
-                d.child(
-                    ghost_button("df-import-db", "Import to DB", Some(IconName::ChevronDown))
-                        .xsmall()
-                        .tooltip(tip)
-                        .dropdown_menu(move |mut m, _, _| {
-                            m = m.scrollable(true).max_h(px(260.)).min_w(px(200.));
-                            for (cid, cname, engine) in &conns {
-                                let id = cid.clone();
-                                let w = weak_imp.clone();
-                                m = m.item(
-                                    PopupMenuItem::new(format!(
-                                        "{cname} ({})",
-                                        engine.short_badge()
-                                    ))
+        let weak_more = cx.entity().downgrade();
+        let conns = self.connections.clone();
+        let (read_only, saving) = (self.doc.read_only, self.saving);
+        let (show_replace, show_stats, show_sql) =
+            (self.show_replace, self.show_stats, self.show_sql || self.sql_active);
+        let save_filtered = filter_active || self.sql_active;
+        // Save stays in the header; every other control of the old toolbar lives in `⋯`.
+        let more_menu = icon_button("df-more-actions", IconName::Ellipsis, "More actions")
+            .xsmall()
+            .flex_none()
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, window, cx| {
+                let w = weak_more.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("Find & Replace")
+                        .icon(IconName::Search)
+                        .checked(show_replace)
+                        .disabled(read_only)
+                        .on_click(move |_, window, cx| {
+                            w.update(cx, |this, cx| {
+                                this.show_replace = !this.show_replace;
+                                if this.show_replace {
+                                    this.find_input.focus_handle(cx).focus(window, cx);
+                                }
+                                cx.notify();
+                            })
+                            .ok();
+                        }),
+                );
+                let w = weak_more.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("Deduplicate")
+                        .icon(IconName::BroomSparkles)
+                        .disabled(read_only)
+                        .on_click(move |_, _, cx| {
+                            w.update(cx, |this, cx| this.run_dedup(cx)).ok();
+                        }),
+                );
+                let w = weak_more.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("Column Stats")
+                        .icon(IconName::Columns3)
+                        .checked(show_stats)
+                        .on_click(move |_, _, cx| {
+                            w.update(cx, |this, cx| {
+                                this.show_stats = !this.show_stats;
+                                cx.notify();
+                            })
+                            .ok();
+                        }),
+                );
+                let w = weak_more.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("SQL Query")
+                        .icon(IconName::Terminal)
+                        .checked(show_sql)
+                        .on_click(move |_, window, cx| {
+                            w.update(cx, |this, cx| {
+                                this.show_sql = !this.show_sql;
+                                if this.show_sql {
+                                    this.sql_input.focus_handle(cx).focus(window, cx);
+                                }
+                                cx.notify();
+                            })
+                            .ok();
+                        }),
+                );
+                menu = menu.separator();
+                if !conns.is_empty() {
+                    let w_sub = weak_more.clone();
+                    let conns_sub = conns.clone();
+                    menu = menu.submenu("Import to DB", window, cx, move |mut sub, _, _| {
+                        sub = sub.scrollable(true).max_h(px(260.)).min_w(px(200.));
+                        for (cid, cname, engine) in &conns_sub {
+                            let id = cid.clone();
+                            let w = w_sub.clone();
+                            sub = sub.item(
+                                PopupMenuItem::new(format!("{cname} ({})", engine.short_badge()))
                                     .on_click(move |_, _, cx| {
                                         w.update(cx, |this, cx| {
                                             this.import_to_connection(id.clone(), cx);
                                         })
                                         .ok();
                                     }),
-                                );
-                            }
-                            m
+                            );
+                        }
+                        sub
+                    });
+                }
+                if save_filtered {
+                    let w = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Save Filtered…")
+                            .icon(IconName::Download)
+                            .disabled(saving)
+                            .on_click(move |_, window, cx| {
+                                w.update(cx, |this, cx| this.save_as_prompt(true, window, cx))
+                                    .ok();
+                            }),
+                    );
+                }
+                let w = weak_more.clone();
+                menu.item(
+                    PopupMenuItem::new("Save As…")
+                        .icon(IconName::Download)
+                        .disabled(saving)
+                        .on_click(move |_, window, cx| {
+                            w.update(cx, |this, cx| this.save_as_prompt(false, window, cx))
+                                .ok();
                         }),
                 )
-            })
-            .when(filter_active || self.sql_active, |d| {
-                d.child(
-                    ghost_button("df-save-filtered", "Save Filtered…", Some(IconName::Download))
-                        .xsmall()
-                        .disabled(self.saving)
-                        .tooltip("Export only currently filtered rows as a new file")
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.save_as_prompt(true, window, cx);
-                        })),
-                )
-            })
+            });
+
+        let card_content_inset = RADIUS_LG * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
+        let toolbar = pane_header_frame(&p)
+            .w_full()
+            .min_w_0()
             .child(
-                ghost_button("df-save-as", "Save As…", Some(IconName::Download))
-                    .xsmall()
-                    .loading(self.saving)
-                    .disabled(self.saving)
-                    .tooltip("Save all loaded rows to a new CSV, TSV, or JSON file")
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.save_as_prompt(false, window, cx);
-                    })),
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(mono.clone())
+                    .type_role(TypeRole::Body)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(p.text))
+                    .child(title),
+            )
+            .child(div().flex_none().child(pill(
+                fmt_label,
+                None,
+                if self.doc.read_only { p.warning } else { p.accent },
+                with_alpha(if self.doc.read_only { p.warning } else { p.accent }, 0.14),
+            )))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .w(px(200.))
+                    .min_w(px(80.))
+                    .child(Input::new(&self.filter_input).xsmall()),
             )
             .child(
                 primary_button("df-save", "Save", Some(IconName::Save))
                     .xsmall()
+                    .flex_none()
                     .disabled(save_disabled)
                     .tooltip(save_tooltip)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.save_doc(cx);
                     })),
             )
+            .child(more_menu)
             .child(
                 icon_button("df-close", IconName::Close, "Close data file")
                     .xsmall()
+                    .flex_none()
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.request_close(cx);
                     })),
@@ -882,24 +885,29 @@ impl Render for DataFileView {
                 })
         });
 
-        let footer = status_footer_frame(&p)
-            .type_role(TypeRole::Secondary)
-            .text_color(rgb(p.muted))
-            .child(format!(
-                "{} / {} rows · {} cols{}",
-                thousands(self.filtered.rows.len() as u64),
-                thousands(self.doc.result.rows.len() as u64),
-                self.doc.result.columns.len(),
-                if self.doc.result.truncated {
-                    " (capped at 100,000)"
-                } else {
-                    ""
-                }
-            ))
+        let footer = pane_footer_frame(&p)
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(format!(
+                        "{} / {} rows · {} cols{}",
+                        thousands(self.filtered.rows.len() as u64),
+                        thousands(self.doc.result.rows.len() as u64),
+                        self.doc.result.columns.len(),
+                        if self.doc.result.truncated {
+                            " (capped at 100,000)"
+                        } else {
+                            ""
+                        }
+                    )),
+            )
             .child(div().flex_1())
             .when_some(self.status.as_ref(), |d, (ok, msg)| {
                 d.child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_color(rgb(if *ok { p.success } else { p.danger }))
                         .child(msg.clone()),
                 )
@@ -909,7 +917,8 @@ impl Render for DataFileView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(p.bg))
+            .bg(rgb(canvas_color(&p)))
+            .p(px(CARD_GAP))
             .text_color(rgb(p.text))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let primary = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
@@ -948,18 +957,32 @@ impl Render for DataFileView {
                     }
                 }
             }))
-            .child(toolbar)
-            .children(discard_banner)
-            .children(sql_strip)
-            .children(replace_strip)
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(div().flex_1().min_w_0().h_full().child(grid))
-                    .children(stats_drawer),
+                card_frame(&p, true)
+                    .size_full()
+                    .child(toolbar)
+                    .child(
+                        // Inset like a pane card so square view corners clear the rounded ones.
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .px(px(card_content_inset))
+                            .pb(px(card_content_inset))
+                            .children(discard_banner)
+                            .children(sql_strip)
+                            .children(replace_strip)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .flex()
+                                    .child(div().flex_1().min_w_0().h_full().child(grid))
+                                    .children(stats_drawer),
+                            )
+                            .child(footer),
+                    ),
             )
-            .child(footer)
     }
 }

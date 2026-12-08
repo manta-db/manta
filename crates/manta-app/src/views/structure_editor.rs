@@ -32,7 +32,7 @@ use manta_app::schema_edit::{
 };
 use manta_app::state::now_ms;
 use manta_app::ui::chrome::{
-    TypeStyleExt, section_tab_item, status_footer_frame, sub_strip_frame, view_toolbar_frame,
+    TypeStyleExt, pane_footer_frame, section_tab_item, sub_strip_frame,
 };
 use manta_app::ui::components::{
     composite, danger_button, engine_badge, ghost_button, icon_button, primary_button,
@@ -139,7 +139,7 @@ pub enum EditorChrome {
 }
 
 impl EditorChrome {
-    /// Returns `true` when [`StructureEditor`] renders its own top 36px toolbar.
+    /// Returns `true` when [`StructureEditor`] owns its pane, so its controls go in the pane header.
     pub const fn shows_standalone_toolbar(self) -> bool {
         matches!(self, Self::StandaloneTab)
     }
@@ -968,34 +968,16 @@ impl StructureEditor {
         cx.notify();
     }
 
-    fn render_standalone_toolbar(
-        &self,
-        p: &Palette,
-        issues: &[ValidationIssue],
-        cx: &mut Context<Self>,
-    ) -> Div {
-        if self.state.is_create() {
-            return self.render_create_header(p, issues, cx);
+    /// The Create Table pane's header controls: engine badge, Postgres schema picker and the
+    /// table name field (it shrinks first), whose validation message shows in the footer. Alter
+    /// mode is only embedded in a table's pane, whose own header applies, so it has none.
+    pub fn header_controls(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.chrome.shows_standalone_toolbar() || !self.state.is_create() {
+            return div().into_any_element();
         }
-        let name = self.state.table_name().to_string();
-        view_toolbar_frame(p)
-            .min_w_0()
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_1p5()
-                    .child(engine_badge(self.state.engine, px(18.), cx))
-                    .child(
-                        div()
-                            .type_role(TypeRole::SectionTitle)
-                            .truncate()
-                            .child(name),
-                    ),
-            )
-            .child(div().flex_1())
+        let p = palette(cx);
+        let issues = self.state.validate();
+        self.render_create_header(&p, &issues, cx).into_any_element()
     }
 
     fn render_create_header(&self, p: &Palette, issues: &[ValidationIssue], cx: &mut Context<Self>) -> Div {
@@ -1010,24 +992,12 @@ impl StructureEditor {
         let schema_open = self.active_popover == Some(ActivePopover::Schema);
         let read_only = self.is_read_only() || self.committing;
 
-        view_toolbar_frame(p)
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
             .min_w_0()
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_1p5()
-                    .child(engine_badge(engine, px(18.), cx))
-                    .child(
-                        div()
-                            .type_role(TypeRole::Body)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(p.muted))
-                            .child(engine_label(engine)),
-                    ),
-            )
+            .child(div().flex_none().child(engine_badge(engine, px(18.), cx)))
             .when(engine == EngineKind::Postgres, |d| {
                 let schemas = self.available_schemas.clone();
                 let trigger = Button::new("new-table-schema-btn")
@@ -1108,9 +1078,8 @@ impl StructureEditor {
             })
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(140.))
-                    .max_w(px(320.))
+                    .w(px(220.))
+                    .min_w(px(96.))
                     .font_family(mono_font(cx))
                     .corner_md()
                     .when(show_err_ring, |d| {
@@ -2843,7 +2812,7 @@ impl StructureEditor {
             .flex()
             .flex_1()
             .min_w_0()
-            .flex_wrap()
+            .overflow_hidden()
             .items_center()
             .gap_2()
             .when(!is_create && count_total > 0, |d| {
@@ -3039,9 +3008,8 @@ impl StructureEditor {
                 .children(preview_drawer)
                 .children(error_banner)
                 .child(
-                    status_footer_frame(p)
-                        .flex_wrap()
-                        .py_0p5()
+                    pane_footer_frame(p)
+                        .overflow_hidden()
                         .justify_between()
                         .child(left_summary)
                         .child(
@@ -3107,9 +3075,6 @@ impl Render for StructureEditor {
             .flex_col()
             .bg(rgb(p.panel))
             .text_color(rgb(p.text))
-            .when(self.chrome.shows_standalone_toolbar(), |d| {
-                d.child(self.render_standalone_toolbar(&p, &issues, cx))
-            })
             .child(self.render_subtab_bar(&p, cx))
             .children(self.render_sqlite_banner(&p, cx))
             .child(

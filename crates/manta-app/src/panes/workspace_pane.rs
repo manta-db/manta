@@ -1053,7 +1053,7 @@ fn pane_header(
 ) -> impl IntoElement {
     let p = palette(cx);
     let id = tab.id;
-    // A table's header carries its toolbar controls; its view entity builds them so the
+    // A table, query, result or new-table header carries its toolbar controls; its view entity builds them so the
     // handlers target it. The view is an uncached child of `Shell`, so its notifies dirty `Shell` too.
     let table = matches!(tab.kind, TabKind::Table { .. } | TabKind::Schema { .. })
         .then(|| shell.tables.get(&(key.clone(), tab.id)).map(|(view, _)| view.clone()))
@@ -1076,6 +1076,18 @@ fn pane_header(
             .cli_tabs
             .get(&(key.clone(), id))
             .map(|c| c.header_controls(cx).into_any_element()),
+        TabKind::NewTable { .. } => shell
+            .new_tables
+            .get(&(key.clone(), id))
+            .map(|(view, _)| view.update(cx, |v, cx| v.header_controls(cx))),
+        TabKind::Query { .. } => shell
+            .queries
+            .get(&(key.clone(), id))
+            .map(|(view, _)| view.update(cx, |v, cx| v.header_controls(cx))),
+        TabKind::Result { .. } => shell
+            .results
+            .get(&(key.clone(), id))
+            .and_then(|(view, _)| view.update(cx, |v, cx| v.header_controls(cx))),
         _ => table.map(|view| view.update(cx, |t, cx| t.header_controls(cx))),
     };
     let payload = DraggedTab {

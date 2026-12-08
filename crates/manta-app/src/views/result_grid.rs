@@ -31,17 +31,17 @@ use manta_app::rich_value::{RichKind, classify_column};
 use manta_app::row_ops::RowSelection;
 use manta_app::table_prefs::ColumnLayoutPrefs;
 use manta_app::ui::chrome::{
-    empty_state, partition_toolbar_actions, status_footer_frame, view_toolbar_frame,
+    empty_state, partition_toolbar_actions, pane_footer_frame,
 };
 use manta_app::ui::components::{
-    focus_on_press, ghost_button, icon_button, outline_button,
+    focus_on_press, ghost_button, icon_button,
 };
 use manta_app::ui::shortcuts::{
     CloseOverlay, CopyGridCell, PeekReference, QUERY_RESULT_GRID, SelectCellDown, SelectCellLeft,
     SelectCellRight, SelectCellUp, ToggleInspector,
 };
 use manta_app::ui::theme_runtime::{
-    current_ui_prefs, mono_font, mono_font_size, palette, ui_scale_factor, with_alpha,
+    current_ui_prefs, mono_font, mono_font_size, palette, ui_scale_factor,
 };
 use manta_app::ui::tokens::{DEFAULT_MONO_FONT_SIZE, GridDensity, GridMetrics};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
@@ -251,12 +251,13 @@ impl ResultGridState {
     }
 
     pub fn effective_grid_viewport_px(&self, window: &Window) -> f32 {
+        self.measured_grid_viewport_px_or((f32::from(window.viewport_size().width) - 260.0).max(320.0))
+    }
+
+    /// The measured grid width, or `fallback` before the first measure (a header has no `Window`).
+    pub fn measured_grid_viewport_px_or(&self, fallback: f32) -> f32 {
         let measured = f32::from(self.grid_viewport_width.get());
-        if measured > 0.0 {
-            measured
-        } else {
-            (f32::from(window.viewport_size().width) - 260.0).max(320.0)
-        }
+        if measured > 0.0 { measured } else { fallback }
     }
 
     pub fn resolve(
@@ -1156,15 +1157,14 @@ pub(crate) fn copy_result_column_in_list<V: ResultGridHost>(
 pub(crate) fn render_columns_popover_button<V: ResultGridHost>(
     host: &V,
     id_prefix: &'static str,
-    window: &Window,
+    fallback_viewport_px: f32,
     cx: &mut Context<V>,
 ) -> Popover {
-    let p = palette(cx);
     let grid = host.grid_state();
     let (total_cols, hidden_cols, pinned_cols) = match host.result_data() {
         Some(result) if !result.columns.is_empty() => {
             let m = grid_metrics(cx);
-            let resolved = grid.resolve(result, grid.effective_grid_viewport_px(window), m);
+            let resolved = grid.resolve(result, grid.measured_grid_viewport_px_or(fallback_viewport_px), m);
             (
                 result.columns.len(),
                 resolved.hidden_count,
@@ -1182,15 +1182,15 @@ pub(crate) fn render_columns_popover_button<V: ResultGridHost>(
         "Columns".to_string()
     };
     let weak = cx.entity().downgrade();
-    let cols_btn = outline_button(format!("{id_prefix}-columns-btn"), cols_label, Some(IconName::Columns3))
-        .flex_none()
-        .disabled(total_cols == 0)
-        .tooltip("Show, hide, pin, or jump to columns")
-        .when(cols_customized, |b| {
-            b.border_color(rgb(p.accent))
-                .bg(with_alpha(p.accent, 0.12))
-                .text_color(rgb(p.accent))
-        });
+    let cols_btn = icon_button(
+        SharedString::from(format!("{id_prefix}-columns-btn")),
+        IconName::Columns3,
+        "Columns",
+    )
+    .flex_none()
+    .disabled(total_cols == 0)
+    .selected(cols_customized)
+    .tooltip(format!("{cols_label}: show, hide, pin, or jump to columns"));
     Popover::new(format!("{id_prefix}-columns-popover"))
         .anchor(Anchor::TopLeft)
         .open(grid.columns_popover_open)
@@ -2163,22 +2163,24 @@ impl ResultGrid {
         .into_any_element()
     }
 
-    fn render_tab_toolbar(&self, tab: &TabGrid, window: &Window, cx: &mut Context<Self>) -> Div {
-        let p = palette(cx);
-        let density = current_ui_prefs(cx).grid_density;
-        let columns_popover = render_columns_popover_button(self, "result", window, cx);
-        let measured = f32::from(tab.toolbar_width.get());
-        let toolbar_px = if measured > 0.0 {
-            measured
-        } else {
-            (f32::from(window.viewport_size().width) - 260.0).max(320.0)
+    /// The Result pane's header controls: Export, Copy, Columns, Inspector and `⋯` (Compact Rows,
+    /// plus whatever Export and Copy the pane is too narrow for). `None` for a compact preview.
+    pub fn header_controls(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let ResultGridInner::Tab(tab) = &self.inner else {
+            return None;
         };
-        let available_right = (toolbar_px - 180.0 - 52.0).max(0.0);
+        let density = current_ui_prefs(cx).grid_density;
+        let columns_popover = render_columns_popover_button(self, "result", 800.0, cx);
+        let measured = f32::from(tab.toolbar_width.get());
+        let toolbar_px = if measured > 0.0 { measured } else { 800.0 };
+        // Leaves room for the icon, the title and the pane's close button.
+        let available_right = (toolbar_px - 220.0).max(0.0);
         let right_spec = [
             (78.0, false), // 0: Export
             (92.0, false), // 1: Copy ▾
-            (28.0, true),  // 2: Inspector
-            (28.0, true),  // 3: More menu (always rendered)
+            (28.0, true),  // 2: Columns
+            (28.0, true),  // 3: Inspector
+            (28.0, true),  // 4: More menu (always rendered)
         ];
         let (inline_indices, overflow_indices) =
             partition_toolbar_actions(available_right, &right_spec, 8.0, 0.0);
@@ -2289,18 +2291,14 @@ impl ResultGrid {
             toggle_inspector_from_ui(this, window, cx);
         }));
 
-        let toolbar_probe =
-            data_grid::width_probe(tab.toolbar_width.clone(), cx.entity().downgrade());
+        let p = palette(cx);
         let has_inline_foldable = (0..=1).any(is_inline);
 
-        view_toolbar_frame(&p)
-            .relative()
-            .w_full()
+        Some(div()
+            .flex()
+            .items_center()
+            .gap_2()
             .min_w_0()
-            .overflow_hidden()
-            .child(toolbar_probe)
-            .child(columns_popover)
-            .child(div().flex_1().min_w_0())
             .when(is_inline(0), |d| {
                 d.child(
                     ghost_button("result-export", "Export", Some(IconName::Download))
@@ -2320,8 +2318,10 @@ impl ResultGrid {
             .when(has_inline_foldable, |d| {
                 d.child(div().w(px(1.)).h(px(16.)).bg(rgb(p.border)))
             })
+            .child(columns_popover)
             .child(inspector_toggle)
             .child(more_menu)
+            .into_any_element())
     }
 
     fn render_status_footer(
@@ -2379,12 +2379,12 @@ pub(crate) fn render_result_status_footer<V: ResultGridHost>(
     let stats = host.grid_state().selection_stats(result, grid_metrics(cx));
     let weak = cx.entity().downgrade();
     let status = copied_status.map(str::to_string);
-    status_footer_frame(&p)
+    pane_footer_frame(&p)
         .overflow_hidden()
         .child(
             div()
-                .flex_none()
-                .whitespace_nowrap()
+                .min_w_0()
+                .truncate()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(p.text))
                 .child(summary),
@@ -2407,8 +2407,8 @@ pub(crate) fn render_result_status_footer<V: ResultGridHost>(
         .when_some(status, |d, msg| {
             d.child(
                 div()
-                    .flex_none()
-                    .whitespace_nowrap()
+                    .min_w_0()
+                    .truncate()
                     .text_color(rgb(p.muted))
                     .child(msg),
             )
@@ -2559,7 +2559,8 @@ impl Render for ResultGrid {
             ResultGridInner::Compact(compact) => self.render_compact(compact, cx),
             ResultGridInner::Tab(tab) => {
                 let p = palette(cx);
-                let toolbar = self.render_tab_toolbar(tab, window, cx);
+                let width_probe =
+                    data_grid::width_probe(tab.toolbar_width.clone(), cx.entity().downgrade());
                 let body = render_grid_frame(self, "result", window, cx);
                 let toast = tab.export.render_toast(cx);
                 let strip = tab.export.render_strip(cx);
@@ -2577,7 +2578,7 @@ impl Render for ResultGrid {
                             cx.propagate();
                         }
                     }))
-                    .child(toolbar)
+                    .child(width_probe)
                     .child(
                         div()
                             .flex_1()

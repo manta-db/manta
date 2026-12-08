@@ -27,7 +27,7 @@ use gpui_kit::component::input::{
     CompletionProvider, Editor, EditorState, Escape, Input, InputEvent, InputState, Rope,
     RopeExt as _,
 };
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -54,8 +54,8 @@ use manta_app::sql_format::format_sql;
 use manta_app::sql_spans::split_statements_with_spans;
 use manta_app::state::now_ms;
 use manta_app::ui::chrome::{
-    TypeStyleExt, empty_state, partition_toolbar_actions, section_tab_item, sub_strip_frame,
-    ui_rem, view_toolbar_frame,
+    TypeStyleExt, access_mode_label, empty_state, partition_toolbar_actions, section_tab_item, sub_strip_frame,
+    ui_rem,
 };
 use manta_app::ui::components::{
     access_pill, focus_on_press, ghost_button, icon_button, primary_button,
@@ -1750,8 +1750,10 @@ impl QueryView {
         )
     }
 
-    fn render_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let p = palette(cx);
+    /// The Query pane's header controls: Run/Cancel, Columns, Inspector and `⋯`. Explain, AI,
+    /// Format, Save, Export, the vim badge and the access pill sit inline while the pane is wide
+    /// enough and fold into `⋯` (along with Vim Mode and Compact Rows) when it is not.
+    pub fn header_controls(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let density = current_ui_prefs(cx).grid_density;
         // The menus' actions go to the editor, inside this tab's key context.
         let run_menu_target = self.editor.focus_handle(cx);
@@ -1779,7 +1781,7 @@ impl QueryView {
                             format!("Run statement ({RUN_SHORTCUT})"),
                             Box::new(RunQuery),
                         )
-                        .menu("Run all", Box::new(RunAllQueries))
+                        .menu(format!("Run all ({RUN_ALL_SHORTCUT})"), Box::new(RunAllQueries))
                 })
                 .into_any_element()
         };
@@ -1843,7 +1845,7 @@ impl QueryView {
                 b.tooltip("Only read results can be exported")
             })
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_export(window, cx)));
-        let columns_popover = render_columns_popover_button(self, "query", window, cx);
+        let columns_popover = render_columns_popover_button(self, "query", 800.0, cx);
         let inspector_toggle = icon_button(
             "query-toggle-inspector",
             IconName::PanelRight,
@@ -1856,40 +1858,74 @@ impl QueryView {
         }));
 
         let measured = f32::from(self.toolbar_width.get());
-        let toolbar_px = if measured > 0.0 {
-            measured
-        } else {
-            (f32::from(window.viewport_size().width) - 260.0).max(320.0)
-        };
-        let vim_extra = if self.vim_enabled { 112.0 } else { 0.0 };
-        let left_reserved = if self.naming.is_some() {
-            520.0
-        } else {
-            290.0 + vim_extra
-        };
-        let available_right = (toolbar_px - left_reserved - 64.0).max(0.0);
+        let toolbar_px = if measured > 0.0 { measured } else { 800.0 };
+        // Leaves room for the icon, the title and the pane's close button.
+        let available_right = (toolbar_px - 220.0).max(0.0);
+        let vim_px = if self.vim_enabled { 112.0 } else { 0.0 };
         let right_spec = [
-            (78.0, false),  // 0: Format
-            (92.0, false),  // 1: Save ▾
-            (78.0, false),  // 2: Export
-            (110.0, true),  // 3: Columns (pinned)
-            (28.0, true),   // 4: Inspector (pinned)
-            (28.0, true),   // 5: More menu (always rendered)
-            (122.0, true),  // 6: access_pill (pinned)
+            (110.0, true),   // 0: Run / Cancel (pinned)
+            (100.0, false),  // 1: Explain
+            (70.0, false),   // 2: AI
+            (vim_px, false), // 3: vim badge
+            (78.0, false),   // 4: Format
+            (92.0, false),   // 5: Save ▾
+            (78.0, false),   // 6: Export
+            (122.0, false),  // 7: access pill
+            (28.0, true),    // 8: Columns (pinned)
+            (28.0, true),    // 9: Inspector (pinned)
+            (28.0, true),    // 10: More menu (always rendered)
         ];
         let (inline_indices, overflow_indices) =
             partition_toolbar_actions(available_right, &right_spec, 8.0, 0.0);
         let is_inline = |idx: usize| inline_indices.contains(&idx);
-        let overflow_format = overflow_indices.contains(&0);
-        let overflow_save = overflow_indices.contains(&1);
-        let overflow_export = overflow_indices.contains(&2);
-        let has_overflow_actions = overflow_format || overflow_save || overflow_export;
+        let overflow_explain = overflow_indices.contains(&1);
+        let overflow_ai = overflow_indices.contains(&2);
+        let overflow_format = overflow_indices.contains(&4);
+        let overflow_save = overflow_indices.contains(&5);
+        let overflow_export = overflow_indices.contains(&6);
+        let overflow_pill = overflow_indices.contains(&7);
+        let has_overflow_actions = !overflow_indices.is_empty();
+        let access = self.access;
+        let has_error = self.error.is_some() && self.last_error_is_query;
         let is_running = self.running.is_some();
         let vim_on = self.vim_enabled;
         let weak_more = cx.entity().downgrade();
         let more_menu = icon_button("query-more-actions", IconName::Ellipsis, "More actions")
             .flex_none()
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, window, cx| {
+                if overflow_explain {
+                    let w_sub = weak_more.clone();
+                    menu = menu.submenu("Explain", window, cx, move |sub, _, _| {
+                        let w_plain = w_sub.clone();
+                        let w_analyze = w_sub.clone();
+                        sub.item(PopupMenuItem::new("Explain").on_click(move |_, window, cx| {
+                            w_plain
+                                .update(cx, |this, cx| {
+                                    this.reclaim_focus(window, cx);
+                                    this.explain(false, cx)
+                                })
+                                .ok();
+                        }))
+                        .item(
+                            PopupMenuItem::new("Explain Analyze")
+                                .disabled(!can_analyze)
+                                .on_click(move |_, window, cx| {
+                                    w_analyze
+                                        .update(cx, |this, cx| {
+                                            this.reclaim_focus(window, cx);
+                                            this.explain(true, cx)
+                                        })
+                                        .ok();
+                                }),
+                        )
+                    });
+                }
+                if overflow_ai {
+                    let w_ai = weak_more.clone();
+                    menu = menu.submenu("AI", window, cx, move |sub, _, _| {
+                        ai_prompt_items(sub, &w_ai, has_error)
+                    });
+                }
                 if overflow_format {
                     let w = weak_more.clone();
                     menu = menu.item(
@@ -1940,6 +1976,13 @@ impl QueryView {
                             }),
                     );
                 }
+                if overflow_pill {
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("Access: {}", access_mode_label(access)))
+                            .icon(IconName::Shield)
+                            .disabled(true),
+                    );
+                }
                 if has_overflow_actions {
                     menu = menu.separator();
                 }
@@ -1965,13 +2008,59 @@ impl QueryView {
                 )
             });
 
-        let middle = match &self.naming {
-            Some((input, _)) => div()
-                .flex_1()
+        let weak_ai = cx.entity().downgrade();
+        let ai_menu = ghost_button("query-ai-menu", "AI", Some(IconName::Bot))
+            .xsmall()
+            .flex_none()
+            .dropdown_caret(true)
+            .tooltip("Ask AI Agent to explain, optimize, or fix SQL")
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                ai_prompt_items(menu, &weak_ai, has_error)
+            });
+
+        let vim_badge = self.vim_enabled.then(|| {
+            let op_suffix = self
+                .vim
+                .pending_op
+                .map(|op| format!(" ({op})"))
+                .unwrap_or_default();
+            let vim_label = format!("VIM · {}{op_suffix}", self.vim.mode.badge());
+            ghost_button("query-vim-toggle", vim_label, None)
+                .xsmall()
+                .flex_none()
+                .selected(true)
+                .tooltip("Vim keybindings active (click or use … menu to disable)")
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.toggle_vim_mode(window, cx);
+                }))
+        });
+
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .child(run_button)
+            .when(is_inline(1), |d| d.child(explain))
+            .when(is_inline(2), |d| d.child(ai_menu))
+            .when(is_inline(3), |d| d.children(vim_badge))
+            .when(is_inline(4), |d| d.child(format_btn))
+            .when(is_inline(5), |d| d.child(save))
+            .when(is_inline(6), |d| d.child(export))
+            .when(is_inline(7), |d| d.child(access_pill(access, cx)))
+            .child(columns_popover)
+            .child(inspector_toggle)
+            .child(more_menu)
+            .into_any_element()
+    }
+
+    /// The inline name form for saving a query: a strip under the header, shown while naming.
+    fn render_naming_strip(&self, p: &manta_app::ui::tokens::Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let (input, _) = self.naming.as_ref()?;
+        Some(
+            sub_strip_frame(p)
+                .w_full()
                 .min_w_0()
-                .flex()
-                .items_center()
-                .gap_2()
                 // The field's own Escape propagates here: cancel the naming.
                 .on_action(
                     cx.listener(|this, _: &Escape, window, cx| this.close_naming(window, cx)),
@@ -1996,116 +2085,7 @@ impl QueryView {
                             .child(err),
                     )
                 }),
-            None => {
-                let vim_badge = self.vim_enabled.then(|| {
-                    let op_suffix = self
-                        .vim
-                        .pending_op
-                        .map(|op| format!(" ({op})"))
-                        .unwrap_or_default();
-                    let vim_label = format!("VIM · {}{op_suffix}", self.vim.mode.badge());
-                    ghost_button("query-vim-toggle", vim_label, None)
-                        .xsmall()
-                        .flex_none()
-                        .selected(true)
-                        .tooltip("Vim keybindings active (click or use … menu to disable)")
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.toggle_vim_mode(window, cx);
-                        }))
-                });
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .children(vim_badge)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .type_role(TypeRole::Secondary)
-                            .text_color(rgb(p.muted))
-                            .child(format!(
-                                "{RUN_SHORTCUT} runs statement · {RUN_ALL_SHORTCUT} runs all"
-                            )),
-                    )
-            }
-        };
-
-        let weak_ai = cx.entity().downgrade();
-        let has_error = self.error.is_some() && self.last_error_is_query;
-        let ai_menu = ghost_button("query-ai-menu", "AI", Some(IconName::Bot))
-            .xsmall()
-            .flex_none()
-            .dropdown_caret(true)
-            .tooltip("Ask AI Agent to explain, optimize, or fix SQL")
-            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
-                let w_exp = weak_ai.clone();
-                let w_opt = weak_ai.clone();
-                let w_fix = weak_ai.clone();
-                menu.item(
-                    PopupMenuItem::new("Explain SQL")
-                        .icon(IconName::Bot)
-                        .on_click(move |_, _, cx| {
-                            w_exp
-                                .update(cx, |this, cx| {
-                                    this.emit_ai_sql_prompt("Explain step-by-step", cx);
-                                })
-                                .ok();
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new("Optimize SQL")
-                        .icon(IconName::BroomSparkles)
-                        .on_click(move |_, _, cx| {
-                            w_opt
-                                .update(cx, |this, cx| {
-                                    this.emit_ai_sql_prompt(
-                                        "Analyze indexes and optimize performance of",
-                                        cx,
-                                    );
-                                })
-                                .ok();
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new("Fix Error")
-                        .icon(IconName::TriangleAlert)
-                        .disabled(!has_error)
-                        .on_click(move |_, _, cx| {
-                            w_fix
-                                .update(cx, |this, cx| {
-                                    this.emit_ai_sql_prompt("Diagnose and fix the error in", cx);
-                                })
-                                .ok();
-                        }),
-                )
-            });
-
-        let toolbar_probe =
-            data_grid::width_probe(self.toolbar_width.clone(), cx.entity().downgrade());
-
-        view_toolbar_frame(&p)
-            .relative()
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .child(toolbar_probe)
-            .child(run_button)
-            .child(explain)
-            .child(ai_menu)
-            .when(is_inline(0), |d| d.child(format_btn))
-            .when(is_inline(1), |d| d.child(save))
-            .child(middle)
-            .when(is_inline(2), |d| d.child(export))
-            .child(columns_popover)
-            .child(div().w(px(1.)).h(px(16.)).bg(rgb(p.border)))
-            .child(inspector_toggle)
-            .child(more_menu)
-            .child(div().w(px(1.)).h(px(16.)).bg(rgb(p.border)))
-            .child(access_pill(self.access, cx))
+        )
     }
 
     fn shows_results_footer(&self) -> bool {
@@ -2935,11 +2915,59 @@ impl Render for QueryView {
             .flex()
             .flex_col()
             .bg(rgb(p.panel))
-            .child(self.render_toolbar(window, cx))
+            .child(data_grid::width_probe(
+                self.toolbar_width.clone(),
+                cx.entity().downgrade(),
+            ))
+            .children(self.render_naming_strip(&p, cx))
             .when(!maximized, |d| d.children(self.render_params(cx)))
             .child(div().flex_1().min_h_0().flex().child(main))
             .children(strip)
     }
+}
+
+/// The AI menu's three prompts, shared by the inline `AI ▾` button and the folded `⋯` submenu.
+fn ai_prompt_items(menu: PopupMenu, weak_ai: &WeakEntity<QueryView>, has_error: bool) -> PopupMenu {
+    let w_exp = weak_ai.clone();
+    let w_opt = weak_ai.clone();
+    let w_fix = weak_ai.clone();
+    menu.item(
+        PopupMenuItem::new("Explain SQL")
+            .icon(IconName::Bot)
+            .on_click(move |_, _, cx| {
+                w_exp
+                    .update(cx, |this, cx| {
+                        this.emit_ai_sql_prompt("Explain step-by-step", cx);
+                    })
+                    .ok();
+            }),
+    )
+    .item(
+        PopupMenuItem::new("Optimize SQL")
+            .icon(IconName::BroomSparkles)
+            .on_click(move |_, _, cx| {
+                w_opt
+                    .update(cx, |this, cx| {
+                        this.emit_ai_sql_prompt(
+                            "Analyze indexes and optimize performance of",
+                            cx,
+                        );
+                    })
+                    .ok();
+            }),
+    )
+    .item(
+        PopupMenuItem::new("Fix Error")
+            .icon(IconName::TriangleAlert)
+            .disabled(!has_error)
+            .on_click(move |_, _, cx| {
+                w_fix
+                    .update(cx, |this, cx| {
+                        this.emit_ai_sql_prompt("Diagnose and fix the error in", cx);
+                    })
+                    .ok();
+            }),
+    )
 }
 
 /// A file's name for status lines and tab titles.
