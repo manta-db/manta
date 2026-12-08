@@ -12,7 +12,7 @@ use manta_app::ui::shortcuts::CloseOverlay;
 use manta_app::ui::theme_runtime::palette;
 use manta_app::ui::tokens::TypeRole;
 
-use crate::panes::Shell;
+use crate::panes::{Shell, database_panel};
 use crate::panes::workspace_pane::CARD_CONTENT_INSET;
 use crate::views::approval_drawer::{self, ApprovalCard};
 
@@ -79,8 +79,13 @@ pub fn render(
     let p = palette(cx);
     let tab = shell.right_dock.tab;
     let (cards, waiting) = collect_approvals(shell);
-    let subtitle = (tab == RightDockTab::Approvals && waiting > 0)
-        .then(|| format!("{waiting} waiting"));
+    let db_header = (tab == RightDockTab::Database)
+        .then(|| database_panel::header_info(shell))
+        .flatten();
+    let subtitle = match &db_header {
+        Some((s, _)) => Some(s.clone()),
+        None => (tab == RightDockTab::Approvals && waiting > 0).then(|| format!("{waiting} waiting")),
+    };
 
     let header = pane_header_frame(&p)
         .child(
@@ -91,7 +96,14 @@ pub fn render(
                 .child(tab.label()),
         )
         .children(subtitle.map(|s| div().text_color(rgb(p.muted)).child(s)))
-        .child(div().flex_1())
+        .child(div().flex_1().min_w_0())
+        .children(db_header.map(|(_, key)| {
+            icon_button("database-refresh", IconName::RefreshCw, "Refresh objects")
+                .xsmall()
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.load_objects(key.clone(), cx);
+                }))
+        }))
         .child(
             icon_button(
                 "right-dock-close",

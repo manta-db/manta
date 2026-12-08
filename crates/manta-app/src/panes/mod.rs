@@ -1,5 +1,6 @@
 //! Root view: Explorer | Workspace (or ConnectionHub) | RightDock, in resizable panes.
 
+pub(crate) mod database_panel;
 mod explorer_pane;
 pub(crate) mod workspace_pane;
 
@@ -359,6 +360,7 @@ pub struct Shell {
     /// Unified left Explorer sidebar as a cached view, so a re-render of `Shell` caused by a
     /// child (a grid scroll) does not rebuild it; it re-renders when `Shell` notifies.
     explorer_slot: Entity<ShellSlot>,
+    database_slot: Entity<ShellSlot>,
     /// The session history in the drawer is unfolded.
     /// The tab strip's "+" menu.
     plus_menu: PlusMenuState,
@@ -510,6 +512,7 @@ impl Shell {
         };
         let this = cx.entity();
         let explorer_slot = cx.new(|cx| ShellSlot::new(&this, explorer_pane::render, cx));
+        let database_slot = cx.new(|cx| ShellSlot::new(&this, database_panel::render, cx));
         let right_dock = RightDockState {
             open: ui_prefs.right_panel_open,
             tab: ui_prefs.right_panel_tab,
@@ -590,6 +593,7 @@ impl Shell {
             cards: HashMap::new(),
             right_dock,
             explorer_slot,
+            database_slot,
             plus_menu,
             tab_drag: None,
             palette,
@@ -1234,7 +1238,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn load_objects(&mut self, key: WorktreeKey, cx: &mut Context<Self>) {
+    pub(crate) fn load_objects(&mut self, key: WorktreeKey, cx: &mut Context<Self>) {
         self.objects.insert(key.clone(), Loadable::Loading);
         // The sidebar columns are cached views: show `Loading` now, not on some later notify.
         cx.notify();
@@ -8226,6 +8230,8 @@ impl Render for Shell {
         let inspector = (right_dock_visible && self.right_dock.tab == RightDockTab::Inspector)
             .then(|| self.active_inspector_element(cx))
             .flatten();
+        let database = (right_dock_visible && self.right_dock.tab == RightDockTab::Database)
+            .then(|| pane_slot(&self.database_slot, px(0.), cx));
         let hoisted_modals = self.hoisted_view_modals(window, cx);
         let center = workspace_pane::render(self, cx)
             .rounded_bl(center_bl)
@@ -8365,7 +8371,7 @@ impl Render for Shell {
                                         .mb(px(CARD_GAP))
                                         .child(
                                             card_frame(&p, false).size_full().child(
-                                                right_dock::render(self, inspector, None, cx),
+                                                right_dock::render(self, inspector, database, cx),
                                             ),
                                         )
                                 })),
