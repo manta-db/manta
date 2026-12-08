@@ -2178,9 +2178,9 @@ impl ResultGrid {
         let right_spec = [
             (78.0, false), // 0: Export
             (92.0, false), // 1: Copy ▾
-            (28.0, true),  // 2: Columns
-            (28.0, true),  // 3: Inspector
-            (28.0, true),  // 4: More menu (always rendered)
+            (28.0, false), // 2: Inspector
+            (28.0, true),  // 3: Columns (pinned: a popover needs its button)
+            (28.0, true),  // 4: More menu (pinned)
         ];
         let (inline_indices, overflow_indices) =
             partition_toolbar_actions(available_right, &right_spec, 8.0, 0.0);
@@ -2223,7 +2223,9 @@ impl ResultGrid {
 
         let overflow_export = overflow_indices.contains(&0);
         let overflow_copy = overflow_indices.contains(&1);
-        let has_overflow = overflow_export || overflow_copy;
+        let overflow_inspector = overflow_indices.contains(&2);
+        let has_overflow = overflow_export || overflow_copy || overflow_inspector;
+        let inspector_open = tab.grid.inspector_open;
         let weak_more = cx.entity().downgrade();
         let copy_rows_more = copy_rows;
         let more_menu = icon_button("result-more-actions", IconName::Ellipsis, "More actions")
@@ -2265,6 +2267,18 @@ impl ResultGrid {
                         );
                     }
                 }
+                if overflow_inspector {
+                    let w = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Inspector")
+                            .icon(IconName::PanelRight)
+                            .checked(inspector_open)
+                            .on_click(move |_, window, cx| {
+                                w.update(cx, |this, cx| toggle_inspector_from_ui(this, window, cx))
+                                    .ok();
+                            }),
+                    );
+                }
                 if has_overflow {
                     menu = menu.separator();
                 }
@@ -2294,11 +2308,13 @@ impl ResultGrid {
         let p = palette(cx);
         let has_inline_foldable = (0..=1).any(is_inline);
 
+        // Not shrinkable: the header's controls box is right-aligned, so any overflow spills off
+        // its left and `⋯` (last) stays visible.
         Some(div()
             .flex()
+            .flex_none()
             .items_center()
             .gap_2()
-            .min_w_0()
             .when(is_inline(0), |d| {
                 d.child(
                     ghost_button("result-export", "Export", Some(IconName::Download))
@@ -2319,7 +2335,7 @@ impl ResultGrid {
                 d.child(div().w(px(1.)).h(px(16.)).bg(rgb(p.border)))
             })
             .child(columns_popover)
-            .child(inspector_toggle)
+            .when(is_inline(2), |d| d.child(inspector_toggle))
             .child(more_menu)
             .into_any_element())
     }

@@ -1,9 +1,10 @@
 //! Standalone Data Files view (no database connection required): inspect, filter, find & replace,
 //! deduplicate, view column statistics, and save CSV / TSV / JSON / JSONL (XLSX opens read-only).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -60,6 +61,7 @@ pub struct DataFileView {
     stats_col: usize,
     confirm_discard: bool,
     saving: bool,
+    view_width: Rc<Cell<Pixels>>,
     status: Option<(bool, String)>,
     list_scroll: UniformListScrollHandle,
     h_scroll: ScrollHandle,
@@ -123,6 +125,7 @@ impl DataFileView {
             stats_col: 0,
             confirm_discard: false,
             saving: false,
+            view_width: Rc::new(Cell::new(px(0.))),
             status: None,
             list_scroll: UniformListScrollHandle::new(),
             h_scroll: ScrollHandle::new(),
@@ -418,6 +421,12 @@ impl Render for DataFileView {
             "Save changes in place (Ctrl+S)"
         };
 
+        // Narrow views fold the header: below 420px the filter moves to a strip under it, below
+        // 300px the format pill hides, below 200px Save moves into `⋯`.
+        let measured = f32::from(self.view_width.get());
+        let width = if measured > 0.0 { measured } else { 1000.0 };
+        let (filter_in_strip, pill_hidden, save_in_menu) = df_header_folds(width);
+        let save_label_disabled = save_disabled;
         let weak_more = cx.entity().downgrade();
         let conns = self.connections.clone();
         let (read_only, saving) = (self.doc.read_only, self.saving);
@@ -429,6 +438,17 @@ impl Render for DataFileView {
             .xsmall()
             .flex_none()
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, window, cx| {
+                if save_in_menu {
+                    let w = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Save")
+                            .icon(IconName::Save)
+                            .disabled(save_label_disabled)
+                            .on_click(move |_, _, cx| {
+                                w.update(cx, |this, cx| this.save_doc(cx)).ok();
+                            }),
+                    );
+                }
                 let w = weak_more.clone();
                 menu = menu.item(
                     PopupMenuItem::new("Find & Replace")
@@ -544,29 +564,35 @@ impl Render for DataFileView {
                     .text_color(rgb(p.text))
                     .child(title),
             )
-            .child(div().flex_none().child(pill(
-                fmt_label,
-                None,
-                if self.doc.read_only { p.warning } else { p.accent },
-                with_alpha(if self.doc.read_only { p.warning } else { p.accent }, 0.14),
-            )))
+            .when(!pill_hidden, |d| {
+                d.child(div().flex_none().child(pill(
+                    fmt_label,
+                    None,
+                    if self.doc.read_only { p.warning } else { p.accent },
+                    with_alpha(if self.doc.read_only { p.warning } else { p.accent }, 0.14),
+                )))
+            })
             .child(div().flex_1())
-            .child(
-                div()
-                    .w(px(200.))
-                    .min_w(px(80.))
-                    .child(Input::new(&self.filter_input).xsmall()),
-            )
-            .child(
-                primary_button("df-save", "Save", Some(IconName::Save))
-                    .xsmall()
-                    .flex_none()
-                    .disabled(save_disabled)
-                    .tooltip(save_tooltip)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.save_doc(cx);
-                    })),
-            )
+            .when(!filter_in_strip, |d| {
+                d.child(
+                    div()
+                        .w(px(200.))
+                        .min_w(px(80.))
+                        .child(Input::new(&self.filter_input).xsmall()),
+                )
+            })
+            .when(!save_in_menu, |d| {
+                d.child(
+                    primary_button("df-save", "Save", Some(IconName::Save))
+                        .xsmall()
+                        .flex_none()
+                        .disabled(save_disabled)
+                        .tooltip(save_tooltip)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.save_doc(cx);
+                        })),
+                )
+            })
             .child(more_menu)
             .child(
                 icon_button("df-close", IconName::Close, "Close data file")
@@ -576,6 +602,13 @@ impl Render for DataFileView {
                         this.request_close(cx);
                     })),
             );
+
+        let filter_strip = filter_in_strip.then(|| {
+            sub_strip_frame(&p)
+                .w_full()
+                .min_w_0()
+                .child(div().flex_1().min_w_0().child(Input::new(&self.filter_input).xsmall()))
+        });
 
         let discard_banner = self.confirm_discard.then(|| {
             sub_strip_frame(&p)
@@ -917,8 +950,10 @@ impl Render for DataFileView {
             .size_full()
             .flex()
             .flex_col()
+            .relative()
             .bg(rgb(canvas_color(&p)))
             .p(px(CARD_GAP))
+            .child(data_grid::width_probe(self.view_width.clone(), cx.entity().downgrade()))
             .text_color(rgb(p.text))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let primary = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
@@ -970,6 +1005,7 @@ impl Render for DataFileView {
                             .flex_col()
                             .px(px(card_content_inset))
                             .pb(px(card_content_inset))
+                            .children(filter_strip)
                             .children(discard_banner)
                             .children(sql_strip)
                             .children(replace_strip)
@@ -984,5 +1020,24 @@ impl Render for DataFileView {
                             .child(footer),
                     ),
             )
+    }
+}
+
+/// Which parts of the data file header fold at `width_px`: `(filter moves to a strip, format pill
+/// hidden, Save moves into ⋯)`.
+fn df_header_folds(width_px: f32) -> (bool, bool, bool) {
+    (width_px < 420.0, width_px < 300.0, width_px < 200.0)
+}
+
+#[cfg(test)]
+mod header_fold_tests {
+    use super::df_header_folds;
+
+    #[test]
+    fn header_folds_by_width() {
+        assert_eq!(df_header_folds(800.0), (false, false, false));
+        assert_eq!(df_header_folds(350.0), (true, false, false));
+        assert_eq!(df_header_folds(250.0), (true, true, false));
+        assert_eq!(df_header_folds(150.0), (true, true, true));
     }
 }

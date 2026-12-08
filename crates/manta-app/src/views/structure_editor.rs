@@ -7,7 +7,9 @@
 //! - `TabKind::NewTable` (`EditorMode::Create`)
 
 use manta_app::ui::chrome::CornerExt as _;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -171,6 +173,7 @@ pub struct StructureEditor {
     copied_kind: Option<CopiedKind>,
     copied_seq: u64,
     last_dirty: bool,
+    view_width: Rc<Cell<Pixels>>,
     history: Entity<RunHistory>,
     runtime: Handle,
     manager: Arc<ConnectionManager>,
@@ -412,6 +415,7 @@ impl StructureEditor {
             copied_kind: None,
             copied_seq: 0,
             last_dirty,
+            view_width: Rc::new(Cell::new(px(0.))),
             history,
             runtime,
             manager,
@@ -968,11 +972,26 @@ impl StructureEditor {
         cx.notify();
     }
 
+    /// Below this view width the Create Table controls leave the pane header for a strip under
+    /// it, so the name field and schema picker are never clipped.
+    const CREATE_HEADER_MIN_WIDTH: f32 = 400.0;
+
+    fn create_header_in_strip(&self) -> bool {
+        let w = f32::from(self.view_width.get());
+        self.chrome.shows_standalone_toolbar()
+            && self.state.is_create()
+            && w > 0.0
+            && w < Self::CREATE_HEADER_MIN_WIDTH
+    }
+
     /// The Create Table pane's header controls: engine badge, Postgres schema picker and the
     /// table name field (it shrinks first), whose validation message shows in the footer. Alter
     /// mode is only embedded in a table's pane, whose own header applies, so it has none.
     pub fn header_controls(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        if !self.chrome.shows_standalone_toolbar() || !self.state.is_create() {
+        if !self.chrome.shows_standalone_toolbar()
+            || !self.state.is_create()
+            || self.create_header_in_strip()
+        {
             return div().into_any_element();
         }
         let p = palette(cx);
@@ -1079,7 +1098,7 @@ impl StructureEditor {
             .child(
                 div()
                     .w(px(220.))
-                    .min_w(px(96.))
+                    .min_w(px(64.))
                     .font_family(mono_font(cx))
                     .corner_md()
                     .when(show_err_ring, |d| {
@@ -3073,8 +3092,21 @@ impl Render for StructureEditor {
             .size_full()
             .flex()
             .flex_col()
+            .relative()
             .bg(rgb(p.panel))
             .text_color(rgb(p.text))
+            .child(crate::views::data_grid::width_probe(
+                self.view_width.clone(),
+                cx.entity().downgrade(),
+            ))
+            .when(self.create_header_in_strip(), |d| {
+                d.child(
+                    sub_strip_frame(&p)
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(self.render_create_header(&p, &issues, cx)),
+                )
+            })
             .child(self.render_subtab_bar(&p, cx))
             .children(self.render_sqlite_banner(&p, cx))
             .child(

@@ -1862,8 +1862,10 @@ impl QueryView {
         // Leaves room for the icon, the title and the pane's close button.
         let available_right = (toolbar_px - 220.0).max(0.0);
         let vim_px = if self.vim_enabled { 112.0 } else { 0.0 };
+        // Only Columns (a popover that needs its button) and `⋯` are pinned; at a narrow width
+        // everything else, Run/Cancel included, folds into `⋯`.
         let right_spec = [
-            (110.0, true),   // 0: Run / Cancel (pinned)
+            (110.0, false),  // 0: Run / Cancel
             (100.0, false),  // 1: Explain
             (70.0, false),   // 2: AI
             (vim_px, false), // 3: vim badge
@@ -1871,28 +1873,49 @@ impl QueryView {
             (92.0, false),   // 5: Save ▾
             (78.0, false),   // 6: Export
             (122.0, false),  // 7: access pill
-            (28.0, true),    // 8: Columns (pinned)
-            (28.0, true),    // 9: Inspector (pinned)
-            (28.0, true),    // 10: More menu (always rendered)
+            (28.0, false),   // 8: Inspector
+            (28.0, true),    // 9: Columns (pinned)
+            (28.0, true),    // 10: More menu (pinned)
         ];
         let (inline_indices, overflow_indices) =
             partition_toolbar_actions(available_right, &right_spec, 8.0, 0.0);
         let is_inline = |idx: usize| inline_indices.contains(&idx);
+        let overflow_run = overflow_indices.contains(&0);
         let overflow_explain = overflow_indices.contains(&1);
         let overflow_ai = overflow_indices.contains(&2);
         let overflow_format = overflow_indices.contains(&4);
         let overflow_save = overflow_indices.contains(&5);
         let overflow_export = overflow_indices.contains(&6);
         let overflow_pill = overflow_indices.contains(&7);
+        let overflow_inspector = overflow_indices.contains(&8);
         let has_overflow_actions = !overflow_indices.is_empty();
         let access = self.access;
         let has_error = self.error.is_some() && self.last_error_is_query;
         let is_running = self.running.is_some();
+        let inspector_open = self.grid.inspector_open;
         let vim_on = self.vim_enabled;
         let weak_more = cx.entity().downgrade();
         let more_menu = icon_button("query-more-actions", IconName::Ellipsis, "More actions")
             .flex_none()
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, window, cx| {
+                if overflow_run {
+                    let w = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(if is_running { "Cancel" } else { "Run" })
+                            .icon(if is_running { IconName::Square } else { IconName::Play })
+                            .on_click(move |_, window, cx| {
+                                w.update(cx, |this, cx| {
+                                    if this.running.is_some() {
+                                        this.cancel(cx)
+                                    } else {
+                                        this.reclaim_focus(window, cx);
+                                        this.run(cx)
+                                    }
+                                })
+                                .ok();
+                            }),
+                    );
+                }
                 if overflow_explain {
                     let w_sub = weak_more.clone();
                     menu = menu.submenu("Explain", window, cx, move |sub, _, _| {
@@ -1976,6 +1999,20 @@ impl QueryView {
                             }),
                     );
                 }
+                if overflow_inspector {
+                    let w = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Inspector")
+                            .icon(IconName::PanelRight)
+                            .checked(inspector_open)
+                            .on_click(move |_, window, cx| {
+                                w.update(cx, |this, cx| {
+                                    toggle_inspector_from_ui(this, window, cx)
+                                })
+                                .ok();
+                            }),
+                    );
+                }
                 if overflow_pill {
                     menu = menu.item(
                         PopupMenuItem::new(format!("Access: {}", access_mode_label(access)))
@@ -2035,12 +2072,14 @@ impl QueryView {
                 }))
         });
 
+        // Not shrinkable: the header's controls box is right-aligned, so any overflow spills off
+        // its left and `⋯` (last) stays visible.
         div()
             .flex()
+            .flex_none()
             .items_center()
             .gap_2()
-            .min_w_0()
-            .child(run_button)
+            .when(is_inline(0), |d| d.child(run_button))
             .when(is_inline(1), |d| d.child(explain))
             .when(is_inline(2), |d| d.child(ai_menu))
             .when(is_inline(3), |d| d.children(vim_badge))
@@ -2049,7 +2088,7 @@ impl QueryView {
             .when(is_inline(6), |d| d.child(export))
             .when(is_inline(7), |d| d.child(access_pill(access, cx)))
             .child(columns_popover)
-            .child(inspector_toggle)
+            .when(is_inline(8), |d| d.child(inspector_toggle))
             .child(more_menu)
             .into_any_element()
     }
@@ -3042,6 +3081,15 @@ mod tests {
     use manta_app::query::QueryBottomTab;
 
     use super::{bottom_sub_strip_status, shows_results_footer};
+
+    #[test]
+    fn narrow_header_keeps_only_pinned_columns_and_more() {
+        use manta_app::ui::chrome::partition_toolbar_actions;
+        let spec = [(110.0, false), (100.0, false), (28.0, false), (28.0, true), (28.0, true)];
+        let (inline, folded) = partition_toolbar_actions(0.0, &spec, 8.0, 0.0);
+        assert_eq!(inline, vec![3, 4]);
+        assert_eq!(folded, vec![0, 1, 2]);
+    }
 
     #[test]
     fn results_footer_and_sub_strip_status_deduplicate_cleanly() {
