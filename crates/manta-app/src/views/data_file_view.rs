@@ -1036,8 +1036,11 @@ mod header_fold_tests {
     #[test]
     fn header_folds_by_width() {
         assert_eq!(df_header_folds(800.0), (false, false, false));
-        assert_eq!(df_header_folds(350.0), (true, false, false));
-        assert_eq!(df_header_folds(250.0), (true, true, false));
-        assert_eq!(df_header_folds(150.0), (true, true, true));
+        assert_eq!(df_header_folds(420.0), (false, false, false));
+        assert_eq!(df_header_folds(419.9), (true, false, false));
+        assert_eq!(df_header_folds(300.0), (true, false, false));
+        assert_eq!(df_header_folds(299.9), (true, true, false));
+        assert_eq!(df_header_folds(200.0), (true, true, false));
+        assert_eq!(df_header_folds(199.9), (true, true, true));
     }
 }

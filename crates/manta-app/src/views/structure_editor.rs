@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Popup;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::input::{
     Escape, IndentInline, Input, InputEvent, InputState, OutdentInline,
 };
@@ -34,13 +35,13 @@ use manta_app::schema_edit::{
 };
 use manta_app::state::now_ms;
 use manta_app::ui::chrome::{
-    TypeStyleExt, pane_footer_frame, section_tab_item, sub_strip_frame,
+    TypeStyleExt, pane_footer_frame, section_tab_item, sub_strip_frame, ui_rem,
 };
 use manta_app::ui::components::{
     composite, danger_button, engine_badge, ghost_button, icon_button, primary_button,
 };
 use manta_app::ui::theme_runtime::{mono_font, mono_font_size, palette, with_alpha};
-use manta_app::ui::tokens::{Palette, TypeRole, contrast};
+use manta_app::ui::tokens::{Palette, SUB_STRIP_HEIGHT, TypeRole, contrast};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{
     ColumnInfo, DriverProvider as _, ForeignKeyInfo, IndexInfo, ObjectSchema,
@@ -974,14 +975,16 @@ impl StructureEditor {
 
     /// Below this view width the Create Table controls leave the pane header for a strip under
     /// it, so the name field and schema picker are never clipped.
-    const CREATE_HEADER_MIN_WIDTH: f32 = 400.0;
+    /// The measured view width, or a wide default before the first measure.
+    fn view_width_px(&self) -> f32 {
+        let w = f32::from(self.view_width.get());
+        if w > 0.0 { w } else { 1000.0 }
+    }
 
     fn create_header_in_strip(&self) -> bool {
-        let w = f32::from(self.view_width.get());
         self.chrome.shows_standalone_toolbar()
             && self.state.is_create()
-            && w > 0.0
-            && w < Self::CREATE_HEADER_MIN_WIDTH
+            && create_header_in_strip_at(self.view_width_px())
     }
 
     /// The Create Table pane's header controls: engine badge, Postgres schema picker and the
@@ -1011,12 +1014,18 @@ impl StructureEditor {
         let schema_open = self.active_popover == Some(ActivePopover::Schema);
         let read_only = self.is_read_only() || self.committing;
 
+        let in_strip = self.create_header_in_strip();
         div()
             .flex()
             .items_center()
             .gap_2()
             .min_w_0()
-            .child(div().flex_none().child(engine_badge(engine, px(18.), cx)))
+            // In the narrow strip the controls wrap onto a second line instead of clipping,
+            // and the engine badge (the least useful control) is dropped.
+            .when(in_strip, |d| d.w_full().flex_wrap())
+            .when(!in_strip, |d| {
+                d.child(div().flex_none().child(engine_badge(engine, px(18.), cx)))
+            })
             .when(engine == EngineKind::Postgres, |d| {
                 let schemas = self.available_schemas.clone();
                 let trigger = Button::new("new-table-schema-btn")
@@ -1097,8 +1106,8 @@ impl StructureEditor {
             })
             .child(
                 div()
-                    .w(px(220.))
-                    .min_w(px(64.))
+                    .when(!in_strip, |d| d.w(px(220.)).min_w(px(64.)))
+                    .when(in_strip, |d| d.flex_1().min_w(px(96.)))
                     .font_family(mono_font(cx))
                     .corner_md()
                     .when(show_err_ring, |d| {
@@ -2936,6 +2945,69 @@ impl StructureEditor {
             issues.first().map(|i| i.message.clone())
         };
 
+        let commit_blocked = read_only || commit_disabled_reason.is_some();
+        let primary_label = if self.committing {
+            "Cancel".to_string()
+        } else if is_create {
+            "Create Table".to_string()
+        } else if summary.dropped() > 0 {
+            format!("Commit ({} drops)", summary.dropped())
+        } else {
+            "Commit".to_string()
+        };
+        let (actions_in_menu, primary_in_menu) = footer_folds(self.view_width_px());
+        let committing = self.committing;
+        let show_preview = self.show_preview;
+        let can_discard = !is_create && !summary.is_empty();
+        let weak_more = cx.entity().downgrade();
+        let more_menu = icon_button("structure-footer-more", IconName::Ellipsis, "More actions")
+            .xsmall()
+            .flex_none()
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                if primary_in_menu {
+                    let w = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(primary_label.clone())
+                            .disabled(!committing && commit_blocked)
+                            .on_click(move |_, _, cx| {
+                                w.update(cx, |this, cx| {
+                                    if this.committing {
+                                        this.cancel_commit(cx)
+                                    } else {
+                                        this.commit(cx)
+                                    }
+                                })
+                                .ok();
+                            }),
+                    );
+                }
+                let w = weak_more.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("Preview SQL")
+                        .checked(show_preview)
+                        .disabled(preview_disabled)
+                        .on_click(move |_, _, cx| {
+                            w.update(cx, |this, cx| {
+                                this.commit_active_edit(cx);
+                                this.show_preview = !this.show_preview;
+                                cx.notify();
+                            })
+                            .ok();
+                        }),
+                );
+                if can_discard {
+                    let w = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Discard")
+                            .disabled(committing)
+                            .on_click(move |_, window, cx| {
+                                w.update(cx, |this, cx| this.discard(window, cx)).ok();
+                            }),
+                    );
+                }
+                menu
+            });
+
         let primary_action: AnyElement = if self.committing {
             danger_button("structure-cancel", "Cancel", Some(IconName::X))
                 .xsmall()
@@ -3037,7 +3109,8 @@ impl StructureEditor {
                                 .flex_none()
                                 .items_center()
                                 .gap_1p5()
-                                .child(
+                                .when(actions_in_menu, |d| d.child(more_menu))
+                                .when(!actions_in_menu, |d| d.child(
                                     Button::new("structure-preview-toggle")
                                         .label(if self.show_preview {
                                             "Hide SQL"
@@ -3053,8 +3126,8 @@ impl StructureEditor {
                                             this.show_preview = !this.show_preview;
                                             cx.notify();
                                         })),
-                                )
-                                .when(!is_create && !summary.is_empty(), |d| {
+                                ))
+                                .when(!actions_in_menu && can_discard, |d| {
                                     d.child(
                                         ghost_button("structure-discard", "Discard", None)
                                             .xsmall()
@@ -3066,7 +3139,7 @@ impl StructureEditor {
                                             )),
                                     )
                                 })
-                                .child(primary_action),
+                                .when(!primary_in_menu, |d| d.child(primary_action)),
                         ),
                 ),
         )
@@ -3103,7 +3176,9 @@ impl Render for StructureEditor {
                 d.child(
                     sub_strip_frame(&p)
                         .min_w_0()
-                        .overflow_hidden()
+                        .h_auto()
+                        .min_h(ui_rem(SUB_STRIP_HEIGHT))
+                        .py_1()
                         .child(self.render_create_header(&p, &issues, cx)),
                 )
             })
@@ -4183,5 +4258,36 @@ mod tests {
         assert_eq!(super::row_min_height(12.0), 30.0);
         assert_eq!(super::row_min_height(13.0), 30.0);
         assert_eq!(super::row_min_height(18.0), 40.0);
+    }
+}
+
+/// Below 400px the Create Table header controls move to a wrapping strip under the header.
+fn create_header_in_strip_at(width_px: f32) -> bool {
+    width_px < 400.0
+}
+
+/// Which footer actions fold into `⋯` at `width_px`: `(Preview SQL and Discard, the primary
+/// Commit/Create/Cancel too)`. The status label truncates first, so the primary stays visible
+/// down to 200px and is a `⋯` item below that.
+fn footer_folds(width_px: f32) -> (bool, bool) {
+    (width_px < 300.0, width_px < 200.0)
+}
+
+#[cfg(test)]
+mod footer_fold_tests {
+    use super::{create_header_in_strip_at, footer_folds};
+
+    #[test]
+    fn create_header_moves_to_strip_below_400() {
+        assert!(!create_header_in_strip_at(400.0));
+        assert!(create_header_in_strip_at(399.9));
+    }
+
+    #[test]
+    fn footer_folds_at_300_and_200() {
+        assert_eq!(footer_folds(300.0), (false, false));
+        assert_eq!(footer_folds(299.9), (true, false));
+        assert_eq!(footer_folds(200.0), (true, false));
+        assert_eq!(footer_folds(199.9), (true, true));
     }
 }
