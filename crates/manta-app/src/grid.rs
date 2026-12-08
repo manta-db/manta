@@ -13,6 +13,7 @@ use manta_core::policy::{ExecutionIntent, check_execution};
 use manta_drivers::sql_util::{quote_ident, quote_qualified};
 
 use crate::table_prefs::ColumnLayoutPrefs;
+use crate::ui::tokens::GridMetrics;
 
 /// Rows fetched per page.
 pub const PAGE_SIZE: usize = 500;
@@ -567,17 +568,34 @@ pub const SCROLL_MIN_REMAINING_PX: f32 = 160.0;
 /// Minimum width of the fixed left row-number (`#`) gutter column.
 pub const ROW_NUMBER_MIN_PX: f32 = 44.;
 
-/// Width of the fixed left row-number (`#`) column, wide enough for the largest displayed
-/// row number (`start_number + loaded_rows - 1`), at least [`ROW_NUMBER_MIN_PX`].
-pub fn row_number_column_width(start_number: u64, row_count: usize, draft_count: usize) -> f32 {
+fn row_number_digits(start_number: u64, row_count: usize, draft_count: usize) -> usize {
     let loaded = row_count.saturating_sub(draft_count);
     let max_num = if loaded == 0 {
         start_number.max(1)
     } else {
         start_number.saturating_add((loaded - 1) as u64)
     };
-    let digits = max_num.to_string().len().max(3);
+    max_num.to_string().len().max(3)
+}
+
+/// Width of the fixed left row-number (`#`) column, wide enough for the largest displayed
+/// row number (`start_number + loaded_rows - 1`), at least [`ROW_NUMBER_MIN_PX`].
+pub fn row_number_column_width(start_number: u64, row_count: usize, draft_count: usize) -> f32 {
+    let digits = row_number_digits(start_number, row_count, draft_count);
     (digits as f32 * GRID_CHAR_PX + 22.).max(ROW_NUMBER_MIN_PX)
+}
+
+/// Width of the fixed left row-number (`#`) column scaled by [`GridMetrics`], wide enough for
+/// the largest displayed row number (`start_number + loaded_rows - 1`), at least
+/// [`ROW_NUMBER_MIN_PX`].
+pub fn row_number_column_width_with_metrics(
+    start_number: u64,
+    row_count: usize,
+    draft_count: usize,
+    m: GridMetrics,
+) -> f32 {
+    let digits = row_number_digits(start_number, row_count, draft_count);
+    (digits as f32 * m.char_px + 22.).max(ROW_NUMBER_MIN_PX)
 }
 
 /// Label drawn inside the fixed row-number (`#`) column for `display_index`: `"+"` for leading
@@ -611,16 +629,52 @@ pub fn gutter_row_at_y(
     (idx < row_count).then_some(idx)
 }
 
-/// Width of a column: wide enough for its widest sampled value and for the whole header
-/// (key icon, name, type, sort arrow), within [`GRID_MIN_COL_PX`]..=[`GRID_MAX_COL_PX`].
-pub fn column_width(name: &str, data_type: &str, widest_value_chars: usize) -> f32 {
-    let content = widest_value_chars as f32 * GRID_CHAR_PX;
-    let header = name.chars().count() as f32 * GRID_CHAR_PX
-        + data_type.chars().count() as f32 * GRID_TYPE_CHAR_PX
+fn column_width_for(
+    name: &str,
+    data_type: &str,
+    widest_value_chars: usize,
+    char_px: f32,
+    type_char_px: f32,
+    cell_padding_px: f32,
+) -> f32 {
+    let content = widest_value_chars as f32 * char_px;
+    let header = name.chars().count() as f32 * char_px
+        + data_type.chars().count() as f32 * type_char_px
         + GRID_KEY_ICON_PX
         + GRID_SORT_ICON_PX
         + 3. * GRID_GAP_PX;
-    (content.max(header) + GRID_CELL_PADDING_PX).clamp(GRID_MIN_COL_PX, GRID_MAX_COL_PX)
+    (content.max(header) + cell_padding_px).clamp(GRID_MIN_COL_PX, GRID_MAX_COL_PX)
+}
+
+/// Width of a column: wide enough for its widest sampled value and for the whole header
+/// (key icon, name, type, sort arrow), within [`GRID_MIN_COL_PX`]..=[`GRID_MAX_COL_PX`].
+pub fn column_width(name: &str, data_type: &str, widest_value_chars: usize) -> f32 {
+    column_width_for(
+        name,
+        data_type,
+        widest_value_chars,
+        GRID_CHAR_PX,
+        GRID_TYPE_CHAR_PX,
+        GRID_CELL_PADDING_PX,
+    )
+}
+
+/// Width of a column scaled by [`GridMetrics`]: wide enough for its widest sampled value and
+/// for the whole header, within [`GRID_MIN_COL_PX`]..=[`GRID_MAX_COL_PX`].
+pub fn column_width_with_metrics(
+    name: &str,
+    data_type: &str,
+    widest_value_chars: usize,
+    m: GridMetrics,
+) -> f32 {
+    column_width_for(
+        name,
+        data_type,
+        widest_value_chars,
+        m.char_px,
+        m.type_char_px,
+        2.0 * m.cell_px,
+    )
 }
 
 /// Room for the column name in a header cell of `width` once the padding, the key icon
@@ -1637,6 +1691,36 @@ mod tests {
         assert_eq!(
             row_identity_key(&RowIdentityMode::SqliteRowId, &no_rowid_page, 0),
             None
+        );
+    }
+
+    #[test]
+    fn column_and_gutter_width_scale_with_grid_metrics() {
+        let m13 = crate::ui::tokens::GridDensity::Standard.metrics(13.0, 1.0);
+        let m18 = crate::ui::tokens::GridDensity::Standard.metrics(18.0, 1.0);
+
+        let col13 = column_width_with_metrics("customer_name", "text", 20, m13);
+        let col18 = column_width_with_metrics("customer_name", "text", 20, m18);
+        assert!(col18 > col13, "expected col18 ({col18}) > col13 ({col13})");
+
+        let min_col = column_width_with_metrics("a", "", 0, m13);
+        assert_eq!(min_col, GRID_MIN_COL_PX);
+        let max_col = column_width_with_metrics("note", "TEXT", 10_000, m18);
+        assert_eq!(max_col, GRID_MAX_COL_PX);
+        assert!((GRID_MIN_COL_PX..=GRID_MAX_COL_PX).contains(&col13));
+        assert!((GRID_MIN_COL_PX..=GRID_MAX_COL_PX).contains(&col18));
+
+        let gutter13 = row_number_column_width_with_metrics(1, 50, 0, m13);
+        let gutter18 = row_number_column_width_with_metrics(1, 50, 0, m18);
+        assert!(gutter13 >= ROW_NUMBER_MIN_PX);
+        assert!(
+            gutter18 > gutter13,
+            "expected gutter18 ({gutter18}) > gutter13 ({gutter13})"
+        );
+        let m_compact = crate::ui::tokens::GridDensity::Compact.metrics(12.0, 1.0);
+        assert_eq!(
+            row_number_column_width_with_metrics(1, 50, 0, m_compact),
+            ROW_NUMBER_MIN_PX
         );
     }
 }

@@ -70,11 +70,11 @@ fn modal_size_clamps_to_narrow_viewport() {
     assert_eq!(ModalSize::Medium.target_width(), 560.0);
     assert_eq!(ModalSize::Large.target_width(), 760.0);
 
-    assert_eq!(ModalSize::Large.clamp_width(600.0), 552.0);
-    assert_eq!(ModalSize::Large.clamp_width(1200.0), 760.0);
-    assert_eq!(ModalSize::Small.clamp_width(300.0), 280.0);
-    assert_eq!(ModalSize::Medium.clamp_width(500.0), 452.0);
-    assert_eq!(ModalSize::Medium.clamp_width(900.0), 560.0);
+    assert_eq!(ModalSize::Large.clamp_width(600.0, 1.0), 552.0);
+    assert_eq!(ModalSize::Large.clamp_width(1200.0, 1.0), 760.0);
+    assert_eq!(ModalSize::Small.clamp_width(300.0, 1.0), 280.0);
+    assert_eq!(ModalSize::Medium.clamp_width(500.0, 1.0), 452.0);
+    assert_eq!(ModalSize::Medium.clamp_width(900.0, 1.0), 560.0);
 }
 
 #[test]

@@ -12,11 +12,44 @@ use manta_core::connection::{AccessMode, EnvTag};
 
 use super::components::{COUNT_CHIP_ALPHA, icon_button};
 use super::shortcuts::{CloseOverlay, swallow_app_shortcuts};
-use super::theme_runtime::{palette, with_alpha};
+use super::theme_runtime::{palette, ui_scale_factor, with_alpha};
 use super::tokens::{
     MODAL_FOOTER_HEIGHT, MODAL_HEADER_HEIGHT, MODAL_LG_WIDTH, MODAL_MD_WIDTH, MODAL_SM_WIDTH,
-    Palette, STATUS_FOOTER_HEIGHT, SUB_STRIP_HEIGHT, VIEW_TOOLBAR_HEIGHT, env_color,
+    Palette, STATUS_FOOTER_HEIGHT, SUB_STRIP_HEIGHT, TypeRole, VIEW_TOOLBAR_HEIGHT, env_color,
+    ui_rem_factor,
 };
+
+/// Converts a pixel size at 100% UI scale to a `rem` length against [`super::tokens::BASE_REM_PX`].
+pub const fn ui_rem(px_at_100: f32) -> Rems {
+    rems(ui_rem_factor(px_at_100))
+}
+
+/// Semantic typography role styling helpers for GPUI elements.
+pub trait TypeStyleExt: Styled {
+    /// Applies the role's `rem` font size and canonical `FontWeight`.
+    fn type_role(self, role: TypeRole) -> Self;
+    /// Applies only the role's `rem` font size without setting `FontWeight`.
+    fn text_role(self, role: TypeRole) -> Self;
+}
+
+impl<T: Styled> TypeStyleExt for T {
+    fn type_role(self, role: TypeRole) -> Self {
+        let weight = match role {
+            TypeRole::Body | TypeRole::Secondary => FontWeight::NORMAL,
+            TypeRole::Micro => FontWeight::MEDIUM,
+            TypeRole::PageTitle
+            | TypeRole::ModalTitle
+            | TypeRole::SectionTitle
+            | TypeRole::ColHeader
+            | TypeRole::GroupLabel => FontWeight::SEMIBOLD,
+        };
+        self.text_role(role).font_weight(weight)
+    }
+
+    fn text_role(self, role: TypeRole) -> Self {
+        self.text_size(ui_rem(role.px_at_100()))
+    }
+}
 
 /// Black at ~55% alpha for full-window modal backdrops.
 const BACKDROP_RGBA: u32 = 0x0000_008c;
@@ -38,8 +71,15 @@ impl ModalSize {
         }
     }
 
-    pub fn clamp_width(self, window_width: f32) -> f32 {
-        (window_width - 48.0).max(280.0).min(self.target_width())
+    pub fn clamp_width(self, window_width: f32, ui_scale: f32) -> f32 {
+        let scale = if ui_scale.is_finite() && ui_scale > 0.0 {
+            ui_scale
+        } else {
+            1.0
+        };
+        (window_width - 48.0)
+            .max(280.0)
+            .min(self.target_width() * scale)
     }
 }
 
@@ -183,15 +223,15 @@ pub fn empty_state(p: &Palette, text: impl Into<SharedString>) -> Div {
     div()
         .px_3()
         .py_4()
-        .text_sm()
+        .type_role(TypeRole::Body)
         .text_color(rgb(p.muted))
         .child(text.into())
 }
 
-/// Primary view toolbar strip (36px, `tabbar` background, bottom border).
+/// Primary view toolbar strip (`VIEW_TOOLBAR_HEIGHT` scaled via `rem`, `tabbar` background, bottom border).
 pub fn view_toolbar_frame(p: &Palette) -> Div {
     div()
-        .h(px(VIEW_TOOLBAR_HEIGHT))
+        .h(ui_rem(VIEW_TOOLBAR_HEIGHT))
         .flex()
         .flex_none()
         .items_center()
@@ -202,10 +242,10 @@ pub fn view_toolbar_frame(p: &Palette) -> Div {
         .border_color(rgb(p.border))
 }
 
-/// Secondary view sub-strip (32px, `sidebar2` background, bottom border).
+/// Secondary view sub-strip (`SUB_STRIP_HEIGHT` scaled via `rem`, `sidebar2` background, bottom border).
 pub fn sub_strip_frame(p: &Palette) -> Div {
     div()
-        .h(px(SUB_STRIP_HEIGHT))
+        .h(ui_rem(SUB_STRIP_HEIGHT))
         .flex()
         .flex_none()
         .items_center()
@@ -216,10 +256,10 @@ pub fn sub_strip_frame(p: &Palette) -> Div {
         .border_color(rgb(p.border))
 }
 
-/// Bottom status footer strip (min 28px, `tabbar` background, top border, 11px text).
+/// Bottom status footer strip (min `STATUS_FOOTER_HEIGHT` scaled via `rem`, `tabbar` background, top border, secondary text).
 pub fn status_footer_frame(p: &Palette) -> Div {
     div()
-        .min_h(px(STATUS_FOOTER_HEIGHT))
+        .min_h(ui_rem(STATUS_FOOTER_HEIGHT))
         .flex()
         .flex_none()
         .items_center()
@@ -228,7 +268,7 @@ pub fn status_footer_frame(p: &Palette) -> Div {
         .bg(rgb(p.tabbar))
         .border_t_1()
         .border_color(rgb(p.border))
-        .text_size(px(11.0))
+        .type_role(TypeRole::Secondary)
         .text_color(rgb(p.muted))
 }
 
@@ -266,16 +306,17 @@ pub fn section_tab_item(
         .items_center()
         .gap_1p5()
         .px_2p5()
-        .text_xs()
+        .text_role(TypeRole::Body)
         .cursor_pointer()
         .border_b_2()
         .when(active, |d| {
             d.text_color(rgb(p.text))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::SEMIBOLD)
                 .border_color(rgb(p.accent))
         })
         .when(!active, |d| {
             d.text_color(rgb(p.muted))
+                .font_weight(FontWeight::NORMAL)
                 .border_color(rgba(0x0000_0000))
                 .hover(|s| s.text_color(rgb(p.text)))
         })
@@ -287,7 +328,7 @@ pub fn section_tab_item(
             let badge = div()
                 .px_1()
                 .rounded(px(7.0))
-                .text_size(px(10.0))
+                .type_role(TypeRole::Micro)
                 .child(n.to_string());
             let badge = if accent_badge {
                 badge
@@ -327,7 +368,7 @@ pub fn modal_shell(
     let panel_id = ElementId::NamedChild(id_arc.clone(), "panel".into());
     let close_id = ElementId::NamedChild(id_arc, "close".into());
 
-    let panel_w = size.clamp_width(f32::from(window_size.width));
+    let panel_w = size.clamp_width(f32::from(window_size.width), ui_scale_factor(cx));
     let max_h = (f32::from(window_size.height) - 48.0).max(240.0);
 
     let on_close: CloseHandler = Rc::new(on_close);
@@ -389,7 +430,7 @@ pub fn modal_shell(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             div()
-                .h(px(MODAL_HEADER_HEIGHT))
+                .h(ui_rem(MODAL_HEADER_HEIGHT))
                 .flex()
                 .flex_none()
                 .items_center()
@@ -407,8 +448,7 @@ pub fn modal_shell(
                         .gap_2()
                         .child(
                             div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .type_role(TypeRole::ModalTitle)
                                 .truncate()
                                 .child(header_title.into()),
                         )
@@ -427,7 +467,7 @@ pub fn modal_shell(
         .child(div().flex_1().min_h_0().flex().flex_col().child(body))
         .child(
             div()
-                .h(px(MODAL_FOOTER_HEIGHT))
+                .h(ui_rem(MODAL_FOOTER_HEIGHT))
                 .flex()
                 .flex_none()
                 .items_center()
@@ -460,4 +500,51 @@ pub fn modal_shell(
 pub fn prod_safety_strip(env: EnvTag) -> Option<Div> {
     (env == EnvTag::Prod)
         .then(|| div().w_full().h(px(2.0)).flex_none().bg(rgb(env_color(EnvTag::Prod))))
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{AbsoluteLength, FontWeight, Styled as _, div};
+
+    use super::{ModalSize, TypeRole, TypeStyleExt as _, ui_rem};
+    use crate::ui::tokens::BASE_REM_PX;
+
+    #[test]
+    fn modal_clamp_width_scales_and_clamps_to_small_window() {
+        assert_eq!(ModalSize::Small.clamp_width(1400.0, 1.3), 420.0 * 1.3);
+        assert_eq!(ModalSize::Medium.clamp_width(640.0, 1.3), 640.0 - 48.0);
+        assert_eq!(ModalSize::Small.clamp_width(300.0, 1.3), 280.0);
+        assert_eq!(ModalSize::Large.clamp_width(1200.0, f32::NAN), 760.0);
+    }
+
+    #[test]
+    fn ui_rem_and_type_style_ext_apply_expected_sizes_and_weights() {
+        assert!((ui_rem(BASE_REM_PX).0 - 1.0).abs() < 1e-6);
+
+        let cases = [
+            (TypeRole::PageTitle, FontWeight::SEMIBOLD),
+            (TypeRole::ModalTitle, FontWeight::SEMIBOLD),
+            (TypeRole::SectionTitle, FontWeight::SEMIBOLD),
+            (TypeRole::Body, FontWeight::NORMAL),
+            (TypeRole::ColHeader, FontWeight::SEMIBOLD),
+            (TypeRole::Secondary, FontWeight::NORMAL),
+            (TypeRole::GroupLabel, FontWeight::SEMIBOLD),
+            (TypeRole::Micro, FontWeight::MEDIUM),
+        ];
+        for (role, expected_weight) in cases {
+            let mut styled = div().type_role(role);
+            assert_eq!(
+                styled.text_style().font_size,
+                Some(AbsoluteLength::Rems(ui_rem(role.px_at_100())))
+            );
+            assert_eq!(styled.text_style().font_weight, Some(expected_weight));
+
+            let mut text_only = div().text_role(role);
+            assert_eq!(
+                text_only.text_style().font_size,
+                Some(AbsoluteLength::Rems(ui_rem(role.px_at_100())))
+            );
+            assert_eq!(text_only.text_style().font_weight, None);
+        }
+    }
 }

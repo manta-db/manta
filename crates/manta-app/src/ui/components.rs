@@ -10,9 +10,9 @@ use manta_core::classifier::StatementKind;
 use manta_core::connection::{AccessMode, EngineKind, EnvTag};
 
 use super::brand::{BrandIcon, resolve_engine_icon};
-use super::chrome::{access_mode_label, env_label};
+use super::chrome::{TypeStyleExt as _, access_mode_label, env_label};
 use super::theme_runtime::{mono_font, palette, with_alpha};
-use super::tokens::{DARK, Palette, env_color};
+use super::tokens::{Palette, TypeRole, env_color};
 
 const WHITE: u32 = 0xffffff;
 
@@ -101,7 +101,7 @@ pub fn engine_badge(engine: EngineKind, size: Pixels, cx: &App) -> Div {
         BrandIcon::Svg(path) => {
             let inner = px(badge_inner_px(px_size));
             let chip = chip.bg(rgb(WHITE));
-            let chip = if p.bg == DARK.bg {
+            let chip = if p.is_dark() {
                 chip.border_1().border_color(rgb(p.border))
             } else {
                 chip
@@ -132,7 +132,7 @@ pub fn env_dot(tag: EnvTag, cx: &App) -> Div {
         .child(div().size(px(6.0)).rounded_full().bg(rgb(env_color(tag))))
         .child(
             div()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(if tag == EnvTag::Prod { p.text } else { p.muted }))
                 .child(env_label(tag)),
         )
@@ -149,7 +149,7 @@ pub fn pill(label: impl Into<SharedString>, icon: Option<IconName>, fg: u32, bg:
         .rounded_full()
         .bg(bg)
         .text_color(rgb(fg))
-        .text_xs();
+        .type_role(TypeRole::Secondary);
     let d = match icon {
         Some(icon) => d.child(Icon::new(icon).size_3()),
         None => d,
@@ -202,7 +202,7 @@ pub fn empty_view(icon: IconName, text: impl Into<SharedString>, cx: &App) -> Di
         .child(Icon::new(icon).size(px(28.)).text_color(rgb(p.muted)))
         .child(
             div()
-                .text_sm()
+                .type_role(TypeRole::Body)
                 .text_color(rgb(p.muted))
                 .text_center()
                 .child(text.into()),
@@ -224,7 +224,12 @@ pub fn error_state(
         .gap_2()
         .px_3()
         .py_3()
-        .child(div().text_xs().text_color(rgb(p.danger)).child(text.into()))
+        .child(
+            div()
+                .type_role(TypeRole::Secondary)
+                .text_color(rgb(p.danger))
+                .child(text.into()),
+        )
         .child(ghost_button(retry_id, "Retry", Some(IconName::RefreshCw)).on_click(on_retry))
 }
 
@@ -240,7 +245,7 @@ pub fn composite(fg: u32, alpha: f32, bg: u32) -> u32 {
     (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }
 
-/// 10px uppercase section heading with an optional count. GPUI has no
+/// Uppercase section heading (`GroupLabel`) with an optional count (`Micro`). GPUI has no
 /// letter-spacing, so the spec's .06em tracking is not applied.
 pub fn section_label(text: &str, count: Option<usize>, cx: &App) -> Div {
     let p = palette(cx);
@@ -248,13 +253,13 @@ pub fn section_label(text: &str, count: Option<usize>, cx: &App) -> Div {
         .flex()
         .items_center()
         .gap_1p5()
-        .text_size(px(10.0))
-        .font_weight(FontWeight::SEMIBOLD)
+        .type_role(TypeRole::GroupLabel)
         .text_color(rgb(p.muted))
         .child(text.to_uppercase());
     match count {
         Some(n) => d.child(
             div()
+                .type_role(TypeRole::Micro)
                 .text_color(rgb(p.text))
                 .bg(with_alpha(p.muted, COUNT_CHIP_ALPHA))
                 .rounded(px(7.0))
@@ -275,7 +280,7 @@ pub fn kbd(keys: &str, cx: &App) -> Div {
         .border_1()
         .border_color(rgb(p.border))
         .text_color(rgb(p.muted))
-        .text_size(px(10.0))
+        .type_role(TypeRole::Micro)
         .font_family(mono_font(cx))
         .child(keys.to_string())
 }
