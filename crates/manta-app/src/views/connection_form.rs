@@ -9,6 +9,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::Icon;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
@@ -192,6 +193,8 @@ pub struct FormServices {
     pub manager: Arc<ConnectionManager>,
     pub ssh: Arc<SshTunnelManager>,
     pub runtime: Handle,
+    /// Known group names in sidebar order (the Group dropdown's choices).
+    pub groups: Vec<String>,
 }
 
 impl Inputs {
@@ -264,6 +267,9 @@ pub struct ConnectionFormView {
     /// Trusts an unknown SSH host key from Test's "Trust & retry".
     ssh: Arc<SshTunnelManager>,
     runtime: Handle,
+    groups: Vec<String>,
+    /// "New group…" was picked: the Group text input replaces the dropdown.
+    new_group: bool,
     /// Which Test run may still show its result.
     test: TestState,
     /// What the last Test showed; cleared by any edit.
@@ -341,6 +347,7 @@ impl ConnectionFormView {
             manager,
             ssh,
             runtime,
+            groups,
         } = services;
         let stored = editing.as_ref().map(|e| e.stored).unwrap_or_default();
         let mut secret = |which: Secret| {
@@ -518,6 +525,8 @@ impl ConnectionFormView {
         Self {
             model,
             inputs,
+            groups,
+            new_group: false,
             errors: Vec::new(),
             status: None,
             saving: false,
@@ -803,11 +812,78 @@ impl ConnectionFormView {
         self.saving
     }
 
-    /// Sets the Group field.
-    pub fn set_group(&mut self, group: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Sets the Group field; `None` clears it.
+    pub fn set_group(&mut self, group: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let group = group.unwrap_or_default();
         self.inputs
             .group
             .update(cx, |state, cx| state.set_value(group, window, cx));
+        self.new_group = false;
+        self.input_changed(cx);
+    }
+
+    /// The Group dropdown, or the text input once "New group…" was picked.
+    fn group_field(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        if self.new_group {
+            return self.field(p, "Group", &self.inputs.group, None);
+        }
+        let current = self.inputs.group.read(cx).value().trim().to_string();
+        let mut names = self.groups.clone();
+        if !current.is_empty() && !names.iter().any(|g| g.eq_ignore_ascii_case(&current)) {
+            names.push(current.clone());
+        }
+        let label = if current.is_empty() {
+            "None".to_string()
+        } else {
+            current.clone()
+        };
+        let this = cx.entity().downgrade();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(field_label("Group", p))
+            .child(
+                div().child(
+                    ghost_button("form-group", label, Some(IconName::ChevronDown))
+                        .xsmall()
+                        .dropdown_menu(move |mut m, _, _| {
+                            let pick = |this: WeakEntity<Self>, group: Option<String>| {
+                                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                    this.update(cx, |f, cx| f.set_group(group.clone(), window, cx))
+                                        .ok();
+                                }
+                            };
+                            m = m.item(
+                                PopupMenuItem::new("None")
+                                    .checked(current.is_empty())
+                                    .on_click(pick(this.clone(), None)),
+                            );
+                            for name in &names {
+                                m = m.item(
+                                    PopupMenuItem::new(name.clone())
+                                        .checked(name.eq_ignore_ascii_case(&current))
+                                        .on_click(pick(this.clone(), Some(name.clone()))),
+                                );
+                            }
+                            let this = this.clone();
+                            m.item(PopupMenuItem::new("New group…").on_click(
+                                move |_, window, cx| {
+                                    this.update(cx, |f, cx| {
+                                        f.new_group = true;
+                                        f.inputs.group.update(cx, |state, cx| {
+                                            state.set_value("", window, cx);
+                                            state.set_placeholder("New group name", window, cx);
+                                            state.focus(window, cx);
+                                        });
+                                        f.input_changed(cx);
+                                    })
+                                    .ok();
+                                },
+                            ))
+                        }),
+                ),
+            )
     }
 
     /// Shows `status` above the buttons.
@@ -1140,7 +1216,7 @@ impl ConnectionFormView {
                     .flex()
                     .gap_2()
                     .child(
-                        self.field(p, "Group", &self.inputs.group, None)
+                        self.group_field(p, cx)
                             .flex_1()
                             .min_w_0(),
                     )

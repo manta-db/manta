@@ -4212,6 +4212,7 @@ impl Shell {
             manager: self.services.manager.clone(),
             ssh: self.services.ssh.clone(),
             runtime: self.services.runtime.clone(),
+            groups: self.connection_groups.clone(),
         }
     }
 
@@ -4640,7 +4641,7 @@ impl Shell {
     ) {
         self.open_form(window, cx);
         if let Some((form, _)) = &self.form {
-            form.update(cx, |form, cx| form.set_group(&group, window, cx));
+            form.update(cx, |form, cx| form.set_group(Some(group), window, cx));
         }
     }
 
