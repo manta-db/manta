@@ -52,6 +52,9 @@ pub struct AgentTab {
     pub status: AgentStatus,
     /// `Some` once the agent process exited (see [`TerminalView::exit_status`]).
     pub exit: Option<Option<i32>>,
+    /// Launch time (ms since epoch), for the sidebar agent list.
+    #[allow(dead_code)] // read by the sidebar agent list (next task)
+    pub started_at_ms: u64,
     /// Watches the terminal for the agent's exit.
     pub _exit_watch: Subscription,
 }

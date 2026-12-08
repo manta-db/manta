@@ -38,6 +38,7 @@ pub mod row_ops;
 pub mod schema_edit;
 pub mod server_dashboard;
 pub mod settings_state;
+pub mod sidebar;
 pub mod sql_complete;
 pub mod sql_format;
 pub mod sql_spans;

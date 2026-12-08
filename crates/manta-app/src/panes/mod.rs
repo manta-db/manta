@@ -1837,6 +1837,7 @@ impl Shell {
                 terminal,
                 status,
                 exit: None,
+                started_at_ms: now_ms(),
                 _exit_watch: exit_watch,
             },
         );
