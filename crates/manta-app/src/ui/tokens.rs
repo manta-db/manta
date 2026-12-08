@@ -304,7 +304,13 @@ pub const MODAL_LG_WIDTH: f32 = 760.0;
 pub const EXPLORER_DEFAULT_WIDTH: f32 = 250.0;
 pub const EXPLORER_MIN_WIDTH: f32 = 180.0;
 pub const EXPLORER_MAX_WIDTH: f32 = 400.0;
-pub const RIGHT_DOCK_DEFAULT_WIDTH: f32 = 360.0;
+pub const TAB_ROW_HEIGHT: f32 = 42.0;
+pub const PANE_HEADER_HEIGHT: f32 = 32.0;
+pub const PANE_FOOTER_HEIGHT: f32 = 26.0;
+pub const STATUS_BAR_HEIGHT: f32 = 28.0;
+pub const SIDEBAR_HEADER_HEIGHT: f32 = 42.0;
+pub const CARD_GAP: f32 = 8.0;
+pub const RIGHT_DOCK_DEFAULT_WIDTH: f32 = 320.0;
 pub const RIGHT_DOCK_MIN_WIDTH: f32 = 280.0;
 pub const RIGHT_DOCK_MAX_WIDTH: f32 = 560.0;
 
@@ -420,6 +426,11 @@ pub fn highlight_tint(palette: &Palette, color: HighlightColor) -> (u32, f32) {
         pct -= 1;
     }
     (rgb, 0.06)
+}
+
+/// Backdrop behind the floating cards: `bg` darkened toward black (30% dark, 5% light).
+pub fn canvas_color(p: &Palette) -> u32 {
+    blend_rgb(0x000000, p.bg, if p.is_dark() { 0.30 } else { 0.05 })
 }
 
 /// Composite `fg` at `alpha` (`0.0..=1.0`) over opaque `bg` (`0xRRGGBB`).

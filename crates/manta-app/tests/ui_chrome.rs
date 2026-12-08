@@ -1,7 +1,7 @@
 use gpui_kit::{App, IntoElement, ParentElement as _, Pixels, Size, div};
 use manta_app::ui::chrome::CornerExt as _;
 use manta_app::ui::chrome::{
-    ModalBackdropPolicy, ModalKind, ModalSize, modal_shell, modal_spec,
+    card_frame, pane_footer_frame, pane_header_frame, ModalBackdropPolicy, ModalKind, ModalSize, modal_shell, modal_spec,
     partition_toolbar_actions, prod_safety_strip, section_tab_item, segmented_switch,
     status_footer_frame, sub_strip_frame, view_toolbar_frame,
 };
@@ -98,6 +98,10 @@ fn chrome_builders_construct_for_dark_and_light() {
     for p in [&DARK, &LIGHT] {
         let _ = view_toolbar_frame(p);
         let _ = div().corner_sm().corner_md().corner_lg();
+        let _ = card_frame(p, true);
+        let _ = card_frame(p, false);
+        let _ = pane_header_frame(p);
+        let _ = pane_footer_frame(p);
         let _ = sub_strip_frame(p);
         let _ = status_footer_frame(p);
         let _ = segmented_switch(p, [div().child("A").into_any_element(), div().child("B").into_any_element()]);

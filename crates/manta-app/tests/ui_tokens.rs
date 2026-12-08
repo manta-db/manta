@@ -1,5 +1,6 @@
 use manta_app::ui::tokens::{
-    RADIUS_LG, RADIUS_MD, RADIUS_SM,
+    RADIUS_LG, RADIUS_MD, RADIUS_SM, canvas_color, TAB_ROW_HEIGHT, PANE_HEADER_HEIGHT,
+    PANE_FOOTER_HEIGHT, STATUS_BAR_HEIGHT, SIDEBAR_HEADER_HEIGHT, CARD_GAP,
     BASE_REM_PX, DARK, DEFAULT_MONO_FONT_SIZE, EXPLORER_DEFAULT_WIDTH, EXPLORER_MAX_WIDTH,
     EXPLORER_MIN_WIDTH, GridDensity, LIGHT, MAX_MONO_FONT_SIZE, MIN_MONO_FONT_SIZE,
     MODAL_FOOTER_HEIGHT, MODAL_HEADER_HEIGHT, MODAL_LG_WIDTH, MODAL_MD_WIDTH, MODAL_SM_WIDTH,
@@ -146,9 +147,24 @@ fn layout_dimension_tokens_match_spec() {
     assert_eq!(EXPLORER_DEFAULT_WIDTH, 250.0);
     assert_eq!(EXPLORER_MIN_WIDTH, 180.0);
     assert_eq!(EXPLORER_MAX_WIDTH, 400.0);
-    assert_eq!(RIGHT_DOCK_DEFAULT_WIDTH, 360.0);
+    assert_eq!(RIGHT_DOCK_DEFAULT_WIDTH, 320.0);
+    assert_eq!(
+        (TAB_ROW_HEIGHT, PANE_HEADER_HEIGHT, PANE_FOOTER_HEIGHT, STATUS_BAR_HEIGHT, SIDEBAR_HEADER_HEIGHT, CARD_GAP),
+        (42.0, 32.0, 26.0, 28.0, 42.0, 8.0)
+    );
     assert_eq!(RIGHT_DOCK_MIN_WIDTH, 280.0);
     assert_eq!(RIGHT_DOCK_MAX_WIDTH, 560.0);
+}
+
+#[test]
+fn canvas_is_darker_than_bg_and_keeps_text_aa_on_every_builtin_theme() {
+    for def in manta_app::ui::theme_catalog::built_in_themes() {
+        let p = manta_app::ui::theme_catalog::derive_palette(&def);
+        let c = canvas_color(&p);
+        assert_ne!(c, p.bg, "{}", def.name);
+        assert!(luminance(c) < luminance(p.bg), "{}", def.name);
+        assert!(contrast(p.text, c) >= 4.5 && contrast(p.muted, c) >= 4.5, "{}", def.name);
+    }
 }
 
 #[test]
