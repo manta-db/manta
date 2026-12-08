@@ -1,6 +1,5 @@
 //! An embedded AI agent: its terminal, the bridge token it was launched with, and the status
-//! strip (engine, connection/database, working directory, access mode, environment) shown
-//! above it.
+//! controls (working directory, access mode, environment) shown in its pane header.
 
 use manta_app::ui::chrome::CornerExt as _;
 use std::path::PathBuf;
@@ -12,23 +11,21 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::backup::temp_secrets::TempSecretDir;
 use manta_app::state::TabId;
-use manta_app::ui::chrome::{TypeStyleExt as _, sub_strip_frame};
-use manta_app::ui::components::{access_pill, engine_badge, env_dot, pill};
+use manta_app::ui::chrome::TypeStyleExt as _;
+use manta_app::ui::components::{access_pill, env_dot, pill};
 use manta_app::ui::theme_runtime::{
     mono_font, mono_font_size, palette, terminal_font, terminal_palette, with_alpha,
 };
 use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_core::agent::AgentId;
-use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
+use manta_core::connection::{AccessMode, ConnectionConfig, EnvTag, WorktreeKey};
 use manta_drivers::ssh::ActiveTunnel;
 use manta_terminal::view::TerminalView;
 
 /// What the status strip shows; set at launch and, like the token's scope, updated when the
 /// connection is edited.
 pub struct AgentStatus {
-    pub engine: EngineKind,
     pub connection_name: String,
-    pub database: String,
     pub cwd: PathBuf,
     /// The agent runs in the connection's bound repository (else a scratch directory).
     pub in_repo: bool,
@@ -90,33 +87,18 @@ impl AgentTab {
         }
     }
 
-    /// Status strip above the terminal, then the terminal itself on `terminal_bg`.
+    /// The terminal on `terminal_bg`; its status lives in the pane header.
     pub fn render(&self, cx: &App) -> Div {
         let p = palette(cx);
         div()
             .size_full()
-            .flex()
-            .flex_col()
-            .child(self.status_strip(cx))
-            .when(self.status.cli_missing, |d| {
-                d.child(
-                    strip(&p)
-                        .text_color(rgb(p.warning))
-                        .child("`manta` CLI not found next to the app — build it with `cargo build -p manta-cli`"),
-                )
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .bg(rgb(p.terminal_bg))
-                    .child(self.terminal.clone()),
-            )
+            .bg(rgb(p.terminal_bg))
+            .child(self.terminal.clone())
     }
 
-    /// Engine badge with connection / database, the working-directory chip (full path in
-    /// its tooltip), the access pill and the environment dot.
-    fn status_strip(&self, cx: &App) -> Div {
+    /// Header controls: the working-directory chip (full path in its tooltip), the account
+    /// label, the access pill, the environment dot and the missing-CLI warning.
+    pub fn header_controls(&self, cx: &App) -> Div {
         let p = palette(cx);
         let s = &self.status;
         let path: SharedString = s.cwd.display().to_string().into();
@@ -128,7 +110,6 @@ impl AgentTab {
             .gap_1()
             .min_w_0()
             .px_1p5()
-            .py_0p5()
             .corner_md()
             .border_1()
             .border_color(rgb(p.border))
@@ -155,21 +136,15 @@ impl AgentTab {
                     .font_family(mono_font(cx))
                     .child(path),
             );
-        strip(&p)
-            .text_color(rgb(p.muted))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_1p5()
-                    .child(engine_badge(s.engine, px(16.), cx))
-                    .child(
-                        div()
-                            .text_color(rgb(p.text))
-                            .child(format!("{} / {}", s.connection_name, s.database)),
-                    ),
-            )
+        controls_row(&p)
+            .when(s.cli_missing, |d| {
+                d.child(
+                    div()
+                        .truncate()
+                        .text_color(rgb(p.warning))
+                        .child("`manta` CLI not found — build it with `cargo build -p manta-cli`"),
+                )
+            })
             .child(cwd)
             .when_some(s.account_label.clone(), |d, acct| {
                 d.child(pill(acct, None, p.muted, with_alpha(p.muted, 0.16)))
@@ -179,16 +154,21 @@ impl AgentTab {
     }
 }
 
-fn strip(p: &Palette) -> Div {
-    sub_strip_frame(p).gap_3().type_role(TypeRole::Secondary)
+/// A pane header's controls row: muted secondary text, items spaced out.
+fn controls_row(p: &Palette) -> Div {
+    div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap_2()
+        .text_color(rgb(p.muted))
+        .type_role(TypeRole::Secondary)
 }
 
 /// Status strip metadata for an interactive native database CLI terminal (`psql`, `mysql`,
 /// `sqlite3`, `duckdb`).
 pub struct CliStatus {
-    pub engine: EngineKind,
     pub connection_name: String,
-    pub database: String,
     pub tool_name: String,
     pub tunneled: bool,
     pub access_mode: AccessMode,
@@ -222,28 +202,23 @@ impl CliTab {
         }
     }
 
+    /// The terminal on `terminal_bg`; its status lives in the pane header.
     pub fn render(&self, cx: &App) -> Div {
         let p = palette(cx);
+        div()
+            .size_full()
+            .bg(rgb(p.terminal_bg))
+            .child(self.terminal.clone())
+    }
+
+    /// Header controls: the tool chip, an SSH-tunnel tag, the access pill and the environment dot.
+    pub fn header_controls(&self, cx: &App) -> Div {
+        let p = palette(cx);
         let s = &self.status;
-        let header = strip(&p)
-            .text_color(rgb(p.muted))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_1p5()
-                    .child(engine_badge(s.engine, px(16.), cx))
-                    .child(
-                        div()
-                            .text_color(rgb(p.text))
-                            .child(format!("{} / {}", s.connection_name, s.database)),
-                    ),
-            )
+        controls_row(&p)
             .child(
                 div()
                     .px_1p5()
-                    .py_0p5()
                     .corner_md()
                     .border_1()
                     .border_color(rgb(p.border))
@@ -255,7 +230,6 @@ impl CliTab {
                 d.child(
                     div()
                         .px_1p5()
-                        .py_0p5()
                         .corner_md()
                         .border_1()
                         .border_color(rgb(p.border))
@@ -264,18 +238,6 @@ impl CliTab {
                 )
             })
             .child(access_pill(s.access_mode, cx))
-            .child(env_dot(s.env_tag, cx).flex_none());
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(header)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .bg(rgb(p.terminal_bg))
-                    .child(self.terminal.clone()),
-            )
+            .child(env_dot(s.env_tag, cx).flex_none())
     }
 }

@@ -1659,9 +1659,7 @@ impl Shell {
             terminal.focus_handle(cx).focus(window, cx);
         }
         let status = CliStatus {
-            engine: conn.engine,
             connection_name: conn.name.clone(),
-            database: key.database.clone(),
             tool_name: label,
             tunneled: tunnel.is_some(),
             access_mode: conn.access_mode,
@@ -1812,9 +1810,7 @@ impl Shell {
             _ => None,
         };
         let status = AgentStatus {
-            engine: conn.engine,
             connection_name: conn.name.clone(),
-            database: request.database.clone(),
             cwd: launched.spec.cwd.clone(),
             in_repo: request.uses_repo(),
             access_mode: conn.access_mode,

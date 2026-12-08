@@ -25,7 +25,8 @@ use manta_app::ui::components::{
     outline_button, primary_button,
 };
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::{CARD_GAP, RADIUS_LG, TAB_ROW_HEIGHT, TypeRole, canvas_color};
+use manta_app::ui::tokens::{CARD_GAP, Palette, RADIUS_LG, TAB_ROW_HEIGHT, TypeRole, canvas_color};
+use manta_core::approval::ApprovalState;
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 
 use super::Shell;
@@ -488,6 +489,33 @@ fn agent_running(shell: &Shell, key: &WorktreeKey, tab: &TabState) -> bool {
     }
 }
 
+/// An agent's status glyph: a 10px ring (`warning` while a request awaits approval, else
+/// `accent`) while it runs, a hollow 9px `muted` ring once it exited. `None` for other tabs.
+fn agent_status_glyph(shell: &Shell, key: &WorktreeKey, tab: &TabState, p: &Palette) -> Option<Div> {
+    let TabKind::Agent { agent_session_id } = &tab.kind else {
+        return None;
+    };
+    let agent = shell.agents.get(agent_session_id)?;
+    let ring = |size: f32, width: f32, colour: u32| {
+        div()
+            .flex_none()
+            .size(px(size))
+            .rounded_full()
+            .border(px(width))
+            .border_color(rgb(colour))
+    };
+    Some(if agent.exit.is_some() {
+        ring(9., 1., p.muted)
+    } else {
+        let pending = shell.state.worktree(key).is_some_and(|wt| {
+            wt.pending_approvals.iter().any(|r| {
+                r.state == ApprovalState::Pending && &r.request.agent_session_id == agent_session_id
+            })
+        });
+        ring(10., 2., if pending { p.warning } else { p.accent })
+    })
+}
+
 /// Table, Schema, and New Table tabs with uncommitted schema edits get an `accent` dirty dot.
 fn schema_dirty(shell: &Shell, key: &WorktreeKey, tab: &TabState, cx: &App) -> bool {
     let slot = (key.clone(), tab.id);
@@ -645,15 +673,19 @@ fn layout_tab_item(
                         .truncate()
                         .child(tab_label(shell, key, tab)),
                 )
-                .when(agent_running(shell, key, tab), |d| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .size(px(6.))
-                            .rounded_full()
-                            .bg(rgb(p.success)),
-                    )
-                })
+                .when(
+                    matches!(tab.kind, TabKind::Cli { .. }) && agent_running(shell, key, tab),
+                    |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(rgb(p.success)),
+                        )
+                    },
+                )
+                .children(agent_status_glyph(shell, key, tab, &p))
         })
         .child(
             div()
@@ -1011,7 +1043,7 @@ fn divider(path: &[usize], index: usize, horizontal: bool, cx: &mut Context<Shel
 }
 
 /// A pane's one-line header: icon, bold title, a dirty dot for unsaved schema edits, `conn/db`
-/// for terminals, then the view's controls (none yet) and `✕`. Dragging it moves the pane;
+/// for terminals, then the view's controls, an agent's status glyph and `✕`. Dragging it moves the pane;
 /// right-click opens Close / Close Others.
 fn pane_header(
     shell: &Shell,
@@ -1034,7 +1066,18 @@ fn pane_header(
     } else {
         table.as_ref().and_then(|view| view.read(cx).header_subtitle())
     };
-    let controls = table.map(|view| view.update(cx, |t, cx| t.header_controls(cx)));
+    // Agent and CLI views are uncached children of `Shell` too, so their notifies repaint it.
+    let controls = match &tab.kind {
+        TabKind::Agent { agent_session_id } => shell
+            .agents
+            .get(agent_session_id)
+            .map(|a| a.header_controls(cx).into_any_element()),
+        TabKind::Cli { .. } => shell
+            .cli_tabs
+            .get(&(key.clone(), id))
+            .map(|c| c.header_controls(cx).into_any_element()),
+        _ => table.map(|view| view.update(cx, |t, cx| t.header_controls(cx))),
+    };
     let payload = DraggedTab {
         key: key.clone(),
         tab: id,
@@ -1085,6 +1128,7 @@ fn pane_header(
                 .overflow_hidden()
                 .children(controls),
         )
+        .children(agent_status_glyph(shell, key, tab, &p))
         .child(
             icon_button(
                 SharedString::from(format!("close-pane-{}", id.0)),
