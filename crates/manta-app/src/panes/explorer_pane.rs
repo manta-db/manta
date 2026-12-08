@@ -377,9 +377,24 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                     .flex_1()
                     .overflow_y_scroll()
                     .pb_2()
-                    .children(sections.into_iter().map(|sec| {
-                        render_section(shell, p, "conn", sec, &filter, cx)
-                    }))
+                    .children({
+                        // The new-group row goes after the last group section.
+                        let new_row_at = sections
+                            .iter()
+                            .rposition(|s| matches!(s.kind, SectionKind::Group(_)))
+                            .map_or(sections.len(), |i| i + 1);
+                        let mut rows: Vec<AnyElement> = sections
+                            .into_iter()
+                            .map(|sec| {
+                                render_section(shell, p, "conn", true, sec, &filter, cx)
+                                    .into_any_element()
+                            })
+                            .collect();
+                        if shell.group_edit.as_ref().is_some_and(|e| e.target.is_none()) {
+                            rows.insert(new_row_at, group_edit_row(shell, p).into_any_element());
+                        }
+                        rows
+                    })
                     .into_any_element()
             }
         }
@@ -412,6 +427,13 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.open_import_connections_dialog(ImportTab::Client, window, cx)
                     })),
+                )
+                .child(
+                    icon_button("new-connection-group", IconName::Folder, "New group")
+                        .xsmall()
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.start_group_edit(None, window, cx)
+                        })),
                 )
                 .child(
                     icon_button("new-connection", IconName::Plus, "New connection")
@@ -1353,7 +1375,7 @@ fn pinned_connections_strip(shell: &Shell, cx: &Context<Shell>) -> Div {
                 .overflow_y_scroll()
                 .pb_1()
                 .children(sections.into_iter().map(|sec| {
-                    render_section(shell, p, "pin", sec, &filter, cx)
+                    render_section(shell, p, "pin", false, sec, &filter, cx)
                 })),
         )
 }
@@ -1377,11 +1399,13 @@ fn render_section(
     shell: &Shell,
     p: &Palette,
     id_scope: &'static str,
+    interactive: bool,
     section: ConnectionSection<'_>,
     filter: &ConnectionFilter,
     cx: &Context<Shell>,
 ) -> Div {
-    let show_tags = shell.ui_prefs.connection_view.show_tags;
+    // The pinned strip never shows tags.
+    let show_tags = interactive && shell.ui_prefs.connection_view.show_tags;
     let in_favorites = matches!(section.kind, SectionKind::Favorites);
     let collapsed = section.show_header && shell.is_connection_group_collapsed(&section.key);
 
@@ -1409,57 +1433,134 @@ fn render_section(
         SectionKind::Ungrouped | SectionKind::Engine(_) | SectionKind::Env(_) => None,
     };
 
+    let group_name = match &section.kind {
+        SectionKind::Group(name) if interactive && section.show_header => Some(name.clone()),
+        _ => None,
+    };
+    let renaming = group_name.is_some()
+        && shell
+            .group_edit
+            .as_ref()
+            .is_some_and(|e| e.target.as_deref() == group_name.as_deref());
+    let header = div()
+        .id(header_id)
+        .flex()
+        .items_center()
+        .gap_1()
+        .mx(px(6.))
+        .mt_1()
+        .px_1p5()
+        .py(px(3.))
+        .rounded(px(5.))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(p.hover)))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.toggle_connection_group(toggle_key.clone(), cx)
+        }))
+        .child(
+            Icon::new(if collapsed {
+                IconName::ChevronRight
+            } else {
+                IconName::ChevronDown
+            })
+            .size(px(11.))
+            .text_color(rgb(p.muted)),
+        )
+        .when_some(header_icon, |d, (icon, color)| {
+            d.child(Icon::new(icon).size(px(11.)).text_color(rgb(color)))
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(p.muted))
+                .child(section.title.clone()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(10.))
+                .text_color(rgb(p.muted))
+                .child(count.to_string()),
+        );
+    let header = match group_name.clone() {
+        Some(name) => {
+            let shell_weak = cx.entity().downgrade();
+            header
+                .context_menu(move |menu, _, _| {
+                    let (rename, add, delete) =
+                        (shell_weak.clone(), shell_weak.clone(), shell_weak.clone());
+                    let (rename_name, add_name, delete_name) =
+                        (name.clone(), name.clone(), name.clone());
+                    menu.item(
+                        PopupMenuItem::new("Rename…")
+                            .icon(IconName::Pencil)
+                            .on_click(move |_, window, cx| {
+                                let name = rename_name.clone();
+                                rename
+                                    .update(cx, |this, cx| {
+                                        this.start_group_edit(Some(name), window, cx)
+                                    })
+                                    .ok();
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("New connection in group")
+                            .icon(IconName::Plus)
+                            .on_click(move |_, window, cx| {
+                                let name = add_name.clone();
+                                add.update(cx, |this, cx| {
+                                    this.open_form_in_group(name, window, cx)
+                                })
+                                .ok();
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Delete group")
+                            .icon(IconName::Trash)
+                            .on_click(move |_, window, cx| {
+                                let name = delete_name.clone();
+                                delete
+                                    .update(cx, |this, cx| {
+                                        this.delete_connection_group(name, window, cx)
+                                    })
+                                    .ok();
+                            }),
+                    )
+                })
+                .into_any_element()
+        }
+        None => header.into_any_element(),
+    };
+
     div()
         .flex()
         .flex_col()
-        .when(section.show_header, |d| {
-            d.child(
-                div()
-                    .id(header_id)
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .mx(px(6.))
-                    .mt_1()
-                    .px_1p5()
-                    .py(px(3.))
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(p.hover)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.toggle_connection_group(toggle_key.clone(), cx)
-                    }))
-                    .child(
-                        Icon::new(if collapsed {
-                            IconName::ChevronRight
-                        } else {
-                            IconName::ChevronDown
-                        })
-                        .size(px(11.))
-                        .text_color(rgb(p.muted)),
-                    )
-                    .when_some(header_icon, |d, (icon, color)| {
-                        d.child(Icon::new(icon).size(px(11.)).text_color(rgb(color)))
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(p.muted))
-                            .child(section.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(10.))
-                            .text_color(rgb(p.muted))
-                            .child(count.to_string()),
-                    ),
-            )
-        })
+        .when(section.show_header && !renaming, |d| d.child(header))
+        .when(renaming, |d| d.child(group_edit_row(shell, p)))
+        .when(
+            interactive && !collapsed && group_name.is_some() && count == 0,
+            |d| {
+                d.child(
+                    div()
+                        .mx(px(6.))
+                        .my(px(2.))
+                        .px_2()
+                        .py(px(4.))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_dashed()
+                        .border_color(rgb(p.border))
+                        .text_size(px(11.))
+                        .text_color(rgb(p.muted))
+                        .child("Drop connections here"),
+                )
+            },
+        )
         .when(!collapsed, |d| {
             let prefix = match (id_scope, in_favorites) {
                 ("pin", true) => "pin-fav",
@@ -1490,6 +1591,29 @@ fn render_section(
                     cx,
                 )
             }))
+        })
+}
+
+/// The inline group-name input (new group or rename) with its error under it.
+fn group_edit_row(shell: &Shell, p: &Palette) -> Div {
+    let Some(edit) = shell.group_edit.as_ref() else {
+        return div();
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .mx(px(6.))
+        .mt_1()
+        .child(Input::new(&edit.input).xsmall())
+        .when_some(edit.error.clone(), |d, err| {
+            d.child(
+                div()
+                    .px_1p5()
+                    .text_size(px(10.))
+                    .text_color(rgb(p.danger))
+                    .child(err),
+            )
         })
 }
 

@@ -803,6 +803,13 @@ impl ConnectionFormView {
         self.saving
     }
 
+    /// Sets the Group field.
+    pub fn set_group(&mut self, group: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.inputs
+            .group
+            .update(cx, |state, cx| state.set_value(group, window, cx));
+    }
+
     /// Shows `status` above the buttons.
     pub fn set_status(&mut self, status: String, cx: &mut Context<Self>) {
         self.status = Some(status);

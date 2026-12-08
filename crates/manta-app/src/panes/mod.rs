@@ -25,7 +25,10 @@ use manta_app::connection_edit::{
     ApplyStep, ConnectionChange, DELETED_NOTE, DeleteImpact, DeleteOutcome, apply_steps,
     classify_change, delete_outcome,
 };
-use manta_app::connection_org::{ConnectionFilter, SectionView};
+use manta_app::connection_org::{
+    ConnectionFilter, GroupError, SectionView, create_group, delete_group, group_section_key,
+    rename_group,
+};
 use manta_app::er::model::{collect_available_schemas, resolve_schema_filter};
 use manta_app::explorer::{LoadError, Loadable, SchemaGroup, group_objects, shows_schema_level};
 use manta_app::fk_nav::FkTarget;
@@ -112,7 +115,9 @@ use crate::views::manta_bundle_dialog::{MantaBundleDialog, MantaBundleEvent};
 use crate::views::profiles_dialog::{ProfilesDialog, ProfilesDialogEvent};
 use crate::views::transfer_dialog::{TransferDialog, TransferEvent};
 use crate::views::server_dashboard::{ServerDashboardEvent, ServerDashboardView};
-use crate::views::confirm_dialog::{self, CloseExportConfirm, DeleteConfirm, TableOpConfirm};
+use crate::views::confirm_dialog::{
+    self, CloseExportConfirm, DeleteConfirm, GroupDeleteConfirm, TableOpConfirm,
+};
 use crate::views::connection_form::{ConnectionFormView, FormEvent, FormServices};
 use crate::views::connection_import_dialog::{
     ConnectionImportEvent, ImportConnectionsDialog, ImportTab,
@@ -189,6 +194,15 @@ pub(crate) enum WeakInspectorHost {
     Result(WeakEntity<ResultGrid>),
     ErDiagram(WeakEntity<ErDiagramView>),
     ServerDashboard(WeakEntity<ServerDashboardView>),
+}
+
+/// The inline input for a new or renamed sidebar group.
+pub(crate) struct GroupEdit {
+    /// The group being renamed; `None` for a new group.
+    pub target: Option<String>,
+    pub input: Entity<InputState>,
+    pub error: Option<String>,
+    _sub: Subscription,
 }
 
 pub struct Shell {
@@ -275,6 +289,12 @@ pub struct Shell {
     row_menu: Option<RowMenuKey>,
     /// The open "delete connection" confirm dialog.
     delete_confirm: Option<DeleteConfirm>,
+    /// The open "delete group" confirm dialog (the group still has connections).
+    group_delete_confirm: Option<GroupDeleteConfirm>,
+    /// The inline new-group / rename-group input in the Connections sidebar.
+    pub(crate) group_edit: Option<GroupEdit>,
+    /// Counts `apply_org_edit` calls so only the latest result settles the lists.
+    org_edit_seq: u64,
     /// The open "close tab while exporting" confirm dialog.
     close_export_confirm: Option<CloseExportConfirm>,
     /// The open table lifecycle confirm dialog (`Rename`, `Truncate`, `Drop`).
@@ -536,6 +556,9 @@ impl Shell {
             rewind_restore_focus: None,
             row_menu: None,
             delete_confirm: None,
+            group_delete_confirm: None,
+            group_edit: None,
+            org_edit_seq: 0,
             close_export_confirm: None,
             table_confirm: None,
             table_op_generation: 0,
@@ -3913,6 +3936,7 @@ impl Shell {
             || self.shortcuts_dialog.is_some()
             || self.import_modal.is_some()
             || self.delete_confirm.is_some()
+            || self.group_delete_confirm.is_some()
             || self.close_export_confirm.is_some()
             || self.table_confirm.is_some()
             || self.has_active_view_modal_open(cx)
@@ -3920,6 +3944,10 @@ impl Shell {
 
     fn reclaim_modal_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(confirm) = &self.delete_confirm {
+            confirm.cancel_focus.focus(window, cx);
+            return;
+        }
+        if let Some(confirm) = &self.group_delete_confirm {
             confirm.cancel_focus.focus(window, cx);
             return;
         }
@@ -4033,7 +4061,9 @@ impl Shell {
     }
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((dialog, _)) = &self.rewind_dialog {
+        if self.group_edit.is_some() {
+            self.cancel_group_edit(window, cx);
+        } else if let Some((dialog, _)) = &self.rewind_dialog {
             if !dialog.read(cx).is_restoring() {
                 self.close_data_rewind_dialog(window, cx);
             }
@@ -4273,8 +4303,6 @@ impl Shell {
     }
 
     /// Applies an org edit (groups/order/membership) optimistically, then persists it.
-    // No caller until Task 5 (drag-and-drop / quick actions).
-    #[allow(dead_code)]
     pub(crate) fn apply_org_edit<F>(&mut self, edit: F, cx: &mut Context<Self>)
     where
         F: Fn(&mut Vec<ConnectionConfig>, &mut Vec<String>) + Clone + Send + 'static,
@@ -4286,6 +4314,8 @@ impl Shell {
             edit(&mut scratch, &mut self.connection_groups);
         }
         cx.notify();
+        self.org_edit_seq += 1;
+        let seq = self.org_edit_seq;
         let store = self.services.store.clone();
         let job = self
             .services
@@ -4294,25 +4324,228 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let outcome = job.await;
             this.update(cx, |shell, cx| {
+                // A newer edit is in flight: its result settles the lists, not this one.
+                let latest = shell.org_edit_seq == seq;
                 match outcome {
                     Ok(Ok((list, groups))) => {
-                        shell.connections = Loadable::Ready(list);
-                        shell.connection_groups = groups;
+                        if latest {
+                            shell.connections = Loadable::Ready(list);
+                            shell.connection_groups = groups;
+                        }
                     }
-                    Ok(Err(err)) => {
-                        shell.reload_connections(cx);
-                        shell.delete_error = Some(format!("Couldn't save: {err}"));
-                    }
-                    Err(err) => {
-                        shell.reload_connections(cx);
-                        shell.delete_error = Some(format!("Couldn't save: {err}"));
-                    }
+                    Ok(Err(err)) => shell.org_edit_failed(latest, err.to_string(), cx),
+                    Err(err) => shell.org_edit_failed(latest, err.to_string(), cx),
                 }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    fn org_edit_failed(&mut self, latest: bool, err: String, cx: &mut Context<Self>) {
+        if latest {
+            self.reload_connections(cx);
+        }
+        self.delete_error = Some(format!("Couldn't save: {err}"));
+    }
+
+    /// Adds group `name` to the sidebar. The error is shown inline by the caller.
+    pub(crate) fn create_connection_group(
+        &mut self,
+        name: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), GroupError> {
+        let name = create_group(&mut self.connection_groups.clone(), &name)?;
+        self.apply_org_edit(
+            move |_, groups| {
+                let _ = create_group(groups, &name);
+            },
+            cx,
+        );
+        Ok(())
+    }
+
+    /// Renames group `old` to `new` (merging into an existing group of that name) and moves
+    /// its collapsed state along.
+    pub(crate) fn rename_connection_group(
+        &mut self,
+        old: String,
+        new: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), GroupError> {
+        let target = rename_group(&mut [], &mut self.connection_groups.clone(), &old, &new)?;
+        let (old_key, new_key) = (group_section_key(&old), group_section_key(&target));
+        let collapsed = &mut self.ui_prefs.collapsed_connection_groups;
+        if old_key != new_key
+            && let Some(pos) = collapsed.iter().position(|k| k == &old_key)
+        {
+            collapsed.remove(pos);
+            if !collapsed.contains(&new_key) {
+                collapsed.push(new_key);
+            }
+            let next = collapsed.clone();
+            save_ui_prefs(cx, |prefs| prefs.collapsed_connection_groups = next);
+        }
+        self.apply_org_edit(
+            move |conns, groups| {
+                let _ = rename_group(conns, groups, &old, &new);
+            },
+            cx,
+        );
+        Ok(())
+    }
+
+    /// Deletes group `name`; asks first when connections would move to Ungrouped.
+    pub(crate) fn delete_connection_group(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_modal_open(cx) {
+            return;
+        }
+        let lower = name.trim().to_lowercase();
+        let count = match &self.connections {
+            Loadable::Ready(list) => list
+                .iter()
+                .filter(|c| {
+                    c.group
+                        .as_deref()
+                        .is_some_and(|g| g.trim().to_lowercase() == lower)
+                })
+                .count(),
+            _ => 0,
+        };
+        if count == 0 {
+            self.apply_org_edit(move |conns, groups| delete_group(conns, groups, &name), cx);
+            return;
+        }
+        self.dismiss_explorer_popovers();
+        let cancel_focus = cx.focus_handle();
+        let restore_focus = window.focused(cx);
+        cancel_focus.focus(window, cx);
+        self.group_delete_confirm = Some(GroupDeleteConfirm {
+            name,
+            count,
+            focus: cx.focus_handle(),
+            cancel_focus,
+            restore_focus,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_group_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(confirm) = self.group_delete_confirm.take() else {
+            return;
+        };
+        confirm
+            .restore_focus
+            .unwrap_or_else(|| self.focus.clone())
+            .focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_group_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(confirm) = self.group_delete_confirm.take() else {
+            return;
+        };
+        self.focus.focus(window, cx);
+        let name = confirm.name;
+        self.apply_org_edit(move |conns, groups| delete_group(conns, groups, &name), cx);
+    }
+
+    /// Opens the inline group-name input: a new group (`target` None) or a rename.
+    pub(crate) fn start_group_edit(
+        &mut self,
+        target: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_modal_open(cx) {
+            return;
+        }
+        self.dismiss_explorer_popovers();
+        let initial = target.clone().unwrap_or_default();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Group name")
+                .default_value(initial)
+        });
+        let _sub = cx.subscribe_in(
+            &input,
+            window,
+            |shell, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => shell.commit_group_edit(window, cx),
+                InputEvent::Blur => shell.cancel_group_edit(window, cx),
+                InputEvent::Change => {
+                    if let Some(edit) = shell.group_edit.as_mut() {
+                        edit.error = None;
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            },
+        );
+        input.focus_handle(cx).focus(window, cx);
+        self.group_edit = Some(GroupEdit {
+            target,
+            input,
+            error: None,
+            _sub,
+        });
+        cx.notify();
+    }
+
+    fn commit_group_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = &self.group_edit else {
+            return;
+        };
+        let (target, name) = (edit.target.clone(), edit.input.read(cx).value().to_string());
+        let result = match target {
+            None => self.create_connection_group(name, cx),
+            Some(old) => self.rename_connection_group(old, name, cx),
+        };
+        match result {
+            Ok(()) => {
+                self.group_edit = None;
+                self.focus.focus(window, cx);
+            }
+            Err(err) => {
+                if let Some(edit) = self.group_edit.as_mut() {
+                    edit.error = Some(
+                        match err {
+                            GroupError::Empty => "Name can't be empty",
+                            GroupError::Duplicate => "A group with that name exists",
+                            GroupError::NotFound => "That group no longer exists",
+                        }
+                        .into(),
+                    );
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_group_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.group_edit.take().is_some() {
+            self.focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Opens the new-connection form with its Group set to `group`.
+    pub(crate) fn open_form_in_group(
+        &mut self,
+        group: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_form(window, cx);
+        if let Some((form, _)) = &self.form {
+            form.update(cx, |form, cx| form.set_group(&group, window, cx));
+        }
     }
 
     pub(crate) fn toggle_tag_filter(&mut self, tag: String, cx: &mut Context<Self>) {
@@ -4606,6 +4839,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if self.delete_confirm.is_some()
+            || self.group_delete_confirm.is_some()
             || self.close_export_confirm.is_some()
             || self.table_confirm.is_some()
             || self.import_modal.is_some()
@@ -7867,6 +8101,9 @@ impl Render for Shell {
             .when_some(self.form.as_ref(), |d, (form, _)| d.child(form.clone()))
             .when_some(self.delete_confirm.as_ref(), |d, confirm| {
                 d.child(confirm_dialog::render(confirm, window, cx))
+            })
+            .when_some(self.group_delete_confirm.as_ref(), |d, confirm| {
+                d.child(confirm_dialog::render_group_delete(confirm, window, cx))
             })
             .when_some(self.close_export_confirm.as_ref(), |d, confirm| {
                 d.child(confirm_dialog::render_close_export(confirm, window, cx))

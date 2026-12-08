@@ -89,6 +89,77 @@ pub fn render(
     .focus_trap("delete-connection-dialog-trap", &state.focus)
 }
 
+/// The open "delete group" dialog; owned by the shell.
+pub struct GroupDeleteConfirm {
+    pub name: String,
+    /// Connections that move to Ungrouped.
+    pub count: usize,
+    /// The dialog panel; it traps Tab.
+    pub focus: FocusHandle,
+    /// Focus of the Cancel button, focused when the dialog opens.
+    pub cancel_focus: FocusHandle,
+    /// Where keyboard focus goes back to when the dialog closes.
+    pub restore_focus: Option<FocusHandle>,
+}
+
+/// The dialog over the whole window; the backdrop takes every press.
+pub fn render_group_delete(
+    state: &GroupDeleteConfirm,
+    window: &Window,
+    cx: &mut Context<Shell>,
+) -> impl IntoElement {
+    let (size, policy, allow_esc) = modal_spec(ModalKind::Confirm, false, false);
+    let shell = cx.entity().downgrade();
+    let body = div().px_4().py_3().text_sm().child(format!(
+        "{} {} Ungrouped.",
+        state.count,
+        if state.count == 1 {
+            "connection will move to"
+        } else {
+            "connections will move to"
+        }
+    ));
+    let footer_right = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            ghost_button("delete-group-cancel", "Cancel", None)
+                .track_focus(&state.cancel_focus)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.cancel_group_delete(window, cx)
+                })),
+        )
+        .child(
+            danger_button("delete-group-confirm", "Delete group", None).on_click(cx.listener(
+                |this, _: &ClickEvent, window, cx| this.confirm_group_delete(window, cx),
+            )),
+        );
+
+    modal_shell(
+        "delete-group-dialog",
+        size,
+        window.viewport_size(),
+        policy,
+        allow_esc,
+        move |window, cx| {
+            if allow_esc {
+                shell
+                    .update(cx, |this, cx| this.cancel_group_delete(window, cx))
+                    .ok();
+            }
+        },
+        format!("Delete group \"{}\"?", state.name),
+        None,
+        body,
+        None,
+        footer_right,
+        cx,
+    )
+    .track_focus(&state.focus)
+    .focus_trap("delete-group-dialog-trap", &state.focus)
+}
+
 /// The open "close tab while exporting" dialog; owned by the shell.
 pub struct CloseExportConfirm {
     pub key: WorktreeKey,
