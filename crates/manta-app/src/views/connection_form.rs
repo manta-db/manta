@@ -829,7 +829,7 @@ impl ConnectionFormView {
         }
         let current = self.inputs.group.read(cx).value().trim().to_string();
         let mut names = self.groups.clone();
-        if !current.is_empty() && !names.iter().any(|g| g.eq_ignore_ascii_case(&current)) {
+        if !current.is_empty() && !names.iter().any(|g| g.to_lowercase() == current.to_lowercase()) {
             names.push(current.clone());
         }
         let label = if current.is_empty() {
@@ -862,7 +862,7 @@ impl ConnectionFormView {
                             for name in &names {
                                 m = m.item(
                                     PopupMenuItem::new(name.clone())
-                                        .checked(name.eq_ignore_ascii_case(&current))
+                                        .checked(name.to_lowercase() == current.to_lowercase())
                                         .on_click(pick(this.clone(), Some(name.clone()))),
                                 );
                             }

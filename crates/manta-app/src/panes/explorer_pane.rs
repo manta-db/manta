@@ -15,7 +15,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Selectable, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, Selectable, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_org::{
@@ -297,7 +297,11 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
             cx,
         )
         .into_any_element(),
-        Loadable::Ready(list) if list.is_empty() => {
+        Loadable::Ready(list)
+            if list.is_empty()
+                && shell.connection_groups.is_empty()
+                && shell.group_edit.is_none() =>
+        {
             empty_view(IconName::Database, "No connections yet", cx)
                 .child(
                     div()
@@ -419,6 +423,7 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     let view_prefs = shell.ui_prefs.connection_view;
     let view_this = cx.entity().downgrade();
     let active_tag = shell.conn_filter_tag.clone();
+    let can_new_group = view_prefs.group_by == GroupBy::Group && !filter.is_active();
 
     pane_shell(p)
         .child(
@@ -446,6 +451,7 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                 .child(
                     icon_button("new-connection-group", IconName::Folder, "New group")
                         .xsmall()
+                        .disabled(!can_new_group)
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.start_group_edit(None, window, cx)
                         })),
@@ -494,6 +500,7 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                             .child(
                                 icon_button("conn-view-options", IconName::Settings, "View options")
                                     .xsmall()
+                                    .selected(view_prefs.favorites_only)
                                     .dropdown_menu(move |menu, window, cx| {
                                         connection_view_menu(menu, &view_this, view_prefs, window, cx)
                                     }),
@@ -2062,7 +2069,7 @@ fn connection_menu(
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     let id = conn.id.clone();
     let is_fav = conn.favorite;
-    let current_group = conn.group.clone();
+    let current_group = conn.group.as_deref().and_then(manta_core::connection::normalize_group);
     let can_copy = copy_text(conn).is_some();
     move |menu, window, cx| {
         let (connect, copy, duplicate, fav, edit, delete) = (

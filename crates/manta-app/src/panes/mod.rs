@@ -963,10 +963,14 @@ impl Shell {
             .services
             .runtime
             .spawn_blocking(move || {
-                store
-                    .list()
-                    .and_then(|list| store.list_groups().map(|groups| (list, groups)))
-                    .map_err(LoadError::from)
+                store.list().map_err(LoadError::from).map(|list| {
+                    // A bad groups file must not hide the connections themselves.
+                    let groups = store.list_groups().unwrap_or_else(|e| {
+                        log::warn!("could not read connection groups: {e}");
+                        manta_drivers::store::reconcile_groups(Vec::new(), &list)
+                    });
+                    (list, groups)
+                })
             });
         Self::on_done(cx, job, |shell, result, cx| {
             shell.connections = result
@@ -4302,6 +4306,7 @@ impl Shell {
     where
         F: Fn(&mut Vec<ConnectionConfig>, &mut Vec<String>) + Clone + Send + 'static,
     {
+        self.delete_error = None;
         if let Loadable::Ready(list) = &mut self.connections {
             edit(list, &mut self.connection_groups);
         } else {
@@ -4735,6 +4740,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.delete_error = None;
         let Loadable::Ready(list) = &self.connections else {
             return;
         };

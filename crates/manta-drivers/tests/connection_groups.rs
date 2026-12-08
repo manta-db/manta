@@ -155,3 +155,15 @@ fn duplicate_without_secrets_writes_no_secret() {
     let saved = store.duplicate(&a.id, dup).unwrap();
     assert_eq!(saved.secret_ref, None);
 }
+
+#[test]
+fn corrupt_groups_file_keeps_connections_listable_and_blocks_rewrite() {
+    let (_d, path, store) = setup();
+    store.save(pg("c"), ResolvedSecrets::default()).unwrap();
+    let groups_path = path.with_file_name("connection_groups.json");
+    std::fs::write(&groups_path, "not json").unwrap();
+    assert_eq!(store.list().unwrap().len(), 1);
+    assert!(store.list_groups().is_err());
+    assert!(store.rewrite(|_, _| {}).is_err());
+    assert_eq!(std::fs::read_to_string(&groups_path).unwrap(), "not json");
+}
