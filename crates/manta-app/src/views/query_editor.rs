@@ -2654,6 +2654,7 @@ impl ResultGridHost for QueryView {
                 pop_target,
                 state,
                 mono,
+                cx,
                 move |_, _, cx| {
                     w_open
                         .update(cx, |this, cx| {

@@ -15,9 +15,10 @@ use manta_app::chart::{
     is_numeric_column, render_chart_png, scatter_x_ticks, truncate_label, y_ticks,
 };
 use manta_app::export::dialog::thousands;
-use manta_app::ui::chrome::{empty_state, segmented_switch, sub_strip_frame};
+use manta_app::ui::chrome::{TypeStyleExt, empty_state, segmented_switch, sub_strip_frame};
 use manta_app::ui::components::{composite, ghost_button};
 use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette, save_ui_prefs};
+use manta_app::ui::tokens::TypeRole;
 use manta_core::driver::QueryResult;
 
 /// Emitted after a chart PNG export finishes (`(is_error, message)`).
@@ -238,7 +239,7 @@ impl Render for ChartPanel {
         };
 
         let bar = sub_strip_frame(&p)
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .child(kind_switch)
             .child(x_picker)
             .child(y_picker)
@@ -278,7 +279,7 @@ impl Render for ChartPanel {
                     .justify_between()
                     .items_end()
                     .font_family(mono.clone())
-                    .text_size(px(10.5))
+                    .type_role(TypeRole::Micro)
                     .text_color(rgb(p.muted))
                     .children(ticks.into_iter().rev().map(|t| div().child(format_compact_num(t))));
 
@@ -445,7 +446,7 @@ impl Render for ChartPanel {
                             .flex()
                             .justify_between()
                             .font_family(mono)
-                            .text_size(px(10.5))
+                            .type_role(TypeRole::Micro)
                             .text_color(rgb(p.muted))
                             .children(x_labels.into_iter().map(|lbl| div().child(lbl))),
                     )

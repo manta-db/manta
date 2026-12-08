@@ -15,9 +15,12 @@ use manta_app::data_file::{DataFileDoc, MAX_DATA_FILE_ROWS};
 use manta_app::export::dialog::thousands;
 use manta_app::export::options::Delimiter;
 use manta_app::import::DataFormat;
-use manta_app::ui::chrome::{empty_state, status_footer_frame, sub_strip_frame, view_toolbar_frame};
+use manta_app::ui::chrome::{
+    TypeStyleExt, empty_state, status_footer_frame, sub_strip_frame, ui_rem, view_toolbar_frame,
+};
 use manta_app::ui::components::{danger_button, ghost_button, icon_button, pill, primary_button};
 use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette, save_ui_prefs, with_alpha};
+use manta_app::ui::tokens::TypeRole;
 use manta_core::connection::EngineKind;
 use manta_core::driver::QueryResult;
 
@@ -415,8 +418,7 @@ impl Render for DataFileView {
                     .child(
                         div()
                             .font_family(mono.clone())
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .type_role(TypeRole::SectionTitle)
                             .child(title),
                     )
                     .child(pill(
@@ -552,7 +554,7 @@ impl Render for DataFileView {
         let discard_banner = self.confirm_discard.then(|| {
             sub_strip_frame(&p)
                 .bg(with_alpha(p.warning, 0.12))
-                .text_xs()
+                .type_role(TypeRole::Body)
                 .child(
                     div()
                         .flex_1()
@@ -593,7 +595,7 @@ impl Render for DataFileView {
         let sql_strip = self.show_sql.then(|| {
             sub_strip_frame(&p)
                 .w_full()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .gap_1p5()
                 .child(pill(
                     "DuckDB",
@@ -675,7 +677,7 @@ impl Render for DataFileView {
                 });
 
             sub_strip_frame(&p)
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .child(col_picker)
                 .child(div().w(px(170.)).child(Input::new(&self.find_input).xsmall()))
                 .child(div().w(px(170.)).child(Input::new(&self.replace_input).xsmall()))
@@ -761,21 +763,31 @@ impl Render for DataFileView {
                     .flex()
                     .justify_between()
                     .py(px(2.))
-                    .child(div().text_color(rgb(p.muted)).child(k))
-                    .child(div().font_family(mono.clone()).child(v))
+                    .child(
+                        div()
+                            .type_role(TypeRole::Secondary)
+                            .text_color(rgb(p.muted))
+                            .child(k),
+                    )
+                    .child(
+                        div()
+                            .type_role(TypeRole::Body)
+                            .font_family(mono.clone())
+                            .child(v),
+                    )
             };
 
             div()
                 .id("df-stats-drawer")
                 .flex_none()
-                .w(px(260.))
+                .w(ui_rem(260.))
                 .h_full()
                 .overflow_y_scroll()
                 .bg(rgb(p.sidebar2))
                 .border_l_1()
                 .border_color(rgb(p.border))
                 .p_3()
-                .text_xs()
+                .type_role(TypeRole::Body)
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -786,7 +798,7 @@ impl Render for DataFileView {
                         .justify_between()
                         .child(
                             div()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .type_role(TypeRole::GroupLabel)
                                 .text_color(rgb(p.muted))
                                 .child("COLUMN STATS"),
                         )
@@ -794,7 +806,7 @@ impl Render for DataFileView {
                 )
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child(format!(
                             "Stats cover full loaded file ({} rows)",
@@ -813,7 +825,7 @@ impl Render for DataFileView {
                             d.child(
                                 div()
                                     .pt_2()
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .type_role(TypeRole::GroupLabel)
                                     .text_color(rgb(p.muted))
                                     .child("TOP VALUES"),
                             )
@@ -826,17 +838,23 @@ impl Render for DataFileView {
                                         div()
                                             .min_w_0()
                                             .truncate()
+                                            .type_role(TypeRole::Body)
                                             .font_family(mono.clone())
                                             .child(val),
                                     )
-                                    .child(div().text_color(rgb(p.muted)).child(format!("{cnt}")))
+                                    .child(
+                                        div()
+                                            .type_role(TypeRole::Secondary)
+                                            .text_color(rgb(p.muted))
+                                            .child(format!("{cnt}")),
+                                    )
                             }))
                         })
                 })
         });
 
         let footer = status_footer_frame(&p)
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .text_color(rgb(p.muted))
             .child(format!(
                 "{} / {} rows · {} cols{}",

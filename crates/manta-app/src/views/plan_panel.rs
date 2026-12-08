@@ -21,11 +21,11 @@ use manta_app::explain::layout::{
     step_zoom, wheel_zoom_steps,
 };
 use manta_app::explain::{Plan, Severity};
-use manta_app::ui::chrome::{empty_state, segmented_switch, sub_strip_frame};
+use manta_app::ui::chrome::{TypeStyleExt, empty_state, segmented_switch, sub_strip_frame, ui_rem};
 use manta_app::ui::components::{composite, icon_button};
 use manta_app::ui::shortcuts::CloseOverlay;
-use manta_app::ui::theme_runtime::{mono_font, palette};
-use manta_app::ui::tokens::Palette;
+use manta_app::ui::theme_runtime::{mono_font, mono_font_size, palette};
+use manta_app::ui::tokens::{Palette, TypeRole};
 
 use crate::views::data_grid::{self, WheelGlide, column_widths};
 
@@ -272,7 +272,7 @@ impl PlanPanel {
             .bg(rgb(p.tabbar))
             .border_1()
             .border_color(rgb(p.border))
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .child(
                 icon_button("plan-zoom-out", IconName::ZoomOut, "Zoom out")
                     .xsmall()
@@ -356,7 +356,7 @@ impl PlanPanel {
         };
         sub_strip_frame(&p)
             .overflow_hidden()
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .child(self.render_tabs(cx))
             .child(
                 Button::new("plan-pin-current")
@@ -654,13 +654,13 @@ impl PlanPanel {
         let node = rows.get(index)?.node;
         let p = palette(cx);
         let mono = mono_font(cx);
+        let mono_px = mono_font_size(cx);
         let color = severity_color(&p, node.severity);
         let heading = |text: &'static str| {
             div()
                 .pt_3()
                 .pb_1()
-                .text_size(px(10.))
-                .font_weight(FontWeight::SEMIBOLD)
+                .type_role(TypeRole::GroupLabel)
                 .text_color(rgb(p.muted))
                 .child(text)
         };
@@ -681,7 +681,7 @@ impl PlanPanel {
                 .rounded(px(5.))
                 .bg(rgb(p.bg))
                 .font_family(mono.clone())
-                .text_size(px(11.))
+                .text_size(px(mono_px))
                 .child(text.clone())
         };
         let mut time = Vec::new();
@@ -727,7 +727,7 @@ impl PlanPanel {
             div()
                 .id("plan-detail")
                 .flex_none()
-                .w(px(DETAIL_W))
+                .w(ui_rem(DETAIL_W))
                 .h_full()
                 .overflow_y_scroll()
                 .px_3()
@@ -735,7 +735,7 @@ impl PlanPanel {
                 .bg(rgb(p.sidebar2))
                 .border_l_1()
                 .border_color(rgb(p.border))
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .child(
                     div()
                         .flex()
@@ -746,8 +746,7 @@ impl PlanPanel {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .type_role(TypeRole::SectionTitle)
                                 .child(node.op.clone()),
                         )
                         .child(
@@ -798,7 +797,7 @@ impl PlanPanel {
             .size_full()
             .overflow_scroll()
             .py_1()
-            .text_size(px(12.))
+            .type_role(TypeRole::Body)
             .children(rows.into_iter().enumerate().map(|(i, row)| {
                 let node = row.node;
                 let lines = card_lines(node);
@@ -853,7 +852,7 @@ impl PlanPanel {
                                         .flex_none()
                                         .px_1()
                                         .rounded(px(4.))
-                                        .text_xs()
+                                        .type_role(TypeRole::Micro)
                                         .text_color(rgb(p.danger))
                                         .bg(rgb(composite(p.danger, 0.18, p.panel)))
                                         .child(badge),
@@ -863,7 +862,7 @@ impl PlanPanel {
                             .child(
                                 div()
                                     .flex_none()
-                                    .text_xs()
+                                    .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.muted))
                                     .child(summary),
                             ),
@@ -873,7 +872,7 @@ impl PlanPanel {
                             .pl(px(20.))
                             .truncate()
                             .font_family(mono.clone())
-                            .text_size(px(11.))
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child(line.clone())
                     }))
@@ -930,7 +929,7 @@ impl PlanPanel {
             .px_3()
             .py_2()
             .font_family(mono_font(cx))
-            .text_size(px(12.))
+            .text_size(px(mono_font_size(cx)))
             .children(
                 self.plan
                     .raw
@@ -972,7 +971,7 @@ impl PlanPanel {
             .bg(rgb(p.sidebar2))
             .border_b_1()
             .border_color(rgb(p.border))
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .child(
                 div()
                     .flex()
@@ -1101,7 +1100,7 @@ impl PlanPanel {
                                             .flex_none()
                                             .px_1()
                                             .rounded(px(4.))
-                                            .text_size(px(10.))
+                                            .type_role(TypeRole::Micro)
                                             .font_family(mono.clone())
                                             .text_color(rgb(color))
                                             .bg(rgb(composite(color, 0.16, p.panel)))
@@ -1112,7 +1111,7 @@ impl PlanPanel {
                                 .child(
                                     div()
                                         .flex_none()
-                                        .text_xs()
+                                        .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.muted))
                                         .child(summary),
                                 ),
@@ -1122,7 +1121,7 @@ impl PlanPanel {
                                 .pl(px(18.))
                                 .truncate()
                                 .font_family(mono.clone())
-                                .text_size(px(11.))
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child(line.clone())
                         }))
@@ -1141,7 +1140,7 @@ impl PlanPanel {
             .bg(rgb(p.tabbar))
             .border_b_1()
             .border_color(rgb(p.border))
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1190,7 +1189,7 @@ impl PlanPanel {
             .bg(rgb(p.tabbar))
             .border_b_1()
             .border_color(rgb(p.border))
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1215,7 +1214,7 @@ impl PlanPanel {
                     .overflow_scroll()
                     .track_scroll(&self.compare_left_scroll)
                     .py_1()
-                    .text_size(px(12.))
+                    .type_role(TypeRole::Body)
                     .children(render_rows("plan-cmp-base", &cmp.baseline_rows)),
             );
 
@@ -1234,7 +1233,7 @@ impl PlanPanel {
                     .overflow_scroll()
                     .track_scroll(&self.compare_right_scroll)
                     .py_1()
-                    .text_size(px(12.))
+                    .type_role(TypeRole::Body)
                     .children(render_rows("plan-cmp-cur", &cmp.current_rows)),
             );
 

@@ -44,16 +44,16 @@ use manta_app::compare::{
 use manta_app::form::engine_label;
 use manta_app::grid::{cell_preview, check_filter, column_width, object_ref};
 use manta_app::ui::chrome::{
-    ModalKind, access_mode_label, env_label, modal_shell, modal_spec, segmented_switch,
-    status_footer_frame, sub_strip_frame, view_toolbar_frame,
+    ModalKind, TypeStyleExt, access_mode_label, env_label, modal_shell, modal_spec,
+    segmented_switch, status_footer_frame, sub_strip_frame, ui_rem, view_toolbar_frame,
 };
 use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, access_pill_colors, composite, danger_button, empty_view, ghost_button,
     icon_button, primary_button, section_label,
 };
 use manta_app::ui::shortcuts::{COMPARE_SYNC, CloseOverlay};
-use manta_app::ui::theme_runtime::{mono_font, palette};
-use manta_app::ui::tokens::{Palette, STATUS_FOOTER_HEIGHT, env_color};
+use manta_app::ui::theme_runtime::{mono_font, mono_font_size, palette};
+use manta_app::ui::tokens::{Palette, STATUS_FOOTER_HEIGHT, TypeRole, env_color};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
 use manta_core::driver::{
     DriverAdapter, DriverProvider as _, ObjectSchema, QueryResult, RoutineKind, ScriptRunResult,
@@ -65,7 +65,6 @@ use tokio::task::AbortHandle;
 
 use crate::views::HoistedModalChanged;
 use crate::views::compare_sync::helpers::*;
-use crate::views::data_grid::MONO_SIZE;
 use crate::views::schema_inspector::highlighted_sql;
 
 const ROWS_SUB_BAR_H: f32 = 32.0;
@@ -1431,7 +1430,7 @@ impl CompareSyncView {
             .min_w_0()
             .overflow_hidden()
             .gap_1p5()
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .child(mode_seg)
             .child(preset_btn)
             .child(
@@ -1643,8 +1642,7 @@ impl CompareSyncView {
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .type_role(TypeRole::GroupLabel)
                     .text_color(rgb(p.muted))
                     .child(role_label),
             )
@@ -1774,7 +1772,7 @@ impl CompareSyncView {
                 .border_1()
                 .border_color(rgb(border))
                 .bg(rgb(bg))
-                .text_size(px(11.))
+                .type_role(TypeRole::Micro)
                 .text_color(rgb(fg))
                 .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
                 .cursor_pointer()
@@ -1926,7 +1924,7 @@ impl CompareSyncView {
                         .child(
                             div()
                                 .min_w_0()
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.text))
                                 .child(err.clone()),
                         ),
@@ -2047,11 +2045,14 @@ impl CompareSyncView {
                         .text_color(rgb(fg)),
                 )
                 .child(
-                    div().text_xs().text_color(rgb(p.text)).child(format!(
-                        "Cross-engine schema comparison ({} → {}) is read-only — automated DDL generation and Apply Sync are disabled.",
-                        engine_label(diff.source_engine),
-                        engine_label(diff.target_engine),
-                    )),
+                    div()
+                        .type_role(TypeRole::Secondary)
+                        .text_color(rgb(p.text))
+                        .child(format!(
+                            "Cross-engine schema comparison ({} → {}) is read-only — automated DDL generation and Apply Sync are disabled.",
+                            engine_label(diff.source_engine),
+                            engine_label(diff.target_engine),
+                        )),
                 )
         });
 
@@ -2062,7 +2063,7 @@ impl CompareSyncView {
                 .items_center()
                 .justify_center()
                 .p_4()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .child("No objects match active filters")
                 .into_any_element()
@@ -2095,8 +2096,7 @@ impl CompareSyncView {
                                         .border_color(rgb(p_copy.border))
                                         .child(
                                             div()
-                                                .text_size(px(10.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .type_role(TypeRole::GroupLabel)
                                                 .text_color(rgb(p_copy.muted))
                                                 .child(format!("{label} ({count})")),
                                         )
@@ -2178,7 +2178,7 @@ impl CompareSyncView {
                                                     .flex_1()
                                                     .min_w_0()
                                                     .truncate()
-                                                    .text_xs()
+                                                    .type_role(TypeRole::Body)
                                                     .text_color(rgb(p_copy.text))
                                                     .when(is_selected, |d| {
                                                         d.font_weight(FontWeight::SEMIBOLD)
@@ -2213,7 +2213,7 @@ impl CompareSyncView {
                                                             0.15,
                                                             p_copy.panel,
                                                         )))
-                                                        .text_size(px(10.))
+                                                        .type_role(TypeRole::Micro)
                                                         .text_color(rgb(p_copy.text))
                                                         .child(table.items.len().to_string()),
                                                 )
@@ -2305,7 +2305,7 @@ impl CompareSyncView {
                                                     .flex_1()
                                                     .min_w_0()
                                                     .truncate()
-                                                    .text_xs()
+                                                    .type_role(TypeRole::Body)
                                                     .text_color(rgb(p_copy.text))
                                                     .when(is_selected, |d| {
                                                         d.font_weight(FontWeight::SEMIBOLD)
@@ -2354,7 +2354,7 @@ impl CompareSyncView {
                 .py(px(1.5))
                 .rounded(px(4.))
                 .cursor_pointer()
-                .text_size(px(10.5))
+                .type_role(TypeRole::Micro)
                 .when(active, |d| {
                     d.bg(rgb(p.accent))
                         .text_color(rgb(p.on_accent))
@@ -2426,7 +2426,7 @@ impl CompareSyncView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .child("Select an object to inspect schema differences")
                 .into_any_element()
@@ -2462,6 +2462,7 @@ impl CompareSyncView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mono = mono_font(cx);
+        let mono_px = mono_font_size(cx);
         let (badge_fg, badge_bg) = diff_status_badge_colors(obj.status, p);
         let status_text = match obj.status {
             DiffStatus::OnlySource => "Only Source",
@@ -2553,8 +2554,7 @@ impl CompareSyncView {
                         .border_b_1()
                         .border_color(rgb(p.border))
                         .bg(rgb(p.sidebar))
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .type_role(TypeRole::GroupLabel)
                         .text_color(rgb(p.muted))
                         .child(title),
                 )
@@ -2567,7 +2567,7 @@ impl CompareSyncView {
                         .overflow_x_scroll()
                         .p_2()
                         .font_family(mono.clone())
-                        .text_size(px(MONO_SIZE))
+                        .text_size(px(mono_px))
                         .children(lines.into_iter().map(|line| {
                             let (bg, fg, prefix) = match line.kind {
                                 DiffLineKind::Added => (
@@ -2620,7 +2620,12 @@ impl CompareSyncView {
                 .border_1()
                 .border_color(rgb(border))
                 .child(Icon::new(IconName::Lock).size(px(12.)).text_color(rgb(fg)))
-                .child(div().text_xs().text_color(rgb(p.text)).child(reason.clone()))
+                .child(
+                    div()
+                        .type_role(TypeRole::Secondary)
+                        .text_color(rgb(p.text))
+                        .child(reason.clone()),
+                )
         });
 
         div()
@@ -2653,8 +2658,7 @@ impl CompareSyncView {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .type_role(TypeRole::SectionTitle)
                                     .text_color(rgb(p.text))
                                     .child(obj.name.clone()),
                             )
@@ -2663,7 +2667,7 @@ impl CompareSyncView {
                     .child(
                         div()
                             .flex_none()
-                            .text_size(px(11.))
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child(format!("Sync: {sync_action}")),
                     ),
@@ -2732,8 +2736,7 @@ impl CompareSyncView {
                     .child(
                         div()
                             .font_family(mono.clone())
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .type_role(TypeRole::SectionTitle)
                             .text_color(rgb(p.text))
                             .truncate()
                             .child(table.table_name.clone()),
@@ -2758,7 +2761,12 @@ impl CompareSyncView {
                 .items_center()
                 .gap_1p5()
                 .child(Icon::new(IconName::Lock).size(px(12.)).text_color(rgb(fg)))
-                .child(div().text_xs().text_color(rgb(p.text)).child(reason.clone()))
+                .child(
+                    div()
+                        .type_role(TypeRole::Secondary)
+                        .text_color(rgb(p.text))
+                        .child(reason.clone()),
+                )
         });
 
         let body: AnyElement = if table.status == DiffStatus::Different {
@@ -2849,7 +2857,7 @@ impl CompareSyncView {
                 .flex()
                 .items_center()
                 .gap_2()
-                .text_xs()
+                .type_role(TypeRole::Body)
                 .child(
                     div().w(px(22.)).flex_none().child(
                         Checkbox::new(("cmp-item-cb", table_idx * 4096 + item_idx))
@@ -2884,7 +2892,7 @@ impl CompareSyncView {
                         .min_w_0()
                         .truncate()
                         .font_family(mono.clone())
-                        .text_size(px(11.))
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(if item.source_desc.is_empty() {
                             p.muted
                         } else {
@@ -2902,7 +2910,7 @@ impl CompareSyncView {
                         .min_w_0()
                         .truncate()
                         .font_family(mono.clone())
-                        .text_size(px(11.))
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(if item.target_desc.is_empty() {
                             p.muted
                         } else {
@@ -2926,7 +2934,7 @@ impl CompareSyncView {
                             .py(px(1.))
                             .rounded(px(4.))
                             .bg(rgb(wbg))
-                            .text_size(px(10.))
+                            .type_role(TypeRole::Micro)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(wfg))
                             .tooltip(move |window, cx| Tooltip::new(reason.clone()).build(window, cx))
@@ -2971,9 +2979,8 @@ impl CompareSyncView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(p.muted))
+                            .type_role(TypeRole::ColHeader)
+                            .text_color(rgb(p.text))
                             .child(div().w(px(22.)).flex_none())
                             .child(div().w(px(28.)).flex_none().child("St"))
                             .child(div().w(px(150.)).flex_none().child("Name"))
@@ -3002,7 +3009,7 @@ impl CompareSyncView {
         let Some(obj) = obj else {
             return div()
                 .p_3()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .child(note)
                 .into_any_element();
@@ -3017,7 +3024,12 @@ impl CompareSyncView {
             .flex()
             .flex_col()
             .gap_3()
-            .child(div().text_xs().text_color(rgb(p.muted)).child(note))
+            .child(
+                div()
+                    .type_role(TypeRole::Secondary)
+                    .text_color(rgb(p.muted))
+                    .child(note),
+            )
             .child(section_label("Columns", Some(obj.columns.len()), cx))
             .child(
                 div()
@@ -3036,7 +3048,7 @@ impl CompareSyncView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .font_family(mono.clone())
                             .child(
                                 div()
@@ -3089,7 +3101,7 @@ impl CompareSyncView {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .text_xs()
+                                    .type_role(TypeRole::Secondary)
                                     .font_family(mono.clone())
                                     .child(
                                         div()
@@ -3137,7 +3149,7 @@ impl CompareSyncView {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .font_family(mono.clone())
                                 .child(
                                     div()
@@ -3309,7 +3321,7 @@ impl CompareSyncView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .child(empty_msg)
                 .into_any_element()
@@ -3477,7 +3489,7 @@ impl CompareSyncView {
                                         .child(
                                             div()
                                                 .font_family(mono.clone())
-                                                .text_xs()
+                                                .type_role(TypeRole::Body)
                                                 .text_color(rgb(p_copy.text))
                                                 .truncate()
                                                 .child(col.name),
@@ -3495,7 +3507,7 @@ impl CompareSyncView {
                                         .child(
                                             div()
                                                 .font_family(mono.clone())
-                                                .text_size(px(10.))
+                                                .type_role(TypeRole::Micro)
                                                 .text_color(rgb(p_copy.muted))
                                                 .child(col.data_type),
                                         ),
@@ -3562,7 +3574,7 @@ impl CompareSyncView {
                             .prefix(
                                 div()
                                     .font_family(mono)
-                                    .text_size(px(10.5))
+                                    .type_role(TypeRole::GroupLabel)
                                     .text_color(rgb(p.muted))
                                     .child("WHERE"),
                             )
@@ -3591,7 +3603,7 @@ impl CompareSyncView {
                 d.child(
                     div()
                         .flex_none()
-                        .text_size(px(11.))
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child(stats),
                 )
@@ -3606,6 +3618,7 @@ impl CompareSyncView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mono = mono_font(cx);
+        let mono_px = mono_font_size(cx);
         let widths = if self.row_col_widths.len() == self.row_display_order.len() + 2 {
             self.row_col_widths.clone()
         } else {
@@ -3634,8 +3647,8 @@ impl CompareSyncView {
                     .justify_center()
                     .border_r_1()
                     .border_color(rgb(p.grid_line))
-                    .text_size(px(10.5))
-                    .text_color(rgb(p.muted))
+                    .type_role(TypeRole::ColHeader)
+                    .text_color(rgb(p.text))
                     .child("Sync"),
             )
             .child(
@@ -3648,8 +3661,8 @@ impl CompareSyncView {
                     .justify_center()
                     .border_r_1()
                     .border_color(rgb(p.grid_line))
-                    .text_size(px(10.5))
-                    .text_color(rgb(p.muted))
+                    .type_role(TypeRole::ColHeader)
+                    .text_color(rgb(p.text))
                     .child("St"),
             )
             .children(display_order.iter().enumerate().map(|(pos, &col_idx)| {
@@ -3679,7 +3692,7 @@ impl CompareSyncView {
                         div()
                             .min_w_0()
                             .truncate()
-                            .font_weight(FontWeight::MEDIUM)
+                            .type_role(TypeRole::ColHeader)
                             .text_color(rgb(p.text))
                             .child(col.target_info.name.clone()),
                     )
@@ -3688,7 +3701,7 @@ impl CompareSyncView {
                             .min_w_0()
                             .flex_1()
                             .truncate()
-                            .text_size(px(10.))
+                            .type_role(TypeRole::Micro)
                             .text_color(rgb(p.muted))
                             .child(col.target_info.data_type.to_lowercase()),
                     )
@@ -3850,7 +3863,7 @@ impl CompareSyncView {
             .flex()
             .flex_col()
             .font_family(mono)
-            .text_size(px(MONO_SIZE))
+            .text_size(px(mono_px))
             .text_color(rgb(p.text))
             .child(
                 div()
@@ -3924,7 +3937,12 @@ impl CompareSyncView {
                     .size(px(24.))
                     .text_color(rgb(p.accent)),
             )
-            .child(div().text_sm().text_color(rgb(p.muted)).child(message))
+            .child(
+                div()
+                    .type_role(TypeRole::Body)
+                    .text_color(rgb(p.muted))
+                    .child(message),
+            )
             .child(
                 danger_button("compare-loading-cancel", "Cancel", Some(IconName::Square))
                     .small()
@@ -4011,7 +4029,7 @@ impl CompareSyncView {
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .type_role(TypeRole::Body)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(p.text))
                             .whitespace_nowrap()
@@ -4038,7 +4056,7 @@ impl CompareSyncView {
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(11.))
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child(note),
                         )
@@ -4083,7 +4101,7 @@ impl CompareSyncView {
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .child(
                                 Icon::new(IconName::TriangleAlert)
                                     .size(px(11.))
@@ -4095,6 +4113,7 @@ impl CompareSyncView {
             });
 
             let mono = mono_font(cx);
+            let mono_px = mono_font_size(cx);
             let sql_content: AnyElement = match script {
                 Some(sc) if !sc.is_empty() => {
                     let (preview, remaining) = sc.preview_sql(SQL_PREVIEW_MAX_STMTS);
@@ -4104,19 +4123,24 @@ impl CompareSyncView {
                         .gap_1()
                         .child(div().whitespace_nowrap().child(highlighted_sql(preview, cx)))
                         .when(remaining > 0, |d| {
-                            d.child(div().text_xs().text_color(rgb(p.muted)).child(format!(
-                                "… {remaining} more statement(s) omitted from preview (Copy SQL, Open in Query, and Apply Sync use the full script)."
-                            )))
+                            d.child(
+                                div()
+                                    .type_role(TypeRole::Secondary)
+                                    .text_color(rgb(p.muted))
+                                    .child(format!(
+                                        "… {remaining} more statement(s) omitted from preview (Copy SQL, Open in Query, and Apply Sync use the full script)."
+                                    )),
+                            )
                         })
                         .into_any_element()
                 }
                 Some(sc) if !sc.note.is_empty() && self.is_schema_cross_engine() => div()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child(sc.note)
                     .into_any_element(),
                 _ => div()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child("No statements selected — compare endpoints or adjust checkboxes above.")
                     .into_any_element(),
@@ -4140,7 +4164,7 @@ impl CompareSyncView {
                         .p_2p5()
                         .bg(rgb(p.bg))
                         .font_family(mono)
-                        .text_size(px(MONO_SIZE))
+                        .text_size(px(mono_px))
                         .text_color(rgb(p.text))
                         .child(sql_content),
                 )
@@ -4355,7 +4379,7 @@ impl CompareSyncView {
                                     .min_w_0()
                                     .truncate()
                                     .font_family(mono.clone())
-                                    .text_xs()
+                                    .type_role(TypeRole::Body)
                                     .child(target_display),
                             ),
                     )
@@ -4370,13 +4394,18 @@ impl CompareSyncView {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .text_xs()
+                    .type_role(TypeRole::Body)
                     .child(
                         div()
                             .text_color(rgb(p.text))
                             .child(format!("Statements to execute: {}", script.statements.len())),
                     )
-                    .child(div().text_color(rgb(p.muted)).child(script.note)),
+                    .child(
+                        div()
+                            .type_role(TypeRole::Secondary)
+                            .text_color(rgb(p.muted))
+                            .child(script.note),
+                    ),
             )
             .when(has_sql_preview, |d| {
                 d.child(
@@ -4391,7 +4420,7 @@ impl CompareSyncView {
                         .border_1()
                         .border_color(rgb(p.border))
                         .font_family(mono.clone())
-                        .text_size(px(MONO_SIZE))
+                        .text_size(px(mono_font_size(cx)))
                         .child(highlighted_sql(script.sql.clone(), cx)),
                 )
             })
@@ -4413,10 +4442,15 @@ impl CompareSyncView {
                                 .flex_none()
                                 .text_color(rgb(fg)),
                         )
-                        .child(div().text_xs().text_color(rgb(p.text)).child(format!(
-                            "Includes {} destructive DROP/DELETE statement(s). Verify before applying.",
-                            script.destructive_count
-                        ))),
+                        .child(
+                            div()
+                                .type_role(TypeRole::Body)
+                                .text_color(rgb(p.text))
+                                .child(format!(
+                                    "Includes {} destructive DROP/DELETE statement(s). Verify before applying.",
+                                    script.destructive_count
+                                )),
+                        ),
                 )
             })
             .when(is_prod, |d| {
@@ -4436,15 +4470,20 @@ impl CompareSyncView {
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
-                                .text_xs()
+                                .type_role(TypeRole::Body)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(fg))
                                 .child(Icon::new(IconName::TriangleAlert).size(px(13.)))
                                 .child("Production target confirmation"),
                         )
-                        .child(div().text_xs().text_color(rgb(p.text)).child(format!(
-                            "Type \"{expected_db}\" to enable Apply Sync:"
-                        )))
+                        .child(
+                            div()
+                                .type_role(TypeRole::Body)
+                                .text_color(rgb(p.text))
+                                .child(format!(
+                                    "Type \"{expected_db}\" to enable Apply Sync:"
+                                )),
+                        )
                         .child(
                             div()
                                 .font_family(mono)
@@ -4547,7 +4586,7 @@ impl CompareSyncView {
                 .occlude()
                 .absolute()
                 .left(px(12.))
-                .bottom(px(STATUS_FOOTER_HEIGHT + 10.0))
+                .bottom(ui_rem(STATUS_FOOTER_HEIGHT + 10.0))
                 .w(px(360.))
                 .max_w(relative(0.88))
                 .px_3()
@@ -4560,7 +4599,7 @@ impl CompareSyncView {
                 .flex()
                 .items_start()
                 .gap_2()
-                .text_xs()
+                .type_role(TypeRole::Body)
                 .text_color(rgb(p.text))
                 .child(
                     Icon::new(icon)
@@ -4578,7 +4617,12 @@ impl CompareSyncView {
                         .gap_0p5()
                         .child(div().font_weight(FontWeight::MEDIUM).child(title))
                         .when_some(detail, |d, msg| {
-                            d.child(div().text_size(px(11.)).text_color(rgb(p.muted)).child(msg))
+                            d.child(
+                                div()
+                                    .type_role(TypeRole::Secondary)
+                                    .text_color(rgb(p.muted))
+                                    .child(msg),
+                            )
                         }),
                 )
                 .when(show_recompare, |d| {
@@ -4642,7 +4686,7 @@ impl Render for CompareSyncView {
                         .gap_2()
                         .child(
                             div()
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(p.muted))
                                 .child("Save preset:"),
@@ -4686,7 +4730,7 @@ fn compact_pill(label: impl Into<SharedString>, fg: u32, bg: u32) -> Div {
         .py(px(1.))
         .rounded(px(4.))
         .bg(rgb(bg))
-        .text_size(px(10.))
+        .type_role(TypeRole::Micro)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(fg))
         .child(label.into())
@@ -4702,8 +4746,8 @@ fn status_glyph_chip(status: DiffStatus, fg: u32, bg: u32) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(11.))
-        .font_weight(FontWeight::BOLD)
+        .type_role(TypeRole::Micro)
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(fg))
         .child(status_glyph(status))
 }
@@ -4727,7 +4771,12 @@ fn render_banner(
         .border_b_1()
         .border_color(rgb(border))
         .child(Icon::new(icon).size(px(13.)).flex_none().text_color(rgb(fg)))
-        .child(div().text_xs().text_color(rgb(p.text)).child(message.into()))
+        .child(
+            div()
+                .type_role(TypeRole::Secondary)
+                .text_color(rgb(p.text))
+                .child(message.into()),
+        )
 }
 
 fn table_checkbox_state(

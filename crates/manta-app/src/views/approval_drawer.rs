@@ -17,13 +17,14 @@ use manta_app::state::{
     HistoryEntry, card_actions_enabled, card_status, expiry_text, now_ms, sql_block_height,
     statement_kind_label,
 };
+use manta_app::ui::chrome::TypeStyleExt;
 use manta_app::ui::components::{
     card, danger_button, empty_view, ghost_button, icon_button, kind_pill_colors, pill,
     primary_button,
 };
 use manta_app::ui::shortcuts::CloseOverlay;
-use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::Palette;
+use manta_app::ui::theme_runtime::{mono_font, mono_font_size, palette, with_alpha};
+use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_core::MantaError;
 use manta_core::approval::{ApprovalDecision, ApprovalManager, ApprovalRecord, ApprovalState};
 use manta_core::connection::{AccessMode, ConnectionConfig};
@@ -241,7 +242,7 @@ impl ApprovalCard {
         let right = match &r.state {
             ApprovalState::Pending => div()
                 .flex_none()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .child(expiry_text(r, now_ms()))
                 .into_any_element(),
@@ -269,8 +270,7 @@ impl ApprovalCard {
             .child(
                 div()
                     .flex_none()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .type_role(TypeRole::SectionTitle)
                     .child("Write approval"),
             )
             .child(
@@ -289,7 +289,7 @@ impl ApprovalCard {
                     .min_w_0()
                     .items_center()
                     .gap_1()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child(Icon::new(self.meta.agent_icon).size_3().flex_none())
                     .child(
@@ -412,7 +412,7 @@ impl Render for ApprovalCard {
             .flex()
             .items_center()
             .gap_1p5()
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .text_color(rgb(color))
             .child(div().flex_none().size(px(7.)).rounded_full().bg(rgb(color)))
             .child(status);
@@ -422,12 +422,17 @@ impl Render for ApprovalCard {
             .gap_2()
             .px_3()
             .py_2p5()
-            .child(div().text_xs().text_color(rgb(p.muted)).child(reason))
+            .child(
+                div()
+                    .type_role(TypeRole::Secondary)
+                    .text_color(rgb(p.muted))
+                    .child(reason),
+            )
             .child(self.sql_block(cx))
             .when_some(preview, |d, query| {
                 d.child(
                     div()
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .truncate()
                         .child(format!("Preview: {query}")),
@@ -449,7 +454,12 @@ impl Render for ApprovalCard {
                     Message::Error(text) => (text.clone(), p.danger),
                     Message::Info(text) => (text.clone(), p.muted),
                 };
-                d.child(div().text_xs().text_color(rgb(color)).child(text))
+                d.child(
+                    div()
+                        .type_role(TypeRole::Secondary)
+                        .text_color(rgb(color))
+                        .child(text),
+                )
             });
         // Viewing: status left, buttons right (wrapping under it when narrow). Editing or
         // rejecting: the status, then the mode's own row.
@@ -526,7 +536,7 @@ pub fn content(
         .py_1p5()
         .border_t_1()
         .border_color(rgb(p.border))
-        .text_xs()
+        .type_role(TypeRole::Secondary)
         .text_color(rgb(p.muted))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(p.hover)))
@@ -592,14 +602,14 @@ fn history_row(cx: &App, entry: &HistoryEntry) -> Div {
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(color))
                 .child(div().flex_none().size(px(6.)).rounded_full().bg(rgb(color)))
                 .child(div().min_w_0().truncate().child(entry.outcome.clone())),
         )
         .child(
             div()
-                .text_xs()
+                .text_size(px(mono_font_size(cx)))
                 .font_family(mono_font(cx))
                 .truncate()
                 .child(entry.statement.clone()),

@@ -31,13 +31,13 @@ use manta_app::schema_edit::{
 };
 use manta_app::state::now_ms;
 use manta_app::ui::chrome::{
-    section_tab_item, status_footer_frame, sub_strip_frame, view_toolbar_frame,
+    TypeStyleExt, section_tab_item, status_footer_frame, sub_strip_frame, view_toolbar_frame,
 };
 use manta_app::ui::components::{
     composite, danger_button, engine_badge, ghost_button, icon_button, primary_button,
 };
-use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::{Palette, contrast};
+use manta_app::ui::theme_runtime::{mono_font, mono_font_size, palette, with_alpha};
+use manta_app::ui::tokens::{Palette, TypeRole, contrast};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{
     ColumnInfo, DriverProvider as _, ForeignKeyInfo, IndexInfo, ObjectSchema,
@@ -48,7 +48,6 @@ use tokio::task::AbortHandle;
 
 use crate::Services;
 use crate::run_history::RunHistory;
-use crate::views::data_grid::MONO_SIZE;
 use crate::views::schema_inspector::highlighted_sql;
 
 const COPIED_RESET_DELAY: Duration = Duration::from_secs(2);
@@ -986,8 +985,7 @@ impl StructureEditor {
                     .child(engine_badge(self.state.engine, px(18.), cx))
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
+                            .type_role(TypeRole::SectionTitle)
                             .truncate()
                             .child(name),
                     ),
@@ -1019,7 +1017,7 @@ impl StructureEditor {
                     .child(engine_badge(engine, px(18.), cx))
                     .child(
                         div()
-                            .text_xs()
+                            .type_role(TypeRole::Body)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(p.muted))
                             .child(engine_label(engine)),
@@ -1074,7 +1072,7 @@ impl StructureEditor {
                                         .py_1()
                                         .rounded(px(5.))
                                         .font_family(mono_font(cx))
-                                        .text_xs()
+                                        .type_role(TypeRole::Body)
                                         .cursor_pointer()
                                         .when(selected, |row| row.bg(rgb(p.selected)))
                                         .hover(|row| row.bg(rgb(p.hover)))
@@ -1096,8 +1094,12 @@ impl StructureEditor {
                         )
                         .into_any_element()
                 };
-                d.child(picker)
-                    .child(div().text_xs().text_color(rgb(p.muted)).child("."))
+                d.child(picker).child(
+                    div()
+                        .type_role(TypeRole::Body)
+                        .text_color(rgb(p.muted))
+                        .child("."),
+                )
             })
             .child(
                 div()
@@ -1118,7 +1120,7 @@ impl StructureEditor {
                         .min_w_0()
                         .items_center()
                         .gap_1()
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.danger))
                         .child(Icon::new(IconName::CircleAlert).size_3().flex_none())
                         .child(div().min_w_0().truncate().child(msg)),
@@ -1256,7 +1258,7 @@ impl StructureEditor {
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child(
                                     "SQLite supports adding, renaming, and dropping columns & indexes natively.",
@@ -1283,6 +1285,7 @@ impl StructureEditor {
         cx: &mut Context<Self>,
     ) -> Div {
         let mono = mono_font(cx);
+        let mono_px = mono_font_size(cx);
         let caps = self.state.capabilities();
         let read_only = self.is_read_only();
         let sqlite_alter = self.state.engine == EngineKind::Sqlite && !self.state.is_create();
@@ -1296,9 +1299,8 @@ impl StructureEditor {
             .bg(rgb(p.thead))
             .border_b_1()
             .border_color(rgb(p.border))
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(p.muted))
+            .type_role(TypeRole::ColHeader)
+            .text_color(rgb(p.text))
             .child(header_cell("Name", false, p).flex_1().min_w_0())
             .child(
                 header_cell_with_lock(
@@ -1600,7 +1602,7 @@ impl StructureEditor {
                     p,
                 )
                 .font_family(mono.clone())
-                .text_size(px(MONO_SIZE))
+                .text_size(px(mono_px))
                 .child(name_cell)
                 .child(type_cell)
                 .child(null_cell)
@@ -1677,7 +1679,7 @@ impl StructureEditor {
                     })
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child(format!(
                                 "{} type presets (or enter any custom type)",
@@ -1686,7 +1688,7 @@ impl StructureEditor {
                     )
                     .child(if presets.is_empty() {
                         div()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child("Custom type — press Enter or Tab to apply")
                     } else {
@@ -1704,7 +1706,7 @@ impl StructureEditor {
                                     .rounded(px(4.))
                                     .border_1()
                                     .font_family(mono.clone())
-                                    .text_size(px(10.5))
+                                    .type_role(TypeRole::Micro)
                                     .cursor_pointer()
                                     .when(matches_current, |chip| {
                                         chip.bg(with_alpha(p.staged, p.staged_bg_alpha))
@@ -1811,6 +1813,7 @@ impl StructureEditor {
         cx: &mut Context<Self>,
     ) -> Div {
         let mono = mono_font(cx);
+        let mono_px = mono_font_size(cx);
         let caps = self.state.capabilities();
         let read_only = self.is_read_only();
         let effective_cols: Vec<String> = self
@@ -1829,9 +1832,8 @@ impl StructureEditor {
             .bg(rgb(p.thead))
             .border_b_1()
             .border_color(rgb(p.border))
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(p.muted))
+            .type_role(TypeRole::ColHeader)
+            .text_color(rgb(p.text))
             .child(header_cell("Index Name", false, p).flex_1().min_w_0())
             .child(header_cell("Columns", false, p).flex_1().min_w_0())
             .child(
@@ -2010,7 +2012,7 @@ impl StructureEditor {
                     p,
                 )
                 .font_family(mono.clone())
-                .text_size(px(MONO_SIZE))
+                .text_size(px(mono_px))
                 .child(name_cell)
                 .child(cols_cell)
                 .child(unique_cell)
@@ -2031,6 +2033,7 @@ impl StructureEditor {
         cx: &mut Context<Self>,
     ) -> Div {
         let mono = mono_font(cx);
+        let mono_px = mono_font_size(cx);
         let caps = self.state.capabilities();
         let read_only = self.is_read_only();
         let effective_cols: Vec<String> = self
@@ -2049,9 +2052,8 @@ impl StructureEditor {
             .bg(rgb(p.thead))
             .border_b_1()
             .border_color(rgb(p.border))
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(p.muted))
+            .type_role(TypeRole::ColHeader)
+            .text_color(rgb(p.text))
             .child(header_cell("Constraint Name", false, p).flex_1().min_w_0())
             .child(header_cell("Columns", false, p).flex_1().min_w_0())
             .child(header_cell("References", false, p).flex_1().min_w_0())
@@ -2226,7 +2228,7 @@ impl StructureEditor {
                     p,
                 )
                 .font_family(mono.clone())
-                .text_size(px(MONO_SIZE))
+                .text_size(px(mono_px))
                 .child(name_cell)
                 .child(cols_cell)
                 .child(refs_cell)
@@ -2292,7 +2294,7 @@ impl StructureEditor {
                     .w(px(210.))
                     .px_2()
                     .py_1p5()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child("No tables available")
                     .into_any_element()
@@ -2317,7 +2319,7 @@ impl StructureEditor {
                             .py_1()
                             .rounded(px(5.))
                             .font_family(mono.clone())
-                            .text_xs()
+                            .type_role(TypeRole::Body)
                             .cursor_pointer()
                             .when(selected, |d| d.bg(rgb(p.selected)))
                             .hover(|d| d.bg(rgb(p.hover)))
@@ -2373,7 +2375,7 @@ impl StructureEditor {
                     .w(px(210.))
                     .px_2()
                     .py_1p5()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child("Loading columns…")
                     .into_any_element(),
@@ -2385,7 +2387,12 @@ impl StructureEditor {
                         .flex()
                         .flex_col()
                         .gap_1p5()
-                        .child(div().text_xs().text_color(rgb(p.danger)).child(err))
+                        .child(
+                            div()
+                                .type_role(TypeRole::Secondary)
+                                .text_color(rgb(p.danger))
+                                .child(err),
+                        )
                         .child(
                             ghost_button(("fk-target-retry", fk_id), "Retry", Some(IconName::RefreshCw))
                                 .xsmall()
@@ -2403,7 +2410,7 @@ impl StructureEditor {
                     .w(px(210.))
                     .px_2()
                     .py_1p5()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child("No columns found")
                     .into_any_element(),
@@ -2450,7 +2457,7 @@ impl StructureEditor {
                                     .min_w_0()
                                     .truncate()
                                     .font_family(mono.clone())
-                                    .text_xs()
+                                    .type_role(TypeRole::Body)
                                     .child(c.name),
                             )
                             .when(!c.data_type.is_empty(), |d| {
@@ -2458,7 +2465,7 @@ impl StructureEditor {
                                     div()
                                         .flex_none()
                                         .font_family(mono.clone())
-                                        .text_size(px(10.))
+                                        .type_role(TypeRole::Micro)
                                         .text_color(rgb(p.muted))
                                         .child(c.data_type),
                                 )
@@ -2469,7 +2476,7 @@ impl StructureEditor {
                                         .px_1()
                                         .rounded(px(3.))
                                         .bg(rgb(p.selected))
-                                        .text_size(px(9.5))
+                                        .type_role(TypeRole::Micro)
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(p.warning))
                                         .child("PK"),
@@ -2547,7 +2554,7 @@ impl StructureEditor {
                         .bg(rgb(p.tabbar))
                         .border_1()
                         .border_color(rgb(p.border))
-                        .text_size(px(10.5))
+                        .type_role(TypeRole::Micro)
                         .when(dropped, |d| d.line_through().text_color(rgb(p.muted)))
                         .when(!dropped, |d| d.text_color(rgb(p.text)))
                         .child(current.as_sql()),
@@ -2619,7 +2626,7 @@ impl StructureEditor {
                                 .px_2()
                                 .py_1()
                                 .rounded(px(5.))
-                                .text_xs()
+                                .type_role(TypeRole::Body)
                                 .cursor_pointer()
                                 .when(selected, |d| d.bg(rgb(p.selected)))
                                 .hover(|d| d.bg(rgb(p.hover)))
@@ -2668,7 +2675,12 @@ impl StructureEditor {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(div().text_xs().text_color(rgb(p.muted)).child(caption))
+                    .child(
+                        div()
+                            .type_role(TypeRole::Secondary)
+                            .text_color(rgb(p.muted))
+                            .child(caption),
+                    )
                     .child(self.render_copy_button(
                         "structure-copy-ddl",
                         "Copy DDL",
@@ -2689,7 +2701,7 @@ impl StructureEditor {
                     .border_color(rgb(p.border))
                     .overflow_x_scroll()
                     .font_family(mono_font(cx))
-                    .text_size(px(MONO_SIZE))
+                    .text_size(px(mono_font_size(cx)))
                     .text_color(rgb(p.text))
                     .child(div().whitespace_nowrap().child(highlighted_sql(ddl, cx))),
             )
@@ -2726,7 +2738,7 @@ impl StructureEditor {
                                 div()
                                     .min_w_0()
                                     .truncate()
-                                    .text_xs()
+                                    .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.muted))
                                     .child(ddl.note),
                             )
@@ -2750,7 +2762,7 @@ impl StructureEditor {
                             .overflow_y_scroll()
                             .overflow_x_scroll()
                             .font_family(mono_font(cx))
-                            .text_size(px(MONO_SIZE))
+                            .text_size(px(mono_font_size(cx)))
                             .text_color(rgb(p.text))
                             .child(
                                 div()
@@ -2765,14 +2777,14 @@ impl StructureEditor {
                 .gap_1()
                 .child(
                     div()
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(p.danger))
                         .child("Resolve validation issues to generate SQL:"),
                 )
                 .children(issues.iter().map(|iss| {
                     div()
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.danger))
                         .child(format!("• {}", iss.message))
                 })),
@@ -2827,8 +2839,8 @@ impl StructureEditor {
                         .bg(rgb(pill_bg))
                         .border_1()
                         .border_color(with_alpha(pill_border, p.staged_border_alpha))
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::MEDIUM)
+                        .type_role(TypeRole::Micro)
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(pill_fg))
                         .child(format!(
                             "{count_total} staged {}",
@@ -2844,7 +2856,7 @@ impl StructureEditor {
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child(breakdown),
                     )
@@ -2853,7 +2865,7 @@ impl StructureEditor {
             .when(self.committing, |d| {
                 d.child(
                     div()
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child(if is_create {
                             "Creating table…"
@@ -2871,14 +2883,14 @@ impl StructureEditor {
                                 .items_center()
                                 .gap_1()
                                 .min_w_0()
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.success))
                                 .child(Icon::new(IconName::Check).size_3().flex_none())
                                 .child(div().min_w_0().truncate().child(msg.clone())),
                         ),
                         CommitStatus::Cancelled => d.child(
                             div()
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child("Commit cancelled — staged changes kept"),
                         ),
@@ -2900,7 +2912,7 @@ impl StructureEditor {
                             .items_center()
                             .gap_1()
                             .min_w_0()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(color))
                             .child(Icon::new(IconName::CircleAlert).size_3().flex_none())
                             .child(div().min_w_0().truncate().child(first.message.clone())),
@@ -2979,7 +2991,7 @@ impl StructureEditor {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.danger))
                                 .child(err.clone()),
                         )
@@ -3156,7 +3168,7 @@ fn table_frame(p: &Palette, header: Div, rows: Vec<AnyElement>, empty_text: &'st
                 div()
                     .px_3()
                     .py_3()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child(empty_text),
             )
@@ -3264,7 +3276,7 @@ fn render_validation_strip(messages: &[String], p: &Palette) -> Div {
         .bg(rgb(composite(p.danger, 0.08, p.panel)))
         .border_b_1()
         .border_color(rgb(p.grid_line))
-        .text_xs()
+        .type_role(TypeRole::Secondary)
         .text_color(rgb(p.danger))
         .child(Icon::new(IconName::CircleAlert).size_3().flex_none())
         .child(div().flex_1().min_w_0().child(messages.join(" · ")))
@@ -3521,7 +3533,7 @@ fn render_pk_badge(id: (&'static str, u64), tooltip_text: &'static str, p: &Pale
         .bg(rgb(p.selected))
         .border_1()
         .border_color(rgb(p.border))
-        .text_size(px(10.))
+        .type_role(TypeRole::Micro)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(p.warning))
         .tooltip(move |window, cx| Tooltip::new(tooltip_text).build(window, cx))
@@ -3542,7 +3554,7 @@ fn render_column_checklist(
             .w(px(200.))
             .px_2()
             .py_1p5()
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .text_color(rgb(p.muted))
             .child("Add at least one named column first")
             .into_any_element();
@@ -3579,7 +3591,7 @@ fn render_column_checklist(
                         .min_w_0()
                         .truncate()
                         .font_family(mono.clone())
-                        .text_xs()
+                        .type_role(TypeRole::Body)
                         .child(col_name.clone()),
                 )
         }))

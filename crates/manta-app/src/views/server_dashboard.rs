@@ -32,21 +32,24 @@ use manta_app::server_dashboard::{
     supports_users_roles,
 };
 use manta_app::ui::chrome::{
-    empty_state, partition_toolbar_actions, segmented_switch, sub_strip_frame, view_toolbar_frame,
+    TypeStyleExt, empty_state, partition_toolbar_actions, segmented_switch, sub_strip_frame,
+    view_toolbar_frame,
 };
 use manta_app::ui::components::{
     COUNT_CHIP_ALPHA, composite, danger_button, error_state, ghost_button, icon_button, pill,
     primary_button,
 };
-use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette, with_alpha};
-use manta_app::ui::tokens::Palette;
+use manta_app::ui::theme_runtime::{
+    current_ui_prefs, mono_font, mono_font_size, palette, ui_scale_factor, with_alpha,
+};
+use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::DriverProvider as _;
 use manta_drivers::manager::ConnectionManager;
 use tokio::runtime::Handle;
 
 use crate::Services;
-use crate::views::data_grid::{MONO_SIZE, width_probe};
+use crate::views::data_grid::width_probe;
 use crate::views::schema_inspector::highlighted_sql;
 
 const AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
@@ -342,8 +345,7 @@ impl ServerDashboardView {
                             .child(
                                 div()
                                     .font_family(mono.clone())
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .type_role(TypeRole::SectionTitle)
                                     .text_color(rgb(p.text))
                                     .child(format!("Session #{}", sel.id)),
                             )
@@ -360,7 +362,7 @@ impl ServerDashboardView {
                         d.child(
                             div()
                                 .truncate()
-                                .text_size(px(10.5))
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child(meta_bits.join(" · ")),
                         )
@@ -369,7 +371,7 @@ impl ServerDashboardView {
             .child(
                 div()
                     .font_family(mono.clone())
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .flex_none()
                     .child(format_duration(sel.duration_secs)),
@@ -383,7 +385,7 @@ impl ServerDashboardView {
             .px_3()
             .py_2p5()
             .font_family(mono)
-            .text_size(px(MONO_SIZE))
+            .text_size(px(mono_font_size(cx)))
             .child(if full_sql.trim().is_empty() {
                 div()
                     .text_color(rgb(p.muted))
@@ -432,7 +434,7 @@ impl ServerDashboardView {
                 .size_full()
                 .flex()
                 .flex_col()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .child(header)
                 .child(body)
                 .child(footer)
@@ -1130,7 +1132,7 @@ impl ServerDashboardView {
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .type_role(TypeRole::Body)
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(p.text))
                                 .truncate()
@@ -1153,8 +1155,10 @@ impl ServerDashboardView {
         let search = self.search_input.read(cx).value().to_string();
         let read_only = self.access_mode == AccessMode::ReadOnly;
         let density = current_ui_prefs(cx).grid_density;
-        let row_h = density.row_height();
-        let mono_sz = density.mono_size();
+        let mono_px = mono_font_size(cx);
+        let gm = density.metrics(mono_px, ui_scale_factor(cx));
+        let row_h = gm.row_height;
+        let mono_sz = gm.mono_px;
 
         let mut root = div().flex().flex_col().flex_1().min_h_0();
 
@@ -1180,7 +1184,7 @@ impl ServerDashboardView {
                         .gap_1()
                         .child(
                             div()
-                                .text_xs()
+                                .type_role(TypeRole::Body)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(p.danger))
                                 .child(title),
@@ -1188,7 +1192,7 @@ impl ServerDashboardView {
                         .child(
                             div()
                                 .font_family(mono_font(cx))
-                                .text_size(px(MONO_SIZE))
+                                .text_size(px(mono_px))
                                 .text_color(rgb(p.text))
                                 .truncate()
                                 .child(sql_text),
@@ -1226,7 +1230,7 @@ impl ServerDashboardView {
                     .child(
                         div()
                             .flex_1()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(tone))
                             .child(msg.clone()),
                     )
@@ -1259,7 +1263,7 @@ impl ServerDashboardView {
                         .flex_none()
                         .items_center()
                         .gap_1p5()
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .child(div().text_color(rgb(p.muted)).child(format!("{label}:")))
                         .child(
                             div()
@@ -1311,7 +1315,7 @@ impl ServerDashboardView {
                                     .min_w_0()
                                     .truncate()
                                     .font_family(mono.clone())
-                                    .text_xs()
+                                    .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.muted))
                                     .child(ver.clone()),
                             ),
@@ -1319,7 +1323,7 @@ impl ServerDashboardView {
                 }
 
                 let table_header = div()
-                    .h(px(row_h))
+                    .h(px(gm.header_height))
                     .min_w(px(740.))
                     .flex()
                     .flex_none()
@@ -1329,9 +1333,8 @@ impl ServerDashboardView {
                     .bg(rgb(p.thead))
                     .border_b_1()
                     .border_color(rgb(p.border))
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(p.muted))
+                    .type_role(TypeRole::ColHeader)
+                    .text_color(rgb(p.text))
                     .child(div().w(px(72.)).child("ID"))
                     .child(div().w(px(110.)).child("User"))
                     .child(div().w(px(110.)).child("Database"))
@@ -1415,7 +1418,7 @@ impl ServerDashboardView {
                                 .child(
                                     div()
                                         .w(px(110.))
-                                        .text_xs()
+                                        .type_role(TypeRole::Body)
                                         .text_color(rgb(p.text))
                                         .truncate()
                                         .child(s.user.clone()),
@@ -1423,7 +1426,7 @@ impl ServerDashboardView {
                                 .child(
                                     div()
                                         .w(px(110.))
-                                        .text_xs()
+                                        .type_role(TypeRole::Body)
                                         .text_color(rgb(p.muted))
                                         .truncate()
                                         .child(s.database.clone()),
@@ -1431,7 +1434,7 @@ impl ServerDashboardView {
                                 .child(
                                     div()
                                         .w(px(110.))
-                                        .text_xs()
+                                        .type_role(TypeRole::Body)
                                         .text_color(rgb(state_color))
                                         .truncate()
                                         .child(state_text),
@@ -1567,15 +1570,14 @@ impl ServerDashboardView {
                     .gap_2()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .type_role(TypeRole::GroupLabel)
                             .text_color(rgb(p.muted))
-                            .child("Operation"),
+                            .child("OPERATION"),
                     )
                     .child(op_pills)
                     .child(
                         div()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child(op.description()),
                     ),
@@ -1629,13 +1631,12 @@ impl ServerDashboardView {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .type_role(TypeRole::GroupLabel)
                                     .text_color(rgb(p.muted))
                                     .child(if scope_kind == OpScopeKind::TableOnly {
-                                        "Target table"
+                                        "TARGET TABLE"
                                     } else {
-                                        "Scope (database or table)"
+                                        "SCOPE (DATABASE OR TABLE)"
                                     }),
                             )
                             .child(
@@ -1647,7 +1648,7 @@ impl ServerDashboardView {
                     )
                     .child(if self.tables.is_empty() && scope_kind == OpScopeKind::TableOnly {
                         div()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child("No tables found in this database.")
                             .into_any_element()
@@ -1674,10 +1675,9 @@ impl ServerDashboardView {
                     .gap_2()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .type_role(TypeRole::GroupLabel)
                             .text_color(rgb(p.muted))
-                            .child("SQL preview"),
+                            .child("SQL PREVIEW"),
                     )
                     .child(div().flex_1())
                     .when_some(sql_preview.clone().ok(), |d, sql| {
@@ -1692,7 +1692,7 @@ impl ServerDashboardView {
             .child(
                 div()
                     .font_family(mono_font(cx))
-                    .text_size(px(MONO_SIZE))
+                    .text_size(px(mono_font_size(cx)))
                     .child(match &sql_preview {
                         Ok(sql) => highlighted_sql(sql.clone(), cx).into_any_element(),
                         Err(msg) => div()
@@ -1705,7 +1705,7 @@ impl ServerDashboardView {
         let can_run = sql_preview.is_ok() && access_err.is_none() && !self.maint_busy;
         let action_row = if let Some(msg) = access_err {
             div()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.warning))
                 .child(msg)
         } else if self.confirm_maintenance {
@@ -1721,7 +1721,7 @@ impl ServerDashboardView {
                 .child(
                     div()
                         .flex_1()
-                        .text_xs()
+                        .type_role(TypeRole::Body)
                         .text_color(rgb(p.text))
                         .child("Run this maintenance command against the live database?"),
                 )
@@ -1772,7 +1772,7 @@ impl ServerDashboardView {
                         .border_color(rgb(p.success))
                         .child(
                             div()
-                                .text_xs()
+                                .type_role(TypeRole::Body)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(p.success))
                                 .child(format!("Completed in {} ms", res.elapsed_ms)),
@@ -1780,7 +1780,7 @@ impl ServerDashboardView {
                         .child(
                             div()
                                 .font_family(mono_font(cx))
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child(res.sql.clone()),
                         );
@@ -1788,7 +1788,7 @@ impl ServerDashboardView {
                         box_div = box_div.child(
                             div()
                                 .font_family(mono_font(cx))
-                                .text_size(px(MONO_SIZE))
+                                .text_size(px(mono_font_size(cx)))
                                 .text_color(rgb(p.text))
                                 .child(line.clone()),
                         );
@@ -1801,7 +1801,7 @@ impl ServerDashboardView {
                     .bg(rgb(composite(p.danger, 0.08, p.bg)))
                     .border_1()
                     .border_color(rgb(p.danger))
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.danger))
                     .child(err.clone()),
             };
@@ -1869,7 +1869,7 @@ impl ServerDashboardView {
                                         .min_w_0()
                                         .truncate()
                                         .font_family(mono.clone())
-                                        .text_xs()
+                                        .type_role(TypeRole::Body)
                                         .child(role.display_label()),
                                 )
                                 .when(role.is_superuser, |d| {
@@ -1919,7 +1919,7 @@ impl ServerDashboardView {
 
         let grants_box: AnyElement = match &self.role_grants {
             Loadable::Loading => div()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .child("Loading grants…")
                 .into_any_element(),
@@ -1934,7 +1934,7 @@ impl ServerDashboardView {
             )
             .into_any_element(),
             Loadable::Ready(lines) if lines.is_empty() => div()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .child("No explicit grants returned for this role.")
                 .into_any_element(),
@@ -1948,7 +1948,7 @@ impl ServerDashboardView {
                 .border_1()
                 .border_color(rgb(p.border))
                 .font_family(mono.clone())
-                .text_size(px(11.))
+                .text_size(px(mono_font_size(cx)))
                 .flex()
                 .flex_col()
                 .gap_0p5()
@@ -2004,8 +2004,7 @@ impl ServerDashboardView {
                     .child(
                         div()
                             .font_family(mono.clone())
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .type_role(TypeRole::SectionTitle)
                             .child(role.display_label()),
                     )
                     .when(role.can_create_db, |d| {
@@ -2022,8 +2021,7 @@ impl ServerDashboardView {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .type_role(TypeRole::GroupLabel)
                             .text_color(rgb(p.muted))
                             .child("CURRENT GRANTS"),
                     )
@@ -2041,8 +2039,7 @@ impl ServerDashboardView {
                     .border_color(rgb(p.border))
                     .child(
                         div()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .type_role(TypeRole::GroupLabel)
                             .text_color(rgb(p.muted))
                             .child("PREPARE GRANT / REVOKE"),
                     )
@@ -2154,7 +2151,7 @@ impl ServerDashboardView {
                             .child(highlighted_sql(sql.clone(), cx))
                             .into_any_element(),
                         Err(err) => div()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child(err.clone())
                             .into_any_element(),
@@ -2179,7 +2176,12 @@ impl ServerDashboardView {
                             })
                             .child(div().flex_1())
                             .when_some(access_err, |d, msg| {
-                                d.child(div().text_xs().text_color(rgb(p.warning)).child(msg))
+                                d.child(
+                                    div()
+                                        .type_role(TypeRole::Secondary)
+                                        .text_color(rgb(p.warning))
+                                        .child(msg),
+                                )
                             })
                             .when(!self.confirm_grant, |d| {
                                 d.child(
@@ -2200,7 +2202,7 @@ impl ServerDashboardView {
                             .when(self.confirm_grant, |d| {
                                 d.child(
                                     div()
-                                        .text_xs()
+                                        .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.warning))
                                         .child("Confirm privilege change?"),
                                 )
@@ -2232,7 +2234,7 @@ impl ServerDashboardView {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_xs()
+                                        .type_role(TypeRole::Secondary)
                                         .text_color(rgb(color))
                                         .child(msg.clone()),
                                 )
@@ -2299,7 +2301,7 @@ fn sub_tab_button(
         .px_2()
         .py_1()
         .rounded(px(5.))
-        .text_xs()
+        .type_role(TypeRole::Body)
         .cursor_pointer()
         .when(active, |d| {
             d.bg(rgb(composite(p.accent, COUNT_CHIP_ALPHA, p.panel)))

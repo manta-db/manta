@@ -23,7 +23,7 @@ use manta_app::history::{
     TimeRange, rerun_start,
 };
 use manta_app::state::now_ms;
-use manta_app::ui::chrome::{empty_state, segmented_switch};
+use manta_app::ui::chrome::{TypeStyleExt, empty_state, segmented_switch};
 use manta_app::ui::components::{
     composite, focus_on_press, ghost_button, icon_button, primary_button, section_label,
 };
@@ -31,7 +31,8 @@ use manta_app::ui::shortcuts::{
     CloseOverlay, ConfirmSelection, CopyHistoryRun, DeleteHistoryRun, HISTORY_DRAWER, HISTORY_LIST,
     SelectNext, SelectPrev,
 };
-use manta_app::ui::theme_runtime::{mono_font, palette};
+use manta_app::ui::theme_runtime::{mono_font, mono_font_size, palette};
+use manta_app::ui::tokens::TypeRole;
 use manta_core::connection::{EngineKind, WorktreeKey};
 
 use crate::run_history::RunHistory;
@@ -459,8 +460,7 @@ impl HistoryDrawer {
                 .px_3()
                 .pt_2()
                 .pb_1()
-                .text_size(px(10.))
-                .font_weight(FontWeight::SEMIBOLD)
+                .type_role(TypeRole::GroupLabel)
                 .text_color(rgb(p.muted))
                 .child(label.clone())
                 .into_any_element(),
@@ -472,6 +472,7 @@ impl HistoryDrawer {
     fn render_run(&mut self, ix: usize, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let mono = mono_font(cx);
+        let mono_px = mono_font_size(cx);
         let run = &self.listing.runs()[i];
         let id = run.id;
         let selected = self.listing.selected().is_some_and(|r| r.id == id);
@@ -523,7 +524,7 @@ impl HistoryDrawer {
                     .child(
                         div()
                             .font_family(mono)
-                            .text_size(px(12.))
+                            .text_size(px(mono_px))
                             .overflow_hidden()
                             .text_ellipsis()
                             .line_clamp(2)
@@ -535,7 +536,7 @@ impl HistoryDrawer {
                             .items_center()
                             .gap_1p5()
                             .mt_0p5()
-                            .text_size(px(11.))
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child(div().flex_none().child(meta))
                             .child(
@@ -553,7 +554,7 @@ impl HistoryDrawer {
                                         .rounded(px(4.))
                                         .border_1()
                                         .border_color(rgb(p.border))
-                                        .text_size(px(10.))
+                                        .type_role(TypeRole::Micro)
                                         .child(tag),
                                 )
                             }),
@@ -771,13 +772,14 @@ impl HistoryDrawer {
             .child(div().flex_1())
             .child(
                 div()
-                    .text_size(px(11.))
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child("Local history only"),
             );
 
         let cur = &self.insights.current;
         let prev = self.insights.previous.as_ref();
+        let mono_px = mono_font_size(cx);
 
         let stat_card = |label: &'static str,
                          value: String,
@@ -797,7 +799,7 @@ impl HistoryDrawer {
                 .gap_0p5()
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .type_role(TypeRole::GroupLabel)
                         .text_color(rgb(p.muted))
                         .child(label),
                 )
@@ -808,8 +810,7 @@ impl HistoryDrawer {
                         .gap_1p5()
                         .child(
                             div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .type_role(TypeRole::SectionTitle)
                                 .font_family(mono.clone())
                                 .child(value),
                         )
@@ -823,7 +824,7 @@ impl HistoryDrawer {
                                 div()
                                     .px_1()
                                     .rounded(px(4.))
-                                    .text_size(px(10.))
+                                    .type_role(TypeRole::Micro)
                                     .font_family(mono.clone())
                                     .text_color(rgb(color))
                                     .bg(rgb(composite(color, 0.14, p.sidebar2)))
@@ -928,7 +929,7 @@ impl HistoryDrawer {
                                         .min_w_0()
                                         .when(!expanded, |d| d.truncate())
                                         .font_family(mono.clone())
-                                        .text_size(px(11.5))
+                                        .text_size(px(mono_px))
                                         .child(if expanded {
                                             g.sample_sql.clone()
                                         } else {
@@ -966,7 +967,7 @@ impl HistoryDrawer {
                                 .items_center()
                                 .gap_x_3()
                                 .gap_y_0p5()
-                                .text_size(px(11.))
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child(format!("{} runs", g.run_count))
                                 .child(format!("avg {}", fmt_duration(g.avg_ms.round() as u64)))
@@ -1008,7 +1009,7 @@ impl HistoryDrawer {
                             d.child(
                                 div()
                                     .when(!expanded, |d| d.truncate())
-                                    .text_size(px(10.5))
+                                    .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.danger))
                                     .child(if expanded {
                                         format!("Last error: {err}")
@@ -1095,7 +1096,7 @@ impl HistoryDrawer {
             div()
                 .flex()
                 .gap_3()
-                .text_size(px(11.))
+                .type_role(TypeRole::Secondary)
                 .child(
                     div()
                         .flex_none()
@@ -1238,7 +1239,11 @@ impl Render for HistoryDrawer {
             .child(div().flex_1());
         let header = if on_runs && self.confirm_clear {
             header
-                .child(div().text_size(px(11.)).child(clear_prompt(self.count)))
+                .child(
+                    div()
+                        .type_role(TypeRole::Secondary)
+                        .child(clear_prompt(self.count)),
+                )
                 .child(primary_button("history-clear-yes", "Yes", None).on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| this.finish_clear(true, cx)),
                 ))
@@ -1289,7 +1294,7 @@ impl Render for HistoryDrawer {
                 .flex_none()
                 .px_3()
                 .py_1()
-                .text_size(px(11.))
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .border_b_1()
                 .border_color(rgb(p.border))

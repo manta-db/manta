@@ -3521,7 +3521,7 @@ impl CellInspector {
                                     .py_1()
                                     .border_l_2()
                                     .border_color(rgb(p.border))
-                                    .child(fk_peek::peek_body(p, st, &table_name, mono_inner)),
+                                    .child(fk_peek::peek_body(p, st, &table_name, mono_inner, cx)),
                             )
                         })
                 }))

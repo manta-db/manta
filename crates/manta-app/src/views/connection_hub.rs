@@ -10,12 +10,13 @@ use gpui_kit::*;
 use manta_app::explorer::Loadable;
 use manta_app::form::{engine_label, is_file_engine};
 use manta_app::ui::assets::APP_LOGO_ASSET;
-use manta_app::ui::chrome::empty_state;
+use manta_app::ui::chrome::{TypeStyleExt, empty_state, ui_rem};
 use manta_app::ui::components::{
-    ACCESS_PILL_ALPHA, access_pill, card, composite, empty_view, engine_badge, env_dot,
-    error_state, ghost_button, icon_button, outline_button, primary_button, section_label,
+    ACCESS_PILL_ALPHA, COUNT_CHIP_ALPHA, access_pill, card, composite, empty_view, engine_badge,
+    env_dot, error_state, ghost_button, icon_button, outline_button, primary_button,
 };
-use manta_app::ui::theme_runtime::{mono_font, palette};
+use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
+use manta_app::ui::tokens::TypeRole;
 use manta_core::connection::ConnectionConfig;
 
 use crate::panes::Shell;
@@ -47,14 +48,13 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                         .gap_0p5()
                         .child(
                             div()
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .type_role(TypeRole::PageTitle)
                                 .text_color(rgb(p.text))
                                 .child("Connection Hub"),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child("Select a saved database connection or add a new one"),
                         ),
@@ -264,7 +264,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(MAX_HUB_WIDTH))
+                        .max_w(ui_rem(MAX_HUB_WIDTH))
                         .mx_auto()
                         .px_6()
                         .py_8()
@@ -283,11 +283,33 @@ fn connection_section(
     items: &[&ConnectionConfig],
     cx: &Context<Shell>,
 ) -> Div {
+    let p = palette(cx);
     div()
         .flex()
         .flex_col()
         .gap_2p5()
-        .child(section_label(title, Some(items.len()), cx))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .type_role(TypeRole::SectionTitle)
+                        .text_color(rgb(p.text))
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .type_role(TypeRole::Micro)
+                        .text_color(rgb(p.text))
+                        .bg(with_alpha(p.muted, COUNT_CHIP_ALPHA))
+                        .rounded(px(7.0))
+                        .px_1p5()
+                        .py(px(1.0))
+                        .child(items.len().to_string()),
+                ),
+        )
         .child(
             div()
                 .grid()
@@ -341,14 +363,14 @@ fn connection_card(
                         .gap_0p5()
                         .child(
                             div()
-                                .text_sm()
+                                .type_role(TypeRole::Body)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .truncate()
                                 .child(conn.name.clone()),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .font_family(mono_font(cx))
                                 .text_color(rgb(p.muted))
                                 .truncate()
@@ -359,7 +381,7 @@ fn connection_card(
                     d.child(
                         div()
                             .flex_none()
-                            .text_xs()
+                            .type_role(TypeRole::Micro)
                             .text_color(rgb(p.warning))
                             .child(format!("⚠ {pending}")),
                     )
@@ -441,21 +463,21 @@ fn connection_card(
                                 .py(px(1.))
                                 .rounded(px(5.))
                                 .bg(rgb(p.sidebar))
-                                .text_size(px(10.))
+                                .type_role(TypeRole::Micro)
                                 .text_color(rgb(p.muted))
-                                .child(Icon::new(IconName::FolderClosed).size(px(10.)))
-                                .child(div().max_w(px(90.)).truncate().child(group.to_string())),
+                                .child(Icon::new(IconName::FolderClosed).size(ui_rem(11.)))
+                                .child(div().max_w(ui_rem(90.)).truncate().child(group.to_string())),
                         )
                     },
                 )
                 .children(conn.tags.iter().take(visible_tags).map(|tag| {
                     div()
-                        .max_w(px(72.))
+                        .max_w(ui_rem(72.))
                         .truncate()
                         .px_1()
                         .py(px(0.5))
                         .rounded(px(4.))
-                        .text_size(px(10.))
+                        .type_role(TypeRole::Micro)
                         .bg(rgb(composite(p.accent, ACCESS_PILL_ALPHA, p.panel)))
                         .text_color(rgb(p.accent))
                         .child(tag.clone())
@@ -463,7 +485,7 @@ fn connection_card(
                 .when(overflow_tags > 0, |d| {
                     d.child(
                         div()
-                            .text_size(px(10.))
+                            .type_role(TypeRole::Micro)
                             .text_color(rgb(p.muted))
                             .child(format!("+{overflow_tags}")),
                     )

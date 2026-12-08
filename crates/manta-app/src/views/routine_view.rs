@@ -8,18 +8,18 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
-use manta_app::ui::chrome::{empty_state, sub_strip_frame, view_toolbar_frame};
+use manta_app::ui::chrome::{TypeStyleExt, empty_state, sub_strip_frame, view_toolbar_frame};
 use manta_app::ui::components::{
     COUNT_CHIP_ALPHA, composite, error_state, ghost_button, icon_button, pill, primary_button,
 };
-use manta_app::ui::theme_runtime::{mono_font, palette};
+use manta_app::ui::theme_runtime::{mono_font, mono_font_size, palette};
+use manta_app::ui::tokens::TypeRole;
 use manta_core::connection::WorktreeKey;
 use manta_core::driver::{DriverProvider as _, RoutineDefinition, RoutineInfo, RoutineKind};
 use manta_drivers::manager::ConnectionManager;
 use tokio::runtime::Handle;
 
 use crate::Services;
-use crate::views::data_grid::MONO_SIZE;
 use crate::views::schema_inspector::highlighted_sql;
 
 /// Lucide icon for a routine kind, in the sidebar, the tab strip and the palette.
@@ -148,8 +148,7 @@ impl RoutineView {
                             .min_w_0()
                             .truncate()
                             .font_family(mono_font(cx))
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .type_role(TypeRole::SectionTitle)
                             .text_color(rgb(p.text))
                             .child(title),
                     ),
@@ -209,7 +208,7 @@ impl RoutineView {
                 .flex()
                 .flex_none()
                 .gap_1()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .child(format!("{k}:"))
                 .child(
@@ -246,7 +245,7 @@ impl RoutineView {
                     .when(!has_props, |d| {
                         d.child(
                             div()
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child("Definition"),
                         )
@@ -256,7 +255,7 @@ impl RoutineView {
                 d.child(
                     div()
                         .flex_none()
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child("read-only"),
                 )
@@ -286,7 +285,7 @@ impl Render for RoutineView {
                     .py_4()
                     .child(
                         div()
-                            .text_sm()
+                            .type_role(TypeRole::Body)
                             .text_color(rgb(p.muted))
                             .child("This object no longer exists."),
                     )
@@ -308,7 +307,7 @@ impl Render for RoutineView {
                             .overflow_scroll()
                             .p_3()
                             .font_family(mono_font(cx))
-                            .text_size(px(MONO_SIZE))
+                            .text_size(px(mono_font_size(cx)))
                             .text_color(rgb(p.text))
                             .child(
                                 div()

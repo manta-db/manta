@@ -35,7 +35,9 @@ use manta_app::er::store::{ErLayoutHandle, ErLayoutPrefs, er_layout_key};
 use manta_app::er::{FOOTER_H, HEADER_H, ROW_H};
 use manta_app::explain::layout::{WheelDelta, is_click, wheel_zoom_steps};
 use manta_app::grid::object_ref;
-use manta_app::ui::chrome::{partition_toolbar_actions, segmented_switch, view_toolbar_frame};
+use manta_app::ui::chrome::{
+    TypeStyleExt, partition_toolbar_actions, segmented_switch, view_toolbar_frame,
+};
 use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, composite, ghost_button, icon_button, primary_button,
 };
@@ -43,7 +45,7 @@ use manta_app::ui::shortcuts::{CloseOverlay, ER_DIAGRAM, RefreshErDiagram};
 use manta_app::ui::theme_runtime::{
     current_ui_prefs, mono_font, palette, save_ui_prefs, with_alpha,
 };
-use manta_app::ui::tokens::{ER_CLUSTER_SWATCHES, Palette, highlight_swatch_rgb};
+use manta_app::ui::tokens::{ER_CLUSTER_SWATCHES, Palette, TypeRole, highlight_swatch_rgb};
 use manta_core::connection::EngineKind;
 use manta_core::driver::{IndexInfo, ObjectSchema};
 use tokio::task::AbortHandle;
@@ -1127,7 +1129,7 @@ impl ErDiagramView {
             .bg(rgb(p.bg))
             .border_1()
             .border_color(rgb(p.border))
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .text_color(rgb(p.muted))
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .child(Icon::new(IconName::Database).size(px(12.)).flex_none())
@@ -1209,7 +1211,7 @@ impl ErDiagramView {
                 .child(
                     div()
                         .font_family(mono)
-                        .text_size(px(10.5))
+                        .type_role(TypeRole::Micro)
                         .text_color(rgb(p.muted))
                         .child(count_text),
                 )
@@ -1386,7 +1388,7 @@ impl ErDiagramView {
             .overflow_hidden()
             .gap_1()
             .px_2()
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .child(toolbar_probe)
             .child(self.render_schema_control(&p, cx))
             .child(
@@ -1499,7 +1501,7 @@ impl ErDiagramView {
                         .bg(rgb(p.panel))
                         .border_1()
                         .border_color(rgb(p.border))
-                        .text_size(px(11.))
+                        .type_role(TypeRole::Micro)
                         .text_color(rgb(p.muted))
                         .child("No foreign keys defined"),
                 )
@@ -1776,7 +1778,12 @@ impl ErDiagramView {
                     .size(px(28.))
                     .text_color(rgb(p.muted)),
             )
-            .child(div().text_sm().text_color(rgb(p.muted)).child(message))
+            .child(
+                div()
+                    .type_role(TypeRole::Body)
+                    .text_color(rgb(p.muted))
+                    .child(message),
+            )
             .child(action)
             .children(self.render_toast(cx))
             .into_any_element()
@@ -2167,7 +2174,7 @@ impl ErDiagramView {
                     .justify_center()
                     .font_family(mono.clone())
                     .text_size(px(8.5 * z))
-                    .font_weight(FontWeight::BOLD)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(fg)
                     .child(text)
             };
@@ -2247,7 +2254,7 @@ impl ErDiagramView {
             .border_1()
             .border_color(rgb(p.border))
             .shadow_md()
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .child(
                 icon_button("er-zoom-out", IconName::ZoomOut, "Zoom out")
                     .xsmall()
@@ -2296,7 +2303,7 @@ impl ErDiagramView {
                 let detail = div()
                     .id("er-toast-path")
                     .font_family(mono)
-                    .text_size(px(11.))
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .overflow_hidden()
                     .whitespace_nowrap()
@@ -2327,7 +2334,7 @@ impl ErDiagramView {
                 "Export failed".to_string(),
                 Some(
                     div()
-                        .text_size(px(11.))
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child(err.clone())
                         .into_any_element(),
@@ -2356,7 +2363,7 @@ impl ErDiagramView {
                 .border_color(rgb(p.popover_border))
                 .bg(rgb(p.popover))
                 .shadow_lg()
-                .text_size(px(12.))
+                .type_role(TypeRole::Body)
                 .text_color(rgb(p.text))
                 .child(
                     Icon::new(icon)
@@ -2447,8 +2454,7 @@ impl ErDiagramView {
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .type_role(TypeRole::SectionTitle)
                             .text_color(rgb(p.text))
                             .child(title),
                     )
@@ -2470,7 +2476,7 @@ impl ErDiagramView {
             .size_full()
             .flex()
             .flex_col()
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 if !window.default_prevented() {
                     w_focus
@@ -2511,7 +2517,7 @@ impl ErDiagramView {
                             .min_w_0()
                             .truncate()
                             .font_family(mono)
-                            .text_size(px(11.))
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.text))
                             .child(expr),
                     )
@@ -2525,13 +2531,13 @@ impl ErDiagramView {
                     div()
                         .truncate()
                         .font_family(mono)
-                        .text_size(px(11.))
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.text))
                         .child(expr),
                 )
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child(sub),
                 ),
@@ -2568,7 +2574,7 @@ impl ErDiagramView {
             .when(!in_view, |d| {
                 d.child(
                     div()
-                        .text_size(px(10.))
+                        .type_role(TypeRole::Micro)
                         .text_color(rgb(p.muted))
                         .child("outside focus"),
                 )
@@ -2611,7 +2617,7 @@ impl ErDiagramView {
             .flex()
             .items_center()
             .gap_1p5()
-            .text_size(px(10.5))
+            .type_role(TypeRole::Secondary)
             .text_color(rgb(p.muted))
             .when_some(table.schema.clone(), |d, schema| {
                 d.child(
@@ -2933,7 +2939,7 @@ impl ErDiagramView {
                             .child(
                                 div()
                                     .font_family(mono)
-                                    .text_size(px(11.))
+                                    .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.text))
                                     .child(summary_expr),
                             )
@@ -2953,7 +2959,7 @@ impl ErDiagramView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.muted))
                                     .child(plain_english),
                             ),
@@ -3171,8 +3177,7 @@ fn inspector_heading(title: &'static str, count: Option<usize>, p: &Palette) -> 
         .flex()
         .items_center()
         .gap_1p5()
-        .text_size(px(10.))
-        .font_weight(FontWeight::SEMIBOLD)
+        .type_role(TypeRole::GroupLabel)
         .text_color(rgb(p.muted))
         .child(title);
     match count {
@@ -3181,6 +3186,7 @@ fn inspector_heading(title: &'static str, count: Option<usize>, p: &Palette) -> 
                 .px_1()
                 .rounded(px(7.))
                 .bg(rgb(composite(p.muted, 0.15, p.sidebar2)))
+                .type_role(TypeRole::Micro)
                 .text_color(rgb(p.text))
                 .child(n.to_string()),
         ),
@@ -3195,7 +3201,7 @@ fn inspector_chip(label: impl Into<SharedString>, fg: u32, bg: u32) -> Div {
         .py(px(1.))
         .rounded(px(4.))
         .bg(rgb(bg))
-        .text_size(px(10.))
+        .type_role(TypeRole::Micro)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(fg))
         .child(label.into())
@@ -3267,7 +3273,7 @@ fn render_external_fk_card(
                         .min_w_0()
                         .truncate()
                         .font_family(mono)
-                        .text_size(px(11.))
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.text))
                         .child(expr),
                 )
@@ -3306,7 +3312,7 @@ fn render_index_card(idx: &IndexInfo, p: &Palette, mono: SharedString) -> Div {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(11.))
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.text))
                         .child(idx.name.clone()),
                 )
@@ -3318,7 +3324,7 @@ fn render_index_card(idx: &IndexInfo, p: &Palette, mono: SharedString) -> Div {
             div()
                 .truncate()
                 .font_family(mono)
-                .text_size(px(10.5))
+                .type_role(TypeRole::Micro)
                 .text_color(rgb(p.muted))
                 .child(idx.columns.join(", ")),
         )

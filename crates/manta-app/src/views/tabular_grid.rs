@@ -5096,6 +5096,7 @@ impl TableView {
                                 target,
                                 state,
                                 mono.clone(),
+                                cx,
                                 move |_, _, cx| {
                                     w_open
                                         .update(cx, |this, cx| {
