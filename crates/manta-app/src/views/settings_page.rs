@@ -11,9 +11,10 @@ use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
+use gpui_kit::base::actions::Cancel;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
@@ -34,6 +35,7 @@ use manta_app::ui::prefs::{
     AiAgentPrefs, AiUsagePrefs, HistoryRetentionDays, PageSize, QueryRowLimit, ThemePref, UiPrefs,
     UsageDisplayMode, UsagePopoverDensity,
 };
+use manta_app::ui::shortcuts::CloseOverlay;
 use manta_app::ui::theme_catalog::{
     CoreColorField, ThemeDefinition, ThemeKind, derive_palette,
 };
@@ -759,7 +761,28 @@ impl SettingsPage {
         cx.notify();
     }
 
+    fn handle_escape_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.handle_escape(window, cx) {
+            self.close_settings(window, cx);
+        }
+        cx.stop_propagation();
+    }
+
     pub fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(draft) = &self.theme_editor_draft {
+            let mut closed_picker = false;
+            for sw in &draft.swatches {
+                if sw.picker.read(cx).is_open() {
+                    sw.picker.update(cx, |p, cx| p.set_open(false, cx));
+                    closed_picker = true;
+                }
+            }
+            if closed_picker {
+                self.focus.focus(window, cx);
+                cx.notify();
+                return true;
+            }
+        }
         if self.adding_account_for.is_some() {
             self.adding_account_for = None;
             cx.notify();
@@ -4587,6 +4610,15 @@ impl Render for SettingsPage {
             .id("settings-full-page")
             .track_focus(&self.focus)
             .focus_trap("settings-page-trap", &self.focus)
+            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+                this.handle_escape_action(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                this.handle_escape_action(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Cancel, window, cx| {
+                this.handle_escape_action(window, cx);
+            }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let is_find = ev.keystroke.key == "f"
                     && (ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform);
