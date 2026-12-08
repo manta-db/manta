@@ -1,9 +1,7 @@
 use gpui_kit::Tiling;
 use manta_app::ui::window_chrome::{
-    ChromeLayout, ChromeOs, CornerRadii, TitleBarBreadcrumb, WINDOW_RADIUS, chrome_layout,
-    title_bar_breadcrumb,
+    ChromeLayout, ChromeOs, CornerRadii, WINDOW_RADIUS, chrome_layout,
 };
-use manta_core::connection::EnvTag;
 
 const ROUND: CornerRadii = CornerRadii::all(WINDOW_RADIUS);
 const SQUARE: CornerRadii = CornerRadii::all(0.);
@@ -76,34 +74,4 @@ fn macos_keeps_native_traffic_lights_and_windows_draws_controls() {
     let win = chrome_layout(ChromeOs::Windows, true, false, Tiling::default());
     assert!(win.show_controls);
     assert_eq!(win.corners, SQUARE);
-}
-
-#[test]
-fn breadcrumb_shows_only_when_explorer_collapsed_and_connected() {
-    assert_eq!(
-        title_bar_breadcrumb(false, Some("Prod DB"), Some("orders"), Some(EnvTag::Prod)),
-        None
-    );
-    assert_eq!(title_bar_breadcrumb(true, None, None, None), None);
-    assert_eq!(
-        title_bar_breadcrumb(true, Some("   "), Some("orders"), Some(EnvTag::Prod)),
-        None
-    );
-    assert_eq!(
-        title_bar_breadcrumb(true, Some("Staging"), None, Some(EnvTag::Staging)),
-        Some(TitleBarBreadcrumb {
-            connection_name: "Staging".into(),
-            database: None,
-            env_tag: EnvTag::Staging,
-        })
-    );
-    let connected_only =
-        title_bar_breadcrumb(true, Some("Staging"), None, Some(EnvTag::Staging)).unwrap();
-    assert_eq!(connected_only.label(), "Staging");
-    assert_eq!(connected_only.env_tag, EnvTag::Staging);
-
-    let with_db =
-        title_bar_breadcrumb(true, Some("Prod DB"), Some("orders"), Some(EnvTag::Prod)).unwrap();
-    assert_eq!(with_db.label(), "Prod DB / orders");
-    assert_eq!(with_db.env_tag, EnvTag::Prod);
 }

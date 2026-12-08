@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use gpui_kit::assets::AllAssets;
 use gpui_kit::{App, AssetSource, Result, SharedString};
 
-/// Embedded Manta app logo used in the title bar.
+/// Embedded Manta app logo used in the sidebar header.
 pub const APP_LOGO_ASSET: &str = "logo/manta.png";
 
 const LOGO: &[(&str, &[u8])] = &[(

@@ -47,6 +47,6 @@ pub mod shell_slot;
 pub mod shortcuts_dialog;
 pub mod structure_editor;
 pub mod tabular_grid;
-pub mod title_bar;
 pub mod transfer_dialog;
 pub mod usage_bar;
+pub mod window_frame;

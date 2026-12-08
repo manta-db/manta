@@ -61,7 +61,7 @@ use manta_app::state::{
 use manta_app::table_ops::{TableOpKind, TableOpState};
 use manta_app::table_prefs::default_table_prefs_path;
 use manta_app::ui::brand::agent_icon;
-use manta_app::ui::chrome::{TypeStyleExt as _, card_frame, env_label};
+use manta_app::ui::chrome::{TypeStyleExt as _, card_frame, env_label, prod_safety_strip};
 use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, PaletteTarget};
 use manta_app::settings_state::{SettingsRoute, SettingsSection};
 use manta_app::ui::prefs::{
@@ -82,6 +82,7 @@ use manta_app::ui::theme_runtime::{
 use manta_app::ui::tokens::{
     CARD_GAP, EXPLORER_DEFAULT_WIDTH, EXPLORER_MAX_WIDTH, EXPLORER_MIN_WIDTH, GridDensity,
     RIGHT_DOCK_DEFAULT_WIDTH, RIGHT_DOCK_MAX_WIDTH, RIGHT_DOCK_MIN_WIDTH, TypeRole, UiScale,
+    canvas_color,
 };
 use manta_core::agent::{AgentId, BuiltInAgent, SessionBundle};
 use manta_core::agent_account::{
@@ -148,7 +149,7 @@ use crate::views::tabular_grid::{
     OpenDataRewind, OpenImportData, OpenJump, OpenQueryFromStructure, RequestCompactDensity,
     RequestInspectorToggle, SchemaDirtyChanged, TableSchemaChanged, TableView,
 };
-use crate::views::title_bar::{self, TitleBarProps};
+use crate::views::window_frame;
 use crate::views::usage_bar;
 use explorer_pane::{ConnDropTarget, DraggedConnection, DraggedGroup};
 use workspace_pane::{DraggedLayout, DraggedObject, DraggedTab, TabDrag};
@@ -4298,19 +4299,11 @@ impl Shell {
         }
     }
 
-    /// Toggles `RightDock` on the `Approvals` tab (`Ctrl+Shift+A` or Title Bar shield).
+    /// Toggles `RightDock` on the `Approvals` tab (`Ctrl+Shift+A` or the tab row's Approvals toggle).
     pub(crate) fn toggle_approvals(&mut self, cx: &mut Context<Self>) {
         self.right_dock.toggle_tab(RightDockTab::Approvals);
         self.sync_right_dock_pref(cx);
         cx.notify();
-    }
-
-    /// Approvals waiting for a decision, across every worktree.
-    fn pending_approvals(&self) -> usize {
-        self.state
-            .all_cards()
-            .filter(|r| r.state == ApprovalState::Pending)
-            .count()
     }
 
     pub(crate) fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -8206,20 +8199,13 @@ impl Render for Shell {
         let explorer_collapsed = self.ui_prefs.explorer_collapsed;
         let explorer_visible = !explorer_collapsed;
         let right_dock_visible = self.right_dock.open;
-        let selected_conn = self
+        // Stays visible for a selected Prod connection in every state, above the tab row.
+        let prod_strip = self
             .state
             .selected_connection()
-            .and_then(|id| self.connection(id));
-        let connection_name = selected_conn.map(|c| c.name.as_str());
-        let env_tag = selected_conn.map(|c| c.env_tag);
-        let active_db = selected_conn.and_then(|conn| {
-            self.state
-                .active_worktree_key()
-                .filter(|k| k.connection_id == conn.id)
-                .map(|k| k.database.as_str())
-        });
-        let pending = self.pending_approvals();
-        let chrome = title_bar::chrome(window);
+            .and_then(|id| self.connection(id))
+            .and_then(|c| prod_safety_strip(c.env_tag));
+        let chrome = window_frame::chrome(window);
         let corners = chrome.corners;
         let show_usage_bar = self.ui_prefs.ai_usage.show_bottom_bar && self.settings_page.is_none();
         // Surfaces that touch a window corner follow the frame's rounding (GPUI clips to
@@ -8239,6 +8225,8 @@ impl Render for Shell {
         } else {
             0.
         });
+        let main_tl = px(if explorer_visible { 0. } else { corners.top_left });
+        let main_br = px(if show_usage_bar { 0. } else { corners.bottom_right });
         if right_dock_visible && self.right_dock.tab == RightDockTab::Inspector {
             self.sync_active_inspector(window, cx);
         }
@@ -8255,7 +8243,7 @@ impl Render for Shell {
             .id("shell")
             .key_context(shortcuts::WORKSPACE)
             .track_focus(&self.focus)
-            // A press on empty space (the title bar, a drawer, a tab-strip gap) leaves keyboard
+            // A press on empty space (the tab-row gap, a drawer) leaves keyboard
             // focus where it is: this element's own listener runs before its `track_focus` one
             // in the bubble phase, so the root never takes focus from a press (`on_focus_lost`
             // still restores it when nothing has focus). Inputs, editors, buttons and the
@@ -8325,73 +8313,81 @@ impl Render for Shell {
             .rounded_tr(px(corners.top_right))
             .rounded_bl(px(corners.bottom_left))
             .rounded_br(px(corners.bottom_right))
-            .child(title_bar::render(
-                TitleBarProps {
-                    explorer_collapsed,
-                    right_dock_open: right_dock_visible,
-                    connection_name,
-                    database: active_db,
-                    env_tag,
-                    pending,
-                    chrome,
-                },
-                window,
-                cx,
-            ))
-            .when_some(bridge_error, |d, err| {
-                d.child(
-                    div()
-                        .px_3()
-                        .py_1()
-                        .border_b_1()
-                        .border_color(rgb(p.border))
-                        .type_role(TypeRole::Secondary)
-                        .text_color(rgb(p.danger))
-                        .child(format!("Agent bridge unavailable: {err}")),
-                )
-            })
-            .child(
-                div().flex_1().min_h_0().child({
-                    let scale = ui_scale_factor(cx);
-                    // A collapsed column renders nothing; the group keeps its width for when
-                    // it reopens. `fixed` hands the freed space to the workspace only.
-                    h_resizable("manta-panes")
-                        .child(
-                            resizable_panel()
-                                .size(px(EXPLORER_DEFAULT_WIDTH * scale))
-                                .size_range(
-                                    px(EXPLORER_MIN_WIDTH * scale)..px(EXPLORER_MAX_WIDTH * scale),
-                                )
-                                .fixed()
-                                .visible(explorer_visible)
-                                .children(explorer_visible.then(|| {
-                                    pane_slot(&self.explorer_slot, explorer_bl, cx)
-                                })),
+            .child(div().flex_1().min_h_0().child({
+                let scale = ui_scale_factor(cx);
+                let tab_row = workspace_pane::tab_row(self, chrome, window, cx);
+                // The main column sits on the canvas and rounds the window corners it touches.
+                let main_column = div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .bg(rgb(canvas_color(&p)))
+                    .rounded_tl(main_tl)
+                    .rounded_tr(px(corners.top_right))
+                    .rounded_bl(center_bl)
+                    .rounded_br(main_br)
+                    .children(prod_strip.map(|strip| {
+                        // Inset so the 2px strip stays inside the rounded top corners.
+                        strip.w_auto().ml(main_tl).mr(px(corners.top_right))
+                    }))
+                    .child(tab_row)
+                    .when_some(bridge_error, |d, err| {
+                        d.child(
+                            div()
+                                .px_3()
+                                .py_1()
+                                .border_b_1()
+                                .border_color(rgb(p.border))
+                                .type_role(TypeRole::Secondary)
+                                .text_color(rgb(p.danger))
+                                .child(format!("Agent bridge unavailable: {err}")),
                         )
-                        .child(resizable_panel().child(center))
-                        .child(
-                            resizable_panel()
-                                .size(px(RIGHT_DOCK_DEFAULT_WIDTH * scale))
-                                .size_range(
-                                    px(RIGHT_DOCK_MIN_WIDTH * scale)
-                                        ..px(RIGHT_DOCK_MAX_WIDTH * scale),
-                                )
-                                .fixed()
-                                .visible(right_dock_visible)
-                                .children(right_dock_visible.then(|| {
-                                    div()
-                                        .size_full()
-                                        .mr(px(CARD_GAP))
-                                        .mb(px(CARD_GAP))
-                                        .child(
-                                            card_frame(&p, false).size_full().child(
-                                                right_dock::render(self, inspector, database, cx),
-                                            ),
+                    })
+                    .child(
+                        div().flex_1().min_h_0().child(
+                            h_resizable("manta-panes")
+                                .child(resizable_panel().child(center))
+                                .child(
+                                    resizable_panel()
+                                        .size(px(RIGHT_DOCK_DEFAULT_WIDTH * scale))
+                                        .size_range(
+                                            px(RIGHT_DOCK_MIN_WIDTH * scale)
+                                                ..px(RIGHT_DOCK_MAX_WIDTH * scale),
                                         )
-                                })),
-                        )
-                }),
-            )
+                                        .fixed()
+                                        .visible(right_dock_visible)
+                                        .children(right_dock_visible.then(|| {
+                                            div()
+                                                .size_full()
+                                                .mr(px(CARD_GAP))
+                                                .mb(px(CARD_GAP))
+                                                .child(card_frame(&p, false).size_full().child(
+                                                    right_dock::render(
+                                                        self, inspector, database, cx,
+                                                    ),
+                                                ))
+                                        })),
+                                ),
+                        ),
+                    );
+                // A collapsed column renders nothing; the group keeps its width for when it
+                // reopens. `fixed` hands the freed space to the other column only.
+                h_resizable("manta-shell")
+                    .child(
+                        resizable_panel()
+                            .size(px(EXPLORER_DEFAULT_WIDTH * scale))
+                            .size_range(
+                                px(EXPLORER_MIN_WIDTH * scale)..px(EXPLORER_MAX_WIDTH * scale),
+                            )
+                            .fixed()
+                            .visible(explorer_visible)
+                            .children(
+                                explorer_visible
+                                    .then(|| pane_slot(&self.explorer_slot, explorer_bl, cx)),
+                            ),
+                    )
+                    .child(resizable_panel().child(main_column))
+            }))
             .when(show_usage_bar, |d| {
                 d.child(usage_bar::render(
                     self,

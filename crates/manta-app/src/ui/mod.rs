@@ -1,7 +1,7 @@
 //! UI foundation. `tokens`, `prefs`, `palette_search`, `theme_catalog`, `theme_store` and
 //! `theme_vscode` are GPUI-free; `theme_runtime`, `assets`, `brand`, `chrome` and `components`
-//! wire them into GPUI; `shortcuts` holds the key bindings; `window_chrome` decides the merged
-//! title bar's controls and corners.
+//! wire them into GPUI; `shortcuts` holds the key bindings; `window_chrome` decides the window
+//! controls and corners.
 
 pub mod assets;
 pub mod brand;

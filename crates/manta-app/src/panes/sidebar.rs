@@ -37,6 +37,7 @@ use super::explorer_pane::{
 };
 use crate::views::connection_import_dialog::ImportTab;
 use crate::views::plus_menu::menu_item;
+use crate::views::window_frame;
 
 const HELP_MENU_WIDTH: f32 = 234.;
 
@@ -51,18 +52,21 @@ const CHANGELOG_URL: &str = "https://github.com/manta-db/manta/releases";
 const ISSUES_URL: &str = "https://github.com/manta-db/manta/issues";
 const GITHUB_URL: &str = "https://github.com/manta-db/manta";
 
-pub(super) fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
+pub(super) fn render(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) -> Div {
     let p = palette(cx);
     let scale = ui_scale_factor(cx);
+    let top_left = px(window_frame::chrome(window).corners.top_left);
     div()
         .size_full()
         .flex()
         .flex_col()
         .overflow_hidden()
         .bg(rgb(p.sidebar))
+        // The sidebar touches the window's top-left corner, so it rounds its own corner.
+        .rounded_tl(top_left)
         .border_r_1()
         .border_color(rgb(p.border))
-        .child(header(&p, cx))
+        .child(header(&p, top_left, window, cx))
         .child(
             div().flex_1().min_h_0().child(
                 v_resizable("sidebar-split")
@@ -83,12 +87,25 @@ pub(super) fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
         .child(footer(shell, &p, cx))
 }
 
-fn header(p: &Palette, cx: &mut Context<Shell>) -> Div {
-    div()
+/// The header doubles as the window's drag area; on macOS the traffic lights sit at its left.
+fn header(
+    p: &Palette,
+    top_left: Pixels,
+    window: &mut Window,
+    cx: &mut Context<Shell>,
+) -> Stateful<Div> {
+    window_frame::drag_region("sidebar-header", window, cx)
         .h(ui_rem(SIDEBAR_HEADER_HEIGHT))
         .flex_none()
-        .pl_3()
+        .map(|d| {
+            if cfg!(target_os = "macos") {
+                d.pl(px(window_frame::TRAFFIC_LIGHTS_WIDTH))
+            } else {
+                d.pl_3()
+            }
+        })
         .pr_2()
+        .rounded_tl(top_left)
         .flex()
         .items_center()
         .gap_2()

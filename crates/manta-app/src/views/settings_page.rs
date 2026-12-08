@@ -49,7 +49,7 @@ use manta_app::ui::theme_store::{export_theme_json, slugify_theme_id};
 use manta_app::ui::theme_vscode::import_theme_json;
 use manta_app::ui::tokens::{
     DEFAULT_MONO_FONT_SIZE, GridDensity, MAX_MONO_FONT_SIZE, MIN_MONO_FONT_SIZE, Palette,
-    TITLE_BAR_HEIGHT, TypeRole, UiScale, contrast,
+    TypeRole, UiScale, contrast,
 };
 use manta_app::usage_state::{
     UsageStore, format_snapshot_compact, headline_metric_badge, meter_tone,
@@ -64,6 +64,7 @@ use manta_core::connection::ConnectionConfig;
 use crate::views::usage_bar::{
     agent_icon_tile, meter_color, progress_track, refresh_icon, render_stacked_progress_rows,
 };
+use crate::views::window_frame;
 
 const SIDEBAR_WIDTH: f32 = 236.;
 const TOPBAR_HEIGHT: f32 = 44.;
@@ -1088,6 +1089,10 @@ impl SettingsPage {
             .id("settings-back-to-app")
             .h(ui_rem(TOPBAR_HEIGHT))
             .px_3p5()
+            // The macOS traffic lights sit at the window's top-left, over this row.
+            .when(cfg!(target_os = "macos"), |d| {
+                d.pl(px(window_frame::TRAFFIC_LIGHTS_WIDTH))
+            })
             .flex()
             .items_center()
             .gap_2()
@@ -1240,7 +1245,14 @@ impl SettingsPage {
             )
     }
 
-    fn render_topbar(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+    /// The page's top bar is the window's drag area while it is open, with the window controls
+    /// at its right end.
+    fn render_topbar(
+        &self,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let crumb = if !self.search_query.trim().is_empty() {
             div()
                 .flex()
@@ -1266,6 +1278,7 @@ impl SettingsPage {
                 .child(
                     div()
                         .id("settings-crumb-agents")
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                         .px_1()
                         .corner_sm()
                         .text_color(rgb(p.muted))
@@ -1303,6 +1316,7 @@ impl SettingsPage {
                 .child(
                     div()
                         .id("settings-crumb-appearance")
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                         .px_1()
                         .corner_sm()
                         .text_color(rgb(p.muted))
@@ -1340,16 +1354,18 @@ impl SettingsPage {
                 )
         };
 
-        div()
+        let chrome = window_frame::chrome(window);
+        window_frame::drag_region("settings-drag", window, cx)
             .h(ui_rem(TOPBAR_HEIGHT))
             .flex_none()
-            .px_5()
+            .pl_5()
+            .when(!chrome.show_controls, |d| d.pr_5())
             .border_b_1()
             .border_color(rgb(p.border))
             .flex()
             .items_center()
-            .justify_between()
-            .child(crumb)
+            .gap_2()
+            .child(crumb.flex_1())
             .child(
                 div()
                     .id("settings-close-btn")
@@ -1363,11 +1379,16 @@ impl SettingsPage {
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.text)))
                     .tooltip(|w, cx| Tooltip::new("Back to app (Esc)").build(w, cx))
+                    // A press here is a click, never the start of a window move.
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.close_settings(window, cx);
                     }))
                     .child(Icon::new(IconName::Close).size_4()),
             )
+            .when(chrome.show_controls, |d| {
+                d.child(window_frame::window_controls(chrome, window, cx))
+            })
     }
 
     // ─── Search Results ───────────────────────────────────────────────────────
@@ -4558,8 +4579,9 @@ fn warning_banner(color: u32, text: String) -> Div {
 }
 
 impl Render for SettingsPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
+        let corners = window_frame::chrome(window).corners;
 
         let body_content = if !self.search_query.trim().is_empty() {
             self.render_search_results(&p, cx)
@@ -4607,14 +4629,25 @@ impl Render for SettingsPage {
                 }
             }))
             .absolute()
-            .top(ui_rem(TITLE_BAR_HEIGHT))
+            .top(px(0.))
             .left_0()
             .right_0()
             .bottom_0()
+            // Presses must not reach the shell's drag areas (sidebar header, tab row) beneath.
+            .occlude()
             .bg(rgb(p.bg))
+            // The page covers the whole window, so it rounds the window's corners itself.
+            .rounded_tl(px(corners.top_left))
+            .rounded_tr(px(corners.top_right))
+            .rounded_bl(px(corners.bottom_left))
+            .rounded_br(px(corners.bottom_right))
             .flex()
             .overflow_hidden()
-            .child(self.render_sidebar(&p, cx))
+            .child(
+                self.render_sidebar(&p, cx)
+                    .rounded_tl(px(corners.top_left))
+                    .rounded_bl(px(corners.bottom_left)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -4622,7 +4655,7 @@ impl Render for SettingsPage {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(self.render_topbar(&p, cx))
+                    .child(self.render_topbar(&p, window, cx))
                     .child(
                         div()
                             .id("settings-page-scroll")

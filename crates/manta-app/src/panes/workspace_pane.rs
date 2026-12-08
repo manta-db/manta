@@ -1,8 +1,11 @@
 //! Center pane: `ConnectionHub` when no connection is selected, connecting / SSH host-key /
-//! error state while a selected connection has no active database, or the active worktree's
-//! tab row and the active layout's panes as cards on the canvas (`Agent`, `Table`, `Schema`,
+//! error state while a selected connection has no active database, or the active layout's panes
+//! as cards on the canvas (`Agent`, `Table`, `Schema`,
 //! `NewTable`, `Query`, `Result`, `ErDiagram`, `Routine`, `CompareSync`, `ServerDashboard`).
 //! Inactive layouts are not rendered; their views stay alive in the shell.
+//!
+//! The tab row (`tab_row`) sits above the center and the Right Dock in the shell's main column;
+//! it is also the window's drag area and holds the window controls.
 //!
 //! An agent pane with a pending approval shows a one-line strip with Review; the cards
 //! themselves live in `RightDock` (`Approvals` tab).
@@ -20,7 +23,7 @@ use manta_app::state::{
 };
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::{
-    TypeStyleExt, card_frame, empty_state, pane_header_frame, prod_safety_strip, ui_rem,
+    TypeStyleExt, card_frame, empty_state, pane_header_frame, ui_rem,
 };
 use manta_app::ui::components::{
     card, empty_view, engine_badge, env_dot, focus_on_press, ghost_button, icon_button,
@@ -28,6 +31,7 @@ use manta_app::ui::components::{
 };
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_app::ui::tokens::{CARD_GAP, Palette, RADIUS_LG, TAB_ROW_HEIGHT, TypeRole, canvas_color};
+use manta_app::ui::window_chrome::ChromeLayout;
 use manta_core::approval::ApprovalState;
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 
@@ -37,6 +41,7 @@ use crate::views::import_status::{self, ImportToastActions};
 use crate::views::plus_menu::plus_menu;
 use crate::views::right_dock;
 use crate::views::routine_view::routine_icon;
+use crate::views::window_frame;
 
 /// One line under an agent pane while it has a `Pending` approval (the oldest): what it wants and
 /// a Review button. Approve and Reject live only in the Approvals panel.
@@ -149,15 +154,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     else {
         return pane.child(div().flex_1().min_h_0().child(connection_hub::render(shell, cx)));
     };
-    // Stays visible for a Prod connection in every state below, above the tab row.
-    let pane = pane.children(prod_safety_strip(conn.env_tag));
-    let (Some(key), Some(worktree)) = (
-        shell
-            .state
-            .active_worktree_key()
-            .filter(|k| k.connection_id == conn.id),
-        shell.state.active_worktree(),
-    ) else {
+    let Some((key, worktree)) = shown_worktree(shell) else {
         return pane.child(render_pending_connection(shell, conn, cx));
     };
     let body = if worktree.tabs.is_empty() {
@@ -210,21 +207,20 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
         )
     });
 
-    pane.child(tab_row(shell, key, worktree, cx))
-        .child(
-            div()
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .bg(rgb(canvas_color(&p)))
-                .pt_0()
-                .px(px(CARD_GAP))
-                .pb(px(CARD_GAP))
-                .child(div().flex_1().min_w_0().h_full().child(body))
-                .children(import_toast),
-        )
-        .children(import_strip)
+    pane.child(
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .bg(rgb(canvas_color(&p)))
+            .pt_0()
+            .px(px(CARD_GAP))
+            .pb(px(CARD_GAP))
+            .child(div().flex_1().min_w_0().h_full().child(body))
+            .children(import_toast),
+    )
+    .children(import_strip)
 }
 
 fn render_pending_connection(
@@ -586,58 +582,120 @@ fn plus_slot(shell: &Shell, cx: &mut Context<Shell>) -> Div {
         .child(plus_menu(shell, &shell.plus_menu, cx))
 }
 
-/// The tab row on the canvas: one pill per layout, then the "+" menu, then a free slot.
-fn tab_row(
+/// The worktree whose layouts the center shows: none while a data file is open, on the hub, or
+/// while the selected connection has no active database.
+fn shown_worktree(shell: &Shell) -> Option<(&WorktreeKey, &WorktreeState)> {
+    if shell.data_file_view.is_some() {
+        return None;
+    }
+    let conn = shell
+        .state
+        .selected_connection()
+        .and_then(|id| shell.connection(id))?;
+    let key = shell
+        .state
+        .active_worktree_key()
+        .filter(|k| k.connection_id == conn.id)?;
+    Some((key, shell.state.active_worktree()?))
+}
+
+/// The top row of the main column, in every state: with the sidebar hidden its toggle and search
+/// lead; then one pill per layout and the "+" menu while a worktree is shown; then the free space,
+/// which drags the window and takes tab/object drops as a new layout; then the panel toggles and
+/// the window controls. No background: it sits on the main column's canvas.
+pub fn tab_row(
     shell: &Shell,
-    key: &WorktreeKey,
-    worktree: &WorktreeState,
+    chrome: ChromeLayout,
+    window: &mut Window,
     cx: &mut Context<Shell>,
 ) -> Div {
-    let p = palette(cx);
-    let (slot_key, len) = (key.clone(), worktree.layouts().tabs().len());
-    let items = worktree
-        .layouts()
-        .tabs()
-        .iter()
-        .map(|layout| layout_tab_item(shell, key, worktree, layout, cx))
-        .collect::<Vec<_>>();
+    let sidebar_hidden = shell.ui_prefs.explorer_collapsed;
+    let shown = shown_worktree(shell);
+    let leading = sidebar_hidden.then(|| {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .child(
+                icon_button(
+                    "tab-row-sidebar-toggle",
+                    IconName::PanelLeftOpen,
+                    "Show Sidebar (Ctrl+B)",
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_explorer(cx))),
+            )
+            .child(
+                icon_button("tab-row-search", IconName::Search, "Search (Ctrl+K)").on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.open_palette(None, window, cx)
+                    }),
+                ),
+            )
+    });
+    let tabs = shown.map(|(key, worktree)| {
+        let items = worktree
+            .layouts()
+            .tabs()
+            .iter()
+            .map(|layout| layout_tab_item(shell, key, worktree, layout, cx))
+            .collect::<Vec<_>>();
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .children(items)
+            .child(plus_slot(shell, cx))
+    });
+    let mut spacer = window_frame::drag_region("tab-row-drag", window, cx)
+        .flex_1()
+        .h_full();
+    if let Some((key, worktree)) = shown {
+        let (slot_key, len) = (key.clone(), worktree.layouts().tabs().len());
+        spacer = spacer
+            .on_drag_move(cx.listener(
+                move |this, e: &DragMoveEvent<DraggedTab>, _, cx| {
+                    if !e.bounds.contains(&e.event.position) {
+                        this.leave_drop_target(|t| matches!(t, DropTarget::NewLayout(_)), cx);
+                        return;
+                    }
+                    let dragged = e.drag(cx);
+                    if dragged.key != slot_key {
+                        return;
+                    }
+                    let tab = dragged.tab;
+                    this.set_drop_target(&slot_key, tab, Some(DropTarget::NewLayout(len)), cx);
+                },
+            ))
+            .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
+                this.drop_tab(dragged, DropAnchor::TabRow, window, cx);
+            }))
+            .on_drop(cx.listener(move |this, dragged: &DraggedObject, window, cx| {
+                this.drop_object(dragged, DropAnchor::TabRow, window, cx);
+            }));
+    }
     div()
         .h(ui_rem(TAB_ROW_HEIGHT))
         .flex()
         .flex_none()
         .items_center()
         .gap_1()
-        .px_2()
-        .bg(rgb(canvas_color(&p)))
-        .children(items)
-        .child(plus_slot(shell, cx))
-        .child(
-            div()
-                .id("tab-row-new-layout")
-                .flex_1()
-                .h_full()
-                .on_drag_move(cx.listener(
-                    move |this, e: &DragMoveEvent<DraggedTab>, _, cx| {
-                        if !e.bounds.contains(&e.event.position) {
-                            this.leave_drop_target(|t| matches!(t, DropTarget::NewLayout(_)), cx);
-                            return;
-                        }
-                        let dragged = e.drag(cx);
-                        if dragged.key != slot_key {
-                            return;
-                        }
-                        let tab = dragged.tab;
-                        this.set_drop_target(&slot_key, tab, Some(DropTarget::NewLayout(len)), cx);
-                    },
-                ))
-                .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
-                    this.drop_tab(dragged, DropAnchor::TabRow, window, cx);
-                }))
-                .on_drop(cx.listener(move |this, dragged: &DraggedObject, window, cx| {
-                    this.drop_object(dragged, DropAnchor::TabRow, window, cx);
-                })),
-        )
+        .map(|d| {
+            // The macOS traffic lights sit at the row's left while the sidebar is hidden.
+            if cfg!(target_os = "macos") && sidebar_hidden {
+                d.pl(px(window_frame::TRAFFIC_LIGHTS_WIDTH))
+            } else {
+                d.pl_2()
+            }
+        })
+        .when(!chrome.show_controls, |d| d.pr_2())
+        .children(leading)
+        .children(tabs)
+        .child(spacer)
         .child(right_dock::panel_toggles(shell, cx))
+        .when(chrome.show_controls, |d| {
+            d.child(window_frame::window_controls(chrome, window, cx))
+        })
 }
 
 /// A layout's pill in the tab row, named by its lead pane (icon, title, running dot). The

@@ -50,7 +50,7 @@ pub(crate) fn header_info(shell: &Shell) -> Option<(String, WorktreeKey)> {
     Some((format!("{} / {}", conn.name, key.database), key.clone()))
 }
 
-pub(super) fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
+pub(super) fn render(shell: &Shell, _: &mut Window, cx: &mut Context<Shell>) -> Div {
     let p = palette(cx);
     let Some((conn, key)) = active(shell) else {
         return div().size_full().child(empty_view(IconName::Database, "Not connected", cx));
