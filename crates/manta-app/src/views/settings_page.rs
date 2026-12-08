@@ -819,6 +819,7 @@ impl SettingsPage {
             let route = SettingsRoute {
                 section: item.section,
                 agent_detail: item.agent_detail,
+                theme_editor: false,
             };
             div()
                 .id(("settings-search-hit", idx))

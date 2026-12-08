@@ -8,7 +8,10 @@ use manta_core::agent::AgentId;
 use manta_core::connection::WorktreeKey;
 use manta_core::driver::RoutineInfo;
 
-use super::shortcuts::{SETTINGS_SHORTCUT_LABEL, SHORTCUTS_SHORTCUT_LABEL};
+use super::shortcuts::{
+    SETTINGS_SHORTCUT_LABEL, SHORTCUTS_SHORTCUT_LABEL, ZOOM_IN_SHORTCUT_LABEL,
+    ZOOM_OUT_SHORTCUT_LABEL, ZOOM_RESET_SHORTCUT_LABEL,
+};
 use crate::state::TabId;
 
 /// Most rows the palette shows for one query.
@@ -41,6 +44,16 @@ pub enum AppAction {
     ThemeLight,
     ThemeDark,
     ThemeSystem,
+    /// Opens Settings → Appearance to browse and switch themes.
+    SwitchTheme,
+    /// Opens Settings → Appearance to import a Manta or VS Code JSONC theme.
+    ImportTheme,
+    /// Increases the global UI scale by one step.
+    ZoomIn,
+    /// Decreases the global UI scale by one step.
+    ZoomOut,
+    /// Resets the global UI scale to 100%.
+    ZoomReset,
     /// Collapses or reopens the unified Explorer sidebar.
     ToggleExplorer,
     /// Opens or closes the unified right dock.
@@ -101,6 +114,9 @@ impl AppAction {
             Self::OpenCompareSync => Some("Ctrl+Shift+Y"),
             Self::OpenSettings => Some(SETTINGS_SHORTCUT_LABEL),
             Self::OpenShortcuts => Some(SHORTCUTS_SHORTCUT_LABEL),
+            Self::ZoomIn => Some(ZOOM_IN_SHORTCUT_LABEL),
+            Self::ZoomOut => Some(ZOOM_OUT_SHORTCUT_LABEL),
+            Self::ZoomReset => Some(ZOOM_RESET_SHORTCUT_LABEL),
             _ => None,
         }
     }
@@ -235,5 +251,56 @@ mod tests {
             },
         ];
         assert_eq!(search(&items, "compare", None), [1, 0]);
+    }
+
+    #[test]
+    fn theme_and_zoom_actions_have_expected_shortcuts_and_rank() {
+        assert_eq!(AppAction::SwitchTheme.shortcut(), None);
+        assert_eq!(AppAction::ImportTheme.shortcut(), None);
+        let (exp_in, exp_out, exp_reset) = if cfg!(target_os = "macos") {
+            ("Cmd+=", "Cmd+-", "Cmd+0")
+        } else {
+            ("Ctrl+=", "Ctrl+-", "Ctrl+0")
+        };
+        assert_eq!(AppAction::ZoomIn.shortcut(), Some(exp_in));
+        assert_eq!(AppAction::ZoomOut.shortcut(), Some(exp_out));
+        assert_eq!(AppAction::ZoomReset.shortcut(), Some(exp_reset));
+
+        let items = vec![
+            PaletteItem {
+                title: "Appearance: Switch Theme…".into(),
+                subtitle: None,
+                kind: PaletteKind::Action,
+                target: PaletteTarget::Action(AppAction::SwitchTheme),
+            },
+            PaletteItem {
+                title: "Appearance: Import Theme…".into(),
+                subtitle: None,
+                kind: PaletteKind::Action,
+                target: PaletteTarget::Action(AppAction::ImportTheme),
+            },
+            PaletteItem {
+                title: "Zoom In (UI Scale)".into(),
+                subtitle: None,
+                kind: PaletteKind::Action,
+                target: PaletteTarget::Action(AppAction::ZoomIn),
+            },
+            PaletteItem {
+                title: "Zoom Out (UI Scale)".into(),
+                subtitle: None,
+                kind: PaletteKind::Action,
+                target: PaletteTarget::Action(AppAction::ZoomOut),
+            },
+            PaletteItem {
+                title: "Reset UI Scale (100%)".into(),
+                subtitle: None,
+                kind: PaletteKind::Action,
+                target: PaletteTarget::Action(AppAction::ZoomReset),
+            },
+        ];
+        assert_eq!(search(&items, "switch theme", None), [0]);
+        assert_eq!(search(&items, "import theme", None), [1]);
+        assert_eq!(search(&items, "zoom", None), [2, 3]);
+        assert_eq!(search(&items, "reset ui scale", None), [4]);
     }
 }

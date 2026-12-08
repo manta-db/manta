@@ -50,6 +50,12 @@ gpui_kit::actions!(
         OpenSettings,
         /// Opens the Keyboard Shortcuts reference dialog (Ctrl+/, Cmd+/ on macOS).
         OpenShortcuts,
+        /// Increases global UI scale by one step (Ctrl+= / Ctrl++, Cmd+= / Cmd++ on macOS).
+        ZoomIn,
+        /// Decreases global UI scale by one step (Ctrl+-, Cmd+- on macOS).
+        ZoomOut,
+        /// Resets global UI scale to 100% (Ctrl+0, Cmd+0 on macOS).
+        ZoomReset,
         /// Closes the palette or the "+" menu (Esc).
         CloseOverlay,
         /// Moves a list highlight up (palette, "+" menu).
@@ -302,19 +308,31 @@ pub const SHORTCUTS_SHORTCUT_LABEL: &str = if cfg!(target_os = "macos") {
 } else {
     "Ctrl+/"
 };
+/// Display label for [`ZoomIn`].
+pub const ZOOM_IN_SHORTCUT_LABEL: &str = os_chord("Cmd+=", "Ctrl+=");
+/// Display label for [`ZoomOut`].
+pub const ZOOM_OUT_SHORTCUT_LABEL: &str = os_chord("Cmd+-", "Ctrl+-");
+/// Display label for [`ZoomReset`].
+pub const ZOOM_RESET_SHORTCUT_LABEL: &str = os_chord("Cmd+0", "Ctrl+0");
 
-/// Whether an app chord stays active while a terminal has focus: only Ctrl+Shift+A
-/// (approvals), Ctrl+Shift+B (right dock) and Ctrl+Shift+P (palette).
+/// Whether an app chord stays active while a terminal has focus:
+/// - `Ctrl+Shift+A` (approvals), `Ctrl+Shift+B` (right dock), `Ctrl+Shift+P` (palette)
+/// - Zoom shortcuts: `Ctrl+=`/`Ctrl++`/`Ctrl+-`/`Ctrl+0` and macOS `Cmd+=`/`Cmd++`/`Cmd+-`/`Cmd+0`.
 pub fn allowed_in_terminal(ks: &Keystroke) -> bool {
     let m = &ks.modifiers;
-    m.control
+    if m.alt || m.function {
+        return false;
+    }
+    let is_terminal_ctrl_shift = m.control
         && m.shift
-        && !m.alt
         && !m.platform
-        && !m.function
         && ["a", "b", "p"]
             .iter()
-            .any(|k| ks.key.eq_ignore_ascii_case(k))
+            .any(|k| ks.key.eq_ignore_ascii_case(k));
+    let is_zoom_chord = !m.shift
+        && (m.control ^ m.platform)
+        && matches!(ks.key.as_str(), "=" | "+" | "-" | "0");
+    is_terminal_ctrl_shift || is_zoom_chord
 }
 
 fn host_os() -> OperatingSystem {
@@ -357,9 +375,27 @@ pub fn effective_binding<'a>(
         .unwrap_or(default)
 }
 
+const fn zoom_chords_for(macos: bool) -> (&'static str, &'static str, &'static str, &'static str) {
+    if macos {
+        ("cmd-=", "cmd-+", "cmd--", "cmd-0")
+    } else {
+        ("ctrl-=", "ctrl-+", "ctrl--", "ctrl-0")
+    }
+}
+
+fn zoom_bindings_for(macos: bool) -> Vec<KeyBinding> {
+    let (zoom_in, zoom_in_alt, zoom_out, zoom_reset) = zoom_chords_for(macos);
+    vec![
+        app_binding(zoom_in, ZoomIn),
+        app_binding(zoom_in_alt, ZoomIn),
+        app_binding(zoom_out, ZoomOut),
+        app_binding(zoom_reset, ZoomReset),
+    ]
+}
+
 /// Every default app binding: the shortcuts, then list navigation inside the palette and "+" menu.
 pub fn key_bindings() -> Vec<KeyBinding> {
-    vec![
+    let mut bindings = vec![
         app_binding("ctrl-k", OpenPalette),
         app_binding("ctrl-shift-p", OpenPalette),
         app_binding("ctrl-o", OpenTable),
@@ -422,7 +458,9 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("left", SelectCellLeft, Some(QUERY_RESULT_GRID)),
         KeyBinding::new("right", SelectCellRight, Some(QUERY_RESULT_GRID)),
         KeyBinding::new(REFRESH_ER_KEYS, RefreshErDiagram, Some(ER_DIAGRAM)),
-    ]
+    ];
+    bindings.extend(zoom_bindings_for(cfg!(target_os = "macos")));
+    bindings
 }
 
 fn load_dynamic_binding(
@@ -464,6 +502,9 @@ pub fn swallow_app_shortcuts<E: InteractiveElement>(el: E) -> E {
         .on_action(|_: &OpenCompareSync, _, _| {})
         .on_action(|_: &OpenSettings, _, _| {})
         .on_action(|_: &OpenShortcuts, _, _| {})
+        .on_action(|_: &ZoomIn, _, _| {})
+        .on_action(|_: &ZoomOut, _, _| {})
+        .on_action(|_: &ZoomReset, _, _| {})
 }
 
 /// One entry in the Keyboard Shortcuts reference & customization catalog.
@@ -492,7 +533,14 @@ const fn os_chord(macos: &'static str, other: &'static str) -> &'static str {
 
 /// Formats a GPUI keystroke string (`"ctrl-shift-k"`) into display form (`"Ctrl+Shift+K"`).
 pub fn format_binding_label(binding: &str) -> String {
-    binding
+    let (prefix, trailing_dash) = if binding == "-" {
+        ("", true)
+    } else if let Some(rest) = binding.strip_suffix("--") {
+        (rest, true)
+    } else {
+        (binding, false)
+    };
+    let mut labels: Vec<String> = prefix
         .split('-')
         .filter(|p| !p.is_empty())
         .map(|part| match part.to_ascii_lowercase().as_str() {
@@ -514,8 +562,11 @@ pub fn format_binding_label(binding: &str) -> String {
                 }
             }
         })
-        .collect::<Vec<_>>()
-        .join("+")
+        .collect();
+    if trailing_dash {
+        labels.push("-".to_string());
+    }
+    labels.join("+")
 }
 
 /// Converts a captured GPUI [`Keystroke`] into a persistable binding string, returning `None`
@@ -621,6 +672,24 @@ pub fn shortcut_reference_entries() -> Vec<ShortcutEntry> {
             id: "open_shortcuts",
             action: "Keyboard Shortcuts",
             keys: SHORTCUTS_SHORTCUT_LABEL,
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "zoom_in",
+            action: "Zoom In (UI Scale)",
+            keys: os_chord("Cmd+= / Cmd++", "Ctrl+= / Ctrl++"),
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "zoom_out",
+            action: "Zoom Out (UI Scale)",
+            keys: ZOOM_OUT_SHORTCUT_LABEL,
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "zoom_reset",
+            action: "Reset UI Scale (100%)",
+            keys: ZOOM_RESET_SHORTCUT_LABEL,
             scope: "Global",
         },
         ShortcutEntry {
@@ -853,6 +922,17 @@ fn default_bindings_filtered(overridden: &std::collections::HashSet<&str>) -> Ve
     if !has("open_shortcuts") {
         out.push(app_binding(SHORTCUTS_KEYS, OpenShortcuts));
     }
+    let (zoom_in, zoom_in_alt, zoom_out, zoom_reset) = zoom_chords_for(cfg!(target_os = "macos"));
+    if !has("zoom_in") {
+        out.push(app_binding(zoom_in, ZoomIn));
+        out.push(app_binding(zoom_in_alt, ZoomIn));
+    }
+    if !has("zoom_out") {
+        out.push(app_binding(zoom_out, ZoomOut));
+    }
+    if !has("zoom_reset") {
+        out.push(app_binding(zoom_reset, ZoomReset));
+    }
     out.extend([
         app_binding("escape", CloseOverlay),
         KeyBinding::new("up", SelectPrev, Some(COMMAND_PALETTE)),
@@ -971,6 +1051,9 @@ pub fn effective_key_bindings(overrides: &BTreeMap<String, String>, cx: &App) ->
             "open_compare_sync" => load_app_override(keys, Box::new(OpenCompareSync), cx),
             "open_settings" => load_app_override(keys, Box::new(OpenSettings), cx),
             "open_shortcuts" => load_app_override(keys, Box::new(OpenShortcuts), cx),
+            "zoom_in" => load_app_override(keys, Box::new(ZoomIn), cx),
+            "zoom_out" => load_app_override(keys, Box::new(ZoomOut), cx),
+            "zoom_reset" => load_app_override(keys, Box::new(ZoomReset), cx),
             "save_query" => load_dynamic_binding(keys, Box::new(SaveQuery), Some(QUERY_VIEW), cx),
             "run_query" => load_dynamic_binding(keys, Box::new(RunQuery), Some(QUERY_VIEW), cx),
             "run_all_queries" => {
@@ -1203,5 +1286,80 @@ mod tests {
         let conflict = find_shortcut_conflict("open_table", "ctrl-n", &overrides);
         assert_eq!(conflict.map(|e| e.id), Some("new_query"));
         assert!(find_shortcut_conflict("open_table", "ctrl-alt-9", &overrides).is_none());
+    }
+
+    #[test]
+    fn zoom_shortcuts_are_bound_in_workspace_for_macos_and_other() {
+        for chord in [
+            "ctrl-=", "ctrl-+", "ctrl--", "ctrl-0", "cmd-=", "cmd-+", "cmd--", "cmd-0",
+        ] {
+            assert!(
+                allowed_in_terminal(&Keystroke::parse(chord).unwrap()),
+                "{chord} should stay active while TERMINAL is focused"
+            );
+        }
+        for disallowed in ["ctrl-shift-=", "ctrl-alt-0", "alt--", "ctrl-cmd-0"] {
+            assert!(
+                !allowed_in_terminal(&Keystroke::parse(disallowed).unwrap()),
+                "{disallowed} should not bypass terminal gating"
+            );
+        }
+
+        let has_workspace_binding =
+            |bindings: &[KeyBinding], chord: &'static str, action_type: std::any::TypeId| {
+                let ks = Keystroke::parse(chord).expect("valid keystroke");
+                bindings.iter().any(|b| {
+                    matches!(b.keystrokes(), [k] if *k.inner() == ks)
+                        && b.predicate().is_some_and(|p| p.to_string() == WORKSPACE)
+                        && b.action().type_id() == action_type
+                })
+            };
+
+        let non_macos = zoom_bindings_for(false);
+        assert!(has_workspace_binding(&non_macos, "ctrl-=", ZoomIn.type_id()));
+        assert!(has_workspace_binding(&non_macos, "ctrl-+", ZoomIn.type_id()));
+        assert!(has_workspace_binding(&non_macos, "ctrl--", ZoomOut.type_id()));
+        assert!(has_workspace_binding(&non_macos, "ctrl-0", ZoomReset.type_id()));
+
+        let macos = zoom_bindings_for(true);
+        assert!(has_workspace_binding(&macos, "cmd-=", ZoomIn.type_id()));
+        assert!(has_workspace_binding(&macos, "cmd-+", ZoomIn.type_id()));
+        assert!(has_workspace_binding(&macos, "cmd--", ZoomOut.type_id()));
+        assert!(has_workspace_binding(&macos, "cmd-0", ZoomReset.type_id()));
+
+        let active = key_bindings();
+        let (in_a, in_b, out_k, reset_k) = if cfg!(target_os = "macos") {
+            ("cmd-=", "cmd-+", "cmd--", "cmd-0")
+        } else {
+            ("ctrl-=", "ctrl-+", "ctrl--", "ctrl-0")
+        };
+        assert!(has_workspace_binding(&active, in_a, ZoomIn.type_id()));
+        assert!(has_workspace_binding(&active, in_b, ZoomIn.type_id()));
+        assert!(has_workspace_binding(&active, out_k, ZoomOut.type_id()));
+        assert!(has_workspace_binding(&active, reset_k, ZoomReset.type_id()));
+
+        let entries = shortcut_reference_entries();
+        assert!(entries.iter().any(|e| e.id == "zoom_in"));
+        assert!(entries.iter().any(|e| e.id == "zoom_out"));
+        assert!(entries.iter().any(|e| e.id == "zoom_reset"));
+
+        assert_eq!(format_binding_label("ctrl--"), "Ctrl+-");
+        assert_eq!(format_binding_label("cmd--"), "Cmd+-");
+        let empty = BTreeMap::new();
+        assert_eq!(
+            find_shortcut_conflict("open_table", out_k, &empty).map(|e| e.id),
+            Some("zoom_out")
+        );
+        assert_eq!(
+            find_shortcut_conflict("open_table", in_b, &empty).map(|e| e.id),
+            Some("zoom_in")
+        );
+
+        let mut overridden = std::collections::HashSet::new();
+        overridden.insert("zoom_in");
+        let filtered = default_bindings_filtered(&overridden);
+        assert!(filtered.iter().all(|b| b.action().type_id() != ZoomIn.type_id()));
+        assert!(filtered.iter().any(|b| b.action().type_id() == ZoomOut.type_id()));
+        assert!(filtered.iter().any(|b| b.action().type_id() == ZoomReset.type_id()));
     }
 }
