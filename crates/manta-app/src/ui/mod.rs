@@ -9,6 +9,7 @@ pub mod components;
 pub mod palette_search;
 pub mod prefs;
 pub mod shortcuts;
+pub mod theme_catalog;
 pub mod theme_runtime;
 pub mod tokens;
 pub mod window_chrome;
