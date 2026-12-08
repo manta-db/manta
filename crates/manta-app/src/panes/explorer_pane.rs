@@ -2333,7 +2333,7 @@ fn render_active_database_tree(
             &filtered,
             cx,
         ))
-        .child(live_agents(shell, agent_pairs.len(), &filtered, cx))
+        .child(live_agents(shell, key, agent_pairs.len(), &filtered, cx))
         .into_any_element()
 }
 
@@ -2351,14 +2351,16 @@ fn row(depth: usize) -> Div {
 }
 
 fn section_count_heading(
+    collapse_key: String,
+    collapsed: bool,
     depth: usize,
     text: &str,
     shown: usize,
     total: usize,
     query_active: bool,
     action: Option<Button>,
-    cx: &App,
-) -> Div {
+    cx: &Context<Shell>,
+) -> Stateful<Div> {
     let p = palette(cx);
     let label = if query_active && shown != total {
         div()
@@ -2380,13 +2382,34 @@ fn section_count_heading(
     } else {
         section_label(text, Some(total), cx)
     };
+    let toggle_key = collapse_key.clone();
     div()
+        .id(SharedString::from(format!("tree-sec-{collapse_key}")))
         .flex()
         .items_center()
-        .pl(px(14. + INDENT * depth as f32))
+        .gap_1()
+        .mt_2()
+        .mx(px(6.))
+        .pl(px(8. + INDENT * depth as f32))
         .pr_2()
-        .pt_3()
-        .pb(px(3.))
+        .py(px(3.))
+        .rounded(px(6.))
+        .when(!query_active, |d| {
+            d.cursor_pointer()
+                .hover(|s| s.bg(rgb(p.hover)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.toggle_tree_node(toggle_key.clone(), cx);
+                }))
+        })
+        .child(
+            Icon::new(if collapsed {
+                IconName::ChevronRight
+            } else {
+                IconName::ChevronDown
+            })
+            .size(px(11.))
+            .text_color(rgb(p.muted)),
+        )
         .child(label)
         .child(div().flex_1())
         .children(action)
@@ -2394,6 +2417,7 @@ fn section_count_heading(
 
 fn live_agents(
     shell: &Shell,
+    key: &WorktreeKey,
     total: usize,
     filtered: &FilteredExplorer,
     cx: &Context<Shell>,
@@ -2440,8 +2464,12 @@ fn live_agents(
     if rows.is_empty() {
         return div();
     }
+    let collapse_key = format!("agents:{}", key.as_slug());
+    let collapsed = !filtered.query_active && shell.is_tree_node_collapsed(&collapse_key);
     div()
         .child(section_count_heading(
+            collapse_key,
+            collapsed,
             0,
             "Agents",
             rows.len(),
@@ -2450,7 +2478,7 @@ fn live_agents(
             None,
             cx,
         ))
-        .children(rows)
+        .when(!collapsed, |d| d.children(rows))
 }
 
 fn saved_queries(
@@ -2553,8 +2581,12 @@ fn saved_queries(
     if rows.is_empty() {
         return div();
     }
+    let collapse_key = format!("saved:{}", key.as_slug());
+    let collapsed = !filtered.query_active && shell.is_tree_node_collapsed(&collapse_key);
     div()
         .child(section_count_heading(
+            collapse_key,
+            collapsed,
             0,
             "Saved queries",
             rows.len(),
@@ -2563,7 +2595,7 @@ fn saved_queries(
             None,
             cx,
         ))
-        .children(rows)
+        .when(!collapsed, |d| d.children(rows))
 }
 
 struct KindTotals {
@@ -2687,6 +2719,7 @@ fn object_tree(
                 let routines = routine_groups.remove(&schema).unwrap_or_default();
                 schema_group(
                     SchemaGroupCtx {
+                        shell,
                         key,
                         engine,
                         read_only,
@@ -2723,6 +2756,7 @@ fn kind_icon(kind: &str) -> IconName {
 }
 
 struct SchemaGroupCtx<'a> {
+    shell: &'a Shell,
     key: &'a WorktreeKey,
     engine: EngineKind,
     read_only: bool,
@@ -2737,6 +2771,7 @@ struct SchemaGroupCtx<'a> {
 
 fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
     let SchemaGroupCtx {
+        shell,
         key,
         engine,
         read_only,
@@ -2749,26 +2784,48 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
         routine_totals,
     } = ctx;
     let p = palette(cx);
-    let shell = cx.entity().downgrade();
-    let (header, depth) = match &group.schema {
+    let weak_shell = cx.entity().downgrade();
+    let (header, depth, schema_collapsed) = match &group.schema {
         Some(schema) if with_schema => {
+            let collapse_key = format!("schema:{}:{schema}", key.as_slug());
+            let collapsed = !query_active && shell.is_tree_node_collapsed(&collapse_key);
+            let toggle_key = collapse_key;
+            let has_context_menu = !matches!(engine, EngineKind::Redis | EngineKind::MongoDb);
             let schema_row = row(0)
                 .id(SharedString::from(format!(
                     "schema-{}-{schema}",
                     key.as_slug()
                 )))
+                .gap_1p5()
+                .when(!query_active || has_context_menu, |r| {
+                    r.hover(|s| s.bg(rgb(p.hover)))
+                })
+                .when(!query_active, |r| {
+                    r.cursor_pointer()
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.toggle_tree_node(toggle_key.clone(), cx);
+                        }))
+                })
+                .child(
+                    Icon::new(if collapsed {
+                        IconName::ChevronRight
+                    } else {
+                        IconName::ChevronDown
+                    })
+                    .size(px(11.))
+                    .text_color(rgb(p.muted)),
+                )
                 .child(
                     Icon::new(IconName::Layers)
                         .size(px(13.))
                         .text_color(rgb(p.muted)),
                 )
                 .child(div().flex_1().min_w_0().truncate().child(schema.clone()));
-            let header = if !matches!(engine, EngineKind::Redis | EngineKind::MongoDb) {
-                let weak_er = shell.clone();
+            let header = if has_context_menu {
+                let weak_er = weak_shell.clone();
                 let wk_er = key.clone();
                 let sc_er = schema.clone();
                 schema_row
-                    .hover(|s| s.bg(rgb(p.hover)))
                     .context_menu(move |menu, _, _| {
                         let weak_er = weak_er.clone();
                         let wk_er = wk_er.clone();
@@ -2835,116 +2892,133 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
             } else {
                 schema_row.into_any_element()
             };
-            (Some(header), 1)
+            (Some(header), 1, collapsed)
         }
-        _ => (None, 0),
+        _ => (None, 0, false),
     };
 
+    let schema_key = group.schema.as_deref().unwrap_or("");
     div()
         .children(header)
-        .children(group.kinds.iter().map(|kind| {
-            let icon = kind_icon(&kind.kind);
-            let is_table = kind.kind == "table";
-            let total = object_totals
-                .get(&(group.schema.clone(), kind.kind.clone()))
-                .copied()
-                .unwrap_or(kind.objects.len());
-            let new_table_btn = (is_table && !read_only).then(|| {
-                let target = key.clone();
-                let schema = group.schema.clone();
-                let schema_slug = schema.as_deref().unwrap_or("default");
-                icon_button(
-                    SharedString::from(format!("new-table-{}-{schema_slug}", key.as_slug())),
-                    IconName::Plus,
-                    "New table",
-                )
-                .xsmall()
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.focus.focus(window, cx);
-                    this.open_new_table(target.clone(), schema.clone(), window, cx);
-                }))
-            });
-            div()
-                .child(section_count_heading(
-                    depth,
-                    &kind_heading(&kind.kind),
-                    kind.objects.len(),
-                    total,
-                    query_active,
-                    new_table_btn,
-                    cx,
-                ))
-                .children(kind.objects.iter().map(|name| {
-                    let object = object_ref(engine, group.schema.as_deref(), name);
-                    let menu_object = object.clone();
+        .when(!schema_collapsed, |d| {
+            d.children(group.kinds.iter().map(|kind| {
+                let icon = kind_icon(&kind.kind);
+                let is_table = kind.kind == "table";
+                let total = object_totals
+                    .get(&(group.schema.clone(), kind.kind.clone()))
+                    .copied()
+                    .unwrap_or(kind.objects.len());
+                let new_table_btn = (is_table && !read_only).then(|| {
                     let target = key.clone();
-                    let is_active = active_object == Some(object.as_str());
-                    row(depth)
-                        .id(SharedString::from(format!(
-                            "object-{}-{object}",
-                            key.as_slug()
-                        )))
-                        .cursor_pointer()
-                        .when(is_active, |r| r.bg(rgb(p.selected)))
-                        .when(!is_active, |r| r.hover(|s| s.bg(rgb(p.hover))))
-                        .child(
-                            Icon::new(icon).size(px(13.)).text_color(rgb(if is_active {
-                                p.accent
-                            } else {
-                                p.muted
-                            })),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .when(is_active, |d| {
-                                    d.font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(p.text))
-                                })
-                                .child(name.clone()),
-                        )
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.focus.focus(window, cx);
-                            this.open_object(&target, object.clone(), cx);
+                    let schema = group.schema.clone();
+                    let schema_slug = schema.as_deref().unwrap_or("default");
+                    icon_button(
+                        SharedString::from(format!("new-table-{}-{schema_slug}", key.as_slug())),
+                        IconName::Plus,
+                        "New table",
+                    )
+                    .xsmall()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.focus.focus(window, cx);
+                        this.open_new_table(target.clone(), schema.clone(), window, cx);
+                    }))
+                });
+                let collapse_key = format!("kind:{}:{schema_key}:{}", key.as_slug(), kind.kind);
+                let collapsed = !query_active && shell.is_tree_node_collapsed(&collapse_key);
+                div()
+                    .child(section_count_heading(
+                        collapse_key,
+                        collapsed,
+                        depth,
+                        &kind_heading(&kind.kind),
+                        kind.objects.len(),
+                        total,
+                        query_active,
+                        new_table_btn,
+                        cx,
+                    ))
+                    .when(!collapsed, |d| {
+                        d.children(kind.objects.iter().map(|name| {
+                            let object = object_ref(engine, group.schema.as_deref(), name);
+                            let menu_object = object.clone();
+                            let target = key.clone();
+                            let is_active = active_object == Some(object.as_str());
+                            row(depth)
+                                .id(SharedString::from(format!(
+                                    "object-{}-{object}",
+                                    key.as_slug()
+                                )))
+                                .cursor_pointer()
+                                .when(is_active, |r| r.bg(rgb(p.selected)))
+                                .when(!is_active, |r| r.hover(|s| s.bg(rgb(p.hover))))
+                                .child(
+                                    Icon::new(icon).size(px(13.)).text_color(rgb(if is_active {
+                                        p.accent
+                                    } else {
+                                        p.muted
+                                    })),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .when(is_active, |d| {
+                                            d.font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(p.text))
+                                        })
+                                        .child(name.clone()),
+                                )
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.focus.focus(window, cx);
+                                    this.open_object(&target, object.clone(), cx);
+                                }))
+                                .context_menu(object_context_menu(
+                                    weak_shell.clone(),
+                                    ObjectMenuCtx {
+                                        key: key.clone(),
+                                        engine,
+                                        object: menu_object,
+                                        open_icon: icon,
+                                        is_table,
+                                        read_only,
+                                    },
+                                ))
+                                .into_any_element()
                         }))
-                        .context_menu(object_context_menu(
-                            shell.clone(),
-                            ObjectMenuCtx {
-                                key: key.clone(),
-                                engine,
-                                object: menu_object,
-                                open_icon: icon,
-                                is_table,
-                                read_only,
-                            },
-                        ))
-                        .into_any_element()
-                }))
-        }))
-        .children(routines.into_iter().map(|g| {
-            let icon = routine_icon(g.kind);
-            let total = routine_totals
-                .get(&(group.schema.clone(), g.kind))
-                .copied()
-                .unwrap_or(g.items.len());
-            div()
-                .child(section_count_heading(
-                    depth,
-                    &kind_heading(g.kind.as_str()),
-                    g.items.len(),
-                    total,
-                    query_active,
-                    None,
-                    cx,
-                ))
-                .children(
-                    g.items
-                        .into_iter()
-                        .map(|r| routine_row(&shell, key, depth, icon, r, cx)),
-                )
-        }))
+                    })
+            }))
+            .children(routines.into_iter().map(|g| {
+                let icon = routine_icon(g.kind);
+                let total = routine_totals
+                    .get(&(group.schema.clone(), g.kind))
+                    .copied()
+                    .unwrap_or(g.items.len());
+                let collapse_key =
+                    format!("routine:{}:{schema_key}:{}", key.as_slug(), g.kind.as_str());
+                let collapsed = !query_active && shell.is_tree_node_collapsed(&collapse_key);
+                div()
+                    .child(section_count_heading(
+                        collapse_key,
+                        collapsed,
+                        depth,
+                        &kind_heading(g.kind.as_str()),
+                        g.items.len(),
+                        total,
+                        query_active,
+                        None,
+                        cx,
+                    ))
+                    .when(!collapsed, |d| {
+                        d.children(
+                            g.items
+                                .into_iter()
+                                .map(|r| routine_row(&weak_shell, key, depth, icon, r, cx)),
+                        )
+                    })
+            }))
+        })
 }
 
 fn routine_row(
@@ -3341,17 +3415,44 @@ fn linked_sql_folder_section(
         return div();
     }
 
+    let has_new_sql_input = shell
+        .new_sql_input
+        .as_ref()
+        .is_some_and(|(k, _, _)| k == key);
+    let force_expand = !q.is_empty() || has_new_sql_input;
+    let collapse_key = format!("linked-sql:{}", key.as_slug());
+    let collapsed = !force_expand && shell.is_tree_node_collapsed(&collapse_key);
+    let toggle_key = collapse_key;
     let new_key = key.clone();
     let refresh_key = key.clone();
     let unlink_key = key.clone();
     let header = div()
+        .id(SharedString::from(format!("linked-sql-sec-{}", key.as_slug())))
         .flex()
         .items_center()
-        .pl(px(14.))
+        .mt_2()
+        .mx(px(6.))
+        .pl(px(8.))
         .pr_2()
-        .pt_2()
-        .pb(px(3.))
+        .py(px(3.))
+        .rounded(px(6.))
         .gap_1()
+        .when(!force_expand, |d| {
+            d.cursor_pointer()
+                .hover(|s| s.bg(rgb(p.hover)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.toggle_tree_node(toggle_key.clone(), cx);
+                }))
+        })
+        .child(
+            Icon::new(if collapsed {
+                IconName::ChevronRight
+            } else {
+                IconName::ChevronDown
+            })
+            .size(px(11.))
+            .text_color(rgb(p.muted)),
+        )
         .child(
             div()
                 .flex_1()
@@ -3363,6 +3464,7 @@ fn linked_sql_folder_section(
             icon_button("linked-sql-new", IconName::Plus, "New .sql file")
                 .xsmall()
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
                     this.start_new_linked_sql_file(new_key.clone(), window, cx);
                 })),
         )
@@ -3374,6 +3476,7 @@ fn linked_sql_folder_section(
             )
             .xsmall()
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
                 this.refresh_linked_sql_folder(&refresh_key, cx);
             })),
         )
@@ -3381,6 +3484,7 @@ fn linked_sql_folder_section(
             icon_button("linked-sql-unlink", IconName::Close, "Unlink SQL folder")
                 .xsmall()
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
                     this.unlink_sql_folder(&unlink_key, cx);
                 })),
         );
@@ -3462,15 +3566,17 @@ fn linked_sql_folder_section(
 
     div()
         .child(header)
-        .children(new_sql_row)
-        .when(rows.is_empty(), |d| {
-            d.child(
-                row(0)
-                    .text_color(rgb(p.muted))
-                    .child("No .sql files in folder"),
-            )
+        .when(!collapsed, |d| {
+            d.children(new_sql_row)
+                .when(rows.is_empty(), |d| {
+                    d.child(
+                        row(0)
+                            .text_color(rgb(p.muted))
+                            .child("No .sql files in folder"),
+                    )
+                })
+                .children(rows)
         })
-        .children(rows)
 }
 
 fn table_folders_section(
@@ -3556,8 +3662,28 @@ fn table_folders_section(
             .as_ref()
             .is_some_and(|(k, f)| k == key && f == folder_name);
         let non_empty = !objects.is_empty();
+        let folder_collapse_key = format!("folder:{}:{folder_name}", key.as_slug());
+        let folder_collapsed = q.is_empty() && shell.is_tree_node_collapsed(&folder_collapse_key);
+        let toggle_folder_key = folder_collapse_key;
         let header = row(0)
             .id(SharedString::from(format!("table-folder-{folder_name}")))
+            .gap_1p5()
+            .when(q.is_empty(), |r| {
+                r.cursor_pointer()
+                    .hover(|s| s.bg(rgb(p.hover)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.toggle_tree_node(toggle_folder_key.clone(), cx);
+                    }))
+            })
+            .child(
+                Icon::new(if folder_collapsed {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                })
+                .size(px(11.))
+                .text_color(rgb(p.muted)),
+            )
             .child(
                 Icon::new(IconName::Folder)
                     .size(px(13.))
@@ -3583,6 +3709,7 @@ fn table_folders_section(
                     .xsmall()
                     .text_color(rgb(p.danger))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
                         this.delete_table_folder(&k2, f2.clone(), cx);
                     })),
                 )
@@ -3598,6 +3725,7 @@ fn table_folders_section(
                     )
                     .xsmall()
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
                         if non_empty {
                             this.confirm_delete_folder = Some((k2.clone(), f2.clone()));
                             cx.notify();
@@ -3673,24 +3801,34 @@ fn table_folders_section(
             })
             .collect();
 
-        blocks.push(div().child(header).children(obj_rows));
+        blocks.push(
+            div()
+                .child(header)
+                .when(!folder_collapsed, |d| d.children(obj_rows)),
+        );
     }
 
     if blocks.is_empty() && new_folder_row.is_none() {
         return div();
     }
+    let query_active = !q.is_empty();
+    let collapse_key = format!("folders:{}", key.as_slug());
+    let collapsed =
+        !query_active && new_folder_row.is_none() && shell.is_tree_node_collapsed(&collapse_key);
     div()
         .child(section_count_heading(
+            collapse_key,
+            collapsed,
             0,
             "Folders",
             blocks.len(),
             folders.len(),
-            !q.is_empty(),
+            query_active,
             None,
             cx,
         ))
         .children(new_folder_row)
-        .children(blocks)
+        .when(!collapsed, |d| d.children(blocks))
 }
 
 fn retry_button(

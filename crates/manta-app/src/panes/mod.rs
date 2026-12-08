@@ -224,6 +224,8 @@ pub struct Shell {
     pub(crate) new_folder_input: Option<(WorktreeKey, String, Entity<InputState>, Subscription)>,
     /// Pending inline confirmation before deleting a non-empty virtual table folder.
     pub(crate) confirm_delete_folder: Option<(WorktreeKey, String)>,
+    /// Collapsed schema/section/folder keys in the active database Explorer tree.
+    collapsed_tree_nodes: HashSet<String>,
     /// Whether the Explorer header `⋯` actions popover is open.
     pub(crate) explorer_menu_open: bool,
     /// Whether the bottom-left Explorer Help popover is open.
@@ -524,6 +526,7 @@ impl Shell {
             new_sql_input: None,
             new_folder_input: None,
             confirm_delete_folder: None,
+            collapsed_tree_nodes: HashSet::new(),
             explorer_menu_open: false,
             help_menu_open: false,
             version_copied: false,
@@ -4748,6 +4751,17 @@ impl Shell {
         }
         let next = self.ui_prefs.collapsed_connection_groups.clone();
         save_ui_prefs(cx, |prefs| prefs.collapsed_connection_groups = next);
+        cx.notify();
+    }
+
+    pub(crate) fn is_tree_node_collapsed(&self, key: &str) -> bool {
+        self.collapsed_tree_nodes.contains(key)
+    }
+
+    pub(crate) fn toggle_tree_node(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.collapsed_tree_nodes.remove(&key) {
+            self.collapsed_tree_nodes.insert(key);
+        }
         cx.notify();
     }
 
