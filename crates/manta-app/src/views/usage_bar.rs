@@ -423,10 +423,10 @@ fn render_dual_popover(
     p: &Palette,
     cx: &mut Context<Shell>,
 ) -> Div {
-    let left = render_left_overview_card(shell, providers, p, cx);
-    let right = shell
-        .usage_popover_provider
-        .map(|provider| render_right_detail_card(shell, provider, p, cx));
+    let left = render_left_overview_card(shell, providers, p, Some(LEFT_PANEL_WIDTH), cx);
+    let right = shell.usage_popover_provider.map(|provider| {
+        render_right_detail_card(shell, provider, p, Some(RIGHT_PANEL_WIDTH), cx)
+    });
 
     div()
         .flex()
@@ -436,10 +436,32 @@ fn render_dual_popover(
         .children(right)
 }
 
+/// Usage panel body for the right dock: overview card plus the open provider's detail, full width.
+pub fn render_usage_panel(shell: &Shell, cx: &mut Context<Shell>) -> Div {
+    let p = palette(cx);
+    let providers = shell.usage_tracked_providers();
+    let detail = shell
+        .usage_popover_provider
+        .map(|provider| render_right_detail_card(shell, provider, &p, None, cx));
+    div().flex_1().min_h_0().child(
+        div()
+            .id("usage-panel")
+            .size_full()
+            .overflow_y_scroll()
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(render_left_overview_card(shell, &providers, &p, None, cx))
+            .children(detail),
+    )
+}
+
 fn render_left_overview_card(
     shell: &Shell,
     providers: &[BuiltInAgent],
     p: &Palette,
+    width: Option<f32>,
     cx: &mut Context<Shell>,
 ) -> Div {
     let usage_prefs = shell.ui_prefs.ai_usage;
@@ -636,7 +658,10 @@ fn render_left_overview_card(
     });
 
     div()
-        .w(ui_rem(LEFT_PANEL_WIDTH))
+        .map(|d| match width {
+            Some(w) => d.w(ui_rem(w)),
+            None => d.w_full(),
+        })
         .corner_lg()
         .bg(rgb(p.popover))
         .border_1()
@@ -695,6 +720,7 @@ fn render_right_detail_card(
     shell: &Shell,
     provider: BuiltInAgent,
     p: &Palette,
+    width: Option<f32>,
     cx: &mut Context<Shell>,
 ) -> Div {
     let mode = shell.ui_prefs.ai_usage.display_mode;
@@ -756,7 +782,10 @@ fn render_right_detail_card(
     };
 
     let mut card = div()
-        .w(ui_rem(RIGHT_PANEL_WIDTH))
+        .map(|d| match width {
+            Some(w) => d.w(ui_rem(w)),
+            None => d.w_full(),
+        })
         .corner_lg()
         .bg(rgb(p.popover))
         .border_1()

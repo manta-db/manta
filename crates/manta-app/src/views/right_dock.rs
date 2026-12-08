@@ -108,7 +108,11 @@ pub fn render(
         .flatten();
     let subtitle = match &db_header {
         Some((s, _)) => Some(s.clone()),
-        None => (tab == RightDockTab::Approvals && waiting > 0).then(|| format!("{waiting} waiting")),
+        None => match tab {
+            RightDockTab::Approvals => (waiting > 0).then(|| format!("{waiting} waiting")),
+            RightDockTab::Usage => Some(format!("{} agents", shell.usage_tracked_providers().len())),
+            _ => None,
+        },
     };
 
     let header = pane_header_frame(&p)
@@ -152,7 +156,7 @@ pub fn render(
             None => placeholder("Database"),
         },
         RightDockTab::History => approval_drawer::history_list(&collect_history(shell), cx),
-        RightDockTab::Usage => placeholder(tab.label()),
+        RightDockTab::Usage => super::usage_bar::render_usage_panel(shell, cx),
         RightDockTab::Inspector => match inspector {
             Some(el) => div().flex_1().min_h_0().flex().flex_col().child(el),
             None => placeholder("Select a cell, table, or session to inspect"),
