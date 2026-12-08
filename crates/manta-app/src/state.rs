@@ -15,9 +15,11 @@
 //! live here too.
 
 use std::collections::HashMap;
+
+use serde::Serialize;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalState};
+use manta_core::approval::{ApprovalEvent, ApprovalRecord, ApprovalRequest, ApprovalState};
 use manta_core::classifier::StatementKind;
 use manta_core::connection::{EngineKind, WorktreeKey};
 use manta_core::driver::{CellEdit, QueryResult, RoutineInfo, Value};
@@ -724,11 +726,50 @@ impl WorktreeState {
 }
 
 /// Which panel the right dock shows when open.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum RightDockTab {
     #[default]
+    Database,
     Inspector,
     Approvals,
+    History,
+    Usage,
+}
+
+impl RightDockTab {
+    pub const ALL: [RightDockTab; 5] = [
+        Self::Database,
+        Self::Inspector,
+        Self::Approvals,
+        Self::History,
+        Self::Usage,
+    ];
+
+    /// Stable key stored in `ui.json`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Database => "database",
+            Self::Inspector => "inspector",
+            Self::Approvals => "approvals",
+            Self::History => "history",
+            Self::Usage => "usage",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.key() == s)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Database => "Database",
+            Self::Inspector => "Inspector",
+            Self::Approvals => "Approvals",
+            Self::History => "History",
+            Self::Usage => "Usage",
+        }
+    }
 }
 
 /// Open/closed state and active tab of the right dock.
@@ -755,13 +796,6 @@ impl RightDockState {
             self.open = true;
             self.tab = tab;
         }
-    }
-
-    /// Auto-opens to `Approvals` on arrival of a new undocked pending approval; subsequent
-    /// manual `close()` stays closed until the next arrival.
-    pub fn on_undocked_approval_arrived(&mut self) {
-        self.open = true;
-        self.tab = RightDockTab::Approvals;
     }
 
     pub fn close(&mut self) {
@@ -913,34 +947,24 @@ impl WorkspaceState {
         self.worktree_mut(&key).apply_approval(record, now_ms)
     }
 
-    /// Returns true iff `worktree` is currently active and `agent_session_id` has a shown
-    /// `Agent` pane in its active layout (so cards dock directly beneath its terminal).
-    pub fn is_approval_docked(&self, worktree: &WorktreeKey, agent_session_id: &str) -> bool {
-        if self.active_worktree.as_ref() != Some(worktree) {
-            return false;
-        }
-        self.worktrees
-            .get(worktree)
-            .is_some_and(|wt| wt.visible_agent_sessions().contains(&agent_session_id))
-    }
-
-    /// Applies `event` and auto-opens `right_dock` to `Approvals` iff a new `Pending` approval
-    /// arrived that is not docked under a visible agent pane. Returns true when a new
-    /// `Pending` approval arrived.
-    pub fn receive_approval_event(
-        &mut self,
-        event: ApprovalEvent,
-        now_ms: u64,
-        right_dock: &mut RightDockState,
-    ) -> bool {
-        let ApprovalEvent::Changed(ref record) = event;
-        let worktree = record.request.worktree.clone();
-        let session_id = record.request.agent_session_id.clone();
-        let new_pending = self.apply_approval_event(event, now_ms);
-        if new_pending && !self.is_approval_docked(&worktree, &session_id) {
-            right_dock.on_undocked_approval_arrived();
-        }
-        new_pending
+    /// Every card across worktrees: the active worktree's first, then the others sorted by
+    /// `(connection_id, database)`.
+    pub fn ordered_cards(&self) -> Vec<&ApprovalRecord> {
+        let active = self.active_worktree.as_ref();
+        let mut out: Vec<&ApprovalRecord> = active
+            .and_then(|k| self.worktrees.get(k))
+            .map(|wt| wt.cards().collect())
+            .unwrap_or_default();
+        let mut others: Vec<_> = self
+            .worktrees
+            .iter()
+            .filter(|(k, _)| Some(*k) != active)
+            .collect();
+        others.sort_by(|(a, _), (b, _)| {
+            (&a.connection_id, &a.database).cmp(&(&b.connection_id, &b.database))
+        });
+        out.extend(others.into_iter().flat_map(|(_, wt)| wt.cards()));
+        out
     }
 
     /// Replaces every worktree's undecided and running cards with `pending` (all pending
@@ -1051,14 +1075,29 @@ pub fn waiting_count<'a>(records: impl IntoIterator<Item = &'a ApprovalRecord>) 
         .count()
 }
 
-/// What the approval drawer says when it holds no card: with approvals waiting on cards
-/// docked under a visible agent, it only has no *other* approvals.
-pub fn drawer_empty_text(docked_waiting: usize) -> &'static str {
-    if docked_waiting > 0 {
-        "No other approvals waiting"
+/// What the Approvals panel says when it holds no card.
+pub const APPROVALS_EMPTY_TEXT: &str = "No approvals waiting";
+
+/// One-line summary of an approval for the strip: the statement's first non-empty line
+/// (whitespace collapsed, at most 72 chars), plus the preview's row count when present.
+pub fn approval_strip_text(request: &ApprovalRequest) -> String {
+    let line = request
+        .statement
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = if line.chars().count() > 72 {
+        let mut t: String = line.chars().take(71).collect();
+        t.push('…');
+        t
     } else {
-        "No approvals waiting"
+        line
+    };
+    if let Some(p) = &request.preview {
+        out.push_str(&format!(" · {} rows", p.result.rows.len()));
     }
+    out
 }
 
 /// Shortest an approval card's read-only SQL block gets (Phase 1's fixed height).

@@ -403,7 +403,7 @@ fn collapse_keeps_workspace_state() {
     let mut prefs = UiPrefs::default();
     prefs.toggle_explorer();
     prefs.toggle_right_dock();
-    assert!(prefs.explorer_collapsed && prefs.right_dock_open);
+    assert!(prefs.explorer_collapsed && !prefs.right_panel_open);
     assert_eq!(snapshot(&ws), before);
     prefs.toggle_explorer();
     prefs.toggle_right_dock();
@@ -427,20 +427,20 @@ fn explorer_and_right_dock_toggle_independently_of_selection() {
     let mut prefs = UiPrefs::default();
 
     assert!(!prefs.explorer_collapsed);
-    assert!(!prefs.right_dock_open);
+    assert!(prefs.right_panel_open);
 
     ws.select_connection("conn-1");
     assert!(!prefs.explorer_collapsed);
-    assert!(!prefs.right_dock_open);
+    assert!(prefs.right_panel_open);
 
     prefs.toggle_explorer();
     prefs.toggle_right_dock();
     assert!(prefs.explorer_collapsed);
-    assert!(prefs.right_dock_open);
+    assert!(!prefs.right_panel_open);
 
     ws.forget_connection("conn-1");
     assert!(prefs.explorer_collapsed);
-    assert!(prefs.right_dock_open);
+    assert!(!prefs.right_panel_open);
 }
 
 /// Deleting a connection forgets its worktrees and, when it was selected, the selection;
@@ -1245,16 +1245,15 @@ fn open_connection_hub_preserves_worktrees() {
 }
 
 #[test]
-fn right_dock_arrival_auto_opens_and_allows_manual_dismiss() {
+fn right_dock_toggles_and_switches_tabs() {
     let mut dock = RightDockState::default();
     assert!(!dock.open);
-    assert_eq!(dock.tab, RightDockTab::Inspector);
+    assert_eq!(dock.tab, RightDockTab::Database);
 
     dock.toggle();
     assert!(dock.open);
-    assert_eq!(dock.tab, RightDockTab::Inspector);
 
-    dock.toggle_tab(RightDockTab::Inspector);
+    dock.toggle_tab(RightDockTab::Database);
     assert!(!dock.open);
 
     dock.toggle_tab(RightDockTab::Approvals);
@@ -1262,22 +1261,19 @@ fn right_dock_arrival_auto_opens_and_allows_manual_dismiss() {
     assert_eq!(dock.tab, RightDockTab::Approvals);
 
     dock.open_tab(RightDockTab::Inspector);
-    assert!(dock.open);
     assert_eq!(dock.tab, RightDockTab::Inspector);
 
     dock.close();
     assert!(!dock.open);
+}
 
-    dock.on_undocked_approval_arrived();
-    assert!(dock.open);
-    assert_eq!(dock.tab, RightDockTab::Approvals);
-
-    dock.close();
-    assert!(!dock.open);
-
-    dock.on_undocked_approval_arrived();
-    assert!(dock.open);
-    assert_eq!(dock.tab, RightDockTab::Approvals);
+#[test]
+fn right_dock_tab_keys_round_trip() {
+    for t in RightDockTab::ALL {
+        assert_eq!(RightDockTab::from_key(t.key()), Some(t));
+    }
+    assert_eq!(RightDockTab::from_key("x"), None);
+    assert_eq!(RightDockTab::default(), RightDockTab::Database);
 }
 
 #[test]

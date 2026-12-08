@@ -2,6 +2,7 @@ use manta_app::ui::prefs::{
     DEFAULT_EDITOR_SHARE, EDITOR_SHARE_MAX, EDITOR_SHARE_MIN, HistoryRetentionDays, PageSize,
     PrefsWriter, ThemePref, UiPrefs,
 };
+use manta_app::state::RightDockTab;
 use manta_app::ui::tokens::GridDensity;
 
 fn write(dir: &tempfile::TempDir, s: &str) -> std::path::PathBuf {
@@ -26,12 +27,12 @@ fn prefs_fallbacks() {
     let got = UiPrefs::load(&p);
     assert_eq!(got.theme, ThemePref::System);
     assert!(got.explorer_collapsed);
-    assert!(!got.right_dock_open);
+    assert!(got.right_panel_open);
 
     let want = UiPrefs {
         theme: ThemePref::Light,
         explorer_collapsed: true,
-        right_dock_open: false,
+        right_panel_open: false,
         ..UiPrefs::default()
     };
     let p = d.path().join("sub").join("rt.json");
@@ -93,7 +94,7 @@ fn prefs_toggle_round_trip() {
     };
     prefs.toggle_explorer();
     prefs.toggle_right_dock();
-    assert!(prefs.explorer_collapsed && prefs.right_dock_open);
+    assert!(prefs.explorer_collapsed && !prefs.right_panel_open);
     prefs.save(&p).unwrap();
     assert_eq!(UiPrefs::load(&p), prefs);
 
@@ -101,7 +102,7 @@ fn prefs_toggle_round_trip() {
     prefs.save(&p).unwrap();
     let back = UiPrefs::load(&p);
     assert!(!back.explorer_collapsed);
-    assert!(back.right_dock_open);
+    assert!(!back.right_panel_open);
     assert_eq!(back.theme, ThemePref::Dark);
 }
 
@@ -114,12 +115,12 @@ fn prefs_writer_keeps_every_field_and_writes_the_latest() {
     // neither save can overwrite the other with a stale value.
     writer.update(|prefs| prefs.explorer_collapsed = true);
     writer.update(|prefs| prefs.theme = ThemePref::Light);
-    writer.update(|prefs| prefs.right_dock_open = true);
+    writer.update(|prefs| prefs.right_panel_open = false);
     writer.flush(&p);
     let want = UiPrefs {
         theme: ThemePref::Light,
         explorer_collapsed: true,
-        right_dock_open: true,
+        right_panel_open: false,
         ..UiPrefs::default()
     };
     assert_eq!(UiPrefs::load(&p), want);
@@ -158,7 +159,7 @@ fn prefs_writer_update_does_not_wait_for_a_running_save() {
     {
         let writer = writer.clone();
         std::thread::spawn(move || {
-            writer.update(|prefs| prefs.right_dock_open = true);
+            writer.update(|prefs| prefs.right_panel_open = false);
             done_tx.send(()).unwrap();
         });
     }
@@ -168,13 +169,13 @@ fn prefs_writer_update_does_not_wait_for_a_running_save() {
     );
     release_tx.send(()).unwrap();
     let first = saving.join().unwrap().expect("first save ran");
-    assert!(first.explorer_collapsed && !first.right_dock_open);
+    assert!(first.explorer_collapsed && first.right_panel_open);
 
     // The change made during the save is written by the next flush.
     let mut second = None;
     writer.flush_with(|prefs| second = Some(prefs.clone()));
     let second = second.expect("second save ran");
-    assert!(second.explorer_collapsed && second.right_dock_open);
+    assert!(second.explorer_collapsed && !second.right_panel_open);
 }
 
 #[test]
@@ -245,7 +246,7 @@ fn legacy_ui_prefs_migrates_collapsed_and_clamps_shares() {
     assert_eq!(legacy.default_page_size, PageSize::P500);
     assert_eq!(legacy.grid_density, GridDensity::Standard);
     assert!(!legacy.explorer_pin_connections);
-    assert!(!legacy.right_dock_open);
+    assert!(legacy.right_panel_open);
 
     // Lower clamp and non-numeric fallback for editor_share.
     let low = UiPrefs::load(&write(&d, r#"{"editor_share": 0.01}"#));
@@ -279,7 +280,7 @@ fn legacy_ui_prefs_migrates_collapsed_and_clamps_shares() {
     let mut want = UiPrefs {
         explorer_collapsed: false,
         explorer_pin_connections: true,
-        right_dock_open: false,
+        right_panel_open: true,
         grid_density: GridDensity::Compact,
         default_page_size: PageSize::P100,
         editor_share: 0.35,
@@ -288,7 +289,7 @@ fn legacy_ui_prefs_migrates_collapsed_and_clamps_shares() {
     want.toggle_explorer();
     want.toggle_right_dock();
     assert!(want.explorer_collapsed);
-    assert!(want.right_dock_open);
+    assert!(!want.right_panel_open);
 
     let p = d.path().join("v2.json");
     want.save(&p).unwrap();
@@ -347,4 +348,20 @@ fn history_retention_days_parses_numbers_variants_and_falls_back() {
     let p = d.path().join("retention.json");
     want.save(&p).unwrap();
     assert_eq!(UiPrefs::load(&p), want);
+}
+
+#[test]
+fn right_panel_prefs_default_open_on_database_and_ignore_legacy_key() {
+    let d = tempfile::tempdir().unwrap();
+    let got = UiPrefs::load(&write(&d, r#"{"right_dock_open": false}"#));
+    assert!(got.right_panel_open);
+    assert_eq!(got.right_panel_tab, RightDockTab::Database);
+
+    let want = UiPrefs {
+        right_panel_tab: RightDockTab::Usage,
+        ..UiPrefs::default()
+    };
+    let p = d.path().join("rt.json");
+    want.save(&p).unwrap();
+    assert_eq!(UiPrefs::load(&p).right_panel_tab, RightDockTab::Usage);
 }

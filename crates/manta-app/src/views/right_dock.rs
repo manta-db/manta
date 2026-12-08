@@ -4,7 +4,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::*;
-use manta_app::state::{HistoryEntry, RightDockTab, drawer_empty_text, waiting_count};
+use manta_app::state::{HistoryEntry, RightDockTab, APPROVALS_EMPTY_TEXT, waiting_count};
 use manta_app::ui::chrome::{section_tab_item, ui_rem};
 use manta_app::ui::components::{empty_view, icon_button};
 use manta_app::ui::shortcuts::CloseOverlay;
@@ -19,13 +19,11 @@ use crate::views::approval_drawer::{self, ApprovalCard};
 struct ApprovalsViewData<'a> {
     cards: Vec<Entity<ApprovalCard>>,
     waiting: usize,
-    docked_waiting: usize,
     history: Vec<&'a HistoryEntry>,
 }
 
 fn collect_approvals_data<'a>(shell: &'a Shell) -> ApprovalsViewData<'a> {
     let mut undocked_records: Vec<&ApprovalRecord> = Vec::new();
-    let docked_waiting;
     let mut flashing: Vec<&str> = Vec::new();
     let mut history: Vec<&HistoryEntry> = Vec::new();
 
@@ -34,11 +32,6 @@ fn collect_approvals_data<'a>(shell: &'a Shell) -> ApprovalsViewData<'a> {
         shell.state.active_worktree(),
     ) {
         let docked = active_wt.visible_agent_sessions();
-        docked_waiting = waiting_count(
-            active_wt
-                .cards()
-                .filter(|r| docked.contains(&r.request.agent_session_id.as_str())),
-        );
         undocked_records.extend(
             active_wt
                 .cards()
@@ -67,7 +60,6 @@ fn collect_approvals_data<'a>(shell: &'a Shell) -> ApprovalsViewData<'a> {
                 .is_none_or(|id| !flashing.contains(&id))
         }));
     } else {
-        docked_waiting = 0;
         let mut worktrees: Vec<_> = shell.state.worktrees().collect();
         worktrees.sort_by(|(a, _), (b, _)| {
             (&a.connection_id, &a.database).cmp(&(&b.connection_id, &b.database))
@@ -98,7 +90,6 @@ fn collect_approvals_data<'a>(shell: &'a Shell) -> ApprovalsViewData<'a> {
     ApprovalsViewData {
         cards,
         waiting,
-        docked_waiting,
         history,
     }
 }
@@ -159,6 +150,13 @@ pub fn render(shell: &Shell, inspector: Option<AnyElement>, cx: &mut Context<She
         );
 
     let body = match active_tab {
+        RightDockTab::Database | RightDockTab::History | RightDockTab::Usage => {
+            div().flex_1().min_h_0().child(empty_view(
+                IconName::PanelRightOpen,
+                active_tab.label(),
+                cx,
+            ))
+        }
         RightDockTab::Inspector => match inspector {
             Some(el) => div().flex_1().min_h_0().flex().flex_col().child(el),
             None => div().flex_1().min_h_0().child(empty_view(
@@ -175,7 +173,7 @@ pub fn render(shell: &Shell, inspector: Option<AnyElement>, cx: &mut Context<She
             approval_drawer::content(
                 cx,
                 data.cards,
-                drawer_empty_text(data.docked_waiting),
+                APPROVALS_EMPTY_TEXT,
                 data.history,
                 shell.history_open,
                 toggle_history,

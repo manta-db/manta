@@ -512,8 +512,8 @@ impl Shell {
         let this = cx.entity();
         let explorer_slot = cx.new(|cx| ShellSlot::new(&this, explorer_pane::render, cx));
         let right_dock = RightDockState {
-            open: ui_prefs.right_dock_open,
-            tab: RightDockTab::default(),
+            open: ui_prefs.right_panel_open,
+            tab: ui_prefs.right_panel_tab,
         };
         let mut shell = Self {
             state: WorkspaceState::default(),
@@ -696,8 +696,8 @@ impl Shell {
         cx.notify();
     }
 
-    /// Applies one approval change; a new pending approval opens `RightDock` to `Approvals`
-    /// when undocked and raises an OS notification while the window is in the background.
+    /// Applies one approval change; a new pending approval raises an OS notification while
+    /// the window is in the background. It never opens or switches the right panel.
     fn on_approval_changed(
         &mut self,
         record: ApprovalRecord,
@@ -708,12 +708,9 @@ impl Shell {
             let record = record.clone();
             card.update(cx, |card, cx| card.set_record(record, cx));
         }
-        let new = self.state.receive_approval_event(
-            ApprovalEvent::Changed(record.clone()),
-            now_ms(),
-            &mut self.right_dock,
-        );
-        self.sync_right_dock_pref(cx);
+        let new = self
+            .state
+            .apply_approval_event(ApprovalEvent::Changed(record.clone()), now_ms());
         if new && !window.is_window_active() {
             self.notify_os(&record);
         }
@@ -3149,10 +3146,14 @@ impl Shell {
     }
 
     fn sync_right_dock_pref(&mut self, cx: &mut Context<Self>) {
-        if self.ui_prefs.right_dock_open != self.right_dock.open {
-            let open = self.right_dock.open;
-            self.ui_prefs.right_dock_open = open;
-            save_ui_prefs(cx, move |prefs| prefs.right_dock_open = open);
+        let (open, tab) = (self.right_dock.open, self.right_dock.tab);
+        if self.ui_prefs.right_panel_open != open || self.ui_prefs.right_panel_tab != tab {
+            self.ui_prefs.right_panel_open = open;
+            self.ui_prefs.right_panel_tab = tab;
+            save_ui_prefs(cx, move |prefs| {
+                prefs.right_panel_open = open;
+                prefs.right_panel_tab = tab;
+            });
         }
         self.sync_inspector_flags(cx);
     }

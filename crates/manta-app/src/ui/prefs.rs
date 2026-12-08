@@ -14,6 +14,7 @@ use crate::export::{ExportSettings, SqlOptions};
 use crate::history::DEFAULT_SHARE;
 use crate::import::CsvImportDefaults;
 use crate::mcp::McpSettings;
+use crate::state::RightDockTab;
 use crate::ui::theme_catalog::{DEFAULT_DARK_THEME_ID, DEFAULT_LIGHT_THEME_ID};
 use crate::ui::tokens::{DEFAULT_MONO_FONT_SIZE, GridDensity, UiScale, clamp_mono_font_size};
 
@@ -315,8 +316,10 @@ pub struct UiPrefs {
     pub explorer_collapsed: bool,
     /// Whether the Connections section in the unified Explorer stays pinned open.
     pub explorer_pin_connections: bool,
-    /// Whether the unified right dock is open.
-    pub right_dock_open: bool,
+    /// Whether the right panel is open.
+    pub right_panel_open: bool,
+    /// Which right panel tab is showing.
+    pub right_panel_tab: RightDockTab,
     /// Row density for data and result grids.
     pub grid_density: GridDensity,
     /// Default page size for paginated table/query views.
@@ -380,7 +383,8 @@ impl Default for UiPrefs {
             mono_font_size: DEFAULT_MONO_FONT_SIZE,
             explorer_collapsed: false,
             explorer_pin_connections: false,
-            right_dock_open: false,
+            right_panel_open: true,
+            right_panel_tab: RightDockTab::Database,
             grid_density: GridDensity::default(),
             default_page_size: PageSize::default(),
             query_row_limit: QueryRowLimit::default(),
@@ -421,7 +425,7 @@ impl UiPrefs {
 
     /// Opens or closes the unified right dock.
     pub fn toggle_right_dock(&mut self) {
-        self.right_dock_open = !self.right_dock_open;
+        self.right_panel_open = !self.right_panel_open;
     }
 
     /// Saves an import column mapping for `key` (`"<database>::<table>"`), capping stored tables
@@ -493,8 +497,15 @@ impl UiPrefs {
         {
             prefs.explorer_pin_connections = b;
         }
-        if let Some(b) = value.get("right_dock_open").and_then(|v| v.as_bool()) {
-            prefs.right_dock_open = b;
+        if let Some(b) = value.get("right_panel_open").and_then(|v| v.as_bool()) {
+            prefs.right_panel_open = b;
+        }
+        if let Some(tab) = value
+            .get("right_panel_tab")
+            .and_then(|v| v.as_str())
+            .and_then(RightDockTab::from_key)
+        {
+            prefs.right_panel_tab = tab;
         }
         if let Some(density) = value
             .get("grid_density")
