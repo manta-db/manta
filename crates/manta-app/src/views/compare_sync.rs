@@ -11,9 +11,10 @@
 //!    and bottom-left tab-local Toast.
 
 use manta_app::ui::chrome::CornerExt as _;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -47,7 +48,7 @@ use manta_app::form::engine_label;
 use manta_app::grid::{cell_preview, check_filter, column_width_with_metrics, object_ref};
 use manta_app::ui::chrome::{
     ModalKind, TypeStyleExt, access_mode_label, env_label, modal_shell, modal_spec,
-    segmented_switch, status_footer_frame, sub_strip_frame, ui_rem, view_toolbar_frame,
+    partition_toolbar_actions, pane_footer_frame, segmented_switch, sub_strip_frame, ui_rem,
 };
 use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, access_pill_colors, composite, danger_button, empty_view, ghost_button,
@@ -58,7 +59,7 @@ use manta_app::ui::theme_runtime::{
     current_ui_prefs, mono_font, mono_font_size, palette, ui_scale_factor,
 };
 use manta_app::ui::tokens::{
-    GridMetrics, Palette, STATUS_FOOTER_HEIGHT, TypeRole, env_color,
+    GridMetrics, PANE_FOOTER_HEIGHT, Palette, TypeRole, env_color,
 };
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
 use manta_core::driver::{
@@ -71,6 +72,7 @@ use tokio::task::AbortHandle;
 
 use crate::views::HoistedModalChanged;
 use crate::views::compare_sync::helpers::*;
+use crate::views::data_grid::width_probe;
 use crate::views::schema_inspector::highlighted_sql;
 
 const ROWS_SUB_BAR_H: f32 = 32.0;
@@ -163,6 +165,8 @@ pub struct CompareSyncView {
     row_filter_cache: RowFilterCache,
 
     focus: FocusHandle,
+    /// The pane's width, measured each frame so the header can fold its controls.
+    toolbar_width: Rc<Cell<Pixels>>,
     confirm_cancel_focus: FocusHandle,
     confirm_trap_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -283,6 +287,7 @@ impl CompareSyncView {
             row_display_order: Vec::new(),
             row_filter_cache: RowFilterCache::default(),
             focus: cx.focus_handle(),
+            toolbar_width: Rc::default(),
             confirm_cancel_focus: cx.focus_handle(),
             confirm_trap_focus: cx.focus_handle(),
             _subscriptions: subscriptions,
@@ -1319,7 +1324,18 @@ impl CompareSyncView {
         cx.propagate();
     }
 
-    fn render_top_bar(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+    /// The pane header's controls: Compare/Cancel (primary), the Schema/Rows switch and `⋯`,
+    /// which holds Presets, Swap Endpoints and whatever the pane is too narrow for (Schema/Rows
+    /// folds last but one, Compare last). The endpoint pickers live in `render_endpoints_strip`.
+    pub fn header_controls(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let p = &p;
+        let measured = f32::from(self.toolbar_width.get());
+        let pane_px = if measured > 0.0 { measured } else { 800.0 };
+        let (inline, overflow) = compare_header_partition(pane_px);
+        let fold_compare = overflow.contains(&CompareControl::Compare);
+        let fold_mode = overflow.contains(&CompareControl::Mode);
+
         let mode_seg = {
             let seg = |id: &'static str, label: &'static str, mode: CompareMode| {
                 Button::new(id)
@@ -1342,6 +1358,9 @@ impl CompareSyncView {
 
         let swap_disabled = self.session.applying
             || (self.session.source.spec.is_none() && self.session.target.spec.is_none());
+        let applying = self.session.applying;
+        let comparing = self.session.comparing;
+        let mode = self.session.mode;
 
         let compare_disabled = self.session.applying || !self.can_run_compare(cx);
         let compare_tip = self.compare_button_tooltip(cx);
@@ -1371,102 +1390,154 @@ impl CompareSyncView {
             .as_deref()
             .and_then(|id| self.presets.iter().find(|pr| pr.id == id))
             .map(|pr| pr.name.clone());
-        let preset_label = active_preset_name
-            .clone()
-            .unwrap_or_else(|| "Presets".to_string());
+        let preset_label = format!(
+            "Presets: {}",
+            active_preset_name.unwrap_or_else(|| "none".to_string())
+        );
         let presets_list = self.presets.clone();
         let active_preset_id = self.active_preset_id.clone();
         let can_save_preset =
             self.session.source.spec.is_some() && self.session.target.spec.is_some();
-        let weak_preset = cx.entity().downgrade();
-        let preset_btn = ghost_button("compare-presets-btn", preset_label, Some(IconName::ChevronDown))
+        let weak_more = cx.entity().downgrade();
+        let more_menu = icon_button("compare-more-actions", IconName::Ellipsis, "More actions")
             .xsmall()
             .flex_none()
-            .max_w(px(140.))
-            .disabled(self.session.applying)
-            .tooltip("Load, save, or delete Compare & Sync presets")
-            .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
-                menu = menu.scrollable(true).max_h(px(280.)).min_w(px(210.));
-                if presets_list.is_empty() {
-                    menu = menu.item(PopupMenuItem::label("No saved presets"));
-                } else {
-                    for preset in &presets_list {
-                        let pid = preset.id.clone();
-                        let checked = active_preset_id.as_deref() == Some(pid.as_str());
-                        let mode_tag = match preset.mode {
-                            CompareMode::Schema => "Schema",
-                            CompareMode::Rows => "Rows",
-                        };
-                        let w = weak_preset.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(format!("{} ({mode_tag})", preset.name))
-                                .checked(checked)
-                                .on_click(move |_, _, cx| {
-                                    w.update(cx, |this, cx| this.load_preset(&pid, cx)).ok();
-                                }),
-                        );
-                    }
-                    menu = menu.separator();
-                }
-                let w_save = weak_preset.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("Save current as preset…")
-                        .icon(IconName::Save)
-                        .disabled(!can_save_preset)
-                        .on_click(move |_, window, cx| {
-                            w_save
-                                .update(cx, |this, cx| this.begin_save_preset(window, cx))
-                                .ok();
-                        }),
-                );
-                if let Some(del_id) = active_preset_id.clone() {
-                    let w_del = weak_preset.clone();
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, window, cx| {
+                if fold_compare {
+                    let w = weak_more.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("Delete active preset")
-                            .icon(IconName::Trash)
+                        PopupMenuItem::new(if comparing { "Cancel" } else { "Compare" })
+                            .icon(if comparing { IconName::Square } else { IconName::Play })
+                            .disabled(!comparing && compare_disabled)
                             .on_click(move |_, _, cx| {
-                                w_del
-                                    .update(cx, |this, cx| this.delete_preset(&del_id, cx))
-                                    .ok();
+                                w.update(cx, |this, cx| {
+                                    if this.session.comparing {
+                                        this.cancel_compare(cx)
+                                    } else {
+                                        this.start_compare(cx)
+                                    }
+                                })
+                                .ok();
                             }),
                     );
                 }
-                menu
+                if fold_mode {
+                    for (label, m) in [("Schema", CompareMode::Schema), ("Rows", CompareMode::Rows)] {
+                        let w = weak_more.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(label)
+                                .checked(mode == m)
+                                .on_click(move |_, window, cx| {
+                                    w.update(cx, |this, cx| this.switch_mode(m, window, cx)).ok();
+                                }),
+                        );
+                    }
+                }
+                if fold_compare || fold_mode {
+                    menu = menu.separator();
+                }
+                let w_swap = weak_more.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("Swap Source and Target")
+                        .icon(IconName::ArrowLeftRight)
+                        .disabled(swap_disabled)
+                        .on_click(move |_, _, cx| {
+                            w_swap.update(cx, |this, cx| this.swap_endpoints(cx)).ok();
+                        }),
+                );
+                let weak_preset = weak_more.clone();
+                let presets_list = presets_list.clone();
+                let active_preset_id = active_preset_id.clone();
+                menu.submenu(preset_label.clone(), window, cx, move |mut menu, _, _| {
+                    menu = menu.scrollable(true).max_h(px(280.)).min_w(px(210.));
+                    if applying {
+                        return menu.item(PopupMenuItem::label("Unavailable while applying"));
+                    }
+                    if presets_list.is_empty() {
+                        menu = menu.item(PopupMenuItem::label("No saved presets"));
+                    } else {
+                        for preset in &presets_list {
+                            let pid = preset.id.clone();
+                            let checked = active_preset_id.as_deref() == Some(pid.as_str());
+                            let mode_tag = match preset.mode {
+                                CompareMode::Schema => "Schema",
+                                CompareMode::Rows => "Rows",
+                            };
+                            let w = weak_preset.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(format!("{} ({mode_tag})", preset.name))
+                                    .checked(checked)
+                                    .on_click(move |_, _, cx| {
+                                        w.update(cx, |this, cx| this.load_preset(&pid, cx)).ok();
+                                    }),
+                            );
+                        }
+                        menu = menu.separator();
+                    }
+                    let w_save = weak_preset.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Save current as preset…")
+                            .icon(IconName::Save)
+                            .disabled(!can_save_preset)
+                            .on_click(move |_, window, cx| {
+                                w_save
+                                    .update(cx, |this, cx| this.begin_save_preset(window, cx))
+                                    .ok();
+                            }),
+                    );
+                    if let Some(del_id) = active_preset_id.clone() {
+                        let w_del = weak_preset.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new("Delete active preset")
+                                .icon(IconName::Trash)
+                                .on_click(move |_, _, cx| {
+                                    w_del
+                                        .update(cx, |this, cx| this.delete_preset(&del_id, cx))
+                                        .ok();
+                                }),
+                        );
+                    }
+                    menu
+                })
             });
 
-        view_toolbar_frame(p)
+        // Not shrinkable: the header's controls box is right-aligned, so any overflow spills off
+        // its left and `⋯` (last) stays visible.
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1p5()
+            .when(inline.contains(&CompareControl::Mode), |d| d.child(mode_seg))
+            .when(inline.contains(&CompareControl::Compare), |d| d.child(action_btn))
+            .child(more_menu)
+            .into_any_element()
+    }
+
+    /// The endpoint form under the header: Source, swap and Target pickers.
+    fn render_endpoints_strip(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let swap_disabled = self.session.applying
+            || (self.session.source.spec.is_none() && self.session.target.spec.is_none());
+        sub_strip_frame(p)
             .w_full()
             .min_w_0()
             .overflow_hidden()
             .gap_1p5()
-            .type_role(TypeRole::Secondary)
-            .child(mode_seg)
-            .child(preset_btn)
+            .child(self.render_endpoint_group(EndpointSide::Source, p, cx))
             .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap_1p5()
-                    .overflow_hidden()
-                    .child(self.render_endpoint_group(EndpointSide::Source, p, cx))
-                    .child(
-                        icon_button(
-                            "compare-swap-btn",
-                            IconName::ArrowLeftRight,
-                            "Swap Source and Target endpoints",
-                        )
-                        .xsmall()
-                        .flex_none()
-                        .disabled(swap_disabled)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.swap_endpoints(cx);
-                        })),
-                    )
-                    .child(self.render_endpoint_group(EndpointSide::Target, p, cx)),
+                icon_button(
+                    "compare-swap-btn",
+                    IconName::ArrowLeftRight,
+                    "Swap Source and Target endpoints",
+                )
+                .xsmall()
+                .flex_none()
+                .disabled(swap_disabled)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.swap_endpoints(cx);
+                })),
             )
-            .child(action_btn)
+            .child(self.render_endpoint_group(EndpointSide::Target, p, cx))
     }
 
     fn render_endpoint_group(
@@ -4244,7 +4315,7 @@ impl CompareSyncView {
             this.open_confirm_overlay(window, cx);
         }));
 
-        status_footer_frame(p)
+        pane_footer_frame(p)
             .w_full()
             .justify_between()
             .child(
@@ -4255,9 +4326,10 @@ impl CompareSyncView {
                     .min_w_0()
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_color(rgb(p.text))
                             .font_weight(FontWeight::MEDIUM)
-                            .whitespace_nowrap()
                             .child(summary),
                     )
                     .when_some(block_reason, |d, reason| {
@@ -4604,7 +4676,7 @@ impl CompareSyncView {
                 .occlude()
                 .absolute()
                 .left(px(12.))
-                .bottom(ui_rem(STATUS_FOOTER_HEIGHT + 10.0))
+                .bottom(ui_rem(PANE_FOOTER_HEIGHT + 10.0))
                 .w(px(360.))
                 .max_w(relative(0.88))
                 .px_3()
@@ -4666,6 +4738,28 @@ impl CompareSyncView {
     }
 }
 
+/// A control in the Compare & Sync pane header, in fold-last-first order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CompareControl {
+    Compare,
+    Mode,
+    More,
+}
+
+/// Splits the header's controls into inline and folded ones for a pane `pane_px` wide (the
+/// header keeps ~220px for its icon, title and close button); `⋯` is always inline and 28px.
+fn compare_header_partition(pane_px: f32) -> (Vec<CompareControl>, Vec<CompareControl>) {
+    let controls = [
+        (CompareControl::Compare, 92.0, false),
+        (CompareControl::Mode, 132.0, false),
+        (CompareControl::More, 28.0, true),
+    ];
+    let spec: Vec<(f32, bool)> = controls.iter().map(|&(_, w, pin)| (w, pin)).collect();
+    let (inline, overflow) = partition_toolbar_actions((pane_px - 220.0).max(0.0), &spec, 6.0, 0.0);
+    let pick = |idx: Vec<usize>| idx.into_iter().map(|i| controls[i].0).collect();
+    (pick(inline), pick(overflow))
+}
+
 impl Render for CompareSyncView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
@@ -4695,7 +4789,8 @@ impl Render for CompareSyncView {
             .on_action(cx.listener(|this, _: &Escape, window, cx| {
                 this.handle_escape(window, cx);
             }))
-            .child(self.render_top_bar(&p, cx))
+            .child(width_probe(self.toolbar_width.clone(), cx.entity().downgrade()))
+            .child(self.render_endpoints_strip(&p, cx))
             .when(self.saving_preset, |d| {
                 let name_empty = self.preset_name_input.read(cx).value().trim().is_empty();
                 d.child(
@@ -5994,6 +6089,27 @@ mod helpers {
             widths.push(px(w));
         }
         widths
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::{CompareControl::*, compare_header_partition};
+
+    #[test]
+    fn header_folds_at_boundaries_and_keeps_more() {
+        // 92 + 132 + 28 + 2 gaps of 6 = 264, plus 220 reserved.
+        let (_, overflow) = compare_header_partition(484.0);
+        assert!(overflow.is_empty());
+        let (inline, overflow) = compare_header_partition(483.0);
+        assert_eq!(overflow, vec![Mode]);
+        assert_eq!(inline, vec![Compare, More]);
+        for w in [0.0, 140.0, 300.0] {
+            let (inline, overflow) = compare_header_partition(w);
+            assert!(inline.contains(&More) && !overflow.contains(&More), "{w}");
+        }
+        let (inline, _) = compare_header_partition(140.0);
+        assert_eq!(inline, vec![More]);
     }
 }
 

@@ -37,7 +37,7 @@ use manta_app::er::{FOOTER_H, HEADER_H, ROW_H};
 use manta_app::explain::layout::{WheelDelta, is_click, wheel_zoom_steps};
 use manta_app::grid::object_ref;
 use manta_app::ui::chrome::{
-    TypeStyleExt, partition_toolbar_actions, segmented_switch, view_toolbar_frame,
+    TypeStyleExt, partition_toolbar_actions, segmented_switch, sub_strip_frame,
 };
 use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, composite, ghost_button, icon_button, primary_button,
@@ -178,6 +178,8 @@ pub struct ErDiagramView {
     search_input: Entity<InputState>,
     search_matches: Vec<String>,
     search_cursor: usize,
+    /// The find strip is open (it also shows while a query is typed).
+    search_open: bool,
 
     focus: FocusHandle,
     inspector_open: bool,
@@ -274,6 +276,7 @@ impl ErDiagramView {
             focus: cx.focus_handle(),
             inspector_open: false,
             toolbar_width: Rc::default(),
+            search_open: false,
             toast: None,
             toast_gen: 0,
             toast_timer: None,
@@ -770,6 +773,7 @@ impl ErDiagramView {
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.search_matches.clear();
         self.search_cursor = 0;
+        self.search_open = false;
         cx.notify();
     }
 
@@ -791,6 +795,11 @@ impl ErDiagramView {
         }
         if !self.search_input.read(cx).value().is_empty() {
             self.clear_search(window, cx);
+            return;
+        }
+        if self.search_open {
+            self.search_open = false;
+            cx.notify();
             return;
         }
         cx.propagate();
@@ -1066,168 +1075,45 @@ impl ErDiagramView {
         cx.notify();
     }
 
-    fn render_schema_control(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        if should_show_schema_dropdown(&self.available_schemas, self.schema_filter.as_deref()) {
-            let current = self
-                .schema_filter
-                .clone()
-                .unwrap_or_else(|| self.available_schemas[0].clone());
-            let tip = format!("Schema: {current}");
-            let schemas = self.available_schemas.clone();
-            let weak = cx.entity().downgrade();
-            let btn = ghost_button(
-                "er-schema-menu",
-                current.clone(),
-                Some(IconName::ChevronDown),
-            )
-            .xsmall()
-            .max_w_full()
-            .flex_shrink(1.)
-            .tooltip(tip)
-            .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
-                for schema in &schemas {
-                    let s = schema.clone();
-                    let weak = weak.clone();
-                    let checked = s == current;
-                    menu = menu.item(
-                        PopupMenuItem::new(schema.clone())
-                            .checked(checked)
-                            .on_click(move |_, _, cx| {
-                                weak.update(cx, |this, cx| this.switch_schema(s.clone(), cx))
-                                    .ok();
-                            }),
-                    );
-                }
-                menu
-            });
-            return div()
-                .min_w(px(64.))
-                .max_w(px(136.))
-                .flex_shrink(1.)
-                .overflow_hidden()
-                .child(btn)
-                .into_any_element();
-        }
-
-        let label = schema_badge_label(
-            &self.database,
-            &self.available_schemas,
-            self.schema_filter.as_deref(),
-        );
-        let tip = label.clone();
-        div()
-            .id("er-db-badge")
-            .min_w(px(64.))
-            .max_w(px(136.))
-            .flex_shrink(1.)
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .py(px(2.5))
-            .corner_md()
-            .bg(rgb(p.bg))
-            .border_1()
-            .border_color(rgb(p.border))
-            .type_role(TypeRole::Secondary)
-            .text_color(rgb(p.muted))
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .child(Icon::new(IconName::Database).size(px(12.)).flex_none())
-            .child(div().min_w_0().truncate().child(label))
-            .into_any_element()
-    }
-
-    fn render_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    /// The diagram's controls for its pane header: the detail switch, Focus, Isolated, Cluster
+    /// Tinting, Auto-layout, Refresh, Inspector, Export and `⋯`. Whatever the pane is too narrow
+    /// for folds into `⋯`, which also holds Find Table, the schema picker and the FK note.
+    pub fn header_controls(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
-        let mono = mono_font(cx);
         let isolated_count = self.graph.tables.iter().filter(|t| t.isolated).count();
         let has_no_fks = !self.graph.tables.is_empty() && self.graph.relations.is_empty();
-        let has_search = !self.search_input.read(cx).value().trim().is_empty();
         let can_focus =
             self.focus_anchor.is_some() || matches!(self.selected, Some(ErSelection::Table(_)));
         let focus_active = self.focus_anchor.is_some();
         let (focus_fg, focus_bg, focus_border) = focus_pill_colors(&p);
 
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum ErToolbarControl {
-            DetailLevel,
-            Export,
-            AutoLayout,
-            Focus,
-            Isolated,
-            ClusterColors,
-            Refresh,
-            Inspector,
-        }
-
         let measured = f32::from(self.toolbar_width.get());
-        let toolbar_px = if measured > 0.0 {
-            measured
-        } else {
-            (f32::from(window.viewport_size().width) - 260.0).max(320.0)
-        };
-        let available_right = (toolbar_px - 264.0).max(0.0);
-        let mut controls = Vec::with_capacity(8);
-        controls.push((ErToolbarControl::DetailLevel, (112.0, false)));
-        controls.push((ErToolbarControl::Export, (86.0, false)));
-        controls.push((ErToolbarControl::AutoLayout, (100.0, false)));
-        controls.push((ErToolbarControl::Focus, (66.0, false)));
-        if isolated_count > 0 {
-            controls.push((ErToolbarControl::Isolated, (96.0, false)));
-        }
-        controls.push((ErToolbarControl::ClusterColors, (28.0, false)));
-        controls.push((ErToolbarControl::Refresh, (28.0, true)));
-        controls.push((ErToolbarControl::Inspector, (28.0, true)));
-        let right_spec: Vec<(f32, bool)> = controls.iter().map(|(_, s)| *s).collect();
-        let (inline_indices, overflow_indices) =
-            partition_toolbar_actions(available_right, &right_spec, 4.0, 28.0);
-        let is_inline = |kind: ErToolbarControl| {
-            inline_indices
-                .iter()
-                .any(|&idx| controls[idx].0 == kind)
-        };
-        let is_overflow = |kind: ErToolbarControl| {
-            overflow_indices
-                .iter()
-                .any(|&idx| controls[idx].0 == kind)
-        };
-        let overflow_detail = is_overflow(ErToolbarControl::DetailLevel);
-        let overflow_focus = is_overflow(ErToolbarControl::Focus);
-        let overflow_isolated = is_overflow(ErToolbarControl::Isolated);
-        let overflow_cluster = is_overflow(ErToolbarControl::ClusterColors);
-        let overflow_auto_layout = is_overflow(ErToolbarControl::AutoLayout);
-        let overflow_export = is_overflow(ErToolbarControl::Export);
-
-        let search_suffix = has_search.then(|| {
-            let count_text = if self.search_matches.is_empty() {
-                "0/0".to_string()
-            } else {
-                format!("{}/{}", self.search_cursor + 1, self.search_matches.len())
-            };
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    div()
-                        .font_family(mono)
-                        .type_role(TypeRole::Micro)
-                        .text_color(rgb(p.muted))
-                        .child(count_text),
-                )
-                .child(
-                    div()
-                        .id("er-search-clear")
-                        .cursor_pointer()
-                        .text_color(rgb(p.muted))
-                        .hover(|s| s.text_color(rgb(p.text)))
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.clear_search(window, cx);
-                        }))
-                        .child(Icon::new(IconName::X).size(px(11.))),
-                )
-        });
+        let pane_px = if measured > 0.0 { measured } else { 800.0 };
+        let (inline, overflow) = er_header_partition(pane_px, isolated_count > 0);
+        let is_inline = |kind: ErHeaderControl| inline.contains(&kind);
+        let is_overflow = |kind: ErHeaderControl| overflow.contains(&kind);
+        let overflow_detail = is_overflow(ErHeaderControl::DetailLevel);
+        let overflow_focus = is_overflow(ErHeaderControl::Focus);
+        let overflow_isolated = is_overflow(ErHeaderControl::Isolated);
+        let overflow_cluster = is_overflow(ErHeaderControl::ClusterColors);
+        let overflow_auto_layout = is_overflow(ErHeaderControl::AutoLayout);
+        let overflow_export = is_overflow(ErHeaderControl::Export);
+        let overflow_refresh = is_overflow(ErHeaderControl::Refresh);
+        let overflow_inspector = is_overflow(ErHeaderControl::Inspector);
+        let inspector_open = self.inspector_open;
+        let schema_choices = self.available_schemas.clone();
+        let schema_dropdown =
+            should_show_schema_dropdown(&self.available_schemas, self.schema_filter.as_deref());
+        let schema_current = self
+            .schema_filter
+            .clone()
+            .or_else(|| self.available_schemas.first().cloned())
+            .unwrap_or_default();
+        let schema_label = schema_badge_label(
+            &self.database,
+            &self.available_schemas,
+            self.schema_filter.as_deref(),
+        );
 
         let detail_seg = {
             let seg = |id: &'static str, label: &'static str, level: DetailLevel| {
@@ -1268,6 +1154,52 @@ impl ErDiagramView {
             .xsmall()
             .flex_none()
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, window, cx| {
+                let w_find = weak_more.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("Find Table…")
+                        .icon(IconName::Search)
+                        .on_click(move |_, window, cx| {
+                            w_find
+                                .update(cx, |this, cx| {
+                                    this.search_open = true;
+                                    cx.notify();
+                                    cx.on_next_frame(window, |this, window, cx| {
+                                        this.search_input.focus_handle(cx).focus(window, cx)
+                                    });
+                                })
+                                .ok();
+                        }),
+                );
+                if schema_dropdown {
+                    let w_schema = weak_more.clone();
+                    let choices = schema_choices.clone();
+                    let current = schema_current.clone();
+                    menu = menu.submenu(format!("Schema: {current}"), window, cx, move |mut sub, _, _| {
+                        for schema in &choices {
+                            let s = schema.clone();
+                            let w = w_schema.clone();
+                            sub = sub.item(
+                                PopupMenuItem::new(schema.clone())
+                                    .checked(*schema == current)
+                                    .on_click(move |_, _, cx| {
+                                        w.update(cx, |this, cx| this.switch_schema(s.clone(), cx))
+                                            .ok();
+                                    }),
+                            );
+                        }
+                        sub
+                    });
+                } else {
+                    menu = menu.item(
+                        PopupMenuItem::new(schema_label.clone())
+                            .icon(IconName::Database)
+                            .disabled(true),
+                    );
+                }
+                if has_no_fks {
+                    menu = menu.item(PopupMenuItem::new("No foreign keys defined").disabled(true));
+                }
+                menu = menu.separator();
                 let mut added_group = false;
                 if overflow_detail {
                     let w_all = weak_more.clone();
@@ -1346,6 +1278,39 @@ impl ErDiagramView {
                     );
                     added_group = true;
                 }
+                if overflow_refresh || overflow_inspector {
+                    if added_group {
+                        menu = menu.separator();
+                    }
+                    if overflow_refresh {
+                        let w = weak_more.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new("Refresh")
+                                .icon(IconName::RefreshCw)
+                                .on_click(move |_, _, cx| {
+                                    w.update(cx, |_, cx| {
+                                        cx.emit(ErDiagramEvent::RefreshRequested)
+                                    })
+                                    .ok();
+                                }),
+                        );
+                    }
+                    if overflow_inspector {
+                        let w = weak_more.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new("Inspector")
+                                .icon(IconName::PanelRight)
+                                .checked(inspector_open)
+                                .on_click(move |_, _, cx| {
+                                    w.update(cx, |_, cx| {
+                                        cx.emit(ErDiagramEvent::ToggleInspector)
+                                    })
+                                    .ok();
+                                }),
+                        );
+                    }
+                    added_group = true;
+                }
                 let has_actions = overflow_auto_layout || overflow_export;
                 if added_group && has_actions {
                     menu = menu.separator();
@@ -1380,34 +1345,15 @@ impl ErDiagramView {
                 menu
             });
 
-        let toolbar_probe = width_probe(self.toolbar_width.clone(), cx.entity().downgrade());
-
-        view_toolbar_frame(&p)
-            .relative()
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
+        // Not shrinkable: the header's controls box is right-aligned, so any overflow spills off
+        // its left and `⋯` (last) stays visible.
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
             .gap_1()
-            .px_2()
-            .type_role(TypeRole::Secondary)
-            .child(toolbar_probe)
-            .child(self.render_schema_control(&p, cx))
-            .child(
-                div().w(px(164.)).min_w(px(96.)).flex_shrink(1.).child(
-                    Input::new(&self.search_input)
-                        .xsmall()
-                        .prefix(
-                            Icon::new(IconName::Search)
-                                .size(px(12.))
-                                .text_color(rgb(p.muted)),
-                        )
-                        .when_some(search_suffix, |inp, sfx| inp.suffix(sfx)),
-                ),
-            )
-            .when(is_inline(ErToolbarControl::DetailLevel), |d| {
-                d.child(detail_seg)
-            })
-            .when(isolated_count > 0 && is_inline(ErToolbarControl::Isolated), |d| {
+            .when(is_inline(ErHeaderControl::DetailLevel), |d| d.child(detail_seg))
+            .when(isolated_count > 0 && is_inline(ErHeaderControl::Isolated), |d| {
                 let active = self.show_isolated;
                 d.child(
                     div()
@@ -1439,7 +1385,7 @@ impl ErDiagramView {
                         .child(format!("Isolated ({isolated_count})")),
                 )
             })
-            .when(is_inline(ErToolbarControl::Focus), |d| {
+            .when(is_inline(ErHeaderControl::Focus), |d| {
                 d.child(
                     div()
                         .id("er-focus-toggle")
@@ -1490,25 +1436,7 @@ impl ErDiagramView {
                         .child("Focus"),
                 )
             })
-            .when(has_no_fks && overflow_indices.is_empty(), |d| {
-                d.child(
-                    div()
-                        .min_w(px(0.))
-                        .flex_shrink(3.)
-                        .truncate()
-                        .px_1p5()
-                        .py(px(2.5))
-                        .corner_md()
-                        .bg(rgb(p.panel))
-                        .border_1()
-                        .border_color(rgb(p.border))
-                        .type_role(TypeRole::Micro)
-                        .text_color(rgb(p.muted))
-                        .child("No foreign keys defined"),
-                )
-            })
-            .child(div().flex_1().min_w_0())
-            .when(is_inline(ErToolbarControl::ClusterColors), |d| {
+            .when(is_inline(ErHeaderControl::ClusterColors), |d| {
                 d.child(
                     icon_button(
                         "er-cluster-colors",
@@ -1527,7 +1455,7 @@ impl ErDiagramView {
                     })),
                 )
             })
-            .when(is_inline(ErToolbarControl::AutoLayout), |d| {
+            .when(is_inline(ErHeaderControl::AutoLayout), |d| {
                 d.child(
                     ghost_button("er-auto-layout", "Auto-layout", Some(IconName::LayoutGrid))
                         .xsmall()
@@ -1539,25 +1467,83 @@ impl ErDiagramView {
                         })),
                 )
             })
-            .child(
-                icon_button("er-refresh", IconName::RefreshCw, REFRESH_TOOLTIP)
-                    .xsmall()
-                    .flex_none()
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                        cx.emit(ErDiagramEvent::RefreshRequested);
-                    })),
-            )
-            .child(
-                icon_button("er-toggle-inspector", IconName::PanelRight, "Toggle Inspector")
-                    .xsmall()
-                    .flex_none()
-                    .selected(self.inspector_open)
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                        cx.emit(ErDiagramEvent::ToggleInspector);
-                    })),
-            )
-            .when(is_inline(ErToolbarControl::Export), |d| d.child(export_menu))
-            .when(!overflow_indices.is_empty(), |d| d.child(more_menu))
+            .when(is_inline(ErHeaderControl::Refresh), |d| {
+                d.child(
+                    icon_button("er-refresh", IconName::RefreshCw, REFRESH_TOOLTIP)
+                        .xsmall()
+                        .flex_none()
+                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                            cx.emit(ErDiagramEvent::RefreshRequested);
+                        })),
+                )
+            })
+            .when(is_inline(ErHeaderControl::Inspector), |d| {
+                d.child(
+                    icon_button("er-toggle-inspector", IconName::PanelRight, "Toggle Inspector")
+                        .xsmall()
+                        .flex_none()
+                        .selected(self.inspector_open)
+                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                            cx.emit(ErDiagramEvent::ToggleInspector);
+                        })),
+                )
+            })
+            .when(is_inline(ErHeaderControl::Export), |d| d.child(export_menu))
+            .child(more_menu)
+            .into_any_element()
+    }
+
+    /// The find strip under the header: shown while searching or after Find Table is chosen.
+    fn render_search_strip(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let mono = mono_font(cx);
+        let has_search = !self.search_input.read(cx).value().trim().is_empty();
+        if !has_search && !self.search_open {
+            return None;
+        }
+        let search_suffix = has_search.then(|| {
+            let count_text = if self.search_matches.is_empty() {
+                "0/0".to_string()
+            } else {
+                format!("{}/{}", self.search_cursor + 1, self.search_matches.len())
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .font_family(mono)
+                        .type_role(TypeRole::Micro)
+                        .text_color(rgb(p.muted))
+                        .child(count_text),
+                )
+                .child(
+                    div()
+                        .id("er-search-clear")
+                        .cursor_pointer()
+                        .text_color(rgb(p.muted))
+                        .hover(|s| s.text_color(rgb(p.text)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.clear_search(window, cx);
+                        }))
+                        .child(Icon::new(IconName::X).size(px(11.))),
+                )
+        });
+
+        Some(
+            sub_strip_frame(p).child(
+                div().w(px(220.)).min_w(px(96.)).child(
+                    Input::new(&self.search_input)
+                        .xsmall()
+                        .prefix(
+                            Icon::new(IconName::Search)
+                                .size(px(12.))
+                                .text_color(rgb(p.muted)),
+                        )
+                        .when_some(search_suffix, |inp, sfx| inp.suffix(sfx)),
+                ),
+            ),
+        )
     }
 
     fn render_dot_canvas(&self, p: &Palette) -> impl IntoElement {
@@ -3051,6 +3037,51 @@ impl ErDiagramView {
     }
 }
 
+/// A control in the ER pane header, in fold-last-first order (the schema picker folds first).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ErHeaderControl {
+    DetailLevel,
+    Inspector,
+    Refresh,
+    Focus,
+    Isolated,
+    ClusterColors,
+    AutoLayout,
+    Export,
+    Schema,
+    More,
+}
+
+/// Splits the header's controls into inline and folded ones for a pane `pane_px` wide; `⋯` is
+/// always inline. The header keeps ~220px for its icon, title and close button.
+fn er_header_partition(
+    pane_px: f32,
+    has_isolated: bool,
+) -> (Vec<ErHeaderControl>, Vec<ErHeaderControl>) {
+    use ErHeaderControl::*;
+    let mut controls = vec![
+        (DetailLevel, (112.0, false)),
+        (Inspector, (28.0, false)),
+        (Refresh, (28.0, false)),
+        (Focus, (66.0, false)),
+    ];
+    if has_isolated {
+        controls.push((Isolated, (96.0, false)));
+    }
+    controls.extend([
+        (ClusterColors, (28.0, false)),
+        (AutoLayout, (100.0, false)),
+        (Export, (86.0, false)),
+        (Schema, (110.0, false)),
+        (More, (28.0, true)),
+    ]);
+    let spec: Vec<(f32, bool)> = controls.iter().map(|(_, s)| *s).collect();
+    let (inline, overflow) =
+        partition_toolbar_actions((pane_px - 220.0).max(0.0), &spec, 4.0, 0.0);
+    let pick = |idx: Vec<usize>| idx.into_iter().map(|i| controls[i].0).collect();
+    (pick(inline), pick(overflow))
+}
+
 impl Render for ErDiagramView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.apply_auto_fit(window, cx);
@@ -3058,6 +3089,7 @@ impl Render for ErDiagramView {
         div()
             .key_context(ER_DIAGRAM)
             .track_focus(&self.focus)
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -3080,7 +3112,8 @@ impl Render for ErDiagramView {
             .on_action(cx.listener(|this, _: &Escape, window, cx| {
                 this.handle_escape(window, cx);
             }))
-            .child(self.render_toolbar(window, cx))
+            .child(width_probe(self.toolbar_width.clone(), cx.entity().downgrade()))
+            .children(self.render_search_strip(&palette(cx), cx))
             .child(
                 div()
                     .flex_1()
@@ -3626,6 +3659,23 @@ pub(crate) mod helpers {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn er_header_folds_at_boundaries_and_keeps_more() {
+        use super::ErHeaderControl::*;
+        // All controls: 586 wide + 8 gaps of 4 = 618, plus 220 reserved.
+        let (inline, overflow) = super::er_header_partition(838.0, false);
+        assert!(overflow.is_empty() && inline.contains(&Schema));
+        let (_, overflow) = super::er_header_partition(837.0, false);
+        assert_eq!(overflow, vec![Schema]);
+        for w in [0.0, 140.0, 300.0, 600.0] {
+            let (inline, overflow) = super::er_header_partition(w, true);
+            assert!(inline.contains(&More), "{w}");
+            assert!(!overflow.contains(&More), "{w}");
+        }
+        let (inline, _) = super::er_header_partition(140.0, true);
+        assert_eq!(inline, vec![More]);
+    }
     use std::collections::HashMap;
 
     use manta_app::er::layout::{

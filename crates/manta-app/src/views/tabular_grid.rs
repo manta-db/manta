@@ -3565,7 +3565,14 @@ impl TableView {
             0 => 80.0,
             _ => 170.0,
         };
-        let pinned_px = 28.0 + if data_mode { 28.0 } else { 0.0 } + if staged { commit_px } else { 0.0 };
+        // Commit is the primary action: it stays inline while the pane fits it next to Columns
+        // and `⋯`, and otherwise becomes the first `⋯` item.
+        let commit_inline = table_commit_inline(viewport_px, commit_px);
+        let commit_folded = staged && !commit_inline;
+        let deletes_now = self.staged.delete_count();
+        let pinned_px = 28.0
+            + if data_mode { 28.0 } else { 0.0 }
+            + if staged && commit_inline { commit_px } else { 0.0 };
         let available = (viewport_px - 260.0 - pinned_px - 6.0 * 4.0).max(0.0);
         let data_px = |w: f32| if data_mode { w } else { 0.0 };
         let (_, folded) = partition_toolbar_actions(
@@ -3592,6 +3599,22 @@ impl TableView {
         let more_menu = icon_button("table-more-actions", IconName::Ellipsis, "More actions")
             .flex_none()
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, window, cx| {
+                if commit_folded && data_mode {
+                    let w = weak_more.clone();
+                    menu = menu
+                        .item(
+                            PopupMenuItem::new(match deletes_now {
+                                0 => "Commit".to_string(),
+                                1 => "Commit (1 delete)".to_string(),
+                                n => format!("Commit ({n} deletes)"),
+                            })
+                            .disabled(committing)
+                            .on_click(move |_, _, cx| {
+                                w.update(cx, |this, cx| this.commit(cx)).ok();
+                            }),
+                        )
+                        .separator();
+                }
                 if switch_in_menu {
                     for (label, mode) in [("Data", Mode::Data), ("Structure", Mode::Structure)] {
                         let w = weak_more.clone();
@@ -3808,7 +3831,7 @@ impl TableView {
                 d.when(!filter_folded, |d| d.child(filter_toggle))
                     .when(!add_folded, |d| d.child(add_row_btn))
                     .child(columns_popover)
-                    .children(commit_btn)
+                    .children(commit_btn.filter(|_| commit_inline))
             })
             .when(!pill_folded, |d| d.child(access_pill(access, cx)))
             .when(show_more, |d| d.child(more_menu))
@@ -6092,6 +6115,12 @@ fn compute_table_selection_stats(
     compute_selection_stats(col_name, values)
 }
 
+/// Whether Commit fits inline in a table pane `pane_px` wide (the header keeps ~220px for its
+/// icon, title and close button; Columns and `⋯` take 28px each, with 6px gaps).
+fn table_commit_inline(pane_px: f32, commit_px: f32) -> bool {
+    pane_px - 220.0 >= commit_px + 28.0 + 28.0 + 12.0
+}
+
 fn width_probe_changed(prev: Pixels, next: Pixels) -> bool {
     next > px(0.) && (f32::from(next) - f32::from(prev)).abs() > 0.5
 }
@@ -6104,7 +6133,7 @@ mod tests {
 
     use super::{
         CommitPlan, PendingInlineEdit, apply_inline_edit_to_staged, loaded_cell_edit_block_reason,
-        plan_commit_staged, should_clear_inline_col, width_probe_changed,
+        plan_commit_staged, should_clear_inline_col, table_commit_inline, width_probe_changed,
     };
 
     fn col(name: &str, pk: bool, generated: bool) -> ColumnInfo {
@@ -6255,6 +6284,16 @@ mod tests {
             plan_commit_staged(false, &staged, Some("Read-only"), None),
             CommitPlan::Blocked
         );
+    }
+
+    #[test]
+    fn commit_folds_into_overflow_below_its_threshold() {
+        // 80 + 28 + 28 + 12 = 148, plus 220 reserved.
+        assert!(table_commit_inline(368.0, 80.0));
+        assert!(!table_commit_inline(367.0, 80.0));
+        assert!(table_commit_inline(458.0, 170.0));
+        assert!(!table_commit_inline(457.0, 170.0));
+        assert!(!table_commit_inline(140.0, 80.0));
     }
 
     #[test]

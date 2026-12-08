@@ -1,14 +1,17 @@
 //! Routine tabs (`TabKind::Routine`): the read-only DDL of a function, procedure, trigger,
 //! sequence, event or macro, fetched lazily, with its properties and links in a header.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
-use manta_app::ui::chrome::{TypeStyleExt, empty_state, sub_strip_frame, view_toolbar_frame};
+use manta_app::ui::chrome::{TypeStyleExt, empty_state, partition_toolbar_actions, sub_strip_frame};
 use manta_app::ui::components::{
     COUNT_CHIP_ALPHA, composite, error_state, ghost_button, icon_button, pill, primary_button,
 };
@@ -20,6 +23,7 @@ use manta_drivers::manager::ConnectionManager;
 use tokio::runtime::Handle;
 
 use crate::Services;
+use crate::views::data_grid::width_probe;
 use crate::views::schema_inspector::highlighted_sql;
 
 /// Lucide icon for a routine kind, in the sidebar, the tab strip and the palette.
@@ -54,6 +58,8 @@ pub struct RoutineView {
     state: Loadable<Option<RoutineDefinition>>,
     /// The fetch in flight; replacing it drops a stale one before it lands.
     load: Task<()>,
+    /// The pane's width, measured each frame so the header can fold its controls.
+    toolbar_width: Rc<Cell<Pixels>>,
 }
 
 impl EventEmitter<RoutineEvent> for RoutineView {}
@@ -72,6 +78,7 @@ impl RoutineView {
             runtime: services.runtime.clone(),
             state: Loadable::Loading,
             load: Task::ready(()),
+            toolbar_width: Rc::default(),
         };
         view.refresh(cx);
         view
@@ -110,81 +117,109 @@ impl RoutineView {
         }
     }
 
-    /// Primary 36px toolbar: routine icon, qualified name (`→ returns` when known), and actions.
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
-        let p = palette(cx);
-        let props = match &self.state {
-            Loadable::Ready(Some(def)) => def.properties.as_slice(),
-            _ => &[],
-        };
-        let name = match &self.routine.schema {
-            Some(schema) => format!("{schema}.{}", self.routine.display_name()),
-            None => self.routine.display_name(),
-        };
-        let title = match props.iter().find(|(k, _)| k == "returns") {
-            Some((_, returns)) => format!("{name} → {returns}"),
-            None => name,
-        };
+    /// The routine's controls for its pane header: Open in Query (primary), Copy, Refresh and
+    /// `⋯`, which holds whatever the pane is too narrow for (Refresh first, Open in Query last).
+    pub fn header_controls(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let ddl = self.ddl().map(str::to_string);
-        let copy = ddl.clone();
+        let measured = f32::from(self.toolbar_width.get());
+        let pane_px = if measured > 0.0 { measured } else { 800.0 };
+        let (inline, overflow) = routine_header_partition(pane_px);
+        let is_inline = |c: RoutineControl| inline.contains(&c);
+        let is_overflow = |c: RoutineControl| overflow.contains(&c);
+        let (fold_open, fold_copy, fold_refresh) = (
+            is_overflow(RoutineControl::OpenInQuery),
+            is_overflow(RoutineControl::Copy),
+            is_overflow(RoutineControl::Refresh),
+        );
 
-        view_toolbar_frame(&p)
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Icon::new(routine_icon(self.routine.kind))
-                            .size_4()
-                            .flex_none()
-                            .text_color(rgb(p.accent)),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(mono_font(cx))
-                            .type_role(TypeRole::SectionTitle)
-                            .text_color(rgb(p.text))
-                            .child(title),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_1p5()
-                    .child(
-                        ghost_button("routine-copy", "Copy", Some(IconName::Copy))
-                            .xsmall()
-                            .disabled(copy.is_none())
+        let (open_ddl, copy_ddl) = (ddl.clone(), ddl.clone());
+        let weak = cx.entity().downgrade();
+        let more_menu = icon_button("routine-more-actions", IconName::Ellipsis, "More actions")
+            .xsmall()
+            .flex_none()
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                if fold_open {
+                    let (w, ddl) = (weak.clone(), open_ddl.clone());
+                    menu = menu.item(
+                        PopupMenuItem::new("Open in Query")
+                            .disabled(ddl.is_none())
                             .on_click(move |_, _, cx| {
-                                if let Some(ddl) = &copy {
+                                if let Some(ddl) = &ddl {
+                                    w.update(cx, |_, cx| {
+                                        cx.emit(RoutineEvent::OpenInQuery(ddl.clone()))
+                                    })
+                                    .ok();
+                                }
+                            }),
+                    );
+                }
+                if fold_copy {
+                    let ddl = copy_ddl.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Copy")
+                            .icon(IconName::Copy)
+                            .disabled(ddl.is_none())
+                            .on_click(move |_, _, cx| {
+                                if let Some(ddl) = &ddl {
                                     cx.write_to_clipboard(ClipboardItem::new_string(ddl.clone()));
                                 }
                             }),
-                    )
-                    .child(
-                        primary_button("routine-open-query", "Open in Query", None)
-                            .xsmall()
-                            .disabled(ddl.is_none())
-                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                if let Some(ddl) = &ddl {
-                                    cx.emit(RoutineEvent::OpenInQuery(ddl.clone()));
-                                }
-                            })),
-                    )
-                    .child(
-                        icon_button("routine-refresh", IconName::RefreshCw, "Refresh")
-                            .xsmall()
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh(cx))),
-                    ),
-            )
+                    );
+                }
+                if fold_refresh {
+                    let w = weak.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Refresh")
+                            .icon(IconName::RefreshCw)
+                            .on_click(move |_, _, cx| {
+                                w.update(cx, |this, cx| this.refresh(cx)).ok();
+                            }),
+                    );
+                }
+                menu
+            });
+
+        // Not shrinkable: the header's controls box is right-aligned, so any overflow spills off
+        // its left and `⋯` (last) stays visible.
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1p5()
+            .when(is_inline(RoutineControl::Copy), |d| {
+                let copy = ddl.clone();
+                d.child(
+                    ghost_button("routine-copy", "Copy", Some(IconName::Copy))
+                        .xsmall()
+                        .disabled(copy.is_none())
+                        .on_click(move |_, _, cx| {
+                            if let Some(ddl) = &copy {
+                                cx.write_to_clipboard(ClipboardItem::new_string(ddl.clone()));
+                            }
+                        }),
+                )
+            })
+            .when(is_inline(RoutineControl::OpenInQuery), |d| {
+                d.child(
+                    primary_button("routine-open-query", "Open in Query", None)
+                        .xsmall()
+                        .disabled(ddl.is_none())
+                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                            if let Some(ddl) = &ddl {
+                                cx.emit(RoutineEvent::OpenInQuery(ddl.clone()));
+                            }
+                        })),
+                )
+            })
+            .when(is_inline(RoutineControl::Refresh), |d| {
+                d.child(
+                    icon_button("routine-refresh", IconName::RefreshCw, "Refresh")
+                        .xsmall()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh(cx))),
+                )
+            })
+            .when(!overflow.is_empty(), |d| d.child(more_menu))
+            .into_any_element()
     }
 
     /// Secondary 32px properties sub-strip: property pills, clickable table/function links, and
@@ -263,6 +298,28 @@ impl RoutineView {
     }
 }
 
+/// A control in the routine pane header, in fold-last-first order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RoutineControl {
+    OpenInQuery,
+    Copy,
+    Refresh,
+}
+
+/// Splits the header's controls into inline and folded ones for a pane `pane_px` wide (the
+/// header keeps ~220px for its icon, title and close button); `⋯` takes 28px when anything folds.
+fn routine_header_partition(pane_px: f32) -> (Vec<RoutineControl>, Vec<RoutineControl>) {
+    let controls = [
+        (RoutineControl::OpenInQuery, 120.0),
+        (RoutineControl::Copy, 70.0),
+        (RoutineControl::Refresh, 28.0),
+    ];
+    let spec: Vec<(f32, bool)> = controls.iter().map(|&(_, w)| (w, false)).collect();
+    let (inline, overflow) = partition_toolbar_actions((pane_px - 220.0).max(0.0), &spec, 6.0, 28.0);
+    let pick = |idx: Vec<usize>| idx.into_iter().map(|i| controls[i].0).collect();
+    (pick(inline), pick(overflow))
+}
+
 impl Render for RoutineView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
@@ -318,12 +375,38 @@ impl Render for RoutineView {
                     .into_any_element(),
             };
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(p.panel))
-            .child(self.render_toolbar(cx))
+            .child(width_probe(self.toolbar_width.clone(), cx.entity().downgrade()))
             .child(self.render_properties_strip(cx))
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RoutineControl::*, routine_header_partition};
+
+    #[test]
+    fn header_folds_at_boundaries() {
+        // 120 + 70 + 28 + 2 gaps of 6 = 230, plus 220 reserved.
+        let (_, overflow) = routine_header_partition(450.0);
+        assert!(overflow.is_empty());
+        // Below that `⋯` (28 + a 6 gap each side of the inline items) is reserved too.
+        let (inline, overflow) = routine_header_partition(449.0);
+        assert_eq!(inline, vec![OpenInQuery]);
+        assert_eq!(overflow, vec![Copy, Refresh]);
+        // Open in Query + gap + `⋯` = 154, plus 220 reserved: the primary action folds last.
+        let (inline, _) = routine_header_partition(374.0);
+        assert_eq!(inline, vec![OpenInQuery]);
+        let (inline, overflow) = routine_header_partition(373.0);
+        assert!(inline.is_empty());
+        assert_eq!(overflow, vec![OpenInQuery, Copy, Refresh]);
+        let (inline, overflow) = routine_header_partition(140.0);
+        assert!(inline.is_empty());
+        assert_eq!(overflow, vec![OpenInQuery, Copy, Refresh]);
     }
 }

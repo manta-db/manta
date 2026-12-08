@@ -33,14 +33,14 @@ use manta_app::grid::{object_ref, split_object_ref};
 use manta_app::state::TabKind;
 use manta_app::table_ops::TableOpKind;
 use manta_app::ui::brand::agent_icon;
-use manta_app::ui::chrome::{TypeStyleExt, empty_state, prod_safety_strip, status_footer_frame, ui_rem};
+use manta_app::ui::chrome::{TypeStyleExt, empty_state, pane_footer_frame, prod_safety_strip, ui_rem};
 use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, COUNT_CHIP_ALPHA, composite, empty_view, engine_badge, env_dot,
     error_state, ghost_button, icon_button, kbd, primary_button, section_label,
 };
 use manta_app::ui::shortcuts::SHORTCUTS_SHORTCUT_LABEL;
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::{Palette, STATUS_FOOTER_HEIGHT, SUB_STRIP_HEIGHT, TypeRole};
+use manta_app::ui::tokens::{Palette, SUB_STRIP_HEIGHT, TypeRole};
 use manta_core::agent::{AgentId, BuiltInAgent};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::RoutineInfo;
@@ -154,8 +154,7 @@ fn explorer_footer(shell: &Shell, cx: &mut Context<Shell>) -> Div {
         .p_1p5()
         .when(shell.help_menu_open, |pop| pop.child(render_help_menu(cx)));
 
-    status_footer_frame(&p)
-        .h(ui_rem(STATUS_FOOTER_HEIGHT))
+    pane_footer_frame(&p)
         .px_2()
         .gap_1()
         .justify_between()

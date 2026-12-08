@@ -15,8 +15,8 @@ use super::shortcuts::{CloseOverlay, swallow_app_shortcuts};
 use super::theme_runtime::{palette, ui_scale_factor, with_alpha};
 use super::tokens::{
     MODAL_FOOTER_HEIGHT, MODAL_HEADER_HEIGHT, MODAL_LG_WIDTH, MODAL_MD_WIDTH, MODAL_SM_WIDTH,
-    PANE_FOOTER_HEIGHT, PANE_HEADER_HEIGHT, Palette, RADIUS_LG, RADIUS_MD, RADIUS_SM, STATUS_FOOTER_HEIGHT, SUB_STRIP_HEIGHT, TypeRole,
-    VIEW_TOOLBAR_HEIGHT, env_color,
+    PANE_FOOTER_HEIGHT, PANE_HEADER_HEIGHT, Palette, RADIUS_LG, RADIUS_MD, RADIUS_SM, SUB_STRIP_HEIGHT, TypeRole,
+    env_color,
     ui_rem_factor,
 };
 
@@ -244,20 +244,6 @@ pub fn empty_state(p: &Palette, text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-/// Primary view toolbar strip (`VIEW_TOOLBAR_HEIGHT` scaled via `rem`, `tabbar` background, bottom border).
-pub fn view_toolbar_frame(p: &Palette) -> Div {
-    div()
-        .h(ui_rem(VIEW_TOOLBAR_HEIGHT))
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap_2()
-        .px_3()
-        .bg(rgb(p.tabbar))
-        .border_b_1()
-        .border_color(rgb(p.border))
-}
-
 /// Secondary view sub-strip (`SUB_STRIP_HEIGHT` scaled via `rem`, `sidebar2` background, bottom border).
 pub fn sub_strip_frame(p: &Palette) -> Div {
     div()
@@ -270,22 +256,6 @@ pub fn sub_strip_frame(p: &Palette) -> Div {
         .bg(rgb(p.sidebar2))
         .border_b_1()
         .border_color(rgb(p.border))
-}
-
-/// Bottom status footer strip (min `STATUS_FOOTER_HEIGHT` scaled via `rem`, `tabbar` background, top border, secondary text).
-pub fn status_footer_frame(p: &Palette) -> Div {
-    div()
-        .min_h(ui_rem(STATUS_FOOTER_HEIGHT))
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap_2()
-        .px_3()
-        .bg(rgb(p.tabbar))
-        .border_t_1()
-        .border_color(rgb(p.border))
-        .type_role(TypeRole::Secondary)
-        .text_color(rgb(p.muted))
 }
 
 /// Floating card: `bg` surface, 1px border (accent when focused), large corners, clipped column.

@@ -1088,6 +1088,22 @@ fn pane_header(
             .results
             .get(&(key.clone(), id))
             .and_then(|(view, _)| view.update(cx, |v, cx| v.header_controls(cx))),
+        TabKind::ErDiagram { .. } => shell
+            .er_diagrams
+            .get(&(key.clone(), id))
+            .map(|(view, _)| view.update(cx, |v, cx| v.header_controls(cx))),
+        TabKind::Routine { .. } => shell
+            .routine_views
+            .get(&(key.clone(), id))
+            .map(|view| view.update(cx, |v, cx| v.header_controls(cx))),
+        TabKind::CompareSync => shell
+            .compare_syncs
+            .get(&(key.clone(), id))
+            .map(|(view, _)| view.update(cx, |v, cx| v.header_controls(cx))),
+        TabKind::ServerDashboard => shell
+            .server_dashboards
+            .get(&(key.clone(), id))
+            .map(|(view, _)| view.update(cx, |v, cx| v.header_controls(cx))),
         _ => table.map(|view| view.update(cx, |t, cx| t.header_controls(cx))),
     };
     let payload = DraggedTab {

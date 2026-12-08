@@ -17,7 +17,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
@@ -34,7 +34,6 @@ use manta_app::server_dashboard::{
 };
 use manta_app::ui::chrome::{
     TypeStyleExt, empty_state, partition_toolbar_actions, segmented_switch, sub_strip_frame,
-    view_toolbar_frame,
 };
 use manta_app::ui::components::{
     COUNT_CHIP_ALPHA, composite, danger_button, error_state, ghost_button, icon_button, pill,
@@ -84,6 +83,8 @@ pub struct ServerDashboardView {
     sub_tab: DashboardSubTab,
     inspector_open: bool,
     toolbar_width: Rc<Cell<Pixels>>,
+    /// The find strip is open (it also shows while a filter is typed).
+    search_open: bool,
 
     // Sessions & metrics state.
     sessions: Loadable<(Vec<ServerSession>, ServerMetrics)>,
@@ -193,6 +194,7 @@ impl ServerDashboardView {
             sub_tab,
             inspector_open: false,
             toolbar_width: Rc::default(),
+            search_open: false,
             sessions: if supports_sessions(engine) {
                 Loadable::Loading
             } else {
@@ -894,11 +896,25 @@ impl ServerDashboardView {
 
     // ---------------------------------------------------------------- rendering
 
-    fn render_header(&self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> Div {
+    /// The dashboard's controls for its pane header: the section switch, Refresh, Inspector and
+    /// `⋯`. Active-only, Auto-refresh and the read-only pill sit inline while the pane is wide
+    /// enough; what does not fit (down to the switch itself) folds into `⋯`, which also holds Find.
+    pub fn header_controls(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let p = &p;
         let has_sessions = supports_sessions(self.engine);
         let sub_tab = self.sub_tab;
         let is_loading = matches!(self.sessions, Loadable::Loading);
 
+        let tabs: Vec<(&'static str, &'static str, DashboardSubTab)> = has_sessions
+            .then_some(("sd-tab-sessions", "Sessions", DashboardSubTab::Sessions))
+            .into_iter()
+            .chain([("sd-tab-maintenance", "Maintenance", DashboardSubTab::Maintenance)])
+            .chain(
+                supports_users_roles(self.engine)
+                    .then_some(("sd-tab-users", "Users & Roles", DashboardSubTab::UsersRoles)),
+            )
+            .collect();
         let seg = |id: &'static str, label: &'static str, tab: DashboardSubTab| {
             Button::new(id)
                 .label(label)
@@ -906,83 +922,128 @@ impl ServerDashboardView {
                 .ghost()
                 .selected(sub_tab == tab)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if this.sub_tab != tab {
-                        this.sub_tab = tab;
-                        if tab == DashboardSubTab::UsersRoles && !this.roles_loaded_once {
-                            this.refresh_roles(cx);
-                        }
-                        cx.emit(ServerDashboardEvent::InspectorChanged);
-                        cx.notify();
-                    }
+                    this.set_sub_tab(tab, cx);
                 }))
         };
-        let mut switch_items = Vec::new();
-        if has_sessions {
-            switch_items.push(seg("sd-tab-sessions", "Sessions", DashboardSubTab::Sessions));
-        }
-        switch_items.push(seg(
-            "sd-tab-maintenance",
-            "Maintenance",
-            DashboardSubTab::Maintenance,
-        ));
-        if supports_users_roles(self.engine) {
-            switch_items.push(seg(
-                "sd-tab-users",
-                "Users & Roles",
-                DashboardSubTab::UsersRoles,
-            ));
-        }
-
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum SessionControl {
-            ReadOnly,
-            ActiveOnly,
-            AutoRefresh,
-            Refresh,
-            Inspector,
-        }
+        let switch_items: Vec<_> = tabs.iter().map(|&(id, label, tab)| seg(id, label, tab)).collect();
 
         let measured = f32::from(self.toolbar_width.get());
-        let toolbar_px = if measured > 0.0 {
-            measured
-        } else {
-            (f32::from(window.viewport_size().width) - 260.0).max(320.0)
-        };
-        let available_right = (toolbar_px - 400.0).max(0.0);
+        let pane_px = if measured > 0.0 { measured } else { 800.0 };
         let is_read_only = self.access_mode == AccessMode::ReadOnly;
-        let mut controls = Vec::with_capacity(5);
-        if is_read_only {
-            controls.push((SessionControl::ReadOnly, (76.0, false)));
+        let present: Vec<SdControl> = match sub_tab {
+            DashboardSubTab::Sessions => vec![
+                SdControl::Switch,
+                SdControl::Refresh,
+                SdControl::Inspector,
+                SdControl::ActiveOnly,
+                SdControl::AutoRefresh,
+            ],
+            DashboardSubTab::UsersRoles => vec![SdControl::Switch, SdControl::Refresh],
+            DashboardSubTab::Maintenance => vec![SdControl::Switch],
         }
-        controls.push((SessionControl::ActiveOnly, (104.0, false)));
-        controls.push((SessionControl::AutoRefresh, (88.0, false)));
-        controls.push((SessionControl::Refresh, (28.0, true)));
-        controls.push((SessionControl::Inspector, (28.0, true)));
-        let right_spec: Vec<(f32, bool)> = controls.iter().map(|(_, s)| *s).collect();
-        let (inline_indices, overflow_indices) =
-            partition_toolbar_actions(available_right, &right_spec, 8.0, 28.0);
-        let is_inline = |kind: SessionControl| {
-            inline_indices
-                .iter()
-                .any(|&idx| controls[idx].0 == kind)
-        };
-        let is_overflow = |kind: SessionControl| {
-            overflow_indices
-                .iter()
-                .any(|&idx| controls[idx].0 == kind)
-        };
-        let overflow_active_only = is_overflow(SessionControl::ActiveOnly);
-        let overflow_auto_refresh = is_overflow(SessionControl::AutoRefresh);
-        let overflow_read_only = is_overflow(SessionControl::ReadOnly);
+        .into_iter()
+        .chain(is_read_only.then_some(SdControl::ReadOnly))
+        .collect();
+        let (inline, overflow) = sd_header_partition(pane_px, &present, tabs.len());
+        let is_inline = |kind: SdControl| inline.contains(&kind);
+        let is_overflow = |kind: SdControl| overflow.contains(&kind);
+        let overflow_switch = is_overflow(SdControl::Switch);
+        let overflow_refresh = is_overflow(SdControl::Refresh);
+        let overflow_inspector = is_overflow(SdControl::Inspector);
+        let overflow_active_only = is_overflow(SdControl::ActiveOnly);
+        let overflow_auto_refresh = is_overflow(SdControl::AutoRefresh);
+        let overflow_read_only = is_overflow(SdControl::ReadOnly);
 
         let active_only = self.active_only;
         let auto_refresh = self.auto_refresh;
+        let inspector_open = self.inspector_open;
+        let search_open = self.search_open;
+        let loading_roles = matches!(self.roles, Loadable::Loading);
+        let place = format!("{} · {}", self.connection_name, self.key.database);
         let weak_more = cx.entity().downgrade();
+        let tab_menu: Vec<(&'static str, DashboardSubTab)> =
+            tabs.iter().map(|&(_, label, tab)| (label, tab)).collect();
         let more_menu = icon_button("sd-more-actions", IconName::Ellipsis, "More actions")
             .xsmall()
             .flex_none()
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-                let mut added_toggle = false;
+                if overflow_switch {
+                    for &(label, tab) in &tab_menu {
+                        let w = weak_more.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(label)
+                                .checked(sub_tab == tab)
+                                .on_click(move |_, _, cx| {
+                                    w.update(cx, |this, cx| this.set_sub_tab(tab, cx)).ok();
+                                }),
+                        );
+                    }
+                    menu = menu.separator();
+                }
+                if sub_tab != DashboardSubTab::Maintenance {
+                    let w = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(if sub_tab == DashboardSubTab::Sessions {
+                            "Find Sessions"
+                        } else {
+                            "Find Roles"
+                        })
+                        .icon(IconName::Search)
+                        .checked(search_open)
+                        .on_click(move |_, window, cx| {
+                            w.update(cx, |this, cx| {
+                                this.search_open = !this.search_open;
+                                cx.notify();
+                                if this.search_open {
+                                    cx.on_next_frame(window, |this, window, cx| {
+                                        let input = match this.sub_tab {
+                                            DashboardSubTab::UsersRoles => &this.role_search,
+                                            _ => &this.search_input,
+                                        };
+                                        input.focus_handle(cx).focus(window, cx)
+                                    });
+                                }
+                            })
+                            .ok();
+                        }),
+                    );
+                }
+                if overflow_refresh {
+                    let w = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(if sub_tab == DashboardSubTab::Sessions {
+                            "Refresh Sessions"
+                        } else {
+                            "Refresh Roles"
+                        })
+                        .icon(IconName::RefreshCw)
+                        .disabled(is_loading || loading_roles)
+                        .on_click(move |_, _, cx| {
+                            w.update(cx, |this, cx| {
+                                if this.sub_tab == DashboardSubTab::UsersRoles {
+                                    this.refresh_roles(cx)
+                                } else {
+                                    this.refresh_sessions(cx)
+                                }
+                            })
+                            .ok();
+                        }),
+                    );
+                }
+                if overflow_inspector {
+                    let w = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Inspector")
+                            .icon(IconName::PanelRight)
+                            .checked(inspector_open)
+                            .on_click(move |_, _, cx| {
+                                w.update(cx, |_, cx| {
+                                    cx.emit(ServerDashboardEvent::ToggleInspector)
+                                })
+                                .ok();
+                            }),
+                    );
+                }
                 if overflow_active_only {
                     let w = weak_more.clone();
                     menu = menu.item(
@@ -996,7 +1057,6 @@ impl ServerDashboardView {
                                 .ok();
                             }),
                     );
-                    added_toggle = true;
                 }
                 if overflow_auto_refresh {
                     let w = weak_more.clone();
@@ -1010,76 +1070,71 @@ impl ServerDashboardView {
                                 .ok();
                             }),
                     );
-                    added_toggle = true;
                 }
                 if overflow_read_only {
-                    if added_toggle {
-                        menu = menu.separator();
-                    }
                     menu = menu.item(PopupMenuItem::new("Read-only connection").disabled(true));
                 }
-                menu
+                menu.separator().item(PopupMenuItem::new(place.clone()).disabled(true))
             });
 
-        let toolbar_probe = width_probe(self.toolbar_width.clone(), cx.entity().downgrade());
-
-        view_toolbar_frame(p)
-            .relative()
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .child(toolbar_probe)
-            .child(segmented_switch(p, switch_items))
-            .when(sub_tab == DashboardSubTab::Sessions, |d| {
+        // Not shrinkable: the header's controls box is right-aligned, so any overflow spills off
+        // its left and `⋯` (last) stays visible.
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .when(is_inline(SdControl::Switch), |d| {
+                d.child(segmented_switch(p, switch_items))
+            })
+            .when(is_inline(SdControl::ActiveOnly), |d| {
                 d.child(
-                    div()
-                        .flex_1()
-                        .min_w(px(80.))
-                        .max_w(px(300.))
-                        .child(Input::new(&self.search_input).xsmall()),
+                    Switch::new("sd-active-only")
+                        .small()
+                        .checked(self.active_only)
+                        .label("Active only")
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.active_only = *checked;
+                            cx.notify();
+                        })),
                 )
-                .when(is_inline(SessionControl::ActiveOnly), |d| {
-                    d.child(
-                        Switch::new("sd-active-only")
-                            .small()
-                            .checked(self.active_only)
-                            .label("Active only")
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.active_only = *checked;
-                                cx.notify();
-                            })),
-                    )
-                })
-                .when(is_inline(SessionControl::AutoRefresh), |d| {
-                    d.child(
-                        Switch::new("sd-auto-refresh")
-                            .small()
-                            .checked(self.auto_refresh)
-                            .label("Auto 5s")
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.set_auto_refresh(*checked, cx);
-                            })),
-                    )
-                })
-                .child(div().flex_1().min_w_0())
-                .when(is_inline(SessionControl::ReadOnly), |d| {
-                    d.child(pill(
-                        "Read-only",
-                        None,
-                        p.warning,
-                        with_alpha(p.warning, 0.14),
-                    ))
-                })
-                .child(
-                    icon_button("sd-refresh", IconName::RefreshCw, "Refresh sessions")
+            })
+            .when(is_inline(SdControl::AutoRefresh), |d| {
+                d.child(
+                    Switch::new("sd-auto-refresh")
+                        .small()
+                        .checked(self.auto_refresh)
+                        .label("Auto 5s")
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.set_auto_refresh(*checked, cx);
+                        })),
+                )
+            })
+            .when(is_inline(SdControl::ReadOnly), |d| {
+                d.child(pill("Read-only", None, p.warning, with_alpha(p.warning, 0.14)))
+            })
+            .when(is_inline(SdControl::Refresh), |d| {
+                d.child(match sub_tab {
+                    DashboardSubTab::UsersRoles => {
+                        icon_button("sd-roles-refresh", IconName::RefreshCw, "Refresh roles")
+                            .xsmall()
+                            .flex_none()
+                            .loading(loading_roles)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.refresh_roles(cx);
+                            }))
+                    }
+                    _ => icon_button("sd-refresh", IconName::RefreshCw, "Refresh sessions")
                         .xsmall()
                         .flex_none()
                         .loading(is_loading)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.refresh_sessions(cx);
                         })),
-                )
-                .child(
+                })
+            })
+            .when(is_inline(SdControl::Inspector), |d| {
+                d.child(
                     icon_button("sd-toggle-inspector", IconName::PanelRight, "Toggle Inspector")
                         .xsmall()
                         .flex_none()
@@ -1088,68 +1143,32 @@ impl ServerDashboardView {
                             cx.emit(ServerDashboardEvent::ToggleInspector);
                         })),
                 )
-                .when(!overflow_indices.is_empty(), |d| d.child(more_menu))
             })
-            .when(sub_tab == DashboardSubTab::UsersRoles, |d| {
-                let loading_roles = matches!(self.roles, Loadable::Loading);
-                d.child(
-                    div()
-                        .flex_1()
-                        .min_w(px(120.))
-                        .max_w(px(260.))
-                        .child(Input::new(&self.role_search).xsmall()),
-                )
-                .child(div().flex_1().min_w_0())
-                .when(is_read_only, |d| {
-                    d.child(pill(
-                        "Read-only",
-                        None,
-                        p.warning,
-                        with_alpha(p.warning, 0.14),
-                    ))
-                })
-                .child(
-                    icon_button("sd-roles-refresh", IconName::RefreshCw, "Refresh roles")
-                        .xsmall()
-                        .flex_none()
-                        .loading(loading_roles)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.refresh_roles(cx);
-                        })),
-                )
-            })
-            .when(sub_tab == DashboardSubTab::Maintenance, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .min_w_0()
-                        .child(
-                            Icon::new(IconName::Server)
-                                .size(px(14.))
-                                .flex_none()
-                                .text_color(rgb(p.accent)),
-                        )
-                        .child(
-                            div()
-                                .type_role(TypeRole::Body)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(p.text))
-                                .truncate()
-                                .child(format!("{} · {}", self.connection_name, self.key.database)),
-                        ),
-                )
-                .child(div().flex_1().min_w_0())
-                .when(self.access_mode == AccessMode::ReadOnly, |d| {
-                    d.child(pill(
-                        "Read-only",
-                        None,
-                        p.warning,
-                        with_alpha(p.warning, 0.14),
-                    ))
-                })
-            })
+            .child(more_menu)
+            .into_any_element()
+    }
+
+    fn set_sub_tab(&mut self, tab: DashboardSubTab, cx: &mut Context<Self>) {
+        if self.sub_tab != tab {
+            self.sub_tab = tab;
+            if tab == DashboardSubTab::UsersRoles && !self.roles_loaded_once {
+                self.refresh_roles(cx);
+            }
+            cx.emit(ServerDashboardEvent::InspectorChanged);
+            cx.notify();
+        }
+    }
+
+    /// The find strip under the header: shown after Find is chosen or while a filter is typed.
+    fn render_search_strip(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let input = match self.sub_tab {
+            DashboardSubTab::Sessions => &self.search_input,
+            DashboardSubTab::UsersRoles => &self.role_search,
+            DashboardSubTab::Maintenance => return None,
+        };
+        let typed = !input.read(cx).value().is_empty();
+        (self.search_open || typed)
+            .then(|| sub_strip_frame(p).child(div().w(px(260.)).min_w(px(96.)).child(Input::new(input).xsmall())))
     }
 
     fn render_sessions(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -2271,17 +2290,53 @@ impl ServerDashboardView {
     }
 }
 
+/// A control in the dashboard pane header, in fold-last-first order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SdControl {
+    Switch,
+    Refresh,
+    Inspector,
+    ActiveOnly,
+    AutoRefresh,
+    ReadOnly,
+    More,
+}
+
+/// Splits the header's `present` controls (highest priority first) into inline and folded ones
+/// for a pane `pane_px` wide with `tab_count` section tabs; `⋯` is always inline. The header keeps
+/// ~220px for its icon, title and close button.
+fn sd_header_partition(
+    pane_px: f32,
+    present: &[SdControl],
+    tab_count: usize,
+) -> (Vec<SdControl>, Vec<SdControl>) {
+    let width = |c: SdControl| match c {
+        SdControl::Switch => 96.0 * tab_count as f32,
+        SdControl::ActiveOnly => 104.0,
+        SdControl::AutoRefresh => 88.0,
+        SdControl::ReadOnly => 76.0,
+        SdControl::Refresh | SdControl::Inspector | SdControl::More => 28.0,
+    };
+    let controls: Vec<SdControl> = present.iter().copied().chain([SdControl::More]).collect();
+    let spec: Vec<(f32, bool)> = controls.iter().map(|&c| (width(c), c == SdControl::More)).collect();
+    let (inline, overflow) = partition_toolbar_actions((pane_px - 220.0).max(0.0), &spec, 8.0, 0.0);
+    let pick = |idx: Vec<usize>| idx.into_iter().map(|i| controls[i]).collect();
+    (pick(inline), pick(overflow))
+}
+
 impl Render for ServerDashboardView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         div()
             .track_focus(&self.focus)
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(p.bg))
             .text_color(rgb(p.text))
-            .child(self.render_header(&p, window, cx))
+            .child(width_probe(self.toolbar_width.clone(), cx.entity().downgrade()))
+            .children(self.render_search_strip(&p, cx))
             .child(match self.sub_tab {
                 DashboardSubTab::Sessions => self.render_sessions(&p, cx).into_any_element(),
                 DashboardSubTab::Maintenance => self.render_maintenance(&p, cx),
@@ -2315,4 +2370,25 @@ fn sub_tab_button(
         })
         .on_click(on_click)
         .child(label.into())
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::{SdControl::*, sd_header_partition};
+
+    #[test]
+    fn header_folds_at_boundaries_and_keeps_more() {
+        let sessions = [Switch, Refresh, Inspector, ActiveOnly, AutoRefresh];
+        // 288 + 28 + 28 + 104 + 88 + 28 = 564, 5 gaps of 8 = 40, plus 220 reserved.
+        let (_, overflow) = sd_header_partition(824.0, &sessions, 3);
+        assert!(overflow.is_empty());
+        let (_, overflow) = sd_header_partition(823.0, &sessions, 3);
+        assert_eq!(overflow, vec![AutoRefresh]);
+        for w in [0.0, 140.0, 400.0] {
+            let (inline, overflow) = sd_header_partition(w, &[Switch, Refresh, ReadOnly], 2);
+            assert!(inline.contains(&More) && !overflow.contains(&More), "{w}");
+        }
+        let (inline, _) = sd_header_partition(140.0, &sessions, 3);
+        assert_eq!(inline, vec![More]);
+    }
 }

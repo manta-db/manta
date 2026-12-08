@@ -4,8 +4,8 @@ use manta_app::ui::tokens::{
     BASE_REM_PX, DARK, DEFAULT_MONO_FONT_SIZE, EXPLORER_DEFAULT_WIDTH, EXPLORER_MAX_WIDTH,
     EXPLORER_MIN_WIDTH, GridDensity, LIGHT, MAX_MONO_FONT_SIZE, MIN_MONO_FONT_SIZE,
     MODAL_FOOTER_HEIGHT, MODAL_HEADER_HEIGHT, MODAL_LG_WIDTH, MODAL_MD_WIDTH, MODAL_SM_WIDTH,
-    RIGHT_DOCK_DEFAULT_WIDTH, RIGHT_DOCK_MAX_WIDTH, RIGHT_DOCK_MIN_WIDTH, STATUS_FOOTER_HEIGHT,
-    SUB_STRIP_HEIGHT, TAB_STRIP_HEIGHT, TITLE_BAR_HEIGHT, TypeRole, UiScale, VIEW_TOOLBAR_HEIGHT,
+    RIGHT_DOCK_DEFAULT_WIDTH, RIGHT_DOCK_MAX_WIDTH, RIGHT_DOCK_MIN_WIDTH,
+    SUB_STRIP_HEIGHT, TAB_STRIP_HEIGHT, TITLE_BAR_HEIGHT, TypeRole, UiScale,
     blend_rgb, clamp_mono_font_size, contrast, env_color, luminance, ui_rem_factor,
 };
 use manta_core::connection::EnvTag;
@@ -136,9 +136,7 @@ fn layout_dimension_tokens_match_spec() {
     assert_eq!(TITLE_BAR_HEIGHT, 38.0);
     assert_eq!((RADIUS_SM, RADIUS_MD, RADIUS_LG), (4.0, 7.0, 11.0));
     assert_eq!(TAB_STRIP_HEIGHT, 36.0);
-    assert_eq!(VIEW_TOOLBAR_HEIGHT, 38.0);
     assert_eq!(SUB_STRIP_HEIGHT, 34.0);
-    assert_eq!(STATUS_FOOTER_HEIGHT, 30.0);
     assert_eq!(MODAL_HEADER_HEIGHT, 44.0);
     assert_eq!(MODAL_FOOTER_HEIGHT, 46.0);
     assert_eq!(MODAL_SM_WIDTH, 420.0);
