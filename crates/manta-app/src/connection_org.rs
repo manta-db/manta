@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use manta_core::connection::{ConnectionConfig, EngineKind, EnvTag, normalize_group};
+use serde::{Deserialize, Serialize};
 
 use crate::form::{default_port, engine_label, is_file_engine};
 
@@ -96,12 +97,55 @@ pub fn matches_filter(conn: &ConnectionConfig, filter: &ConnectionFilter) -> boo
     })
 }
 
+/// How sections are formed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupBy {
+    None,
+    #[default]
+    Group,
+    Engine,
+    Env,
+}
+
+/// Ordering of connections within a section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortBy {
+    #[default]
+    Manual,
+    Name,
+}
+
+/// Ordering of group sections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupOrder {
+    #[default]
+    Manual,
+    Name,
+}
+
+/// View options for [`build_sections`].
+#[derive(Debug, Clone, Copy)]
+pub struct SectionView<'a> {
+    /// Reconciled group names in manual order.
+    pub groups: &'a [String],
+    pub group_by: GroupBy,
+    pub sort_by: SortBy,
+    pub group_order: GroupOrder,
+    /// False for the switcher / pinned strip.
+    pub show_empty_groups: bool,
+}
+
 /// Kind of section rendered in the Connections sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SectionKind {
     Favorites,
     Group(String),
     Ungrouped,
+    Engine(EngineKind),
+    Env(EnvTag),
 }
 
 /// One ordered section of the Connections sidebar.
@@ -116,19 +160,30 @@ pub struct ConnectionSection<'a> {
     pub items: Vec<&'a ConnectionConfig>,
 }
 
-/// Organizes `connections` into sidebar sections according to `filter`.
+fn group_lower(conn: &ConnectionConfig) -> Option<String> {
+    conn.group
+        .as_deref()
+        .and_then(normalize_group)
+        .map(|g| g.to_lowercase())
+}
+
+/// Organizes `connections` into sidebar sections according to `view` and `filter`.
 pub fn build_sections<'a>(
     connections: &'a [ConnectionConfig],
+    view: &SectionView<'_>,
     filter: &ConnectionFilter,
 ) -> Vec<ConnectionSection<'a>> {
-    let matched: Vec<&ConnectionConfig> = connections
+    let mut matched: Vec<&ConnectionConfig> = connections
         .iter()
         .filter(|c| matches_filter(c, filter))
         .collect();
-    if matched.is_empty() {
-        return Vec::new();
+    if view.sort_by == SortBy::Name {
+        matched.sort_by_key(|c| c.name.to_lowercase());
     }
     if filter.favorites_only {
+        if matched.is_empty() {
+            return Vec::new();
+        }
         return vec![ConnectionSection {
             key: UNGROUPED_SECTION_KEY.to_string(),
             title: "Favorites".to_string(),
@@ -152,40 +207,245 @@ pub fn build_sections<'a>(
         });
     }
 
-    let mut groups: BTreeMap<(String, String), Vec<&ConnectionConfig>> = BTreeMap::new();
-    let mut ungrouped: Vec<&ConnectionConfig> = Vec::new();
-    for conn in matched {
-        match conn.group.as_deref().and_then(normalize_group) {
-            Some(group_name) => {
-                let sort_key = (group_name.to_lowercase(), group_name.clone());
-                groups.entry(sort_key).or_default().push(conn);
+    match view.group_by {
+        GroupBy::None => {
+            if !matched.is_empty() {
+                sections.push(ConnectionSection {
+                    key: UNGROUPED_SECTION_KEY.to_string(),
+                    title: "Ungrouped".to_string(),
+                    kind: SectionKind::Ungrouped,
+                    show_header: false,
+                    items: matched,
+                });
             }
-            None => ungrouped.push(conn),
+        }
+        GroupBy::Engine => {
+            let mut by: BTreeMap<String, (EngineKind, Vec<&ConnectionConfig>)> = BTreeMap::new();
+            for conn in matched {
+                by.entry(engine_label(conn.engine).to_string())
+                    .or_insert_with(|| (conn.engine, Vec::new()))
+                    .1
+                    .push(conn);
+            }
+            for (title, (engine, items)) in by {
+                sections.push(ConnectionSection {
+                    key: format!("engine:{title}"),
+                    title,
+                    kind: SectionKind::Engine(engine),
+                    show_header: true,
+                    items,
+                });
+            }
+        }
+        GroupBy::Env => {
+            let mut by: BTreeMap<&'static str, (EnvTag, Vec<&ConnectionConfig>)> = BTreeMap::new();
+            for conn in matched {
+                by.entry(env_label(conn.env_tag))
+                    .or_insert_with(|| (conn.env_tag, Vec::new()))
+                    .1
+                    .push(conn);
+            }
+            for (title, (tag, items)) in by {
+                sections.push(ConnectionSection {
+                    key: format!("env:{title}"),
+                    title: title.to_string(),
+                    kind: SectionKind::Env(tag),
+                    show_header: true,
+                    items,
+                });
+            }
+        }
+        GroupBy::Group => {
+            let mut named: Vec<(String, Vec<&ConnectionConfig>)> = view
+                .groups
+                .iter()
+                .map(|g| (g.clone(), Vec::new()))
+                .collect();
+            let mut ungrouped: Vec<&ConnectionConfig> = Vec::new();
+            for conn in matched {
+                match conn.group.as_deref().and_then(normalize_group) {
+                    Some(name) => {
+                        let lower = name.to_lowercase();
+                        match named.iter_mut().find(|(g, _)| g.to_lowercase() == lower) {
+                            Some((_, items)) => items.push(conn),
+                            None => named.push((name, vec![conn])),
+                        }
+                    }
+                    None => ungrouped.push(conn),
+                }
+            }
+            if view.group_order == GroupOrder::Name {
+                named.sort_by_key(|(g, _)| g.to_lowercase());
+            }
+            let show_empty = view.show_empty_groups && !filter.is_active();
+            let mut has_named_groups = false;
+            for (name, items) in named {
+                if items.is_empty() && !show_empty {
+                    continue;
+                }
+                has_named_groups = true;
+                sections.push(ConnectionSection {
+                    key: group_section_key(&name),
+                    title: name.clone(),
+                    kind: SectionKind::Group(name),
+                    show_header: true,
+                    items,
+                });
+            }
+            if !ungrouped.is_empty() {
+                sections.push(ConnectionSection {
+                    key: UNGROUPED_SECTION_KEY.to_string(),
+                    title: "Ungrouped".to_string(),
+                    kind: SectionKind::Ungrouped,
+                    show_header: has_favorites || has_named_groups,
+                    items: ungrouped,
+                });
+            }
         }
     }
 
-    let has_named_groups = !groups.is_empty();
-    for ((_, group_name), items) in groups {
-        sections.push(ConnectionSection {
-            key: group_section_key(&group_name),
-            title: group_name.clone(),
-            kind: SectionKind::Group(group_name),
-            show_header: true,
-            items,
-        });
-    }
-
-    if !ungrouped.is_empty() {
-        sections.push(ConnectionSection {
-            key: UNGROUPED_SECTION_KEY.to_string(),
-            title: "Ungrouped".to_string(),
-            kind: SectionKind::Ungrouped,
-            show_header: has_favorites || has_named_groups,
-            items: ungrouped,
-        });
-    }
-
     sections
+}
+
+/// Failure modes of group management.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupError {
+    Empty,
+    Duplicate,
+    NotFound,
+}
+
+fn group_index(groups: &[String], name: &str) -> Option<usize> {
+    let lower = name.trim().to_lowercase();
+    groups.iter().position(|g| g.to_lowercase() == lower)
+}
+
+/// Appends a new group; returns its trimmed name.
+pub fn create_group(groups: &mut Vec<String>, name: &str) -> Result<String, GroupError> {
+    let name = normalize_group(name).ok_or(GroupError::Empty)?;
+    if group_index(groups, &name).is_some() {
+        return Err(GroupError::Duplicate);
+    }
+    groups.push(name.clone());
+    Ok(name)
+}
+
+/// Renames `old` to `new` (case-insensitive match), rewriting connections. Renaming into an
+/// existing other group merges into it. Returns the final group name.
+pub fn rename_group(
+    conns: &mut [ConnectionConfig],
+    groups: &mut Vec<String>,
+    old: &str,
+    new: &str,
+) -> Result<String, GroupError> {
+    let new = normalize_group(new).ok_or(GroupError::Empty)?;
+    let old_idx = group_index(groups, old).ok_or(GroupError::NotFound)?;
+    let old_lower = groups[old_idx].to_lowercase();
+    let target_idx = group_index(groups, &new).filter(|&j| j != old_idx);
+    let final_name = match target_idx {
+        Some(j) => {
+            let name = groups[j].clone();
+            groups.remove(old_idx);
+            name
+        }
+        None => {
+            groups[old_idx] = new.clone();
+            new
+        }
+    };
+    for c in conns.iter_mut() {
+        if group_lower(c).as_deref() == Some(old_lower.as_str()) {
+            c.group = Some(final_name.clone());
+        }
+    }
+    Ok(final_name)
+}
+
+/// Removes a group; its connections become ungrouped. Unknown names are a no-op.
+pub fn delete_group(conns: &mut [ConnectionConfig], groups: &mut Vec<String>, name: &str) {
+    let Some(idx) = group_index(groups, name) else {
+        return;
+    };
+    let lower = groups.remove(idx).to_lowercase();
+    for c in conns.iter_mut() {
+        if group_lower(c).as_deref() == Some(lower.as_str()) {
+            c.group = None;
+        }
+    }
+}
+
+/// Moves `name` before `before` (or to the end when `None` or unknown).
+pub fn move_group(groups: &mut Vec<String>, name: &str, before: Option<&str>) {
+    let Some(from) = group_index(groups, name) else {
+        return;
+    };
+    if before.is_some_and(|b| group_index(groups, b) == Some(from)) {
+        return;
+    }
+    let item = groups.remove(from);
+    let to = before
+        .and_then(|b| group_index(groups, b))
+        .unwrap_or(groups.len());
+    groups.insert(to, item);
+}
+
+/// Where a dragged connection lands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DropPos {
+    Before(String),
+    After(String),
+    /// Group name; `None` = Ungrouped.
+    IntoGroup(Option<String>),
+}
+
+/// Moves `dragged` per `pos`, adopting the destination group. Returns false for a no-op.
+pub fn apply_connection_drop(conns: &mut Vec<ConnectionConfig>, dragged: &str, pos: &DropPos) -> bool {
+    let Some(from) = conns.iter().position(|c| c.id == dragged) else {
+        return false;
+    };
+    if let DropPos::Before(t) | DropPos::After(t) = pos
+        && (t == dragged || !conns.iter().any(|c| c.id == *t))
+    {
+        return false;
+    }
+    let mut item = conns.remove(from);
+    let at = match pos {
+        DropPos::Before(t) | DropPos::After(t) => {
+            let i = conns.iter().position(|c| c.id == *t).expect("checked above");
+            item.group = conns[i].group.clone();
+            if matches!(pos, DropPos::After(_)) { i + 1 } else { i }
+        }
+        DropPos::IntoGroup(g) => {
+            let g = g.as_deref().and_then(normalize_group);
+            let lower = g.as_ref().map(|g| g.to_lowercase());
+            let at = conns
+                .iter()
+                .rposition(|c| group_lower(c) == lower)
+                .map_or(conns.len(), |i| i + 1);
+            item.group = g;
+            at
+        }
+    };
+    conns.insert(at, item);
+    true
+}
+
+/// Moves a connection into `group` (`None` = Ungrouped), after the group's last member.
+pub fn set_connection_group(conns: &mut Vec<ConnectionConfig>, id: &str, group: Option<&str>) -> bool {
+    apply_connection_drop(conns, id, &DropPos::IntoGroup(group.map(str::to_string)))
+}
+
+/// `"X copy"`, `"X copy 2"`, ... first name not already taken.
+pub fn duplicate_name(base: &str, existing: &[ConnectionConfig]) -> String {
+    let taken = |n: &str| existing.iter().any(|c| c.name == n);
+    let first = format!("{base} copy");
+    if !taken(&first) {
+        return first;
+    }
+    (2..)
+        .map(|i| format!("{base} copy {i}"))
+        .find(|n| !taken(n))
+        .expect("unbounded range")
 }
 
 /// Unique tags across `connections`, sorted case-insensitively.
@@ -311,7 +571,7 @@ mod tests {
             pg("One", "db1", None, &[], false),
             pg("Two", "db2", Some("   "), &[], false),
         ];
-        let sections = build_sections(&list, &ConnectionFilter::default());
+        let sections = build_sections(&list, &view(&[]), &ConnectionFilter::default());
         assert_eq!(sections.len(), 1);
         assert_eq!(sections[0].kind, SectionKind::Ungrouped);
         assert!(!sections[0].show_header);
@@ -319,21 +579,22 @@ mod tests {
     }
 
     #[test]
-    fn sections_order_favorites_then_sorted_groups_then_ungrouped() {
+    fn sections_order_favorites_then_manual_groups_then_ungrouped() {
         let list = vec![
             pg("Plain", "h0", None, &[], false),
             pg("Zeta", "h1", Some("zeta"), &[], false),
             pg("Alpha Fav", "h2", Some("Alpha"), &["billing"], true),
             pg("Reserved", "h3", Some("__favorites__"), &[], false),
         ];
-        let sections = build_sections(&list, &ConnectionFilter::default());
+        let groups = vec!["zeta".to_string(), "Alpha".to_string(), "__favorites__".to_string()];
+        let sections = build_sections(&list, &view(&groups), &ConnectionFilter::default());
         assert_eq!(sections.len(), 5);
         assert_eq!(sections[0].key, FAVORITES_SECTION_KEY);
         assert!(sections[0].show_header);
         assert_eq!(sections[0].items[0].name, "Alpha Fav");
-        assert_eq!(sections[1].key, "group:__favorites__");
+        assert_eq!(sections[1].key, "group:zeta");
         assert_eq!(sections[2].key, "group:Alpha");
-        assert_eq!(sections[3].key, "group:zeta");
+        assert_eq!(sections[3].key, "group:__favorites__");
         assert_eq!(sections[4].key, UNGROUPED_SECTION_KEY);
         assert!(sections[4].show_header);
         assert_eq!(sections[4].items[0].name, "Plain");
@@ -349,7 +610,7 @@ mod tests {
             favorites_only: true,
             ..Default::default()
         };
-        let sections = build_sections(&list, &filter);
+        let sections = build_sections(&list, &view(&[]), &filter);
         assert_eq!(sections.len(), 1);
         assert!(!sections[0].show_header);
         assert_eq!(sections[0].items.len(), 1);
@@ -368,13 +629,13 @@ mod tests {
             query: "commerce prod eu".into(),
             ..Default::default()
         };
-        assert_eq!(build_sections(&list, &q)[0].items[0].name, "Orders");
+        assert_eq!(build_sections(&list, &view(&[]), &q)[0].items[0].name, "Orders");
 
         let by_tag = ConnectionFilter {
             tag: Some("readonly".into()),
             ..Default::default()
         };
-        assert_eq!(build_sections(&list, &by_tag)[0].items[0].name, "Orders");
+        assert_eq!(build_sections(&list, &view(&[]), &by_tag)[0].items[0].name, "Orders");
         assert_eq!(all_tags(&list), vec!["dev", "EU", "ReadOnly"]);
     }
 
@@ -407,5 +668,231 @@ mod tests {
             normalize_path_lexical(Path::new("/../app.db")),
             PathBuf::from("/app.db")
         );
+    }
+
+    fn view(groups: &[String]) -> SectionView<'_> {
+        SectionView {
+            groups,
+            group_by: GroupBy::Group,
+            sort_by: SortBy::Manual,
+            group_order: GroupOrder::Manual,
+            show_empty_groups: true,
+        }
+    }
+
+    fn names(groups: &[&str]) -> Vec<String> {
+        groups.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn with_id(mut c: ConnectionConfig, id: &str) -> ConnectionConfig {
+        c.id = id.into();
+        c
+    }
+
+    fn ids(list: &[ConnectionConfig]) -> Vec<&str> {
+        list.iter().map(|c| c.id.as_str()).collect()
+    }
+
+    #[test]
+    fn empty_group_shown_only_without_filter() {
+        let list = vec![pg("x1", "h", Some("Work"), &[], false)];
+        let groups = names(&["Work", "Empty"]);
+        let s = build_sections(&list, &view(&groups), &ConnectionFilter::default());
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[1].title, "Empty");
+        assert!(s[1].items.is_empty());
+
+        let f = ConnectionFilter { query: "x".into(), ..Default::default() };
+        let s = build_sections(&list, &view(&groups), &f);
+        assert!(s.iter().all(|s| s.title != "Empty"));
+
+        let v = SectionView { show_empty_groups: false, ..view(&groups) };
+        let s = build_sections(&list, &v, &ConnectionFilter::default());
+        assert!(s.iter().all(|s| s.title != "Empty"));
+    }
+
+    #[test]
+    fn group_order_name_sorts_case_insensitive() {
+        let groups = names(&["b", "A", "c"]);
+        let v = SectionView { group_order: GroupOrder::Name, ..view(&groups) };
+        let s = build_sections(&[], &v, &ConnectionFilter::default());
+        let t: Vec<_> = s.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(t, ["A", "b", "c"]);
+    }
+
+    #[test]
+    fn sort_by_name_within_section() {
+        let list = vec![
+            pg("b", "h1", Some("Work"), &[], false),
+            pg("A", "h2", Some("Work"), &[], false),
+        ];
+        let groups = names(&["Work"]);
+        let s = build_sections(&list, &view(&groups), &ConnectionFilter::default());
+        assert_eq!(s[0].items[0].name, "b");
+        let v = SectionView { sort_by: SortBy::Name, ..view(&groups) };
+        let s = build_sections(&list, &v, &ConnectionFilter::default());
+        assert_eq!(s[0].items[0].name, "A");
+        assert_eq!(s[0].items[1].name, "b");
+    }
+
+    #[test]
+    fn case_variants_form_one_group() {
+        let list = vec![
+            pg("a", "h1", Some("Work"), &[], false),
+            pg("b", "h2", Some("work"), &[], false),
+        ];
+        let groups = names(&["Work"]);
+        let s = build_sections(&list, &view(&groups), &ConnectionFilter::default());
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].title, "Work");
+        assert_eq!(s[0].items.len(), 2);
+    }
+
+    #[test]
+    fn group_by_engine_sections() {
+        let mut my = ConnectionConfig::new("m", EngineKind::MySql, EnvTag::Local);
+        my.host = Some("h".into());
+        let list = vec![pg("p", "h", None, &[], true), my];
+        let v = SectionView { group_by: GroupBy::Engine, ..view(&[]) };
+        let s = build_sections(&list, &v, &ConnectionFilter::default());
+        let keys: Vec<_> = s.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(keys, [FAVORITES_SECTION_KEY, "engine:MySQL", "engine:PostgreSQL"]);
+        assert_eq!(s[1].kind, SectionKind::Engine(EngineKind::MySql));
+    }
+
+    #[test]
+    fn group_by_env_sections() {
+        let mut prod = pg("p", "h", None, &[], false);
+        prod.env_tag = EnvTag::Prod;
+        let list = vec![prod, pg("l", "h", None, &[], false)];
+        let v = SectionView { group_by: GroupBy::Env, ..view(&[]) };
+        let s = build_sections(&list, &v, &ConnectionFilter::default());
+        let keys: Vec<_> = s.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(keys, ["env:local", "env:prod"]);
+    }
+
+    #[test]
+    fn group_by_none_flat_after_favorites() {
+        let list = vec![pg("a", "h", Some("W"), &[], true), pg("b", "h", None, &[], false)];
+        let v = SectionView { group_by: GroupBy::None, ..view(&[]) };
+        let s = build_sections(&list, &v, &ConnectionFilter::default());
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0].kind, SectionKind::Favorites);
+        assert!(s[0].show_header);
+        assert_eq!(s[1].key, UNGROUPED_SECTION_KEY);
+        assert!(!s[1].show_header);
+        assert_eq!(s[1].items.len(), 2);
+    }
+
+    #[test]
+    fn create_group_rejects_blank_and_duplicate() {
+        let mut g = names(&["Work"]);
+        assert_eq!(create_group(&mut g, "  "), Err(GroupError::Empty));
+        assert_eq!(create_group(&mut g, "work"), Err(GroupError::Duplicate));
+        assert_eq!(create_group(&mut g, " New "), Ok("New".to_string()));
+        assert_eq!(g, ["Work", "New"]);
+    }
+
+    #[test]
+    fn rename_group_rewrites_connections() {
+        let mut list = vec![pg("a", "h", Some("Work"), &[], false)];
+        let mut g = names(&["X", "Work", "Y"]);
+        assert_eq!(rename_group(&mut list, &mut g, "Work", "Prod"), Ok("Prod".to_string()));
+        assert_eq!(g, ["X", "Prod", "Y"]);
+        assert_eq!(list[0].group.as_deref(), Some("Prod"));
+        assert_eq!(rename_group(&mut list, &mut g, "nope", "Z"), Err(GroupError::NotFound));
+        assert_eq!(rename_group(&mut list, &mut g, "Prod", " "), Err(GroupError::Empty));
+    }
+
+    #[test]
+    fn rename_into_existing_merges() {
+        let mut list = vec![pg("a", "h", Some("A"), &[], false)];
+        let mut g = names(&["A", "B"]);
+        assert_eq!(rename_group(&mut list, &mut g, "A", "b"), Ok("B".to_string()));
+        assert_eq!(g, ["B"]);
+        assert_eq!(list[0].group.as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn rename_case_only_changes_casing() {
+        let mut list = vec![pg("a", "h", Some("Work"), &[], false)];
+        let mut g = names(&["Work"]);
+        assert_eq!(rename_group(&mut list, &mut g, "Work", "work"), Ok("work".to_string()));
+        assert_eq!(g, ["work"]);
+        assert_eq!(list[0].group.as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn delete_group_moves_connections_to_ungrouped() {
+        let mut list = vec![pg("a", "h", Some("Work"), &[], false)];
+        let mut g = names(&["Work"]);
+        delete_group(&mut list, &mut g, "work");
+        assert!(g.is_empty());
+        assert_eq!(list[0].group, None);
+        delete_group(&mut list, &mut g, "missing");
+    }
+
+    #[test]
+    fn move_group_before_and_to_end() {
+        let mut g = names(&["a", "b", "c"]);
+        move_group(&mut g, "c", Some("a"));
+        assert_eq!(g, ["c", "a", "b"]);
+        move_group(&mut g, "c", None);
+        assert_eq!(g, ["a", "b", "c"]);
+        move_group(&mut g, "a", Some("a"));
+        move_group(&mut g, "zz", None);
+        assert_eq!(g, ["a", "b", "c"]);
+        move_group(&mut g, "a", Some("zz"));
+        assert_eq!(g, ["b", "c", "a"]);
+    }
+
+    #[test]
+    fn drop_before_after_sets_group_and_index() {
+        let mut list = vec![
+            with_id(pg("a", "h", Some("W"), &[], false), "a"),
+            with_id(pg("b", "h", Some("W"), &[], false), "b"),
+            with_id(pg("c", "h", None, &[], false), "c"),
+        ];
+        assert!(apply_connection_drop(&mut list, "c", &DropPos::After("a".into())));
+        assert_eq!(ids(&list), ["a", "c", "b"]);
+        assert_eq!(list[1].group.as_deref(), Some("W"));
+        assert!(apply_connection_drop(&mut list, "b", &DropPos::Before("a".into())));
+        assert_eq!(ids(&list), ["b", "a", "c"]);
+    }
+
+    #[test]
+    fn drop_into_group_appends_after_last_member() {
+        let mut list = vec![
+            with_id(pg("a", "h", Some("W"), &[], false), "a"),
+            with_id(pg("b", "h", Some("X"), &[], false), "b"),
+            with_id(pg("c", "h", None, &[], false), "c"),
+        ];
+        assert!(apply_connection_drop(&mut list, "c", &DropPos::IntoGroup(Some("W".into()))));
+        assert_eq!(ids(&list), ["a", "c", "b"]);
+        assert!(set_connection_group(&mut list, "a", Some("Empty")));
+        assert_eq!(ids(&list), ["c", "b", "a"]);
+        assert_eq!(list[2].group.as_deref(), Some("Empty"));
+    }
+
+    #[test]
+    fn drop_on_self_is_noop() {
+        let mut list = vec![
+            with_id(pg("a", "h", None, &[], false), "a"),
+            with_id(pg("b", "h", None, &[], false), "b"),
+        ];
+        assert!(!apply_connection_drop(&mut list, "a", &DropPos::Before("a".into())));
+        assert!(!apply_connection_drop(&mut list, "a", &DropPos::Before("zz".into())));
+        assert!(!apply_connection_drop(&mut list, "zz", &DropPos::IntoGroup(None)));
+        assert_eq!(ids(&list), ["a", "b"]);
+    }
+
+    #[test]
+    fn duplicate_name_increments() {
+        let list = vec![
+            pg("A", "h", None, &[], false),
+            pg("A copy", "h", None, &[], false),
+        ];
+        assert_eq!(duplicate_name("B", &list), "B copy");
+        assert_eq!(duplicate_name("A", &list), "A copy 2");
     }
 }

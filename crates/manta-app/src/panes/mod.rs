@@ -4781,7 +4781,15 @@ impl Shell {
             tag: None,
         };
         if let Loadable::Ready(list) = &self.connections {
-            for sec in manta_app::connection_org::build_sections(list, &filter) {
+            let groups = manta_drivers::store::reconcile_groups(Vec::new(), list);
+            let view = manta_app::connection_org::SectionView {
+                groups: &groups,
+                group_by: manta_app::connection_org::GroupBy::Group,
+                sort_by: manta_app::connection_org::SortBy::Manual,
+                group_order: manta_app::connection_org::GroupOrder::Name,
+                show_empty_groups: false,
+            };
+            for sec in manta_app::connection_org::build_sections(list, &view, &filter) {
                 for conn in sec.items {
                     targets.push(Err(conn.id.clone()));
                 }

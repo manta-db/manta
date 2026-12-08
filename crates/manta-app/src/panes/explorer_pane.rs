@@ -344,7 +344,17 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                 .into_any_element()
         }
         Loadable::Ready(list) => {
-            let sections = build_sections(list, &filter);
+            let sections = {
+                let groups = manta_drivers::store::reconcile_groups(Vec::new(), list);
+                let view = manta_app::connection_org::SectionView {
+                    groups: &groups,
+                    group_by: manta_app::connection_org::GroupBy::Group,
+                    sort_by: manta_app::connection_org::SortBy::Manual,
+                    group_order: manta_app::connection_org::GroupOrder::Name,
+                    show_empty_groups: false,
+                };
+                build_sections(list, &view, &filter)
+            };
             if sections.is_empty() {
                 div()
                     .flex_1()
@@ -779,7 +789,17 @@ fn render_switcher_popover(
         tag: None,
     };
     let sections = match &shell.connections {
-        Loadable::Ready(list) => build_sections(list, &conn_filter),
+        Loadable::Ready(list) => {
+                let groups = manta_drivers::store::reconcile_groups(Vec::new(), list);
+                let view = manta_app::connection_org::SectionView {
+                    groups: &groups,
+                    group_by: manta_app::connection_org::GroupBy::Group,
+                    sort_by: manta_app::connection_org::SortBy::Manual,
+                    group_order: manta_app::connection_org::GroupOrder::Name,
+                    show_empty_groups: false,
+                };
+                build_sections(list, &view, &conn_filter)
+            },
         _ => Vec::new(),
     };
 
@@ -1327,7 +1347,17 @@ fn pinned_connections_strip(shell: &Shell, cx: &Context<Shell>) -> Div {
         _ => &[],
     };
     let filter = ConnectionFilter::default();
-    let sections = build_sections(list, &filter);
+    let sections = {
+                let groups = manta_drivers::store::reconcile_groups(Vec::new(), list);
+                let view = manta_app::connection_org::SectionView {
+                    groups: &groups,
+                    group_by: manta_app::connection_org::GroupBy::Group,
+                    sort_by: manta_app::connection_org::SortBy::Manual,
+                    group_order: manta_app::connection_org::GroupOrder::Name,
+                    show_empty_groups: false,
+                };
+                build_sections(list, &view, &filter)
+            };
     div()
         .flex_none()
         .flex()
@@ -1399,6 +1429,9 @@ fn render_section(
         SectionKind::Favorites => format!("{id_scope}-sec-fav").into(),
         SectionKind::Ungrouped => format!("{id_scope}-sec-ungrouped").into(),
         SectionKind::Group(name) => SharedString::from(format!("{id_scope}-sec-group-{name}")),
+        SectionKind::Engine(_) | SectionKind::Env(_) => {
+            SharedString::from(format!("{id_scope}-sec-{}", section.key))
+        }
     };
     let toggle_key = section.key.clone();
     let count = section.items.len();
@@ -1413,7 +1446,7 @@ fn render_section(
             },
             p.muted,
         )),
-        SectionKind::Ungrouped => None,
+        SectionKind::Ungrouped | SectionKind::Engine(_) | SectionKind::Env(_) => None,
     };
 
     div()
