@@ -53,7 +53,8 @@ use manta_app::sql_format::format_sql;
 use manta_app::sql_spans::split_statements_with_spans;
 use manta_app::state::now_ms;
 use manta_app::ui::chrome::{
-    empty_state, partition_toolbar_actions, section_tab_item, sub_strip_frame, view_toolbar_frame,
+    TypeStyleExt, empty_state, partition_toolbar_actions, section_tab_item, sub_strip_frame,
+    ui_rem, view_toolbar_frame,
 };
 use manta_app::ui::components::{
     access_pill, focus_on_press, ghost_button, icon_button, primary_button,
@@ -63,8 +64,10 @@ use manta_app::ui::shortcuts::{
     CloseOverlay, ExplainAnalyzeQuery, ExplainQuery, FormatQuery, OpenSqlFile, QUERY_VIEW,
     RunAllQueries, RunQuery, SaveQuery, SaveQueryToFile, ToggleHistory,
 };
-use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette, save_ui_prefs};
-use manta_app::ui::tokens::GridDensity;
+use manta_app::ui::theme_runtime::{
+    current_ui_prefs, mono_font, mono_font_size, palette, save_ui_prefs,
+};
+use manta_app::ui::tokens::{GridDensity, TypeRole};
 use manta_app::vim::{VimState, apply_vim_key, byte_offset_to_line_utf16_col};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{
@@ -1729,7 +1732,8 @@ impl QueryView {
                 .bg(rgb(p.tabbar))
                 .border_b_1()
                 .border_color(rgb(p.border))
-                .text_xs()
+                .type_role(TypeRole::Body)
+                .font_weight(FontWeight::MEDIUM)
                 .child(div().text_color(rgb(p.muted)).child("Parameters"))
                 .children(self.params.iter().filter_map(|name| {
                     let (input, _) = self.param_inputs.get(name)?;
@@ -1739,7 +1743,7 @@ impl QueryView {
                             .items_center()
                             .gap_1()
                             .child(div().font_family(mono.clone()).child(format!(":{name}")))
-                            .child(div().w(px(140.)).child(Input::new(input).xsmall())),
+                            .child(div().w(ui_rem(140.)).child(Input::new(input).xsmall())),
                     )
                 })),
         )
@@ -1986,6 +1990,7 @@ impl QueryView {
                         div()
                             .min_w_0()
                             .truncate()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.danger))
                             .child(err),
                     )
@@ -2019,7 +2024,7 @@ impl QueryView {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child(format!(
                                 "{RUN_SHORTCUT} runs statement · {RUN_ALL_SHORTCUT} runs all"
@@ -2164,7 +2169,7 @@ impl QueryView {
                 .when_some(ms_badge, |d, ms| {
                     d.child(
                         div()
-                            .text_size(px(10.))
+                            .type_role(TypeRole::Micro)
                             .text_color(rgb(p.muted))
                             .child(ms),
                     )
@@ -2240,7 +2245,7 @@ impl QueryView {
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(status_color))
                                 .child(status),
                         )
@@ -2279,7 +2284,7 @@ impl QueryView {
                     .py(px(2.))
                     .rounded(px(4.))
                     .cursor_pointer()
-                    .text_size(px(11.))
+                    .text_role(TypeRole::Body)
                     .when(is_active, |d| {
                         d.bg(rgb(p.accent))
                             .text_color(rgb(p.on_accent))
@@ -2289,6 +2294,7 @@ impl QueryView {
                         d.border_1()
                             .border_color(rgb(p.border))
                             .text_color(rgb(p.text))
+                            .font_weight(FontWeight::NORMAL)
                             .hover(|s| s.bg(rgb(p.hover)))
                     })
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2307,7 +2313,7 @@ impl QueryView {
             .py(px(2.))
             .rounded(px(4.))
             .cursor_pointer()
-            .text_size(px(11.))
+            .text_role(TypeRole::Body)
             .when(summary_active, |d| {
                 d.bg(rgb(p.accent))
                     .text_color(rgb(p.on_accent))
@@ -2317,6 +2323,7 @@ impl QueryView {
                 d.border_1()
                     .border_color(rgb(p.border))
                     .text_color(rgb(p.muted))
+                    .font_weight(FontWeight::NORMAL)
                     .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.text)))
             })
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -2330,7 +2337,7 @@ impl QueryView {
             .flex_none()
             .w_full()
             .min_w_0()
-            .h(px(28.))
+            .h(ui_rem(28.))
             .px_2()
             .flex()
             .items_center()
@@ -2350,6 +2357,7 @@ impl QueryView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mono = mono_font(cx);
+        let mono_px = mono_font_size(cx);
         div()
             .id("query-script-summary-body")
             .flex_1()
@@ -2369,8 +2377,7 @@ impl QueryView {
                     .py_1()
                     .border_b_1()
                     .border_color(rgb(p.border))
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .type_role(TypeRole::GroupLabel)
                     .text_color(rgb(p.muted))
                     .child(div().w(px(36.)).child("#"))
                     .child(div().flex_1().min_w_0().child("Statement"))
@@ -2405,10 +2412,11 @@ impl QueryView {
                                 cx.notify();
                             }))
                     })
-                    .text_xs()
+                    .type_role(TypeRole::Body)
                     .child(
                         div()
                             .w(px(36.))
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child(format!("#{}", entry.outcome.index)),
                     )
@@ -2418,12 +2426,14 @@ impl QueryView {
                             .min_w_0()
                             .truncate()
                             .font_family(mono.clone())
+                            .text_size(px(mono_px))
                             .text_color(rgb(p.text))
                             .child(entry.outcome.sql_preview.clone()),
                     )
                     .child(
                         div()
                             .w(px(130.))
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(if has_rows { p.accent } else { p.muted }))
                             .child(outcome_text),
                     )
@@ -2431,6 +2441,7 @@ impl QueryView {
                         div()
                             .w(px(72.))
                             .text_right()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child(format!("{} ms", entry.outcome.execution_time_ms)),
                     )
@@ -2824,7 +2835,7 @@ impl Render for QueryView {
                         .flex_none()
                         .px_3()
                         .py_1()
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.danger))
                         .child(err),
                 )

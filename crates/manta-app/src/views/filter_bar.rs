@@ -20,15 +20,15 @@ use manta_app::grid_filter::{
 };
 use manta_app::rich_value::{RichKind, classify_column};
 use manta_app::table_prefs::{SavedFilter, SavedFilterBody, TablePrefsHandle};
+use manta_app::ui::chrome::{TypeStyleExt, ui_rem};
 use manta_app::ui::components::{ghost_button, icon_button, primary_button};
 use manta_app::ui::shortcuts::CloseOverlay;
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::{Palette, SUB_STRIP_HEIGHT, highlight_swatch_rgb};
+use manta_app::ui::tokens::{Palette, SUB_STRIP_HEIGHT, TypeRole, highlight_swatch_rgb};
 use manta_core::connection::{AccessMode, EngineKind};
 use manta_core::driver::{ColumnInfo, Value};
 use uuid::Uuid;
 
-const STRIP_HEIGHT: f32 = SUB_STRIP_HEIGHT;
 const BUILDER_POPOVER_WIDTH: f32 = 600.;
 const SAVED_POPOVER_WIDTH: f32 = 340.;
 const HIGHLIGHTS_POPOVER_WIDTH: f32 = 520.;
@@ -305,8 +305,9 @@ impl FilterBar {
 
     /// The bar's height (the strip and its bottom border) while no error line shows, so a
     /// parent can lay it out as a cached view without rendering it.
-    pub fn fixed_height(&self) -> Option<Pixels> {
-        (self.filter_error.is_none() && self.page_error.is_none()).then(|| px(STRIP_HEIGHT + 1.))
+    pub fn fixed_height(&self) -> Option<Rems> {
+        (self.filter_error.is_none() && self.page_error.is_none())
+            .then(|| ui_rem(SUB_STRIP_HEIGHT + 1.))
     }
 
     /// Closes any open FilterBar popovers; returns `true` if a popover was open (for `Esc` chains).
@@ -1177,7 +1178,7 @@ impl FilterBar {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .text_xs()
+                            .type_role(TypeRole::GroupLabel)
                             .text_color(rgb(p.muted))
                             .child(Icon::new(IconName::Funnel).size_3p5())
                             .child("WHERE"),
@@ -1313,7 +1314,7 @@ impl FilterBar {
         let rows_view = if self.draft_rules.is_empty() {
             div()
                 .py_4()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .text_center()
                 .child("No filter rules. Add a rule or click Clear to show all rows.")
@@ -1347,7 +1348,7 @@ impl FilterBar {
                     .border_1()
                     .border_color(rgb(p.border))
                     .font_family(mono.clone())
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .truncate()
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
@@ -1357,7 +1358,7 @@ impl FilterBar {
             Ok(None) => div()
                 .px_2()
                 .py_1()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .italic()
                 .text_color(rgb(p.muted))
                 .child("All rows (no enabled conditions)")
@@ -1365,7 +1366,7 @@ impl FilterBar {
             Err(err) => div()
                 .px_2()
                 .py_1()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.warning))
                 .truncate()
                 .child(err.clone())
@@ -1373,8 +1374,8 @@ impl FilterBar {
         };
 
         self.popover_body_container(cx)
-            .w(px(BUILDER_POPOVER_WIDTH))
-            .max_w(px(660.))
+            .w(ui_rem(BUILDER_POPOVER_WIDTH))
+            .max_w(ui_rem(660.))
             .gap_2p5()
             .child(
                 div()
@@ -1383,14 +1384,13 @@ impl FilterBar {
                     .justify_between()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .type_role(TypeRole::SectionTitle)
                             .text_color(rgb(p.text))
                             .child("Filter Builder"),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child("Enter to apply · Esc to close"),
                     ),
@@ -1404,7 +1404,7 @@ impl FilterBar {
                         .py_1()
                         .rounded(px(5.))
                         .bg(with_alpha(p.danger, 0.10))
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.danger))
                         .child(err),
                 )
@@ -1484,11 +1484,10 @@ impl FilterBar {
 
         let combinator_slot: AnyElement = if idx == 0 || first_enabled {
             div()
-                .w(px(64.))
+                .w(ui_rem(64.))
                 .flex_none()
                 .px_1p5()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
+                .type_role(TypeRole::GroupLabel)
                 .text_color(rgb(p.muted))
                 .child("WHERE")
                 .into_any_element()
@@ -1593,7 +1592,7 @@ impl FilterBar {
                                     this.builder_error = None;
                                     cx.notify();
                                 }))
-                                .child(div().text_xs().child(*text))
+                                .child(div().type_role(TypeRole::Body).child(*text))
                                 .when(selected, |d| {
                                     d.child(
                                         Icon::new(IconName::Check)
@@ -1622,7 +1621,7 @@ impl FilterBar {
         let list_view = if self.saved_filters.is_empty() {
             div()
                 .py_4()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .text_center()
                 .child("No saved filters for this table yet.")
@@ -1673,7 +1672,7 @@ impl FilterBar {
                                                 .px_1()
                                                 .rounded(px(4.))
                                                 .bg(with_alpha(p.muted, 0.15))
-                                                .text_size(px(10.))
+                                                .type_role(TypeRole::Micro)
                                                 .text_color(rgb(p.muted))
                                                 .child(badge),
                                         )
@@ -1681,7 +1680,7 @@ impl FilterBar {
                                             div()
                                                 .min_w_0()
                                                 .truncate()
-                                                .text_xs()
+                                                .type_role(TypeRole::Body)
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(rgb(p.text))
                                                 .child(sf.name.clone()),
@@ -1692,7 +1691,7 @@ impl FilterBar {
                                         .min_w_0()
                                         .truncate()
                                         .font_family(mono.clone())
-                                        .text_size(px(11.))
+                                        .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.muted))
                                         .child(preview),
                                 ),
@@ -1714,7 +1713,7 @@ impl FilterBar {
         };
 
         self.popover_body_container(cx)
-            .w(px(SAVED_POPOVER_WIDTH))
+            .w(ui_rem(SAVED_POPOVER_WIDTH))
             .gap_2()
             .child(
                 div()
@@ -1723,14 +1722,13 @@ impl FilterBar {
                     .justify_between()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .type_role(TypeRole::SectionTitle)
                             .text_color(rgb(p.text))
                             .child("Saved Filters"),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child(format!("{}", self.saved_filters.len())),
                     ),
@@ -1781,7 +1779,7 @@ impl FilterBar {
         let list_view = if len == 0 {
             div()
                 .py_4()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .text_center()
                 .child("No highlight rules yet. Rules tint matching rows or cells client-side.")
@@ -1801,8 +1799,8 @@ impl FilterBar {
         };
 
         self.popover_body_container(cx)
-            .w(px(HIGHLIGHTS_POPOVER_WIDTH))
-            .max_w(px(580.))
+            .w(ui_rem(HIGHLIGHTS_POPOVER_WIDTH))
+            .max_w(ui_rem(580.))
             .gap_2p5()
             .child(
                 div()
@@ -1811,14 +1809,13 @@ impl FilterBar {
                     .justify_between()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .type_role(TypeRole::SectionTitle)
                             .text_color(rgb(p.text))
                             .child("Conditional Highlights"),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child("Cell rules override Row rules; first match wins"),
                     ),
@@ -1841,7 +1838,7 @@ impl FilterBar {
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child("Saved automatically"),
                     ),
@@ -1898,7 +1895,7 @@ impl FilterBar {
                         .id((scope_id, id))
                         .px_2()
                         .py_0p5()
-                        .text_size(px(11.))
+                        .text_role(TypeRole::Micro)
                         .cursor_pointer()
                         .when(active, |d| {
                             d.bg(rgb(p.selected))
@@ -1906,7 +1903,9 @@ impl FilterBar {
                                 .font_weight(FontWeight::MEDIUM)
                         })
                         .when(!active, |d| {
-                            d.text_color(rgb(p.muted)).hover(|s| s.bg(rgb(p.hover)))
+                            d.text_color(rgb(p.muted))
+                                .font_weight(FontWeight::NORMAL)
+                                .hover(|s| s.bg(rgb(p.hover)))
                         })
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             if let Some(r) = this.highlight_rules.iter_mut().find(|r| r.id == id)
@@ -2118,7 +2117,7 @@ impl FilterBar {
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.set_rule_column(rule_kind, rule_id, String::new(), cx);
                         }))
-                        .child(div().text_xs().italic().child("Any column"))
+                        .child(div().type_role(TypeRole::Body).italic().child("Any column"))
                         .when(selected, |d| {
                             d.child(Icon::new(IconName::Check).size_3().text_color(rgb(p.accent)))
                         })
@@ -2128,7 +2127,7 @@ impl FilterBar {
                     div()
                         .px_2()
                         .py_1p5()
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child("No columns loaded")
                 });
@@ -2169,13 +2168,13 @@ impl FilterBar {
                                             .min_w_0()
                                             .truncate()
                                             .font_family(mono.clone())
-                                            .text_xs()
+                                            .type_role(TypeRole::Body)
                                             .child(col.name),
                                     )
                                     .child(
                                         div()
                                             .flex_none()
-                                            .text_size(px(10.))
+                                            .type_role(TypeRole::Micro)
                                             .text_color(rgb(p.muted))
                                             .child(col_type),
                                     ),
@@ -2283,7 +2282,7 @@ impl FilterBar {
                                     }
                                 }
                             }))
-                            .child(div().text_xs().child(op.label()))
+                            .child(div().type_role(TypeRole::Body).child(op.label()))
                             .when(selected, |d| {
                                 d.child(
                                     Icon::new(IconName::Check)
@@ -2314,7 +2313,7 @@ impl FilterBar {
             return slot.child(
                 div()
                     .px_2()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child("—"),
             );
@@ -2332,7 +2331,12 @@ impl FilterBar {
                         .font_family(mono.clone())
                         .child(Input::new(&inputs.value).xsmall()),
                 )
-                .child(div().text_xs().text_color(rgb(p.muted)).child("and"))
+                .child(
+                    div()
+                        .type_role(TypeRole::Secondary)
+                        .text_color(rgb(p.muted))
+                        .child("and"),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -2422,7 +2426,7 @@ impl FilterBar {
                                         .min_w_0()
                                         .truncate()
                                         .font_family(mono_sug.clone())
-                                        .text_xs()
+                                        .type_role(TypeRole::Body)
                                         .child(val),
                                 )
                         }))
@@ -2491,7 +2495,12 @@ impl FilterBar {
                     ),
             )
             .when_some(self.save_error.clone(), |d, err| {
-                d.child(div().text_xs().text_color(rgb(p.danger)).child(err))
+                d.child(
+                    div()
+                        .type_role(TypeRole::Secondary)
+                        .text_color(rgb(p.danger))
+                        .child(err),
+                )
             })
     }
 }
@@ -2518,7 +2527,7 @@ impl Render for FilterBar {
             .border_color(rgb(p.border))
             .child(
                 div()
-                    .h(px(STRIP_HEIGHT))
+                    .h(ui_rem(SUB_STRIP_HEIGHT))
                     .px_3()
                     .bg(rgb(p.sidebar2))
                     .flex()
@@ -2552,7 +2561,7 @@ fn render_filter_chip(
     div()
         .id(chip_id)
         .flex_none()
-        .h(px(22.))
+        .h(ui_rem(22.))
         .pl_2()
         .pr_1()
         .rounded_full()
@@ -2562,7 +2571,7 @@ fn render_filter_chip(
         .flex()
         .items_center()
         .gap_1()
-        .text_xs()
+        .type_role(TypeRole::Body)
         .font_family(mono)
         .text_color(rgb(p.text))
         .cursor_pointer()
@@ -2612,7 +2621,7 @@ fn error_line(p: &Palette, text: impl Into<SharedString>) -> Div {
     div()
         .px_3()
         .py_1()
-        .text_xs()
+        .type_role(TypeRole::Secondary)
         .text_color(rgb(p.danger))
         .child(text.into())
 }

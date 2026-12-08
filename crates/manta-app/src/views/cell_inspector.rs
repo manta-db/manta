@@ -31,16 +31,17 @@ use manta_app::rich_value::{
     json_set_path, parse_json_leaf, parse_pg_array, parse_temporal, read_binary_file_capped,
 };
 use manta_app::row_ops::parse_new_cell_input;
+use manta_app::ui::chrome::{TypeStyleExt, ui_rem};
 use manta_app::ui::components::{danger_button, ghost_button, icon_button, primary_button};
 use manta_app::ui::shortcuts::{CELL_INSPECTOR, CloseOverlay, CommitStaged};
 use manta_app::ui::theme_runtime::{
-    current_ui_prefs, mono_font, palette, save_ui_prefs, with_alpha,
+    current_ui_prefs, mono_font, mono_font_size, palette, save_ui_prefs, with_alpha,
 };
-use manta_app::ui::tokens::{Palette, SUB_STRIP_HEIGHT};
+use manta_app::ui::tokens::{Palette, SUB_STRIP_HEIGHT, TypeRole};
 use manta_core::connection::{AccessMode, EngineKind};
 use manta_core::driver::{ColumnInfo, ObjectSchema, Value};
 
-use crate::views::data_grid::{MONO_SIZE, format_bytes_compact};
+use crate::views::data_grid::format_bytes_compact;
 use crate::views::fk_peek;
 use crate::views::inline_picker::{
     ENUM_SEARCH_THRESHOLD, WEEKDAYS, apply_temporal_now, bool_commit_value, calendar_month_cells,
@@ -1522,8 +1523,7 @@ impl CellInspector {
                                         .py(px(1.))
                                         .rounded_full()
                                         .bg(with_alpha(color, 0.14))
-                                        .text_size(px(10.))
-                                        .font_weight(FontWeight::MEDIUM)
+                                        .type_role(TypeRole::Micro)
                                         .text_color(rgb(color))
                                         .child(text),
                                 )
@@ -1551,7 +1551,7 @@ impl CellInspector {
                             .min_w_0()
                             .truncate()
                             .font_family(mono_font(cx))
-                            .text_size(px(11.))
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child(breadcrumb),
                     )
@@ -1567,7 +1567,7 @@ impl CellInspector {
                                 .py(px(1.))
                                 .rounded(px(4.))
                                 .bg(with_alpha(p.warning, 0.14))
-                                .text_size(px(10.))
+                                .type_role(TypeRole::Micro)
                                 .text_color(rgb(p.warning))
                                 .tooltip(move |window, cx| {
                                     Tooltip::new(reason).build(window, cx)
@@ -1621,7 +1621,7 @@ impl CellInspector {
                     .when(!state.is_default() && !state.is_null(), |d| {
                         d.child(
                             div()
-                                .text_size(px(11.))
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child(rich_kind_label(kind)),
                         )
@@ -1819,7 +1819,7 @@ impl CellInspector {
                 .gap_2()
                 .child(
                     div()
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .italic()
                         .text_color(rgb(p.muted))
                         .child("No JSON value set."),
@@ -1863,7 +1863,7 @@ impl CellInspector {
                         .gap_1p5()
                         .child(
                             div()
-                                .text_xs()
+                                .type_role(TypeRole::Body)
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(p.text))
                                 .child(if *is_obj {
@@ -1949,6 +1949,8 @@ impl CellInspector {
         let is_root = node.path.is_empty();
         let is_editing = self.editing_json_path.as_ref() == Some(&node.path);
 
+        let mono_px = mono_font_size(cx);
+
         let value_el: AnyElement = if node.is_container {
             let summary = match &node.value {
                 serde_json::Value::Object(_) => format!("{{{}}}", node.child_count),
@@ -1956,7 +1958,7 @@ impl CellInspector {
                 _ => String::new(),
             };
             div()
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 .child(summary)
                 .into_any_element()
@@ -2002,7 +2004,7 @@ impl CellInspector {
                 .px_1()
                 .rounded(px(4.))
                 .font_family(mono.clone())
-                .text_size(px(MONO_SIZE))
+                .text_size(px(mono_px))
                 .text_color(rgb(color))
                 .when(italic, |d| d.italic())
                 .when(editable, |d| {
@@ -2066,10 +2068,10 @@ impl CellInspector {
             .child(
                 div()
                     .flex_none()
-                    .max_w(px(120.))
+                    .max_w(ui_rem(120.))
                     .truncate()
                     .font_family(mono)
-                    .text_size(px(11.5))
+                    .text_size(px(mono_px))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(p.text))
                     .child(format!("{}:", node.label)),
@@ -2137,12 +2139,12 @@ impl CellInspector {
             .when(self.json_raw_error.is_none(), |d| {
                 d.child(if raw_empty {
                     div()
-                        .text_size(px(11.))
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child("Empty — enter valid JSON")
                 } else {
                     div()
-                        .text_size(px(11.))
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.success))
                         .child("Valid JSON")
                 })
@@ -2191,7 +2193,7 @@ impl CellInspector {
                         .py_1()
                         .rounded(px(5.))
                         .bg(with_alpha(p.muted, 0.14))
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child("Multi-dimensional or custom array syntax — editing as raw text."),
                 )
@@ -2212,6 +2214,8 @@ impl CellInspector {
             add_btn = add_btn.tooltip(reason);
         }
 
+        let mono_px = mono_font_size(cx);
+
         div()
             .flex()
             .flex_col()
@@ -2224,7 +2228,7 @@ impl CellInspector {
                         .border_1()
                         .border_color(rgb(p.border))
                         .bg(rgb(p.bg))
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .italic()
                         .text_color(rgb(p.muted))
                         .child(if state.is_null() {
@@ -2251,10 +2255,10 @@ impl CellInspector {
                                 .gap_1p5()
                                 .child(
                                     div()
-                                        .w(px(28.))
+                                        .w(ui_rem(30.))
                                         .flex_none()
                                         .font_family(mono.clone())
-                                        .text_size(px(10.5))
+                                        .type_role(TypeRole::Micro)
                                         .text_color(rgb(p.muted))
                                         .child(format!("[{idx}]")),
                                 )
@@ -2269,7 +2273,7 @@ impl CellInspector {
                                         .border_color(rgb(p.border))
                                         .bg(rgb(p.bg))
                                         .font_family(mono.clone())
-                                        .text_xs()
+                                        .text_size(px(mono_px))
                                         .italic()
                                         .text_color(rgb(p.muted))
                                         .child("NULL")
@@ -2326,7 +2330,7 @@ impl CellInspector {
                     )))
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child(format!("{} items", items.len())),
                     ),
@@ -2357,6 +2361,7 @@ impl CellInspector {
             .xsmall()
             .disabled(!has_bytes);
 
+        let mono_px = mono_font_size(cx);
         let body = match self.cached_binary.as_ref() {
             None => div()
                 .p_3()
@@ -2364,7 +2369,7 @@ impl CellInspector {
                 .border_1()
                 .border_color(rgb(p.border))
                 .bg(rgb(p.bg))
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .italic()
                 .text_color(rgb(p.muted))
                 .child(if state.is_null() {
@@ -2412,7 +2417,7 @@ impl CellInspector {
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child(binary_summary_label(cached)),
                         )
@@ -2439,7 +2444,7 @@ impl CellInspector {
                                     .object_fit(ObjectFit::Contain)
                                     .with_fallback(move || {
                                         div()
-                                            .text_xs()
+                                            .type_role(TypeRole::Secondary)
                                             .text_color(rgb(muted))
                                             .child("Image preview unavailable")
                                             .into_any_element()
@@ -2455,7 +2460,7 @@ impl CellInspector {
                         .child(img_el)
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child(binary_summary_label(cached)),
                         )
@@ -2474,7 +2479,7 @@ impl CellInspector {
                             .border_1()
                             .border_color(rgb(p.border))
                             .bg(rgb(p.bg))
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .italic()
                             .text_color(rgb(p.muted))
                             .child("0 bytes")
@@ -2482,6 +2487,7 @@ impl CellInspector {
                     } else {
                         let mono_hex = mono.clone();
                         let text_col = p.text;
+                        let hex_row_h = (mono_px * 1.4).round().max(18.0);
                         div()
                             .h(px(240.))
                             .p_1p5()
@@ -2498,9 +2504,9 @@ impl CellInspector {
                                             .filter_map(|i| lines.get(i))
                                             .map(|line| {
                                                 div()
-                                                    .h(px(16.))
+                                                    .h(px(hex_row_h))
                                                     .font_family(mono_hex.clone())
-                                                    .text_size(px(11.))
+                                                    .text_size(px(mono_px))
                                                     .text_color(rgb(text_col))
                                                     .whitespace_nowrap()
                                                     .child(line.clone())
@@ -2525,7 +2531,7 @@ impl CellInspector {
                                     .py_1()
                                     .rounded(px(5.))
                                     .bg(with_alpha(p.warning, 0.12))
-                                    .text_xs()
+                                    .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.warning))
                                     .child("Image preview disabled (> 10 MiB)"),
                             )
@@ -2539,7 +2545,7 @@ impl CellInspector {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_size(px(11.))
+                                        .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.muted))
                                         .child(format!(
                                             "Showing {} of {}",
@@ -2602,7 +2608,7 @@ impl CellInspector {
             .when_some(self.binary_status.clone(), |d, msg| {
                 d.child(
                     div()
-                        .text_size(px(11.))
+                        .type_role(TypeRole::Secondary)
                         .text_color(rgb(p.muted))
                         .child(msg),
                 )
@@ -2695,7 +2701,7 @@ impl CellInspector {
                         d.child(
                             div()
                                 .p_2()
-                                .text_xs()
+                                .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.muted))
                                 .child("No enum values available."),
                         )
@@ -2733,7 +2739,7 @@ impl CellInspector {
                                     .min_w_0()
                                     .truncate()
                                     .font_family(mono.clone())
-                                    .text_xs()
+                                    .type_role(TypeRole::Body)
                                     .text_color(rgb(p.text))
                                     .child(val.to_string()),
                             )
@@ -2840,7 +2846,7 @@ impl CellInspector {
                 .py_0p5()
                 .rounded(px(4.))
                 .cursor_pointer()
-                .text_size(px(10.))
+                .text_role(TypeRole::Micro)
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -2884,7 +2890,7 @@ impl CellInspector {
                                 .rounded(px(4.))
                                 .bg(with_alpha(p.muted, 0.14))
                                 .font_family(mono.clone())
-                                .text_size(px(10.))
+                                .type_role(TypeRole::Micro)
                                 .text_color(rgb(p.muted))
                                 .child(off.to_string()),
                         )
@@ -2933,7 +2939,7 @@ impl CellInspector {
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .type_role(TypeRole::Body)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(p.text))
                                 .child(month_year_label(self.cal_view_year, self.cal_view_month)),
@@ -2953,11 +2959,11 @@ impl CellInspector {
                 .child(div().grid().grid_cols(7).gap_0p5().children(
                     WEEKDAYS.iter().map(|wd| {
                         div()
-                            .h(px(20.))
+                            .h(ui_rem(20.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(10.))
+                            .type_role(TypeRole::Micro)
                             .text_color(rgb(p.muted))
                             .child(*wd)
                     }),
@@ -2969,13 +2975,13 @@ impl CellInspector {
                         let date = cell.date;
                         div()
                             .id(("insp-cal-day", idx))
-                            .h(px(26.))
+                            .h(ui_rem(26.))
                             .flex()
                             .items_center()
                             .justify_center()
                             .rounded(px(5.))
                             .font_family(mono.clone())
-                            .text_xs()
+                            .text_role(TypeRole::Secondary)
                             .when(editable, |d| d.cursor_pointer())
                             .when(is_selected, |d| {
                                 d.bg(rgb(p.accent_fill))
@@ -3022,7 +3028,7 @@ impl CellInspector {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().text_xs().text_color(rgb(p.muted)).child("Time"))
+                        .child(div().type_role(TypeRole::Body).text_color(rgb(p.muted)).child("Time"))
                         .child(
                             div()
                                 .flex_1()
@@ -3141,7 +3147,7 @@ impl CellInspector {
                     .gap_2()
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.muted))
                             .child(format!("{chars} chars · {lines} lines")),
                     )
@@ -3211,7 +3217,7 @@ impl CellInspector {
                 .px_1p5()
                 .py(px(2.))
                 .rounded(px(5.))
-                .text_size(px(10.5))
+                .text_role(TypeRole::Micro)
                 .cursor_pointer()
                 .when(active, |d| {
                     d.bg(rgb(p.selected))
@@ -3220,6 +3226,7 @@ impl CellInspector {
                 })
                 .when(!active, |d| {
                     d.text_color(rgb(p.muted))
+                        .font_weight(FontWeight::NORMAL)
                         .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.text)))
                 })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -3239,7 +3246,7 @@ impl CellInspector {
 
         let filter_strip = div()
             .flex_none()
-            .h(px(SUB_STRIP_HEIGHT))
+            .h(ui_rem(SUB_STRIP_HEIGHT))
             .px_2p5()
             .bg(rgb(p.sidebar2))
             .border_b_1()
@@ -3358,7 +3365,7 @@ impl CellInspector {
                                     div()
                                         .min_w_0()
                                         .truncate()
-                                        .text_xs()
+                                        .type_role(TypeRole::Body)
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(p.text))
                                         .child(col.name.clone()),
@@ -3367,7 +3374,7 @@ impl CellInspector {
                                     d.child(
                                         div()
                                             .flex_none()
-                                            .text_size(px(10.))
+                                            .type_role(TypeRole::Micro)
                                             .text_color(rgb(p.muted))
                                             .child(col.data_type.to_lowercase()),
                                     )
@@ -3471,14 +3478,14 @@ impl CellInspector {
                                 .child(
                                     div()
                                         .id(("insp-fk-peek", c * 1024 + fk_idx))
-                                        .w(px(16.))
-                                        .h(px(16.))
+                                        .w(ui_rem(16.))
+                                        .h(ui_rem(16.))
                                         .rounded(px(3.))
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .text_xs()
+                                        .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.muted))
                                         .hover(move |s| {
                                             s.text_color(rgb(accent)).bg(with_alpha(accent, 0.14))
@@ -3494,7 +3501,7 @@ impl CellInspector {
                                 .child(
                                     div()
                                         .id(("insp-fk-jump", c * 1024 + fk_idx))
-                                        .text_xs()
+                                        .type_role(TypeRole::Secondary)
                                         .text_color(rgb(accent))
                                         .cursor_pointer()
                                         .hover(|s| s.underline())
@@ -3532,12 +3539,16 @@ impl CellInspector {
                     .gap_1()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .type_role(TypeRole::GroupLabel)
                             .text_color(rgb(p.muted))
                             .child("Referenced by"),
                     )
-                    .child(div().text_xs().text_color(rgb(p.muted)).child("Loading…")),
+                    .child(
+                        div()
+                            .type_role(TypeRole::Secondary)
+                            .text_color(rgb(p.muted))
+                            .child("Loading…"),
+                    ),
             ),
             ReferencingSnapshot::Failed(err) => Some(
                 div()
@@ -3548,14 +3559,13 @@ impl CellInspector {
                     .gap_1()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .type_role(TypeRole::GroupLabel)
                             .text_color(rgb(p.muted))
                             .child("Referenced by"),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .text_color(rgb(p.danger))
                             .child(err.clone()),
                     ),
@@ -3570,8 +3580,7 @@ impl CellInspector {
                     .gap_1()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .type_role(TypeRole::GroupLabel)
                             .text_color(rgb(p.muted))
                             .child("Referenced by"),
                     )
@@ -3584,7 +3593,7 @@ impl CellInspector {
                             .justify_between()
                             .gap_2()
                             .py_0p5()
-                            .text_xs()
+                            .type_role(TypeRole::Secondary)
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(p.hover)))
                             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -3629,7 +3638,7 @@ impl CellInspector {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .type_role(TypeRole::Secondary)
                                         .text_color(rgb(p.muted))
                                         .child("No matching columns"),
                                 )
@@ -3686,7 +3695,7 @@ impl CellInspector {
                 .py_1()
                 .rounded(px(4.))
                 .font_family(mono)
-                .text_size(px(MONO_SIZE))
+                .text_size(px(mono_font_size(cx)))
                 .when(staged, |d| {
                     d.bg(with_alpha(p.staged, p.staged_bg_alpha))
                         .border_1()
@@ -3798,7 +3807,7 @@ impl CellInspector {
                                                 .min_w_0()
                                                 .truncate()
                                                 .font_family(mono.clone())
-                                                .text_xs()
+                                                .type_role(TypeRole::Body)
                                                 .child(val),
                                         )
                                         .when(active, |d| {
@@ -3947,7 +3956,7 @@ impl CellInspector {
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(p.hover)))
                         .font_family(mono)
-                        .text_size(px(MONO_SIZE))
+                        .text_size(px(mono_font_size(cx)))
                         .truncate()
                         .when(state.is_default() || state.is_null(), |d| {
                             d.italic().text_color(rgb(p.muted))
@@ -4041,10 +4050,10 @@ impl CellInspector {
                         .flex()
                         .flex_none()
                         .items_center()
-                        .h(px(22.))
+                        .h(ui_rem(22.))
                         .px_2()
                         .rounded(px(5.))
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(danger))
                         .when(disabled, |d| d.opacity(0.4))
@@ -4543,7 +4552,7 @@ fn pill_badge(text: &'static str, color: u32) -> Div {
         .py(px(1.))
         .rounded(px(4.))
         .bg(with_alpha(color, 0.14))
-        .text_size(px(10.5))
+        .type_role(TypeRole::Micro)
         .italic()
         .text_color(rgb(color))
         .child(text)
@@ -4557,7 +4566,7 @@ fn inline_error_banner(p: &Palette, message: String) -> Div {
         .bg(with_alpha(p.danger, 0.12))
         .border_1()
         .border_color(with_alpha(p.danger, 0.35))
-        .text_xs()
+        .type_role(TypeRole::Secondary)
         .text_color(rgb(p.danger))
         .child(message)
 }
@@ -4569,7 +4578,7 @@ fn empty_inspector_note(p: &Palette, msg: &'static str) -> AnyElement {
         .items_center()
         .justify_center()
         .p_4()
-        .text_xs()
+        .type_role(TypeRole::Body)
         .text_color(rgb(p.muted))
         .child(msg)
         .into_any_element()
