@@ -32,7 +32,7 @@ use manta_app::grid::{
     insert_block_reason, key_columns, next_sort, nudge_column_order, page_label,
     parse_cell_input, reorder_column_layout, replace_ignore_case, resolve_columns,
     row_identity_key, row_identity_mode, row_identity_notice, row_identity_tooltip,
-    row_number_column_width_with_metrics, scroll_x_to_reveal_resolved, split_object_ref,
+    row_number_column_width_with_metrics, scroll_x_to_reveal_resolved, split_object_ref, thousands,
     total_pages, unhide_and_reveal_column, unmatched_edits_warning,
 };
 use manta_app::grid_copy::{
@@ -46,8 +46,8 @@ use manta_app::row_ops::{CellEdits, RowSelection, StagedChanges, parse_new_cell_
 use manta_app::state::now_ms;
 use manta_app::table_prefs::{ColumnLayoutPrefs, TablePrefsHandle, table_prefs_key};
 use manta_app::ui::chrome::{
-    ModalKind, TypeStyleExt, empty_state, modal_shell, modal_spec, partition_toolbar_actions,
-    segmented_switch, status_footer_frame, ui_rem, view_toolbar_frame,
+    ModalKind, TypeStyleExt, access_mode_label, empty_state, modal_shell, modal_spec,
+    pane_footer_frame, partition_toolbar_actions, segmented_switch, ui_rem,
 };
 use manta_app::ui::components::{
     access_pill, composite, danger_button, ghost_button, icon_button, outline_button,
@@ -56,11 +56,11 @@ use manta_app::ui::components::{
 use manta_app::ui::prefs::PageSize;
 use manta_app::ui::shortcuts::{
     COPY_SHORTCUT_LABEL, CloseOverlay, CommitStaged, CopyGridCell, DELETE_SHORTCUT_LABEL,
-    DeleteGridRows, FIND_TOOLTIP, FindInGrid, PEEK_SHORTCUT_LABEL, PeekReference, SelectCellDown,
+    DeleteGridRows, FindInGrid, PEEK_SHORTCUT_LABEL, PeekReference, SelectCellDown,
     SelectCellLeft, SelectCellRight, SelectCellUp, TABLE_GRID, ToggleInspector, UndoStaged,
 };
 use manta_app::ui::theme_runtime::{
-    current_ui_prefs, mono_font, mono_font_size, palette, ui_scale_factor, with_alpha,
+    current_ui_prefs, mono_font, mono_font_size, palette, ui_scale_factor,
 };
 use manta_app::ui::tokens::{GridDensity, GridMetrics, Palette, TypeRole, highlight_tint};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
@@ -163,6 +163,8 @@ pub struct TableView {
     sort: Vec<SortSpec>,
     /// The WHERE filter of the shown page (already accepted by the policy check).
     filter: Option<String>,
+    /// The filter strip opens on toggle; it also shows while a filter is applied.
+    filter_open: bool,
     filter_bar: Entity<FilterBar>,
     compiled_highlights: CompiledHighlights,
     /// Multi-row selection of 0-based loaded page rows.
@@ -184,7 +186,6 @@ pub struct TableView {
     columns_popover: Entity<ColumnsPopover>,
     columns_popover_open: bool,
     grid_viewport_width: Rc<Cell<Pixels>>,
-    toolbar_width: Rc<Cell<Pixels>>,
     page_size: PageSize,
     page_input: Entity<InputState>,
     page_input_dirty: bool,
@@ -429,6 +430,7 @@ impl TableView {
             offset: 0,
             sort: Vec::new(),
             filter: initial_filter,
+            filter_open: false,
             filter_bar,
             compiled_highlights,
             selection: RowSelection::default(),
@@ -445,7 +447,6 @@ impl TableView {
             columns_popover,
             columns_popover_open: false,
             grid_viewport_width: Rc::default(),
-            toolbar_width: Rc::default(),
             page_size,
             page_input,
             page_input_dirty: false,
@@ -1150,15 +1151,6 @@ impl TableView {
 
     fn effective_grid_viewport_px(&self, window: &Window) -> f32 {
         let measured = f32::from(self.grid_viewport_width.get());
-        if measured > 0.0 {
-            measured
-        } else {
-            (f32::from(window.viewport_size().width) - 260.0).max(320.0)
-        }
-    }
-
-    fn effective_toolbar_px(&self, window: &Window) -> f32 {
-        let measured = f32::from(self.toolbar_width.get());
         if measured > 0.0 {
             measured
         } else {
@@ -3428,28 +3420,13 @@ impl TableView {
             && matches!(&self.schema, Loadable::Ready(s) if schema_supports_rewind(s))
     }
 
-    fn rewind_tooltip(&self) -> &'static str {
-        match &self.schema {
-            Loadable::Ready(s) if !schema_supports_rewind(s) => {
-                "Data Rewind requires a table with a primary key"
-            }
-            _ => "Review and restore previous values from the last 7 days",
-        }
+    fn filter_applied(&self) -> bool {
+        self.filter.as_deref().is_some_and(|f| !f.trim().is_empty())
     }
 
     fn can_import(&self) -> bool {
         let is_view = matches!(&self.schema, Loadable::Ready(s) if s.kind.contains("view"));
         self.access != AccessMode::ReadOnly && !is_view && !self.committing
-    }
-
-    fn import_tooltip(&self) -> &'static str {
-        if self.access == AccessMode::ReadOnly {
-            "Connection is read-only"
-        } else if matches!(&self.schema, Loadable::Ready(s) if s.kind.contains("view")) {
-            "Views are read-only"
-        } else {
-            "Import CSV, TSV, JSON, JSONL, or XLSX into this table"
-        }
     }
 
     /// Measures a container's width during prepaint and triggers one follow-up frame when
@@ -3473,7 +3450,10 @@ impl TableView {
         .size_full()
     }
 
-    fn render_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    /// The table's controls for its pane header: Data/Structure switch, filter toggle, `+ Row`,
+    /// Columns, Commit (only with staged edits) and `⋯`, which holds the rest of the old toolbar
+    /// row (and whatever of the switch and access pill the pane is too narrow for).
+    pub fn header_controls(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let density = current_ui_prefs(cx).grid_density;
         let toggle = |id: &'static str, label: &'static str, mode: Mode| {
@@ -3497,10 +3477,12 @@ impl TableView {
                 this.add_empty_row(window, cx)
             }));
 
+        let measured = f32::from(self.grid_viewport_width.get());
+        let viewport_px = if measured > 0.0 { measured } else { 800.0 };
         let resolved_cols = self.page.as_ref().map(|page| {
             self.resolve_page_columns(
                 page,
-                self.effective_grid_viewport_px(window),
+                viewport_px,
                 self.grid_metrics(cx),
             )
         });
@@ -3516,15 +3498,11 @@ impl TableView {
             "Columns".to_string()
         };
         let weak_cols = cx.entity().downgrade();
-        let cols_btn = outline_button("table-columns-btn", cols_label, Some(IconName::Columns3))
+        let cols_btn = icon_button("table-columns-btn", IconName::Columns3, "Columns")
             .flex_none()
             .disabled(total_cols == 0)
-            .tooltip("Show, hide, pin, or jump to columns")
-            .when(cols_customized, |b| {
-                b.border_color(rgb(p.accent))
-                    .bg(with_alpha(p.accent, 0.12))
-                    .text_color(rgb(p.accent))
-            });
+            .selected(cols_customized)
+            .tooltip(format!("{cols_label}: show, hide, pin, or jump to columns"));
         let columns_popover = Popover::new("table-columns-popover")
             .anchor(Anchor::TopLeft)
             .open(self.columns_popover_open)
@@ -3570,147 +3548,161 @@ impl TableView {
             .and_then(|c| self.page.as_ref()?.result.columns.get(c))
             .map(|c| c.name.clone());
         let can_import = self.can_import();
-        let import_tip = self.import_tooltip();
         let can_export = self.can_export();
         let can_rewind = self.can_rewind();
-        let rewind_tip = self.rewind_tooltip();
         let rewind_label = if self.rewind_count > 0 {
             format!("Rewind ({})", self.rewind_count)
         } else {
             "Rewind".to_string()
         };
 
-        let toolbar_px = self.effective_toolbar_px(window);
-        let left_reserved = if self.inspector_only { 180.0 } else { 320.0 };
-        let available_right = (toolbar_px - left_reserved - 28.0).max(0.0);
-        let right_spec = [
-            (72.0, false),  // 0: Export
-            (74.0, false),  // 1: Copy
-            (74.0, false),  // 2: Import
-            (92.0, false),  // 3: Rewind
-            (28.0, true),   // 4: Refresh (pinned)
-            (28.0, true),   // 5: Find (pinned)
-            (28.0, true),   // 6: Inspector (pinned)
-            (118.0, true),  // 7: access_pill (pinned)
-        ];
-        let (inline_indices, overflow_indices) =
-            partition_toolbar_actions(available_right, &right_spec, 6.0, 28.0);
-        let is_inline = |idx: usize| inline_indices.contains(&idx);
+        let data_mode = self.mode == Mode::Data;
+        let staged = !self.staged.is_empty() || self.committing;
 
-        let weak_copy = cx.entity().downgrade();
-        let copy_rows_inline = copy_rows.clone();
-        let in_col_inline = in_col.clone();
-        let copy_menu = ghost_button("table-copy-menu", "Copy", Some(IconName::Copy))
-            .dropdown_caret(true)
-            .flex_none()
-            .disabled(!has_copy_target)
-            .tooltip("Copy selected row(s)")
-            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
-                full_copy_menu_entries(in_col_inline.as_deref())
-                    .into_iter()
-                    .fold(menu, |menu, (label, fmt)| {
-                        let w = weak_copy.clone();
-                        let rows = copy_rows_inline.clone();
-                        menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                            w.update(cx, |this, cx| {
-                                if let Some(draft_id) = copy_draft {
-                                    this.copy_draft_row(draft_id, fmt, focused_col, cx);
-                                } else if !rows.is_empty() {
-                                    this.copy_loaded_rows(&rows, fmt, focused_col, cx);
-                                }
-                            })
-                            .ok();
-                        }))
-                    })
-            });
-
+        // Only the switch and the access pill fold into `⋯` (pill first); every other control
+        // is either fixed in the header or already lives in the menu.
+        let pinned_px = 28.0 * 3.0 + if staged { 90.0 } else { 0.0 } + if data_mode { 74.0 } else { 0.0 };
+        let available = (viewport_px - 260.0 - pinned_px - 6.0 * 5.0).max(0.0);
+        let (_, folded) =
+            partition_toolbar_actions(available, &[(140.0, false), (118.0, false)], 6.0, 0.0);
+        let switch_folded = folded.contains(&0);
+        let pill_folded = folded.contains(&1);
+        let show_switch = !self.inspector_only && !switch_folded;
+        let show_more = data_mode || switch_folded || pill_folded;
+        let (switch_in_menu, mode_now) = (switch_folded && !self.inspector_only, self.mode);
+        let access = self.access;
+        let find_open = self.find.is_some();
+        let has_page = self.page.is_some();
+        let inspector_open = self.inspector_open;
+        let committing = self.committing;
         let weak_more = cx.entity().downgrade();
-        let copy_rows_more = copy_rows;
-        let in_col_more = in_col;
-        let overflow_copy = overflow_indices.contains(&1);
-        let overflow_import = overflow_indices.contains(&2);
-        let overflow_export = overflow_indices.contains(&0);
-        let overflow_rewind = overflow_indices.contains(&3);
-        let rewind_label_more = rewind_label.clone();
-        let has_overflow_actions =
-            overflow_copy || overflow_import || overflow_export || overflow_rewind;
-
         let more_menu = icon_button("table-more-actions", IconName::Ellipsis, "More actions")
             .flex_none()
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, window, cx| {
-                if overflow_copy {
-                    if has_copy_target {
-                        let w_sub = weak_more.clone();
-                        let rows_sub = copy_rows_more.clone();
-                        let col_sub = in_col_more.clone();
-                        menu = menu.submenu("Copy Selected", window, cx, move |sub, _, _| {
-                            full_copy_menu_entries(col_sub.as_deref())
-                                .into_iter()
-                                .fold(sub, |sub, (label, fmt)| {
-                                    let w = w_sub.clone();
-                                    let rows = rows_sub.clone();
-                                    sub.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                                        w.update(cx, |this, cx| {
-                                            if let Some(draft_id) = copy_draft {
-                                                this.copy_draft_row(draft_id, fmt, focused_col, cx);
-                                            } else if !rows.is_empty() {
-                                                this.copy_loaded_rows(&rows, fmt, focused_col, cx);
-                                            }
-                                        })
-                                        .ok();
-                                    }))
-                                })
-                        });
-                    } else {
+                if switch_in_menu {
+                    for (label, mode) in [("Data", Mode::Data), ("Structure", Mode::Structure)] {
+                        let w = weak_more.clone();
                         menu = menu.item(
-                            PopupMenuItem::new("Copy Selected")
-                                .icon(IconName::Copy)
-                                .disabled(true),
+                            PopupMenuItem::new(label)
+                                .checked(mode_now == mode)
+                                .on_click(move |_, _, cx| {
+                                    w.update(cx, |this, cx| this.set_mode(mode, cx)).ok();
+                                }),
                         );
                     }
-                }
-                if overflow_import {
-                    let w = weak_more.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new("Import…")
-                            .icon(IconName::Upload)
-                            .disabled(!can_import)
-                            .on_click(move |_, _, cx| {
-                                w.update(cx, |this, cx| {
-                                    cx.emit(OpenImportData(this.object.clone()));
-                                })
-                                .ok();
-                            }),
-                    );
-                }
-                if overflow_export {
-                    let w = weak_more.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new("Export…")
-                            .icon(IconName::Download)
-                            .disabled(!can_export)
-                            .on_click(move |_, window, cx| {
-                                w.update(cx, |this, cx| this.open_export(window, cx)).ok();
-                            }),
-                    );
-                }
-                if overflow_rewind {
-                    let w = weak_more.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(rewind_label_more.clone())
-                            .icon(IconName::Clock)
-                            .disabled(!can_rewind)
-                            .on_click(move |_, _, cx| {
-                                w.update(cx, |this, cx| {
-                                    cx.emit(OpenDataRewind(this.object.clone()));
-                                })
-                                .ok();
-                            }),
-                    );
-                }
-                if has_overflow_actions {
                     menu = menu.separator();
                 }
+                if pill_folded {
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("Access: {}", access_mode_label(access)))
+                            .icon(IconName::Shield)
+                            .disabled(true),
+                    );
+                    menu = menu.separator();
+                }
+                if !data_mode {
+                    return menu;
+                }
+                let w = weak_more.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("Refresh")
+                        .icon(IconName::RefreshCw)
+                        .disabled(committing)
+                        .on_click(move |_, _, cx| {
+                            w.update(cx, |this, cx| this.load_page(cx)).ok();
+                        }),
+                );
+                let w = weak_more.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("Find")
+                        .icon(IconName::Search)
+                        .checked(find_open)
+                        .disabled(!has_page)
+                        .on_click(move |_, window, cx| {
+                            w.update(cx, |this, cx| {
+                                if this.find.is_some() {
+                                    this.close_find(window, cx)
+                                } else {
+                                    this.open_find(window, cx)
+                                }
+                            })
+                            .ok();
+                        }),
+                );
+                let w = weak_more.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("Inspector")
+                        .icon(IconName::PanelRight)
+                        .checked(inspector_open)
+                        .on_click(move |_, window, cx| {
+                            w.update(cx, |this, cx| this.toggle_inspector_from_ui(window, cx))
+                                .ok();
+                        }),
+                );
+                menu = menu.separator();
+                if has_copy_target {
+                    let w_sub = weak_more.clone();
+                    let rows_sub = copy_rows.clone();
+                    let col_sub = in_col.clone();
+                    menu = menu.submenu("Copy Selected", window, cx, move |sub, _, _| {
+                        full_copy_menu_entries(col_sub.as_deref())
+                            .into_iter()
+                            .fold(sub, |sub, (label, fmt)| {
+                                let w = w_sub.clone();
+                                let rows = rows_sub.clone();
+                                sub.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                                    w.update(cx, |this, cx| {
+                                        if let Some(draft_id) = copy_draft {
+                                            this.copy_draft_row(draft_id, fmt, focused_col, cx);
+                                        } else if !rows.is_empty() {
+                                            this.copy_loaded_rows(&rows, fmt, focused_col, cx);
+                                        }
+                                    })
+                                    .ok();
+                                }))
+                            })
+                    });
+                } else {
+                    menu = menu.item(
+                        PopupMenuItem::new("Copy Selected")
+                            .icon(IconName::Copy)
+                            .disabled(true),
+                    );
+                }
+                let w = weak_more.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("Import…")
+                        .icon(IconName::Upload)
+                        .disabled(!can_import)
+                        .on_click(move |_, _, cx| {
+                            w.update(cx, |this, cx| {
+                                cx.emit(OpenImportData(this.object.clone()));
+                            })
+                            .ok();
+                        }),
+                );
+                let w = weak_more.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("Export…")
+                        .icon(IconName::Download)
+                        .disabled(!can_export)
+                        .on_click(move |_, window, cx| {
+                            w.update(cx, |this, cx| this.open_export(window, cx)).ok();
+                        }),
+                );
+                let w = weak_more.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(rewind_label.clone())
+                        .icon(IconName::Clock)
+                        .disabled(!can_rewind)
+                        .on_click(move |_, _, cx| {
+                            w.update(cx, |this, cx| {
+                                cx.emit(OpenDataRewind(this.object.clone()));
+                            })
+                            .ok();
+                        }),
+                );
+                menu = menu.separator();
                 let w_density = weak_more.clone();
                 menu.item(
                     PopupMenuItem::new("Compact Rows")
@@ -3723,28 +3715,39 @@ impl TableView {
                 )
             });
 
-        let inspector_toggle = icon_button(
-            "table-toggle-inspector",
-            IconName::PanelRight,
-            "Toggle Inspector (Space)",
-        )
-        .flex_none()
-        .selected(self.inspector_open)
-        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-            this.toggle_inspector_from_ui(window, cx);
-        }));
+        let filter_applied = self.filter_applied();
+        let filter_toggle = icon_button("table-filter-toggle", IconName::Funnel, "Filter rows")
+            .flex_none()
+            .selected(self.filter_open || filter_applied)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.filter_open = !this.filter_open;
+                cx.notify();
+            }));
+        let commit_btn = staged.then(|| {
+            let deletes = self.staged.delete_count();
+            if deletes > 0 {
+                danger_button(
+                    "staged-commit",
+                    format!(
+                        "Commit ({deletes} {})",
+                        if deletes == 1 { "delete" } else { "deletes" }
+                    ),
+                    None,
+                )
+            } else {
+                primary_button("staged-commit", "Commit", None)
+            }
+            .flex_none()
+            .disabled(self.committing)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.commit(cx)))
+        });
 
-        let toolbar_probe = Self::width_probe(self.toolbar_width.clone(), cx.entity().downgrade());
-
-        let has_inline_foldable = (0..=3).any(is_inline);
-
-        view_toolbar_frame(&p)
-            .relative()
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .child(toolbar_probe)
-            .when(!self.inspector_only, |d| {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .when(show_switch, |d| {
                 d.child(segmented_switch(
                     &p,
                     [
@@ -3753,120 +3756,15 @@ impl TableView {
                     ],
                 ))
             })
-            .when(self.inspector_only, |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .truncate()
-                        .type_role(TypeRole::SectionTitle)
-                        .text_color(rgb(p.text))
-                        .child(self.object.clone()),
-                )
+            .when(data_mode, |d| {
+                d.child(filter_toggle)
+                    .child(add_row_btn)
+                    .child(columns_popover)
+                    .children(commit_btn)
             })
-            .when(self.mode == Mode::Data, |d| {
-                d.child(add_row_btn).child(columns_popover)
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .justify_end()
-                    .when(self.mode == Mode::Data, |d| {
-                        if let Some(reason) = self.edit_blocked() {
-                            d.child(
-                                div()
-                                    .id("table-edit-blocked")
-                                    .min_w_0()
-                                    .max_w_full()
-                                    .truncate()
-                                    .type_role(TypeRole::Secondary)
-                                    .text_color(rgb(p.warning))
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(format!("Editing disabled: {reason}"))
-                                            .build(window, cx)
-                                    })
-                                    .child(format!("Editing disabled: {reason}")),
-                            )
-                        } else if let Some(mode) = self.row_identity_mode()
-                            && let Some(notice) = row_identity_notice(&mode)
-                        {
-                            let tip = row_identity_tooltip(&mode).unwrap_or_else(|| notice.clone());
-                            d.child(
-                                div()
-                                    .id("table-keyless-identity-notice")
-                                    .min_w_0()
-                                    .max_w_full()
-                                    .truncate()
-                                    .type_role(TypeRole::Secondary)
-                                    .text_color(rgb(p.muted))
-                                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                                    .child(notice),
-                            )
-                        } else {
-                            d
-                        }
-                    }),
-            )
-            .when(self.mode == Mode::Data, |d| {
-                d.when(is_inline(0), |d| {
-                    d.child(
-                        ghost_button("table-export", "Export", Some(IconName::Download))
-                            .flex_none()
-                            .disabled(!can_export)
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.open_export(window, cx)
-                            })),
-                    )
-                })
-                .when(is_inline(1), |d| d.child(copy_menu))
-                .when(is_inline(2), |d| {
-                    d.child(
-                        ghost_button("table-import", "Import", Some(IconName::Upload))
-                            .flex_none()
-                            .disabled(!can_import)
-                            .tooltip(import_tip)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                cx.emit(OpenImportData(this.object.clone()));
-                            })),
-                    )
-                })
-                .when(is_inline(3), |d| {
-                    d.child(
-                        ghost_button("table-rewind", rewind_label, Some(IconName::Clock))
-                            .flex_none()
-                            .disabled(!can_rewind)
-                            .tooltip(rewind_tip)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                cx.emit(OpenDataRewind(this.object.clone()));
-                            })),
-                    )
-                })
-                .when(has_inline_foldable, |d| d.child(v_sep(&p)))
-                .child(
-                    icon_button("table-refresh", IconName::RefreshCw, "Refresh")
-                        .flex_none()
-                        .disabled(self.committing)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.load_page(cx))),
-                )
-                .child(
-                    icon_button("table-find", IconName::Search, FIND_TOOLTIP)
-                        .flex_none()
-                        .selected(self.find.is_some())
-                        .disabled(self.page.is_none())
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            if this.find.is_some() {
-                                this.close_find(window, cx)
-                            } else {
-                                this.open_find(window, cx)
-                            }
-                        })),
-                )
-                .child(inspector_toggle)
-                .child(more_menu)
-                .child(v_sep(&p))
-            })
-            .child(access_pill(self.access, cx))
+            .when(!pill_folded, |d| d.child(access_pill(access, cx)))
+            .when(show_more, |d| d.child(more_menu))
+            .into_any_element()
     }
 
     fn build_header_menu(
@@ -3983,6 +3881,7 @@ impl TableView {
                 .on_click(move |_, window, cx| {
                     w_filter
                         .update(cx, |this, cx| {
+                            this.filter_open = true;
                             this.filter_bar.update(cx, |fb, cx| {
                                 fb.open_filter_for_column(n_filter.clone(), window, cx);
                             });
@@ -5469,12 +5368,57 @@ impl TableView {
         )
     }
 
+    /// The pane header's dim line: `{schema} · {N} rows`, with whichever part is known.
+    pub fn header_subtitle(&self) -> Option<String> {
+        let schema = split_object_ref(self.engine, &self.object).0;
+        let rows = self
+            .page
+            .as_ref()
+            .and_then(|p| p.result.total_count)
+            .map(|n| format!("{} rows", thousands(n)));
+        match (schema, rows) {
+            (Some(schema), Some(rows)) => Some(format!("{schema} · {rows}")),
+            (Some(schema), None) => Some(schema.to_string()),
+            (None, rows) => rows,
+        }
+    }
+
+    /// Why editing is off, or the keyless-row notice; shown in the footer (it was in the toolbar).
+    fn edit_notice(&self, p: &Palette) -> Option<AnyElement> {
+        if let Some(reason) = self.edit_blocked() {
+            return Some(
+                div()
+                    .id("table-edit-blocked")
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(p.warning))
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(format!("Editing disabled: {reason}")).build(window, cx)
+                    })
+                    .child(format!("Editing disabled: {reason}"))
+                    .into_any_element(),
+            );
+        }
+        let mode = self.row_identity_mode()?;
+        let notice = row_identity_notice(&mode)?;
+        let tip = row_identity_tooltip(&mode).unwrap_or_else(|| notice.clone());
+        Some(
+            div()
+                .id("table-keyless-identity-notice")
+                .min_w_0()
+                .truncate()
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .child(notice)
+                .into_any_element(),
+        )
+    }
+
     /// `rows X–Y of N · C cols · ms`, page-size dropdown (`100 / 500 / 1,000`), direct page jump,
     /// Quick Stats pill (when 2+ rows selected), the outcome of the last commit, and `N staged edits`
     /// with Preview SQL / Discard / Commit.
     fn render_bottom_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
-        let footer_w = self.effective_toolbar_px(window);
+        let footer_w = self.effective_grid_viewport_px(window);
         let stats = self.selection_stats(cx);
         let n = self.staged.len();
         let shown = self.page.as_ref().map_or(0, |p| p.result.rows.len());
@@ -5542,11 +5486,8 @@ impl TableView {
                         .map(|line| div().whitespace_nowrap().child(line)),
                 )
         });
-        // In a narrow split the staged-edit controls wrap to a second row, kept on the right,
-        // instead of pushing Commit out of the pane.
-        let bar = status_footer_frame(&p)
-            .flex_wrap()
-            .py_0p5()
+        let bar = pane_footer_frame(&p)
+            .overflow_hidden()
             .child(
                 div()
                     .flex_none()
@@ -5620,6 +5561,7 @@ impl TableView {
                     },
                 ))
             })
+            .children(self.edit_notice(&p))
             .child(div().flex().flex_1().min_w_0().justify_end().when_some(
                 self.commit_status.clone(),
                 |d, status| {
@@ -5638,19 +5580,6 @@ impl TableView {
                 },
             ))
             .when(n > 0 || self.committing, |d| {
-                let deletes = self.staged.delete_count();
-                let commit_btn = if deletes > 0 {
-                    danger_button(
-                        "staged-commit",
-                        format!(
-                            "Commit ({deletes} {})",
-                            if deletes == 1 { "delete" } else { "deletes" }
-                        ),
-                        None,
-                    )
-                } else {
-                    primary_button("staged-commit", "Commit", None)
-                };
                 d.child(if self.committing {
                     div().flex_none().child("Committing…")
                 } else {
@@ -5674,12 +5603,6 @@ impl TableView {
                         .flex_none()
                         .disabled(self.committing)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.discard(cx))),
-                )
-                .child(
-                    commit_btn
-                        .flex_none()
-                        .disabled(self.committing)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.commit(cx))),
                 )
             });
         div()
@@ -5731,7 +5654,7 @@ impl TableView {
             .on_action(cx.listener(|this, _: &CommitStaged, window, cx| {
                 this.handle_commit_staged(window, cx)
             }))
-            .child(filter_bar)
+            .when(self.filter_open || self.filter_applied(), |d| d.child(filter_bar))
             .children(self.render_find_bar(cx))
             .child(
                 div()
@@ -5893,7 +5816,6 @@ impl Render for TableView {
             .on_action(
                 cx.listener(|this, _: &CloseOverlay, window, cx| this.handle_escape(window, cx)),
             )
-            .child(self.render_toolbar(window, cx))
             .child(div().flex_1().min_h_0().min_w_0().child(body))
     }
 }

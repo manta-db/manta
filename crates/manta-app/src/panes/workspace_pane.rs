@@ -1021,12 +1021,20 @@ fn pane_header(
 ) -> impl IntoElement {
     let p = palette(cx);
     let id = tab.id;
-    let place = matches!(tab.kind, TabKind::Agent { .. } | TabKind::Cli { .. }).then(|| {
+    // A table's header carries its toolbar controls; its view entity builds them so the
+    // handlers target it. `Shell` re-renders when the view notifies (see `ensure_table_views`).
+    let table = matches!(tab.kind, TabKind::Table { .. } | TabKind::Schema { .. })
+        .then(|| shell.tables.get(&(key.clone(), tab.id)).map(|(view, _)| view.clone()))
+        .flatten();
+    let place = if matches!(tab.kind, TabKind::Agent { .. } | TabKind::Cli { .. }) {
         let conn = shell
             .connection(&key.connection_id)
             .map_or(key.connection_id.as_str(), |c| c.name.as_str());
-        format!("{conn}/{}", key.database)
-    });
+        Some(format!("{conn}/{}", key.database))
+    } else {
+        table.as_ref().and_then(|view| view.read(cx).header_subtitle())
+    };
+    let controls = table.map(|view| view.update(cx, |t, cx| t.header_controls(cx)));
     let payload = DraggedTab {
         key: key.clone(),
         tab: id,
@@ -1069,7 +1077,7 @@ fn pane_header(
             )
         })
         .child(div().flex_1())
-        // The view's header controls go here (Task 5).
+        .children(controls)
         .child(
             icon_button(
                 SharedString::from(format!("close-pane-{}", id.0)),

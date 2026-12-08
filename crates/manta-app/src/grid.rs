@@ -125,7 +125,7 @@ pub fn total_pages(total_rows: Option<u64>, page_size: usize) -> Option<u64> {
     total_rows.map(|rows| rows.div_ceil(page_size as u64).max(1))
 }
 
-fn thousands(n: u64) -> String {
+pub fn thousands(n: u64) -> String {
     insert_thousands(&n.to_string())
 }
 
