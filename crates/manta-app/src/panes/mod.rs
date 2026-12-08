@@ -69,8 +69,9 @@ use manta_app::ui::shortcuts::{
     ToggleCompactDensity, ToggleExplorer, ToggleRightDock, ZoomIn, ZoomOut, ZoomReset,
 };
 use manta_app::ui::theme_runtime::{
-    ActiveTheme, current_ui_prefs, palette, save_ui_prefs, set_theme_pref, set_ui_scale,
-    ui_scale, ui_scale_factor,
+    ActiveTheme, clear_preview_theme, current_ui_prefs, palette, save_ui_prefs,
+    set_mono_font_size, set_theme_pref, set_theme_selection, set_ui_scale, themes_dir, ui_scale,
+    ui_scale_factor,
 };
 use manta_app::ui::tokens::{
     EXPLORER_DEFAULT_WIDTH, EXPLORER_MAX_WIDTH, EXPLORER_MIN_WIDTH, GridDensity,
@@ -3477,11 +3478,21 @@ impl Shell {
             AppAction::ThemeLight => set_theme_pref(ThemePref::Light, window, cx),
             AppAction::ThemeDark => set_theme_pref(ThemePref::Dark, window, cx),
             AppAction::ThemeSystem => set_theme_pref(ThemePref::System, window, cx),
-            AppAction::SwitchTheme | AppAction::ImportTheme => self.open_settings_route(
+            AppAction::SwitchTheme => self.open_settings_route(
                 SettingsRoute::section(SettingsSection::Appearance),
                 window,
                 cx,
             ),
+            AppAction::ImportTheme => {
+                self.open_settings_route(
+                    SettingsRoute::section(SettingsSection::Appearance),
+                    window,
+                    cx,
+                );
+                if let Some((page, _)) = &self.settings_page {
+                    page.update(cx, |p, cx| p.trigger_import_theme(window, cx));
+                }
+            }
             AppAction::ZoomIn => self.apply_ui_scale(ui_scale(cx).step_up(), window, cx),
             AppAction::ZoomOut => self.apply_ui_scale(ui_scale(cx).step_down(), window, cx),
             AppAction::ZoomReset => self.apply_ui_scale(UiScale::S100, window, cx),
@@ -6958,6 +6969,7 @@ impl Shell {
         let prefs = current_ui_prefs(cx);
         let paths = SettingsPaths {
             ui_prefs: default_ui_prefs_path(),
+            themes_dir: themes_dir(cx),
             table_prefs: default_table_prefs_path(),
             history_db: self.services.data_dir.join("history.db"),
             data_dir: self.services.data_dir.clone(),
@@ -6993,6 +7005,7 @@ impl Shell {
 
     fn close_settings_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_page.take().is_some() {
+            clear_preview_theme(window, cx);
             let restore = self
                 .settings_restore_focus
                 .take()
@@ -7280,6 +7293,23 @@ impl Shell {
             SettingsEvent::SetTheme(pref) => {
                 self.ui_prefs.theme = *pref;
                 set_theme_pref(*pref, window, cx);
+            }
+            SettingsEvent::SetThemeSelection { id, kind } => {
+                set_theme_selection(id, *kind, window, cx);
+                self.ui_prefs = current_ui_prefs(cx);
+                cx.notify();
+            }
+            SettingsEvent::SetUiScale(scale) => {
+                self.apply_ui_scale(*scale, window, cx);
+            }
+            SettingsEvent::SetMonoFontSize(size) => {
+                set_mono_font_size(*size, window, cx);
+                self.ui_prefs = current_ui_prefs(cx);
+                cx.notify();
+            }
+            SettingsEvent::ThemeCatalogChanged => {
+                self.ui_prefs = current_ui_prefs(cx);
+                cx.notify();
             }
             SettingsEvent::SetGridDensity(density) => {
                 if self.ui_prefs.grid_density != *density {
