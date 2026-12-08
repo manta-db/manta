@@ -633,22 +633,21 @@ pub fn tab_row(
                 ),
             )
     });
-    let tabs = shown.map(|(key, worktree)| {
-        let items = worktree
+    // Direct children of the row: each pill is `min_w_0`, so many layouts shrink and truncate
+    // instead of pushing the toggles and window controls past the right edge.
+    let items = shown.map_or_else(Vec::new, |(key, worktree)| {
+        worktree
             .layouts()
             .tabs()
             .iter()
             .map(|layout| layout_tab_item(shell, key, worktree, layout, cx))
-            .collect::<Vec<_>>();
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .children(items)
-            .child(plus_slot(shell, cx))
+            .collect()
     });
+    let plus = shown.map(|_| plus_slot(shell, cx));
     let mut spacer = window_frame::drag_region("tab-row-drag", window, cx)
         .flex_1()
+        // The window stays draggable from the row however many layouts are open.
+        .min_w(ui_rem(32.))
         .h_full();
     if let Some((key, worktree)) = shown {
         let (slot_key, len) = (key.clone(), worktree.layouts().tabs().len());
@@ -690,7 +689,8 @@ pub fn tab_row(
         })
         .when(!chrome.show_controls, |d| d.pr_2())
         .children(leading)
-        .children(tabs)
+        .children(items)
+        .children(plus)
         .child(spacer)
         .child(right_dock::panel_toggles(shell, cx))
         .when(chrome.show_controls, |d| {

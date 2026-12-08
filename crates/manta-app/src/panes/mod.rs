@@ -56,7 +56,7 @@ use manta_app::sql_complete::CompletionSchema;
 use manta_app::query_library::QueryLibrary;
 use manta_app::state::{
     DropAnchor, DropTarget, LayoutId, PaneDrop, RightDockState, RightDockTab, SplitSide, TabId, TabKind,
-    WorkspaceState, notification_body, now_ms,
+    WorkspaceState, notification_body, now_ms, waiting_count,
 };
 use manta_app::table_ops::{TableOpKind, TableOpState};
 use manta_app::table_prefs::default_table_prefs_path;
@@ -7915,6 +7915,9 @@ impl Shell {
             SettingsEvent::ToggleMcpEnabled(on) => self.set_mcp_enabled(*on, cx),
             SettingsEvent::ToggleMcpConnection(id) => self.toggle_mcp_connection(id.clone(), cx),
             SettingsEvent::RegenerateMcpToken => self.regenerate_mcp_token_now(cx),
+            SettingsEvent::OpenApprovals => {
+                self.open_right_dock_tab(RightDockTab::Approvals, cx)
+            }
             SettingsEvent::Closed => self.close_settings_page(window, cx),
         }
     }
@@ -8207,6 +8210,12 @@ impl Render for Shell {
             .and_then(|c| prod_safety_strip(c.env_tag));
         let chrome = window_frame::chrome(window);
         let corners = chrome.corners;
+        // The settings page covers the tab row's Approvals badge, so it shows its own chip. No
+        // notify: the page renders as an uncached child of this frame, after this update.
+        if let Some((page, _)) = &self.settings_page {
+            let waiting = waiting_count(self.state.ordered_cards());
+            page.update(cx, |page, _| page.pending_approvals = waiting);
+        }
         let show_usage_bar = self.ui_prefs.ai_usage.show_bottom_bar && self.settings_page.is_none();
         // Surfaces that touch a window corner follow the frame's rounding (GPUI clips to
         // rectangles, so each one rounds its own corner).

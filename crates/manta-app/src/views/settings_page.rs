@@ -163,6 +163,8 @@ pub enum SettingsEvent {
     SetUiScale(UiScale),
     SetMonoFontSize(f32),
     ThemeCatalogChanged,
+    /// The top bar's "{n} needs approval" chip: open the Approvals panel (the page closes next).
+    OpenApprovals,
     SetGridDensity(GridDensity),
     SetDefaultPageSize(PageSize),
     SetQueryRowLimit(QueryRowLimit),
@@ -232,6 +234,9 @@ pub struct SettingsPage {
     confirm_reset_layouts: bool,
     layouts_reset_done: bool,
     focus: FocusHandle,
+    /// Approvals waiting across every worktree, set by `Shell::render` each frame (the page is an
+    /// uncached child of the shell, so it renders right after).
+    pub(crate) pending_approvals: usize,
 }
 
 impl SettingsPage {
@@ -284,6 +289,7 @@ impl SettingsPage {
             theme_editor_draft: None,
             theme_editor_error: None,
             theme_editor_notice: None,
+            pending_approvals: 0,
             default_page_size: prefs.default_page_size,
             query_row_limit: prefs.query_row_limit,
             history_paused: prefs.history_paused,
@@ -1355,6 +1361,28 @@ impl SettingsPage {
         };
 
         let chrome = window_frame::chrome(window);
+        let pending = self.pending_approvals;
+        // Same look as the tab row's Approvals badge, which the page covers while it is open.
+        let approvals_chip = (pending > 0).then(|| {
+            div()
+                .id("settings-approvals-chip")
+                .flex_none()
+                .px_1p5()
+                .rounded_full()
+                .bg(rgb(p.accent_fill))
+                .text_color(rgb(p.on_accent))
+                .type_role(TypeRole::Micro)
+                .cursor_pointer()
+                .tooltip(|w, cx| Tooltip::new("Open Approvals").build(w, cx))
+                // A press here is a click, never the start of a window move.
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    // Emitted before `Closed` so the shell still holds the subscription.
+                    cx.emit(SettingsEvent::OpenApprovals);
+                    this.close_settings(window, cx);
+                }))
+                .child(format!("{pending} needs approval"))
+        });
         window_frame::drag_region("settings-drag", window, cx)
             .h(ui_rem(TOPBAR_HEIGHT))
             .flex_none()
@@ -1366,6 +1394,7 @@ impl SettingsPage {
             .items_center()
             .gap_2()
             .child(crumb.flex_1())
+            .children(approvals_chip)
             .child(
                 div()
                     .id("settings-close-btn")
