@@ -924,6 +924,32 @@ impl Shell {
             .is_some_and(|k| self.is_read_only(k))
     }
 
+    /// Every agent across connections, for the sidebar's Agents section.
+    pub(crate) fn agent_rows(&self) -> Vec<manta_app::sidebar::AgentRow> {
+        self.agents
+            .iter()
+            .filter_map(|(session_id, agent)| {
+                let pending = self.state.worktree(&agent.worktree).map_or(0, |wt| {
+                    wt.cards()
+                        .filter(|r| {
+                            &r.request.agent_session_id == session_id
+                                && r.state == ApprovalState::Pending
+                        })
+                        .count()
+                });
+                Some(manta_app::sidebar::AgentRow {
+                    session_id: session_id.clone(),
+                    worktree: agent.worktree.clone(),
+                    title: self.agent_name(session_id)?,
+                    connection_name: self.connection(&agent.worktree.connection_id)?.name.clone(),
+                    exited: agent.exit.is_some(),
+                    pending,
+                    started_at_ms: agent.started_at_ms,
+                })
+            })
+            .collect()
+    }
+
     fn connection(&self, id: &str) -> Option<&ConnectionConfig> {
         match &self.connections {
             Loadable::Ready(list) => list.iter().find(|c| c.id == id),
@@ -3179,7 +3205,7 @@ impl Shell {
 
     /// From the explorer's live-agent list or command palette: selects the agent's database,
     /// shows its tab and focuses its terminal.
-    fn focus_agent(&mut self, session_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_agent(&mut self, session_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(agent) = self.agents.get(session_id) else {
             return;
         };

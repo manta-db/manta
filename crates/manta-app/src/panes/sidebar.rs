@@ -1,30 +1,36 @@
 //! Left sidebar: a `42px` header (logo, search, toggle), the Connections list where each
-//! connection expands to its databases, and a footer with Settings, Help, the MCP button and
+//! connection expands to its databases, the Agents list (all connections, grouped by status,
+//! split from Connections by a draggable divider), and a footer with Settings, Help, the MCP button and
 //! `+ New Connection`. Connect progress, host-key prompts and errors render in the center.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
+use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_org::{GroupBy, SectionKind, build_sections};
 use manta_app::explorer::{LoadError, Loadable};
+use manta_app::sidebar::{AgentGroup, AgentRow, elapsed_label, group_agents};
+use manta_app::state::now_ms;
 use manta_app::ui::assets::APP_LOGO_ASSET;
+use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::{
-    CornerExt as _, TypeStyleExt, empty_state, pane_footer_frame, prod_safety_strip, ui_rem,
+    CornerExt as _, TypeStyleExt, empty_state, pane_footer_frame, ui_rem,
 };
 use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, composite, empty_view, error_state, ghost_button, icon_button, kbd,
     primary_button,
 };
 use manta_app::ui::shortcuts::SHORTCUTS_SHORTCUT_LABEL;
-use manta_app::ui::theme_runtime::palette;
+use manta_app::ui::theme_runtime::{palette, ui_scale_factor};
 use manta_app::ui::tokens::{Palette, SIDEBAR_HEADER_HEIGHT, TypeRole};
 use manta_core::connection::{AccessMode, ConnectionConfig, WorktreeKey};
 
 use super::Shell;
+use super::workspace_pane::agent_status_glyph;
 use super::explorer_pane::{
     DraggedConnection, DraggedGroup, approval_badge, connection_view_menu, database_error,
     group_edit_row, list_drop_tail, render_header_menu, render_section,
@@ -47,11 +53,7 @@ const GITHUB_URL: &str = "https://github.com/manta-db/manta";
 
 pub(super) fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     let p = palette(cx);
-    let selected_env = shell
-        .state
-        .selected_connection()
-        .and_then(|id| shell.connection(id))
-        .map(|c| c.env_tag);
+    let scale = ui_scale_factor(cx);
     div()
         .size_full()
         .flex()
@@ -60,10 +62,24 @@ pub(super) fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
         .bg(rgb(p.sidebar))
         .border_r_1()
         .border_color(rgb(p.border))
-        // shortcut: the Prod strip sits atop the sidebar until Task 3 moves it above the tab row.
-        .children(selected_env.and_then(prod_safety_strip))
         .child(header(&p, cx))
-        .child(connections(shell, &p, cx))
+        .child(
+            div().flex_1().min_h_0().child(
+                v_resizable("sidebar-split")
+                    .child(
+                        resizable_panel()
+                            .size(px(300. * scale))
+                            .size_range(px(120. * scale)..px(1200. * scale))
+                            .child(connections(shell, &p, cx)),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size(px(200. * scale))
+                            .size_range(px(90. * scale)..px(1200. * scale))
+                            .child(agents(shell, &p, cx)),
+                    ),
+            ),
+        )
         .child(footer(shell, &p, cx))
 }
 
@@ -404,6 +420,137 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
             )
         })
         .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+}
+
+/// The Agents section: a count header, then agents grouped Needs approval / Running / Exited.
+fn agents(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
+    let rows = shell.agent_rows();
+    let total = rows.len();
+    let active = shell
+        .state
+        .active_worktree_key()
+        .zip(shell.state.active_worktree().and_then(|wt| wt.active_tab()));
+    let now = now_ms();
+    let mut list = div().flex().flex_col().pb_2();
+    for (group, rows) in group_agents(rows) {
+        let colour = match group {
+            AgentGroup::NeedsApproval => p.danger,
+            AgentGroup::Running => p.warning,
+            AgentGroup::Exited => p.muted,
+        };
+        list = list.child(
+            div()
+                .pl(px(14.))
+                .pt_1()
+                .type_role(TypeRole::GroupLabel)
+                .text_color(rgb(colour))
+                .child(group.label()),
+        );
+        for row in rows {
+            let selected = shell.agents.get(&row.session_id).is_some_and(|a| {
+                active.is_some_and(|(key, tab)| key == &a.worktree && tab == a.tab)
+            });
+            list = list.child(agent_row(shell, p, row, group, selected, now, cx));
+        }
+    }
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .border_t_1()
+        .border_color(rgb(p.border))
+        .child(
+            div()
+                .flex_none()
+                .pl(px(14.))
+                .pr_2()
+                .pt_1p5()
+                .pb_1()
+                .type_role(TypeRole::GroupLabel)
+                .text_color(rgb(p.muted))
+                .child(format!("Agents {total}")),
+        )
+        .child(if total == 0 {
+            div()
+                .px_3()
+                .type_role(TypeRole::Secondary)
+                .text_color(rgb(p.muted))
+                .child("No agents running")
+                .into_any_element()
+        } else {
+            list.id("agent-list").flex_1().overflow_y_scroll().into_any_element()
+        })
+}
+
+fn agent_row(
+    shell: &Shell,
+    p: &Palette,
+    row: AgentRow,
+    group: AgentGroup,
+    selected: bool,
+    now: u64,
+    cx: &mut Context<Shell>,
+) -> Stateful<Div> {
+    let agent = shell.agents.get(&row.session_id);
+    let glyph = agent.and_then(|a| {
+        let tab = shell
+            .state
+            .worktree(&a.worktree)?
+            .tabs
+            .iter()
+            .find(|t| t.id == a.tab)?;
+        agent_status_glyph(shell, &a.worktree, tab, p)
+    });
+    let session_id = row.session_id.clone();
+    div()
+        .id(format!("agent-{}", row.session_id))
+        .h(px(30.))
+        .mx_1()
+        .px_2()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_1p5()
+        .corner_md()
+        .cursor_pointer()
+        .when(selected, |d| d.bg(rgb(p.selected)))
+        .when(!selected, |d| d.hover(|s| s.bg(rgb(p.hover))))
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            this.focus_agent(&session_id, window, cx)
+        }))
+        .children(agent.map(|a| {
+            Icon::new(agent_icon(&a.id))
+                .size(px(14.))
+                .text_color(rgb(p.muted))
+        }))
+        .child(
+            div()
+                .type_role(TypeRole::Secondary)
+                .text_color(rgb(p.text))
+                .flex_none()
+                .max_w(px(110.))
+                .truncate()
+                .child(row.title),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .type_role(TypeRole::Micro)
+                .text_color(rgb(p.muted))
+                .child(row.connection_name),
+        )
+        .child(if group == AgentGroup::NeedsApproval {
+            approval_badge(p, row.pending)
+        } else {
+            div()
+                .flex_none()
+                .type_role(TypeRole::Micro)
+                .text_color(rgb(p.muted))
+                .child(elapsed_label(now, row.started_at_ms))
+        })
+        .children(glyph)
 }
 
 /// The database rows under an expanded connection, or its connect state.

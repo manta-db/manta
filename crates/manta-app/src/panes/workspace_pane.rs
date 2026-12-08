@@ -19,7 +19,9 @@ use manta_app::state::{
     TabKind, TabState, WorktreeState, approval_strip_text, pane_drop_zone,
 };
 use manta_app::ui::brand::agent_icon;
-use manta_app::ui::chrome::{TypeStyleExt, card_frame, empty_state, pane_header_frame, ui_rem};
+use manta_app::ui::chrome::{
+    TypeStyleExt, card_frame, empty_state, pane_header_frame, prod_safety_strip, ui_rem,
+};
 use manta_app::ui::components::{
     card, empty_view, engine_badge, env_dot, focus_on_press, ghost_button, icon_button,
     outline_button, primary_button,
@@ -147,6 +149,8 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     else {
         return pane.child(div().flex_1().min_h_0().child(connection_hub::render(shell, cx)));
     };
+    // Stays visible for a Prod connection in every state below, above the tab row.
+    let pane = pane.children(prod_safety_strip(conn.env_tag));
     let (Some(key), Some(worktree)) = (
         shell
             .state
@@ -532,7 +536,7 @@ fn agent_running(shell: &Shell, key: &WorktreeKey, tab: &TabState) -> bool {
 
 /// An agent's status glyph: a 10px ring (`warning` while a request awaits approval, else
 /// `accent`) while it runs, a hollow 9px `muted` ring once it exited. `None` for other tabs.
-fn agent_status_glyph(shell: &Shell, key: &WorktreeKey, tab: &TabState, p: &Palette) -> Option<Div> {
+pub(super) fn agent_status_glyph(shell: &Shell, key: &WorktreeKey, tab: &TabState, p: &Palette) -> Option<Div> {
     let TabKind::Agent { agent_session_id } = &tab.kind else {
         return None;
     };
