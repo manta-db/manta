@@ -47,8 +47,6 @@ pub struct TitleBarProps<'a> {
     pub env_tag: Option<EnvTag>,
     /// Approvals waiting for a decision across all worktrees (shown as a count badge).
     pub pending: usize,
-    /// True when Built-in MCP Server is enabled and the local bridge is running.
-    pub mcp_active: bool,
     pub chrome: ChromeLayout,
 }
 
@@ -165,37 +163,6 @@ pub fn render(
         )
         .child(kbd("Ctrl+K", cx));
 
-    let mcp_button = div()
-        .relative()
-        .child(
-            icon_button(
-                "title-mcp",
-                IconName::Plug,
-                if props.mcp_active {
-                    "MCP Server (Active)"
-                } else {
-                    "MCP Server"
-                },
-            )
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                this.open_mcp_dialog(window, cx)
-            })),
-        )
-        .when(props.mcp_active, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .top(px(1.))
-                    .right(px(1.))
-                    .size(px(7.))
-                    .rounded_full()
-                    .bg(rgb(p.success))
-                    .border_1()
-                    .border_color(rgb(p.bg))
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default()),
-            )
-        });
-
     let right_dock_btn = icon_button("toggle-right-dock", dock_icon, dock_tip)
         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_right_dock(cx)));
 
@@ -304,7 +271,6 @@ pub fn render(
                 .items_center()
                 .justify_end()
                 .gap_2()
-                .child(mcp_button)
                 .child(right_dock_btn)
                 .child(approvals)
                 .when(props.chrome.show_controls, |d| {

@@ -245,7 +245,6 @@ fn legacy_ui_prefs_migrates_collapsed_and_clamps_shares() {
     assert_eq!(legacy.editor_share, EDITOR_SHARE_MAX);
     assert_eq!(legacy.default_page_size, PageSize::P500);
     assert_eq!(legacy.grid_density, GridDensity::Standard);
-    assert!(!legacy.explorer_pin_connections);
     assert!(legacy.right_panel_open);
 
     // Lower clamp and non-numeric fallback for editor_share.
@@ -279,7 +278,6 @@ fn legacy_ui_prefs_migrates_collapsed_and_clamps_shares() {
     // Round-trip all new v2 fields and toggles.
     let mut want = UiPrefs {
         explorer_collapsed: false,
-        explorer_pin_connections: true,
         right_panel_open: true,
         grid_density: GridDensity::Compact,
         default_page_size: PageSize::P100,
@@ -364,4 +362,19 @@ fn right_panel_prefs_default_open_on_database_and_ignore_legacy_key() {
     let p = d.path().join("rt.json");
     want.save(&p).unwrap();
     assert_eq!(UiPrefs::load(&p).right_panel_tab, RightDockTab::Usage);
+}
+
+#[test]
+fn legacy_pin_connections_key_is_ignored() {
+    let d = tempfile::tempdir().unwrap();
+    let prefs = UiPrefs::load(&write(
+        &d,
+        r#"{"explorer_pin_connections": true, "explorer_collapsed": true}"#,
+    ));
+    assert!(prefs.explorer_collapsed);
+    let p = d.path().join("saved.json");
+    prefs.save(&p).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    assert!(saved.get("explorer_pin_connections").is_none());
 }

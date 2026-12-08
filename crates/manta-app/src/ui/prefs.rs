@@ -314,8 +314,6 @@ pub struct UiPrefs {
     pub mono_font_size: f32,
     /// Whether the unified left Explorer sidebar is collapsed.
     pub explorer_collapsed: bool,
-    /// Whether the Connections section in the unified Explorer stays pinned open.
-    pub explorer_pin_connections: bool,
     /// Whether the right panel is open.
     pub right_panel_open: bool,
     /// Which right panel tab is showing.
@@ -382,7 +380,6 @@ impl Default for UiPrefs {
             ui_scale: UiScale::default(),
             mono_font_size: DEFAULT_MONO_FONT_SIZE,
             explorer_collapsed: false,
-            explorer_pin_connections: false,
             right_panel_open: true,
             right_panel_tab: RightDockTab::Database,
             grid_density: GridDensity::default(),
@@ -490,12 +487,6 @@ impl UiPrefs {
             && let Some(b) = value.get("connections_collapsed").and_then(|v| v.as_bool())
         {
             prefs.explorer_collapsed = b;
-        }
-        if let Some(b) = value
-            .get("explorer_pin_connections")
-            .and_then(|v| v.as_bool())
-        {
-            prefs.explorer_pin_connections = b;
         }
         if let Some(b) = value.get("right_panel_open").and_then(|v| v.as_bool()) {
             prefs.right_panel_open = b;

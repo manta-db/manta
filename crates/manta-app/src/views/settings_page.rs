@@ -165,7 +165,6 @@ pub enum SettingsEvent {
     SetGridDensity(GridDensity),
     SetDefaultPageSize(PageSize),
     SetQueryRowLimit(QueryRowLimit),
-    SetExplorerPinConnections(bool),
     SetHistoryPaused(bool),
     SetHistoryRetentionDays(HistoryRetentionDays),
     ResetAllColumnLayouts,
@@ -211,7 +210,6 @@ pub struct SettingsPage {
     theme_editor_notice: Option<String>,
     default_page_size: PageSize,
     query_row_limit: QueryRowLimit,
-    explorer_pin_connections: bool,
     history_paused: bool,
     history_retention_days: HistoryRetentionDays,
     ai_agents: AiAgentPrefs,
@@ -287,7 +285,6 @@ impl SettingsPage {
             theme_editor_notice: None,
             default_page_size: prefs.default_page_size,
             query_row_limit: prefs.query_row_limit,
-            explorer_pin_connections: prefs.explorer_pin_connections,
             history_paused: prefs.history_paused,
             history_retention_days: prefs.history_retention_days,
             ai_agents: prefs.ai_agents.clone(),
@@ -4272,22 +4269,13 @@ impl SettingsPage {
             }),
         );
 
-        let pin_switch = Switch::new("settings-pin-connections")
-            .small()
-            .checked(self.explorer_pin_connections)
-            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                this.explorer_pin_connections = *checked;
-                cx.emit(SettingsEvent::SetExplorerPinConnections(*checked));
-                cx.notify();
-            }));
-
         div()
             .flex()
             .flex_col()
             .gap_6()
             .child(Self::page_hero(
                 "Data Grid & Explorer",
-                "Control pagination, SQL query row caps, and sidebar connection layout.",
+                "Control pagination and SQL query row caps.",
                 None,
                 p,
             ))
@@ -4309,13 +4297,6 @@ impl SettingsPage {
                             "Query Result Row Limit",
                             Some("Maximum rows fetched per SQL query run (up to 500K).".into()),
                             query_limit_switch,
-                            true,
-                            p,
-                        ))
-                        .child(Self::card_row(
-                            "Pin Connections in Explorer",
-                            Some("Keep saved connections strip pinned above the object tree.".into()),
-                            pin_switch,
                             true,
                             p,
                         )),

@@ -2,6 +2,7 @@
 
 pub(crate) mod database_panel;
 mod explorer_pane;
+mod sidebar;
 pub(crate) mod workspace_pane;
 
 use std::cell::Cell;
@@ -213,12 +214,6 @@ pub struct Shell {
     pub(crate) conn_filter: Entity<InputState>,
     /// Inline Explorer filter across saved queries, tables, views, routines, and agents.
     pub(crate) tree_filter: Entity<InputState>,
-    /// Whether the Explorer Connection / Database Switcher popover is open.
-    pub(crate) switcher_open: bool,
-    /// Search input inside the Explorer Switcher popover.
-    pub(crate) switcher_filter: Entity<InputState>,
-    /// Keyboard highlight index inside the Explorer Switcher popover.
-    pub(crate) switcher_highlight: usize,
     /// Inline filename input for creating a new `.sql` file in a linked SQL folder.
     pub(crate) new_sql_input: Option<(WorktreeKey, Entity<InputState>, Subscription)>,
     /// Inline folder name input for creating a custom virtual table folder for an object.
@@ -227,8 +222,8 @@ pub struct Shell {
     pub(crate) confirm_delete_folder: Option<(WorktreeKey, String)>,
     /// Collapsed schema/section/folder keys in the active database Explorer tree.
     collapsed_tree_nodes: HashSet<String>,
-    /// Whether the Explorer header `⋯` actions popover is open.
-    pub(crate) explorer_menu_open: bool,
+    /// Connections whose database rows show in the sidebar.
+    pub(crate) sidebar_expanded: HashSet<String>,
     /// Whether the bottom-left Explorer Help popover is open.
     pub(crate) help_menu_open: bool,
     /// Brief "Copied" feedback shown on the Explorer footer version label after copying info.
@@ -428,11 +423,6 @@ impl Shell {
                 .placeholder("Filter tables, views, queries…")
                 .clean_on_escape()
         });
-        let switcher_filter = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Filter connections or databases…")
-                .clean_on_escape()
-        });
         let focus = cx.focus_handle();
         let queries_path = services.data_dir.join("queries.json");
         let mut queries = QueryLibrary::load(&queries_path, now_ms());
@@ -489,12 +479,6 @@ impl Shell {
                     cx.notify();
                 }
             }),
-            cx.subscribe(&switcher_filter, |shell, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    shell.switcher_highlight = 0;
-                    cx.notify();
-                }
-            }),
             // A closed tab or another worktree's hidden terminal leaves nothing focused. An
             // open modal keeps keyboard focus before ever falling back to the shell.
             cx.on_focus_lost(window, |shell, window, cx| {
@@ -516,7 +500,7 @@ impl Shell {
             (None, None)
         };
         let this = cx.entity();
-        let explorer_slot = cx.new(|cx| ShellSlot::new(&this, explorer_pane::render, cx));
+        let explorer_slot = cx.new(|cx| ShellSlot::new(&this, sidebar::render, cx));
         let database_slot = cx.new(|cx| ShellSlot::new(&this, database_panel::render, cx));
         let right_dock = RightDockState {
             open: ui_prefs.right_panel_open,
@@ -527,14 +511,11 @@ impl Shell {
             connections: Loadable::Loading,
             conn_filter,
             tree_filter,
-            switcher_open: false,
-            switcher_filter,
-            switcher_highlight: 0,
             new_sql_input: None,
             new_folder_input: None,
             confirm_delete_folder: None,
             collapsed_tree_nodes: HashSet::new(),
-            explorer_menu_open: false,
+            sidebar_expanded: HashSet::new(),
             help_menu_open: false,
             version_copied: false,
             version_copied_seq: 0,
@@ -1026,6 +1007,7 @@ impl Shell {
         }
         self.dismiss_explorer_popovers();
         self.data_file_view = None;
+        self.sidebar_expanded.insert(id.clone());
         self.state.select_connection(id.clone());
         match self.databases.get(&id) {
             Some(Loadable::Ready(dbs)) => {
@@ -1169,38 +1151,7 @@ impl Shell {
         cx.notify();
     }
 
-    pub(crate) fn set_explorer_switcher_open(
-        &mut self,
-        open: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if open {
-            self.explorer_menu_open = false;
-            self.help_menu_open = false;
-            self.switcher_highlight = 0;
-            self.switcher_filter
-                .update(cx, |input, cx| input.set_value("", window, cx));
-            self.switcher_filter.focus_handle(cx).focus(window, cx);
-        }
-        self.switcher_open = open;
-        cx.notify();
-    }
-
-    pub(crate) fn set_explorer_menu_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        if open {
-            self.switcher_open = false;
-            self.help_menu_open = false;
-        }
-        self.explorer_menu_open = open;
-        cx.notify();
-    }
-
     pub(crate) fn set_help_menu_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        if open {
-            self.switcher_open = false;
-            self.explorer_menu_open = false;
-        }
         self.help_menu_open = open;
         cx.notify();
     }
@@ -1234,16 +1185,20 @@ impl Shell {
     }
 
     fn dismiss_explorer_popovers(&mut self) {
-        self.switcher_open = false;
-        self.explorer_menu_open = false;
         self.help_menu_open = false;
     }
 
-    pub(crate) fn toggle_pin_connections(&mut self, cx: &mut Context<Self>) {
-        self.ui_prefs.explorer_pin_connections = !self.ui_prefs.explorer_pin_connections;
-        let pinned = self.ui_prefs.explorer_pin_connections;
-        save_ui_prefs(cx, move |prefs| prefs.explorer_pin_connections = pinned);
+    /// Shows or hides a connection's database rows in the sidebar.
+    pub(crate) fn toggle_sidebar_connection(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.sidebar_expanded.remove(id) {
+            self.sidebar_expanded.insert(id.to_string());
+        }
         cx.notify();
+    }
+
+    /// True when the Built-in MCP Server is enabled and the local bridge is running.
+    pub(crate) fn mcp_active(&self) -> bool {
+        self.ui_prefs.mcp.enabled && self.mcp_token.is_some() && self.services.bridge.is_ok()
     }
 
     pub(crate) fn load_objects(&mut self, key: WorktreeKey, cx: &mut Context<Self>) {
@@ -4306,10 +4261,6 @@ impl Shell {
             self.close_palette(window, cx);
         } else if self.plus_menu.open {
             self.set_plus_menu_open(false, window, cx);
-        } else if self.switcher_open {
-            self.set_explorer_switcher_open(false, window, cx);
-        } else if self.explorer_menu_open {
-            self.set_explorer_menu_open(false, cx);
         } else if self.help_menu_open {
             self.set_help_menu_open(false, cx);
         } else {
@@ -5416,65 +5367,6 @@ impl Shell {
             });
         })
         .detach();
-    }
-
-    pub(crate) fn switcher_targets(&self, cx: &App) -> Vec<Result<WorktreeKey, String>> {
-        let query = self.switcher_filter.read(cx).value().to_string();
-        let query_lower = query.trim().to_lowercase();
-        let mut targets = Vec::new();
-        if let Some(conn_id) = self.state.selected_connection()
-            && let Some(Loadable::Ready(list)) = self.databases.get(conn_id)
-        {
-            for db in list {
-                if query_lower.is_empty() || db.to_lowercase().contains(&query_lower) {
-                    targets.push(Ok(WorktreeKey::new(conn_id.to_string(), db.clone())));
-                }
-            }
-        }
-        let filter = manta_app::connection_org::ConnectionFilter {
-            query,
-            favorites_only: false,
-            tag: None,
-        };
-        if let Loadable::Ready(list) = &self.connections {
-            let view = self.section_view(false);
-            for sec in manta_app::connection_org::build_sections(list, &view, &filter) {
-                for conn in sec.items {
-                    targets.push(Err(conn.id.clone()));
-                }
-            }
-        }
-        targets
-    }
-
-    pub(crate) fn step_switcher_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let len = self.switcher_targets(cx).len();
-        if len > 0 {
-            self.switcher_highlight =
-                (self.switcher_highlight as isize + delta).rem_euclid(len as isize) as usize;
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn confirm_switcher_highlight(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let targets = self.switcher_targets(cx);
-        let Some(target) = targets
-            .get(self.switcher_highlight)
-            .or_else(|| targets.first())
-            .cloned()
-        else {
-            return;
-        };
-        self.set_explorer_switcher_open(false, window, cx);
-        self.focus.focus(window, cx);
-        match target {
-            Ok(key) => self.select_worktree(key, cx),
-            Err(conn_id) => self.select_connection(conn_id, cx),
-        }
     }
 
     pub(crate) fn start_new_linked_sql_file(
@@ -7936,14 +7828,6 @@ impl Shell {
                     cx.notify();
                 }
             }
-            SettingsEvent::SetExplorerPinConnections(pinned) => {
-                if self.ui_prefs.explorer_pin_connections != *pinned {
-                    self.ui_prefs.explorer_pin_connections = *pinned;
-                    let p = *pinned;
-                    save_ui_prefs(cx, move |prefs| prefs.explorer_pin_connections = p);
-                    cx.notify();
-                }
-            }
             SettingsEvent::SetHistoryPaused(paused) => {
                 let p = *paused;
                 self.ui_prefs.history_paused = p;
@@ -8305,9 +8189,6 @@ impl Render for Shell {
                 .map(|k| k.database.as_str())
         });
         let pending = self.pending_approvals();
-        let mcp_active = self.ui_prefs.mcp.enabled
-            && self.mcp_token.is_some()
-            && self.services.bridge.is_ok();
         let chrome = title_bar::chrome(window);
         let corners = chrome.corners;
         let show_usage_bar = self.ui_prefs.ai_usage.show_bottom_bar && self.settings_page.is_none();
@@ -8422,7 +8303,6 @@ impl Render for Shell {
                     database: active_db,
                     env_tag,
                     pending,
-                    mcp_active,
                     chrome,
                 },
                 window,

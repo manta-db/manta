@@ -1,11 +1,6 @@
-//! Unified left Explorer pane (`250px` default, `180..400px` resizable):
-//! - When a connection is selected: optional `EnvTag::Prod` safety strip, `44px` Connection /
-//!   Database Switcher header + `320px` Switcher Popover, optional Pinned Connections strip,
-//!   `32px` inline object filter, and filtered object tree (`Saved queries`, `Schemas -> Tables /
-//!   Views`, `Routines`, `Live agents`), plus SSH host-key trust & error states.
-//! - When no connection is selected: full Connections list with Favorites, Groups, Ungrouped,
-//!   live search/favorites/tag filtering, 1-click star toggle, `⋯` / right-click menus, `+ New`,
-//!   and `Import / Detect…`.
+//! The sidebar's Connections list pieces: sections with Favorites, Groups and Ungrouped,
+//! connection rows with drag and drop, 1-click star toggle and `⋯` / right-click menus, the View
+//! options menu, the active database's actions menu, and the connect error / SSH host-key prompt.
 
 use manta_app::ui::chrome::CornerExt as _;
 
@@ -13,84 +8,28 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::popover::Popover;
-use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable as _, Icon, Selectable, Sizable as _};
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_org::{
     ConnectionFilter, ConnectionSection, DropPos, GroupBy, GroupOrder, SectionKind, SortBy,
-    build_sections, set_connection_group,
+    set_connection_group,
 };
 use manta_app::connection_url::copy_text;
 use manta_app::ui::prefs::ConnectionViewPrefs;
-use manta_app::explorer::{
-    FilteredExplorer, LoadError, Loadable, filter_explorer_tree,
-};
-use manta_app::ui::brand::agent_icon;
-use manta_app::ui::chrome::{TypeStyleExt, empty_state, pane_footer_frame, prod_safety_strip, ui_rem};
+use manta_app::explorer::LoadError;
+use manta_app::ui::chrome::TypeStyleExt;
 use manta_app::ui::components::{
-    ACCESS_PILL_ALPHA, composite, empty_view, engine_badge, env_dot,
-    error_state, ghost_button, icon_button, kbd, primary_button, section_label,
+    ACCESS_PILL_ALPHA, composite, engine_badge, env_dot, ghost_button, icon_button,
 };
-use manta_app::ui::shortcuts::SHORTCUTS_SHORTCUT_LABEL;
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::{Palette, SUB_STRIP_HEIGHT, TypeRole};
-use manta_core::agent::{AgentId, BuiltInAgent};
-use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
+use manta_app::ui::tokens::{Palette, TypeRole};
+use manta_core::connection::{ConnectionConfig, EngineKind, WorktreeKey};
 
 use super::Shell;
-use super::database_panel::{row, section_count_heading};
 use crate::views::backup_restore_dialog::BackupRestoreTab;
-use crate::views::connection_import_dialog::ImportTab;
-use crate::views::plus_menu::menu_item;
 
-const MENU_WIDTH: f32 = 184.;
-const HELP_MENU_WIDTH: f32 = 234.;
-const SWITCHER_WIDTH: f32 = 320.;
 const MAX_VISIBLE_TAGS: usize = 3;
-
-const SETTINGS_TOOLTIP: &str = if cfg!(target_os = "macos") {
-    "Settings (Cmd+,)"
-} else {
-    "Settings (Ctrl+,)"
-};
-
-const DOCS_URL: &str = "https://github.com/manta-db/manta#readme";
-const CHANGELOG_URL: &str = "https://github.com/manta-db/manta/releases";
-const ISSUES_URL: &str = "https://github.com/manta-db/manta/issues";
-const GITHUB_URL: &str = "https://github.com/manta-db/manta";
-
-const ER_DIAGRAM_HEADER_TOOLTIP: &str = if cfg!(target_os = "macos") {
-    "View ER Diagram (Cmd+Shift+D)"
-} else {
-    "View ER Diagram (Ctrl+Shift+D)"
-};
-
-/// `Selectable` trigger wrapper so custom headers/buttons can open a `Popover`.
-#[derive(IntoElement)]
-struct PopoverTrigger {
-    base: Stateful<Div>,
-    selected: bool,
-}
-
-impl Selectable for PopoverTrigger {
-    fn selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
-        self
-    }
-
-    fn is_selected(&self) -> bool {
-        self.selected
-    }
-}
-
-impl RenderOnce for PopoverTrigger {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let p = palette(cx);
-        self.base.when(self.selected, |d| d.bg(rgb(p.hover)))
-    }
-}
 
 /// `⚠ N`: approvals waiting in a database or connection that is not currently active.
 pub(crate) fn approval_badge(p: &Palette, count: usize) -> Div {
@@ -101,1289 +40,127 @@ pub(crate) fn approval_badge(p: &Palette, count: usize) -> Div {
         .child(format!("⚠ {count}"))
 }
 
-pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
-    match shell
-        .state
-        .selected_connection()
-        .and_then(|id| shell.connection(id))
-    {
-        Some(conn) => render_connected(shell, conn, cx),
-        None => render_unconnected(shell, cx),
-    }
-}
+type ShellAction = Box<dyn Fn(&mut Shell, &mut Window, &mut Context<Shell>)>;
 
-fn pane_shell(p: &Palette) -> Div {
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .overflow_hidden()
-        .bg(rgb(p.sidebar))
-        .border_r_1()
-        .border_color(rgb(p.border))
-}
-
-fn explorer_footer(shell: &Shell, cx: &mut Context<Shell>) -> Div {
-    let p = palette(cx);
-    let weak_help = cx.entity().downgrade();
-    let help_menu = Popover::new("explorer-help-menu-popover")
-        .anchor(Anchor::BottomLeft)
-        .open(shell.help_menu_open)
-        .on_open_change(move |open, _, cx| {
-            weak_help
-                .update(cx, |this, cx| this.set_help_menu_open(*open, cx))
-                .ok();
-        })
-        .trigger(
-            icon_button(
-                "explorer-help-btn",
-                IconName::CircleQuestionMark,
-                "Help & Shortcuts",
-            )
-            .xsmall()
-            .selected(shell.help_menu_open),
-        )
-        .p_1p5()
-        .when(shell.help_menu_open, |pop| pop.child(render_help_menu(cx)));
-
-    pane_footer_frame(&p)
-        .px_2()
-        .gap_1()
-        .justify_between()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_0p5()
-                .child(
-                    icon_button("explorer-settings-btn", IconName::Settings, SETTINGS_TOOLTIP)
-                        .xsmall()
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.open_settings_dialog(window, cx)
-                        })),
-                )
-                .child(help_menu),
-        )
-        .child(
-            div()
-                .flex_none()
-                .type_role(TypeRole::Micro)
-                .text_color(rgb(if shell.version_copied {
-                    p.accent
-                } else {
-                    p.muted
-                }))
-                .child(if shell.version_copied {
-                    "Copied"
-                } else {
-                    concat!("v", env!("CARGO_PKG_VERSION"))
-                }),
-        )
-}
-
-fn help_url_item(
-    id: &'static str,
-    icon: IconName,
-    label: &'static str,
-    url: &'static str,
-    p: &Palette,
-    cx: &mut Context<Shell>,
-) -> Stateful<Div> {
-    menu_item(id, icon, label, cx)
-        .child(
-            Icon::new(IconName::ArrowUpRight)
-                .size_3()
-                .flex_none()
-                .text_color(rgb(p.muted)),
-        )
-        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            cx.open_url(url);
-            this.set_help_menu_open(false, cx);
-        }))
-}
-
-fn render_help_menu(cx: &mut Context<Shell>) -> Div {
-    let p = palette(cx);
-    let version_row_label = concat!("Manta v", env!("CARGO_PKG_VERSION"));
-    div()
-        .w(ui_rem(HELP_MENU_WIDTH))
-        .flex()
-        .flex_col()
-        .child(
-            menu_item(
-                "help-menu-shortcuts",
-                IconName::Keyboard,
-                "Keyboard Shortcuts",
-                cx,
-            )
-            .child(kbd(SHORTCUTS_SHORTCUT_LABEL, cx).flex_none())
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                this.set_help_menu_open(false, cx);
-                this.open_shortcuts_dialog(window, cx);
-            })),
-        )
-        .child(div().my_1().h(px(1.)).bg(rgb(p.border)))
-        .child(help_url_item(
-            "help-menu-docs",
-            IconName::BookOpen,
-            "Docs",
-            DOCS_URL,
-            &p,
-            cx,
-        ))
-        .child(help_url_item(
-            "help-menu-changelog",
-            IconName::ScrollText,
-            "Changelog",
-            CHANGELOG_URL,
-            &p,
-            cx,
-        ))
-        .child(help_url_item(
-            "help-menu-issues",
-            IconName::MessageSquare,
-            "Send Feedback / Issues",
-            ISSUES_URL,
-            &p,
-            cx,
-        ))
-        .child(div().my_1().h(px(1.)).bg(rgb(p.border)))
-        .child(help_url_item(
-            "help-menu-github",
-            IconName::Github,
-            "GitHub",
-            GITHUB_URL,
-            &p,
-            cx,
-        ))
-        .child(div().my_1().h(px(1.)).bg(rgb(p.border)))
-        .child(
-            menu_item("help-menu-version", IconName::Copy, version_row_label, cx)
-                .child(
-                    div()
-                        .flex_none()
-                        .type_role(TypeRole::Secondary)
-                        .text_color(rgb(p.muted))
-                        .child("Copy"),
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.copy_version_info(cx);
-                })),
-        )
-}
-
-// ---------------------------------------------------------------------------
-// Case B: No connection selected (full Connections list)
-// ---------------------------------------------------------------------------
-
-fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
-    let p = palette(cx);
-    let filter = shell.connection_filter(cx);
-    let has_connections = matches!(&shell.connections, Loadable::Ready(list) if !list.is_empty());
-
-    let body = match &shell.connections {
-        Loadable::Loading => empty_state(&p, "Loading connections…").into_any_element(),
-        Loadable::Failed(err) => error_state(
-            format!("Could not read connections: {err}"),
-            "retry-connections",
-            cx.listener(|this, _: &ClickEvent, _, cx| this.reload_connections(cx)),
-            cx,
-        )
-        .into_any_element(),
-        Loadable::Ready(list)
-            if list.is_empty()
-                && shell.connection_groups.is_empty()
-                && shell.group_edit.is_none() =>
-        {
-            empty_view(IconName::Database, "No connections yet", cx)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            primary_button(
-                                "empty-new-connection",
-                                "New connection",
-                                Some(IconName::Plus),
-                            )
-                            .on_click(cx.listener(
-                                |this, _: &ClickEvent, window, cx| this.open_form(window, cx),
-                            )),
-                        )
-                        .child(
-                            ghost_button(
-                                "empty-import-connections",
-                                "Import / Detect…",
-                                Some(IconName::Import),
-                            )
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.open_import_connections_dialog(ImportTab::Client, window, cx)
-                            })),
-                        )
-                        .child(
-                            ghost_button(
-                                "empty-open-data-file",
-                                "Open Data File…",
-                                Some(IconName::File),
-                            )
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.open_data_file_picker(window, cx);
-                            })),
-                        )
-                        .child(
-                            ghost_button(
-                                "empty-manta-bundle",
-                                "Team / .manta…",
-                                Some(IconName::Folder),
-                            )
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.open_manta_bundle_dialog(window, cx);
-                            })),
-                        ),
-                )
-                .into_any_element()
-        }
-        Loadable::Ready(list) => {
-            let sections = build_sections(list, &shell.section_view(true), &filter);
-            if sections.is_empty() {
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .px_3()
-                    .child(
-                        div()
-                            .type_role(TypeRole::Secondary)
-                            .text_color(rgb(p.muted))
-                            .child("No matching connections"),
-                    )
-                    .child(
-                        ghost_button("clear-conn-filters", "Clear filters", None)
-                            .xsmall()
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.clear_connection_filters(window, cx)
-                            })),
-                    )
-                    .into_any_element()
-            } else {
-                let ungrouped_header = sections
-                    .iter()
-                    .any(|s| s.kind == SectionKind::Ungrouped && s.show_header);
-                let drop_tail = cx.has_active_drag() && shell.can_drop_into_groups(cx);
-                div()
-                    .id("connection-list")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .pb_2()
-                    .on_drop(cx.listener(|this, dragged: &DraggedConnection, _, cx| {
-                        this.drop_connection(dragged, cx);
-                    }))
-                    .on_drop(cx.listener(|this, dragged: &DraggedGroup, _, cx| {
-                        this.drop_group(dragged, cx);
-                    }))
-                    .children({
-                        // The new-group row goes after the last group section.
-                        let new_row_at = sections
-                            .iter()
-                            .rposition(|s| matches!(s.kind, SectionKind::Group(_)))
-                            .map_or(sections.len(), |i| i + 1);
-                        let mut rows: Vec<AnyElement> = sections
-                            .into_iter()
-                            .map(|sec| {
-                                render_section(shell, &p, "conn", true, sec, &filter, cx)
-                                    .into_any_element()
-                            })
-                            .collect();
-                        if shell.group_edit.as_ref().is_some_and(|e| e.target.is_none()) {
-                            rows.insert(new_row_at, group_edit_row(shell, &p).into_any_element());
-                        }
-                        rows
-                    })
-                    .when(drop_tail, |d| {
-                        d.child(list_drop_tail(shell, &p, ungrouped_header, cx))
-                    })
-                    .into_any_element()
-            }
-        }
-    };
-
-    let query_non_empty = !filter.query.trim().is_empty();
-    let view_prefs = shell.ui_prefs.connection_view;
-    let view_this = cx.entity().downgrade();
-    let active_tag = shell.conn_filter_tag.clone();
-    let can_new_group = view_prefs.group_by == GroupBy::Group && !filter.is_active();
-
-    pane_shell(&p)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_0p5()
-                .pl(px(14.))
-                .pr_2()
-                .pt_1p5()
-                .pb_1()
-                .child(section_label("Connections", None, cx))
-                .child(div().flex_1())
-                .child(
-                    icon_button(
-                        "import-connections",
-                        IconName::Import,
-                        "Import or detect connections",
-                    )
-                    .xsmall()
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.open_import_connections_dialog(ImportTab::Client, window, cx)
-                    })),
-                )
-                .child(
-                    icon_button("new-connection-group", IconName::Folder, "New group")
-                        .xsmall()
-                        .disabled(!can_new_group)
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.start_group_edit(None, window, cx)
-                        })),
-                )
-                .child(
-                    icon_button("new-connection", IconName::Plus, "New connection")
-                        .xsmall()
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.open_form(window, cx)
-                        })),
-                ),
-        )
-        .when(has_connections, |d| {
-            d.child(
-                div()
-                    .px_2()
-                    .pb_1p5()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&shell.conn_filter).xsmall()),
-                            )
-                            .when(query_non_empty, |d| {
-                                d.child(
-                                    icon_button("clear-conn-search", IconName::Close, "Clear search")
-                                        .xsmall()
-                                        .on_click(cx.listener(
-                                            |this, _: &ClickEvent, window, cx| {
-                                                this.conn_filter.update(cx, |s, cx| {
-                                                    s.set_value("", window, cx)
-                                                });
-                                                cx.notify();
-                                            },
-                                        )),
-                                )
-                            })
-                            .child(
-                                icon_button("conn-view-options", IconName::Settings, "View options")
-                                    .xsmall()
-                                    .selected(view_prefs.favorites_only)
-                                    .dropdown_menu(move |menu, window, cx| {
-                                        connection_view_menu(menu, &view_this, view_prefs, window, cx)
-                                    }),
-                            ),
-                    )
-                    .when_some(active_tag, |d, tag| {
-                        d.child(
-                            div().flex().items_center().child(
-                                div()
-                                    .id("active-tag-filter-pill")
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .px_1p5()
-                                    .py(px(1.))
-                                    .corner_sm()
-                                    .bg(rgb(composite(p.accent, ACCESS_PILL_ALPHA, p.sidebar)))
-                                    .text_color(rgb(p.accent))
-                                    .type_role(TypeRole::Micro)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.conn_filter_tag = None;
-                                        cx.notify();
-                                    }))
-                                    .child(Icon::new(IconName::Tag).size(px(10.)))
-                                    .child(div().max_w(px(120.)).truncate().child(tag))
-                                    .child(Icon::new(IconName::Close).size(px(10.))),
-                            ),
-                        )
-                    }),
-            )
-        })
-        .when_some(shell.delete_error.clone(), |d, err| {
-            d.child(
-                div()
-                    .pl(px(14.))
-                    .pr_2()
-                    .pb_1()
-                    .type_role(TypeRole::Secondary)
-                    .text_color(rgb(p.danger))
-                    .child(err),
-            )
-        })
-        .child(div().flex_1().min_h_0().flex().flex_col().child(body))
-        .child(explorer_footer(shell, cx))
-}
-
-// ---------------------------------------------------------------------------
-// Case A: Connection selected (Switcher + Optional Pinned Strip + Object Tree)
-// ---------------------------------------------------------------------------
-
-fn render_connected(shell: &Shell, conn: &ConnectionConfig, cx: &mut Context<Shell>) -> Div {
-    let p = palette(cx);
-    let active_key = shell
-        .state
-        .active_worktree_key()
-        .filter(|k| k.connection_id == conn.id)
-        .cloned();
-    let body = match shell.databases.get(&conn.id) {
-        None | Some(Loadable::Loading) => empty_state(&p, "Loading databases…").into_any_element(),
-        Some(Loadable::Failed(err)) => {
-            database_error(&conn.id, err, cx).into_any_element()
-        }
-        Some(Loadable::Ready(dbs)) if dbs.is_empty() => {
-            empty_state(&p, "No databases").into_any_element()
-        }
-        Some(Loadable::Ready(_)) => match active_key.as_ref() {
-            Some(key) => {
-                let agent_pairs: Vec<(String, String)> = shell
-                    .state
-                    .worktree(key)
-                    .map(|wt| wt.live_agents.as_slice())
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|sid| Some((sid.clone(), shell.agent_name(sid)?)))
-                    .collect();
-                let filtered = filter_explorer_tree("", &[], &[], &[], &agent_pairs);
-                div()
-                    .id("explorer-live-agents").flex_1()
-                    .overflow_y_scroll()
-                    .child(live_agents(shell, key, agent_pairs.len(), &filtered, cx))
-                    .into_any_element()
-            }
-            None => empty_state(&p, "Select a database from the switcher above").into_any_element(),
-        },
-    };
-
-    pane_shell(&p)
-        .children(prod_safety_strip(conn.env_tag))
-        .child(switcher_header(shell, conn, active_key.as_ref(), cx))
-        .when(shell.ui_prefs.explorer_pin_connections, |d| {
-            d.child(pinned_connections_strip(shell, cx))
-        })
-        .when_some(shell.delete_error.clone(), |d, err| {
-            d.child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(rgb(p.border))
-                    .type_role(TypeRole::Secondary)
-                    .text_color(rgb(p.danger))
-                    .child(err),
-            )
-        })
-        .child(div().flex_1().min_h_0().flex().flex_col().child(body))
-        .child(explorer_footer(shell, cx))
-}
-
-fn switcher_header(
-    shell: &Shell,
-    conn: &ConnectionConfig,
-    active_key: Option<&WorktreeKey>,
-    cx: &Context<Shell>,
-) -> Div {
-    let p = palette(cx);
-    let db_subtitle = match (active_key, shell.databases.get(&conn.id)) {
-        (Some(k), _) => k.database.clone(),
-        (None, None | Some(Loadable::Loading)) => "connecting…".into(),
-        (None, Some(Loadable::Failed(_))) => "connection error".into(),
-        (None, Some(Loadable::Ready(dbs))) if dbs.is_empty() => "no databases".into(),
-        (None, Some(Loadable::Ready(_))) => "select database".into(),
-    };
-    let other_pending = shell.state.connection_badge_count(&conn.id);
-    let trigger = PopoverTrigger {
-        base: div()
-            .id("explorer-switcher-trigger")
-            .flex_1()
-            .min_w_0()
-            .h(ui_rem(SUB_STRIP_HEIGHT))
-            .px_1p5()
-            .corner_md()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(p.hover)))
-            .child(engine_badge(conn.engine, px(18.), cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .justify_center()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .type_role(TypeRole::Body)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(p.text))
-                                    .child(conn.name.clone()),
-                            )
-                            .child(env_dot(conn.env_tag, cx).flex_none()),
-                    )
-                    .child(
-                        div()
-                            .type_role(TypeRole::Secondary)
-                            .text_color(rgb(p.muted))
-                            .truncate()
-                            .child(db_subtitle),
-                    ),
-            )
-            .when(other_pending > 0, |d| {
-                d.child(approval_badge(&p, other_pending))
-            })
-            .child(
-                Icon::new(IconName::ChevronDown)
-                    .size(px(12.))
-                    .flex_none()
-                    .text_color(rgb(p.muted)),
-            ),
-        selected: shell.switcher_open,
-    };
-
-    let weak_switcher = cx.entity().downgrade();
-    let switcher_popover = Popover::new("explorer-switcher-popover")
-        .anchor(Anchor::TopLeft)
-        .open(shell.switcher_open)
-        .track_focus(&shell.switcher_filter.focus_handle(cx))
-        .on_open_change(move |open, window, cx| {
-            weak_switcher
-                .update(cx, |this, cx| {
-                    this.set_explorer_switcher_open(*open, window, cx)
-                })
-                .ok();
-        })
-        .trigger(trigger)
-        .p_1p5()
-        .when(shell.switcher_open, |pop| {
-            pop.child(render_switcher_popover(shell, conn, active_key, cx))
-        });
-
-    let read_only = conn.access_mode == AccessMode::ReadOnly;
-    let weak_menu = cx.entity().downgrade();
-    let conn_id = conn.id.clone();
-    let active_for_menu = active_key.cloned();
-    let import_disabled = read_only
-        || active_for_menu
-            .as_ref()
-            .is_some_and(|k| shell.is_import_running(k));
-
-    let header_menu = Popover::new("explorer-header-menu-popover")
-        .anchor(Anchor::TopLeft)
-        .open(shell.explorer_menu_open)
-        .on_open_change(move |open, _, cx| {
-            weak_menu
-                .update(cx, |this, cx| this.set_explorer_menu_open(*open, cx))
-                .ok();
-        })
-        .trigger(
-            icon_button(
-                "explorer-header-actions",
-                IconName::Ellipsis,
-                "Database and connection actions",
-            )
-            .xsmall()
-            .selected(shell.explorer_menu_open),
-        )
-        .p_1p5()
-        .when(shell.explorer_menu_open, |pop| {
-            pop.child(render_header_menu(
-                &conn_id,
-                active_for_menu.as_ref(),
-                read_only,
-                import_disabled,
-                cx,
-            ))
-        });
-
-    div()
-        .h(ui_rem(44.))
-        .flex_none()
-        .pl_2()
-        .pr_1p5()
-        .flex()
-        .items_center()
-        .gap_1()
-        .border_b_1()
-        .border_color(rgb(p.border))
-        .child(div().flex_1().min_w_0().child(switcher_popover))
-        .when_some(active_key.cloned(), |d, key| {
-            d.child(
-                icon_button(
-                    "explorer-refresh-objects",
-                    IconName::RefreshCw,
-                    "Refresh tables and views",
-                )
-                .xsmall()
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.load_objects(key.clone(), cx);
-                    cx.notify();
-                })),
-            )
-        })
-        .child(header_menu)
-}
-
-fn render_switcher_popover(
-    shell: &Shell,
-    conn: &ConnectionConfig,
-    active_key: Option<&WorktreeKey>,
-    cx: &Context<Shell>,
-) -> Div {
-    let p = palette(cx);
-    let query = shell.switcher_filter.read(cx).value().to_string();
-    let query_lower = query.trim().to_lowercase();
-
-    let dbs: Vec<String> = match shell.databases.get(&conn.id) {
-        Some(Loadable::Ready(list)) => list
-            .iter()
-            .filter(|db| query_lower.is_empty() || db.to_lowercase().contains(&query_lower))
-            .cloned()
-            .collect(),
-        _ => Vec::new(),
-    };
-
-    let conn_filter = ConnectionFilter {
-        query: query.clone(),
-        favorites_only: false,
-        tag: None,
-    };
-    let sections = match &shell.connections {
-        Loadable::Ready(list) => build_sections(list, &shell.section_view(false), &conn_filter),
-        _ => Vec::new(),
-    };
-
-    let has_dbs = !dbs.is_empty();
-    let has_results = has_dbs || !sections.is_empty();
-    let pinned = shell.ui_prefs.explorer_pin_connections;
-
-    let highlight = shell.switcher_highlight;
-    let db_len = dbs.len();
-
-    div()
-        .w(ui_rem(SWITCHER_WIDTH))
-        .flex()
-        .flex_col()
-        .gap_1p5()
-        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-            let key = ev.keystroke.key.to_ascii_lowercase();
-            match key.as_str() {
-                "down" => {
-                    this.step_switcher_highlight(1, cx);
-                    cx.stop_propagation();
-                }
-                "up" => {
-                    this.step_switcher_highlight(-1, cx);
-                    cx.stop_propagation();
-                }
-                "enter" => {
-                    this.confirm_switcher_highlight(window, cx);
-                    cx.stop_propagation();
-                }
-                _ => {}
-            }
-        }))
-        .child(
-            div().flex().items_center().gap_1().child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&shell.switcher_filter)
-                        .small()
-                        .cleanable(true)
-                        .prefix(Icon::new(IconName::Search).size_3p5()),
-                ),
-            ),
-        )
-        .child(
-            div()
-                .id("explorer-switcher-list")
-                .max_h(px(340.))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .when(!has_results, |d| {
-                    d.child(
-                        div()
-                            .px_2()
-                            .py_3()
-                            .type_role(TypeRole::Secondary)
-                            .text_color(rgb(p.muted))
-                            .child("No matching connections or databases"),
-                    )
-                })
-                .when(has_dbs, |d| {
-                    let db_count = dbs.len();
-                    let conn_id = conn.id.clone();
-                    d.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .child(section_label("Databases", Some(db_count), cx)),
-                            )
-                            .children(dbs.into_iter().enumerate().map(|(idx, db)| {
-                                let key = WorktreeKey::new(conn_id.clone(), db.clone());
-                                let is_active = active_key == Some(&key);
-                                let is_hi = highlight == idx;
-                                let badge = shell.state.badge_count(&key);
-                                let target = key.clone();
-                                div()
-                                    .id(("switcher-db", idx))
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .px_2()
-                                    .py_1()
-                                    .corner_md()
-                                    .type_role(TypeRole::Body)
-                                    .cursor_pointer()
-                                    .when(is_active || is_hi, |r| r.bg(rgb(p.selected)))
-                                    .when(!is_active && !is_hi, |r| r.hover(|s| s.bg(rgb(p.hover))))
-                                    .on_click(cx.listener(
-                                        move |this, _: &ClickEvent, window, cx| {
-                                            this.set_explorer_switcher_open(false, window, cx);
-                                            this.focus.focus(window, cx);
-                                            this.select_worktree(target.clone(), cx);
-                                        },
-                                    ))
-                                    .child(
-                                        Icon::new(IconName::Database)
-                                            .size(px(13.))
-                                            .flex_none()
-                                            .text_color(rgb(if is_active {
-                                                p.accent
-                                            } else {
-                                                p.muted
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .when(is_active, |t| {
-                                                t.font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(p.text))
-                                            })
-                                            .child(db),
-                                    )
-                                    .when(badge > 0, |r| r.child(approval_badge(&p, badge)))
-                                    .when(is_active, |r| {
-                                        r.child(
-                                            Icon::new(IconName::Check)
-                                                .size(px(12.))
-                                                .flex_none()
-                                                .text_color(rgb(p.accent)),
-                                        )
-                                    })
-                            })),
-                    )
-                })
-                .when(has_dbs && !sections.is_empty(), |d| {
-                    d.child(div().my_0p5().h(px(1.)).bg(rgb(p.border)))
-                })
-                .children(
-                    sections
-                        .into_iter()
-                        .scan(db_len, |offset, sec| {
-                            let start = *offset;
-                            *offset += sec.items.len();
-                            let hi_in_sec = highlight
-                                .checked_sub(start)
-                                .filter(|&i| i < sec.items.len());
-                            Some((sec, hi_in_sec))
-                        })
-                        .map(|(sec, hi_in_sec)| {
-                            render_switcher_connection_section(
-                                shell,
-                                &p,
-                                sec,
-                                !query_lower.is_empty(),
-                                hi_in_sec,
-                                cx,
-                            )
-                        }),
-                ),
-        )
-        .child(
-            div()
-                .pt_1()
-                .border_t_1()
-                .border_color(rgb(p.border))
-                .flex()
-                .flex_col()
-                .child(
-                    menu_item(
-                        "switcher-new-connection",
-                        IconName::Plus,
-                        "New Connection…",
-                        cx,
-                    )
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.set_explorer_switcher_open(false, window, cx);
-                        this.open_form(window, cx);
-                    })),
-                )
-                .child(
-                    menu_item(
-                        "switcher-import-connections",
-                        IconName::Import,
-                        "Import / Detect…",
-                        cx,
-                    )
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.set_explorer_switcher_open(false, window, cx);
-                        this.open_import_connections_dialog(ImportTab::Client, window, cx);
-                    })),
-                )
-                .child(
-                    menu_item(
-                        "switcher-connection-hub",
-                        IconName::Server,
-                        "Connection Hub",
-                        cx,
-                    )
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.set_explorer_switcher_open(false, window, cx);
-                        this.open_connection_hub(cx);
-                    })),
-                )
-                .child(
-                    menu_item(
-                        "switcher-pin-connections",
-                        if pinned {
-                            IconName::Check
-                        } else {
-                            IconName::PanelLeftOpen
-                        },
-                        "Pin list in sidebar",
-                        cx,
-                    )
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.toggle_pin_connections(cx);
-                    })),
-                ),
-        )
-}
-
-fn render_switcher_connection_section(
-    shell: &Shell,
-    p: &Palette,
-    section: ConnectionSection<'_>,
-    force_expand: bool,
-    highlighted_idx: Option<usize>,
-    cx: &Context<Shell>,
-) -> Div {
-    let prefix = match &section.kind {
-        SectionKind::Favorites => "sw-fav",
-        _ => "sw-row",
-    };
-    let collapsed =
-        !force_expand && section.show_header && shell.is_connection_group_collapsed(&section.key);
-    let count = section.items.len();
-
-    let header_title = div()
-        .px_2()
-        .py_1()
-        .flex()
-        .items_center()
-        .gap_1()
-        .child(section_label(&section.title, Some(count), cx));
-
-    let toggle_key = section.key.clone();
-    div()
-        .flex()
-        .flex_col()
-        .when(section.show_header, |d| {
-            d.child(if force_expand {
-                header_title.into_any_element()
-            } else {
-                div()
-                    .id(SharedString::from(format!("sw-sec-{}", section.key)))
-                    .px_2()
-                    .py_1()
-                    .corner_sm()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(p.hover)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.toggle_connection_group(toggle_key.clone(), cx);
-                    }))
-                    .child(
-                        Icon::new(if collapsed {
-                            IconName::ChevronRight
-                        } else {
-                            IconName::ChevronDown
-                        })
-                        .size(px(10.))
-                        .text_color(rgb(p.muted)),
-                    )
-                    .child(section_label(&section.title, Some(count), cx))
-                    .into_any_element()
-            })
-        })
-        .when(!collapsed, |d| {
-            d.children(section.items.into_iter().enumerate().map(|(idx, conn)| {
-                let selected = shell.state.selected_connection() == Some(conn.id.as_str());
-                let is_hi = highlighted_idx == Some(idx);
-                let badge = shell.state.connection_badge_count(&conn.id);
-                let select_id = conn.id.clone();
-                let star_id = conn.id.clone();
-                let edit_id = conn.id.clone();
-                let is_fav = conn.favorite;
-                let group = SharedString::from(format!("{prefix}-conn-{}", conn.id));
-
-                div()
-                    .id(group.clone())
-                    .group(group.clone())
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .px_2()
-                    .py_1()
-                    .corner_md()
-                    .type_role(TypeRole::Body)
-                    .cursor_pointer()
-                    .when(selected || is_hi, |r| r.bg(rgb(p.selected)))
-                    .when(!selected && !is_hi, |r| r.hover(|s| s.bg(rgb(p.hover))))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.set_explorer_switcher_open(false, window, cx);
-                        this.focus.focus(window, cx);
-                        this.select_connection(select_id.clone(), cx);
-                    }))
-                    .child(engine_badge(conn.engine, px(16.), cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .when(selected, |t| {
-                                t.font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(p.text))
-                            })
-                            .child(conn.name.clone()),
-                    )
-                    .child(env_dot(conn.env_tag, cx).flex_none())
-                    .when(badge > 0, |r| r.child(approval_badge(p, badge)))
-                    .child(
-                        div()
-                            .flex_none()
-                            .when(!is_fav, |r| {
-                                r.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.))
-                            })
-                            .child(
-                                icon_button(
-                                    SharedString::from(format!("{prefix}-star-{}", conn.id)),
-                                    if is_fav {
-                                        IconName::StarFill
-                                    } else {
-                                        IconName::Star
-                                    },
-                                    if is_fav {
-                                        "Remove from Favorites"
-                                    } else {
-                                        "Add to Favorites"
-                                    },
-                                )
-                                .xsmall()
-                                .when(is_fav, |b| b.text_color(rgb(p.warning)))
-                                .on_click(cx.listener(
-                                    move |this, _: &ClickEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        this.toggle_favorite(star_id.clone(), cx);
-                                    },
-                                )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .opacity(0.)
-                            .group_hover(group, |s| s.opacity(1.))
-                            .child(
-                                icon_button(
-                                    SharedString::from(format!("{prefix}-edit-{}", conn.id)),
-                                    IconName::Pencil,
-                                    "Edit connection…",
-                                )
-                                .xsmall()
-                                .on_click(cx.listener(
-                                    move |this, _: &ClickEvent, window, cx| {
-                                        cx.stop_propagation();
-                                        this.set_explorer_switcher_open(false, window, cx);
-                                        this.open_edit_form(edit_id.clone(), window, cx);
-                                    },
-                                )),
-                            ),
-                    )
-            }))
-        })
-}
-
-fn render_header_menu(
-    conn_id: &str,
-    active_key: Option<&WorktreeKey>,
+/// The active database's actions menu (its sidebar row's `⋯` or right-click).
+pub(super) fn render_header_menu(
+    shell: WeakEntity<Shell>,
+    conn_id: String,
+    key: WorktreeKey,
     read_only: bool,
     import_disabled: bool,
-    cx: &Context<Shell>,
-) -> Div {
-    let p = palette(cx);
-    let reconnect_id = conn_id.to_string();
-    let edit_id = conn_id.to_string();
-
-    let mut d = div().w(ui_rem(MENU_WIDTH)).flex().flex_col();
-    if let Some(key) = active_key {
-        let (wk_nt, wk_er, wk_cmp, wk_srv, wk_imp, wk_bak, wk_rst) = (
-            key.clone(),
-            key.clone(),
-            key.clone(),
-            key.clone(),
-            key.clone(),
-            key.clone(),
-            key.clone(),
-        );
-        d = d
-            .child(
-                menu_item("exp-menu-new-query", IconName::SquareCode, "New Query", cx).on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.set_explorer_menu_open(false, cx);
-                        this.open_query(cx);
-                    }),
-                ),
-            )
-            .when(!read_only, |d| {
-                d.child(
-                    menu_item(
-                        "exp-menu-new-table",
-                        IconName::TableProperties,
-                        "New Table",
-                        cx,
-                    )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.set_explorer_menu_open(false, cx);
-                        this.open_new_table(wk_nt.clone(), None, window, cx);
-                    })),
-                )
-            })
-            .child(div().my_1().h(px(1.)).bg(rgb(p.border)))
-            .child(
-                menu_item(
-                    "exp-menu-er",
-                    IconName::Network,
-                    "View ER Diagram",
-                    cx,
-                )
-                .tooltip(|window, cx| Tooltip::new(ER_DIAGRAM_HEADER_TOOLTIP).build(window, cx))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.set_explorer_menu_open(false, cx);
-                    this.open_er_diagram(wk_er.clone(), None, window, cx);
-                })),
-            )
-            .child(
-                menu_item(
-                    "exp-menu-compare",
-                    IconName::GitCompare,
-                    "Compare & Sync…",
-                    cx,
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.set_explorer_menu_open(false, cx);
-                    this.open_compare_sync(wk_cmp.clone(), None, window, cx);
-                })),
-            )
-            .child({
-                let wk_dup = wk_srv.clone();
-                menu_item(
-                    "exp-menu-duplicate-db",
-                    IconName::Copy,
-                    "Duplicate / Transfer Tables…",
-                    cx,
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.set_explorer_menu_open(false, cx);
-                    this.open_database_transfer_dialog(wk_dup.clone(), None, window, cx);
-                }))
-            })
-            .child(
-                menu_item(
-                    "exp-menu-dashboard",
-                    IconName::Server,
-                    "Server Dashboard",
-                    cx,
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.set_explorer_menu_open(false, cx);
-                    this.open_server_dashboard(wk_srv.clone(), window, cx);
-                })),
-            )
-            .child(div().my_1().h(px(1.)).bg(rgb(p.border)))
-            .when(!import_disabled, |d| {
-                d.child(
-                    menu_item("exp-menu-import", IconName::Upload, "Import file…", cx).on_click(
-                        cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.set_explorer_menu_open(false, cx);
-                            this.start_import_picker(wk_imp.clone(), None, true, window, cx);
-                        }),
-                    ),
-                )
-            })
-            .child(
-                menu_item(
-                    "exp-menu-backup",
-                    IconName::HardDriveDownload,
-                    "Backup database…",
-                    cx,
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.set_explorer_menu_open(false, cx);
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _, _| {
+        // One item that runs `act` on the shell.
+        let item = |label: &'static str,
+                    icon: IconName,
+                    act: ShellAction| {
+            let shell = shell.clone();
+            PopupMenuItem::new(label)
+                .icon(icon)
+                .on_click(move |_, window, cx| {
+                    shell.update(cx, |this, cx| act(this, window, cx)).ok();
+                })
+        };
+        let k = || key.clone();
+        let (k_nt, k_er, k_cmp, k_dup, k_srv, k_imp, k_bak, k_rst) =
+            (k(), k(), k(), k(), k(), k(), k(), k());
+        let (reconnect_id, edit_id) = (conn_id.clone(), conn_id.clone());
+        let mut menu = menu.item(item(
+            "New Query",
+            IconName::SquareCode,
+            Box::new(|this, _, cx| this.open_query(cx)),
+        ));
+        if !read_only {
+            menu = menu.item(item(
+                "New Table",
+                IconName::TableProperties,
+                Box::new(move |this, window, cx| this.open_new_table(k_nt.clone(), None, window, cx)),
+            ));
+        }
+        menu = menu
+            .separator()
+            .item(item(
+                "View ER Diagram",
+                IconName::Network,
+                Box::new(move |this, window, cx| this.open_er_diagram(k_er.clone(), None, window, cx)),
+            ))
+            .item(item(
+                "Compare & Sync…",
+                IconName::GitCompare,
+                Box::new(move |this, window, cx| {
+                    this.open_compare_sync(k_cmp.clone(), None, window, cx)
+                }),
+            ))
+            .item(item(
+                "Duplicate / Transfer Tables…",
+                IconName::Copy,
+                Box::new(move |this, window, cx| {
+                    this.open_database_transfer_dialog(k_dup.clone(), None, window, cx)
+                }),
+            ))
+            .item(item(
+                "Server Dashboard",
+                IconName::Server,
+                Box::new(move |this, window, cx| {
+                    this.open_server_dashboard(k_srv.clone(), window, cx)
+                }),
+            ))
+            .separator();
+        if !import_disabled {
+            menu = menu.item(item(
+                "Import file…",
+                IconName::Upload,
+                Box::new(move |this, window, cx| {
+                    this.start_import_picker(k_imp.clone(), None, true, window, cx)
+                }),
+            ));
+        }
+        menu = menu.item(item(
+            "Backup database…",
+            IconName::HardDriveDownload,
+            Box::new(move |this, window, cx| {
+                this.open_backup_restore_dialog(k_bak.clone(), BackupRestoreTab::Backup, window, cx)
+            }),
+        ));
+        if !read_only {
+            menu = menu.item(item(
+                "Restore database…",
+                IconName::HardDriveUpload,
+                Box::new(move |this, window, cx| {
                     this.open_backup_restore_dialog(
-                        wk_bak.clone(),
-                        BackupRestoreTab::Backup,
+                        k_rst.clone(),
+                        BackupRestoreTab::Restore,
                         window,
                         cx,
-                    );
-                })),
-            )
-            .when(!read_only, |d| {
-                d.child(
-                    menu_item(
-                        "exp-menu-restore",
-                        IconName::HardDriveUpload,
-                        "Restore database…",
-                        cx,
                     )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.set_explorer_menu_open(false, cx);
-                        this.open_backup_restore_dialog(
-                            wk_rst.clone(),
-                            BackupRestoreTab::Restore,
-                            window,
-                            cx,
-                        );
-                    })),
-                )
-            })
-            .child(div().my_1().h(px(1.)).bg(rgb(p.border)));
+                }),
+            ));
+        }
+        menu.separator()
+            .item(item(
+                "Reconnect",
+                IconName::PlugZap,
+                Box::new(move |this, _, cx| this.reconnect(reconnect_id.clone(), cx)),
+            ))
+            .item(item(
+                "Edit Connection…",
+                IconName::Pencil,
+                Box::new(move |this, window, cx| this.open_edit_form(edit_id.clone(), window, cx)),
+            ))
+            .item(item(
+                "Connection Hub",
+                IconName::Server,
+                Box::new(|this, _, cx| this.open_connection_hub(cx)),
+            ))
     }
-    d.child(
-        menu_item("exp-menu-reconnect", IconName::PlugZap, "Reconnect", cx).on_click(cx.listener(
-            move |this, _: &ClickEvent, _, cx| {
-                this.set_explorer_menu_open(false, cx);
-                this.reconnect(reconnect_id.clone(), cx);
-            },
-        )),
-    )
-    .child(
-        menu_item("exp-menu-edit-conn", IconName::Pencil, "Edit Connection…", cx).on_click(
-            cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.set_explorer_menu_open(false, cx);
-                this.open_edit_form(edit_id.clone(), window, cx);
-            }),
-        ),
-    )
-    .child(
-        menu_item("exp-menu-hub", IconName::Server, "Connection Hub", cx).on_click(cx.listener(
-            |this, _: &ClickEvent, _, cx| {
-                this.set_explorer_menu_open(false, cx);
-                this.open_connection_hub(cx);
-            },
-        )),
-    )
-}
-
-fn pinned_connections_strip(shell: &Shell, cx: &Context<Shell>) -> Div {
-    let p = palette(cx);
-    let list = match &shell.connections {
-        Loadable::Ready(list) => list.as_slice(),
-        _ => &[],
-    };
-    let filter = ConnectionFilter::default();
-    let sections = build_sections(list, &shell.section_view(false), &filter);
-    div()
-        .flex_none()
-        .flex()
-        .flex_col()
-        .border_b_1()
-        .border_color(rgb(p.border))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .pl(px(12.))
-                .pr_1p5()
-                .pt_1()
-                .pb_0p5()
-                .child(section_label("Connections", Some(list.len()), cx))
-                .child(div().flex_1())
-                .child(
-                    icon_button(
-                        "unpin-connections",
-                        IconName::Close,
-                        "Unpin connections list",
-                    )
-                    .xsmall()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.toggle_pin_connections(cx);
-                    })),
-                ),
-        )
-        .child(
-            div()
-                .id("pinned-connection-list")
-                .max_h(px(180.))
-                .overflow_y_scroll()
-                .pb_1()
-                .children(sections.into_iter().map(|sec| {
-                    render_section(shell, &p, "pin", false, sec, &filter, cx)
-                })),
-        )
 }
 
 // ---------------------------------------------------------------------------
-// Shared connection sections & rows (Case B + Pinned Connections strip)
+// Shared connection sections & rows
 // ---------------------------------------------------------------------------
 
-struct ConnRowProps<'a> {
+pub(super) struct ConnRowProps<'a> {
     prefix: &'static str,
     conn: &'a ConnectionConfig,
     groups: &'a [String],
@@ -1399,6 +176,8 @@ struct ConnRowProps<'a> {
     dimmed: bool,
     /// Insertion bar on the row's top (`true`) or bottom (`false`) edge.
     bar: Option<bool>,
+    /// The chevron's state (`true`: database rows shown); `None` while there is nothing to show.
+    expanded: Option<bool>,
 }
 
 /// A connection row being dragged in the sidebar: what the drop needs, plus the ghost's look.
@@ -1528,7 +307,7 @@ fn drop_bar(p: &Palette, top: bool) -> Div {
 
 /// Space after the last section while dragging: a group dropped here goes last, a connection
 /// goes to Ungrouped. The group bar shows here only without an Ungrouped header to carry it.
-fn list_drop_tail(shell: &Shell, p: &Palette, ungrouped_header: bool, cx: &Context<Shell>) -> Div {
+pub(super) fn list_drop_tail(shell: &Shell, p: &Palette, ungrouped_header: bool, cx: &Context<Shell>) -> Div {
     let into_ungrouped = ConnDropTarget::Row(DropPos::IntoGroup(None));
     let target = shell.conn_drop.as_ref();
     div()
@@ -1547,7 +326,7 @@ fn list_drop_tail(shell: &Shell, p: &Palette, ungrouped_header: bool, cx: &Conte
         })
 }
 
-fn render_section(
+pub(super) fn render_section(
     shell: &Shell,
     p: &Palette,
     id_scope: &'static str,
@@ -1795,7 +574,11 @@ fn render_section(
                     }
                     _ => None,
                 };
-                connection_row(
+                let expanded = shell
+                    .databases
+                    .contains_key(&conn.id)
+                    .then(|| shell.sidebar_expanded.contains(&conn.id));
+                let row = connection_row(
                     p,
                     ConnRowProps {
                         prefix,
@@ -1809,15 +592,19 @@ fn render_section(
                         reorder,
                         dimmed: draggable && dragged == Some(conn.id.as_str()),
                         bar,
+                        expanded,
                     },
                     cx,
-                )
+                );
+                div()
+                    .child(row)
+                    .children(super::sidebar::database_rows(shell, p, prefix, conn, cx))
             }))
         })
 }
 
 /// The inline group-name input (new group or rename) with its error under it.
-fn group_edit_row(shell: &Shell, p: &Palette) -> Div {
+pub(super) fn group_edit_row(shell: &Shell, p: &Palette) -> Div {
     let Some(edit) = shell.group_edit.as_ref() else {
         return div();
     };
@@ -1839,7 +626,7 @@ fn group_edit_row(shell: &Shell, p: &Palette) -> Div {
         })
 }
 
-fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<Shell>) -> impl IntoElement {
+pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<Shell>) -> impl IntoElement {
     let ConnRowProps {
         prefix,
         conn,
@@ -1852,9 +639,11 @@ fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<Shell>) -> 
         reorder,
         dimmed,
         bar,
+        expanded,
     } = props;
     let id = conn.id.clone();
     let star_id = conn.id.clone();
+    let toggle_id = conn.id.clone();
     let row_weak = cx.entity().downgrade();
     let row_menu = connection_menu(row_weak.clone(), conn, groups.to_vec());
     let button_menu = connection_menu(row_weak, conn, groups.to_vec());
@@ -1943,6 +732,31 @@ fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<Shell>) -> 
                 .flex()
                 .items_center()
                 .gap_1p5()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{prefix}-expand-{}", conn.id)))
+                        .flex_none()
+                        .size(px(12.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when_some(expanded, |d, expanded| {
+                            d.cursor_pointer()
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_sidebar_connection(&toggle_id, cx);
+                                }))
+                                .child(
+                                    Icon::new(if expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .size(px(11.))
+                                    .text_color(rgb(p.muted)),
+                                )
+                        }),
+                )
                 .child(engine_badge(conn.engine, px(18.), cx))
                 .child(
                     div()
@@ -2008,7 +822,7 @@ fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<Shell>) -> 
         .when(visible_tags > 0, |d| {
             d.child(
                 div()
-                    .pl(px(22.))
+                    .pl(px(40.))
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -2054,7 +868,7 @@ fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<Shell>) -> 
 }
 
 /// The connection actions menu (right-click on a row, or its `⋯` button).
-fn connection_menu(
+pub(super) fn connection_menu(
     shell: WeakEntity<Shell>,
     conn: &ConnectionConfig,
     groups: Vec<String>,
@@ -2186,72 +1000,6 @@ fn connection_menu(
     }
 }
 
-fn live_agents(
-    shell: &Shell,
-    key: &WorktreeKey,
-    total: usize,
-    filtered: &FilteredExplorer,
-    cx: &Context<Shell>,
-) -> Div {
-    let p = palette(cx);
-    let rows: Vec<_> = filtered
-        .agent_session_ids
-        .iter()
-        .filter_map(|session_id| {
-            let agent = shell.agents.get(session_id)?;
-            let name = shell.agent_name(session_id)?;
-            let target = session_id.clone();
-            let running = agent.exit.is_none();
-            Some(
-                row(0)
-                    .id(SharedString::from(format!("live-agent-{session_id}")))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(p.hover)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.focus_agent(&target, window, cx);
-                    }))
-                    .child(
-                        Icon::new(agent_icon(&agent.id))
-                            .size(px(13.))
-                            .text_color(rgb(
-                                if agent.id == AgentId::BuiltIn(BuiltInAgent::ClaudeCode) {
-                                    p.accent
-                                } else {
-                                    p.muted
-                                },
-                            )),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().child(name))
-                    .child(
-                        div()
-                            .flex_none()
-                            .type_role(TypeRole::Micro)
-                            .text_color(rgb(if running { p.success } else { p.muted }))
-                            .child(if running { "● running" } else { "exited" }),
-                    ),
-            )
-        })
-        .collect();
-    if rows.is_empty() {
-        return div();
-    }
-    let collapse_key = format!("agents:{}", key.as_slug());
-    let collapsed = !filtered.query_active && shell.is_tree_node_collapsed(&collapse_key);
-    div()
-        .child(section_count_heading(
-            collapse_key,
-            collapsed,
-            0,
-            "Agents",
-            rows.len(),
-            total,
-            filtered.query_active,
-            None,
-            cx,
-        ))
-        .when(!collapsed, |d| d.children(rows))
-}
-
 pub(super) fn retry_button(
     id: String,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -2260,7 +1008,7 @@ pub(super) fn retry_button(
 }
 
 /// Inline error for a failed database list, with the SSH host-key prompt when applicable.
-fn database_error(id: &str, err: &LoadError, cx: &Context<Shell>) -> Div {
+pub(super) fn database_error(id: &str, err: &LoadError, cx: &Context<Shell>) -> Div {
     let p = palette(cx);
     let box_ = div()
         .px_3()
@@ -2352,7 +1100,7 @@ fn database_error(id: &str, err: &LoadError, cx: &Context<Shell>) -> Div {
 }
 
 /// Sidebar View options menu: group by, sort, group order, tags and favorites filter.
-fn connection_view_menu(
+pub(super) fn connection_view_menu(
     menu: PopupMenu,
     this: &WeakEntity<Shell>,
     cur: ConnectionViewPrefs,
