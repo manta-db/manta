@@ -1,147 +1,102 @@
-//! Unified Right Dock (`360px` default, `280..560px` resizable) hosting contextual
-//! `Inspector` and undocked `Approvals` tabs under a `34px` `SectionTabs` header.
+//! Right panel: a card hosting one of five panels (`Database`, `Inspector`, `Approvals`,
+//! `History`, `Usage`), switched by the toggles at the right of the workspace tab row.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_app::state::{HistoryEntry, RightDockTab, APPROVALS_EMPTY_TEXT, waiting_count};
-use manta_app::ui::chrome::{section_tab_item, ui_rem};
+use manta_app::state::{APPROVALS_EMPTY_TEXT, RightDockTab, waiting_count};
+use manta_app::ui::chrome::{CornerExt as _, TypeStyleExt as _, pane_header_frame};
 use manta_app::ui::components::{empty_view, icon_button};
 use manta_app::ui::shortcuts::CloseOverlay;
 use manta_app::ui::theme_runtime::palette;
-use manta_app::ui::tokens::TAB_STRIP_HEIGHT;
-use manta_core::approval::ApprovalRecord;
+use manta_app::ui::tokens::TypeRole;
 
 use crate::panes::Shell;
+use crate::panes::workspace_pane::CARD_CONTENT_INSET;
 use crate::views::approval_drawer::{self, ApprovalCard};
 
-/// Snapshot of undocked approvals and session history rendered by the `Approvals` tab.
-struct ApprovalsViewData<'a> {
-    cards: Vec<Entity<ApprovalCard>>,
-    waiting: usize,
-    history: Vec<&'a HistoryEntry>,
-}
-
-fn collect_approvals_data<'a>(shell: &'a Shell) -> ApprovalsViewData<'a> {
-    let mut undocked_records: Vec<&ApprovalRecord> = Vec::new();
-    let mut flashing: Vec<&str> = Vec::new();
-    let mut history: Vec<&HistoryEntry> = Vec::new();
-
-    if let (Some(active_key), Some(active_wt)) = (
-        shell.state.active_worktree_key(),
-        shell.state.active_worktree(),
-    ) {
-        let docked = active_wt.visible_agent_sessions();
-        undocked_records.extend(
-            active_wt
-                .cards()
-                .filter(|r| !docked.contains(&r.request.agent_session_id.as_str())),
-        );
-        let mut others: Vec<_> = shell
-            .state
-            .worktrees()
-            .filter(|(wk, _)| *wk != active_key)
-            .collect();
-        others.sort_by(|(a, _), (b, _)| {
-            (&a.connection_id, &a.database).cmp(&(&b.connection_id, &b.database))
-        });
-        for (_, wt) in others {
-            undocked_records.extend(wt.cards());
-        }
-        flashing.extend(
-            active_wt
-                .finished_cards
-                .iter()
-                .map(|c| c.record.request.id.as_str()),
-        );
-        history.extend(active_wt.session_history.iter().filter(|h| {
-            h.approval_id
-                .as_deref()
-                .is_none_or(|id| !flashing.contains(&id))
-        }));
-    } else {
-        let mut worktrees: Vec<_> = shell.state.worktrees().collect();
-        worktrees.sort_by(|(a, _), (b, _)| {
-            (&a.connection_id, &a.database).cmp(&(&b.connection_id, &b.database))
-        });
-        for (_, wt) in &worktrees {
-            undocked_records.extend(wt.cards());
-            flashing.extend(
-                wt.finished_cards
-                    .iter()
-                    .map(|c| c.record.request.id.as_str()),
-            );
-        }
-        for (_, wt) in &worktrees {
-            history.extend(wt.session_history.iter().filter(|h| {
-                h.approval_id
-                    .as_deref()
-                    .is_none_or(|id| !flashing.contains(&id))
-            }));
-        }
-    }
-
-    let waiting = waiting_count(undocked_records.iter().copied());
-    let cards = undocked_records
+/// Every pending card, active worktree first, paired with the waiting count.
+fn collect_approvals(shell: &Shell) -> (Vec<Entity<ApprovalCard>>, usize) {
+    let records = shell.state.ordered_cards();
+    let waiting = waiting_count(records.iter().copied());
+    let cards = records
         .into_iter()
         .filter_map(|r| shell.cards.get(&r.request.id).map(|(card, _)| card.clone()))
         .collect();
-
-    ApprovalsViewData {
-        cards,
-        waiting,
-        history,
-    }
+    (cards, waiting)
 }
 
-pub fn render(shell: &Shell, inspector: Option<AnyElement>, cx: &mut Context<Shell>) -> Div {
+/// One pill per panel for the tab row. The active pill is filled; Approvals carries the pending
+/// count so a waiting approval is always visible, whether or not the panel is open.
+pub fn panel_toggles(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     let p = palette(cx);
-    let data = collect_approvals_data(shell);
-    let active_tab = shell.right_dock.tab;
-
-    let header = div()
-        .h(ui_rem(TAB_STRIP_HEIGHT))
+    let waiting = waiting_count(shell.state.ordered_cards());
+    div()
         .flex()
         .flex_none()
         .items_center()
-        .pr_1p5()
-        .bg(rgb(p.tabbar))
-        .border_b_1()
-        .border_color(rgb(p.border))
+        .gap_1()
+        .children(RightDockTab::ALL.into_iter().map(|t| {
+            let active = shell.right_dock.open && shell.right_dock.tab == t;
+            div()
+                .id(SharedString::from(format!("right-panel-toggle-{}", t.key())))
+                .h(px(28.))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .corner_md()
+                .type_role(TypeRole::Body)
+                .text_color(rgb(if active { p.text } else { p.muted }))
+                .cursor_pointer()
+                .when(active, |d| d.bg(rgb(p.selected)))
+                .hover(|s| s.bg(rgb(p.hover)))
+                .child(t.label())
+                .when(t == RightDockTab::Approvals && waiting > 0, |d| {
+                    d.child(
+                        div()
+                            .px_1p5()
+                            .rounded_full()
+                            .bg(rgb(p.accent_fill))
+                            .text_color(rgb(p.on_accent))
+                            .type_role(TypeRole::Micro)
+                            .child(waiting.to_string()),
+                    )
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.toggle_right_dock_tab(t, cx);
+                }))
+        }))
+}
+
+pub fn render(
+    shell: &Shell,
+    inspector: Option<AnyElement>,
+    database: Option<AnyElement>,
+    cx: &mut Context<Shell>,
+) -> Div {
+    let p = palette(cx);
+    let tab = shell.right_dock.tab;
+    let (cards, waiting) = collect_approvals(shell);
+    let subtitle = (tab == RightDockTab::Approvals && waiting > 0)
+        .then(|| format!("{waiting} waiting"));
+
+    let header = pane_header_frame(&p)
         .child(
-            section_tab_item(
-                "right-dock-tab-inspector",
-                "Inspector",
-                None,
-                false,
-                active_tab == RightDockTab::Inspector,
-                false,
-                &p,
-            )
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.open_right_dock_tab(RightDockTab::Inspector, cx);
-            })),
+            div()
+                .type_role(TypeRole::Body)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(p.text))
+                .child(tab.label()),
         )
-        .child(
-            section_tab_item(
-                "right-dock-tab-approvals",
-                "Approvals",
-                (data.waiting > 0).then_some(data.waiting),
-                false,
-                active_tab == RightDockTab::Approvals,
-                true,
-                &p,
-            )
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.open_right_dock_tab(RightDockTab::Approvals, cx);
-            })),
-        )
+        .children(subtitle.map(|s| div().text_color(rgb(p.muted)).child(s)))
         .child(div().flex_1())
         .child(
             icon_button(
                 "right-dock-close",
                 IconName::Close,
-                "Close Right Dock (Ctrl+Shift+B)",
+                "Close Right Panel (Ctrl+Shift+B)",
             )
             .xsmall()
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -149,54 +104,34 @@ pub fn render(shell: &Shell, inspector: Option<AnyElement>, cx: &mut Context<She
             })),
         );
 
-    let body = match active_tab {
-        RightDockTab::Database | RightDockTab::History | RightDockTab::Usage => {
-            div().flex_1().min_h_0().child(empty_view(
-                IconName::PanelRightOpen,
-                active_tab.label(),
-                cx,
-            ))
-        }
+    let placeholder = |text: &'static str| {
+        div()
+            .flex_1()
+            .min_h_0()
+            .child(empty_view(IconName::PanelRightOpen, text, cx))
+    };
+    let body = match tab {
+        RightDockTab::Database => match database {
+            Some(el) => div().flex_1().min_h_0().flex().flex_col().child(el),
+            None => placeholder("Database"),
+        },
+        RightDockTab::History | RightDockTab::Usage => placeholder(tab.label()),
         RightDockTab::Inspector => match inspector {
             Some(el) => div().flex_1().min_h_0().flex().flex_col().child(el),
-            None => div().flex_1().min_h_0().child(empty_view(
-                IconName::PanelRightOpen,
-                "Select a cell, table, or session to inspect",
-                cx,
-            )),
+            None => placeholder("Select a cell, table, or session to inspect"),
         },
-        RightDockTab::Approvals => {
-            let toggle_history = cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.history_open = !this.history_open;
-                cx.notify();
-            });
-            approval_drawer::content(
-                cx,
-                data.cards,
-                APPROVALS_EMPTY_TEXT,
-                data.history,
-                shell.history_open,
-                toggle_history,
-            )
-        }
+        RightDockTab::Approvals => approval_drawer::content(cx, cards, APPROVALS_EMPTY_TEXT),
     };
 
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .bg(rgb(p.sidebar2))
-        .border_l_1()
-        .border_color(rgb(p.border))
-        .child(
-            div()
-                .id("right-dock")
-                .track_focus(&shell.right_dock_focus)
-                .size_full()
-                .flex()
-                .flex_col()
-                .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| this.close_right_dock(cx)))
-                .child(header)
-                .child(body),
-        )
+    div().size_full().child(
+        div()
+            .id("right-dock")
+            .track_focus(&shell.right_dock_focus)
+            .size_full()
+            .flex()
+            .flex_col()
+            .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| this.close_right_dock(cx)))
+            .child(header)
+            .child(body.pb(px(CARD_CONTENT_INSET))),
+    )
 }

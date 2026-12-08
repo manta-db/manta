@@ -1,7 +1,7 @@
 //! Root view: Explorer | Workspace (or ConnectionHub) | RightDock, in resizable panes.
 
 mod explorer_pane;
-mod workspace_pane;
+pub(crate) mod workspace_pane;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -59,7 +59,7 @@ use manta_app::state::{
 use manta_app::table_ops::{TableOpKind, TableOpState};
 use manta_app::table_prefs::default_table_prefs_path;
 use manta_app::ui::brand::agent_icon;
-use manta_app::ui::chrome::{TypeStyleExt as _, env_label};
+use manta_app::ui::chrome::{TypeStyleExt as _, card_frame, env_label};
 use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, PaletteTarget};
 use manta_app::settings_state::{SettingsRoute, SettingsSection};
 use manta_app::ui::prefs::{
@@ -78,7 +78,7 @@ use manta_app::ui::theme_runtime::{
     ui_scale_factor,
 };
 use manta_app::ui::tokens::{
-    EXPLORER_DEFAULT_WIDTH, EXPLORER_MAX_WIDTH, EXPLORER_MIN_WIDTH, GridDensity,
+    CARD_GAP, EXPLORER_DEFAULT_WIDTH, EXPLORER_MAX_WIDTH, EXPLORER_MIN_WIDTH, GridDensity,
     RIGHT_DOCK_DEFAULT_WIDTH, RIGHT_DOCK_MAX_WIDTH, RIGHT_DOCK_MIN_WIDTH, TypeRole, UiScale,
 };
 use manta_core::agent::{AgentId, BuiltInAgent, SessionBundle};
@@ -360,7 +360,6 @@ pub struct Shell {
     /// child (a grid scroll) does not rebuild it; it re-renders when `Shell` notifies.
     explorer_slot: Entity<ShellSlot>,
     /// The session history in the drawer is unfolded.
-    pub(crate) history_open: bool,
     /// The tab strip's "+" menu.
     plus_menu: PlusMenuState,
     /// The tab being dragged and where it would land (set by drag-move handlers).
@@ -591,7 +590,6 @@ impl Shell {
             cards: HashMap::new(),
             right_dock,
             explorer_slot,
-            history_open: false,
             plus_menu,
             tab_drag: None,
             palette,
@@ -3167,6 +3165,12 @@ impl Shell {
 
     pub(crate) fn open_right_dock_tab(&mut self, tab: RightDockTab, cx: &mut Context<Self>) {
         self.right_dock.open_tab(tab);
+        self.sync_right_dock_pref(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_right_dock_tab(&mut self, tab: RightDockTab, cx: &mut Context<Self>) {
+        self.right_dock.toggle_tab(tab);
         self.sync_right_dock_pref(cx);
         cx.notify();
     }
@@ -8216,11 +8220,6 @@ impl Render for Shell {
         } else {
             0.
         });
-        let dock_br = px(if right_dock_visible && !show_usage_bar {
-            corners.bottom_right
-        } else {
-            0.
-        });
         if right_dock_visible && self.right_dock.tab == RightDockTab::Inspector {
             self.sync_active_inspector(window, cx);
         }
@@ -8360,7 +8359,15 @@ impl Render for Shell {
                                 .fixed()
                                 .visible(right_dock_visible)
                                 .children(right_dock_visible.then(|| {
-                                    right_dock::render(self, inspector, cx).rounded_br(dock_br)
+                                    div()
+                                        .size_full()
+                                        .mr(px(CARD_GAP))
+                                        .mb(px(CARD_GAP))
+                                        .child(
+                                            card_frame(&p, false).size_full().child(
+                                                right_dock::render(self, inspector, None, cx),
+                                            ),
+                                        )
                                 })),
                         )
                 }),

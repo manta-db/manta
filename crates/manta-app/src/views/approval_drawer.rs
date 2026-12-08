@@ -516,41 +516,8 @@ pub fn card_stack(id: impl Into<ElementId>, cards: Vec<Entity<ApprovalCard>>) ->
         .children(cards)
 }
 
-/// Approvals body hosted inside `RightDock`: cards that are not docked under a visible agent
-/// pane, then the collapsible session history (newest first; entries still shown on a card are
-/// left out).
-pub fn content(
-    cx: &App,
-    cards: Vec<Entity<ApprovalCard>>,
-    empty_text: &'static str,
-    history: Vec<&HistoryEntry>,
-    history_open: bool,
-    on_toggle_history: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Div {
-    let p = palette(cx);
-    let toggle = div()
-        .id("toggle-history")
-        .flex()
-        .items_center()
-        .gap_1()
-        .px_3()
-        .py_1p5()
-        .border_t_1()
-        .border_color(rgb(p.border))
-        .type_role(TypeRole::Secondary)
-        .text_color(rgb(p.muted))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(p.hover)))
-        .on_click(on_toggle_history)
-        .child(
-            Icon::new(if history_open {
-                IconName::ChevronDown
-            } else {
-                IconName::ChevronRight
-            })
-            .size_3(),
-        )
-        .child(format!("Session history ({})", history.len()));
+/// Approvals body hosted inside the right panel: every pending card, or `empty_text`.
+pub fn content(cx: &App, cards: Vec<Entity<ApprovalCard>>, empty_text: &'static str) -> Div {
     let body = if cards.is_empty() {
         div()
             .flex_1()
@@ -563,24 +530,10 @@ pub fn content(
             .min_h_0()
             .into_any_element()
     };
-    div()
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .child(body)
-        .child(toggle)
-        .when(history_open, |d| {
-            d.child(
-                div()
-                    .id("session-history")
-                    .max_h(px(280.))
-                    .overflow_y_scroll()
-                    .children(history.into_iter().rev().map(|e| history_row(cx, e))),
-            )
-        })
+    div().flex_1().min_h_0().flex().flex_col().child(body)
 }
 
+#[allow(dead_code)] // reused by the History panel
 fn history_row(cx: &App, entry: &HistoryEntry) -> Div {
     let p = palette(cx);
     let color = if entry.outcome.starts_with('✓') || entry.outcome.starts_with("executed") {

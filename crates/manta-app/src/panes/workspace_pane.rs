@@ -34,6 +34,7 @@ use crate::views::approval_drawer::{ApprovalCard, card_stack};
 use crate::views::connection_hub;
 use crate::views::import_status::{self, ImportToastActions};
 use crate::views::plus_menu::plus_menu;
+use crate::views::right_dock;
 use crate::views::routine_view::routine_icon;
 
 /// Card views of the worktree's approvals for which `keep(agent_session_id)` holds.
@@ -589,6 +590,7 @@ fn tab_row(
                     this.drop_tab(dragged, DropAnchor::TabRow, window, cx);
                 })),
         )
+        .child(right_dock::panel_toggles(shell, cx))
 }
 
 /// A layout's pill in the tab row, named by its lead pane (icon, title, running dot). The
@@ -1175,7 +1177,7 @@ fn pane_header(
 
 /// How far a card's view sits in from the card's left, right and bottom edges: GPUI clips to
 /// rectangles only, so a view's square corner must fall inside the card's rounded corner.
-const CARD_CONTENT_INSET: f32 = RADIUS_LG * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
+pub(crate) const CARD_CONTENT_INSET: f32 = RADIUS_LG * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
 
 /// A pane as a card: its header over its view, with the accent border while focused.
 fn pane_card(
