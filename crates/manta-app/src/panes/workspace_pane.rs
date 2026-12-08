@@ -628,6 +628,9 @@ fn tab_row(
                 ))
                 .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
                     this.drop_tab(dragged, DropAnchor::TabRow, window, cx);
+                }))
+                .on_drop(cx.listener(move |this, dragged: &DraggedObject, window, cx| {
+                    this.drop_object(dragged, DropAnchor::TabRow, window, cx);
                 })),
         )
         .child(right_dock::panel_toggles(shell, cx))
@@ -700,6 +703,9 @@ fn layout_tab_item(
         )
         .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
             this.drop_tab(dragged, DropAnchor::TabRow, window, cx);
+        }))
+        .on_drop(cx.listener(move |this, dragged: &DraggedObject, window, cx| {
+            this.drop_object_on_layout(dragged, id, window, cx);
         }))
         .on_drop(cx.listener(move |this, dragged: &DraggedLayout, _, cx| {
             if dragged.key == reorder_key {
@@ -810,6 +816,36 @@ impl Render for DraggedLayout {
     }
 }
 
+/// A table being dragged from the Database panel.
+#[derive(Clone)]
+pub(crate) struct DraggedObject {
+    pub key: WorktreeKey,
+    pub object: String,
+    pub icon: IconName,
+}
+
+/// The ghost that follows the pointer: icon + object name on `selected` with `popover_border`.
+impl Render for DraggedObject {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .h(ui_rem(28.))
+            .px_3()
+            .corner_md()
+            .bg(rgb(p.selected))
+            .border_1()
+            .border_color(rgb(p.popover_border))
+            .shadow_lg()
+            .type_role(TypeRole::Body)
+            .text_color(rgb(p.text))
+            .child(Icon::new(self.icon).size_3p5())
+            .child(self.object.clone())
+    }
+}
+
 /// The pane being dragged and its current drop target.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TabDrag {
@@ -908,11 +944,16 @@ fn pane_drop_area(
     content: AnyElement,
     cx: &mut Context<Shell>,
 ) -> Div {
-    let zone = match shell.tab_drag.as_ref().and_then(|d| d.target) {
+    let target = shell
+        .tab_drag
+        .as_ref()
+        .and_then(|d| d.target)
+        .or(shell.object_drop);
+    let zone = match target {
         Some(DropTarget::Pane(p, zone)) if cx.has_active_drag() && p == pane => Some(zone),
         _ => None,
     };
-    let key = key.clone();
+    let (key, object_key) = (key.clone(), key.clone());
     div()
         .relative()
         .flex_1()
@@ -941,8 +982,33 @@ fn pane_drop_area(
                 this.set_drop_target(&key, tab, Some(DropTarget::Pane(pane, zone)), cx);
             }),
         )
+        .on_drag_move(
+            cx.listener(move |this, e: &DragMoveEvent<DraggedObject>, _, cx| {
+                if !e.bounds.contains(&e.event.position) {
+                    this.leave_object_drop(
+                        |t| matches!(t, DropTarget::Pane(p, _) if *p == pane),
+                        cx,
+                    );
+                    return;
+                }
+                if e.drag(cx).key != object_key {
+                    return;
+                }
+                let at = e.event.position - e.bounds.origin;
+                let zone = pane_drop_zone(
+                    f32::from(at.x),
+                    f32::from(at.y),
+                    f32::from(e.bounds.size.width),
+                    f32::from(e.bounds.size.height),
+                );
+                this.set_object_drop(&object_key, Some(DropTarget::Pane(pane, zone)), cx);
+            }),
+        )
         .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
             this.drop_tab(dragged, DropAnchor::Pane(pane), window, cx);
+        }))
+        .on_drop(cx.listener(move |this, dragged: &DraggedObject, window, cx| {
+            this.drop_object(dragged, DropAnchor::Pane(pane), window, cx);
         }))
         .child(content)
         .when_some(zone, |d, zone| d.child(drop_overlay(zone, cx)))

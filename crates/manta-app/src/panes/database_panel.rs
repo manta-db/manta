@@ -20,7 +20,8 @@ use manta_app::explorer::{
     group_routines, kind_heading, shows_schema_level, tree_schemas,
 };
 use manta_app::grid::{object_ref, split_object_ref};
-use manta_app::state::TabKind;
+use manta_app::state::{SplitSide, TabKind};
+use super::workspace_pane::DraggedObject;
 use manta_app::table_ops::TableOpKind;
 use manta_core::connection::{AccessMode, EngineKind};
 use manta_drivers::sql_util::quote_qualified;
@@ -588,6 +589,7 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
     } = ctx;
     let p = palette(cx);
     let weak_shell = cx.entity().downgrade();
+    let has_focus = shell.state.worktree(key).is_some_and(|wt| wt.active_tab().is_some());
     let (header, depth, schema_collapsed) = match &group.schema {
         Some(schema) if with_schema => {
             let collapse_key = format!("schema:{}:{schema}", key.as_slug());
@@ -746,6 +748,11 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
                             let object = object_ref(engine, group.schema.as_deref(), name);
                             let menu_object = object.clone();
                             let target = key.clone();
+                            let payload = DraggedObject {
+                                key: key.clone(),
+                                object: object.clone(),
+                                icon,
+                            };
                             let is_active = active_object == Some(object.as_str());
                             row(depth)
                                 .id(SharedString::from(format!(
@@ -777,6 +784,7 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
                                     this.focus.focus(window, cx);
                                     this.open_object(&target, object.clone(), cx);
                                 }))
+                                .on_drag(payload, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
                                 .context_menu(object_context_menu(
                                     weak_shell.clone(),
                                     ObjectMenuCtx {
@@ -786,6 +794,7 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
                                         open_icon: icon,
                                         is_table,
                                         read_only,
+                                        has_focus,
                                     },
                                 ))
                                 .into_any_element()
@@ -953,6 +962,8 @@ struct ObjectMenuCtx {
     open_icon: IconName,
     is_table: bool,
     read_only: bool,
+    /// Whether a pane is focused, so a table can open beside it.
+    has_focus: bool,
 }
 
 fn object_context_menu(
@@ -967,8 +978,10 @@ fn object_context_menu(
             open_icon,
             is_table,
             read_only,
+            has_focus,
         } = &ctx;
         let (shell_open, key_open, obj_open) = (shell.clone(), key.clone(), object.clone());
+        let (shell_beside, key_beside, obj_beside) = (shell.clone(), key.clone(), object.clone());
         let (shell_struct, key_struct, obj_struct) = (shell.clone(), key.clone(), object.clone());
         let (shell_query, key_query, obj_query) = (shell.clone(), key.clone(), object.clone());
         let engine = *engine;
@@ -982,6 +995,33 @@ fn object_context_menu(
                             .update(cx, |this, cx| {
                                 this.focus.focus(window, cx);
                                 this.open_object(&key_open, obj_open.clone(), cx);
+                            })
+                            .ok();
+                    }),
+            )
+            .item(
+                PopupMenuItem::new("Open Beside Focused Pane")
+                    .icon(IconName::Columns2)
+                    .disabled(!*has_focus)
+                    .on_click(move |_, window, cx| {
+                        shell_beside
+                            .update(cx, |this, cx| {
+                                this.focus.focus(window, cx);
+                                let Some(target) = this
+                                    .state
+                                    .worktree(&key_beside)
+                                    .and_then(|wt| wt.active_tab())
+                                else {
+                                    return;
+                                };
+                                this.open_object_beside(
+                                    &key_beside,
+                                    obj_beside.clone(),
+                                    target,
+                                    SplitSide::Right,
+                                    window,
+                                    cx,
+                                );
                             })
                             .ok();
                     }),

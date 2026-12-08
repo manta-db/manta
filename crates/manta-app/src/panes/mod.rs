@@ -54,7 +54,7 @@ use manta_app::mcp::{
 use manta_app::sql_complete::CompletionSchema;
 use manta_app::query_library::QueryLibrary;
 use manta_app::state::{
-    DropAnchor, DropTarget, LayoutId, PaneDrop, RightDockState, RightDockTab, TabId, TabKind,
+    DropAnchor, DropTarget, LayoutId, PaneDrop, RightDockState, RightDockTab, SplitSide, TabId, TabKind,
     WorkspaceState, notification_body, now_ms,
 };
 use manta_app::table_ops::{TableOpKind, TableOpState};
@@ -150,7 +150,7 @@ use crate::views::tabular_grid::{
 use crate::views::title_bar::{self, TitleBarProps};
 use crate::views::usage_bar;
 use explorer_pane::{ConnDropTarget, DraggedConnection, DraggedGroup};
-use workspace_pane::{DraggedLayout, DraggedTab, TabDrag};
+use workspace_pane::{DraggedLayout, DraggedObject, DraggedTab, TabDrag};
 
 /// Size of a new agent PTY until the terminal view lays out and resizes it.
 const INITIAL_GRID: (u16, u16) = (80, 24);
@@ -369,6 +369,8 @@ pub struct Shell {
     plus_menu: PlusMenuState,
     /// The tab being dragged and where it would land (set by drag-move handlers).
     tab_drag: Option<TabDrag>,
+    /// Where the table being dragged from the Database panel would land.
+    object_drop: Option<DropTarget>,
     /// The command palette (Ctrl+K).
     palette: PaletteState,
     /// Keyboard focus of the shell itself, so the app shortcuts work while no control has
@@ -601,6 +603,7 @@ impl Shell {
             database_slot,
             plus_menu,
             tab_drag: None,
+            object_drop: None,
             palette,
             focus,
             agent_error: None,
@@ -1881,6 +1884,91 @@ impl Shell {
         cx.notify();
     }
 
+    /// Opens `object` in a new pane on `side` of pane `target` (even when it is open
+    /// elsewhere) and focuses it.
+    pub(crate) fn open_object_beside(
+        &mut self,
+        key: &WorktreeKey,
+        object: String,
+        target: TabId,
+        side: SplitSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.worktree_mut(key).open_tab_beside(
+            target,
+            TabKind::Table { object, jump: None },
+            side,
+        );
+        if self.state.active_worktree_key() == Some(key) {
+            self.ensure_table_views(window, cx);
+        }
+        self.sync_inspector_flags(cx);
+        cx.notify();
+    }
+
+    /// Records where the dragged table of `key` would land; only a pane's edge is usable.
+    pub(crate) fn set_object_drop(&mut self, key: &WorktreeKey, target: Option<DropTarget>, cx: &mut Context<Self>) {
+        let target = target
+            .filter(|t| matches!(t, DropTarget::Pane(pane, PaneDrop::Edge(_)) if self.state.worktree(key).is_some_and(|wt| wt.layouts().layout_of(*pane).is_some())));
+        if self.object_drop != target {
+            self.object_drop = target;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn leave_object_drop(&mut self, left: impl Fn(&DropTarget) -> bool, cx: &mut Context<Self>) {
+        if self.object_drop.as_ref().is_some_and(left) {
+            self.object_drop = None;
+            cx.notify();
+        }
+    }
+
+    /// Drops the dragged table: on a pane (`onto` must match the recorded target's anchor)
+    /// splits beside it; on the tab row opens it like a click.
+    pub(crate) fn drop_object(
+        &mut self,
+        dragged: &DraggedObject,
+        onto: DropAnchor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.object_drop.take();
+        cx.notify();
+        let key = &dragged.key;
+        if self.state.active_worktree_key() != Some(key) {
+            return;
+        }
+        match (onto, target) {
+            (DropAnchor::Pane(_), Some(t @ DropTarget::Pane(pane, PaneDrop::Edge(side))))
+                if t.anchor() == onto =>
+            {
+                self.open_object_beside(key, dragged.object.clone(), pane, side, window, cx);
+            }
+            (DropAnchor::TabRow, _) => self.open_object(key, dragged.object.clone(), cx),
+            _ => {}
+        }
+    }
+
+    /// Drops a table on a tab-row tab: opens it split-right of that layout's focused pane.
+    pub(crate) fn drop_object_on_layout(
+        &mut self,
+        dragged: &DraggedObject,
+        layout: LayoutId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.object_drop = None;
+        let key = &dragged.key;
+        if self.state.active_worktree_key() != Some(key) {
+            return;
+        }
+        let Some(focused) = self.state.worktree(key).and_then(|wt| wt.layouts().get(layout)).map(|l| l.focused) else {
+            return;
+        };
+        self.open_object_beside(key, dragged.object.clone(), focused, SplitSide::Right, window, cx);
+    }
+
     /// Shows `routine` of `key` in its Routine tab, opening one unless it is already open.
     fn open_routine(&mut self, key: &WorktreeKey, routine: RoutineInfo, cx: &mut Context<Self>) {
         self.state.worktree_mut(key).open_routine(routine);
@@ -2916,6 +3004,7 @@ impl Shell {
             }
             DropTarget::NewLayout(_) => layouts.layout_of(tab).is_some(),
         });
+        self.object_drop = None; // a stale table-drag target must not outlive a new drag
         let next = Some(TabDrag { tab, target });
         if self.tab_drag != next {
             self.tab_drag = next;

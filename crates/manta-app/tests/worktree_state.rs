@@ -686,6 +686,25 @@ fn set_divider_moves_only_the_two_neighbours_and_clamps() {
 }
 
 #[test]
+fn opening_an_object_beside_a_pane_adds_a_second_pane() {
+    let mut wt = WorktreeState::default();
+    let first = wt.open_object("orders".into());
+    let agent_pane = wt.open_tab(agent("s1"));
+    let layout_b = wt.layouts().active().unwrap();
+    let new = wt.open_tab_beside(agent_pane, table("orders"), SplitSide::Right);
+    assert_ne!(new, first);
+    let orders = wt
+        .tabs
+        .iter()
+        .filter(|t| matches!(&t.kind, TabKind::Table { object, .. } if object == "orders"))
+        .count();
+    assert_eq!(orders, 2);
+    assert_eq!(wt.layouts().active(), Some(layout_b));
+    assert_eq!(wt.layouts().panes(layout_b), vec![agent_pane, new]);
+    assert_layout_valid(&wt);
+}
+
+#[test]
 fn open_tab_beside_targets_the_pane_and_falls_back_when_gone() {
     let mut wt = WorktreeState::default();
     let a = wt.open_tab(table("a"));
