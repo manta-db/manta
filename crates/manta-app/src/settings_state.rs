@@ -509,6 +509,7 @@ mod tests {
         assert_eq!(parse_hex_rgb("a1b2c3", false), Some(0xa1b2c3));
         assert_eq!(parse_hex_rgb("#abc", false), None);
         assert_eq!(parse_hex_rgb("#abc", true), Some(0xaabbcc));
-        assert_eq!(format_hex_rgb(0xa1b2c3), "#A1B2C3");
+        let sample = 0xa1b2c3;
+        assert_eq!(format_hex_rgb(sample), "#A1B2C3");
     }
 }

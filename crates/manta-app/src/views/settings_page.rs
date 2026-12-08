@@ -41,7 +41,7 @@ use manta_app::ui::theme_catalog::{
 };
 use manta_app::ui::theme_runtime::{
     active_theme_def, all_themes, apply_preview_theme, clear_preview_theme, current_ui_prefs,
-    delete_custom_theme_and_fallback, mono_font, mono_font_size, palette,
+    delete_custom_theme_and_fallback, hsla_from_rgb, mono_font, mono_font_size, palette,
     save_custom_theme_and_activate, themes_dir, ui_scale, with_alpha,
 };
 use manta_app::ui::theme_store::{export_theme_json, slugify_theme_id};
@@ -105,10 +105,6 @@ impl ThemeGalleryFilter {
             Self::Custom => !def.built_in,
         }
     }
-}
-
-fn u32_to_hsla(rgb_hex: u32) -> Hsla {
-    rgb(rgb_hex & 0x00ff_ffff).into()
 }
 
 fn hsla_to_u32(color: Hsla) -> u32 {
@@ -492,7 +488,7 @@ impl SettingsPage {
             let initial_rgb = field.get(&state.current.core);
             let picker = cx.new(|cx| {
                 let mut st = ColorPickerState::new(window, cx);
-                st.set_value(u32_to_hsla(initial_rgb), window, cx);
+                st.set_value(hsla_from_rgb(initial_rgb), window, cx);
                 st
             });
             let hex_input = cx.new(|cx| InputState::new(window, cx).placeholder("#RRGGBB"));
@@ -542,7 +538,7 @@ impl SettingsPage {
                             {
                                 draft.state.set_core_color(field, rgb_val);
                                 picker_for_hex.update(cx, |p, cx| {
-                                    p.set_value(u32_to_hsla(rgb_val), window, cx);
+                                    p.set_value(hsla_from_rgb(rgb_val), window, cx);
                                 });
                                 preview = Some(draft.state.current.clone());
                             }
@@ -568,7 +564,7 @@ impl SettingsPage {
                                     preview = Some(draft.state.current.clone());
                                 }
                                 picker_for_hex.update(cx, |p, cx| {
-                                    p.set_value(u32_to_hsla(rgb_val), window, cx);
+                                    p.set_value(hsla_from_rgb(rgb_val), window, cx);
                                 });
                             }
                             if let Some(def) = preview {
@@ -625,7 +621,7 @@ impl SettingsPage {
         for sw in &draft.swatches {
             let rgb_val = sw.field.get(&snap.core);
             sw.picker
-                .update(cx, |p, cx| p.set_value(u32_to_hsla(rgb_val), window, cx));
+                .update(cx, |p, cx| p.set_value(hsla_from_rgb(rgb_val), window, cx));
             sw.hex_input.update(cx, |inp, cx| {
                 inp.set_value(format_hex_rgb(rgb_val), window, cx);
             });

@@ -11,12 +11,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::backup::temp_secrets::TempSecretDir;
 use manta_app::state::TabId;
-use manta_app::ui::chrome::sub_strip_frame;
+use manta_app::ui::chrome::{TypeStyleExt as _, sub_strip_frame};
 use manta_app::ui::components::{access_pill, engine_badge, env_dot, pill};
 use manta_app::ui::theme_runtime::{
     mono_font, mono_font_size, palette, terminal_font, terminal_palette, with_alpha,
 };
-use manta_app::ui::tokens::Palette;
+use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_core::agent::AgentId;
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
 use manta_drivers::ssh::ActiveTunnel;
@@ -179,7 +179,7 @@ impl AgentTab {
 }
 
 fn strip(p: &Palette) -> Div {
-    sub_strip_frame(p).gap_3().text_xs()
+    sub_strip_frame(p).gap_3().type_role(TypeRole::Secondary)
 }
 
 /// Status strip metadata for an interactive native database CLI terminal (`psql`, `mysql`,

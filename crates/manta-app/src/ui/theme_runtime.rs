@@ -153,13 +153,12 @@ pub fn build_highlight_theme(def: &ThemeDefinition, p: &Palette) -> HighlightThe
         ThemeKind::Light => ThemeMode::Light,
     };
 
-    let hsla = |v: u32| -> Hsla { rgb(v & 0x00ff_ffff).into() };
-    theme.style.editor_background = Some(hsla(p.panel));
-    theme.style.editor_foreground = Some(hsla(p.text));
-    theme.style.editor_gutter_background = Some(hsla(p.panel));
-    theme.style.editor_active_line = Some(hsla(p.hover));
-    theme.style.editor_line_number = Some(hsla(p.muted));
-    theme.style.editor_active_line_number = Some(hsla(p.text));
+    theme.style.editor_background = Some(hsla_from_rgb(p.panel));
+    theme.style.editor_foreground = Some(hsla_from_rgb(p.text));
+    theme.style.editor_gutter_background = Some(hsla_from_rgb(p.panel));
+    theme.style.editor_active_line = Some(hsla_from_rgb(p.hover));
+    theme.style.editor_line_number = Some(hsla_from_rgb(p.muted));
+    theme.style.editor_active_line_number = Some(hsla_from_rgb(p.text));
     apply_syntax_colors(def, &mut theme.style.syntax);
 
     theme
@@ -270,6 +269,11 @@ pub fn with_alpha(color: u32, alpha: f32) -> Rgba {
         a: alpha,
         ..rgb(color)
     }
+}
+
+/// Converts a `0xRRGGBB` integer to GPUI `Hsla`.
+pub fn hsla_from_rgb(rgb_hex: u32) -> Hsla {
+    rgb(rgb_hex & 0x00ff_ffff).into()
 }
 
 fn sort_custom_themes(themes: &mut [ThemeDefinition]) {
