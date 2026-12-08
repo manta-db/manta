@@ -31,8 +31,8 @@ use manta_app::grid::{
     insert_block_reason, key_columns, next_sort, nudge_column_order, page_label,
     parse_cell_input, reorder_column_layout, replace_ignore_case, resolve_columns,
     row_identity_key, row_identity_mode, row_identity_notice, row_identity_tooltip,
-    row_number_column_width, scroll_x_to_reveal_resolved, split_object_ref, total_pages,
-    unhide_and_reveal_column, unmatched_edits_warning,
+    row_number_column_width_with_metrics, scroll_x_to_reveal_resolved, split_object_ref,
+    total_pages, unhide_and_reveal_column, unmatched_edits_warning,
 };
 use manta_app::grid_copy::{
     CopyFormat, format_cell, format_draft_row, format_in_list, format_rows_with_col,
@@ -45,8 +45,8 @@ use manta_app::row_ops::{CellEdits, RowSelection, StagedChanges, parse_new_cell_
 use manta_app::state::now_ms;
 use manta_app::table_prefs::{ColumnLayoutPrefs, TablePrefsHandle, table_prefs_key};
 use manta_app::ui::chrome::{
-    ModalKind, empty_state, modal_shell, modal_spec, partition_toolbar_actions, segmented_switch,
-    status_footer_frame, view_toolbar_frame,
+    ModalKind, TypeStyleExt, empty_state, modal_shell, modal_spec, partition_toolbar_actions,
+    segmented_switch, status_footer_frame, ui_rem, view_toolbar_frame,
 };
 use manta_app::ui::components::{
     access_pill, composite, danger_button, ghost_button, icon_button, outline_button,
@@ -58,8 +58,10 @@ use manta_app::ui::shortcuts::{
     DeleteGridRows, FIND_TOOLTIP, FindInGrid, PEEK_SHORTCUT_LABEL, PeekReference, SelectCellDown,
     SelectCellLeft, SelectCellRight, SelectCellUp, TABLE_GRID, ToggleInspector, UndoStaged,
 };
-use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette, with_alpha};
-use manta_app::ui::tokens::{GridDensity, Palette, highlight_tint};
+use manta_app::ui::theme_runtime::{
+    current_ui_prefs, mono_font, mono_font_size, palette, ui_scale_factor, with_alpha,
+};
+use manta_app::ui::tokens::{GridDensity, GridMetrics, Palette, TypeRole, highlight_tint};
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, WorktreeKey};
 use manta_core::driver::{
     ColumnInfo, DriverProvider as _, ObjectSchema, PageRequest, QueryResult, ReferencingKey,
@@ -78,8 +80,8 @@ use crate::views::cell_inspector::{
 use crate::views::data_grid::{
     self, BodyCellOptions, COPIED_FEEDBACK_DELAY, ColumnPopoverItem, ColumnsPopover,
     ColumnsPopoverEvent, GridFrameState, HeaderResizeCallbacks, PinnedGridZone, WheelGlide,
-    auto_fit_column_width, column_popover_items, column_widths, quick_stats_pill,
-    selection_col_index,
+    auto_fit_column_width_with_metrics, column_popover_items, column_widths_with_metrics,
+    quick_stats_pill, selection_col_index,
 };
 use crate::views::HoistedModalChanged;
 use crate::views::export_controller::{ExportController, ExportSource};
@@ -118,7 +120,26 @@ enum GridRow {
 /// The page currently shown, with the column widths computed when it arrived.
 struct Page {
     result: QueryResult,
-    widths: Vec<Pixels>,
+    widths_cache: RefCell<(GridMetrics, Vec<Pixels>)>,
+}
+
+impl Page {
+    fn new(result: QueryResult, m: GridMetrics) -> Self {
+        let widths = column_widths_with_metrics(&result, m);
+        Self {
+            result,
+            widths_cache: RefCell::new((m, widths)),
+        }
+    }
+
+    fn sampled_widths(&self, m: GridMetrics) -> Vec<f32> {
+        let mut cache = self.widths_cache.borrow_mut();
+        if cache.0 != m {
+            cache.1 = column_widths_with_metrics(&self.result, m);
+            cache.0 = m;
+        }
+        cache.1.iter().map(|w| f32::from(*w)).collect()
+    }
 }
 
 pub struct TableView {
@@ -961,8 +982,10 @@ impl TableView {
             view.loading = false;
             match result {
                 Ok(result) => {
-                    let widths = column_widths(&result);
-                    view.page = Some(Page { result, widths });
+                    let m = current_ui_prefs(cx)
+                        .grid_density
+                        .metrics(mono_font_size(cx), ui_scale_factor(cx));
+                    view.page = Some(Page::new(result, m));
                     view.enriched_cache = None;
                     view.refresh_find(cx);
                     view.selection.clear();
@@ -1107,10 +1130,21 @@ impl TableView {
         });
     }
 
-    fn current_gutter_px(&self) -> f32 {
+    fn grid_metrics(&self, cx: &App) -> GridMetrics {
+        current_ui_prefs(cx)
+            .grid_density
+            .metrics(mono_font_size(cx), ui_scale_factor(cx))
+    }
+
+    fn current_gutter_px(&self, m: GridMetrics) -> f32 {
         let draft_count = self.staged.inserts.len();
         let loaded_count = self.page.as_ref().map_or(0, |p| p.result.rows.len());
-        row_number_column_width(self.offset + 1, draft_count + loaded_count, draft_count)
+        row_number_column_width_with_metrics(
+            self.offset + 1,
+            draft_count + loaded_count,
+            draft_count,
+            m,
+        )
     }
 
     fn effective_grid_viewport_px(&self, window: &Window) -> f32 {
@@ -1131,26 +1165,31 @@ impl TableView {
         }
     }
 
-    fn resolve_page_columns(&self, page: &Page, viewport_px: f32) -> ResolvedColumns {
-        let sampled: Vec<f32> = page.widths.iter().map(|w| f32::from(*w)).collect();
+    fn resolve_page_columns(
+        &self,
+        page: &Page,
+        viewport_px: f32,
+        m: GridMetrics,
+    ) -> ResolvedColumns {
+        let sampled = page.sampled_widths(m);
         resolve_columns(
             &page.result.columns,
             &sampled,
             &self.col_prefs,
             viewport_px,
-            self.current_gutter_px(),
+            self.current_gutter_px(m),
         )
     }
 
-    fn resolve_current_columns_fallback(&self) -> Option<ResolvedColumns> {
+    fn resolve_current_columns_fallback(&self, cx: &App) -> Option<ResolvedColumns> {
         let page = self.page.as_ref()?;
         let measured = f32::from(self.grid_viewport_width.get());
         let viewport_px = if measured > 0.0 { measured } else { 960.0 };
-        Some(self.resolve_page_columns(page, viewport_px))
+        Some(self.resolve_page_columns(page, viewport_px, self.grid_metrics(cx)))
     }
 
-    fn visible_reading_order(&self) -> Vec<usize> {
-        let Some(resolved) = self.resolve_current_columns_fallback() else {
+    fn visible_reading_order(&self, cx: &App) -> Vec<usize> {
+        let Some(resolved) = self.resolve_current_columns_fallback(cx) else {
             return Vec::new();
         };
         resolved
@@ -1160,13 +1199,18 @@ impl TableView {
             .collect()
     }
 
-    fn effective_scroll_viewport_px(&self, resolved: &ResolvedColumns, window: &Window) -> f32 {
+    fn effective_scroll_viewport_px(
+        &self,
+        resolved: &ResolvedColumns,
+        window: &Window,
+        cx: &App,
+    ) -> f32 {
         let bounds_w = f32::from(self.h_scroll.bounds().size.width);
         if bounds_w > 0.0 {
             return bounds_w;
         }
         (self.effective_grid_viewport_px(window)
-            - self.current_gutter_px()
+            - self.current_gutter_px(self.grid_metrics(cx))
             - resolved.pinned_total_px)
             .max(1.0)
     }
@@ -1178,9 +1222,10 @@ impl TableView {
             return;
         };
         let enriched = self.enriched_columns();
+        let m = self.grid_metrics(cx);
         let resolved = self
-            .resolve_current_columns_fallback()
-            .unwrap_or_else(|| self.resolve_page_columns(page, 960.0));
+            .resolve_current_columns_fallback(cx)
+            .unwrap_or_else(|| self.resolve_page_columns(page, 960.0, m));
         let items: Vec<ColumnPopoverItem> =
             column_popover_items(&enriched, &self.col_prefs, &resolved);
         self.columns_popover
@@ -1266,7 +1311,7 @@ impl TableView {
     }
 
     fn toggle_column_visible(&mut self, col_name: &str, cx: &mut Context<Self>) {
-        let Some(resolved) = self.resolve_current_columns_fallback() else {
+        let Some(resolved) = self.resolve_current_columns_fallback(cx) else {
             return;
         };
         let visible_count = resolved.pinned_indices.len() + resolved.scroll_indices.len();
@@ -1298,7 +1343,7 @@ impl TableView {
     }
 
     fn hide_column(&mut self, col_name: &str, cx: &mut Context<Self>) {
-        let Some(resolved) = self.resolve_current_columns_fallback() else {
+        let Some(resolved) = self.resolve_current_columns_fallback(cx) else {
             return;
         };
         let visible_count = resolved.pinned_indices.len() + resolved.scroll_indices.len();
@@ -1332,9 +1377,10 @@ impl TableView {
         if col >= page.result.columns.len() {
             return;
         }
-        let sampled: Vec<f32> = page.widths.iter().map(|w| f32::from(*w)).collect();
+        let m = self.grid_metrics(cx);
+        let sampled = page.sampled_widths(m);
         let viewport_px = self.effective_grid_viewport_px(window);
-        let gutter_px = self.current_gutter_px();
+        let gutter_px = self.current_gutter_px(m);
         let scrolled = -f32::from(self.h_scroll.offset().x);
         let approx_scroll_vp = {
             let bounds_w = f32::from(self.h_scroll.bounds().size.width);
@@ -1359,7 +1405,7 @@ impl TableView {
             self.refresh_find(cx);
             self.sync_columns_popover(cx);
         }
-        let scroll_vp = self.effective_scroll_viewport_px(&resolved, window);
+        let scroll_vp = self.effective_scroll_viewport_px(&resolved, window, cx);
         let offset = self.h_scroll.offset();
         let cur_scrolled = -f32::from(offset.x);
         if let Some(target_x) = scroll_x_to_reveal_resolved(&resolved, col, cur_scrolled, scroll_vp)
@@ -1874,7 +1920,11 @@ impl TableView {
         };
         let drafts: Vec<u64> = self.staged.inserts.iter().map(|d| d.id).collect();
         let total = drafts.len() + page.result.rows.len();
-        let resolved = self.resolve_page_columns(page, self.effective_grid_viewport_px(window));
+        let resolved = self.resolve_page_columns(
+            page,
+            self.effective_grid_viewport_px(window),
+            self.grid_metrics(cx),
+        );
         let visible_order: Vec<usize> = resolved
             .pinned_indices
             .iter()
@@ -1901,7 +1951,7 @@ impl TableView {
             Some(&id) => self.select_draft_cell(id, col, window, cx),
             None => self.select_loaded_cell(display - drafts.len(), col, window, cx),
         }
-        self.reveal_cell_resolved(display, col, &resolved, window);
+        self.reveal_cell_resolved(display, col, &resolved, window, cx);
     }
 
     /// Scrolls so the cell at display row `display` (drafts first) and `col` is in view.
@@ -1911,6 +1961,7 @@ impl TableView {
         col: usize,
         resolved: &ResolvedColumns,
         window: &Window,
+        cx: &App,
     ) {
         self.wheel.cancel();
         self.list_scroll
@@ -1918,7 +1969,7 @@ impl TableView {
         self.pinned_list_scroll
             .scroll_to_item(display, ScrollStrategy::Nearest);
         let offset = self.h_scroll.offset();
-        let viewport = self.effective_scroll_viewport_px(resolved, window);
+        let viewport = self.effective_scroll_viewport_px(resolved, window, cx);
         let scrolled = -f32::from(offset.x);
         if let Some(target) = scroll_x_to_reveal_resolved(resolved, col, scrolled, viewport)
             && target != scrolled
@@ -2032,7 +2083,7 @@ impl TableView {
             return;
         };
         let needle = find.query.read(cx).value().to_string();
-        let visible_order = self.visible_reading_order();
+        let visible_order = self.visible_reading_order(cx);
         let matches = match &self.page {
             Some(page) if !visible_order.is_empty() && !needle.is_empty() => {
                 let pk_cols: Vec<usize> = self
@@ -2106,9 +2157,12 @@ impl TableView {
         if let Some(&(r, c)) = find.matches.get(find.current) {
             self.select_loaded_cell(r, c, window, cx);
             if let Some(page) = &self.page {
-                let resolved =
-                    self.resolve_page_columns(page, self.effective_grid_viewport_px(window));
-                self.reveal_cell_resolved(self.staged.inserts.len() + r, c, &resolved, window);
+                let resolved = self.resolve_page_columns(
+                    page,
+                    self.effective_grid_viewport_px(window),
+                    self.grid_metrics(cx),
+                );
+                self.reveal_cell_resolved(self.staged.inserts.len() + r, c, &resolved, window, cx);
             }
             query.update(cx, |input, cx| input.focus(window, cx));
         }
@@ -2176,7 +2230,7 @@ impl TableView {
         }
         let target_idx = self.find.as_ref().map_or(0, |f| f.current);
         self.refresh_find(cx);
-        let visible_order = self.visible_reading_order();
+        let visible_order = self.visible_reading_order(cx);
         let Some(find) = &mut self.find else {
             return;
         };
@@ -2237,7 +2291,7 @@ impl TableView {
                 .py_1()
                 .border_b_1()
                 .border_color(rgb(p.border))
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .child(div().w(px(200.)).child(Input::new(&find.query).xsmall()))
                 .child(div().min_w(px(64.)).text_color(rgb(p.muted)).child(count))
                 .child(
@@ -2297,7 +2351,7 @@ impl TableView {
             && let Some(page) = &self.page
             && !page.result.columns.is_empty()
         {
-            let first_col = self.visible_reading_order().into_iter().next().unwrap_or(0);
+            let first_col = self.visible_reading_order(cx).into_iter().next().unwrap_or(0);
             if let Some(first_draft) = self.staged.inserts.first() {
                 self.select_draft_cell(first_draft.id, first_col, window, cx);
             } else if !page.result.rows.is_empty() {
@@ -3442,10 +3496,13 @@ impl TableView {
                 this.add_empty_row(window, cx)
             }));
 
-        let resolved_cols = self
-            .page
-            .as_ref()
-            .map(|page| self.resolve_page_columns(page, self.effective_grid_viewport_px(window)));
+        let resolved_cols = self.page.as_ref().map(|page| {
+            self.resolve_page_columns(
+                page,
+                self.effective_grid_viewport_px(window),
+                self.grid_metrics(cx),
+            )
+        });
         let total_cols = self.page.as_ref().map_or(0, |page| page.result.columns.len());
         let hidden_cols = resolved_cols.as_ref().map_or(0, |r| r.hidden_count);
         let pinned_cols = resolved_cols.as_ref().map_or(0, |r| r.pinned_indices.len());
@@ -3700,8 +3757,8 @@ impl TableView {
                     div()
                         .flex_none()
                         .truncate()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
+                        .type_role(TypeRole::SectionTitle)
+                        .text_color(rgb(p.text))
                         .child(self.object.clone()),
                 )
             })
@@ -3722,7 +3779,7 @@ impl TableView {
                                     .min_w_0()
                                     .max_w_full()
                                     .truncate()
-                                    .text_xs()
+                                    .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.warning))
                                     .tooltip(move |window, cx| {
                                         Tooltip::new(format!("Editing disabled: {reason}"))
@@ -3740,7 +3797,7 @@ impl TableView {
                                     .min_w_0()
                                     .max_w_full()
                                     .truncate()
-                                    .text_xs()
+                                    .type_role(TypeRole::Secondary)
                                     .text_color(rgb(p.muted))
                                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                                     .child(notice),
@@ -3831,7 +3888,7 @@ impl TableView {
         let is_pinned = this.col_prefs.pinned.iter().any(|p| p == &col_name);
         let has_custom_width = this.col_prefs.widths.contains_key(&col_name);
         let visible_count = this
-            .resolve_current_columns_fallback()
+            .resolve_current_columns_fallback(cx)
             .map_or(page.result.columns.len(), |r| {
                 r.pinned_indices.len() + r.scroll_indices.len()
             });
@@ -3956,9 +4013,9 @@ impl TableView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = palette(cx);
-        let density = current_ui_prefs(cx).grid_density;
+        let m = self.grid_metrics(cx);
         let viewport_px = self.effective_grid_viewport_px(window);
-        let resolved = Rc::new(self.resolve_page_columns(page, viewport_px));
+        let resolved = Rc::new(self.resolve_page_columns(page, viewport_px, m));
 
         let col_names: Rc<Vec<String>> = Rc::new(
             page.result
@@ -3994,7 +4051,8 @@ impl TableView {
             weak_fit
                 .update(cx, |this, cx| {
                     if let Some(page) = &this.page {
-                        let w = auto_fit_column_width(&page.result, col_idx);
+                        let m = this.grid_metrics(cx);
+                        let w = auto_fit_column_width_with_metrics(&page.result, col_idx, m);
                         this.col_prefs.widths.insert(col_name, w);
                         this.save_col_prefs();
                         this.sync_columns_popover(cx);
@@ -4069,7 +4127,7 @@ impl TableView {
                 });
             data_grid::header_cell_interactive(
                 &p,
-                density,
+                m,
                 c,
                 px(resolved.effective_widths[c]),
                 column,
@@ -4079,9 +4137,9 @@ impl TableView {
             )
         };
 
-        let scroll_header = data_grid::header_row_with_density(
+        let scroll_header = data_grid::header_row_with_metrics(
             &p,
-            density,
+            m,
             resolved
                 .scroll_indices
                 .iter()
@@ -4117,13 +4175,13 @@ impl TableView {
             "grid-rows",
             total_rows,
             cx.processor(move |this, range: Range<usize>, window, cx| {
-                this.render_rows_for_zone(range, false, &resolved_scroll, density, window, cx)
+                this.render_rows_for_zone(range, false, &resolved_scroll, m, window, cx)
             }),
         );
         let pinned = (!resolved.pinned_indices.is_empty()).then(|| {
-            let pinned_header = data_grid::header_row_with_density(
+            let pinned_header = data_grid::header_row_with_metrics(
                 &p,
-                density,
+                m,
                 resolved
                     .pinned_indices
                     .iter()
@@ -4135,7 +4193,7 @@ impl TableView {
                 "grid-pinned-rows",
                 total_rows,
                 cx.processor(move |this, range: Range<usize>, window, cx| {
-                    this.render_rows_for_zone(range, true, &resolved_pinned, density, window, cx)
+                    this.render_rows_for_zone(range, true, &resolved_pinned, m, window, cx)
                 }),
             );
             PinnedGridZone {
@@ -4173,7 +4231,7 @@ impl TableView {
             scroll_rows,
             pinned,
             GridFrameState {
-                density,
+                metrics: m,
                 scroll_total_width: px(resolved.scroll_total_px),
                 list_scroll: &self.list_scroll,
                 h_scroll: &self.h_scroll,
@@ -4699,7 +4757,7 @@ impl TableView {
         range: Range<usize>,
         pinned_zone: bool,
         resolved: &ResolvedColumns,
-        density: GridDensity,
+        m: GridMetrics,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -4758,7 +4816,7 @@ impl TableView {
                         let grid_row = GridRow::Draft(draft_id);
                         let is_selected_cell = self.selected_cell == Some((grid_row, c));
                         let trigger_info = self.cell_trigger_info(grid_row, c, kind);
-                        let cell = data_grid::body_cell_with_density(
+                        let cell = data_grid::body_cell_with_metrics(
                             &p,
                             cell_id,
                             px(resolved.effective_widths[c]),
@@ -4767,7 +4825,7 @@ impl TableView {
                                 staged: false,
                                 selected_cell: is_selected_cell,
                                 highlight_bg: None,
-                                density,
+                                cell_px: m.cell_px,
                             },
                         )
                         .when(is_selected_cell && trigger_info.is_some(), |d| d.pr(px(22.)))
@@ -4801,7 +4859,7 @@ impl TableView {
                                     .child(
                                         div()
                                             .flex_none()
-                                            .font_weight(FontWeight::BOLD)
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(p.success))
                                             .child("+"),
                                     )
@@ -4845,11 +4903,11 @@ impl TableView {
                             .borrow_mut()
                             .insert(display_index, data_grid::RowTone::Draft);
                     }
-                    let row = data_grid::body_row_with_density(
+                    let row = data_grid::body_row_with_metrics(
                         &p,
                         display_index,
                         data_grid::RowTone::Draft,
-                        density,
+                        m,
                     );
                     return Some(match &span {
                         None => row.children(cells).into_any_element(),
@@ -4943,7 +5001,7 @@ impl TableView {
                         (true, false) | (false, true) => Some(px(22.)),
                         (false, false) => None,
                     };
-                    let cell = data_grid::body_cell_with_density(
+                    let cell = data_grid::body_cell_with_metrics(
                         &p,
                         cell_id,
                         px(resolved.effective_widths[c]),
@@ -4952,7 +5010,7 @@ impl TableView {
                             staged: staged.is_some(),
                             selected_cell: is_selected_cell,
                             highlight_bg,
-                            density,
+                            cell_px: m.cell_px,
                         },
                     )
                     .when_some(right_pad, |d, pr| d.pr(pr))
@@ -5052,7 +5110,7 @@ impl TableView {
                         self.wrap_inline_picker(cell_el, cell_id, grid_row, c, &weak_self)
                     }
                 });
-                let row = data_grid::body_row_with_density(&p, r, tone, density);
+                let row = data_grid::body_row_with_metrics(&p, r, tone, m);
                 Some(match &span {
                     None => row.children(cells).into_any_element(),
                     Some(span) => data_grid::spanned_row(row, span, cells).into_any_element(),
@@ -5109,7 +5167,7 @@ impl TableView {
                     .border_color(rgb(p.popover_border))
                     .bg(rgb(p.popover))
                     .shadow_lg()
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .child(
                         div()
                             .flex_none()
@@ -5242,7 +5300,7 @@ impl TableView {
             .min_w_0()
             .truncate()
             .font_family(mono_font(cx))
-            .text_xs()
+            .type_role(TypeRole::Secondary)
             .text_color(rgb(p.muted))
             .child(format!(
                 "{} · {total} staged {}",
@@ -5265,7 +5323,7 @@ impl TableView {
                     .border_1()
                     .border_color(rgb(composite(p.danger, 0.40, p.popover)))
                     .bg(rgb(composite(p.danger, 0.10, p.popover)))
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.danger))
                     .child(
                         "This commit permanently deletes row(s) from the table. Review the SQL statements below before committing.",
@@ -5283,7 +5341,7 @@ impl TableView {
                     .border_1()
                     .border_color(rgb(p.border))
                     .font_family(mono_font(cx))
-                    .text_size(px(data_grid::MONO_SIZE))
+                    .text_size(px(mono_font_size(cx)))
                     .text_color(rgb(p.text))
                     .children(
                         sql_lines
@@ -5361,7 +5419,7 @@ impl TableView {
                     .py_1()
                     .border_t_1()
                     .border_color(rgb(p.border))
-                    .text_xs()
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.warning))
                     .child(hint),
             );
@@ -5378,7 +5436,7 @@ impl TableView {
                 .py_1()
                 .border_t_1()
                 .border_color(rgb(p.border))
-                .text_xs()
+                .type_role(TypeRole::Secondary)
                 .child(
                     div()
                         .text_color(rgb(p.muted))
@@ -5390,9 +5448,9 @@ impl TableView {
         )
     }
 
-    fn selection_stats(&self) -> Option<SelectionStats> {
+    fn selection_stats(&self, cx: &App) -> Option<SelectionStats> {
         let page = self.page.as_ref()?;
-        let fallback_col = self.resolve_current_columns_fallback().and_then(|resolved| {
+        let fallback_col = self.resolve_current_columns_fallback(cx).and_then(|resolved| {
             resolved
                 .pinned_indices
                 .into_iter()
@@ -5415,7 +5473,7 @@ impl TableView {
     fn render_bottom_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let footer_w = self.effective_toolbar_px(window);
-        let stats = self.selection_stats();
+        let stats = self.selection_stats(cx);
         let n = self.staged.len();
         let shown = self.page.as_ref().map_or(0, |p| p.result.rows.len());
         let total = self.page.as_ref().and_then(|p| p.result.total_count);
@@ -5474,7 +5532,7 @@ impl TableView {
                 .border_t_1()
                 .border_color(rgb(p.border))
                 .font_family(mono_font(cx))
-                .text_size(px(data_grid::MONO_SIZE))
+                .text_size(px(mono_font_size(cx)))
                 .children(
                     self.staged
                         .preview_sql_with_limit(self.engine, &self.object, self.uses_limit_one())
@@ -5487,7 +5545,14 @@ impl TableView {
         let bar = status_footer_frame(&p)
             .flex_wrap()
             .py_0p5()
-            .child(div().flex_none().whitespace_nowrap().child(label))
+            .child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(p.text))
+                    .child(label),
+            )
             .child(page_size_btn)
             .child(
                 div()
@@ -5506,7 +5571,7 @@ impl TableView {
                     )
                     .child(
                         div()
-                            .w(px(46.))
+                            .w(ui_rem(46.))
                             .font_family(mono_font(cx))
                             .on_action(cx.listener(|this, _: &Escape, window, cx| {
                                 this.page_input_dirty = true;
@@ -5871,7 +5936,7 @@ fn error_line(p: &Palette, text: impl Into<SharedString>) -> Div {
     div()
         .px_3()
         .py_1()
-        .text_xs()
+        .type_role(TypeRole::Secondary)
         .text_color(rgb(p.danger))
         .child(text.into())
 }

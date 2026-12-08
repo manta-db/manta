@@ -22,27 +22,29 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::grid::{
-    CellKind, ColumnSpan, GRID_CELL_PADDING_PX, GRID_CHAR_PX, GRID_GAP_PX, GRID_KEY_ICON_PX,
-    GRID_RESIZE_MAX_COL_PX, GRID_RESIZE_MIN_COL_PX, GRID_SORT_ICON_PX, GRID_TYPE_CHAR_PX,
-    ResolvedColumns, SelectionStats, cell_preview, cell_style_kind, column_width,
+    CellKind, ColumnSpan, GRID_CELL_PADDING_PX, GRID_GAP_PX, GRID_KEY_ICON_PX,
+    GRID_RESIZE_MAX_COL_PX, GRID_RESIZE_MIN_COL_PX, GRID_SORT_ICON_PX, ResolvedColumns,
+    SelectionStats, cell_preview, cell_style_kind, column_width, column_width_with_metrics,
     format_stats_clipboard, format_stats_pill, format_stats_tooltip, gutter_row_at_y,
-    header_name_budget, row_is_zebra, row_number_column_width, row_number_label, visible_columns,
+    header_name_budget, row_is_zebra, row_number_column_width_with_metrics, row_number_label,
+    visible_columns,
 };
 use manta_app::grid_scroll::{
     AXIS_LOCK_MS, Axis, AxisLock, WheelInput, classify_lines, event_axis, glide_offset, notch_target,
 };
 use manta_app::rich_value::{DetectedImage, RichKind, detect_image_format};
 use manta_app::table_prefs::ColumnLayoutPrefs;
+use manta_app::ui::chrome::{TypeStyleExt, ui_rem};
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::{GridDensity, Palette};
+use manta_app::ui::tokens::{
+    DEFAULT_MONO_FONT_SIZE, GridDensity, GridMetrics, Palette, TypeRole,
+};
 use manta_core::driver::{ColumnInfo, QueryResult, Value};
 
-#[allow(dead_code)] // Retained for legacy callers until Tasks 8 & 9 finish migrating to GridDensity.
+#[allow(dead_code)] // Retained for legacy callers until Task 12 removes remaining consumers.
 pub const ROW_HEIGHT: f32 = 28.;
-/// Grid text size (spec: mono 11.5px).
+#[allow(dead_code)] // Retained for legacy callers until Task 12 removes remaining consumers.
 pub const MONO_SIZE: f32 = 11.5;
-/// Size of the column type next to its name.
-const TYPE_SIZE: f32 = 10.;
 /// Rows sampled when sizing columns.
 const WIDTH_SAMPLE: usize = 50;
 
@@ -85,14 +87,14 @@ impl Render for DraggedColumn {
             .flex()
             .items_center()
             .gap_1p5()
-            .h(px(28.))
+            .h(ui_rem(28.))
             .px_2p5()
             .rounded_md()
             .bg(rgb(p.selected))
             .border_1()
             .border_color(rgb(p.popover_border))
             .shadow_lg()
-            .text_xs()
+            .type_role(TypeRole::ColHeader)
             .font_family(mono)
             .text_color(rgb(p.text))
             .child(
@@ -149,8 +151,13 @@ fn drag_resized_width(start_width: f32, start_x: f32, current_x: f32) -> (f32, b
     (width, moved)
 }
 
-/// Auto-fit width for column `col` across all loaded rows in `result` (clamped `56..=640`).
-pub fn auto_fit_column_width(result: &QueryResult, col: usize) -> f32 {
+/// Auto-fit width for column `col` scaled by [`GridMetrics`] across all loaded rows in `result`
+/// (clamped `56..=640`).
+pub fn auto_fit_column_width_with_metrics(
+    result: &QueryResult,
+    col: usize,
+    m: GridMetrics,
+) -> f32 {
     let Some(column) = result.columns.get(col) else {
         return GRID_RESIZE_MIN_COL_PX;
     };
@@ -161,16 +168,16 @@ pub fn auto_fit_column_width(result: &QueryResult, col: usize) -> f32 {
         .map(|v| cell_preview(v).chars().count())
         .max()
         .unwrap_or(0);
-    let content = widest as f32 * GRID_CHAR_PX;
+    let content = widest as f32 * m.char_px;
     let mut header =
-        column.name.chars().count() as f32 * GRID_CHAR_PX + GRID_SORT_ICON_PX + GRID_GAP_PX;
+        column.name.chars().count() as f32 * m.char_px + GRID_SORT_ICON_PX + GRID_GAP_PX;
     if column.is_primary_key {
         header += GRID_KEY_ICON_PX + GRID_GAP_PX;
     }
     if !column.data_type.is_empty() {
-        header += column.data_type.chars().count() as f32 * GRID_TYPE_CHAR_PX + GRID_GAP_PX;
+        header += column.data_type.chars().count() as f32 * m.type_char_px + GRID_GAP_PX;
     }
-    (content.max(header) + GRID_CELL_PADDING_PX)
+    (content.max(header) + 2.0 * m.cell_px)
         .clamp(GRID_RESIZE_MIN_COL_PX, GRID_RESIZE_MAX_COL_PX)
 }
 
@@ -194,9 +201,34 @@ pub fn column_widths(result: &QueryResult) -> Vec<Pixels> {
         .collect()
 }
 
+/// Column widths scaled by [`GridMetrics`] and fitted to the header and a sample of the cells.
+pub fn column_widths_with_metrics(result: &QueryResult, m: GridMetrics) -> Vec<Pixels> {
+    result
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(c, column)| {
+            let widest = result
+                .rows
+                .iter()
+                .take(WIDTH_SAMPLE)
+                .filter_map(|row| row.get(c))
+                .map(|v| cell_preview(v).chars().count())
+                .max()
+                .unwrap_or(0);
+            px(column_width_with_metrics(
+                &column.name,
+                &column.data_type,
+                widest,
+                m,
+            ))
+        })
+        .collect()
+}
+
 fn build_header_cell_content(
     p: &Palette,
-    density: GridDensity,
+    m: GridMetrics,
     width: Pixels,
     column: &ColumnInfo,
     pk: bool,
@@ -204,21 +236,17 @@ fn build_header_cell_content(
 ) -> Div {
     let has_type = !column.data_type.is_empty();
     let rank = sort.and_then(|(_, rank)| rank);
-    let pad_delta = GRID_CELL_PADDING_PX - 2.0 * density.cell_px();
+    let pad_delta = GRID_CELL_PADDING_PX - 2.0 * m.cell_px;
     let name_budget = (header_name_budget(f32::from(width), pk, sort.is_some(), has_type)
         + pad_delta
-        - if rank.is_some() {
-            GRID_TYPE_CHAR_PX
-        } else {
-            0.
-        })
+        - if rank.is_some() { m.type_char_px } else { 0. })
     .max(0.);
     div()
         .size_full()
         .flex()
         .items_center()
         .gap_1p5()
-        .px(px(density.cell_px()))
+        .px(px(m.cell_px))
         .overflow_hidden()
         .when(pk, |d| {
             d.child(
@@ -233,7 +261,8 @@ fn build_header_cell_content(
                 .flex_none()
                 .max_w(px(name_budget))
                 .truncate()
-                .font_weight(FontWeight::MEDIUM)
+                .type_role(TypeRole::ColHeader)
+                .text_color(rgb(p.text))
                 .child(column.name.clone()),
         )
         .when(has_type, |d| {
@@ -242,7 +271,8 @@ fn build_header_cell_content(
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(TYPE_SIZE))
+                    .type_role(TypeRole::Micro)
+                    .font_weight(FontWeight::NORMAL)
                     .text_color(rgb(p.muted))
                     .child(column.data_type.to_lowercase()),
             )
@@ -257,7 +287,12 @@ fn build_header_cell_content(
                     .child(Icon::new(arrow).size_3())
                     // Priority of this key when the grid sorts by several columns.
                     .when_some(rank, |d, n| {
-                        d.child(div().text_size(px(TYPE_SIZE)).child(n.to_string()))
+                        d.child(
+                            div()
+                                .type_role(TypeRole::Micro)
+                                .font_weight(FontWeight::NORMAL)
+                                .child(n.to_string()),
+                        )
                     }),
             )
         })
@@ -287,31 +322,37 @@ pub fn header_cell(
     pk: bool,
     sort: Option<(IconName, Option<usize>)>,
 ) -> Stateful<Div> {
-    header_cell_with_density(p, GridDensity::Standard, c, width, column, pk, sort)
+    header_cell_with_metrics(
+        p,
+        GridDensity::Standard.metrics(DEFAULT_MONO_FONT_SIZE, 1.0),
+        c,
+        width,
+        column,
+        pk,
+        sort,
+    )
 }
 
-/// Density-aware header cell of column `c` without interactive drag-resize handles.
-pub fn header_cell_with_density(
+/// Metrics-aware header cell of column `c` without interactive drag-resize handles.
+pub fn header_cell_with_metrics(
     p: &Palette,
-    density: GridDensity,
+    m: GridMetrics,
     c: usize,
     width: Pixels,
     column: &ColumnInfo,
     pk: bool,
     sort: Option<(IconName, Option<usize>)>,
 ) -> Stateful<Div> {
-    header_cell_shell(p, c, width).child(build_header_cell_content(
-        p, density, width, column, pk, sort,
-    ))
+    header_cell_shell(p, c, width).child(build_header_cell_content(p, m, width, column, pk, sort))
 }
 
-/// Interactive density-aware header cell for column `c` with a 5px right-edge drag-resize
+/// Interactive metrics-aware header cell for column `c` with a 5px right-edge drag-resize
 /// handle (highlighting 2px `p.accent` on hover/drag), double-click auto-fit, header body
 /// drag-reorder (isolated from the resize grip), and optional right-click header context menu.
 #[allow(clippy::too_many_arguments)]
 pub fn header_cell_interactive(
     p: &Palette,
-    density: GridDensity,
+    m: GridMetrics,
     c: usize,
     width: Pixels,
     column: &ColumnInfo,
@@ -447,7 +488,7 @@ pub fn header_cell_interactive(
             .size_full(),
         );
 
-    let content = build_header_cell_content(p, density, width, column, column.is_primary_key, sort);
+    let content = build_header_cell_content(p, m, width, column, column.is_primary_key, sort);
     let view_id_cell: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
     let header_bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
 
@@ -615,21 +656,25 @@ pub fn header_cell_interactive(
         .when_some(drop_bar_overlay, |d, overlay| d.child(overlay))
 }
 
-/// Header row styled at [`GridDensity::Standard`] height.
+/// Header row styled at [`GridDensity::Standard`] default metrics.
 pub fn header_row(p: &Palette, cells: impl IntoIterator<Item = impl IntoElement>) -> Div {
-    header_row_with_density(p, GridDensity::Standard, cells)
+    header_row_with_metrics(
+        p,
+        GridDensity::Standard.metrics(DEFAULT_MONO_FONT_SIZE, 1.0),
+        cells,
+    )
 }
 
-/// Header row styled at `density.row_height()`.
-pub fn header_row_with_density(
+/// Header row styled at `m.header_height`.
+pub fn header_row_with_metrics(
     p: &Palette,
-    density: GridDensity,
+    m: GridMetrics,
     cells: impl IntoIterator<Item = impl IntoElement>,
 ) -> Div {
     div()
         .flex()
         .flex_none()
-        .h(px(density.row_height()))
+        .h(px(m.header_height))
         .bg(rgb(p.thead))
         .border_b_1()
         .border_color(rgb(p.border))
@@ -658,23 +703,28 @@ pub fn body_row(p: &Palette, index: usize, selected: bool) -> Div {
     )
 }
 
-/// Body row `index` styled according to [`RowTone`] at [`GridDensity::Standard`].
+/// Body row `index` styled according to [`RowTone`] at [`GridDensity::Standard`] default metrics.
 pub fn body_row_with_tone(p: &Palette, index: usize, tone: RowTone) -> Div {
-    body_row_with_density(p, index, tone, GridDensity::Standard)
+    body_row_with_metrics(
+        p,
+        index,
+        tone,
+        GridDensity::Standard.metrics(DEFAULT_MONO_FONT_SIZE, 1.0),
+    )
 }
 
-/// Body row `index` styled according to [`RowTone`] and [`GridDensity`].
-pub fn body_row_with_density(
+/// Body row `index` styled according to [`RowTone`] and [`GridMetrics`].
+pub fn body_row_with_metrics(
     p: &Palette,
     index: usize,
     tone: RowTone,
-    density: GridDensity,
+    m: GridMetrics,
 ) -> Div {
     let row = div()
         .group("grid-row")
         .relative()
         .flex()
-        .h(px(density.row_height()))
+        .h(px(m.row_height))
         .border_b_1()
         .border_color(rgb(p.grid_line));
     match tone {
@@ -708,7 +758,7 @@ pub fn fk_arrow(p: &Palette, id: usize, tooltip: String) -> Stateful<Div> {
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .text_size(px(11.))
+        .type_role(TypeRole::Micro)
         .text_color(rgb(p.muted))
         .opacity(0.45)
         .group_hover("grid-row", |s| s.opacity(1.0))
@@ -717,13 +767,24 @@ pub fn fk_arrow(p: &Palette, id: usize, tooltip: String) -> Stateful<Div> {
         .child("→")
 }
 
-/// Visual options for [`body_cell_with_density`].
-#[derive(Debug, Clone, Copy, Default)]
+/// Visual options for [`body_cell_with_metrics`].
+#[derive(Debug, Clone, Copy)]
 pub struct BodyCellOptions {
     pub staged: bool,
     pub selected_cell: bool,
     pub highlight_bg: Option<(u32, f32)>,
-    pub density: GridDensity,
+    pub cell_px: f32,
+}
+
+impl Default for BodyCellOptions {
+    fn default() -> Self {
+        Self {
+            staged: false,
+            selected_cell: false,
+            highlight_bg: None,
+            cell_px: GridDensity::Standard.cell_px(),
+        }
+    }
 }
 
 /// Body cell holding `value` (numbers right-aligned; optional conditional highlight tint
@@ -739,7 +800,7 @@ pub fn body_cell(
     selected_cell: bool,
     highlight_bg: Option<(u32, f32)>,
 ) -> Stateful<Div> {
-    body_cell_with_density(
+    body_cell_with_metrics(
         p,
         id,
         width,
@@ -748,13 +809,13 @@ pub fn body_cell(
             staged,
             selected_cell,
             highlight_bg,
-            density: GridDensity::Standard,
+            cell_px: GridDensity::Standard.cell_px(),
         },
     )
 }
 
-/// Density-aware variant of [`body_cell`], applying `opts.density.cell_px()` horizontal padding.
-pub fn body_cell_with_density(
+/// Metrics-aware variant of [`body_cell`], applying `opts.cell_px` horizontal padding.
+pub fn body_cell_with_metrics(
     p: &Palette,
     id: usize,
     width: Pixels,
@@ -772,7 +833,7 @@ pub fn body_cell_with_density(
         .when(numeric, |d| d.justify_end())
         .w(width)
         .h_full()
-        .px(px(opts.density.cell_px()))
+        .px(px(opts.cell_px))
         .border_r_1()
         .border_color(rgb(p.grid_line))
         .when_some(opts.highlight_bg, |d, (color, alpha)| {
@@ -885,7 +946,7 @@ pub fn rich_cell_value(p: &Palette, kind: RichKind, value: &Value, staged: bool)
                     .bg(with_alpha(p.accent, 0.12))
                     .border_1()
                     .border_color(with_alpha(p.accent, 0.25))
-                    .text_size(px(10.5))
+                    .type_role(TypeRole::Micro)
                     .text_color(rgb(p.text))
                     .child(text),
             )
@@ -921,7 +982,7 @@ pub fn rich_cell_value(p: &Palette, kind: RichKind, value: &Value, staged: bool)
                     .bg(with_alpha(p.muted, 0.14))
                     .border_1()
                     .border_color(rgb(p.border))
-                    .text_size(px(10.5))
+                    .type_role(TypeRole::Micro)
                     .text_color(rgb(p.muted))
                     .child(Icon::new(icon).size(px(11.)).flex_none())
                     .child(div().min_w_0().truncate().child(label)),
@@ -1253,9 +1314,9 @@ pub struct PinnedGridZone<'a> {
     pub width: Pixels,
 }
 
-/// Shared layout density, scroll handles, gutter configuration, and context menu for [`frame_resolved`].
+/// Shared layout metrics, scroll handles, gutter configuration, and context menu for [`frame_resolved`].
 pub struct GridFrameState<'a> {
-    pub density: GridDensity,
+    pub metrics: GridMetrics,
     pub scroll_total_width: Pixels,
     pub list_scroll: &'a UniformListScrollHandle,
     pub h_scroll: &'a ScrollHandle,
@@ -1316,7 +1377,7 @@ pub fn frame_resolved(
     let p = palette(cx);
     let font_family = mono_font(cx);
     let GridFrameState {
-        density,
+        metrics,
         scroll_total_width,
         list_scroll,
         h_scroll,
@@ -1324,12 +1385,15 @@ pub fn frame_resolved(
         gutter,
         body_menu,
     } = state;
-    let row_height = density.row_height();
-    let mono_size = density.mono_size();
-    let gutter_w = px(row_number_column_width(
+    let row_height = metrics.row_height;
+    let header_height = metrics.header_height;
+    let mono_size = metrics.mono_px;
+    let row_num_size = metrics.row_num_px;
+    let gutter_w = px(row_number_column_width_with_metrics(
         gutter.start_number,
         gutter.row_count,
         gutter.draft_count,
+        metrics,
     ));
 
     let pinned = pinned.filter(|zone| zone.width > px(0.));
@@ -1509,7 +1573,7 @@ pub fn frame_resolved(
                     };
                     let shaped = window.text_system().shape_line(
                         label.into(),
-                        px(mono_size),
+                        px(row_num_size),
                         &[run],
                         None,
                     );
@@ -1566,13 +1630,14 @@ pub fn frame_resolved(
                 .flex_none()
                 .items_center()
                 .justify_end()
-                .h(px(row_height))
+                .h(px(header_height))
                 .w_full()
                 .px_2()
                 .bg(rgb(p.thead))
                 .border_b_1()
                 .border_r_1()
                 .border_color(rgb(p.border))
+                .type_role(TypeRole::ColHeader)
                 .text_color(rgb(p.muted))
                 .child("#"),
         )
@@ -1620,7 +1685,7 @@ pub fn frame_resolved(
                 .child(
                     div()
                         .absolute()
-                        .top(px(row_height))
+                        .top(px(header_height))
                         .right_0()
                         .bottom_0()
                         .w(Scrollbar::width())
@@ -1710,7 +1775,7 @@ pub fn quick_stats_pill(
         .bg(with_alpha(p.accent, 0.12))
         .border_1()
         .border_color(with_alpha(p.accent, 0.30))
-        .text_size(px(11.0))
+        .type_role(TypeRole::Micro)
         .font_family(mono)
         .text_color(rgb(p.text))
         .cursor_pointer()
@@ -1770,7 +1835,7 @@ pub fn frame(
         rows,
         None,
         GridFrameState {
-            density: GridDensity::Standard,
+            metrics: GridDensity::Standard.metrics(DEFAULT_MONO_FONT_SIZE, 1.0),
             scroll_total_width: widths.iter().copied().sum(),
             list_scroll,
             h_scroll,
@@ -2038,7 +2103,7 @@ impl Render for ColumnsPopover {
                     div()
                         .px_2()
                         .py_4()
-                        .text_xs()
+                        .type_role(TypeRole::Secondary)
                         .text_center()
                         .text_color(rgb(p.muted))
                         .child("No matching columns"),
@@ -2116,7 +2181,7 @@ impl Render for ColumnsPopover {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_xs()
+                                    .type_role(TypeRole::Body)
                                     .font_family(mono.clone())
                                     .when(!visible, |d| d.text_color(rgb(p.muted)))
                                     .child(item.name.clone()),
@@ -2125,9 +2190,10 @@ impl Render for ColumnsPopover {
                                 d.child(
                                     div()
                                         .flex_none()
-                                        .max_w(px(56.))
+                                        .max_w(ui_rem(56.))
                                         .truncate()
-                                        .text_size(px(TYPE_SIZE))
+                                        .type_role(TypeRole::Micro)
+                                        .font_weight(FontWeight::NORMAL)
                                         .text_color(rgb(p.muted))
                                         .child(item.data_type.to_lowercase()),
                                 )
@@ -2179,7 +2245,7 @@ impl Render for ColumnsPopover {
             }));
 
         div()
-            .w(px(COLUMNS_POPOVER_WIDTH))
+            .w(ui_rem(COLUMNS_POPOVER_WIDTH))
             .flex()
             .flex_col()
             .gap_1p5()
@@ -2199,7 +2265,7 @@ impl Render for ColumnsPopover {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .text_size(px(11.))
+                    .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .child(format!("{visible_count} of {total_count} visible"))
                     .when(pinned_count > 0, |d| {
@@ -2218,8 +2284,8 @@ mod tests {
     use manta_core::driver::{ColumnInfo, QueryResult, Value};
 
     use super::{
-        ColumnPopoverItem, auto_fit_column_width, column_popover_items, drag_resized_width,
-        drop_inserts_after, filter_popover_columns, popover_row_move_bounds,
+        ColumnPopoverItem, auto_fit_column_width_with_metrics, column_popover_items,
+        drag_resized_width, drop_inserts_after, filter_popover_columns, popover_row_move_bounds,
         should_show_pinned_shadow,
     };
 
@@ -2240,12 +2306,15 @@ mod tests {
 
     #[test]
     fn auto_fit_column_width_clamps_to_resize_bounds() {
+        use manta_app::ui::tokens::{DEFAULT_MONO_FONT_SIZE, GridDensity};
+
+        let m = GridDensity::Standard.metrics(DEFAULT_MONO_FONT_SIZE, 1.0);
         let short_res = QueryResult {
             columns: vec![col("x", "", false)],
             rows: vec![vec![Value::Text("1".into())]],
             ..Default::default()
         };
-        let short_w = auto_fit_column_width(&short_res, 0);
+        let short_w = auto_fit_column_width_with_metrics(&short_res, 0, m);
         assert!(
             short_w >= GRID_RESIZE_MIN_COL_PX,
             "expected >= {GRID_RESIZE_MIN_COL_PX}, got {short_w}"
@@ -2257,7 +2326,7 @@ mod tests {
             rows: vec![],
             ..Default::default()
         };
-        assert!(auto_fit_column_width(&empty_res, 0) >= GRID_RESIZE_MIN_COL_PX);
+        assert!(auto_fit_column_width_with_metrics(&empty_res, 0, m) >= GRID_RESIZE_MIN_COL_PX);
 
         // Scans past WIDTH_SAMPLE (50 rows) and scales above GRID_MAX_COL_PX (320px).
         let mut rows: Vec<Vec<Value>> = (0..55)
@@ -2269,7 +2338,7 @@ mod tests {
             rows,
             ..Default::default()
         };
-        let medium_w = auto_fit_column_width(&medium_res, 0);
+        let medium_w = auto_fit_column_width_with_metrics(&medium_res, 0, m);
         assert!(
             medium_w > GRID_MAX_COL_PX && medium_w < GRID_RESIZE_MAX_COL_PX,
             "expected 320 < w < 640, got {medium_w}"
@@ -2280,12 +2349,15 @@ mod tests {
             rows: vec![vec![Value::Text("x".repeat(120))]],
             ..Default::default()
         };
-        let long_w = auto_fit_column_width(&long_res, 0);
+        let long_w = auto_fit_column_width_with_metrics(&long_res, 0, m);
         assert!(long_w > GRID_MAX_COL_PX);
         assert_eq!(long_w, GRID_RESIZE_MAX_COL_PX);
 
         // Out-of-bounds column falls back to minimum width.
-        assert_eq!(auto_fit_column_width(&long_res, 99), GRID_RESIZE_MIN_COL_PX);
+        assert_eq!(
+            auto_fit_column_width_with_metrics(&long_res, 99, m),
+            GRID_RESIZE_MIN_COL_PX
+        );
     }
 
     #[test]
@@ -2409,5 +2481,25 @@ mod tests {
         for idx in 0..items.len() {
             assert_eq!(popover_row_move_bounds(&items, idx, true), (false, false));
         }
+    }
+
+    #[test]
+    fn column_widths_and_auto_fit_scale_with_grid_metrics() {
+        use manta_app::ui::tokens::GridDensity;
+
+        let res = QueryResult {
+            columns: vec![col("description", "varchar", false)],
+            rows: vec![vec![Value::Text("x".repeat(28))]],
+            ..Default::default()
+        };
+        let m13 = GridDensity::Standard.metrics(13.0, 1.0);
+        let m18 = GridDensity::Standard.metrics(18.0, 1.0);
+        let w13 = f32::from(super::column_widths_with_metrics(&res, m13)[0]);
+        let w18 = f32::from(super::column_widths_with_metrics(&res, m18)[0]);
+        assert!(w18 > w13, "expected 18px mono width {w18} > 13px {w13}");
+
+        let fit13 = super::auto_fit_column_width_with_metrics(&res, 0, m13);
+        let fit18 = super::auto_fit_column_width_with_metrics(&res, 0, m18);
+        assert!(fit18 > fit13, "expected 18px fit {fit18} > 13px {fit13}");
     }
 }
