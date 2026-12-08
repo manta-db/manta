@@ -9,6 +9,7 @@ use manta_core::agent::{AgentId, BuiltInAgent, BuiltInAgentOverride, CustomAgent
 use manta_core::agent_account::{ManagedAccount, SYSTEM_ACCOUNT_ID};
 use serde::{Deserialize, Serialize};
 
+use crate::connection_org::{GroupBy, GroupOrder, SortBy};
 use crate::export::{ExportSettings, SqlOptions};
 use crate::history::DEFAULT_SHARE;
 use crate::import::CsvImportDefaults;
@@ -181,6 +182,33 @@ impl Default for AiUsagePrefs {
     }
 }
 
+/// Connections sidebar View options (grouping, sorting, tag/favorite filters).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionViewPrefs {
+    #[serde(default)]
+    pub group_by: GroupBy,
+    #[serde(default)]
+    pub sort_by: SortBy,
+    #[serde(default)]
+    pub group_order: GroupOrder,
+    #[serde(default = "default_true_bool")]
+    pub show_tags: bool,
+    #[serde(default)]
+    pub favorites_only: bool,
+}
+
+impl Default for ConnectionViewPrefs {
+    fn default() -> Self {
+        Self {
+            group_by: GroupBy::default(),
+            sort_by: SortBy::default(),
+            group_order: GroupOrder::default(),
+            show_tags: true,
+            favorites_only: false,
+        }
+    }
+}
+
 /// Persisted AI agent preferences (`default_agent`, per-builtin overrides, custom CLI profiles,
 /// and per-provider isolated accounts).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -329,6 +357,8 @@ pub struct UiPrefs {
     pub ai_agents: AiAgentPrefs,
     /// Bottom usage status bar and floating popover display preferences.
     pub ai_usage: AiUsagePrefs,
+    /// Connections sidebar View options popover state.
+    pub connection_view: ConnectionViewPrefs,
 }
 
 impl Default for UiPrefs {
@@ -361,6 +391,7 @@ impl Default for UiPrefs {
             linked_connection_folders: Vec::new(),
             ai_agents: AiAgentPrefs::default(),
             ai_usage: AiUsagePrefs::default(),
+            connection_view: ConnectionViewPrefs::default(),
         }
     }
 }
@@ -627,6 +658,34 @@ impl UiPrefs {
         {
             prefs.ai_usage = usage;
         }
+        // Per-field so one bad value keeps the rest.
+        if let Some(cv) = value.get("connection_view").and_then(|v| v.as_object()) {
+            let d = &mut prefs.connection_view;
+            if let Some(x) = cv
+                .get("group_by")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+            {
+                d.group_by = x;
+            }
+            if let Some(x) = cv
+                .get("sort_by")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+            {
+                d.sort_by = x;
+            }
+            if let Some(x) = cv
+                .get("group_order")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+            {
+                d.group_order = x;
+            }
+            if let Some(x) = cv.get("show_tags").and_then(|v| v.as_bool()) {
+                d.show_tags = x;
+            }
+            if let Some(x) = cv.get("favorites_only").and_then(|v| v.as_bool()) {
+                d.favorites_only = x;
+            }
+        }
         prefs
     }
 
@@ -765,6 +824,40 @@ impl PrefsWriter {
 mod tests {
     use super::*;
     use crate::export::{Delimiter, ExportFormat, ExportSettings};
+
+    #[test]
+    fn connection_view_defaults_when_missing() {
+        assert_eq!(
+            load_text("{}").connection_view,
+            ConnectionViewPrefs::default()
+        );
+    }
+
+    #[test]
+    fn connection_view_round_trip() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("ui.json");
+        let prefs = UiPrefs {
+            connection_view: ConnectionViewPrefs {
+                group_by: GroupBy::Engine,
+                sort_by: SortBy::Name,
+                group_order: GroupOrder::Name,
+                show_tags: false,
+                favorites_only: true,
+            },
+            ..UiPrefs::default()
+        };
+        prefs.save(&p).unwrap();
+        assert_eq!(UiPrefs::load(&p).connection_view, prefs.connection_view);
+    }
+
+    #[test]
+    fn connection_view_tolerates_bad_values() {
+        let v = load_text(r#"{"connection_view":{"group_by":"bogus","show_tags":false}}"#)
+            .connection_view;
+        assert_eq!(v.group_by, GroupBy::Group);
+        assert!(!v.show_tags);
+    }
 
     fn load_text(text: &str) -> UiPrefs {
         let d = tempfile::tempdir().unwrap();
