@@ -25,7 +25,7 @@ use manta_app::ui::components::{
     outline_button, primary_button,
 };
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::{CARD_GAP, TAB_ROW_HEIGHT, TypeRole, canvas_color};
+use manta_app::ui::tokens::{CARD_GAP, RADIUS_LG, TAB_ROW_HEIGHT, TypeRole, canvas_color};
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 
 use super::Shell;
@@ -984,6 +984,10 @@ fn pane_header(
         .context_menu(tab_menu(cx.entity().downgrade(), key.clone(), id, has_others))
 }
 
+/// How far a card's view sits in from the card's left, right and bottom edges: GPUI clips to
+/// rectangles only, so a view's square corner must fall inside the card's rounded corner.
+const CARD_CONTENT_INSET: f32 = RADIUS_LG * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
+
 /// A pane as a card: its header over its view, with the accent border while focused.
 fn pane_card(
     shell: &Shell,
@@ -1095,12 +1099,16 @@ fn pane_card(
             d.on_mouse_down(MouseButton::Left, focus_on_press(focus))
         })
         .child(pane_header(shell, key, tab, cx))
-        .child(pane_drop_area(
-            shell,
-            key,
-            id,
-            div().size_full().child(content).into_any_element(),
-            cx,
-        ))
+        .child(
+            pane_drop_area(
+                shell,
+                key,
+                id,
+                div().size_full().child(content).into_any_element(),
+                cx,
+            )
+            .px(px(CARD_CONTENT_INSET))
+            .pb(px(CARD_CONTENT_INSET)),
+        )
         .into_any_element()
 }
