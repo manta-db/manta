@@ -941,7 +941,11 @@ impl Shell {
                     session_id: session_id.clone(),
                     worktree: agent.worktree.clone(),
                     title: self.agent_name(session_id)?,
-                    connection_name: self.connection(&agent.worktree.connection_id)?.name.clone(),
+                    connection_name: manta_app::sidebar::connection_label(
+                        self.connection(&agent.worktree.connection_id)
+                            .map(|c| c.name.as_str()),
+                        &agent.worktree.connection_id,
+                    ),
                     exited: agent.exit.is_some(),
                     pending,
                     started_at_ms: agent.started_at_ms,

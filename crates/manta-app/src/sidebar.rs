@@ -30,6 +30,12 @@ pub struct AgentRow {
     pub started_at_ms: u64,
 }
 
+/// The connection name, or its id while the connection list is not loaded or the connection is gone,
+/// so an agent row (and any pending approval on it) is never dropped.
+pub fn connection_label(name: Option<&str>, id: &str) -> String {
+    name.unwrap_or(id).to_string()
+}
+
 /// Buckets rows (pending approval, else exited, else running), newest first, empty groups omitted.
 pub fn group_agents(rows: Vec<AgentRow>) -> Vec<(AgentGroup, Vec<AgentRow>)> {
     let mut out: Vec<(AgentGroup, Vec<AgentRow>)> = [

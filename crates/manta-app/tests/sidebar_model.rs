@@ -63,3 +63,10 @@ fn elapsed_label_boundaries() {
 fn elapsed_label_saturates_on_clock_skew() {
     assert_eq!(elapsed_label(10, 20), "<1m");
 }
+
+#[test]
+fn connection_label_falls_back_to_id() {
+    use manta_app::sidebar::connection_label;
+    assert_eq!(connection_label(Some("Prod DB"), "c1"), "Prod DB");
+    assert_eq!(connection_label(None, "c1"), "c1");
+}
