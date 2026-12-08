@@ -1022,7 +1022,7 @@ fn pane_header(
     let p = palette(cx);
     let id = tab.id;
     // A table's header carries its toolbar controls; its view entity builds them so the
-    // handlers target it. `Shell` re-renders when the view notifies (see `ensure_table_views`).
+    // handlers target it. The view is an uncached child of `Shell`, so its notifies dirty `Shell` too.
     let table = matches!(tab.kind, TabKind::Table { .. } | TabKind::Schema { .. })
         .then(|| shell.tables.get(&(key.clone(), tab.id)).map(|(view, _)| view.clone()))
         .flatten();
@@ -1077,7 +1077,14 @@ fn pane_header(
             )
         })
         .child(div().flex_1())
-        .children(controls)
+        .child(
+            div()
+                .min_w_0()
+                .flex()
+                .justify_end()
+                .overflow_hidden()
+                .children(controls),
+        )
         .child(
             icon_button(
                 SharedString::from(format!("close-pane-{}", id.0)),

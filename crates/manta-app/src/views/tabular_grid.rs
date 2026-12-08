@@ -3559,17 +3559,30 @@ impl TableView {
         let data_mode = self.mode == Mode::Data;
         let staged = !self.staged.is_empty() || self.committing;
 
-        // Only the switch and the access pill fold into `⋯` (pill first); every other control
-        // is either fixed in the header or already lives in the menu.
-        let pinned_px = 28.0 * 3.0 + if staged { 90.0 } else { 0.0 } + if data_mode { 74.0 } else { 0.0 };
-        let available = (viewport_px - 260.0 - pinned_px - 6.0 * 5.0).max(0.0);
-        let (_, folded) =
-            partition_toolbar_actions(available, &[(140.0, false), (118.0, false)], 6.0, 0.0);
-        let switch_folded = folded.contains(&0);
-        let pill_folded = folded.contains(&1);
+        // Filter, `+ Row`, the switch and the access pill fold into `⋯` (pill first); Columns,
+        // Commit and `⋯` stay put so the pane's own close button is never pushed out.
+        let commit_px = match self.staged.delete_count() {
+            0 => 80.0,
+            _ => 170.0,
+        };
+        let pinned_px = 28.0 + if data_mode { 28.0 } else { 0.0 } + if staged { commit_px } else { 0.0 };
+        let available = (viewport_px - 260.0 - pinned_px - 6.0 * 4.0).max(0.0);
+        let data_px = |w: f32| if data_mode { w } else { 0.0 };
+        let (_, folded) = partition_toolbar_actions(
+            available,
+            &[(data_px(28.0), false), (data_px(74.0), false), (140.0, false), (118.0, false)],
+            6.0,
+            0.0,
+        );
+        let filter_folded = data_mode && folded.contains(&0);
+        let add_folded = data_mode && folded.contains(&1);
+        let switch_folded = folded.contains(&2);
+        let pill_folded = folded.contains(&3);
         let show_switch = !self.inspector_only && !switch_folded;
         let show_more = data_mode || switch_folded || pill_folded;
         let (switch_in_menu, mode_now) = (switch_folded && !self.inspector_only, self.mode);
+        let has_staged = !self.staged.is_empty();
+        let filter_on = self.filter_open || self.filter_applied();
         let access = self.access;
         let find_open = self.find.is_some();
         let has_page = self.page.is_some();
@@ -3602,6 +3615,41 @@ impl TableView {
                 }
                 if !data_mode {
                     return menu;
+                }
+                if filter_folded {
+                    let w = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Filter Rows")
+                            .icon(IconName::Funnel)
+                            .checked(filter_on)
+                            .on_click(move |_, _, cx| {
+                                w.update(cx, |this, cx| {
+                                    this.filter_open = !this.filter_open;
+                                    cx.notify();
+                                })
+                                .ok();
+                            }),
+                    );
+                }
+                if add_folded {
+                    let w = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Add Row")
+                            .disabled(add_disabled)
+                            .on_click(move |_, window, cx| {
+                                w.update(cx, |this, cx| this.add_empty_row(window, cx)).ok();
+                            }),
+                    );
+                }
+                if has_staged {
+                    let w = weak_more.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Discard Staged Edits")
+                            .disabled(committing)
+                            .on_click(move |_, _, cx| {
+                                w.update(cx, |this, cx| this.discard(cx)).ok();
+                            }),
+                    );
                 }
                 let w = weak_more.clone();
                 menu = menu.item(
@@ -3757,8 +3805,8 @@ impl TableView {
                 ))
             })
             .when(data_mode, |d| {
-                d.child(filter_toggle)
-                    .child(add_row_btn)
+                d.when(!filter_folded, |d| d.child(filter_toggle))
+                    .when(!add_folded, |d| d.child(add_row_btn))
                     .child(columns_popover)
                     .children(commit_btn)
             })
@@ -5490,8 +5538,8 @@ impl TableView {
             .overflow_hidden()
             .child(
                 div()
-                    .flex_none()
-                    .whitespace_nowrap()
+                    .min_w_0()
+                    .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(p.text))
                     .child(label),

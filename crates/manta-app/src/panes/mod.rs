@@ -2079,8 +2079,6 @@ impl Shell {
                 });
             let [insp_sub, density_sub] = self.subscribe_inspector_and_density(&view, cx);
             let modal_sub = self.subscribe_hoisted_modal(&view, cx);
-            // The pane header shows the view's toolbar, so it repaints with the view.
-            let header_sub = cx.observe(&view, |_, _, cx| cx.notify());
             self.tables.insert(
                 (key.clone(), id),
                 (
@@ -2095,7 +2093,6 @@ impl Shell {
                         insp_sub,
                         density_sub,
                         modal_sub,
-                        header_sub,
                     ],
                 ),
             );
