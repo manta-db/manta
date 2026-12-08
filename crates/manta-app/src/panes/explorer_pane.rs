@@ -12,13 +12,16 @@ use std::collections::{HashMap, HashSet};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Selectable, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_app::connection_org::{ConnectionFilter, ConnectionSection, SectionKind, build_sections};
+use manta_app::connection_org::{
+    ConnectionFilter, ConnectionSection, GroupBy, GroupOrder, SectionKind, SortBy, build_sections,
+};
+use manta_app::ui::prefs::ConnectionViewPrefs;
 use manta_app::explorer::{
     FilteredExplorer, LoadError, Loadable, RoutineGroup, SchemaGroup, filter_explorer_tree,
     group_routines, kind_heading, shows_schema_level, tree_schemas,
@@ -344,17 +347,7 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                 .into_any_element()
         }
         Loadable::Ready(list) => {
-            let sections = {
-                let groups = manta_drivers::store::reconcile_groups(Vec::new(), list);
-                let view = manta_app::connection_org::SectionView {
-                    groups: &groups,
-                    group_by: manta_app::connection_org::GroupBy::Group,
-                    sort_by: manta_app::connection_org::SortBy::Manual,
-                    group_order: manta_app::connection_org::GroupOrder::Name,
-                    show_empty_groups: false,
-                };
-                build_sections(list, &view, &filter)
-            };
+            let sections = build_sections(list, &shell.section_view(true), &filter);
             if sections.is_empty() {
                 div()
                     .flex_1()
@@ -385,7 +378,7 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                     .overflow_y_scroll()
                     .pb_2()
                     .children(sections.into_iter().map(|sec| {
-                        render_section(shell, p, "conn", sec, &filter, true, cx)
+                        render_section(shell, p, "conn", sec, &filter, cx)
                     }))
                     .into_any_element()
             }
@@ -393,7 +386,8 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     };
 
     let query_non_empty = !filter.query.trim().is_empty();
-    let fav_only = shell.conn_filter_favorites;
+    let view_prefs = shell.ui_prefs.connection_view;
+    let view_this = cx.entity().downgrade();
     let active_tag = shell.conn_filter_tag.clone();
 
     pane_shell(p)
@@ -461,25 +455,11 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                                 )
                             })
                             .child(
-                                icon_button(
-                                    "filter-favorites",
-                                    if fav_only {
-                                        IconName::StarFill
-                                    } else {
-                                        IconName::Star
-                                    },
-                                    if fav_only {
-                                        "Show all connections"
-                                    } else {
-                                        "Show favorites only"
-                                    },
-                                )
-                                .xsmall()
-                                .selected(fav_only)
-                                .when(fav_only, |b| b.text_color(rgb(p.warning)))
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.toggle_favorites_filter(cx)
-                                })),
+                                icon_button("conn-view-options", IconName::Settings, "View options")
+                                    .xsmall()
+                                    .dropdown_menu(move |menu, window, cx| {
+                                        connection_view_menu(menu, &view_this, view_prefs, window, cx)
+                                    }),
                             ),
                     )
                     .when_some(active_tag, |d, tag| {
@@ -789,17 +769,7 @@ fn render_switcher_popover(
         tag: None,
     };
     let sections = match &shell.connections {
-        Loadable::Ready(list) => {
-                let groups = manta_drivers::store::reconcile_groups(Vec::new(), list);
-                let view = manta_app::connection_org::SectionView {
-                    groups: &groups,
-                    group_by: manta_app::connection_org::GroupBy::Group,
-                    sort_by: manta_app::connection_org::SortBy::Manual,
-                    group_order: manta_app::connection_org::GroupOrder::Name,
-                    show_empty_groups: false,
-                };
-                build_sections(list, &view, &conn_filter)
-            },
+        Loadable::Ready(list) => build_sections(list, &shell.section_view(false), &conn_filter),
         _ => Vec::new(),
     };
 
@@ -1347,17 +1317,7 @@ fn pinned_connections_strip(shell: &Shell, cx: &Context<Shell>) -> Div {
         _ => &[],
     };
     let filter = ConnectionFilter::default();
-    let sections = {
-                let groups = manta_drivers::store::reconcile_groups(Vec::new(), list);
-                let view = manta_app::connection_org::SectionView {
-                    groups: &groups,
-                    group_by: manta_app::connection_org::GroupBy::Group,
-                    sort_by: manta_app::connection_org::SortBy::Manual,
-                    group_order: manta_app::connection_org::GroupOrder::Name,
-                    show_empty_groups: false,
-                };
-                build_sections(list, &view, &filter)
-            };
+    let sections = build_sections(list, &shell.section_view(false), &filter);
     div()
         .flex_none()
         .flex()
@@ -1393,7 +1353,7 @@ fn pinned_connections_strip(shell: &Shell, cx: &Context<Shell>) -> Div {
                 .overflow_y_scroll()
                 .pb_1()
                 .children(sections.into_iter().map(|sec| {
-                    render_section(shell, p, "pin", sec, &filter, false, cx)
+                    render_section(shell, p, "pin", sec, &filter, cx)
                 })),
         )
 }
@@ -1419,9 +1379,9 @@ fn render_section(
     id_scope: &'static str,
     section: ConnectionSection<'_>,
     filter: &ConnectionFilter,
-    show_tags: bool,
     cx: &Context<Shell>,
 ) -> Div {
+    let show_tags = shell.ui_prefs.connection_view.show_tags;
     let in_favorites = matches!(section.kind, SectionKind::Favorites);
     let collapsed = section.show_header && shell.is_connection_group_collapsed(&section.key);
 
@@ -3314,4 +3274,74 @@ fn database_error(id: &str, err: &LoadError, cx: &Context<Shell>) -> Div {
             .child(div().text_color(rgb(p.danger)).child(msg.clone()))
             .child(retry),
     }
+}
+
+/// Sidebar View options menu: group by, sort, group order, tags and favorites filter.
+fn connection_view_menu(
+    menu: PopupMenu,
+    this: &WeakEntity<Shell>,
+    cur: ConnectionViewPrefs,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    // One checked item that applies `change` to the shared prefs.
+    fn item(
+        label: &'static str,
+        checked: bool,
+        disabled: bool,
+        this: &WeakEntity<Shell>,
+        change: impl Fn(&mut ConnectionViewPrefs) + 'static,
+    ) -> PopupMenuItem {
+        let this = this.clone();
+        PopupMenuItem::new(label)
+            .checked(checked)
+            .disabled(disabled)
+            .on_click(move |_, _, cx| {
+                this.update(cx, |shell, cx| shell.set_connection_view(&change, cx))
+                    .ok();
+            })
+    }
+    let by_group = cur.group_by == GroupBy::Group;
+    let mut menu = menu.label("Group by");
+    for (label, g) in [
+        ("None", GroupBy::None),
+        ("Group", GroupBy::Group),
+        ("Engine", GroupBy::Engine),
+        ("Environment", GroupBy::Env),
+    ] {
+        menu = menu.item(item(label, cur.group_by == g, false, this, move |v| v.group_by = g));
+    }
+    let sort_this = this.clone();
+    let order_this = this.clone();
+    menu.submenu("Sort by", window, cx, move |sub, _, _| {
+        sub.item(item("Manual", cur.sort_by == SortBy::Manual, false, &sort_this, |v| {
+            v.sort_by = SortBy::Manual
+        }))
+        .item(item("Name A–Z", cur.sort_by == SortBy::Name, false, &sort_this, |v| {
+            v.sort_by = SortBy::Name
+        }))
+    })
+    .submenu("Group order", window, cx, move |sub, _, _| {
+        sub.item(item(
+            "Manual",
+            cur.group_order == GroupOrder::Manual,
+            !by_group,
+            &order_this,
+            |v| v.group_order = GroupOrder::Manual,
+        ))
+        .item(item(
+            "Name A–Z",
+            cur.group_order == GroupOrder::Name,
+            !by_group,
+            &order_this,
+            |v| v.group_order = GroupOrder::Name,
+        ))
+    })
+    .separator()
+    .item(item("Show tags", cur.show_tags, false, this, |v| {
+        v.show_tags = !v.show_tags
+    }))
+    .item(item("Favorites only", cur.favorites_only, false, this, |v| {
+        v.favorites_only = !v.favorites_only
+    }))
 }

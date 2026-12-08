@@ -25,7 +25,7 @@ use manta_app::connection_edit::{
     ApplyStep, ConnectionChange, DELETED_NOTE, DeleteImpact, DeleteOutcome, apply_steps,
     classify_change, delete_outcome,
 };
-use manta_app::connection_org::ConnectionFilter;
+use manta_app::connection_org::{ConnectionFilter, SectionView};
 use manta_app::er::model::{collect_available_schemas, resolve_schema_filter};
 use manta_app::explorer::{LoadError, Loadable, SchemaGroup, group_objects, shows_schema_level};
 use manta_app::fk_nav::FkTarget;
@@ -59,7 +59,7 @@ use manta_app::ui::chrome::env_label;
 use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, PaletteTarget};
 use manta_app::settings_state::{SettingsRoute, SettingsSection};
 use manta_app::ui::prefs::{
-    AiUsagePrefs, HistoryRetentionDays, PageSize, ThemePref, UiPrefs, UsagePopoverDensity,
+    AiUsagePrefs, ConnectionViewPrefs, HistoryRetentionDays, PageSize, ThemePref, UiPrefs, UsagePopoverDensity,
     default_ui_prefs_path,
 };
 use manta_app::usage_state::UsageStore;
@@ -219,8 +219,8 @@ pub struct Shell {
     pub(crate) version_copied: bool,
     /// Monotonic token so overlapping copy feedback timers only clear their own feedback.
     version_copied_seq: u64,
-    /// Show only favorited connections in the sidebar.
-    pub(crate) conn_filter_favorites: bool,
+    /// Reconciled connection group names in manual order.
+    pub(crate) connection_groups: Vec<String>,
     /// Active sidebar tag filter (set by clicking a tag pill on a connection row).
     pub(crate) conn_filter_tag: Option<String>,
     /// Connection IDs whose favorite toggle is currently writing to disk.
@@ -506,7 +506,7 @@ impl Shell {
             help_menu_open: false,
             version_copied: false,
             version_copied_seq: 0,
-            conn_filter_favorites: false,
+            connection_groups: Vec::new(),
             conn_filter_tag: None,
             favorite_in_flight: HashSet::new(),
             databases: HashMap::new(),
@@ -938,9 +938,19 @@ impl Shell {
         let job = self
             .services
             .runtime
-            .spawn_blocking(move || store.list().map_err(LoadError::from));
+            .spawn_blocking(move || {
+                store
+                    .list()
+                    .and_then(|list| store.list_groups().map(|groups| (list, groups)))
+                    .map_err(LoadError::from)
+            });
         Self::on_done(cx, job, |shell, result, cx| {
-            shell.connections = result.into();
+            shell.connections = result
+                .map(|(list, groups)| {
+                    shell.connection_groups = groups;
+                    list
+                })
+                .into();
             shell.sync_history_names(cx);
             shell.sync_mcp_workspace_connections(cx);
             shell.sync_compare_connections(cx);
@@ -4233,14 +4243,76 @@ impl Shell {
     pub(crate) fn connection_filter(&self, cx: &App) -> ConnectionFilter {
         ConnectionFilter {
             query: self.conn_filter.read(cx).value().to_string(),
-            favorites_only: self.conn_filter_favorites,
+            favorites_only: self.ui_prefs.connection_view.favorites_only,
             tag: self.conn_filter_tag.clone(),
         }
     }
 
-    pub(crate) fn toggle_favorites_filter(&mut self, cx: &mut Context<Self>) {
-        self.conn_filter_favorites = !self.conn_filter_favorites;
+    /// Section view over the loaded groups using the persisted View options.
+    pub(crate) fn section_view(&self, show_empty_groups: bool) -> SectionView<'_> {
+        let v = &self.ui_prefs.connection_view;
+        SectionView {
+            groups: &self.connection_groups,
+            group_by: v.group_by,
+            sort_by: v.sort_by,
+            group_order: v.group_order,
+            show_empty_groups,
+        }
+    }
+
+    /// Mutates the persisted sidebar View options and saves them.
+    pub(crate) fn set_connection_view(
+        &mut self,
+        change: impl FnOnce(&mut ConnectionViewPrefs),
+        cx: &mut Context<Self>,
+    ) {
+        change(&mut self.ui_prefs.connection_view);
+        let next = self.ui_prefs.connection_view;
+        save_ui_prefs(cx, |prefs| prefs.connection_view = next);
         cx.notify();
+    }
+
+    /// Applies an org edit (groups/order/membership) optimistically, then persists it.
+    // No caller until Task 5 (drag-and-drop / quick actions).
+    #[allow(dead_code)]
+    pub(crate) fn apply_org_edit<F>(&mut self, edit: F, cx: &mut Context<Self>)
+    where
+        F: Fn(&mut Vec<ConnectionConfig>, &mut Vec<String>) + Clone + Send + 'static,
+    {
+        if let Loadable::Ready(list) = &mut self.connections {
+            edit(list, &mut self.connection_groups);
+        } else {
+            let mut scratch = Vec::new();
+            edit(&mut scratch, &mut self.connection_groups);
+        }
+        cx.notify();
+        let store = self.services.store.clone();
+        let job = self
+            .services
+            .runtime
+            .spawn_blocking(move || store.rewrite(edit));
+        cx.spawn(async move |this, cx| {
+            let outcome = job.await;
+            this.update(cx, |shell, cx| {
+                match outcome {
+                    Ok(Ok((list, groups))) => {
+                        shell.connections = Loadable::Ready(list);
+                        shell.connection_groups = groups;
+                    }
+                    Ok(Err(err)) => {
+                        shell.reload_connections(cx);
+                        shell.delete_error = Some(format!("Couldn't save: {err}"));
+                    }
+                    Err(err) => {
+                        shell.reload_connections(cx);
+                        shell.delete_error = Some(format!("Couldn't save: {err}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub(crate) fn toggle_tag_filter(&mut self, tag: String, cx: &mut Context<Self>) {
@@ -4263,9 +4335,8 @@ impl Shell {
     ) {
         self.conn_filter
             .update(cx, |state, cx| state.set_value("", window, cx));
-        self.conn_filter_favorites = false;
         self.conn_filter_tag = None;
-        cx.notify();
+        self.set_connection_view(|v| v.favorites_only = false, cx);
     }
 
     pub(crate) fn is_connection_group_collapsed(&self, key: &str) -> bool {
@@ -4781,14 +4852,7 @@ impl Shell {
             tag: None,
         };
         if let Loadable::Ready(list) = &self.connections {
-            let groups = manta_drivers::store::reconcile_groups(Vec::new(), list);
-            let view = manta_app::connection_org::SectionView {
-                groups: &groups,
-                group_by: manta_app::connection_org::GroupBy::Group,
-                sort_by: manta_app::connection_org::SortBy::Manual,
-                group_order: manta_app::connection_org::GroupOrder::Name,
-                show_empty_groups: false,
-            };
+            let view = self.section_view(false);
             for sec in manta_app::connection_org::build_sections(list, &view, &filter) {
                 for conn in sec.items {
                     targets.push(Err(conn.id.clone()));
