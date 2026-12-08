@@ -44,7 +44,7 @@ use manta_core::agent_account::{
 use manta_core::connection::ConnectionConfig;
 
 use crate::views::usage_bar::{
-    agent_icon_tile, meter_color, progress_track, render_stacked_progress_rows,
+    agent_icon_tile, meter_color, progress_track, refresh_icon, render_stacked_progress_rows,
 };
 
 const SIDEBAR_WIDTH: f32 = 236.;
@@ -2154,20 +2154,26 @@ impl SettingsPage {
                 "Usage & Limits",
                 "Track 5-hour and weekly rate limits, model groups, and local CLI activity across accounts.",
                 Some(
-                    ghost_button(
-                        "settings-usage-refresh",
-                        if self.usage_store.refreshing {
-                            "Refreshing…"
-                        } else {
-                            "Refresh Now"
-                        },
-                        Some(IconName::RefreshCw),
-                    )
-                    .disabled(self.usage_store.refreshing)
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                        cx.emit(SettingsEvent::RefreshUsage);
-                    }))
-                    .into_any_element(),
+                    Button::new("settings-usage-refresh")
+                        .ghost()
+                        .xsmall()
+                        .disabled(self.usage_store.refreshing)
+                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                            cx.emit(SettingsEvent::RefreshUsage);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(refresh_icon(self.usage_store.refreshing, px(13.), p))
+                                .child(if self.usage_store.refreshing {
+                                    "Refreshing…"
+                                } else {
+                                    "Refresh Now"
+                                }),
+                        )
+                        .into_any_element(),
                 ),
                 p,
             ))

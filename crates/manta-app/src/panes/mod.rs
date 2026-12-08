@@ -7083,10 +7083,26 @@ impl Shell {
             (snaps, now)
         });
 
+        let started = std::time::Instant::now();
         cx.spawn_in(window, async move |this, cx| {
             let Ok((snaps, now)) = job.await else {
+                this.update(cx, |shell, cx| {
+                    shell.usage_store.refreshing = false;
+                    if let Some((page, _)) = &shell.settings_page {
+                        let snap = shell.usage_store.clone();
+                        page.update(cx, |p, cx| p.sync_usage_store(snap, cx));
+                    }
+                    cx.notify();
+                })
+                .ok();
                 return;
             };
+            // Ensure the spinning sync icon stays visibly animated for at least 350ms even on
+            // instant local JSONL refreshes.
+            let min_spin = Duration::from_millis(350);
+            if let Some(remaining) = min_spin.checked_sub(started.elapsed()) {
+                cx.background_executor().timer(remaining).await;
+            }
             this.update(cx, |shell, cx| {
                 shell.usage_store.replace_all(snaps, now);
                 if let Some((page, _)) = &shell.settings_page {

@@ -9,6 +9,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::popover::Popover;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -40,6 +41,22 @@ pub fn meter_color(tone: UsageMeterTone, p: &Palette) -> u32 {
         UsageMeterTone::Warning => p.warning,
         UsageMeterTone::Critical => p.danger,
         UsageMeterTone::Activity => p.accent,
+    }
+}
+
+/// Renders `RefreshCw` icon — spinning smoothly while `spinning` is true.
+pub fn refresh_icon(spinning: bool, size: Pixels, p: &Palette) -> AnyElement {
+    if spinning {
+        Spinner::new()
+            .icon(IconName::RefreshCw)
+            .with_size(size)
+            .ease(|t| t)
+            .color(rgb(p.accent).into())
+            .into_any_element()
+    } else {
+        Icon::new(IconName::RefreshCw)
+            .size(size)
+            .into_any_element()
     }
 }
 
@@ -230,7 +247,7 @@ pub fn render(
         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
             this.refresh_ai_usage(window, cx);
         }))
-        .child(Icon::new(IconName::RefreshCw).size_3());
+        .child(refresh_icon(shell.usage_store.refreshing, px(12.), p));
 
     let mcp_active = shell.ui_prefs.mcp.enabled && shell.services.bridge.is_ok();
     let right_status = div()
@@ -467,7 +484,7 @@ fn render_left_overview_card(
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.refresh_ai_usage(window, cx);
                         }))
-                        .child(Icon::new(IconName::RefreshCw).size_3()),
+                        .child(refresh_icon(shell.usage_store.refreshing, px(12.), p)),
                 ),
         )
         .child(
