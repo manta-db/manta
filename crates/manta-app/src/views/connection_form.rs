@@ -1082,11 +1082,11 @@ impl ConnectionFormView {
     /// Environment as one joined control: each part is a coloured dot and its label.
     fn render_env_picker(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
-        segmented(p).children([EnvTag::Local, EnvTag::Staging, EnvTag::Prod].map(|tag| {
+        segmented(&p).children([EnvTag::Local, EnvTag::Staging, EnvTag::Prod].map(|tag| {
             segment(
                 SharedString::from(format!("env-{tag:?}")),
                 tag == self.model.env_tag,
-                p,
+                &p,
             )
             .child(env_dot(tag, cx))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1104,7 +1104,7 @@ impl ConnectionFormView {
             .items_start()
             .gap_3()
             .child(
-                self.field(p, "Name", &self.inputs.name, Some(Field::Name))
+                self.field(&p, "Name", &self.inputs.name, Some(Field::Name))
                     .flex_1()
                     .min_w_0(),
             )
@@ -1113,7 +1113,7 @@ impl ConnectionFormView {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(field_label("Environment", p))
+                    .child(field_label("Environment", &p))
                     .child(self.render_env_picker(cx)),
             )
     }
@@ -1133,12 +1133,12 @@ impl ConnectionFormView {
                     .flex()
                     .gap_2()
                     .child(
-                        self.field(p, "Group", &self.inputs.group, None)
+                        self.field(&p, "Group", &self.inputs.group, None)
                             .flex_1()
                             .min_w_0(),
                     )
                     .child(
-                        self.field(p, "Tags", &self.inputs.tags, None)
+                        self.field(&p, "Tags", &self.inputs.tags, None)
                             .flex_1()
                             .min_w_0(),
                     ),
@@ -1173,7 +1173,7 @@ impl ConnectionFormView {
                     .gap_2()
                     .child(
                         self.field(
-                            p,
+                            &p,
                             file_label,
                             &self.inputs.file_path,
                             Some(Field::FilePath),
@@ -1215,7 +1215,7 @@ impl ConnectionFormView {
                 )
             })
             .when(self.model.engine == EngineKind::Sqlite, |d| {
-                d.child(self.secret_field(p, "SQLCipher key", Secret::SqlcipherKey, None, cx))
+                d.child(self.secret_field(&p, "SQLCipher key", Secret::SqlcipherKey, None, cx))
             })
             .child(self.render_org_section(cx))
     }
@@ -1233,13 +1233,13 @@ impl ConnectionFormView {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(field_label("Connect by", p))
-                    .child(segmented(p).children([("Host", false), ("URL", true)].map(
+                    .child(field_label("Connect by", &p))
+                    .child(segmented(&p).children([("Host", false), ("URL", true)].map(
                         |(label, url)| {
                             segment(
                                 SharedString::from(format!("connect-by-{label}")),
                                 by_url == url,
-                                p,
+                                &p,
                             )
                             .text_sm()
                             .child(label)
@@ -1257,7 +1257,7 @@ impl ConnectionFormView {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(field_label("URL", p))
+                        .child(field_label("URL", &p))
                         .child(Input::new(&self.url_input).small())
                         .when_some(self.url_error.clone(), |d, msg| {
                             d.child(div().text_xs().text_color(rgb(p.danger)).child(msg))
@@ -1269,16 +1269,16 @@ impl ConnectionFormView {
                     .flex()
                     .gap_2()
                     .child(
-                        self.field_with(p, "Host", &self.inputs.host, Some(Field::Host), by_url)
+                        self.field_with(&p, "Host", &self.inputs.host, Some(Field::Host), by_url)
                             .flex_1()
                             .min_w_0(),
                     )
                     .child(
-                        self.field_with(p, "Port", &self.inputs.port, Some(Field::Port), by_url)
+                        self.field_with(&p, "Port", &self.inputs.port, Some(Field::Port), by_url)
                             .w(px(96.)),
                     ),
             )
-            .child(self.field_with(p, "Database", &self.inputs.database, None, by_url))
+            .child(self.field_with(&p, "Database", &self.inputs.database, None, by_url))
             .when_some(preview, |d, url| {
                 d.child(
                     div()
@@ -1300,12 +1300,12 @@ impl ConnectionFormView {
                     .flex()
                     .gap_2()
                     .child(
-                        self.field(p, "Username", &self.inputs.username, None)
+                        self.field(&p, "Username", &self.inputs.username, None)
                             .flex_1()
                             .min_w_0(),
                     )
                     .child(
-                        self.secret_field(p, "Password", Secret::Password, None, cx)
+                        self.secret_field(&p, "Password", Secret::Password, None, cx)
                             .flex_1()
                             .min_w_0(),
                     ),
@@ -1317,7 +1317,7 @@ impl ConnectionFormView {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(field_label("Credential Profile (overrides password)", p))
+                        .child(field_label("Credential Profile (overrides password)", &p))
                         .child(
                             div()
                                 .flex()
@@ -1373,7 +1373,7 @@ impl ConnectionFormView {
                             .gap_2()
                             .child(
                                 self.field(
-                                    p,
+                                    &p,
                                     "AWS IAM Region (optional)",
                                     &self.inputs.aws_iam_region,
                                     None,
@@ -1382,7 +1382,7 @@ impl ConnectionFormView {
                                 .min_w_0(),
                             )
                             .child(
-                                self.field(p, "AWS Profile", &self.inputs.aws_iam_profile, None)
+                                self.field(&p, "AWS Profile", &self.inputs.aws_iam_profile, None)
                                     .flex_1()
                                     .min_w_0(),
                             ),
@@ -1401,7 +1401,7 @@ impl ConnectionFormView {
         tab_body()
             .child(
                 div().flex().child(
-                    segmented(p).children(
+                    segmented(&p).children(
                         [
                             ("Off", TunnelMode::Off),
                             ("SSH", TunnelMode::Ssh),
@@ -1411,7 +1411,7 @@ impl ConnectionFormView {
                             segment(
                                 SharedString::from(format!("tunnel-mode-{label}")),
                                 mode == m,
-                                p,
+                                &p,
                             )
                             .text_sm()
                             .child(label)
@@ -1431,7 +1431,7 @@ impl ConnectionFormView {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(field_label("Reusable SSH Tunnel Profile", p))
+                            .child(field_label("Reusable SSH Tunnel Profile", &p))
                             .child(
                                 div()
                                     .flex()
@@ -1484,7 +1484,7 @@ impl ConnectionFormView {
                             .gap_2()
                             .child(
                                 self.field(
-                                    p,
+                                    &p,
                                     "SOCKS5 Proxy Host (optional)",
                                     &self.inputs.socks5_host,
                                     None,
@@ -1493,7 +1493,7 @@ impl ConnectionFormView {
                                 .min_w_0(),
                             )
                             .child(
-                                self.field(p, "SOCKS5 Port", &self.inputs.socks5_port, None)
+                                self.field(&p, "SOCKS5 Port", &self.inputs.socks5_port, None)
                                     .w(px(96.)),
                             ),
                     )
@@ -1505,23 +1505,23 @@ impl ConnectionFormView {
                         .flex()
                         .gap_2()
                         .child(
-                            self.field(p, "SSH host", &self.inputs.ssh_host, Some(Field::SshHost))
+                            self.field(&p, "SSH host", &self.inputs.ssh_host, Some(Field::SshHost))
                                 .flex_1(),
                         )
                         .child(
-                            self.field(p, "Port", &self.inputs.ssh_port, Some(Field::SshPort))
+                            self.field(&p, "Port", &self.inputs.ssh_port, Some(Field::SshPort))
                                 .w(px(96.)),
                         ),
                 )
                 .child(self.field(
-                    p,
+                    &p,
                     "SSH username",
                     &self.inputs.ssh_username,
                     Some(Field::SshUsername),
                 ))
                 .child(
                     div().flex().child(
-                        segmented(p).children(
+                        segmented(&p).children(
                             [
                                 ("Password", SshAuth::Password),
                                 ("Private key", SshAuth::PrivateKey),
@@ -1531,7 +1531,7 @@ impl ConnectionFormView {
                                 segment(
                                     SharedString::from(format!("ssh-auth-{label}")),
                                     ssh_auth == auth,
-                                    p,
+                                    &p,
                                 )
                                 .text_sm()
                                 .child(label)
@@ -1546,17 +1546,17 @@ impl ConnectionFormView {
                     ),
                 )
                 .when(ssh_auth == SshAuth::Password, |d| {
-                    d.child(self.secret_field(p, "SSH password", Secret::SshPassword, None, cx))
+                    d.child(self.secret_field(&p, "SSH password", Secret::SshPassword, None, cx))
                 })
                 .when(ssh_auth == SshAuth::PrivateKey, |d| {
                     d.child(self.field(
-                        p,
+                        &p,
                         "Private key path",
                         &self.inputs.ssh_key_path,
                         Some(Field::SshKeyPath),
                     ))
                     .child(self.secret_field(
-                        p,
+                        &p,
                         "Key passphrase",
                         Secret::SshPassphrase,
                         None,
@@ -1593,7 +1593,7 @@ impl ConnectionFormView {
                             .gap_2()
                             .child(
                                 self.field(
-                                    p,
+                                    &p,
                                     "Jump host",
                                     &self.inputs.jump_host,
                                     Some(Field::JumpHost),
@@ -1602,7 +1602,7 @@ impl ConnectionFormView {
                             )
                             .child(
                                 self.field(
-                                    p,
+                                    &p,
                                     "Port",
                                     &self.inputs.jump_port,
                                     Some(Field::JumpPort),
@@ -1611,14 +1611,14 @@ impl ConnectionFormView {
                             ),
                     )
                     .child(self.field(
-                        p,
+                        &p,
                         "Jump username",
                         &self.inputs.jump_username,
                         Some(Field::JumpUsername),
                     ))
                     .child(
                         div().flex().child(
-                            segmented(p).children(
+                            segmented(&p).children(
                                 [
                                     ("Password", SshAuth::Password),
                                     ("Private key", SshAuth::PrivateKey),
@@ -1628,7 +1628,7 @@ impl ConnectionFormView {
                                     segment(
                                         SharedString::from(format!("jump-auth-{label}")),
                                         jump_auth == auth,
-                                        p,
+                                        &p,
                                     )
                                     .text_sm()
                                     .child(label)
@@ -1644,7 +1644,7 @@ impl ConnectionFormView {
                     )
                     .when(jump_auth == SshAuth::Password, |d| {
                         d.child(self.secret_field(
-                            p,
+                            &p,
                             "Jump password",
                             Secret::JumpSshPassword,
                             None,
@@ -1653,13 +1653,13 @@ impl ConnectionFormView {
                     })
                     .when(jump_auth == SshAuth::PrivateKey, |d| {
                         d.child(self.field(
-                            p,
+                            &p,
                             "Jump private key path",
                             &self.inputs.jump_key_path,
                             Some(Field::JumpKeyPath),
                         ))
                         .child(self.secret_field(
-                            p,
+                            &p,
                             "Jump key passphrase",
                             Secret::JumpSshPassphrase,
                             None,
@@ -1678,7 +1678,7 @@ impl ConnectionFormView {
             })
             .when(mode == TunnelMode::Command, |d| {
                 d.child(self.field(
-                    p,
+                    &p,
                     "Tunnel command",
                     &self.inputs.tunnel_command,
                     Some(Field::TunnelCommand),
@@ -1698,7 +1698,7 @@ impl ConnectionFormView {
                         .gap_2()
                         .child(
                             self.field(
-                                p,
+                                &p,
                                 "Fixed local port (optional)",
                                 &self.inputs.tunnel_local_port,
                                 Some(Field::TunnelLocalPort),
@@ -1707,7 +1707,7 @@ impl ConnectionFormView {
                         )
                         .child(
                             self.field(
-                                p,
+                                &p,
                                 "Ready timeout (s)",
                                 &self.inputs.tunnel_ready_timeout,
                                 Some(Field::TunnelReadyTimeout),
@@ -1732,15 +1732,15 @@ impl ConnectionFormView {
                     })),
             )
             .when(enabled, |d| {
-                d.child(self.field(p, "CA certificate", &self.inputs.tls_ca_cert, None))
+                d.child(self.field(&p, "CA certificate", &self.inputs.tls_ca_cert, None))
                     .child(self.field(
-                        p,
+                        &p,
                         "Client certificate",
                         &self.inputs.tls_client_cert,
                         Some(Field::TlsClientCert),
                     ))
                     .child(self.secret_field(
-                        p,
+                        &p,
                         "Client key",
                         Secret::TlsClientKey,
                         Some(Field::TlsClientKey),
@@ -1763,7 +1763,7 @@ impl ConnectionFormView {
         let has_repo = !self.inputs.repo_path.read(cx).value().trim().is_empty();
         let mode = self.model.access_mode;
         tab_body()
-            .child(field_label("Project repo path", p))
+            .child(field_label("Project repo path", &p))
             .child(
                 div()
                     .flex()
@@ -1834,7 +1834,7 @@ impl ConnectionFormView {
             )
             .child(
                 self.field(
-                    p,
+                    &p,
                     "Agent query timeout (seconds)",
                     &self.inputs.agent_query_timeout,
                     Some(Field::AgentQueryTimeout),

@@ -125,7 +125,7 @@ pub fn render(shell: &Shell, inspector: Option<AnyElement>, cx: &mut Context<She
                 false,
                 active_tab == RightDockTab::Inspector,
                 false,
-                p,
+                &p,
             )
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.open_right_dock_tab(RightDockTab::Inspector, cx);
@@ -139,7 +139,7 @@ pub fn render(shell: &Shell, inspector: Option<AnyElement>, cx: &mut Context<She
                 false,
                 active_tab == RightDockTab::Approvals,
                 true,
-                p,
+                &p,
             )
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.open_right_dock_tab(RightDockTab::Approvals, cx);

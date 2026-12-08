@@ -2502,10 +2502,10 @@ impl Render for FilterBar {
         let mono = mono_font(cx);
 
         let left = match self.mode {
-            FilterMode::Visual => self.render_visual_left(p, mono.clone(), cx),
-            FilterMode::RawSql => self.render_raw_sql_left(p, mono.clone(), cx),
+            FilterMode::Visual => self.render_visual_left(&p, mono.clone(), cx),
+            FilterMode::RawSql => self.render_raw_sql_left(&p, mono.clone(), cx),
         };
-        let right = self.render_pinned_right(p, mono, cx);
+        let right = self.render_pinned_right(&p, mono, cx);
 
         // `w_full`: as a cached view the bar is laid out as a root, which would otherwise
         // shrink to its content.
@@ -2529,10 +2529,10 @@ impl Render for FilterBar {
                     .child(right),
             )
             .when_some(self.filter_error.clone(), |d, err| {
-                d.child(error_line(p, format!("Filter rejected: {err}")))
+                d.child(error_line(&p, format!("Filter rejected: {err}")))
             })
             .when_some(self.page_error.clone(), |d, err| {
-                d.child(error_line(p, err))
+                d.child(error_line(&p, err))
             })
     }
 }

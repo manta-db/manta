@@ -303,7 +303,7 @@ impl Render for DataRewindDialog {
                 .gap_1();
             match &self.snapshots {
                 Loadable::Loading => {
-                    list = list.child(empty_state(p, "Loading snapshots…"));
+                    list = list.child(empty_state(&p, "Loading snapshots…"));
                 }
                 Loadable::Failed(e) => {
                     list = list.child(
@@ -316,7 +316,7 @@ impl Render for DataRewindDialog {
                 }
                 Loadable::Ready(items) if items.is_empty() => {
                     list = list.child(empty_state(
-                        p,
+                        &p,
                         "No saved snapshots in the last 7 days for this table.",
                     ));
                 }
@@ -408,7 +408,7 @@ impl Render for DataRewindDialog {
                 .flex_1()
                 .min_w_0()
                 .flex()
-                .child(empty_state(p, "Checking current database rows for drift…")),
+                .child(empty_state(&p, "Checking current database rows for drift…")),
             Loadable::Failed(err) => {
                 let retry_id = self.selected_id;
                 div().flex_1().min_w_0().flex().child(error_state(
@@ -424,7 +424,7 @@ impl Render for DataRewindDialog {
             }
             Loadable::Ready(rows) if rows.is_empty() => div().flex_1().min_w_0().flex().child(
                 empty_state(
-                    p,
+                    &p,
                     "Select a saved commit on the left to review previous values.",
                 ),
             ),

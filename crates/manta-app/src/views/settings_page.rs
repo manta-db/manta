@@ -2912,20 +2912,20 @@ impl Render for SettingsPage {
         let p = palette(cx);
 
         let body_content = if !self.search_query.trim().is_empty() {
-            self.render_search_results(p, cx)
+            self.render_search_results(&p, cx)
         } else {
             match self.route.section {
                 SettingsSection::Agents => match self.route.agent_detail {
-                    Some(agent) => self.render_agent_detail(agent, p, cx),
-                    None => self.render_agents_master(p, cx),
+                    Some(agent) => self.render_agent_detail(agent, &p, cx),
+                    None => self.render_agents_master(&p, cx),
                 },
-                SettingsSection::Accounts => self.render_accounts_section(p, cx),
-                SettingsSection::Usage => self.render_usage_section(p, cx),
-                SettingsSection::McpServer => self.render_mcp_section(p, cx),
-                SettingsSection::Appearance => self.render_appearance_section(p, cx),
-                SettingsSection::DataGrid => self.render_grid_section(p, cx),
-                SettingsSection::QueryHistory => self.render_history_section(p, cx),
-                SettingsSection::Storage => self.render_storage_section(p, cx),
+                SettingsSection::Accounts => self.render_accounts_section(&p, cx),
+                SettingsSection::Usage => self.render_usage_section(&p, cx),
+                SettingsSection::McpServer => self.render_mcp_section(&p, cx),
+                SettingsSection::Appearance => self.render_appearance_section(&p, cx),
+                SettingsSection::DataGrid => self.render_grid_section(&p, cx),
+                SettingsSection::QueryHistory => self.render_history_section(&p, cx),
+                SettingsSection::Storage => self.render_storage_section(&p, cx),
             }
         };
 
@@ -2949,7 +2949,7 @@ impl Render for SettingsPage {
             .bg(rgb(p.bg))
             .flex()
             .overflow_hidden()
-            .child(self.render_sidebar(p, cx))
+            .child(self.render_sidebar(&p, cx))
             .child(
                 div()
                     .flex_1()
@@ -2957,7 +2957,7 @@ impl Render for SettingsPage {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(self.render_topbar(p, cx))
+                    .child(self.render_topbar(&p, cx))
                     .child(
                         div()
                             .id("settings-page-scroll")

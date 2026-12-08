@@ -401,7 +401,7 @@ impl Render for DataFileView {
             "Remove exact duplicate rows"
         };
 
-        let toolbar = view_toolbar_frame(p)
+        let toolbar = view_toolbar_frame(&p)
             .w_full()
             .min_w_0()
             .flex_wrap()
@@ -550,7 +550,7 @@ impl Render for DataFileView {
             );
 
         let discard_banner = self.confirm_discard.then(|| {
-            sub_strip_frame(p)
+            sub_strip_frame(&p)
                 .bg(with_alpha(p.warning, 0.12))
                 .text_xs()
                 .child(
@@ -591,7 +591,7 @@ impl Render for DataFileView {
         });
 
         let sql_strip = self.show_sql.then(|| {
-            sub_strip_frame(p)
+            sub_strip_frame(&p)
                 .w_full()
                 .text_xs()
                 .gap_1p5()
@@ -674,7 +674,7 @@ impl Render for DataFileView {
                     m
                 });
 
-            sub_strip_frame(p)
+            sub_strip_frame(&p)
                 .text_xs()
                 .child(col_picker)
                 .child(div().w(px(170.)).child(Input::new(&self.find_input).xsmall()))
@@ -689,21 +689,21 @@ impl Render for DataFileView {
         });
 
         let grid: AnyElement = if self.filtered.columns.is_empty() {
-            empty_state(p, "Empty file — no columns found").into_any_element()
+            empty_state(&p, "Empty file — no columns found").into_any_element()
         } else {
             let widths = self.col_widths.clone();
             let header = data_grid::header_row(
-                p,
+                &p,
                 self.filtered.columns.iter().enumerate().map(|(c, col)| {
-                    data_grid::header_cell(p, c, widths[c], col, false, None)
+                    data_grid::header_cell(&p, c, widths[c], col, false, None)
                 }),
             );
             let rows = uniform_list(
                 "df-rows",
                 self.filtered.rows.len(),
-                cx.processor(|this, range: Range<usize>, window, _cx| {
+                cx.processor(move |this, range: Range<usize>, window, _cx| {
                     data_grid::read_only_rows(
-                        p,
+                        &p,
                         &this.filtered,
                         &this.col_widths,
                         range,
@@ -835,7 +835,7 @@ impl Render for DataFileView {
                 })
         });
 
-        let footer = status_footer_frame(p)
+        let footer = status_footer_frame(&p)
             .text_xs()
             .text_color(rgb(p.muted))
             .child(format!(

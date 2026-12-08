@@ -96,7 +96,7 @@ impl AgentTab {
             .child(self.status_strip(cx))
             .when(self.status.cli_missing, |d| {
                 d.child(
-                    strip(p)
+                    strip(&p)
                         .text_color(rgb(p.warning))
                         .child("`manta` CLI not found next to the app — build it with `cargo build -p manta-cli`"),
                 )
@@ -151,7 +151,7 @@ impl AgentTab {
                     .font_family(mono_font(cx))
                     .child(path),
             );
-        strip(p)
+        strip(&p)
             .text_color(rgb(p.muted))
             .child(
                 div()
@@ -221,7 +221,7 @@ impl CliTab {
     pub fn render(&self, cx: &App) -> Div {
         let p = palette(cx);
         let s = &self.status;
-        let header = strip(p)
+        let header = strip(&p)
             .text_color(rgb(p.muted))
             .child(
                 div()

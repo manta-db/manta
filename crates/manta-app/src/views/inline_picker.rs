@@ -957,13 +957,13 @@ impl Render for InlinePicker {
         let mono = mono_font(cx);
 
         match self.kind {
-            RichKind::Bool => self.render_bool(p, mono, cx),
-            RichKind::Enum => self.render_enum(p, mono, cx),
-            RichKind::Set => self.render_set(p, mono, cx),
+            RichKind::Bool => self.render_bool(&p, mono, cx),
+            RichKind::Enum => self.render_enum(&p, mono, cx),
+            RichKind::Set => self.render_set(&p, mono, cx),
             RichKind::Date | RichKind::Time | RichKind::Timestamp => {
-                self.render_temporal(p, mono, cx)
+                self.render_temporal(&p, mono, cx)
             }
-            _ => self.render_fallback(p, cx),
+            _ => self.render_fallback(&p, cx),
         }
     }
 }

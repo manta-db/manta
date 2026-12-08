@@ -4088,10 +4088,10 @@ impl Render for CellInspector {
         let mono = mono_font(cx);
 
         let body = match self.snapshot.as_ref() {
-            None => empty_inspector_note(p, "Select a cell or row to inspect."),
+            None => empty_inspector_note(&p, "Select a cell or row to inspect."),
             Some(snap) => match self.active_tab {
-                InspectorTab::Cell => self.render_cell_tab(snap, p, mono, cx),
-                InspectorTab::Row => self.render_row_tab(snap, p, mono, cx),
+                InspectorTab::Cell => self.render_cell_tab(snap, &p, mono, cx),
+                InspectorTab::Row => self.render_row_tab(snap, &p, mono, cx),
             },
         };
 
@@ -4113,7 +4113,7 @@ impl Render for CellInspector {
             .on_action(cx.listener(|_, _: &CommitStaged, _, cx| {
                 cx.emit(CellInspectorEvent::CommitStaged);
             }))
-            .child(self.render_header(p, cx))
+            .child(self.render_header(&p, cx))
             .child(body)
     }
 }

@@ -1169,16 +1169,16 @@ impl Render for ImportDialog {
             .px_4()
             .py_3()
             .text_size(px(12.))
-            .child(self.render_file_row(p, cx))
-            .child(self.render_target_row(p, cx))
-            .children(self.render_csv_options(p, cx))
+            .child(self.render_file_row(&p, cx))
+            .child(self.render_target_row(&p, cx))
+            .children(self.render_csv_options(&p, cx))
             .child(match self.model.target_mode {
-                TargetMode::Existing => self.render_mapping_section(p, cx),
-                TargetMode::New => self.render_new_table_section(p, cx),
+                TargetMode::Existing => self.render_mapping_section(&p, cx),
+                TargetMode::New => self.render_new_table_section(&p, cx),
             })
-            .child(self.render_data_preview(p, cx))
-            .child(self.render_safety_row(p, cx))
-            .children(self.render_prod_guard(p));
+            .child(self.render_data_preview(&p, cx))
+            .child(self.render_safety_row(&p, cx))
+            .children(self.render_prod_guard(&p));
 
         let footer_left = div()
             .flex()

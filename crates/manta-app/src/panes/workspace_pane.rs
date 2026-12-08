@@ -1142,36 +1142,36 @@ fn pane(
         TabKind::Table { .. } | TabKind::Schema { .. } => {
             match shell.tables.get(&(key.clone(), id)) {
                 Some((view, _)) => view.clone().into_any_element(),
-                None => empty_state(p, "Loading…").into_any_element(),
+                None => empty_state(&p, "Loading…").into_any_element(),
             }
         }
         TabKind::NewTable { .. } => match shell.new_tables.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
-            None => empty_state(p, "Loading…").into_any_element(),
+            None => empty_state(&p, "Loading…").into_any_element(),
         },
         TabKind::Query { .. } => match shell.queries.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
-            None => empty_state(p, "Loading…").into_any_element(),
+            None => empty_state(&p, "Loading…").into_any_element(),
         },
         TabKind::Result { .. } => match shell.results.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
-            None => empty_state(p, "Loading…").into_any_element(),
+            None => empty_state(&p, "Loading…").into_any_element(),
         },
         TabKind::ErDiagram { .. } => match shell.er_diagrams.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
-            None => empty_state(p, "Loading…").into_any_element(),
+            None => empty_state(&p, "Loading…").into_any_element(),
         },
         TabKind::Routine { .. } => match shell.routine_views.get(&(key.clone(), id)) {
             Some(view) => view.clone().into_any_element(),
-            None => empty_state(p, "Loading…").into_any_element(),
+            None => empty_state(&p, "Loading…").into_any_element(),
         },
         TabKind::CompareSync => match shell.compare_syncs.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
-            None => empty_state(p, "Loading…").into_any_element(),
+            None => empty_state(&p, "Loading…").into_any_element(),
         },
         TabKind::ServerDashboard => match shell.server_dashboards.get(&(key.clone(), id)) {
             Some((view, _)) => view.clone().into_any_element(),
-            None => empty_state(p, "Loading…").into_any_element(),
+            None => empty_state(&p, "Loading…").into_any_element(),
         },
         TabKind::Cli { .. } => match shell.cli_tabs.get(&(key.clone(), id)) {
             Some(cli) => cli.render(cx).into_any_element(),

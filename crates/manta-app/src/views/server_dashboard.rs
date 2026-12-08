@@ -2278,11 +2278,11 @@ impl Render for ServerDashboardView {
             .flex_col()
             .bg(rgb(p.bg))
             .text_color(rgb(p.text))
-            .child(self.render_header(p, window, cx))
+            .child(self.render_header(&p, window, cx))
             .child(match self.sub_tab {
-                DashboardSubTab::Sessions => self.render_sessions(p, cx).into_any_element(),
-                DashboardSubTab::Maintenance => self.render_maintenance(p, cx),
-                DashboardSubTab::UsersRoles => self.render_users_roles(p, cx),
+                DashboardSubTab::Sessions => self.render_sessions(&p, cx).into_any_element(),
+                DashboardSubTab::Maintenance => self.render_maintenance(&p, cx),
+                DashboardSubTab::UsersRoles => self.render_users_roles(&p, cx),
             })
     }
 }

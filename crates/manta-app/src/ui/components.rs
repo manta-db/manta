@@ -174,7 +174,7 @@ pub fn access_pill_colors(mode: AccessMode, p: &Palette) -> (u32, u32) {
 
 /// Access-mode pill with the Shield icon.
 pub fn access_pill(mode: AccessMode, cx: &App) -> Div {
-    let (fg, bg) = access_pill_colors(mode, palette(cx));
+    let (fg, bg) = access_pill_colors(mode, &palette(cx));
     pill(access_mode_label(mode), Some(IconName::Shield), fg, rgb(bg)).flex_none()
 }
 

@@ -146,7 +146,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
         });
 
     let body = match &shell.connections {
-        Loadable::Loading => empty_state(p, "Loading connections…").into_any_element(),
+        Loadable::Loading => empty_state(&p, "Loading connections…").into_any_element(),
         Loadable::Failed(err) => error_state(
             format!("Could not read connections: {err}"),
             "hub-retry-connections",

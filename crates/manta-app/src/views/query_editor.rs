@@ -2081,7 +2081,7 @@ impl QueryView {
         let toolbar_probe =
             data_grid::width_probe(self.toolbar_width.clone(), cx.entity().downgrade());
 
-        view_toolbar_frame(p)
+        view_toolbar_frame(&p)
             .relative()
             .w_full()
             .min_w_0()
@@ -2147,7 +2147,7 @@ impl QueryView {
             p.muted
         };
 
-        sub_strip_frame(p)
+        sub_strip_frame(&p)
             .w_full()
             .min_w_0()
             .overflow_hidden()
@@ -2159,7 +2159,7 @@ impl QueryView {
                     false,
                     active == QueryBottomTab::Results,
                     false,
-                    p,
+                    &p,
                 )
                 .when_some(ms_badge, |d, ms| {
                     d.child(
@@ -2181,7 +2181,7 @@ impl QueryView {
                     chart_has_data,
                     active == QueryBottomTab::Charts,
                     false,
-                    p,
+                    &p,
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.select_bottom_tab(QueryBottomTab::Charts, false, window, cx);
@@ -2195,7 +2195,7 @@ impl QueryView {
                     map_has_data,
                     active == QueryBottomTab::Map,
                     false,
-                    p,
+                    &p,
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.select_bottom_tab(QueryBottomTab::Map, false, window, cx);
@@ -2209,7 +2209,7 @@ impl QueryView {
                     self.plan.is_some(),
                     active == QueryBottomTab::Explain,
                     false,
-                    p,
+                    &p,
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.select_bottom_tab(QueryBottomTab::Explain, false, window, cx);
@@ -2223,7 +2223,7 @@ impl QueryView {
                     false,
                     active == QueryBottomTab::History,
                     false,
-                    p,
+                    &p,
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.select_bottom_tab(QueryBottomTab::History, false, window, cx);
@@ -2444,13 +2444,13 @@ impl QueryView {
             QueryBottomTab::Results => {
                 if self.script_outcomes.len() >= 2 {
                     let inner: AnyElement = match self.active_result_tab {
-                        ScriptResultTab::Summary => self.render_script_summary(p, cx),
+                        ScriptResultTab::Summary => self.render_script_summary(&p, cx),
                         ScriptResultTab::ResultSet(_) => match &self.bottom.result {
                             Some(result) if result.columns.is_empty() => {
-                                empty_state(p, "No columns").into_any_element()
+                                empty_state(&p, "No columns").into_any_element()
                             }
                             Some(_) => render_grid_frame(self, "query", window, cx),
-                            None => self.render_script_summary(p, cx),
+                            None => self.render_script_summary(&p, cx),
                         },
                     };
                     div()
@@ -2460,13 +2460,13 @@ impl QueryView {
                         .flex()
                         .flex_col()
                         .overflow_hidden()
-                        .child(self.render_script_result_strip(p, cx))
+                        .child(self.render_script_result_strip(&p, cx))
                         .child(inner)
                         .into_any_element()
                 } else {
                     match &self.bottom.result {
                         Some(result) if result.columns.is_empty() => {
-                            empty_state(p, "No columns").into_any_element()
+                            empty_state(&p, "No columns").into_any_element()
                         }
                         Some(_) => render_grid_frame(self, "query", window, cx),
                         None => div().into_any_element(),
@@ -2475,12 +2475,12 @@ impl QueryView {
             }
             QueryBottomTab::Charts => match &self.chart {
                 Some((panel, _)) if !self.result_is_explain => panel.clone().into_any_element(),
-                _ => empty_state(p, "Run a query to visualize results as charts").into_any_element(),
+                _ => empty_state(&p, "Run a query to visualize results as charts").into_any_element(),
             },
             QueryBottomTab::Map => match &self.map_panel {
                 Some(panel) if !self.result_is_explain => panel.clone().into_any_element(),
                 _ => empty_state(
-                    p,
+                    &p,
                     "Run a query with WKT, GeoJSON, or lat/lng columns to visualize on the map",
                 )
                 .into_any_element(),
@@ -2492,7 +2492,7 @@ impl QueryView {
                     .as_ref()
                     .is_some_and(|(tab, _)| *tab == QueryBottomTab::Explain) =>
                 {
-                    empty_state(p, "Run Explain to inspect the query plan").into_any_element()
+                    empty_state(&p, "Run Explain to inspect the query plan").into_any_element()
                 }
                 None => div().into_any_element(),
             },
@@ -2639,7 +2639,7 @@ impl ResultGridHost for QueryView {
             .trigger(fk_peek::CellAnchor(cell_el))
             .p_2()
             .child(fk_peek::peek_popover_card(
-                p,
+                &p,
                 pop_target,
                 state,
                 mono,

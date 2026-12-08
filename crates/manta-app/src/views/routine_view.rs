@@ -128,7 +128,7 @@ impl RoutineView {
         let ddl = self.ddl().map(str::to_string);
         let copy = ddl.clone();
 
-        view_toolbar_frame(p)
+        view_toolbar_frame(&p)
             .justify_between()
             .child(
                 div()
@@ -230,7 +230,7 @@ impl RoutineView {
                 .into_any_element()
         });
 
-        sub_strip_frame(p)
+        sub_strip_frame(&p)
             .justify_between()
             .overflow_hidden()
             .child(
@@ -269,7 +269,7 @@ impl Render for RoutineView {
         let p = palette(cx);
         let body =
             match &self.state {
-                Loadable::Loading => empty_state(p, "Loading…").into_any_element(),
+                Loadable::Loading => empty_state(&p, "Loading…").into_any_element(),
                 Loadable::Failed(err) => error_state(
                     err.to_string(),
                     "routine-retry",
@@ -295,7 +295,7 @@ impl Render for RoutineView {
                     ))
                     .into_any_element(),
                 Loadable::Ready(Some(RoutineDefinition { ddl: None, .. })) => {
-                    empty_state(p, "Definition hidden: needs SHOW_ROUTINE or ownership")
+                    empty_state(&p, "Definition hidden: needs SHOW_ROUTINE or ownership")
                         .into_any_element()
                 }
                 Loadable::Ready(Some(RoutineDefinition { ddl: Some(ddl), .. })) => div()

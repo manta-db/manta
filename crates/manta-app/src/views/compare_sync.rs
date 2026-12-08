@@ -4294,7 +4294,7 @@ impl CompareSyncView {
         let typed = self.prod_confirm_input.read(cx).value().to_string();
         let can_confirm = !self.session.applying && can_confirm_prod_apply(tgt, &typed);
 
-        let (env_fg, env_bg) = env_badge_colors(tgt.env_tag, p);
+        let (env_fg, env_bg) = env_badge_colors(tgt.env_tag, &p);
         let target_display = match &tgt.schema {
             Some(s) => format!("{} · {}.{}", tgt.connection_name, tgt.database, s),
             None => format!("{} · {}", tgt.connection_name, tgt.database),
@@ -4396,7 +4396,7 @@ impl CompareSyncView {
                 )
             })
             .when(script.destructive_count > 0, |d| {
-                let (fg, border, bg) = danger_banner_colors(p);
+                let (fg, border, bg) = danger_banner_colors(&p);
                 d.child(
                     div()
                         .p_2p5()
@@ -4420,7 +4420,7 @@ impl CompareSyncView {
                 )
             })
             .when(is_prod, |d| {
-                let (fg, border, bg) = danger_banner_colors(p);
+                let (fg, border, bg) = danger_banner_colors(&p);
                 d.child(
                     div()
                         .p_2p5()
@@ -4606,7 +4606,7 @@ impl CompareSyncView {
 
 impl Render for CompareSyncView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = *palette(cx);
+        let p = palette(cx);
         div()
             .id("compare-sync-root")
             .key_context(COMPARE_SYNC)

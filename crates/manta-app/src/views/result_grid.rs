@@ -1436,7 +1436,7 @@ fn render_rows_for_zone<V: ResultGridHost>(
                     (false, false) => None,
                 };
                 let cell = data_grid::body_cell_with_density(
-                    p,
+                    &p,
                     cell_id,
                     px(resolved.effective_widths[c]),
                     value,
@@ -1465,11 +1465,11 @@ fn render_rows_for_zone<V: ResultGridHost>(
                         right_click_cell(this, r, c, window, cx);
                     }),
                 )
-                .child(data_grid::rich_cell_value(p, kind, value, false))
+                .child(data_grid::rich_cell_value(&p, kind, value, false))
                 .when(show_expand, |d| {
                     d.child(
                         data_grid::cell_trigger_button(
-                            p,
+                            &p,
                             cell_id,
                             IconName::Maximize2,
                             "Inspect cell  Space",
@@ -1484,7 +1484,7 @@ fn render_rows_for_zone<V: ResultGridHost>(
                 })
                 .when_some(fk_target, |d, target| {
                     let tip = target.tooltip();
-                    d.child(data_grid::fk_arrow(p, cell_id, tip).on_click(cx.listener(
+                    d.child(data_grid::fk_arrow(&p, cell_id, tip).on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             this.open_jump(target.clone(), cx);
@@ -1494,7 +1494,7 @@ fn render_rows_for_zone<V: ResultGridHost>(
                 let cell_el = cell.into_any_element();
                 host.render_cell_popover(r, c, cell_el, cell_id, cx)
             });
-            let row_el = data_grid::body_row_with_density(p, r, tone, density);
+            let row_el = data_grid::body_row_with_density(&p, r, tone, density);
             Some(match &span {
                 None => row_el.children(cells).into_any_element(),
                 Some(span) => data_grid::spanned_row(row_el, span, cells).into_any_element(),
@@ -1514,7 +1514,7 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
         return div().into_any_element();
     };
     if result.columns.is_empty() {
-        return empty_state(p, "No columns").into_any_element();
+        return empty_state(&p, "No columns").into_any_element();
     }
     let density = current_ui_prefs(cx).grid_density;
     let grid = host.grid_state();
@@ -1605,7 +1605,7 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
     let make_header_cell = |c: usize, in_pinned: bool| {
         let column = &result.columns[c];
         data_grid::header_cell_interactive(
-            p,
+            &p,
             density,
             c,
             px(resolved.effective_widths[c]),
@@ -1617,7 +1617,7 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
     };
 
     let scroll_header = data_grid::header_row_with_density(
-        p,
+        &p,
         density,
         resolved
             .scroll_indices
@@ -1657,7 +1657,7 @@ pub(crate) fn render_grid_frame<V: ResultGridHost>(
     );
     let pinned = (!resolved.pinned_indices.is_empty()).then(|| {
         let pinned_header = data_grid::header_row_with_density(
-            p,
+            &p,
             density,
             resolved
                 .pinned_indices
@@ -2008,15 +2008,15 @@ impl ResultGrid {
     fn render_compact(&self, compact: &CompactGrid, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         if compact.result.columns.is_empty() {
-            return empty_state(p, "No columns").into_any_element();
+            return empty_state(&p, "No columns").into_any_element();
         }
         let density = current_ui_prefs(cx).grid_density;
         let header = data_grid::header_row_with_density(
-            p,
+            &p,
             density,
             compact.result.columns.iter().enumerate().map(|(c, column)| {
                 data_grid::header_cell_with_density(
-                    p,
+                    &p,
                     density,
                     c,
                     compact.widths[c],
@@ -2049,7 +2049,7 @@ impl ResultGrid {
                             .map(|(c, value)| {
                                 let kind = classify_column(&compact.result.columns[c], value);
                                 data_grid::body_cell_with_density(
-                                    p,
+                                    &p,
                                     r * columns + c,
                                     compact.widths[c],
                                     value,
@@ -2060,12 +2060,12 @@ impl ResultGrid {
                                         density,
                                     },
                                 )
-                                .child(data_grid::rich_cell_value(p, kind, value, false))
+                                .child(data_grid::rich_cell_value(&p, kind, value, false))
                             });
                         Some(
                             data_grid::spanned_row(
                                 data_grid::body_row_with_density(
-                                    p,
+                                    &p,
                                     r,
                                     data_grid::RowTone::Normal,
                                     density,
@@ -2227,7 +2227,7 @@ impl ResultGrid {
             data_grid::width_probe(tab.toolbar_width.clone(), cx.entity().downgrade());
         let has_inline_foldable = (0..=1).any(is_inline);
 
-        view_toolbar_frame(p)
+        view_toolbar_frame(&p)
             .relative()
             .w_full()
             .min_w_0()
@@ -2313,7 +2313,7 @@ pub(crate) fn render_result_status_footer<V: ResultGridHost>(
     let stats = host.grid_state().selection_stats(result);
     let weak = cx.entity().downgrade();
     let status = copied_status.map(str::to_string);
-    status_footer_frame(p)
+    status_footer_frame(&p)
         .overflow_hidden()
         .child(div().flex_none().whitespace_nowrap().child(summary))
         .when_some(stats, |d, stats| {
@@ -2322,7 +2322,7 @@ pub(crate) fn render_result_status_footer<V: ResultGridHost>(
                 format!("{id_prefix}-quick-stats"),
                 &stats,
                 footer_width_px,
-                p,
+                &p,
                 mono_font(cx),
                 move |_, cx| {
                     w.update(cx, |this, cx| this.on_grid_status("Copied".into(), cx))

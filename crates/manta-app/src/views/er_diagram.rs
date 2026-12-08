@@ -986,7 +986,7 @@ impl ErDiagramView {
         let out_path = path.clone();
 
         let job = self.runtime.spawn_blocking(move || -> Result<(), String> {
-            let svg = render_svg(&graph, &layout, &edges, active_palette, &opts);
+            let svg = render_svg(&graph, &layout, &edges, &active_palette, &opts);
             let bytes = match format {
                 ExportFormatKind::Svg => svg.into_bytes(),
                 ExportFormatKind::Png => render_png(&svg)?,
@@ -1144,7 +1144,7 @@ impl ErDiagramView {
         let can_focus =
             self.focus_anchor.is_some() || matches!(self.selected, Some(ErSelection::Table(_)));
         let focus_active = self.focus_anchor.is_some();
-        let (focus_fg, focus_bg, focus_border) = focus_pill_colors(p);
+        let (focus_fg, focus_bg, focus_border) = focus_pill_colors(&p);
 
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum ErToolbarControl {
@@ -1238,7 +1238,7 @@ impl ErDiagramView {
                     }))
             };
             segmented_switch(
-                p,
+                &p,
                 [
                     seg("er-detail-all", "All cols", DetailLevel::AllColumns),
                     seg("er-detail-keys", "Keys", DetailLevel::KeysOnly),
@@ -1379,7 +1379,7 @@ impl ErDiagramView {
 
         let toolbar_probe = width_probe(self.toolbar_width.clone(), cx.entity().downgrade());
 
-        view_toolbar_frame(p)
+        view_toolbar_frame(&p)
             .relative()
             .w_full()
             .min_w_0()
@@ -1388,7 +1388,7 @@ impl ErDiagramView {
             .px_2()
             .text_xs()
             .child(toolbar_probe)
-            .child(self.render_schema_control(p, cx))
+            .child(self.render_schema_control(&p, cx))
             .child(
                 div().w(px(164.)).min_w(px(96.)).flex_shrink(1.).child(
                     Input::new(&self.search_input)
@@ -1790,14 +1790,14 @@ impl ErDiagramView {
                 .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                     cx.emit(ErDiagramEvent::RefreshRequested);
                 }));
-            return self.render_empty_canvas(p, "No tables in this schema", btn, cx);
+            return self.render_empty_canvas(&p, "No tables in this schema", btn, cx);
         }
 
         if self.layout.cards.is_empty() {
             let btn = ghost_button("er-show-isolated", "Show Isolated Tables", None)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_isolated(cx)));
             return self.render_empty_canvas(
-                p,
+                &p,
                 "All tables in this schema are isolated (no foreign keys)",
                 btn,
                 cx,
@@ -1851,7 +1851,7 @@ impl ErDiagramView {
                     dimmed,
                     is_search_match,
                     is_current_match,
-                    p,
+                    &p,
                     cx,
                 ))
             })
@@ -1921,7 +1921,7 @@ impl ErDiagramView {
                 }
                 cx.stop_propagation();
             }))
-            .child(self.render_edges_canvas(visible_world, p))
+            .child(self.render_edges_canvas(visible_world, &p))
             .children(cards);
 
         div()
@@ -1930,7 +1930,7 @@ impl ErDiagramView {
             .min_w_0()
             .h_full()
             .overflow_hidden()
-            .child(self.render_dot_canvas(p))
+            .child(self.render_dot_canvas(&p))
             .child(
                 div()
                     .id("er-diagram-scroll")
@@ -2649,7 +2649,7 @@ impl ErDiagramView {
                     Ok(("", chip)),
                     rel,
                     rel.parent_table.clone(),
-                    p,
+                    &p,
                     mono.clone(),
                     weak,
                 )
@@ -2660,7 +2660,7 @@ impl ErDiagramView {
             .external_fks
             .iter()
             .enumerate()
-            .map(|(i, ext)| render_external_fk_card(i, ext, p, mono.clone()))
+            .map(|(i, ext)| render_external_fk_card(i, ext, &p, mono.clone()))
             .collect();
 
         let incoming_cards: Vec<_> = incoming
@@ -2693,7 +2693,7 @@ impl ErDiagramView {
                     Err(sub),
                     rel,
                     rel.child_table.clone(),
-                    p,
+                    &p,
                     mono.clone(),
                     weak,
                 )
@@ -2702,7 +2702,7 @@ impl ErDiagramView {
 
         let index_rows = indexes
             .iter()
-            .map(|idx| render_index_card(idx, p, mono.clone()));
+            .map(|idx| render_index_card(idx, &p, mono.clone()));
 
         let table_id_data = table.id.clone();
         let table_id_struct = table.id.clone();
@@ -2724,7 +2724,7 @@ impl ErDiagramView {
                         .flex()
                         .flex_col()
                         .gap_1p5()
-                        .child(inspector_heading("OUTGOING FKS", Some(outgoing.len()), p))
+                        .child(inspector_heading("OUTGOING FKS", Some(outgoing.len()), &p))
                         .children(outgoing_cards),
                 )
             })
@@ -2737,7 +2737,7 @@ impl ErDiagramView {
                         .child(inspector_heading(
                             "EXTERNAL FKS",
                             Some(table.external_fks.len()),
-                            p,
+                            &p,
                         ))
                         .children(external_cards),
                 )
@@ -2748,7 +2748,7 @@ impl ErDiagramView {
                         .flex()
                         .flex_col()
                         .gap_1p5()
-                        .child(inspector_heading("REFERENCED BY", Some(incoming.len()), p))
+                        .child(inspector_heading("REFERENCED BY", Some(incoming.len()), &p))
                         .children(incoming_cards),
                 )
             })
@@ -2758,7 +2758,7 @@ impl ErDiagramView {
                         .flex()
                         .flex_col()
                         .gap_1p5()
-                        .child(inspector_heading("INDEXES", Some(indexes.len()), p))
+                        .child(inspector_heading("INDEXES", Some(indexes.len()), &p))
                         .children(index_rows),
                 )
             })
@@ -2860,7 +2860,7 @@ impl ErDiagramView {
             Some(subtitle),
             body,
             Some(footer),
-            p,
+            &p,
             weak,
         )
     }
@@ -2919,7 +2919,7 @@ impl ErDiagramView {
                     .flex()
                     .flex_col()
                     .gap_1p5()
-                    .child(inspector_heading("RELATIONSHIP", None, p))
+                    .child(inspector_heading("RELATIONSHIP", None, &p))
                     .child(
                         div()
                             .p_2()
@@ -2943,11 +2943,11 @@ impl ErDiagramView {
                                     .items_center()
                                     .gap_1p5()
                                     .child({
-                                        let (fg, bg) = pk_badge_colors(p);
+                                        let (fg, bg) = pk_badge_colors(&p);
                                         inspector_chip(card_ratio, fg, bg)
                                     })
                                     .when(rel.is_self_ref, |d| {
-                                        let (fg, bg) = fk_badge_colors(p);
+                                        let (fg, bg) = fk_badge_colors(&p);
                                         d.child(inspector_chip("self-ref", fg, bg))
                                     }),
                             )
@@ -2964,12 +2964,12 @@ impl ErDiagramView {
                     .flex()
                     .flex_col()
                     .gap_1p5()
-                    .child(inspector_heading("REFERENTIAL ACTIONS", None, p))
+                    .child(inspector_heading("REFERENTIAL ACTIONS", None, &p))
                     .child(
                         match render_fk_rule_badges(
                             rel.on_delete.as_deref(),
                             rel.on_update.as_deref(),
-                            p,
+                            &p,
                         ) {
                             Some(badges) => badges,
                             None => div().text_color(rgb(p.muted)).child("Default (NO ACTION)"),
@@ -2981,7 +2981,7 @@ impl ErDiagramView {
                     .flex()
                     .flex_col()
                     .gap_1p5()
-                    .child(inspector_heading("JUMP TO TABLE", None, p))
+                    .child(inspector_heading("JUMP TO TABLE", None, &p))
                     .child(
                         ghost_button(
                             "er-rel-jump-child",
@@ -3022,7 +3022,7 @@ impl ErDiagramView {
                     ),
             );
 
-        Self::inspector_shell(p.accent, title, None, body, None, p, weak)
+        Self::inspector_shell(p.accent, title, None, body, None, &p, weak)
     }
 
     fn table_display_name(&self, table_id: &str) -> String {

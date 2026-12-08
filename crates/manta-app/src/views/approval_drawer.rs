@@ -251,7 +251,7 @@ impl ApprovalCard {
                 .into_any_element(),
             _ => div().into_any_element(),
         };
-        let (kind_fg, kind_bg) = kind_pill_colors(r.request.statement_kind, p);
+        let (kind_fg, kind_bg) = kind_pill_colors(r.request.statement_kind, &p);
         div()
             .flex()
             .items_center()
@@ -405,7 +405,7 @@ impl Render for ApprovalCard {
         let pending = self.pending();
         let expired = r.state == ApprovalState::Expired;
         let status = card_status(r, now_ms());
-        let color = status_color(p, r);
+        let color = status_color(&p, r);
         let preview = r.request.preview.as_ref().map(|p| p.query.clone());
         let reason = r.request.reason.clone();
         let status_line = div()

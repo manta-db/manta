@@ -3064,10 +3064,10 @@ impl Render for StructureEditor {
         let compiled = build_ddl(&self.state);
 
         let body_content = match self.state.active_tab {
-            SubTab::Columns => self.render_columns_tab(p, &issues, cx),
-            SubTab::Indexes => self.render_indexes_tab(p, &issues, cx),
-            SubTab::ForeignKeys => self.render_foreign_keys_tab(p, &issues, cx),
-            SubTab::Ddl => self.render_ddl_tab(p, cx),
+            SubTab::Columns => self.render_columns_tab(&p, &issues, cx),
+            SubTab::Indexes => self.render_indexes_tab(&p, &issues, cx),
+            SubTab::ForeignKeys => self.render_foreign_keys_tab(&p, &issues, cx),
+            SubTab::Ddl => self.render_ddl_tab(&p, cx),
         };
 
         div()
@@ -3079,10 +3079,10 @@ impl Render for StructureEditor {
             .bg(rgb(p.panel))
             .text_color(rgb(p.text))
             .when(self.chrome.shows_standalone_toolbar(), |d| {
-                d.child(self.render_standalone_toolbar(p, &issues, cx))
+                d.child(self.render_standalone_toolbar(&p, &issues, cx))
             })
-            .child(self.render_subtab_bar(p, cx))
-            .children(self.render_sqlite_banner(p, cx))
+            .child(self.render_subtab_bar(&p, cx))
+            .children(self.render_sqlite_banner(&p, cx))
             .child(
                 div()
                     .id("structure-editor-body")
@@ -3093,7 +3093,7 @@ impl Render for StructureEditor {
                     .py_3()
                     .child(body_content),
             )
-            .children(self.render_footer(p, &issues, &compiled, cx))
+            .children(self.render_footer(&p, &issues, &compiled, cx))
     }
 }
 

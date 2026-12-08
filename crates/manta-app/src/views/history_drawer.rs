@@ -868,7 +868,7 @@ impl HistoryDrawer {
             ));
 
         let body: AnyElement = if !self.insights_loaded {
-            empty_state(p, "Loading query insights…").into_any_element()
+            empty_state(&p, "Loading query insights…").into_any_element()
         } else if let Some(err) = self.insights_error.clone() {
             manta_app::ui::components::error_state(
                 format!("Could not compute query insights: {err}"),
@@ -878,7 +878,7 @@ impl HistoryDrawer {
             )
             .into_any_element()
         } else if self.insights.groups.is_empty() {
-            empty_state(p, "No recorded runs in this period").into_any_element()
+            empty_state(&p, "No recorded runs in this period").into_any_element()
         } else {
             div()
                 .id("insights-list")
@@ -1042,12 +1042,12 @@ impl HistoryDrawer {
         }
         if self.listing.runs().is_empty() {
             if let Some(error) = &self.load_error {
-                return empty_state(p, format!("Cannot read the history: {error}"))
+                return empty_state(&p, format!("Cannot read the history: {error}"))
                     .into_any_element();
             }
             let default = self.choices == FilterChoices::default();
             return empty_state(
-                p,
+                &p,
                 if default {
                     "Runs from this database show up here"
                 } else {
@@ -1072,7 +1072,7 @@ impl HistoryDrawer {
                 let list = self.list_focus.clone();
                 window.defer(cx, move |window, cx| list.focus(window, cx));
             }
-            return empty_state(p, "Select a run to see it whole").into_any_element();
+            return empty_state(&p, "Select a run to see it whole").into_any_element();
         };
         if self.shown != Some(run.id) {
             self.shown = Some(run.id);
@@ -1198,7 +1198,7 @@ impl Render for HistoryDrawer {
         let p = palette(cx);
         let paused = self.history.read(cx).paused();
         let mode_switch = segmented_switch(
-            p,
+            &p,
             [
                 Button::new("history-mode-runs")
                     .label("Runs")

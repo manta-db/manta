@@ -3680,7 +3680,7 @@ impl TableView {
 
         let has_inline_foldable = (0..=3).any(is_inline);
 
-        view_toolbar_frame(p)
+        view_toolbar_frame(&p)
             .relative()
             .w_full()
             .min_w_0()
@@ -3688,7 +3688,7 @@ impl TableView {
             .child(toolbar_probe)
             .when(!self.inspector_only, |d| {
                 d.child(segmented_switch(
-                    p,
+                    &p,
                     [
                         toggle("mode-data", "Data", Mode::Data),
                         toggle("mode-structure", "Structure", Mode::Structure),
@@ -3784,7 +3784,7 @@ impl TableView {
                             })),
                     )
                 })
-                .when(has_inline_foldable, |d| d.child(v_sep(p)))
+                .when(has_inline_foldable, |d| d.child(v_sep(&p)))
                 .child(
                     icon_button("table-refresh", IconName::RefreshCw, "Refresh")
                         .flex_none()
@@ -3806,7 +3806,7 @@ impl TableView {
                 )
                 .child(inspector_toggle)
                 .child(more_menu)
-                .child(v_sep(p))
+                .child(v_sep(&p))
             })
             .child(access_pill(self.access, cx))
     }
@@ -4068,7 +4068,7 @@ impl TableView {
                     (icon, ranked.then_some(i + 1))
                 });
             data_grid::header_cell_interactive(
-                p,
+                &p,
                 density,
                 c,
                 px(resolved.effective_widths[c]),
@@ -4080,7 +4080,7 @@ impl TableView {
         };
 
         let scroll_header = data_grid::header_row_with_density(
-            p,
+            &p,
             density,
             resolved
                 .scroll_indices
@@ -4122,7 +4122,7 @@ impl TableView {
         );
         let pinned = (!resolved.pinned_indices.is_empty()).then(|| {
             let pinned_header = data_grid::header_row_with_density(
-                p,
+                &p,
                 density,
                 resolved
                     .pinned_indices
@@ -4759,7 +4759,7 @@ impl TableView {
                         let is_selected_cell = self.selected_cell == Some((grid_row, c));
                         let trigger_info = self.cell_trigger_info(grid_row, c, kind);
                         let cell = data_grid::body_cell_with_density(
-                            p,
+                            &p,
                             cell_id,
                             px(resolved.effective_widths[c]),
                             layout_val,
@@ -4793,8 +4793,8 @@ impl TableView {
                             )
                         } else {
                             let content = match &val_opt {
-                                Some(v) => data_grid::rich_cell_value(p, kind, v, false),
-                                None => data_grid::default_cell_value(p),
+                                Some(v) => data_grid::rich_cell_value(&p, kind, v, false),
+                                None => data_grid::default_cell_value(&p),
                             };
                             let cell = if Some(c) == first_visual_col {
                                 cell.gap_1()
@@ -4812,7 +4812,7 @@ impl TableView {
                             cell.when_some(trigger_info, |d, (icon, tip)| {
                                 d.child(
                                     data_grid::cell_trigger_button(
-                                        p,
+                                        &p,
                                         cell_id,
                                         icon,
                                         tip,
@@ -4846,7 +4846,7 @@ impl TableView {
                             .insert(display_index, data_grid::RowTone::Draft);
                     }
                     let row = data_grid::body_row_with_density(
-                        p,
+                        &p,
                         display_index,
                         data_grid::RowTone::Draft,
                         density,
@@ -4928,12 +4928,12 @@ impl TableView {
                         .as_ref()
                         .is_some_and(|f| f.match_set.contains(&(r, c)));
                     let highlight_bg = match found {
-                        true => Some(highlight_tint(p, HighlightColor::Amber)),
+                        true => Some(highlight_tint(&p, HighlightColor::Amber)),
                         false => (!is_deleted)
                             .then(|| {
                                 self.compiled_highlights
                                     .resolve(&enriched_cols, &shown_row, c)
-                                    .map(|color| highlight_tint(p, color))
+                                    .map(|color| highlight_tint(&p, color))
                             })
                             .flatten(),
                     };
@@ -4944,7 +4944,7 @@ impl TableView {
                         (false, false) => None,
                     };
                     let cell = data_grid::body_cell_with_density(
-                        p,
+                        &p,
                         cell_id,
                         px(resolved.effective_widths[c]),
                         value,
@@ -4978,11 +4978,11 @@ impl TableView {
                                 .child(Input::new(&self.edit_input).xsmall()),
                         )
                     } else {
-                        cell.child(data_grid::rich_cell_value(p, kind, value, staged.is_some()))
+                        cell.child(data_grid::rich_cell_value(&p, kind, value, staged.is_some()))
                             .when_some(trigger_info, |d, (icon, tip)| {
                                 d.child(
                                     data_grid::cell_trigger_button(
-                                        p,
+                                        &p,
                                         cell_id,
                                         icon,
                                         tip,
@@ -5000,7 +5000,7 @@ impl TableView {
                             })
                             .when_some(jump, |d, target| {
                                 let tip = target.tooltip();
-                                d.child(data_grid::fk_arrow(p, cell_id, tip).on_click(cx.listener(
+                                d.child(data_grid::fk_arrow(&p, cell_id, tip).on_click(cx.listener(
                                     move |_, _: &ClickEvent, _, cx| {
                                         cx.stop_propagation();
                                         cx.emit(OpenJump(target.clone()));
@@ -5034,7 +5034,7 @@ impl TableView {
                             .trigger(fk_peek::CellAnchor(cell_el))
                             .p_2()
                             .child(fk_peek::peek_popover_card(
-                                p,
+                                &p,
                                 target,
                                 state,
                                 mono.clone(),
@@ -5052,7 +5052,7 @@ impl TableView {
                         self.wrap_inline_picker(cell_el, cell_id, grid_row, c, &weak_self)
                     }
                 });
-                let row = data_grid::body_row_with_density(p, r, tone, density);
+                let row = data_grid::body_row_with_density(&p, r, tone, density);
                 Some(match &span {
                     None => row.children(cells).into_any_element(),
                     Some(span) => data_grid::spanned_row(row, span, cells).into_any_element(),
@@ -5117,7 +5117,7 @@ impl TableView {
                             .text_color(rgb(p.text))
                             .child(format!("{n} rows selected")),
                     )
-                    .child(v_sep(p))
+                    .child(v_sep(&p))
                     .child(
                         ghost_button("sel-copy-md", "Copy Markdown", None)
                             .xsmall()
@@ -5191,7 +5191,7 @@ impl TableView {
                             danger_button("sel-delete-rows", "Delete", Some(IconName::Trash))
                                 .xsmall()
                         };
-                        d.child(v_sep(p)).child(btn.on_click(cx.listener(
+                        d.child(v_sep(&p)).child(btn.on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| {
                                 this.delete_or_toggle_loaded_rows(&rows_del, cx)
                             },
@@ -5484,7 +5484,7 @@ impl TableView {
         });
         // In a narrow split the staged-edit controls wrap to a second row, kept on the right,
         // instead of pushing Commit out of the pane.
-        let bar = status_footer_frame(p)
+        let bar = status_footer_frame(&p)
             .flex_wrap()
             .py_0p5()
             .child(div().flex_none().whitespace_nowrap().child(label))
@@ -5544,7 +5544,7 @@ impl TableView {
                     "table-quick-stats",
                     &stats,
                     footer_w,
-                    p,
+                    &p,
                     mono_font(cx),
                     move |_, cx| {
                         weak_stats
@@ -5632,7 +5632,7 @@ impl TableView {
         let p = palette(cx);
         let body = match &self.page {
             Some(page) if page.result.columns.is_empty() => {
-                empty_state(p, "No columns").into_any_element()
+                empty_state(&p, "No columns").into_any_element()
             }
             Some(page) => div()
                 .size_full()
@@ -5642,7 +5642,7 @@ impl TableView {
                     d.child(self.render_floating_selection_bar(page, cx))
                 })
                 .into_any_element(),
-            None if self.loading => empty_state(p, "Loading rows…").into_any_element(),
+            None if self.loading => empty_state(&p, "Loading rows…").into_any_element(),
             None => div().into_any_element(),
         };
         // Cached, the bar is laid out from this style alone; an error line makes its height
@@ -5674,7 +5674,7 @@ impl TableView {
                     .child(body)
                     .children(toast),
             )
-            .children(self.render_edit_strip(p))
+            .children(self.render_edit_strip(&p))
             .children(strip)
             .child(self.render_bottom_bar(window, cx))
     }
@@ -5742,9 +5742,9 @@ impl TableView {
         }
         match &self.schema {
             Loadable::Loading | Loadable::Ready(_) => {
-                empty_state(p, "Loading structure…").into_any_element()
+                empty_state(&p, "Loading structure…").into_any_element()
             }
-            Loadable::Failed(err) => error_line(p, err.to_string()).into_any_element(),
+            Loadable::Failed(err) => error_line(&p, err.to_string()).into_any_element(),
         }
     }
 }

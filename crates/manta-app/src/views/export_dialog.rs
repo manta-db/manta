@@ -571,13 +571,13 @@ impl Render for ExportDialog {
             .px(px(18.))
             .py_3()
             .text_sm()
-            .child(section("Format", format, p))
-            .when_some(self.render_rows(p, cx), |d, rows| {
-                d.child(section("Rows", rows, p))
+            .child(section("Format", format, &p))
+            .when_some(self.render_rows(&p, cx), |d, rows| {
+                d.child(section("Rows", rows, &p))
             })
-            .child(section("Options", self.render_options(p, cx), p))
+            .child(section("Options", self.render_options(&p, cx), &p))
             .children(staged)
-            .child(self.render_preview(p, cx));
+            .child(self.render_preview(&p, cx));
 
         let footer_left = div()
             .flex()

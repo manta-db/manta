@@ -1313,7 +1313,7 @@ pub fn frame_resolved(
     pinned: Option<PinnedGridZone<'_>>,
     state: GridFrameState<'_>,
 ) -> Div {
-    let p = *palette(cx);
+    let p = palette(cx);
     let font_family = mono_font(cx);
     let GridFrameState {
         density,
@@ -1962,7 +1962,7 @@ impl ColumnsPopover {
 
 impl Render for ColumnsPopover {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = *palette(cx);
+        let p = palette(cx);
         let mono = mono_font(cx);
         let total_count = self.items.len();
         let visible_count = self.items.iter().filter(|item| item.visible).count();

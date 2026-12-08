@@ -147,7 +147,7 @@ fn explorer_footer(shell: &Shell, cx: &mut Context<Shell>) -> Div {
         .p_1p5()
         .when(shell.help_menu_open, |pop| pop.child(render_help_menu(cx)));
 
-    status_footer_frame(p)
+    status_footer_frame(&p)
         .h(px(STATUS_FOOTER_HEIGHT))
         .px_2()
         .gap_1()
@@ -230,7 +230,7 @@ fn render_help_menu(cx: &mut Context<Shell>) -> Div {
             IconName::BookOpen,
             "Docs",
             DOCS_URL,
-            p,
+            &p,
             cx,
         ))
         .child(help_url_item(
@@ -238,7 +238,7 @@ fn render_help_menu(cx: &mut Context<Shell>) -> Div {
             IconName::ScrollText,
             "Changelog",
             CHANGELOG_URL,
-            p,
+            &p,
             cx,
         ))
         .child(help_url_item(
@@ -246,7 +246,7 @@ fn render_help_menu(cx: &mut Context<Shell>) -> Div {
             IconName::MessageSquare,
             "Send Feedback / Issues",
             ISSUES_URL,
-            p,
+            &p,
             cx,
         ))
         .child(div().my_1().h(px(1.)).bg(rgb(p.border)))
@@ -255,7 +255,7 @@ fn render_help_menu(cx: &mut Context<Shell>) -> Div {
             IconName::Github,
             "GitHub",
             GITHUB_URL,
-            p,
+            &p,
             cx,
         ))
         .child(div().my_1().h(px(1.)).bg(rgb(p.border)))
@@ -284,7 +284,7 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     let has_connections = matches!(&shell.connections, Loadable::Ready(list) if !list.is_empty());
 
     let body = match &shell.connections {
-        Loadable::Loading => empty_state(p, "Loading connections…").into_any_element(),
+        Loadable::Loading => empty_state(&p, "Loading connections…").into_any_element(),
         Loadable::Failed(err) => error_state(
             format!("Could not read connections: {err}"),
             "retry-connections",
@@ -375,7 +375,7 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                     .overflow_y_scroll()
                     .pb_2()
                     .children(sections.into_iter().map(|sec| {
-                        render_section(shell, p, "conn", sec, &filter, true, cx)
+                        render_section(shell, &p, "conn", sec, &filter, true, cx)
                     }))
                     .into_any_element()
             }
@@ -386,7 +386,7 @@ fn render_unconnected(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     let fav_only = shell.conn_filter_favorites;
     let active_tag = shell.conn_filter_tag.clone();
 
-    pane_shell(p)
+    pane_shell(&p)
         .child(
             div()
                 .flex()
@@ -529,20 +529,20 @@ fn render_connected(shell: &Shell, conn: &ConnectionConfig, cx: &mut Context<She
     let show_filter = active_key.is_some();
 
     let body = match shell.databases.get(&conn.id) {
-        None | Some(Loadable::Loading) => empty_state(p, "Loading databases…").into_any_element(),
+        None | Some(Loadable::Loading) => empty_state(&p, "Loading databases…").into_any_element(),
         Some(Loadable::Failed(err)) => {
             database_error(&conn.id, err, cx).into_any_element()
         }
         Some(Loadable::Ready(dbs)) if dbs.is_empty() => {
-            empty_state(p, "No databases").into_any_element()
+            empty_state(&p, "No databases").into_any_element()
         }
         Some(Loadable::Ready(_)) => match active_key.as_ref() {
             Some(key) => render_active_database_tree(shell, conn, key, &tree_query, cx),
-            None => empty_state(p, "Select a database from the switcher above").into_any_element(),
+            None => empty_state(&p, "Select a database from the switcher above").into_any_element(),
         },
     };
 
-    pane_shell(p)
+    pane_shell(&p)
         .children(prod_safety_strip(conn.env_tag))
         .child(switcher_header(shell, conn, active_key.as_ref(), cx))
         .when(shell.ui_prefs.explorer_pin_connections, |d| {
@@ -660,7 +660,7 @@ fn switcher_header(
                     ),
             )
             .when(other_pending > 0, |d| {
-                d.child(approval_badge(p, other_pending))
+                d.child(approval_badge(&p, other_pending))
             })
             .child(
                 Icon::new(IconName::ChevronDown)
@@ -897,7 +897,7 @@ fn render_switcher_popover(
                                             .when(is_active, |t| t.font_weight(FontWeight::SEMIBOLD))
                                             .child(db),
                                     )
-                                    .when(badge > 0, |r| r.child(approval_badge(p, badge)))
+                                    .when(badge > 0, |r| r.child(approval_badge(&p, badge)))
                                     .when(is_active, |r| {
                                         r.child(
                                             Icon::new(IconName::Check)
@@ -926,7 +926,7 @@ fn render_switcher_popover(
                         .map(|(sec, hi_in_sec)| {
                             render_switcher_connection_section(
                                 shell,
-                                p,
+                                &p,
                                 sec,
                                 !query_lower.is_empty(),
                                 hi_in_sec,
@@ -1363,7 +1363,7 @@ fn pinned_connections_strip(shell: &Shell, cx: &Context<Shell>) -> Div {
                 .overflow_y_scroll()
                 .pb_1()
                 .children(sections.into_iter().map(|sec| {
-                    render_section(shell, p, "pin", sec, &filter, false, cx)
+                    render_section(shell, &p, "pin", sec, &filter, false, cx)
                 })),
         )
 }

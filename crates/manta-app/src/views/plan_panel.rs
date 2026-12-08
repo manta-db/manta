@@ -343,7 +343,7 @@ impl PlanPanel {
             };
             items.push(segment("plan-tab-compare", label, PlanTab::Compare));
         }
-        segmented_switch(p, items)
+        segmented_switch(&p, items)
     }
 
     fn render_bar(&self, cx: &mut Context<Self>) -> Div {
@@ -354,7 +354,7 @@ impl PlanPanel {
         } else {
             "Copy the plan"
         };
-        sub_strip_frame(p)
+        sub_strip_frame(&p)
             .overflow_hidden()
             .text_xs()
             .child(self.render_tabs(cx))
@@ -453,7 +453,7 @@ impl PlanPanel {
         .size_full();
         let cards = layout.boxes.iter().enumerate().map(|(i, b)| {
             let lines = card_lines(b.node);
-            let color = severity_color(p, b.node.severity);
+            let color = severity_color(&p, b.node.severity);
             let mono_line = |text: String| {
                 div()
                     .truncate()
@@ -654,7 +654,7 @@ impl PlanPanel {
         let node = rows.get(index)?.node;
         let p = palette(cx);
         let mono = mono_font(cx);
-        let color = severity_color(p, node.severity);
+        let color = severity_color(&p, node.severity);
         let heading = |text: &'static str| {
             div()
                 .pt_3()
@@ -803,7 +803,7 @@ impl PlanPanel {
                 let node = row.node;
                 let lines = card_lines(node);
                 let notable = matches!(node.severity, Severity::Medium | Severity::High);
-                let color = severity_color(p, node.severity);
+                let color = severity_color(&p, node.severity);
                 let selected = self.selected == Some(i);
                 let node_id = i;
                 let summary = [lines.numbers, lines.time]
@@ -888,18 +888,18 @@ impl PlanPanel {
             let p = palette(cx);
             let widths = column_widths(table);
             let header = data_grid::header_row(
-                p,
+                &p,
                 table.columns.iter().enumerate().map(|(c, column)| {
-                    data_grid::header_cell(p, c, widths[c], column, false, None)
+                    data_grid::header_cell(&p, c, widths[c], column, false, None)
                 }),
             );
             let rows = uniform_list(
                 "plan-raw-rows",
                 table.rows.len(),
                 cx.processor(
-                    |this, range: Range<usize>, window, _cx| match &this.plan.table {
+                    move |this, range: Range<usize>, window, _cx| match &this.plan.table {
                         Some(table) => data_grid::read_only_rows(
-                            p,
+                            &p,
                             table,
                             &column_widths(table),
                             range,
@@ -943,17 +943,17 @@ impl PlanPanel {
         let p = palette(cx);
         let mono = mono_font(cx);
         let (Some(base), Some(cur)) = (&self.history.baseline, &self.history.current) else {
-            return empty_state(p, "Run Explain twice to compare plans").into_any_element();
+            return empty_state(&p, "Run Explain twice to compare plans").into_any_element();
         };
         if self.history.waiting_for_next_run() {
             return empty_state(
-                p,
+                &p,
                 "Baseline pinned — edit your query and run Explain again to compare",
             )
             .into_any_element();
         }
         let Some(cmp) = &self.comparison else {
-            return empty_state(p, "Run Explain twice to compare plans").into_any_element();
+            return empty_state(&p, "Run Explain twice to compare plans").into_any_element();
         };
 
         let verdict_color = |v: DeltaVerdict| match v {

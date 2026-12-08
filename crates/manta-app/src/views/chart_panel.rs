@@ -94,7 +94,7 @@ impl ChartPanel {
         };
         let data = data.clone();
         let kind = spec.kind;
-        let p = *palette(cx);
+        let p = palette(cx);
         let dir = current_ui_prefs(cx)
             .export_dir
             .filter(|d| d.is_dir())
@@ -149,12 +149,12 @@ impl Render for ChartPanel {
         let mono = mono_font(cx);
 
         let Some(spec) = self.spec else {
-            return empty_state(p, "Run a query with at least one numeric column to plot charts")
+            return empty_state(&p, "Run a query with at least one numeric column to plot charts")
                 .into_any_element();
         };
 
         let kind_switch = segmented_switch(
-            p,
+            &p,
             ChartKind::ALL.into_iter().enumerate().map(|(i, k)| {
                 Button::new(("chart-kind", i))
                     .label(k.label())
@@ -237,7 +237,7 @@ impl Render for ChartPanel {
             Err(_) => String::new(),
         };
 
-        let bar = sub_strip_frame(p)
+        let bar = sub_strip_frame(&p)
             .text_xs()
             .child(kind_switch)
             .child(x_picker)
@@ -258,7 +258,7 @@ impl Render for ChartPanel {
             );
 
         let body: AnyElement = match &self.data {
-            Err(err) => empty_state(p, err.clone()).into_any_element(),
+            Err(err) => empty_state(&p, err.clone()).into_any_element(),
             Ok(data) => {
                 let data_paint = data.clone();
                 let kind = spec.kind;

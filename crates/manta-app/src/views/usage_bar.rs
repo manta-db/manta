@@ -194,7 +194,7 @@ pub fn render(
     let usage_prefs = shell.ui_prefs.ai_usage;
     let providers = shell.usage_tracked_providers();
 
-    let bar_segments = build_bar_segments(shell, &providers, p);
+    let bar_segments = build_bar_segments(shell, &providers, &p);
     let trigger = Button::new("usage-bar-trigger")
         .ghost()
         .xsmall()
@@ -230,7 +230,7 @@ pub fn render(
         })
         .trigger(trigger)
         .when(shell.usage_popover_open, |pop| {
-            pop.child(render_dual_popover(shell, &providers, p, cx))
+            pop.child(render_dual_popover(shell, &providers, &p, cx))
         });
 
     let refresh_btn = div()
@@ -247,7 +247,7 @@ pub fn render(
         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
             this.refresh_ai_usage(window, cx);
         }))
-        .child(refresh_icon(shell.usage_store.refreshing, px(12.), p));
+        .child(refresh_icon(shell.usage_store.refreshing, px(12.), &p));
 
     let mcp_active = shell.ui_prefs.mcp.enabled && shell.services.bridge.is_ok();
     let right_status = div()

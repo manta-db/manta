@@ -129,7 +129,7 @@ impl Render for MapPanel {
                 .items_center()
                 .justify_center()
                 .child(empty_state(
-                    p,
+                    &p,
                     "No spatial columns detected — select WKT/EWKT (POINT, LINESTRING, POLYGON), GeoJSON, or lat/lng columns.",
                 ))
                 .into_any_element();
