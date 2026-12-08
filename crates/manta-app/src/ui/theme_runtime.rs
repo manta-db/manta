@@ -44,8 +44,8 @@ fn default_dark_theme() -> ThemeDefinition {
 /// Pure theme resolver for `prefs` + OS appearance + loaded custom themes.
 ///
 /// Under `ThemePref::System`, `os_dark = true` resolves `prefs.dark_theme_id` and
-/// `os_dark = false` resolves `prefs.light_theme_id`. Missing or deleted custom
-/// theme IDs silently fall back to `"manta-dark"` / `"manta-light"`.
+/// `os_dark = false` resolves `prefs.light_theme_id`. Missing, deleted, or
+/// opposite-kind theme IDs silently fall back to `"manta-dark"` / `"manta-light"`.
 pub fn resolve_theme_for_prefs(
     prefs: &UiPrefs,
     os_dark: bool,
@@ -56,13 +56,22 @@ pub fn resolve_theme_for_prefs(
         ThemePref::Light => false,
         ThemePref::System => os_dark,
     };
-    let (id, fallback_id) = if want_dark {
-        (prefs.dark_theme_id.as_str(), DEFAULT_DARK_THEME_ID)
+    let (id, want_kind, fallback_id) = if want_dark {
+        (
+            prefs.dark_theme_id.as_str(),
+            ThemeKind::Dark,
+            DEFAULT_DARK_THEME_ID,
+        )
     } else {
-        (prefs.light_theme_id.as_str(), DEFAULT_LIGHT_THEME_ID)
+        (
+            prefs.light_theme_id.as_str(),
+            ThemeKind::Light,
+            DEFAULT_LIGHT_THEME_ID,
+        )
     };
     find_built_in(id)
         .or_else(|| custom.iter().find(|t| t.id == id).cloned())
+        .filter(|t| t.kind == want_kind)
         .or_else(|| find_built_in(fallback_id))
         .unwrap_or_else(default_dark_theme)
 }
@@ -276,12 +285,18 @@ fn update_prefs_for_theme_selection(prefs: &mut UiPrefs, id: &str, kind: ThemeKi
     match kind {
         ThemeKind::Dark => {
             prefs.dark_theme_id = id.to_string();
+            if prefs.light_theme_id == id {
+                prefs.light_theme_id = DEFAULT_LIGHT_THEME_ID.to_string();
+            }
             if prefs.theme == ThemePref::Light {
                 prefs.theme = ThemePref::Dark;
             }
         }
         ThemeKind::Light => {
             prefs.light_theme_id = id.to_string();
+            if prefs.dark_theme_id == id {
+                prefs.dark_theme_id = DEFAULT_DARK_THEME_ID.to_string();
+            }
             if prefs.theme == ThemePref::Dark {
                 prefs.theme = ThemePref::Light;
             }
@@ -1096,5 +1111,78 @@ mod tests {
         update_prefs_for_theme_selection(&mut prefs, "tokyo-night", ThemeKind::Dark);
         assert_eq!(prefs.theme, ThemePref::Dark);
         assert_eq!(prefs.dark_theme_id, "tokyo-night");
+    }
+
+    #[test]
+    fn resolve_theme_falls_back_when_slot_references_opposite_kind() {
+        let custom_dark = sample_custom_theme("custom-obsidian", ThemeKind::Dark);
+        let custom_light = sample_custom_theme("custom-cream", ThemeKind::Light);
+        let custom = [custom_dark, custom_light];
+
+        // Light built-in/custom IDs in `dark_theme_id` and Dark IDs in `light_theme_id`
+        // must be rejected by kind and fall back to manta-dark / manta-light.
+        let prefs = UiPrefs {
+            theme: ThemePref::System,
+            dark_theme_id: "catppuccin-latte".to_string(),
+            light_theme_id: "dracula".to_string(),
+            ..UiPrefs::default()
+        };
+        assert_eq!(
+            resolve_theme_for_prefs(&prefs, true, &custom).id,
+            DEFAULT_DARK_THEME_ID
+        );
+        assert_eq!(
+            resolve_theme_for_prefs(&prefs, false, &custom).id,
+            DEFAULT_LIGHT_THEME_ID
+        );
+
+        let custom_cross_prefs = UiPrefs {
+            theme: ThemePref::Dark,
+            dark_theme_id: "custom-cream".to_string(),
+            light_theme_id: "custom-obsidian".to_string(),
+            ..UiPrefs::default()
+        };
+        assert_eq!(
+            resolve_theme_for_prefs(&custom_cross_prefs, true, &custom).id,
+            DEFAULT_DARK_THEME_ID
+        );
+
+        let light_mode_cross_prefs = UiPrefs {
+            theme: ThemePref::Light,
+            ..custom_cross_prefs
+        };
+        assert_eq!(
+            resolve_theme_for_prefs(&light_mode_cross_prefs, false, &custom).id,
+            DEFAULT_LIGHT_THEME_ID
+        );
+    }
+
+    #[test]
+    fn theme_selection_resets_opposite_slot_on_kind_flip() {
+        // Flipping an existing custom theme from Dark to Light under System mode clears
+        // the stale dark_theme_id back to manta-dark.
+        let mut prefs = UiPrefs {
+            theme: ThemePref::System,
+            dark_theme_id: "my-theme".to_string(),
+            light_theme_id: "catppuccin-latte".to_string(),
+            ..UiPrefs::default()
+        };
+        update_prefs_for_theme_selection(&mut prefs, "my-theme", ThemeKind::Light);
+        assert_eq!(prefs.theme, ThemePref::System);
+        assert_eq!(prefs.light_theme_id, "my-theme");
+        assert_eq!(prefs.dark_theme_id, DEFAULT_DARK_THEME_ID);
+
+        // Mirror: flipping from Light to Dark resets light_theme_id to manta-light
+        // and switches explicit Light mode to Dark.
+        let mut prefs_light = UiPrefs {
+            theme: ThemePref::Light,
+            dark_theme_id: "dracula".to_string(),
+            light_theme_id: "my-theme".to_string(),
+            ..UiPrefs::default()
+        };
+        update_prefs_for_theme_selection(&mut prefs_light, "my-theme", ThemeKind::Dark);
+        assert_eq!(prefs_light.theme, ThemePref::Dark);
+        assert_eq!(prefs_light.dark_theme_id, "my-theme");
+        assert_eq!(prefs_light.light_theme_id, DEFAULT_LIGHT_THEME_ID);
     }
 }
