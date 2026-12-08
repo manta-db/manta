@@ -53,7 +53,7 @@ use manta_app::mcp::{
 use manta_app::sql_complete::CompletionSchema;
 use manta_app::query_library::QueryLibrary;
 use manta_app::state::{
-    DropTarget, GroupId, PaneDrop, RightDockState, RightDockTab, SplitSide, TabId, TabKind,
+    DropAnchor, DropTarget, LayoutId, PaneDrop, RightDockState, RightDockTab, TabId, TabKind,
     WorkspaceState, notification_body, now_ms,
 };
 use manta_app::table_ops::{TableOpKind, TableOpState};
@@ -1427,26 +1427,15 @@ impl Shell {
         cx.notify();
     }
 
-    /// Opens or closes `group`'s "+" menu; opening first focuses that group (so whatever the
-    /// menu opens lands there), re-detects the agents and clears the search.
+    /// Opens or closes the tab row's "+" menu; opening re-detects the agents and clears the
+    /// search.
     pub(crate) fn set_plus_menu_open(
         &mut self,
-        group: Option<GroupId>,
         open: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Another pane's menu closing late must not close the one just opened.
-        if !open && self.plus_menu.group != group {
-            return;
-        }
         if open {
-            self.plus_menu.group = group;
-            // Only the layout focus: the menu's search field keeps the keyboard.
-            if let (Some(group), Some(key)) = (group, self.state.active_worktree_key().cloned()) {
-                self.state.worktree_mut(&key).focus_group(group);
-                self.sync_inspector_flags(cx);
-            }
             let cached = self.services.agent_cache.read().ok().map(|c| c.clone());
             self.plus_menu.detected = cached
                 .map(|c| c.plus_agent_items(&self.ui_prefs.ai_agents))
@@ -1512,7 +1501,6 @@ impl Shell {
         let Some(key) = self.state.active_worktree_key().cloned() else {
             return;
         };
-        let target = self.state.worktree(&key).and_then(|wt| wt.active_group());
         let Some(conn) = self.connection(&key.connection_id).cloned() else {
             return;
         };
@@ -1587,7 +1575,7 @@ impl Shell {
             };
             let _ = handle.update(cx, |_, window, cx| {
                 this.update(cx, |shell, cx| {
-                    shell.finish_db_cli_launch(key, target, conn, prepared, window, cx);
+                    shell.finish_db_cli_launch(key, conn, prepared, window, cx);
                 })
                 .ok();
             });
@@ -1598,7 +1586,6 @@ impl Shell {
     fn finish_db_cli_launch(
         &mut self,
         key: WorktreeKey,
-        target: Option<GroupId>,
         conn: ConnectionConfig,
         prepared: Result<
             (
@@ -1650,11 +1637,7 @@ impl Shell {
         let kind = TabKind::Cli {
             label: label.clone(),
         };
-        let worktree = self.state.worktree_mut(&key);
-        let tab = match target {
-            Some(group) => worktree.open_tab_in(group, kind),
-            None => worktree.open_tab(kind),
-        };
+        let tab = self.state.worktree_mut(&key).open_tab(kind);
         let slot = (key.clone(), tab);
         let exit_watch = {
             let slot = slot.clone();
@@ -1700,7 +1683,7 @@ impl Shell {
     }
 
     /// Issues a scoped token and builds the launch spec on the tokio runtime, then spawns the
-    /// PTY and opens the agent tab in the worktree and group that were active when the user
+    /// PTY and opens the agent as a new tab in the worktree that was active when the user
     /// asked.
     fn launch_agent(&mut self, id: AgentId, window: &mut Window, cx: &mut Context<Self>) {
         self.plus_menu.open = false;
@@ -1709,7 +1692,6 @@ impl Shell {
         let Some(key) = self.state.active_worktree_key().cloned() else {
             return;
         };
-        let target = self.state.worktree(&key).and_then(|wt| wt.active_group());
         let Some(conn) = self.connection(&key.connection_id).cloned() else {
             return;
         };
@@ -1767,7 +1749,7 @@ impl Shell {
                 return;
             };
             this.update_in(cx, |shell, window, cx| {
-                shell.open_agent_tab(key, target, request, launched, window, cx);
+                shell.open_agent_tab(key, request, launched, window, cx);
             })
             .ok();
         })
@@ -1777,7 +1759,6 @@ impl Shell {
     fn open_agent_tab(
         &mut self,
         key: WorktreeKey,
-        target: Option<GroupId>,
         request: AgentLaunchRequest,
         launched: manta_core::Result<LaunchedAgent>,
         window: &mut Window,
@@ -1818,11 +1799,7 @@ impl Shell {
         let kind = TabKind::Agent {
             agent_session_id: session_id.clone(),
         };
-        let worktree = self.state.worktree_mut(&key);
-        let tab = match target {
-            Some(group) => worktree.open_tab_in(group, kind),
-            None => worktree.open_tab(kind),
-        };
+        let tab = self.state.worktree_mut(&key).open_tab(kind);
         // A terminal never takes keys from under an open modal dialog.
         if self.state.active_worktree_key() == Some(&key) && !self.has_modal_open(cx) {
             terminal.focus_handle(cx).focus(window, cx);
@@ -2869,7 +2846,7 @@ impl Shell {
                 .is_some_and(|(v, _)| v.read(cx).exporting())
     }
 
-    /// "Close Others": closes the other tabs of `tab`'s group, leaving any tab with a running
+    /// "Close Others": closes the other panes of `tab`'s layout, leaving any pane with a running
     /// export open (no confirm).
     pub(crate) fn close_others(&mut self, key: &WorktreeKey, tab: TabId, cx: &mut Context<Self>) {
         let others = self
@@ -2884,27 +2861,27 @@ impl Shell {
         }
     }
 
-    /// "Move Tab to Split": moves `tab` into a new pane on `side` of its own pane, then gives
-    /// an agent's terminal the keyboard like activating it does.
-    pub(crate) fn split_tab(
+    /// A layout's `✕`: closes each of its panes in layout order, with the same guards as
+    /// closing one (a pane running an export asks first).
+    pub(crate) fn request_close_layout(
         &mut self,
         key: &WorktreeKey,
-        tab: TabId,
-        side: SplitSide,
+        layout: LayoutId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let worktree = self.state.worktree_mut(key);
-        let moved = worktree
-            .group_of(tab)
-            .is_some_and(|group| worktree.split_tab(tab, group, side));
-        if moved {
-            self.activate_tab(key, tab, window, cx);
+        let panes = self
+            .state
+            .worktree(key)
+            .map(|wt| wt.layouts().panes(layout))
+            .unwrap_or_default();
+        for pane in panes {
+            self.request_close_tab(key, pane, window, cx);
         }
     }
 
     /// Records where the dragged `tab` of `key` would land; a target it cannot use (splitting
-    /// the only tab of its own pane, dropping into its own pane) shows nothing.
+    /// beside itself, a pane's center, its own layout) shows nothing.
     pub(crate) fn set_drop_target(
         &mut self,
         key: &WorktreeKey,
@@ -2915,10 +2892,14 @@ impl Shell {
         let Some(worktree) = self.state.worktree(key) else {
             return;
         };
+        let layouts = worktree.layouts();
         let target = target.filter(|t| match *t {
-            DropTarget::Pane(group, PaneDrop::Edge(_)) => worktree.can_split(tab, group),
-            DropTarget::Pane(group, PaneDrop::Center) => worktree.group_of(tab) != Some(group),
-            DropTarget::Strip(group, _) => worktree.group(group).is_some(),
+            DropTarget::Pane(pane, PaneDrop::Edge(_)) => worktree.can_split(tab, pane),
+            DropTarget::Pane(_, PaneDrop::Center) => false,
+            DropTarget::Layout(layout) => {
+                layouts.get(layout).is_some() && layouts.layout_of(tab) != Some(layout)
+            }
+            DropTarget::NewLayout(_) => layouts.layout_of(tab).is_some(),
         });
         let next = Some(TabDrag { tab, target });
         if self.tab_drag != next {
@@ -2941,12 +2922,12 @@ impl Shell {
         }
     }
 
-    /// Drops `dragged` on the recorded target, if that target belongs to pane `onto` (where
-    /// it landed). Ignores another worktree's tab.
+    /// Drops `dragged` on the recorded target, if that target belongs to `onto` (where it
+    /// landed). Ignores another worktree's tab.
     pub(crate) fn drop_tab(
         &mut self,
         dragged: &DraggedTab,
-        onto: GroupId,
+        onto: DropAnchor,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3030,7 +3011,7 @@ impl Shell {
     /// The active tab's key when it is a Table, Query, or Result tab whose Export is enabled.
     fn active_export_slot(&self, cx: &App) -> Option<(WorktreeKey, TabId)> {
         let key = self.state.active_worktree_key()?;
-        let slot = (key.clone(), self.state.worktree(key)?.active_tab?);
+        let slot = (key.clone(), self.state.worktree(key)?.active_tab()?);
         let enabled = self
             .tables
             .get(&slot)
@@ -3099,6 +3080,24 @@ impl Shell {
         cx.notify();
     }
 
+    /// Activates `layout` of `key` (a tab-row click): its focused pane takes focus as with
+    /// [`Self::activate_tab`], so a terminal left in the previous layout loses the keyboard.
+    pub(crate) fn activate_layout(
+        &mut self,
+        key: &WorktreeKey,
+        layout: LayoutId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let worktree = self.state.worktree_mut(key);
+        if !worktree.activate_layout(layout) {
+            return;
+        }
+        if let Some(pane) = worktree.active_tab() {
+            self.activate_tab(key, pane, window, cx);
+        }
+    }
+
     /// From the explorer's live-agent list or command palette: selects the agent's database,
     /// shows its tab and focuses its terminal.
     fn focus_agent(&mut self, session_id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -3150,7 +3149,7 @@ impl Shell {
     fn active_inspector_slot(&self) -> Option<(WorktreeKey, TabId, ActiveInspectorKind)> {
         let key = self.state.active_worktree_key()?;
         let wt = self.state.worktree(key)?;
-        let tab_id = wt.active_tab?;
+        let tab_id = wt.active_tab()?;
         let tab = wt.tabs.iter().find(|t| t.id == tab_id)?;
         let kind = match tab.kind {
             TabKind::Table { .. } => ActiveInspectorKind::Table,
@@ -4074,7 +4073,7 @@ impl Shell {
         let Some(active_key) = self.state.active_worktree_key() else {
             return false;
         };
-        let active_tab = self.state.worktree(active_key).and_then(|wt| wt.active_tab);
+        let active_tab = self.state.worktree(active_key).and_then(|wt| wt.active_tab());
         for want_active in [true, false] {
             let matches_tab = |tab_id: TabId| (Some(tab_id) == active_tab) == want_active;
             for ((key, tab_id), (view, _)) in &self.compare_syncs {
@@ -4163,7 +4162,7 @@ impl Shell {
         } else if self.palette.open {
             self.close_palette(window, cx);
         } else if self.plus_menu.open {
-            self.set_plus_menu_open(self.plus_menu.group, false, window, cx);
+            self.set_plus_menu_open(false, window, cx);
         } else if self.switcher_open {
             self.set_explorer_switcher_open(false, window, cx);
         } else if self.explorer_menu_open {
@@ -4861,7 +4860,7 @@ impl Shell {
             self.close_palette(window, cx);
         }
         if self.plus_menu.open {
-            self.set_plus_menu_open(self.plus_menu.group, false, window, cx);
+            self.set_plus_menu_open(false, window, cx);
         }
         self.dismiss_explorer_popovers();
         let existing = match &self.connections {
@@ -4933,7 +4932,7 @@ impl Shell {
             self.close_palette(window, cx);
         }
         if self.plus_menu.open {
-            self.set_plus_menu_open(self.plus_menu.group, false, window, cx);
+            self.set_plus_menu_open(false, window, cx);
         }
         self.dismiss_explorer_popovers();
 
@@ -5543,7 +5542,7 @@ impl Shell {
             self.close_palette(window, cx);
         }
         if self.plus_menu.open {
-            self.set_plus_menu_open(self.plus_menu.group, false, window, cx);
+            self.set_plus_menu_open(false, window, cx);
         }
         self.dismiss_explorer_popovers();
     }
@@ -7418,7 +7417,7 @@ impl Shell {
             self.close_palette(window, cx);
         }
         if self.plus_menu.open {
-            self.set_plus_menu_open(self.plus_menu.group, false, window, cx);
+            self.set_plus_menu_open(false, window, cx);
         }
         self.usage_popover_open = false;
         self.usage_popover_provider = None;
@@ -7917,7 +7916,7 @@ impl Shell {
             self.close_palette(window, cx);
         }
         if self.plus_menu.open {
-            self.set_plus_menu_open(self.plus_menu.group, false, window, cx);
+            self.set_plus_menu_open(false, window, cx);
         }
         self.dismiss_explorer_popovers();
 
@@ -8048,7 +8047,7 @@ impl Shell {
         let Some(active_key) = self.state.active_worktree_key() else {
             return out;
         };
-        let active_tab = self.state.worktree(active_key).and_then(|wt| wt.active_tab);
+        let active_tab = self.state.worktree(active_key).and_then(|wt| wt.active_tab());
 
         for ((key, tab_id), (view, _)) in &self.tables {
             if key == active_key {

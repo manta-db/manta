@@ -81,7 +81,7 @@ fn open_query_result_tab_targets_worktree() {
             title: "SELECT 1".into()
         }
     );
-    assert_eq!(wt.active_tab, Some(tab.id));
+    assert_eq!(wt.active_tab(), Some(tab.id), "an empty worktree's first tab is active");
     assert_eq!(wt.results.get(&tab.id), Some(&result));
 
     // Closing the tab drops its rows.
@@ -103,7 +103,7 @@ fn open_object_tab_reuses_existing() {
         draft: String::new(),
         saved: None,
     });
-    assert_eq!(ws.worktree(&a).unwrap().active_tab, Some(query));
+    assert_eq!(ws.worktree(&a).unwrap().active_tab(), Some(query));
 
     ws.apply_ui_event(UiEvent::OpenObjectTab {
         worktree: a.clone(),
@@ -111,7 +111,8 @@ fn open_object_tab_reuses_existing() {
     });
     let wt = ws.worktree(&a).unwrap();
     assert_eq!(wt.tabs.len(), 2, "no duplicate Table tab");
-    assert_eq!(wt.active_tab, Some(users));
+    assert_eq!(wt.active_tab(), Some(query), "an agent open never moves focus");
+    assert_ne!(wt.layouts().layout_of(users), wt.layouts().active());
 
     ws.apply_ui_event(UiEvent::OpenObjectTab {
         worktree: a.clone(),
@@ -126,7 +127,8 @@ fn open_object_tab_reuses_existing() {
             jump: None,
         }
     );
-    assert_eq!(wt.active_tab, Some(wt.tabs.last().unwrap().id));
+    assert_eq!(wt.layouts().tabs().len(), 3, "a new background tab");
+    assert_eq!(wt.active_tab(), Some(query));
 }
 
 #[test]
@@ -347,46 +349,53 @@ fn shown(ws: &WorkspaceState, key: &WorktreeKey) -> Vec<manta_app::state::TabId>
 }
 
 #[test]
-fn agent_opened_tab_beside_a_lone_agent_goes_to_the_background() {
-    let a = db("a");
-    let mut ws = WorkspaceState::default();
-    let agent = ws.worktree_mut(&a).open_tab(agent_tab("s1"));
-    ws.apply_ui_event(open_object_event(&a, "orders"));
-    let wt = ws.worktree(&a).unwrap();
-    let orders = wt.tabs.last().unwrap().id;
-    assert_eq!(wt.groups().len(), 1, "never splits");
-    assert_eq!(wt.groups()[0].tabs, vec![agent, orders]);
-    assert_eq!(shown(&ws, &a), vec![agent], "terminal stays on top");
-    assert_eq!(ws.worktree(&a).unwrap().active_tab, Some(agent));
-}
-
-#[test]
-fn agent_opened_tab_shows_in_the_nearest_non_agent_group_without_focus() {
+fn agent_opened_tab_goes_to_a_background_tab_without_focus() {
     use manta_app::state::SplitSide;
     let a = db("a");
     let mut ws = WorkspaceState::default();
     let wt = ws.worktree_mut(&a);
     let users = wt.open_object("users".into());
-    let agent = wt.open_tab(agent_tab("s1"));
-    let g = wt.group_of(users).unwrap();
-    wt.split_tab(agent, g, SplitSide::Right);
-    assert_eq!(wt.active_tab, Some(agent));
+    let agent = wt.open_tab_beside(users, agent_tab("s1"), SplitSide::Right);
+    let other = wt.open_tab(TabKind::Query {
+        draft: String::new(),
+        saved: None,
+    });
+    wt.activate_tab(agent);
+    let active = wt.layouts().active();
 
     ws.apply_ui_event(result_event(&a));
+    ws.apply_ui_event(open_object_event(&a, "orders"));
     let wt = ws.worktree(&a).unwrap();
-    let result = wt.tabs.last().unwrap().id;
-    assert_eq!(wt.groups()[0].tabs, vec![users, result]);
-    assert_eq!(shown(&ws, &a), vec![result, agent]);
+    let n = wt.tabs.len();
+    let (result, orders) = (wt.tabs[n - 2].id, wt.tabs[n - 1].id);
+    assert_eq!(wt.layouts().active(), active, "the active tab stays");
+    assert_eq!(wt.active_tab(), Some(agent), "focus stays");
+    assert_eq!(shown(&ws, &a), vec![users, agent]);
+    let layouts = wt.layouts();
+    let panes: Vec<_> = layouts.tabs().iter().map(|l| layouts.panes(l.id)).collect();
     assert_eq!(
-        ws.worktree(&a).unwrap().active_tab,
-        Some(agent),
-        "focus stays"
+        panes,
+        vec![vec![users, agent], vec![other], vec![result], vec![orders]],
+        "each opens as a new tab at the end"
     );
 }
 
-/// Review Focus 5: re-opening a table that sits behind the agent's terminal changes nothing.
 #[test]
-fn agent_reopening_a_table_behind_its_terminal_changes_nothing() {
+fn agent_opened_tab_in_an_empty_worktree_becomes_active() {
+    let a = db("a");
+    let mut ws = WorkspaceState::default();
+    ws.apply_ui_event(open_object_event(&a, "orders"));
+    let wt = ws.worktree(&a).unwrap();
+    let orders = wt.tabs[0].id;
+    assert_eq!(wt.layouts().tabs().len(), 1);
+    assert_eq!(wt.shown_tabs(), vec![orders]);
+    assert_eq!(wt.active_tab(), Some(orders));
+}
+
+/// Review Focus 5: an agent re-opening a table that is already open changes nothing, even
+/// when the table's tab is in the background.
+#[test]
+fn agent_reopening_an_open_table_changes_nothing() {
     let a = db("a");
     let mut ws = WorkspaceState::default();
     let wt = ws.worktree_mut(&a);
@@ -397,21 +406,6 @@ fn agent_reopening_a_table_behind_its_terminal_changes_nothing() {
     let wt = ws.worktree(&a).unwrap();
     assert_eq!(wt, &before);
     assert_eq!(wt.shown_tabs(), vec![agent]);
-}
-
-#[test]
-fn agent_opened_tab_in_the_focused_group_takes_focus() {
-    let a = db("a");
-    let mut ws = WorkspaceState::default();
-    ws.worktree_mut(&a).open_tab(TabKind::Query {
-        draft: String::new(),
-        saved: None,
-    });
-    ws.apply_ui_event(result_event(&a));
-    let wt = ws.worktree(&a).unwrap();
-    let result = wt.tabs.last().unwrap().id;
-    assert_eq!(wt.shown_tabs(), vec![result]);
-    assert_eq!(wt.active_tab, Some(result));
 }
 
 #[test]
@@ -523,7 +517,7 @@ fn arrival_driven_right_dock_triggers_only_on_new_undocked_approval() {
     let mut ws = WorkspaceState::default();
     ws.select_worktree(active.clone());
 
-    // One agent tab is hidden behind a table tab; a second agent tab is visible in a split.
+    // One agent tab is in a background tab; the second agent's tab, opened last, is active.
     let wt = ws.worktree_mut(&active);
     let hidden_agent_tab = wt.open_tab(TabKind::Agent {
         agent_session_id: "sess-hidden".into(),
@@ -535,12 +529,8 @@ fn arrival_driven_right_dock_triggers_only_on_new_undocked_approval() {
     let visible_agent_tab = wt.open_tab(TabKind::Agent {
         agent_session_id: "sess-visible".into(),
     });
-    let group = wt.group_of(hidden_agent_tab).unwrap();
-    assert!(wt.split_tab(
-        visible_agent_tab,
-        group,
-        manta_app::state::SplitSide::Right
-    ));
+    assert_eq!(wt.shown_tabs(), vec![visible_agent_tab]);
+    assert!(!wt.shown_tabs().contains(&hidden_agent_tab));
 
     let mut dock = RightDockState::default();
     assert!(!dock.open);
@@ -553,7 +543,7 @@ fn arrival_driven_right_dock_triggers_only_on_new_undocked_approval() {
         "docked agent approvals must not force-open RightDock"
     );
 
-    // 2. Approval from an agent tab hidden behind another tab IS undocked -> opens RightDock.
+    // 2. Approval from an agent in a background tab IS undocked -> opens RightDock.
     let hidden_req = record("apr-hidden", &active, "sess-hidden", ApprovalState::Pending);
     assert!(ws.receive_approval_event(changed(&hidden_req), NOW + 1, &mut dock));
     assert!(dock.open);

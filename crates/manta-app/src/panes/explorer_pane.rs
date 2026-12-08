@@ -2699,7 +2699,7 @@ fn object_tree(
             let active_object = shell
                 .state
                 .worktree(key)
-                .and_then(|wt| wt.active_tab.and_then(|id| wt.tabs.iter().find(|t| t.id == id)))
+                .and_then(|wt| wt.active_tab().and_then(|id| wt.tabs.iter().find(|t| t.id == id)))
                 .and_then(|tab| match &tab.kind {
                     TabKind::Table { object, .. } | TabKind::Schema { object } => {
                         Some(object.as_str())

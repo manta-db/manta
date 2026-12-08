@@ -1,7 +1,8 @@
 //! Center pane: `ConnectionHub` when no connection is selected, connecting / SSH host-key /
 //! error state while a selected connection has no active database, or the active worktree's
-//! panes laid out by the split tree (`Agent`, `Table`, `Schema`, `NewTable`, `Query`, `Result`,
-//! `ErDiagram`, `Routine`, `CompareSync`, `ServerDashboard`).
+//! tab row and the active layout's panes as cards on the canvas (`Agent`, `Table`, `Schema`,
+//! `NewTable`, `Query`, `Result`, `ErDiagram`, `Routine`, `CompareSync`, `ServerDashboard`).
+//! Inactive layouts are not rendered; their views stay alive in the shell.
 //!
 //! Approval cards dock directly under their agent's pane while it is visible; undocked cards
 //! live in `RightDock` (`Approvals` tab).
@@ -14,17 +15,17 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
 use manta_app::state::{
-    DropTarget, GroupId, PaneDrop, SplitAxis, SplitNode, SplitSide, TabGroup, TabId, TabKind,
-    TabState, WorktreeState, pane_drop_zone,
+    DropAnchor, DropTarget, LayoutId, LayoutTab, PaneDrop, SplitAxis, SplitNode, SplitSide, TabId,
+    TabKind, TabState, WorktreeState, pane_drop_zone,
 };
 use manta_app::ui::brand::agent_icon;
-use manta_app::ui::chrome::{TypeStyleExt, empty_state, ui_rem};
+use manta_app::ui::chrome::{TypeStyleExt, card_frame, empty_state, pane_header_frame, ui_rem};
 use manta_app::ui::components::{
     card, empty_view, engine_badge, env_dot, focus_on_press, ghost_button, icon_button,
     outline_button, primary_button,
 };
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::{TAB_STRIP_HEIGHT, TypeRole};
+use manta_app::ui::tokens::{CARD_GAP, TAB_ROW_HEIGHT, TypeRole, canvas_color};
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 
 use super::Shell;
@@ -125,7 +126,11 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
         )
         .into_any_element()
     } else {
-        layout(shell, key, worktree, &worktree.split_root, &[], cx)
+        let layouts = worktree.layouts();
+        match layouts.active().and_then(|id| layouts.get(id)) {
+            Some(layout) => layout_tree(shell, key, worktree, layout.id, &layout.root, &[], cx),
+            None => div().into_any_element(),
+        }
     };
     let import_state = shell.import_state(key);
     let cancel_key = key.clone();
@@ -159,24 +164,21 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
         )
     });
 
-    // A worktree without tabs has no pane; a bare strip keeps its "+" menu reachable.
-    pane.when(worktree.tabs.is_empty(), |d| {
-        d.child(
-            strip_frame(cx)
-                .child(div().flex_1())
-                .child(plus_slot(shell, None, cx)),
+    pane.child(tab_row(shell, key, worktree, cx))
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .bg(rgb(canvas_color(&p)))
+                .pt_0()
+                .px(px(CARD_GAP))
+                .pb(px(CARD_GAP))
+                .child(div().flex_1().min_w_0().h_full().child(body))
+                .children(import_toast),
         )
-    })
-    .child(
-        div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .child(div().flex_1().min_w_0().h_full().child(body))
-            .children(import_toast),
-    )
-    .children(import_strip)
+        .children(import_strip)
 }
 
 fn render_pending_connection(
@@ -502,258 +504,118 @@ fn schema_dirty(shell: &Shell, key: &WorktreeKey, tab: &TabState, cx: &App) -> b
     }
 }
 
-/// The strip's background row (`TAB_STRIP_HEIGHT` tall, like a tab).
-fn strip_frame(cx: &mut Context<Shell>) -> Div {
-    let p = palette(cx);
+/// The tab row's "+" menu.
+fn plus_slot(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     div()
         .flex()
         .flex_none()
         .items_center()
-        .h(ui_rem(TAB_STRIP_HEIGHT))
-        .bg(rgb(p.tabbar))
-        .border_b_1()
-        .border_color(rgb(p.border))
+        .child(plus_menu(shell, &shell.plus_menu, cx))
 }
 
-/// The "+" menu of `group`'s strip.
-fn plus_slot(shell: &Shell, group: Option<GroupId>, cx: &mut Context<Shell>) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .h(ui_rem(TAB_STRIP_HEIGHT))
-        .px_1p5()
-        .child(plus_menu(shell, &shell.plus_menu, group, cx))
-}
-
-/// `group`'s strip: icon + title tabs, then its "+" menu. The shown tab has the `panel` fill
-/// and a 2px underline — `accent` in the focused group, grey elsewhere; × shows on the shown
-/// tab and on hover. A press on the strip's empty tail focuses the group.
-fn tab_strip(
+/// The tab row on the canvas: one pill per layout, then the "+" menu, then a free slot.
+fn tab_row(
     shell: &Shell,
     key: &WorktreeKey,
     worktree: &WorktreeState,
-    group: &TabGroup,
     cx: &mut Context<Shell>,
 ) -> Div {
     let p = palette(cx);
-    let drag_active = cx.has_active_drag();
-    let strip_target = match shell.tab_drag.as_ref().and_then(|d| d.target) {
-        Some(DropTarget::Strip(g, index)) if drag_active && g == group.id => Some(index),
-        _ => None,
-    };
-    let tabs = group
-        .tabs
+    let items = worktree
+        .layouts()
+        .tabs()
         .iter()
-        .enumerate()
-        .filter_map(|(pos, id)| {
-            let tab = worktree.tabs.iter().find(|t| t.id == *id)?;
-            let shown = group.active == tab.id;
-            // Insertion bar: left edge of the tab at the drop index, right edge of the last
-            // tab when dropping at the end.
-            let bar = match strip_target {
-                Some(index) if index == pos => Some(true),
-                Some(index) if index == pos + 1 && pos + 1 == group.tabs.len() => Some(false),
-                _ => None,
-            };
-            let dragging = drag_active && shell.tab_drag.as_ref().is_some_and(|d| d.tab == tab.id);
-            let payload = DraggedTab {
-                key: key.clone(),
-                tab: tab.id,
-                icon: tab_icon(shell, tab),
-                title: tab_label(shell, key, tab).into(),
-            };
-            let (move_key, group_id) = (key.clone(), group.id);
-            let focused = worktree.active_tab == Some(tab.id);
-            let (activate_key, close_key, id) = (key.clone(), key.clone(), tab.id);
-            let menu_state = TabMenuState {
-                can_split: worktree.can_split(tab.id, group.id),
-                has_others: group.tabs.len() > 1,
-            };
-            let name = SharedString::from(format!("tab-{}", tab.id.0));
-            Some(
-                div()
-                    .id(name.clone())
-                    .group(name.clone())
-                    .relative()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_1p5()
-                    .h(ui_rem(TAB_STRIP_HEIGHT))
-                    .pl_3()
-                    .pr_1p5()
-                    .border_r_1()
-                    .border_color(rgb(p.border))
-                    .cursor_pointer()
-                    .when(shown, |d| {
-                        d.type_role(TypeRole::SectionTitle)
-                            .text_color(rgb(p.text))
-                            .bg(rgb(p.panel))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .right_0()
-                                    .bottom_0()
-                                    .h(px(2.))
-                                    .when(focused, |d| d.bg(rgb(p.accent)))
-                                    // Grey: `muted` at half strength over the `panel` fill.
-                                    .when(!focused, |d| d.bg(rgb(p.muted)).opacity(0.5)),
-                            )
-                    })
-                    .when(!shown, |d| {
-                        d.type_role(TypeRole::Body)
-                            .text_color(rgb(p.muted))
-                            .hover(|s| s.bg(rgb(p.hover)))
-                    })
-                    .when(dragging, |d| d.opacity(0.4))
-                    .when_some(bar, |d, left| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top_1()
-                                .bottom_1()
-                                .w(px(2.))
-                                .bg(rgb(p.accent))
-                                .when(left, |d| d.left_0())
-                                .when(!left, |d| d.right_0()),
-                        )
-                    })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.activate_tab(&activate_key, id, window, cx);
-                    }))
-                    .on_drag(payload, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
-                    .on_drag_move(
-                        cx.listener(move |this, e: &DragMoveEvent<DraggedTab>, _, cx| {
-                            if !e.bounds.contains(&e.event.position) {
-                                return;
-                            }
-                            let dragged = e.drag(cx);
-                            if dragged.key != move_key {
-                                return;
-                            }
-                            let tab = dragged.tab;
-                            let after = e.event.position.x > e.bounds.center().x;
-                            let target = DropTarget::Strip(group_id, pos + usize::from(after));
-                            this.set_drop_target(&move_key, tab, Some(target), cx);
-                        }),
-                    )
-                    .context_menu(tab_menu(
-                        cx.entity().downgrade(),
-                        key.clone(),
-                        id,
-                        menu_state,
-                    ))
-                    .child(Icon::new(tab_icon(shell, tab)).size_3p5().flex_none())
-                    .child(
-                        div()
-                            .max_w(ui_rem(260.))
-                            .truncate()
-                            .child(tab_label(shell, key, tab)),
-                    )
-                    .when(agent_running(shell, key, tab), |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .size(px(6.))
-                                .rounded_full()
-                                .bg(rgb(p.success)),
-                        )
-                    })
-                    .when(schema_dirty(shell, key, tab, cx), |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .size(px(6.))
-                                .rounded_full()
-                                .bg(rgb(p.accent)),
-                        )
-                    })
-                    .child(
+        .map(|layout| layout_tab_item(shell, key, worktree, layout, cx))
+        .collect::<Vec<_>>();
+    div()
+        .h(ui_rem(TAB_ROW_HEIGHT))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .bg(rgb(canvas_color(&p)))
+        .children(items)
+        .child(plus_slot(shell, cx))
+        .child(div().flex_1())
+}
+
+/// A layout's pill in the tab row, named by its lead pane (icon, title, running dot). The
+/// active layout is filled; `✕` shows on it and on hover and closes every pane of the layout.
+fn layout_tab_item(
+    shell: &Shell,
+    key: &WorktreeKey,
+    worktree: &WorktreeState,
+    layout: &LayoutTab,
+    cx: &mut Context<Shell>,
+) -> Stateful<Div> {
+    let p = palette(cx);
+    let active = worktree.layouts().active() == Some(layout.id);
+    let lead = worktree
+        .layout_lead(layout.id)
+        .and_then(|id| worktree.tabs.iter().find(|t| t.id == id));
+    let name = SharedString::from(format!("layout-tab-{}", layout.id.0));
+    let (activate_key, close_key, id) = (key.clone(), key.clone(), layout.id);
+    div()
+        .id(name.clone())
+        .group(name.clone())
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap_1p5()
+        .h(ui_rem(28.))
+        .px_2()
+        .corner_md()
+        .cursor_pointer()
+        .type_role(TypeRole::Body)
+        .when(active, |d| d.bg(rgb(p.selected)).text_color(rgb(p.text)))
+        .when(!active, |d| {
+            d.text_color(rgb(p.muted)).hover(|s| s.bg(rgb(p.hover)))
+        })
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            this.activate_layout(&activate_key, id, window, cx);
+        }))
+        .when_some(lead, |d, tab| {
+            d.child(Icon::new(tab_icon(shell, tab)).size_3p5().flex_none())
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w(ui_rem(260.))
+                        .truncate()
+                        .child(tab_label(shell, key, tab)),
+                )
+                .when(agent_running(shell, key, tab), |d| {
+                    d.child(
                         div()
                             .flex_none()
-                            .when(!shown, |d| {
-                                d.opacity(0.).group_hover(name.clone(), |s| s.opacity(1.))
-                            })
-                            .child(
-                                icon_button(
-                                    SharedString::from(format!("close-tab-{}", tab.id.0)),
-                                    IconName::Close,
-                                    "Close tab",
-                                )
-                                .xsmall()
-                                .on_click(cx.listener(
-                                    move |this, _: &ClickEvent, window, cx| {
-                                        cx.stop_propagation();
-                                        this.request_close_tab(&close_key, id, window, cx);
-                                    },
-                                )),
-                            ),
-                    ),
-            )
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(rgb(p.success)),
+                    )
+                })
         })
-        .collect::<Vec<_>>();
-    let (focus_key, group_id, shown) = (key.clone(), group.id, group.active);
-    let (tail_key, len) = (key.clone(), group.tabs.len());
-    strip_frame(cx)
-        .on_drag_move(
-            cx.listener(move |this, e: &DragMoveEvent<DraggedTab>, _, cx| {
-                if !e.bounds.contains(&e.event.position) {
-                    this.leave_drop_target(
-                        |t| matches!(t, DropTarget::Strip(g, _) if *g == group_id),
-                        cx,
-                    );
-                }
-            }),
-        )
-        .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
-            this.drop_tab(dragged, group_id, window, cx);
-        }))
         .child(
             div()
-                .id(SharedString::from(format!("tab-strip-{}", group.id.0)))
-                .flex()
-                .min_w_0()
-                .overflow_x_scroll()
-                .children(tabs),
-        )
-        .child(plus_slot(shell, Some(group.id), cx))
-        // The strip's empty tail: dropping here appends.
-        .child(
-            div()
-                .flex_1()
-                .h_full()
-                // A press on the empty tail focuses the group (an agent's terminal gets the
-                // keyboard); tabs and their × handle their own presses.
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                        this.activate_tab(&focus_key, shown, window, cx);
-                    }),
-                )
-                .on_drag_move(
-                    cx.listener(move |this, e: &DragMoveEvent<DraggedTab>, _, cx| {
-                        if !e.bounds.contains(&e.event.position) {
-                            return;
-                        }
-                        let dragged = e.drag(cx);
-                        if dragged.key != tail_key {
-                            return;
-                        }
-                        let tab = dragged.tab;
-                        this.set_drop_target(
-                            &tail_key,
-                            tab,
-                            Some(DropTarget::Strip(group_id, len)),
-                            cx,
-                        );
-                    }),
+                .flex_none()
+                .when(!active, |d| {
+                    d.opacity(0.).group_hover(name.clone(), |s| s.opacity(1.))
+                })
+                .child(
+                    icon_button(
+                        SharedString::from(format!("close-layout-{}", id.0)),
+                        IconName::Close,
+                        "Close tab",
+                    )
+                    .xsmall()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.request_close_layout(&close_key, id, window, cx);
+                    })),
                 ),
         )
 }
 
-/// A tab being dragged: what the drop needs, plus the ghost's icon and title.
+/// A pane being dragged: what the drop needs, plus the ghost's icon and title.
 #[derive(Clone)]
 pub(crate) struct DraggedTab {
     pub key: WorktreeKey,
@@ -785,7 +647,7 @@ impl Render for DraggedTab {
     }
 }
 
-/// The tab being dragged and its current drop target.
+/// The pane being dragged and its current drop target.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TabDrag {
     pub tab: TabId,
@@ -828,95 +690,50 @@ fn drop_overlay(zone: PaneDrop, cx: &mut Context<Shell>) -> Div {
     }
 }
 
-/// What the tab's context menu enables.
-#[derive(Clone, Copy)]
-struct TabMenuState {
-    can_split: bool,
-    has_others: bool,
-}
-
-/// The tab context menu: Move Tab to Split ▸ Right / Left / Down / Up, Close, Close Others.
-/// The split submenu is a disabled row when the tab is alone in its pane.
+/// The pane header's context menu: Close, Close Others (disabled when the pane is alone in
+/// its layout).
 fn tab_menu(
     shell: WeakEntity<Shell>,
     key: WorktreeKey,
     tab: TabId,
-    state: TabMenuState,
+    has_others: bool,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
-    move |menu, window, cx| {
-        let label = "Move Tab to Split";
-        let menu = if state.can_split {
-            let (shell, key) = (shell.clone(), key.clone());
-            menu.submenu_with_icon(
-                Some(Icon::new(IconName::Columns2)),
-                label,
-                window,
-                cx,
-                move |sub, _, _| {
-                    [
-                        ("Right", IconName::ArrowRight, SplitSide::Right),
-                        ("Left", IconName::ArrowLeft, SplitSide::Left),
-                        ("Down", IconName::ArrowDown, SplitSide::Down),
-                        ("Up", IconName::ArrowUp, SplitSide::Up),
-                    ]
-                    .into_iter()
-                    .fold(sub, |sub, (text, icon, side)| {
-                        let (shell, key) = (shell.clone(), key.clone());
-                        sub.item(PopupMenuItem::new(text).icon(icon).on_click(
-                            move |_, window, cx| {
-                                shell
-                                    .update(cx, |shell, cx| {
-                                        shell.split_tab(&key, tab, side, window, cx)
-                                    })
-                                    .ok();
-                            },
-                        ))
-                    })
-                },
-            )
-        } else {
-            menu.item(
-                PopupMenuItem::new(label)
-                    .icon(IconName::Columns2)
-                    .disabled(true),
-            )
-        };
+    move |menu, _, _| {
         let (close_shell, close_key) = (shell.clone(), key.clone());
         let (others_shell, others_key) = (shell.clone(), key.clone());
-        menu.separator()
-            .item(PopupMenuItem::new("Close").icon(IconName::Close).on_click(
-                move |_, window, cx| {
-                    close_shell
-                        .update(cx, |shell, cx| {
-                            shell.request_close_tab(&close_key, tab, window, cx)
-                        })
+        menu.item(PopupMenuItem::new("Close").icon(IconName::Close).on_click(
+            move |_, window, cx| {
+                close_shell
+                    .update(cx, |shell, cx| {
+                        shell.request_close_tab(&close_key, tab, window, cx)
+                    })
+                    .ok();
+            },
+        ))
+        .item(
+            PopupMenuItem::new("Close Others")
+                .disabled(!has_others)
+                .on_click(move |_, _, cx| {
+                    others_shell
+                        .update(cx, |shell, cx| shell.close_others(&others_key, tab, cx))
                         .ok();
-                },
-            ))
-            .item(
-                PopupMenuItem::new("Close Others")
-                    .disabled(!state.has_others)
-                    .on_click(move |_, _, cx| {
-                        others_shell
-                            .update(cx, |shell, cx| shell.close_others(&others_key, tab, cx))
-                            .ok();
-                    }),
-            )
+                }),
+        )
     }
 }
 
 /// A pane's `content` as a drop target: tracks the zone under the pointer and shows its
-/// preview while a tab is dragged over it. The preview is the last child, so it paints over
+/// preview while a pane is dragged over it. The preview is the last child, so it paints over
 /// the content (grids and terminals have opaque backgrounds).
 fn pane_drop_area(
     shell: &Shell,
     key: &WorktreeKey,
-    group: GroupId,
+    pane: TabId,
     content: AnyElement,
     cx: &mut Context<Shell>,
 ) -> Div {
     let zone = match shell.tab_drag.as_ref().and_then(|d| d.target) {
-        Some(DropTarget::Pane(g, zone)) if cx.has_active_drag() && g == group => Some(zone),
+        Some(DropTarget::Pane(p, zone)) if cx.has_active_drag() && p == pane => Some(zone),
         _ => None,
     };
     let key = key.clone();
@@ -928,7 +745,7 @@ fn pane_drop_area(
             cx.listener(move |this, e: &DragMoveEvent<DraggedTab>, _, cx| {
                 if !e.bounds.contains(&e.event.position) {
                     this.leave_drop_target(
-                        |t| matches!(t, DropTarget::Pane(g, _) if *g == group),
+                        |t| matches!(t, DropTarget::Pane(p, _) if *p == pane),
                         cx,
                     );
                     return;
@@ -945,36 +762,29 @@ fn pane_drop_area(
                     f32::from(e.bounds.size.width),
                     f32::from(e.bounds.size.height),
                 );
-                this.set_drop_target(&key, tab, Some(DropTarget::Pane(group, zone)), cx);
+                this.set_drop_target(&key, tab, Some(DropTarget::Pane(pane, zone)), cx);
             }),
         )
         .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
-            this.drop_tab(dragged, group, window, cx);
+            this.drop_tab(dragged, DropAnchor::Pane(pane), window, cx);
         }))
         .child(content)
         .when_some(zone, |d, zone| d.child(drop_overlay(zone, cx)))
 }
 
-/// Renders the split tree; `Horizontal` lays children out side by side.
-fn layout(
+/// Renders the split tree of `layout`; `Horizontal` lays children out side by side, with a
+/// `CARD_GAP` divider between cards.
+fn layout_tree(
     shell: &Shell,
     key: &WorktreeKey,
     worktree: &WorktreeState,
+    layout: LayoutId,
     node: &SplitNode,
     path: &[usize],
     cx: &mut Context<Shell>,
 ) -> AnyElement {
     match node {
-        SplitNode::Leaf(group) => div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(tab_strip(shell, key, worktree, group, cx))
-            .child({
-                let content = pane(shell, key, worktree, group.active, cx);
-                pane_drop_area(shell, key, group.id, content, cx)
-            })
-            .into_any_element(),
+        SplitNode::Leaf(id) => pane_card(shell, key, worktree, *id, cx),
         SplitNode::Split {
             axis,
             sizes,
@@ -996,7 +806,15 @@ fn layout(
                         .min_h_0()
                         .when(horizontal, |d| d.h_full())
                         .when(!horizontal, |d| d.w_full())
-                        .child(layout(shell, key, worktree, child, &child_path, cx))
+                        .child(layout_tree(
+                            shell,
+                            key,
+                            worktree,
+                            layout,
+                            child,
+                            &child_path,
+                            cx,
+                        ))
                         .into_any_element(),
                 );
             }
@@ -1024,7 +842,7 @@ fn layout(
                         if this
                             .state
                             .worktree_mut(&resize_key)
-                            .set_divider(&own_path, index, at)
+                            .set_divider(layout, &own_path, index, at)
                         {
                             cx.notify();
                         }
@@ -1050,9 +868,9 @@ impl Render for DividerDrag {
     }
 }
 
-/// The 1px line between two panes (2px `accent` while hovered) with a 5px hit area; dragging
-/// it resizes the panes on both sides.
-fn divider(path: &[usize], index: usize, horizontal: bool, cx: &mut Context<Shell>) -> Div {
+/// The `CARD_GAP` between two cards: a transparent hit area showing a 2px `accent` line while
+/// hovered; dragging it resizes the panes on both sides.
+fn divider(path: &[usize], index: usize, horizontal: bool, cx: &mut Context<Shell>) -> Stateful<Div> {
     let p = palette(cx);
     let id = SharedString::from(format!(
         "divider-{}-{index}",
@@ -1066,46 +884,108 @@ fn divider(path: &[usize], index: usize, horizontal: bool, cx: &mut Context<Shel
         index,
     };
     let line = div()
-        .bg(rgb(p.border))
-        .when(horizontal, |d| d.w(px(1.)).h_full())
-        .when(!horizontal, |d| d.h(px(1.)).w_full())
-        .group_hover(id.clone(), |s| {
-            let s = s.bg(rgb(p.accent));
-            if horizontal { s.w(px(2.)) } else { s.h(px(2.)) }
-        });
-    let hit = div()
+        .when(horizontal, |d| d.w(px(2.)).h_full())
+        .when(!horizontal, |d| d.h(px(2.)).w_full())
+        .group_hover(id.clone(), |s| s.bg(rgb(p.accent)));
+    div()
         .id(id.clone())
         .group(id)
-        .absolute()
         .flex()
+        .flex_none()
         .items_center()
         .justify_center()
         .when(horizontal, |d| {
-            d.top_0()
-                .bottom_0()
-                .left(px(-2.))
-                .w(px(5.))
+            d.w(px(CARD_GAP))
+                .h_full()
                 .cursor(CursorStyle::ResizeLeftRight)
         })
         .when(!horizontal, |d| {
-            d.left_0()
-                .right_0()
-                .top(px(-2.))
-                .h(px(5.))
+            d.h(px(CARD_GAP))
+                .w_full()
                 .cursor(CursorStyle::ResizeUpDown)
         })
         .on_drag(payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
-        .child(line);
-    div()
-        .relative()
-        .flex_none()
-        .bg(rgb(p.border))
-        .when(horizontal, |d| d.w(px(1.)).h_full())
-        .when(!horizontal, |d| d.h(px(1.)).w_full())
-        .child(hit)
+        .child(line)
 }
 
-fn pane(
+/// A pane's one-line header: icon, bold title, a dirty dot for unsaved schema edits, `conn/db`
+/// for terminals, then the view's controls (none yet) and `✕`. Dragging it moves the pane;
+/// right-click opens Close / Close Others.
+fn pane_header(
+    shell: &Shell,
+    key: &WorktreeKey,
+    tab: &TabState,
+    cx: &mut Context<Shell>,
+) -> impl IntoElement {
+    let p = palette(cx);
+    let id = tab.id;
+    let place = matches!(tab.kind, TabKind::Agent { .. } | TabKind::Cli { .. }).then(|| {
+        let conn = shell
+            .connection(&key.connection_id)
+            .map_or(key.connection_id.as_str(), |c| c.name.as_str());
+        format!("{conn}/{}", key.database)
+    });
+    let payload = DraggedTab {
+        key: key.clone(),
+        tab: id,
+        icon: tab_icon(shell, tab),
+        title: tab_label(shell, key, tab).into(),
+    };
+    let close_key = key.clone();
+    let has_others = shell
+        .state
+        .worktree(key)
+        .is_some_and(|wt| !wt.other_tabs(id).is_empty());
+    pane_header_frame(&p)
+        .id(SharedString::from(format!("pane-header-{}", id.0)))
+        .child(Icon::new(tab_icon(shell, tab)).size_3p5().flex_none())
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .type_role(TypeRole::Body)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(p.text))
+                .child(tab_label(shell, key, tab)),
+        )
+        .when(schema_dirty(shell, key, tab, cx), |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(rgb(p.accent)),
+            )
+        })
+        .when_some(place, |d, place| {
+            d.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(p.muted))
+                    .child(place),
+            )
+        })
+        .child(div().flex_1())
+        // The view's header controls go here (Task 5).
+        .child(
+            icon_button(
+                SharedString::from(format!("close-pane-{}", id.0)),
+                IconName::Close,
+                "Close",
+            )
+            .xsmall()
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.request_close_tab(&close_key, id, window, cx);
+            })),
+        )
+        .on_drag(payload, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+        .context_menu(tab_menu(cx.entity().downgrade(), key.clone(), id, has_others))
+}
+
+/// A pane as a card: its header over its view, with the accent border while focused.
+fn pane_card(
     shell: &Shell,
     key: &WorktreeKey,
     worktree: &WorktreeState,
@@ -1199,12 +1079,12 @@ fn pane(
             .map(|cli| cli.terminal.focus_handle(cx)),
         _ => None,
     };
-    div()
+    card_frame(&p, worktree.active_tab() == Some(id))
         .size_full()
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                if this.state.worktree_mut(&target).active_tab != Some(id) {
+                if this.state.worktree_mut(&target).active_tab() != Some(id) {
                     this.state.worktree_mut(&target).activate_tab(id);
                     this.sync_inspector_flags(cx);
                     cx.notify();
@@ -1214,6 +1094,13 @@ fn pane(
         .when_some(terminal_focus, |d, focus| {
             d.on_mouse_down(MouseButton::Left, focus_on_press(focus))
         })
-        .child(content)
+        .child(pane_header(shell, key, tab, cx))
+        .child(pane_drop_area(
+            shell,
+            key,
+            id,
+            div().size_full().child(content).into_any_element(),
+            cx,
+        ))
         .into_any_element()
 }

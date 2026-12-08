@@ -1,8 +1,7 @@
-//! A tab strip's "+" menu (Orca style): a search field, then New Query / Open Table… /
+//! The tab row's "+" menu (Orca style): a search field, then New Query / Open Table… /
 //! Approvals with their shortcut labels, a separator, and the agents. Choosing an agent opens
 //! it as a tab; "Custom command" opens a submenu asking for the command line first.
-//! ↑/↓ move a highlight over the enabled entries and Enter runs it. Every pane has its own
-//! "+"; one menu state is shared and records which pane's menu is open.
+//! ↑/↓ move a highlight over the enabled entries and Enter runs it.
 //! Entries and filtering come from [`manta_app::plus_menu`].
 
 use manta_app::ui::chrome::CornerExt as _;
@@ -14,7 +13,6 @@ use gpui_kit::component::{Icon, Selectable, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::plus_menu::{PlusAction, PlusAgentItem, PlusEntry};
-use manta_app::state::GroupId;
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::{TypeStyleExt as _, ui_rem};
 use manta_app::ui::components::{icon_button, kbd};
@@ -28,8 +26,6 @@ use crate::panes::Shell;
 /// Open state, inputs and agent detection of the "+" menu; owned by the shell.
 pub struct PlusMenuState {
     pub open: bool,
-    /// The group whose "+" opened the menu (`None`: the strip of a worktree without tabs).
-    pub group: Option<GroupId>,
     /// Filters the entries by label.
     pub search: Entity<InputState>,
     /// "Custom command" text, split on whitespace (no quoting).
@@ -46,7 +42,6 @@ impl PlusMenuState {
     pub fn new(window: &mut Window, cx: &mut App) -> Self {
         Self {
             open: false,
-            group: None,
             search: cx.new(|cx| InputState::new(window, cx).placeholder("Search…")),
             custom: cx.new(|cx| InputState::new(window, cx).placeholder("aider --model sonnet")),
             detected: Vec::new(),
@@ -153,18 +148,9 @@ fn separator(cx: &App) -> Div {
 }
 
 /// The "+" button and its menu.
-/// The "+" menu of `group`'s strip (`None`: a worktree without tabs).
-pub fn plus_menu(
-    shell: &Shell,
-    menu: &PlusMenuState,
-    group: Option<GroupId>,
-    cx: &mut Context<Shell>,
-) -> Popover {
-    let open = menu.open && menu.group == group;
-    let id = SharedString::from(match group {
-        Some(g) => format!("plus-menu-{}", g.0),
-        None => "plus-menu".into(),
-    });
+pub fn plus_menu(shell: &Shell, menu: &PlusMenuState, cx: &mut Context<Shell>) -> Popover {
+    let open = menu.open;
+    let id = SharedString::from("plus-menu");
     let weak = cx.entity().downgrade();
     let entries = shell.plus_entries(cx);
     let highlight = entries
@@ -201,7 +187,7 @@ pub fn plus_menu(
         .track_focus(&menu.search.focus_handle(cx))
         .on_open_change(move |open, window, cx| {
             weak.update(cx, |shell, cx| {
-                shell.set_plus_menu_open(group, *open, window, cx)
+                shell.set_plus_menu_open(*open, window, cx)
             })
             .ok();
         })
