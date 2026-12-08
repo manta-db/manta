@@ -414,9 +414,6 @@ pub(super) fn database_rows(
     conn: &ConnectionConfig,
     cx: &Context<Shell>,
 ) -> Option<Div> {
-    if !shell.sidebar_expanded.contains(&conn.id) {
-        return None;
-    }
     let rows = div()
         .flex()
         .flex_col()
@@ -436,25 +433,41 @@ pub(super) fn database_rows(
             .type_role(TypeRole::Secondary)
             .text_color(rgb(color))
     };
-    Some(match shell.databases.get(&conn.id)? {
+    let state = shell.databases.get(&conn.id)?;
+    // With a database open the center shows its tabs, not the connect prompt, so the prompt
+    // (host-key trust, retry) shows here.
+    let owns_active = shell
+        .state
+        .active_worktree_key()
+        .is_some_and(|k| k.connection_id == conn.id);
+    let (rows_shown, prompt_shown) = shown_parts(
+        shell.sidebar_expanded.contains(&conn.id),
+        matches!(state, Loadable::Failed(_)),
+        owns_active,
+    );
+    if !rows_shown {
+        return match state {
+            Loadable::Failed(err) if prompt_shown => {
+                Some(rows.child(database_error(prefix, &conn.id, err, cx)))
+            }
+            _ => None,
+        };
+    }
+    Some(match state {
         Loadable::Loading => rows.child(status(p.muted).child("connecting…")),
         Loadable::Failed(err) => {
             let label = match err {
                 LoadError::HostKeyUnknown { .. } => "host key",
                 _ => "connection error",
             };
-            // With a database open the center shows its tabs, not the connect prompt, so the
-            // prompt (host-key trust, retry) shows here.
-            let prompt_here = shell
-                .state
-                .active_worktree_key()
-                .is_some_and(|k| k.connection_id == conn.id);
             rows.child(
                 status(p.danger)
                     .child(Icon::new(IconName::CircleAlert).size(px(12.)).flex_none())
                     .child(label),
             )
-            .when(prompt_here, |d| d.child(database_error(&conn.id, err, cx)))
+            .when(prompt_shown, |d| {
+                d.child(database_error(prefix, &conn.id, err, cx))
+            })
         }
         Loadable::Ready(dbs) if dbs.is_empty() => rows.child(status(p.muted).child("no databases")),
         Loadable::Ready(dbs) => rows.children(
@@ -462,6 +475,12 @@ pub(super) fn database_rows(
                 .map(|db| database_row(shell, p, prefix, conn, db, cx)),
         ),
     })
+}
+
+/// Which parts of `database_rows` draw: (database rows or connect state, connect prompt). The
+/// prompt ignores `expanded`: collapsing must never hide a host-key or retry prompt.
+fn shown_parts(expanded: bool, failed: bool, owns_active: bool) -> (bool, bool) {
+    (expanded, failed && owns_active)
 }
 
 fn database_row(
@@ -755,4 +774,19 @@ fn render_help_menu(cx: &mut Context<Shell>) -> Div {
                     this.copy_version_info(cx);
                 })),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shown_parts;
+
+    #[test]
+    fn connect_prompt_shows_even_when_collapsed() {
+        // A failed reconnect on the open database: prompt shown, collapsed or expanded.
+        assert_eq!(shown_parts(false, true, true), (false, true));
+        assert_eq!(shown_parts(true, true, true), (true, true));
+        // The center shows the prompt when no database of the connection is open.
+        assert_eq!(shown_parts(true, true, false), (true, false));
+        assert_eq!(shown_parts(false, false, true), (false, false));
+    }
 }

@@ -8,6 +8,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -17,7 +18,7 @@ use manta_app::connection_org::{
 };
 use manta_app::connection_url::copy_text;
 use manta_app::ui::prefs::ConnectionViewPrefs;
-use manta_app::explorer::LoadError;
+use manta_app::explorer::{LoadError, Loadable};
 use manta_app::ui::chrome::TypeStyleExt;
 use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, composite, engine_badge, env_dot, ghost_button, icon_button,
@@ -178,6 +179,8 @@ pub(super) struct ConnRowProps<'a> {
     bar: Option<bool>,
     /// The chevron's state (`true`: database rows shown); `None` while there is nothing to show.
     expanded: Option<bool>,
+    /// Connecting / failed glyph with its colour and tooltip, shown collapsed or expanded.
+    status: Option<(IconName, u32, &'static str)>,
 }
 
 /// A connection row being dragged in the sidebar: what the drop needs, plus the ghost's look.
@@ -593,6 +596,18 @@ pub(super) fn render_section(
                         dimmed: draggable && dragged == Some(conn.id.as_str()),
                         bar,
                         expanded,
+                        status: match shell.databases.get(&conn.id) {
+                            Some(Loadable::Loading) => {
+                                Some((IconName::RefreshCw, p.muted, "Connecting…"))
+                            }
+                            Some(Loadable::Failed(LoadError::HostKeyUnknown { .. })) => {
+                                Some((IconName::KeyRound, p.danger, "SSH host key"))
+                            }
+                            Some(Loadable::Failed(_)) => {
+                                Some((IconName::CircleAlert, p.danger, "Connection error"))
+                            }
+                            _ => None,
+                        },
                     },
                     cx,
                 );
@@ -640,6 +655,7 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
         dimmed,
         bar,
         expanded,
+        status,
     } = props;
     let id = conn.id.clone();
     let star_id = conn.id.clone();
@@ -770,6 +786,15 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
                         .child(conn.name.clone()),
                 )
                 .child(env_dot(conn.env_tag, cx).flex_none())
+                .when_some(status, |d, (icon, color, tip)| {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("{prefix}-status-{}", conn.id)))
+                            .flex_none()
+                            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                            .child(Icon::new(icon).size(px(12.)).text_color(rgb(color))),
+                    )
+                })
                 .when(pending_approvals > 0, |d| {
                     d.child(approval_badge(p, pending_approvals))
                 })
@@ -1008,7 +1033,12 @@ pub(super) fn retry_button(
 }
 
 /// Inline error for a failed database list, with the SSH host-key prompt when applicable.
-pub(super) fn database_error(id: &str, err: &LoadError, cx: &Context<Shell>) -> Div {
+pub(super) fn database_error(
+    prefix: &str,
+    id: &str,
+    err: &LoadError,
+    cx: &Context<Shell>,
+) -> Div {
     let p = palette(cx);
     let box_ = div()
         .px_3()
@@ -1020,7 +1050,7 @@ pub(super) fn database_error(id: &str, err: &LoadError, cx: &Context<Shell>) -> 
     let retry = {
         let id = id.to_string();
         retry_button(
-            format!("explorer-retry-databases-{id}"),
+            format!("{prefix}-retry-databases-{id}"),
             cx.listener(move |this, _: &ClickEvent, _, cx| this.reconnect(id.clone(), cx)),
         )
     };
@@ -1059,14 +1089,14 @@ pub(super) fn database_error(id: &str, err: &LoadError, cx: &Context<Shell>) -> 
                     .flex()
                     .gap_2()
                     .child(
-                        Button::new("explorer-trust-host-key")
+                        Button::new(SharedString::from(format!("{prefix}-trust-host-key-{id}")))
                             .label("Trust and connect")
                             .small()
                             .primary()
                             .on_click(trust),
                     )
                     .child(
-                        Button::new("explorer-cancel-host-key")
+                        Button::new(SharedString::from(format!("{prefix}-cancel-host-key-{id}")))
                             .label("Cancel")
                             .small()
                             .ghost()
