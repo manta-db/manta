@@ -11,7 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::ui::chrome::{CornerExt as _, TypeStyleExt, ui_rem};
 use manta_app::ui::theme_runtime::{palette, with_alpha};
-use manta_app::ui::tokens::{Palette, SUB_STRIP_HEIGHT, TypeRole};
+use manta_app::ui::tokens::{Palette, ROW_HEIGHT, SUB_STRIP_HEIGHT, TypeRole};
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 use manta_core::driver::RoutineInfo;
 
@@ -156,7 +156,7 @@ fn active_database(
             div().flex_1().min_w_0().child(
                 Input::new(&shell.tree_filter)
                     .manta_input(InputSize::Regular)
-                    .prefix(Icon::new(IconName::Search).size(px(12.))),
+                    .prefix(Icon::new(IconName::Search).size(ui_rem(14.))),
             ),
         )
         .when(!tree_query.trim().is_empty(), |d| {
@@ -199,10 +199,10 @@ fn database_row(
         .id(row_id.clone())
         .flex()
         .items_center()
-        .gap_1p5()
-        .mx(px(6.))
-        .px_2()
-        .py(px(3.))
+        .gap(ui_rem(9.))
+        .mx(ui_rem(6.))
+        .px(ui_rem(8.))
+        .h(ui_rem(ROW_HEIGHT))
         .corner_md()
         .type_role(TypeRole::Body)
         .cursor_pointer()
@@ -214,7 +214,7 @@ fn database_row(
         }))
         .child(
             Icon::new(IconName::Database)
-                .size(px(12.))
+                .size(ui_rem(14.))
                 .flex_none()
                 .text_color(rgb(if active { p.accent } else { p.muted })),
         )
@@ -380,11 +380,11 @@ pub(super) fn row(depth: usize) -> Div {
     div()
         .flex()
         .items_center()
-        .gap_2()
-        .mx(px(6.))
-        .pl(px(8. + INDENT * depth as f32))
-        .pr_2()
-        .py_1()
+        .gap(ui_rem(9.))
+        .mx(ui_rem(6.))
+        .pl(ui_rem(8. + INDENT * depth as f32))
+        .pr(ui_rem(8.))
+        .h(ui_rem(ROW_HEIGHT))
         .corner_md()
         .type_role(TypeRole::Body)
 }
@@ -408,7 +408,7 @@ pub(super) fn section_count_heading(
             .gap_1p5()
             .type_role(TypeRole::GroupLabel)
             .text_color(rgb(p.muted))
-            .child(text.to_uppercase())
+            .child(text.to_string())
             .child(
                 div()
                     .type_role(TypeRole::Micro)
@@ -481,7 +481,7 @@ fn saved_queries(
                 .group("saved-row")
                 .child(
                     Icon::new(IconName::FileCode)
-                        .size(px(13.))
+                        .size(ui_rem(14.))
                         .text_color(rgb(p.muted)),
                 )
                 .child(
@@ -789,7 +789,7 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
                 )
                 .child(
                     Icon::new(IconName::Layers)
-                        .size(px(13.))
+                        .size(ui_rem(14.))
                         .text_color(rgb(p.muted)),
                 )
                 .child(div().flex_1().min_w_0().truncate().child(schema.clone()));
@@ -930,7 +930,7 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
                                 .when(is_active, |r| r.bg(rgb(p.selected)))
                                 .when(!is_active, |r| r.hover(|s| s.bg(rgb(p.hover))))
                                 .child(
-                                    Icon::new(icon).size(px(13.)).text_color(rgb(if is_active {
+                                    Icon::new(icon).size(ui_rem(14.)).text_color(rgb(if is_active {
                                         p.accent
                                     } else {
                                         p.muted
@@ -1023,7 +1023,7 @@ fn routine_row(
         )))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(p.hover)))
-        .child(Icon::new(icon).size(px(13.)).text_color(rgb(p.muted)))
+        .child(Icon::new(icon).size(ui_rem(14.)).text_color(rgb(p.muted)))
         .child(
             div()
                 .flex()
@@ -1561,7 +1561,7 @@ fn linked_sql_folder_section(
                 }))
                 .child(
                     Icon::new(IconName::SquareCode)
-                        .size(px(13.))
+                        .size(ui_rem(14.))
                         .text_color(rgb(p.muted)),
                 )
                 .child(div().flex_1().min_w_0().truncate().child(f.rel_path.clone()))
@@ -1705,7 +1705,7 @@ fn table_folders_section(
             )
             .child(
                 Icon::new(IconName::Folder)
-                    .size(px(13.))
+                    .size(ui_rem(14.))
                     .text_color(rgb(p.accent)),
             )
             .child(

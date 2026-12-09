@@ -16,7 +16,7 @@ use gpui_kit::*;
 use manta_app::plus_menu::{PlusAction, PlusAgentItem, PlusEntry};
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::{TypeStyleExt as _, ui_rem};
-use manta_app::ui::components::{icon_button, kbd};
+use manta_app::ui::components::{kbd, tab_row_button};
 use manta_app::ui::shortcuts::{ConfirmSelection, PLUS_MENU, SelectNext, SelectPrev};
 use manta_app::ui::theme_runtime::palette;
 use manta_app::ui::tokens::TypeRole;
@@ -192,7 +192,7 @@ pub fn plus_menu(shell: &Shell, menu: &PlusMenuState, cx: &mut Context<Shell>) -
             })
             .ok();
         })
-        .trigger(icon_button(id, IconName::Plus, "New tab…").selected(open))
+        .trigger(tab_row_button(id, IconName::Plus, "New tab…").selected(open))
         .map(|pop| popover_frame(pop, cx))
         .child(
             div()

@@ -16,7 +16,7 @@ use super::button::{ButtonSize, MantaButton};
 use super::chrome::{TypeStyleExt as _, access_mode_label, env_label, ui_rem};
 use super::theme_runtime::{mono_font, palette, with_alpha};
 use super::tokens::{
-    INPUT_HEIGHT, INPUT_LARGE_HEIGHT, Palette, RADIUS_MD, RADIUS_TAB, TypeRole, env_color,
+    CONTROL_HEIGHT, INPUT_HEIGHT, INPUT_LARGE_HEIGHT, Palette, RADIUS_MD, RADIUS_TAB, TypeRole, env_color,
 };
 
 const WHITE: u32 = 0xffffff;
@@ -78,6 +78,17 @@ pub fn icon_button(id: impl Into<ElementId>, icon: IconName, tooltip: &'static s
         .size(ButtonSize::Icon)
         .tooltip(tooltip)
         .accessibility_label(tooltip)
+}
+
+/// Ghost icon button at the tab row's 28px, icon 15.
+pub fn tab_row_button(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    tooltip: &'static str,
+) -> MantaButton {
+    icon_button(id, icon, tooltip)
+        .w(ui_rem(CONTROL_HEIGHT))
+        .h(ui_rem(CONTROL_HEIGHT))
 }
 
 /// Herdr's input sizes. `Large` is for the command palette and the plus-menu
@@ -326,8 +337,7 @@ pub fn composite(fg: u32, alpha: f32, bg: u32) -> u32 {
     (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }
 
-/// Uppercase section heading (`GroupLabel`) with an optional count (`Micro`). GPUI has no
-/// letter-spacing, so the spec's .06em tracking is not applied.
+/// Title-case section heading (`GroupLabel`) with an optional count (`Micro`).
 pub fn section_label(text: &str, count: Option<usize>, cx: &App) -> Div {
     let p = palette(cx);
     let d = div()
@@ -336,7 +346,7 @@ pub fn section_label(text: &str, count: Option<usize>, cx: &App) -> Div {
         .gap_1p5()
         .type_role(TypeRole::GroupLabel)
         .text_color(rgb(p.muted))
-        .child(text.to_uppercase());
+        .child(text.to_string());
     match count {
         Some(n) => d.child(
             div()

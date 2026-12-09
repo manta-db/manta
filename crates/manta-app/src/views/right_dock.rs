@@ -5,7 +5,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::state::{APPROVALS_EMPTY_TEXT, HistoryEntry, RightDockTab, waiting_count};
-use manta_app::ui::chrome::{CornerExt as _, TypeStyleExt as _, pane_header_frame};
+use manta_app::ui::chrome::{CornerExt as _, TypeStyleExt as _, pane_header_frame, ui_rem};
 use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{empty_view, icon_button};
 use manta_app::ui::shortcuts::CloseOverlay;
@@ -65,13 +65,13 @@ pub fn panel_toggles(shell: &Shell, cx: &mut Context<Shell>) -> Div {
             let active = shell.right_dock.open && shell.right_dock.tab == t;
             div()
                 .id(SharedString::from(format!("right-panel-toggle-{}", t.key())))
-                .h(px(28.))
-                .px_2()
+                .h(ui_rem(28.))
+                .px(ui_rem(9.))
                 .flex()
                 .items_center()
-                .gap_1p5()
+                .gap(ui_rem(6.))
                 .corner_md()
-                .type_role(TypeRole::Body)
+                .type_role(TypeRole::Control)
                 .text_color(rgb(if active { p.text } else { p.muted }))
                 .cursor_pointer()
                 .when(active, |d| d.bg(rgb(p.selected)))
@@ -118,8 +118,7 @@ pub fn render(
     let header = pane_header_frame()
         .child(
             div()
-                .type_role(TypeRole::Body)
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(p.text))
                 .child(tab.label()),
         )

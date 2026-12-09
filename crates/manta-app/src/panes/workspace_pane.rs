@@ -27,7 +27,7 @@ use manta_app::ui::chrome::{
 };
 use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{
-    card, empty_view, engine_badge, env_dot, focus_on_press, ghost_button, icon_button,
+    card, empty_view, engine_badge, env_dot, focus_on_press, ghost_button, icon_button, tab_row_button,
     outline_button, primary_button,
 };
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
@@ -704,7 +704,7 @@ pub fn tab_row(
             .items_center()
             .gap_1()
             .child(
-                icon_button(
+                tab_row_button(
                     "tab-row-sidebar-toggle",
                     IconName::PanelLeftOpen,
                     "Show Sidebar (Ctrl+B)",
@@ -712,7 +712,7 @@ pub fn tab_row(
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_explorer(cx))),
             )
             .child(
-                icon_button("tab-row-search", IconName::Search, "Search (Ctrl+K)").on_click(
+                tab_row_button("tab-row-search", IconName::Search, "Search (Ctrl+K)").on_click(
                     cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.open_palette(None, window, cx)
                     }),
@@ -773,10 +773,10 @@ pub fn tab_row(
             } else if cfg!(target_os = "macos") {
                 d.pl(px(window_frame::TRAFFIC_LIGHTS_WIDTH))
             } else {
-                d.pl_2()
+                d.pl(ui_rem(11.))
             }
         })
-        .when(!chrome.show_controls, |d| d.pr_2())
+        .when(!chrome.show_controls, |d| d.pr(ui_rem(12.)))
         .children(leading)
         .children(items)
         .children(plus)
@@ -823,18 +823,21 @@ fn layout_tab_item(
         .flex()
         .min_w_0()
         .items_center()
-        .gap_1p5()
+        .gap(ui_rem(7.))
         // Browser-style: the tab reaches the row's bottom edge, where the content surface
         // starts, so the active one (filled with the surface colour) joins it.
         .self_end()
         .h(ui_rem(TAB_HEIGHT))
-        .px_3()
-        .rounded_tl(px(RADIUS_LG))
-        .rounded_tr(px(RADIUS_LG))
+        .px(ui_rem(13.))
+        .corner_tab_top()
         .cursor_pointer()
-        .type_role(TypeRole::Body)
+        .type_role(TypeRole::Control)
         // The active tab wears the content surface's colour, like herdr.
-        .when(active, |d| d.bg(rgb(p.bg)).text_color(rgb(p.text)))
+        .when(active, |d| {
+            d.bg(rgb(p.bg))
+                .text_color(rgb(p.text))
+                .font_weight(FontWeight::MEDIUM)
+        })
         .when(!active, |d| {
             d.text_color(rgb(p.muted)).hover(|s| s.bg(rgb(p.hover)))
         })
@@ -869,11 +872,16 @@ fn layout_tab_item(
             }
         }))
         .when_some(lead, |d, tab| {
-            d.child(Icon::new(tab_icon(shell, tab)).size_3p5().flex_none())
+            d.child(
+                div()
+                    .flex_none()
+                    .when(!active, |d| d.opacity(0.6))
+                    .child(Icon::new(tab_icon(shell, tab)).size(ui_rem(14.))),
+            )
                 .child(
                     div()
                         .min_w_0()
-                        .max_w(ui_rem(260.))
+                        .max_w(ui_rem(170.))
                         .truncate()
                         .child(tab_label(shell, key, tab)),
                 )
@@ -883,7 +891,7 @@ fn layout_tab_item(
                         d.child(
                             div()
                                 .flex_none()
-                                .size(px(6.))
+                                .size(ui_rem(6.))
                                 .rounded_full()
                                 .bg(rgb(p.success)),
                         )
@@ -895,6 +903,12 @@ fn layout_tab_item(
             d.child(
                 div()
                     .flex_none()
+                    .h(ui_rem(22.))
+                    .px(ui_rem(7.))
+                    .flex()
+                    .items_center()
+                    .rounded_full()
+                    .type_role(TypeRole::Micro)
                     .text_color(rgb(p.muted))
                     .child(format!("+{}", worktree.agent_overflow_count(id))),
             )
@@ -912,6 +926,7 @@ fn layout_tab_item(
                         "Close tab",
                     )
                     .size(ButtonSize::IconSm)
+                    .icon_size(12.)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         cx.stop_propagation();
                         this.request_close_layout(&close_key, id, window, cx);
@@ -1399,13 +1414,19 @@ fn pane_header(
         .is_some_and(|wt| !wt.other_tabs(id).is_empty());
     pane_header_frame()
         .id(SharedString::from(format!("pane-header-{}", id.0)))
-        .child(Icon::new(tab_icon(shell, tab)).size_3p5().flex_none())
+        .child(
+            div()
+                .flex_none()
+                .when(!focused, |d| d.opacity(0.6))
+                .child(Icon::new(tab_icon(shell, tab)).size(ui_rem(14.))),
+        )
         .child(
             div()
                 .min_w_0()
+                .max_w(ui_rem(260.))
                 .truncate()
-                .type_role(TypeRole::Body)
-                .when(focused, |d| d.font_weight(FontWeight::SEMIBOLD).text_color(rgb(p.text)))
+                .font_weight(FontWeight::MEDIUM)
+                .when(focused, |d| d.text_color(rgb(p.text)))
                 .when(!focused, |d| d.text_color(rgb(p.muted)))
                 .child(tab_label(shell, key, tab)),
         )
@@ -1413,7 +1434,7 @@ fn pane_header(
             d.child(
                 div()
                     .flex_none()
-                    .size(px(6.))
+                    .size(ui_rem(6.))
                     .rounded_full()
                     .bg(rgb(p.accent)),
             )

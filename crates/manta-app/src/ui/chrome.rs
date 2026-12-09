@@ -36,6 +36,10 @@ pub trait CornerExt: Styled {
     fn corner_tab(self) -> Self {
         self.rounded(px(RADIUS_TAB))
     }
+    /// Top corners only, for a tab that sits on the content surface.
+    fn corner_tab_top(self) -> Self {
+        self.rounded_tl(px(RADIUS_TAB)).rounded_tr(px(RADIUS_TAB))
+    }
 }
 
 impl<T: Styled> CornerExt for T {}
@@ -307,10 +311,9 @@ pub fn pane_header_frame() -> Div {
         .flex()
         .flex_none()
         .items_center()
-        .gap_2()
-        .pl_3()
-        .pr_2()
-        .type_role(TypeRole::Secondary)
+        .gap(ui_rem(8.))
+        .px(ui_rem(14.))
+        .type_role(TypeRole::Control)
 }
 
 /// Card footer row (`PANE_FOOTER_HEIGHT` scaled via `rem`, no rule, muted secondary text).
