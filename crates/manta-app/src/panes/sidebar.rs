@@ -13,7 +13,7 @@ use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_app::connection_org::{GroupBy, UNGROUPED_SECTION_KEY};
+use manta_app::connection_org::{GroupBy, GroupOrder, SortBy, UNGROUPED_SECTION_KEY};
 use manta_app::db_tree::RowKind;
 use manta_app::explorer::Loadable;
 use manta_app::sidebar::{AgentGroup, AgentRow, elapsed_label, group_agents};
@@ -21,14 +21,16 @@ use manta_app::state::now_ms;
 use manta_app::ui::assets::APP_LOGO_ASSET;
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::{
-    CornerExt as _, TypeStyleExt, empty_state, pane_footer_frame, ui_rem,
+    CornerExt as _, TypeStyleExt, empty_state, pane_footer_frame, segmented_switch, ui_rem,
 };
-use manta_app::ui::button::ButtonSize;
+use manta_app::ui::button::{ButtonSize, MantaButton};
 use manta_app::ui::components::{
-    empty_view, error_state, ghost_button, icon_button, kbd,
+    empty_view, error_state, ghost_button, icon_button, kbd, outline_button,
     primary_button,
 };
+use manta_app::ui::prefs::ConnectionViewPrefs;
 use manta_app::ui::shortcuts::SHORTCUTS_SHORTCUT_LABEL;
+use manta_app::ui::switch::MantaSwitch;
 use manta_app::ui::theme_runtime::{palette, ui_scale_factor};
 use manta_app::ui::tokens::{Palette, CONTROL_HEIGHT, ROW_HEIGHT, SIDEBAR_FOOTER_HEIGHT, SIDEBAR_HEADER_HEIGHT, SUB_ROW_HEIGHT, TypeRole, canvas_color, field_fill, field_hover_fill};
 
@@ -36,7 +38,7 @@ use super::Shell;
 use super::workspace_pane::status_glyph;
 use super::db_tree_view::render_tree;
 use super::explorer_pane::{
-    DraggedConnection, DraggedGroup, approval_badge, connection_view_menu, group_edit_row,
+    DraggedConnection, DraggedGroup, approval_badge, group_edit_row,
     list_drop_tail,
 };
 use crate::views::connection_import_dialog::ImportTab;
@@ -44,6 +46,7 @@ use crate::views::plus_menu::menu_item;
 use crate::views::window_frame;
 
 const HELP_MENU_WIDTH: f32 = 234.;
+const DISPLAY_POPOVER_WIDTH: f32 = 260.;
 
 const SETTINGS_TOOLTIP: &str = if cfg!(target_os = "macos") {
     "Settings (Cmd+,)"
@@ -292,9 +295,9 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
     };
 
     let query_non_empty = !filter.query.trim().is_empty();
-    let view_prefs = shell.ui_prefs.connection_view;
     let view_this = cx.entity().downgrade();
-    let can_new_group = view_prefs.group_by == GroupBy::Group && !filter.is_active();
+    let can_new_group =
+        shell.ui_prefs.connection_view.group_by == GroupBy::Group && !filter.is_active();
 
     div()
         .flex_1()
@@ -315,6 +318,7 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                         .child("Connections"),
                 )
                 .child(div().flex_1())
+                .child(display_popover(shell, p, cx))
                 .child(
                     icon_button(
                         "conn-view-options",
@@ -322,38 +326,35 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                         "Connection options",
                     )
                     .size(ButtonSize::IconSm)
-                    .selected(view_prefs.favorites_only)
-                    .dropdown_menu(move |menu, window, cx| {
+                    .dropdown_menu(move |menu, _, _| {
                         let (group_this, import_this) = (view_this.clone(), view_this.clone());
-                        connection_view_menu(menu, &view_this, view_prefs, window, cx)
-                            .separator()
-                            .item(
-                                MenuItem::new("New group")
-                                    .icon(IconName::Folder)
-                                    .disabled(!can_new_group)
-                                    .on_click(move |_, window, cx| {
-                                        group_this
-                                            .update(cx, |this, cx| {
-                                                this.start_group_edit(None, window, cx)
-                                            })
-                                            .ok();
-                                    }),
-                            )
-                            .item(
-                                MenuItem::new("Import / Detect…")
-                                    .icon(IconName::Import)
-                                    .on_click(move |_, window, cx| {
-                                        import_this
-                                            .update(cx, |this, cx| {
-                                                this.open_import_connections_dialog(
-                                                    ImportTab::Client,
-                                                    window,
-                                                    cx,
-                                                )
-                                            })
-                                            .ok();
-                                    }),
-                            )
+                        menu.item(
+                            MenuItem::new("New group")
+                                .icon(IconName::Folder)
+                                .disabled(!can_new_group)
+                                .on_click(move |_, window, cx| {
+                                    group_this
+                                        .update(cx, |this, cx| {
+                                            this.start_group_edit(None, window, cx)
+                                        })
+                                        .ok();
+                                }),
+                        )
+                        .item(
+                            MenuItem::new("Import / Detect…")
+                                .icon(IconName::Import)
+                                .on_click(move |_, window, cx| {
+                                    import_this
+                                        .update(cx, |this, cx| {
+                                            this.open_import_connections_dialog(
+                                                ImportTab::Client,
+                                                window,
+                                                cx,
+                                            )
+                                        })
+                                        .ok();
+                                }),
+                        )
                     }),
                 )
                 .child(
@@ -588,6 +589,172 @@ fn agent_row(
                 .justify_center()
                 .child(status_glyph(row.state, p)),
         )
+}
+
+/// Header Display popover: every connection-list view option, applied as soon as it changes.
+fn display_popover(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> impl IntoElement {
+    let open = shell.display_menu_open;
+    let view = shell.ui_prefs.connection_view;
+    let weak = cx.entity().downgrade();
+    let weak_fav = weak.clone();
+
+    let label = |text: &'static str| {
+        div()
+            .type_role(TypeRole::Secondary)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(p.muted))
+            .child(text)
+    };
+    let seg =
+        |id: &'static str, text: &'static str, on: bool, change: fn(&mut ConnectionViewPrefs)| {
+            MantaButton::new(id)
+                .label(text)
+                .ghost()
+                .size(ButtonSize::Compact)
+                .flex_1()
+                .selected(on)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.set_connection_view(change, cx)
+                }))
+        };
+    let group_by = segmented_switch(
+        p,
+        [
+            seg(
+                "display-by-none",
+                "None",
+                view.group_by == GroupBy::None,
+                |v| v.group_by = GroupBy::None,
+            ),
+            seg(
+                "display-by-group",
+                "Group",
+                view.group_by == GroupBy::Group,
+                |v| v.group_by = GroupBy::Group,
+            ),
+            seg(
+                "display-by-tag",
+                "Tag",
+                view.group_by == GroupBy::Tag,
+                |v| v.group_by = GroupBy::Tag,
+            ),
+            seg(
+                "display-by-engine",
+                "Engine",
+                view.group_by == GroupBy::Engine,
+                |v| v.group_by = GroupBy::Engine,
+            ),
+        ],
+    );
+    let sort = segmented_switch(
+        p,
+        [
+            seg(
+                "display-sort-manual",
+                "Manual",
+                view.sort_by == SortBy::Manual,
+                |v| v.sort_by = SortBy::Manual,
+            ),
+            seg(
+                "display-sort-name",
+                "Name A–Z",
+                view.sort_by == SortBy::Name,
+                |v| v.sort_by = SortBy::Name,
+            ),
+        ],
+    );
+    let group_order = segmented_switch(
+        p,
+        [
+            seg(
+                "display-order-manual",
+                "Manual",
+                view.group_order == GroupOrder::Manual,
+                |v| v.group_order = GroupOrder::Manual,
+            ),
+            seg(
+                "display-order-name",
+                "Name A–Z",
+                view.group_order == GroupOrder::Name,
+                |v| v.group_order = GroupOrder::Name,
+            ),
+        ],
+    );
+    let pill =
+        |id: &'static str,
+         text: &'static str,
+         icon: IconName,
+         on: bool,
+         change: fn(&mut ConnectionViewPrefs)| {
+            outline_button(id, text, Some(icon))
+                .size(ButtonSize::Compact)
+                .selected(on)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.set_connection_view(change, cx)
+                }))
+        };
+    let show_on_row = div()
+        .flex()
+        .gap_1p5()
+        .child(pill(
+            "display-show-group",
+            "Group",
+            IconName::Folder,
+            view.show_group,
+            |v| v.show_group = !v.show_group,
+        ))
+        .child(pill(
+            "display-show-tags",
+            "Tags",
+            IconName::Tag,
+            view.show_tags,
+            |v| v.show_tags = !v.show_tags,
+        ));
+    let favorites = MantaSwitch::new("display-favorites-only")
+        .checked(view.favorites_only)
+        .label("Favorites only")
+        .on_click(move |checked, _, cx| {
+            let checked = *checked;
+            weak_fav
+                .update(cx, |this, cx| {
+                    this.set_connection_view(|v| v.favorites_only = checked, cx)
+                })
+                .ok();
+        });
+
+    Popover::new("conn-display-popover")
+        .anchor(Anchor::TopRight)
+        .open(open)
+        .on_open_change(move |open, _, cx| {
+            weak.update(cx, |this, cx| this.set_display_menu_open(*open, cx))
+                .ok();
+        })
+        .trigger(
+            icon_button("conn-display", IconName::SlidersHorizontal, "Display")
+                .size(ButtonSize::IconSm)
+                .selected(open || view != ConnectionViewPrefs::default()),
+        )
+        .map(|pop| popover_frame(pop, cx))
+        .when(open, |pop| {
+            pop.child(
+                div()
+                    .w(ui_rem(DISPLAY_POPOVER_WIDTH))
+                    .p_1p5()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(label("Group by"))
+                    .child(group_by.w_full())
+                    .child(label("Sort"))
+                    .child(sort.w_full())
+                    .when(view.group_by == GroupBy::Group, |d| {
+                        d.child(label("Group order")).child(group_order.w_full())
+                    })
+                    .child(label("Show on row"))
+                    .child(show_on_row)
+                    .child(div().pt_1().child(favorites)),
+            )
+        })
 }
 
 fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {

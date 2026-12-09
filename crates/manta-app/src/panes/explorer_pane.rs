@@ -14,11 +14,9 @@ use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_org::{
-    DropPos, FAVORITES_SECTION_KEY, GroupBy, GroupOrder, RowChips, SectionKind, SortBy,
-    row_chips, set_connection_group,
+    DropPos, FAVORITES_SECTION_KEY, RowChips, SectionKind, row_chips, set_connection_group,
 };
 use manta_app::connection_url::copy_text;
-use manta_app::ui::prefs::ConnectionViewPrefs;
 use manta_app::explorer::{ConnStatus, LoadError, conn_status};
 use manta_app::ui::chrome::{TypeStyleExt, ui_rem};
 use manta_app::ui::components::{
@@ -1160,69 +1158,3 @@ pub(super) fn database_error(
     }
 }
 
-/// Sidebar View options menu: group by, sort, group order, tags and favorites filter.
-pub(super) fn connection_view_menu(
-    menu: Menu,
-    this: &WeakEntity<Shell>,
-    cur: ConnectionViewPrefs,
-    window: &mut Window,
-    cx: &mut Context<Menu>,
-) -> Menu {
-    // One checked item that applies `change` to the shared prefs.
-    fn item(
-        label: &'static str,
-        checked: bool,
-        disabled: bool,
-        this: &WeakEntity<Shell>,
-        change: impl Fn(&mut ConnectionViewPrefs) + 'static,
-    ) -> MenuItem {
-        let this = this.clone();
-        MenuItem::new(label)
-            .checked(checked)
-            .disabled(disabled)
-            .on_click(move |_, _, cx| {
-                this.update(cx, |shell, cx| shell.set_connection_view(&change, cx))
-                    .ok();
-            })
-    }
-    let by_group = cur.group_by == GroupBy::Group;
-    let mut menu = menu.label("Group by");
-    for (label, g) in [
-        ("None", GroupBy::None),
-        ("Group", GroupBy::Group),
-        ("Engine", GroupBy::Engine),
-        ("Tag", GroupBy::Tag),
-    ] {
-        menu = menu.item(item(label, cur.group_by == g, false, this, move |v| v.group_by = g));
-    }
-    let sort_this = this.clone();
-    let order_this = this.clone();
-    menu.submenu("Sort by", window, cx, move |sub, _, _| {
-        sub.item(item("Manual", cur.sort_by == SortBy::Manual, false, &sort_this, |v| {
-            v.sort_by = SortBy::Manual
-        }))
-        .item(item("Name A–Z", cur.sort_by == SortBy::Name, false, &sort_this, |v| {
-            v.sort_by = SortBy::Name
-        }))
-    })
-    .submenu("Group order", window, cx, move |sub, _, _| {
-        sub.item(item(
-            "Manual",
-            cur.group_order == GroupOrder::Manual,
-            !by_group,
-            &order_this,
-            |v| v.group_order = GroupOrder::Manual,
-        ))
-        .item(item(
-            "Name A–Z",
-            cur.group_order == GroupOrder::Name,
-            !by_group,
-            &order_this,
-            |v| v.group_order = GroupOrder::Name,
-        ))
-    })
-    .separator()
-    .item(item("Favorites only", cur.favorites_only, false, this, |v| {
-        v.favorites_only = !v.favorites_only
-    }))
-}

@@ -264,6 +264,8 @@ pub struct Shell {
     tree_sections: HashMap<String, (manta_app::connection_org::SectionKind, usize)>,
     /// Whether the bottom-left Explorer Help popover is open.
     pub(crate) help_menu_open: bool,
+    /// Whether the Connections header Display popover is open.
+    pub(crate) display_menu_open: bool,
     /// Brief "Copied" feedback shown on the Explorer footer version label after copying info.
     pub(crate) version_copied: bool,
     /// Monotonic token so overlapping copy feedback timers only clear their own feedback.
@@ -576,6 +578,7 @@ impl Shell {
             tree_cursor: None,
             tree_sections: HashMap::new(),
             help_menu_open: false,
+            display_menu_open: false,
             version_copied: false,
             version_copied_seq: 0,
             connection_groups: Vec::new(),
@@ -1528,6 +1531,11 @@ impl Shell {
         cx.notify();
     }
 
+    pub(crate) fn set_display_menu_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.display_menu_open = open;
+        cx.notify();
+    }
+
     pub(crate) fn copy_version_info(&mut self, cx: &mut Context<Self>) {
         let info = format!(
             "Manta v{} ({} {})",
@@ -1558,6 +1566,7 @@ impl Shell {
 
     fn dismiss_explorer_popovers(&mut self) {
         self.help_menu_open = false;
+        self.display_menu_open = false;
     }
 
     /// True when the Built-in MCP Server is enabled and the local bridge is running.
@@ -3755,6 +3764,7 @@ impl Shell {
     pub(crate) fn toggle_explorer(&mut self, cx: &mut Context<Self>) {
         self.ui_prefs.toggle_explorer();
         self.help_menu_open = false;
+        self.display_menu_open = false;
         let collapsed = self.ui_prefs.explorer_collapsed;
         save_ui_prefs(cx, |prefs| prefs.explorer_collapsed = collapsed);
         cx.notify();
