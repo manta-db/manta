@@ -5735,6 +5735,16 @@ impl Shell {
         self.pending_tree_section = Some((section.to_string(), conn_id.clone()));
         self.select_connection(conn_id.clone(), cx);
         self.set_tree_row_open(&format!("{section}|{conn_id}"), true);
+        // Already on one of its databases: no worktree switch will consume the pending section.
+        if let Some(db) = self
+            .state
+            .active_worktree_key()
+            .filter(|k| k.connection_id == conn_id)
+            .map(|k| k.database.clone())
+        {
+            self.set_tree_row_open(&format!("{section}|{conn_id}|{db}"), true);
+            self.pending_tree_section = None;
+        }
         cx.notify();
     }
 
