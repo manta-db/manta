@@ -13,8 +13,7 @@
 use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use manta_app::ui::menu::{ContextMenuExt as _, Menu, MenuItem};
-use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::Icon;
 use manta_app::agent_status::AgentState;
 use gpui_kit::component::input::Input;
 use manta_app::ui::components::{InputSize, MantaInputExt as _};
@@ -625,12 +624,17 @@ pub(super) fn status_glyph(state: AgentState, p: &Palette) -> Div {
             .border_color(rgb(p.muted))
     };
     match state {
-        // shortcut: gpui-component's spinner turns every 800ms (herdr: 900ms), no speed setter.
+        // A scene-level rotation: unlike `Spinner` (`with_animation`), it re-renders no view
+        // per frame. Static under reduced motion.
         AgentState::Working => div().flex_none().child(
-            Spinner::new()
-                .with_size(px(12.))
-                .ease(|t| t)
-                .color(rgb(p.accent).into()),
+            svg()
+                .path(IconName::Loader.path())
+                .size(px(12.))
+                .text_color(rgb(p.accent))
+                .with_timed_transformation(TimedTransformation::rotation(
+                    std::time::Duration::from_millis(900),
+                    Transformation::default(),
+                )),
         ),
         AgentState::NeedsYou => div()
             .flex_none()

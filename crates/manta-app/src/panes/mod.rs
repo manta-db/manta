@@ -426,6 +426,8 @@ pub struct Shell {
     status_timer: bool,
     /// Set while the status tick notifies, so panes that show no agent status skip it.
     pub(crate) status_tick: bool,
+    /// Seconds of the once-a-second tick, modulo 30, for the sidebar's agent age refresh.
+    age_ticks: u8,
     /// Bridge event forwarding and the once-a-second card refresh.
     _tasks: Vec<Task<()>>,
     /// Search-field watches of the "+" menu and the palette, and the focus fallback.
@@ -467,8 +469,12 @@ impl Shell {
         let watches = vec![
             // Saved queries are listed in the worktree column.
             cx.observe(&library, |_, _, cx| cx.notify()),
-            // Window activation changes which agents are looked at (synced on render).
-            cx.observe_window_activation(window, |_, _, cx| cx.notify()),
+            // Window activation changes which agents are looked at. Synced here too: a
+            // minimized window may not render.
+            cx.observe_window_activation(window, |shell, window, cx| {
+                shell.sync_agent_status(window, cx);
+                cx.notify();
+            }),
             // Agent terminals follow the theme, including OS-driven changes under System.
             cx.observe_global::<ActiveTheme>(|shell, cx| {
                 for agent in shell.agents.values() {
@@ -637,6 +643,7 @@ impl Shell {
             window_active: window.is_window_active(),
             status_timer: false,
             status_tick: false,
+            age_ticks: 0,
             _tasks: Vec::new(),
             _watches: watches,
         };
@@ -707,6 +714,8 @@ impl Shell {
                 if this.update(cx, |shell, cx| shell.tick(cx)).is_err() {
                     break;
                 }
+                // Observers ran when the update above returned.
+                this.update(cx, |shell, _| shell.status_tick = false).ok();
             }
         }));
     }
@@ -765,17 +774,24 @@ impl Shell {
         });
     }
 
-    /// Once a second while cards are on screen: lets finished cards go and redraws the
-    /// countdowns.
+    /// Once a second: while cards are on screen, lets finished cards go and redraws the
+    /// countdowns; every 30s, refreshes the sidebar's agent ages.
     fn tick(&mut self, cx: &mut Context<Self>) {
         let pruned = self.state.prune_finished(now_ms());
         if pruned {
             self.drop_stale_cards();
         }
-        if pruned || !self.cards.is_empty() {
+        let cards = pruned || !self.cards.is_empty();
+        if cards {
             for (card, _) in self.cards.values() {
                 card.update(cx, |_, cx| cx.notify());
             }
+            cx.notify();
+        }
+        // Every 30s the sidebar's agent ages move on; only the panes that show status re-render.
+        self.age_ticks = (self.age_ticks + 1) % 30;
+        if !cards && self.age_ticks == 0 && !self.agents.is_empty() {
+            self.status_tick = true;
             cx.notify();
         }
     }
