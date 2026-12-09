@@ -770,8 +770,9 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
                 .child(div().flex_none().mr(ui_rem(-3.)).child(chevron))
                 .child(engine_badge(conn.engine, px(15. * ui_scale_factor(cx)), cx))
                 .child(
+                    // Shrink weight far above the chips': the name truncates to 48px first.
                     div()
-                        .flex_shrink(1.)
+                        .flex_shrink(1000.)
                         .min_w(ui_rem(48.))
                         .truncate()
                         .text_color(rgb(if selected { p.text } else { p.muted }))
@@ -781,13 +782,14 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
                     let more_id = SharedString::from(format!("{prefix}-more-{}", conn.id));
                     d.child(row_chip_list(p, chips, more_id))
                 })
-                .child(div().flex_1())
+                // The first trailing item takes `ml_auto`, pushing the rest right with no extra gap.
                 .when(pending_approvals > 0, |d| {
-                    d.child(approval_badge(p, pending_approvals))
+                    d.child(approval_badge(p, pending_approvals).ml_auto())
                 })
                 .child(
                     div()
                         .flex_none()
+                        .when(pending_approvals == 0, |d| d.ml_auto())
                         .my(px(-2.))
                         .when(!is_fav, |d| {
                             d.invisible().group_hover(group.clone(), |s| s.visible())
