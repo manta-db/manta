@@ -1166,4 +1166,239 @@ mod tests {
         assert_eq!(routine_ids.len(), 2);
         assert_ne!(routine_ids[0], routine_ids[1]);
     }
+
+    fn extras_for(m: &mut Maps, c: &str, db: &str, x: DbExtras) {
+        m.3.insert(WorktreeKey::new(c, db), x);
+    }
+
+    #[test]
+    fn block_rows_match_saved_linked_and_folders_and_carry_no_children() {
+        let c = conn("c1", EngineKind::MySql);
+        let cases = [
+            (
+                "report",
+                DbExtras {
+                    saved: vec![("q".into(), "Report".into()), ("z".into(), "Other".into())],
+                    ..Default::default()
+                },
+                "saved",
+            ),
+            (
+                "migr",
+                DbExtras {
+                    linked_files: vec!["db/migrations/a.sql".into()],
+                    ..Default::default()
+                },
+                "linked",
+            ),
+            (
+                "fold",
+                DbExtras {
+                    folders: vec![("Folder".into(), vec!["x".into()])],
+                    ..Default::default()
+                },
+                "folders",
+            ),
+            (
+                "zzobj",
+                DbExtras {
+                    folders: vec![("Other".into(), vec!["zzobj".into()])],
+                    ..Default::default()
+                },
+                "folders",
+            ),
+        ];
+        for (q, x, tail) in cases {
+            let mut m = maps();
+            ready(&mut m, "c1", "shop", vec![kind("table", &["users"])]);
+            extras_for(&mut m, "c1", "shop", x);
+            let rows = build_rows(&input(vec![ungrouped(&c)], &m), &HashSet::new(), q).rows;
+            // Only the block row sits under the database: no schema/kind/object/note rows.
+            assert_eq!(
+                ids(&rows),
+                [
+                    uid("c1"),
+                    uid("c1|shop"),
+                    uid(&format!("c1|shop|{tail}")),
+                    "footnote".to_string()
+                ],
+                "{q}"
+            );
+            let block = &rows[2];
+            assert_eq!(
+                (block.open, block.focusable, block.depth),
+                (None, false, 2),
+                "{q}"
+            );
+        }
+        // Non-matching extras produce no block rows.
+        let mut m = maps();
+        ready(&mut m, "c1", "shop", vec![kind("table", &["users"])]);
+        extras_for(
+            &mut m,
+            "c1",
+            "shop",
+            DbExtras {
+                saved: vec![("q".into(), "Report".into())],
+                ..Default::default()
+            },
+        );
+        assert!(
+            build_rows(&input(vec![ungrouped(&c)], &m), &HashSet::new(), "users")
+                .rows
+                .iter()
+                .all(|r| {
+                    !matches!(
+                        r.kind,
+                        RowKind::SavedQueries { .. }
+                            | RowKind::LinkedSql { .. }
+                            | RowKind::TableFolders { .. }
+                    )
+                })
+        );
+    }
+
+    #[test]
+    fn routine_filtering_counts_and_ids() {
+        let c = conn("c1", EngineKind::MySql);
+        let key = WorktreeKey::new("c1", "shop");
+        let mut m = maps();
+        ready(&mut m, "c1", "shop", vec![kind("table", &["users"])]);
+        let f = |name: &str| RoutineInfo {
+            kind: RoutineKind::Function,
+            schema: None,
+            name: name.into(),
+            signature: None,
+            table: None,
+        };
+        m.2.insert(
+            key,
+            Loadable::Ready(vec![f("calc_tax"), f("other"), f("more")]),
+        );
+        let rows = build_rows(&input(vec![ungrouped(&c)], &m), &HashSet::new(), "tax").rows;
+        let h = rows
+            .iter()
+            .find(|r| matches!(r.kind, RowKind::RoutineKind { .. }))
+            .unwrap();
+        assert!(matches!(
+            h.kind,
+            RowKind::RoutineKind {
+                shown: 1,
+                total: 3,
+                ..
+            }
+        ));
+        assert_eq!(h.open, Some(true));
+        let rs: Vec<_> = rows
+            .iter()
+            .filter(|r| matches!(r.kind, RowKind::Routine { .. }))
+            .collect();
+        assert_eq!(rs.len(), 1);
+        assert_eq!(rs[0].id, uid("c1|shop|f:function:calc_tax"));
+        assert!(!rows.iter().any(|r| matches!(r.kind, RowKind::Kind { .. })));
+    }
+
+    #[test]
+    fn schema_row_forced_open_while_filtering() {
+        let c = conn("c1", EngineKind::Postgres);
+        let key = WorktreeKey::new("c1", "app");
+        let mut m = maps();
+        m.0.insert("c1".into(), Loadable::Ready(vec!["app".into()]));
+        m.1.insert(
+            key,
+            Loadable::Ready(vec![
+                SchemaGroup {
+                    schema: Some("public".into()),
+                    kinds: vec![kind("table", &["a"])],
+                },
+                SchemaGroup {
+                    schema: Some("reporting".into()),
+                    kinds: vec![kind("view", &["v"])],
+                },
+            ]),
+        );
+        // Toggling the (default-closed) schema row must not matter while filtering.
+        let rows = build_rows(
+            &input(vec![ungrouped(&c)], &m),
+            &set(&[uid("c1|app|s:reporting")]),
+            "v",
+        )
+        .rows;
+        let schemas: Vec<_> = rows
+            .iter()
+            .filter(|r| matches!(r.kind, RowKind::Schema { .. }))
+            .collect();
+        assert_eq!(schemas.len(), 1);
+        assert_eq!(schemas[0].id, uid("c1|app|s:reporting"));
+        assert_eq!(schemas[0].open, Some(true));
+        assert_eq!(object_names(&rows), ["v"]);
+    }
+
+    #[test]
+    fn filtering_drops_empty_sections_and_forces_headers_open() {
+        let c1 = conn("c1", EngineKind::MySql);
+        let c2 = conn("c2", EngineKind::MySql);
+        let mut m = maps();
+        ready(&mut m, "c1", "shop", vec![kind("table", &["needle"])]);
+        ready(&mut m, "c2", "crm", vec![kind("table", &["hay"])]);
+        fn sec<'a>(key: &str, c: &'a ConnectionConfig, collapsed: bool) -> SectionInput<'a> {
+            SectionInput {
+                key: key.into(),
+                title: key.into(),
+                show_header: true,
+                collapsed,
+                conns: vec![c],
+            }
+        }
+        let rows = build_rows(
+            &input(vec![sec("a", &c1, true), sec("b", &c2, false)], &m),
+            &HashSet::new(),
+            "needle",
+        )
+        .rows;
+        let secs: Vec<_> = rows
+            .iter()
+            .filter(|r| matches!(r.kind, RowKind::Section { .. }))
+            .collect();
+        assert_eq!(secs.len(), 1);
+        assert_eq!(
+            (secs[0].id.as_str(), secs[0].open, secs[0].depth),
+            ("sec:a", Some(true), 0)
+        );
+        assert_eq!(object_names(&rows), ["needle"]);
+        assert_eq!(
+            rows.iter()
+                .find(|r| matches!(r.kind, RowKind::Connection { .. }))
+                .unwrap()
+                .depth,
+            1
+        );
+    }
+
+    #[test]
+    fn same_connection_in_two_sections_is_kept_in_both_with_distinct_ids() {
+        let c = conn("c1", EngineKind::MySql);
+        let mut m = maps();
+        ready(&mut m, "c1", "shop", vec![kind("table", &["orders"])]);
+        let sec = |key: &str| SectionInput {
+            key: key.into(),
+            title: key.into(),
+            show_header: true,
+            collapsed: false,
+            conns: vec![&c],
+        };
+        let rows = build_rows(
+            &input(vec![sec("a"), sec("b")], &m),
+            &HashSet::new(),
+            "orders",
+        )
+        .rows;
+        assert_eq!(object_names(&rows), ["orders", "orders"]);
+        let o: Vec<_> = rows
+            .iter()
+            .filter(|r| matches!(r.kind, RowKind::Object { .. }))
+            .map(|r| &r.id)
+            .collect();
+        assert_ne!(o[0], o[1]);
+    }
 }
