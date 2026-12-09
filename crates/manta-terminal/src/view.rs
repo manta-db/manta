@@ -31,7 +31,8 @@ const FONT_FALLBACKS: &[&str] = &[
     "Consolas",
 ];
 const DEFAULT_FONT_SIZE: f32 = 13.0;
-const PADDING: f32 = 4.;
+const PADDING_X: f32 = 10.;
+const PADDING_Y: f32 = 6.;
 
 /// Computes the terminal line height in pixels from `font_size` per the typography spec.
 pub fn line_height_for(font_size: f32) -> f32 {
@@ -516,7 +517,8 @@ impl Render for TerminalView {
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
             .size_full()
-            .p(px(PADDING))
+            .px(px(PADDING_X))
+            .py(px(PADDING_Y))
             .bg(color(self.palette.bg))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if this.key_down(event, cx) {
