@@ -1729,7 +1729,7 @@ mod tests {
                     WorktreeKey::new("c1", db.as_str()),
                     DbExtras {
                         saved: src.iter().map(|(a, b)| (a.clone(), b.clone())).collect(),
-                        linked_files: files.iter().map(|f| f.clone()).collect(),
+                        linked_files: files.to_vec(),
                         folders: folders.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                     },
                 );

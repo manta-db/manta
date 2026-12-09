@@ -2,7 +2,6 @@
 //! virtual list over `db_tree` rows. Rows reuse the Connections list and `database_panel` builders.
 
 use std::collections::HashMap;
-use std::ops::Range;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
