@@ -290,6 +290,10 @@ pub struct Shell {
     pub(crate) approvals_scroll: ScrollHandle,
     /// The tab row's scrolling tab list, kept scrolled to the active tab.
     pub(crate) tab_scroll: ScrollHandle,
+    /// The active layout and shown count the tab list was last scrolled for.
+    pub(crate) tab_scrolled_for: Cell<Option<(LayoutId, usize)>>,
+    /// The tab list's width at its last paint; a change scrolls the active tab into view.
+    pub(crate) tab_list_width: Rc<Cell<Pixels>>,
     /// Accumulates wheel deltas over the tab row into tab steps.
     tab_wheel: manta_app::tab_wheel::TabWheel,
     /// The tab being renamed inline in the tab row.
@@ -559,6 +563,8 @@ impl Shell {
             highlighted_approval: None,
             approvals_scroll: ScrollHandle::new(),
             tab_scroll: ScrollHandle::new(),
+            tab_scrolled_for: Cell::new(None),
+            tab_list_width: Rc::new(Cell::new(px(0.))),
             tab_wheel: Default::default(),
             rename_layout: None,
             data_file_view: None,
@@ -5012,11 +5018,13 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A horizontal swipe or shift-wheel scrolls the list natively; only vertical steps tabs.
         let by = match e.delta {
-            ScrollDelta::Lines(d) => self.tab_wheel.lines(d.y),
-            ScrollDelta::Pixels(d) => self
+            ScrollDelta::Lines(d) if d.y.abs() > d.x.abs() => self.tab_wheel.lines(d.y),
+            ScrollDelta::Pixels(d) if d.y.abs() > d.x.abs() => self
                 .tab_wheel
                 .pixels(f32::from(d.y), manta_app::state::now_ms()),
+            _ => 0,
         };
         let Some(key) = self.state.active_worktree_key().cloned() else {
             return;

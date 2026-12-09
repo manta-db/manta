@@ -727,7 +727,11 @@ pub fn tab_row(
     let items = shown.map_or_else(Vec::new, |(key, worktree)| {
         let layouts = worktree.layouts();
         let shown_ids = layouts.shown_tabs();
-        if let Some(ix) = shown_ids.iter().position(|id| Some(*id) == layouts.active()) {
+        // Only on a change: a re-render must not undo the user's own scrolling.
+        let seen = layouts.active().map(|active| (active, shown_ids.len()));
+        if let Some(ix) = shown_ids.iter().position(|id| Some(*id) == layouts.active())
+            && shell.tab_scrolled_for.replace(seen) != seen
+        {
             shell.tab_scroll.scroll_to_item(ix);
         }
         shown_ids
@@ -736,6 +740,33 @@ pub fn tab_row(
             .map(|layout| layout_tab_item(shell, key, worktree, layout, cx))
             .collect()
     });
+    // Zero-cost resize probe, the list's last child so slot indices stay put: on a width change
+    // it re-arms the scroll and repaints so the active tab stays visible.
+    let active_ix = shown.and_then(|(_, worktree)| {
+        let layouts = worktree.layouts();
+        layouts
+            .shown_tabs()
+            .iter()
+            .position(|id| Some(*id) == layouts.active())
+    });
+    let (width, handle, view) = (
+        shell.tab_list_width.clone(),
+        shell.tab_scroll.clone(),
+        cx.entity_id(),
+    );
+    let on_resize = canvas(
+        move |bounds, _, cx| {
+            if width.replace(bounds.size.width) != bounds.size.width {
+                if let Some(ix) = active_ix {
+                    handle.scroll_to_item(ix);
+                }
+                cx.notify(view);
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full();
     let tab_list = div()
         .id("tab-row-scroll")
         .flex()
@@ -744,8 +775,11 @@ pub fn tab_row(
         .h_full()
         .min_w_0()
         .overflow_x_scroll()
+        // A vertical wheel steps tabs (`Shell::wheel_tabs`); only horizontal deltas scroll the list.
+        .restrict_scroll_to_axis()
         .track_scroll(&shell.tab_scroll)
-        .children(items);
+        .children(items)
+        .child(on_resize);
     let plus = shown.map(|_| plus_slot(shell, cx));
     let mut spacer = window_frame::drag_region("tab-row-drag", window, cx)
         .flex_1()
