@@ -558,7 +558,7 @@ pub(super) fn agent_status_glyph(shell: &Shell, key: &WorktreeKey, tab: &TabStat
 }
 
 /// Table, Schema, and New Table tabs with uncommitted schema edits get an `accent` dirty dot.
-fn schema_dirty(shell: &Shell, key: &WorktreeKey, tab: &TabState, cx: &App) -> bool {
+pub(crate) fn schema_dirty(shell: &Shell, key: &WorktreeKey, tab: &TabState, cx: &App) -> bool {
     let slot = (key.clone(), tab.id);
     match &tab.kind {
         TabKind::Table { .. } | TabKind::Schema { .. } => shell

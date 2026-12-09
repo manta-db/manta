@@ -6,6 +6,7 @@
 //! state), or when its bounds change or the window refreshes.
 
 use gpui_kit::*;
+use manta_app::ui::shortcuts::ClosePane;
 
 use crate::panes::Shell;
 
@@ -44,5 +45,7 @@ impl Render for ShellSlot {
         shell
             .update(cx, |shell, cx| render(shell, window, cx))
             .rounded_bl(self.rounded_bl)
+            // Ctrl+W typed in a sidebar or Database-panel field never closes the pane.
+            .on_action(|_: &ClosePane, _, _| {})
     }
 }

@@ -613,6 +613,11 @@ impl TableView {
         }
     }
 
+    /// Returns `true` while cell edits, inserts or deletes are staged but not committed.
+    pub fn has_staged_rows(&self) -> bool {
+        !self.staged.is_empty()
+    }
+
     /// Returns `true` when the embedded [`StructureEditor`] has uncommitted schema changes.
     pub fn has_dirty_schema(&self, cx: &App) -> bool {
         self.structure

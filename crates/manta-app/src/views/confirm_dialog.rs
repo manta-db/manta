@@ -161,10 +161,72 @@ pub fn render_group_delete(
     .focus_trap("delete-group-dialog-trap", &state.focus)
 }
 
-/// The open "close tab while exporting" dialog; owned by the shell.
+/// Why closing a pane asks first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseReason {
+    Export,
+    Agent,
+    Terminal,
+    Unsaved,
+}
+
+impl CloseReason {
+    /// `(title, body, keep button, close button)`.
+    fn copy(self) -> (&'static str, &'static str, &'static str, &'static str) {
+        match self {
+            Self::Export => (
+                "Cancel running export?",
+                "An export is running. Cancel it and close?",
+                "Keep exporting",
+                "Cancel export and close",
+            ),
+            Self::Agent => (
+                "Stop running agent?",
+                "The agent is still running. Closing stops it and cancels its pending approvals.",
+                "Keep open",
+                "Stop agent and close",
+            ),
+            Self::Terminal => (
+                "Stop running terminal?",
+                "The terminal session is still running. Closing stops it.",
+                "Keep open",
+                "Stop and close",
+            ),
+            Self::Unsaved => (
+                "Discard unsaved changes?",
+                "This pane has unsaved changes. Closing discards them.",
+                "Keep open",
+                "Discard and close",
+            ),
+        }
+    }
+}
+
+/// Why a Ctrl+W close asks first, if it does: a running export wins, then a live agent or
+/// terminal, then unsaved work (staged rows, schema edits, query text).
+pub fn close_reason(
+    exporting: bool,
+    running_agent: bool,
+    running_terminal: bool,
+    dirty: bool,
+) -> Option<CloseReason> {
+    if exporting {
+        Some(CloseReason::Export)
+    } else if running_agent {
+        Some(CloseReason::Agent)
+    } else if running_terminal {
+        Some(CloseReason::Terminal)
+    } else {
+        dirty.then_some(CloseReason::Unsaved)
+    }
+}
+
+/// The open "close this pane?" dialog (running export, live agent or terminal, unsaved work);
+/// owned by the shell.
 pub struct CloseExportConfirm {
     pub key: WorktreeKey,
     pub tab: TabId,
+    pub reason: CloseReason,
     /// The dialog panel; it traps Tab.
     pub focus: FocusHandle,
     /// Focus of the Keep exporting button, focused when the dialog opens.
@@ -181,24 +243,25 @@ pub fn render_close_export(
 ) -> impl IntoElement {
     let (size, policy, allow_esc) = modal_spec(ModalKind::Confirm, false, false);
     let shell = cx.entity().downgrade();
+    let (title, message, keep, close) = state.reason.copy();
     let body = div()
         .px_4()
         .py_3()
         .type_role(TypeRole::Body)
-        .child("An export is running. Cancel it and close?");
+        .child(message);
     let footer_right = div()
         .flex()
         .items_center()
         .gap_2()
         .child(
-            ghost_button("close-export-keep", "Keep exporting", None)
+            ghost_button("close-export-keep", keep, None)
                 .track_focus(&state.keep_focus)
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.keep_exporting(window, cx)
                 })),
         )
         .child(
-            danger_button("close-export-confirm", "Cancel export and close", None).on_click(
+            danger_button("close-export-confirm", close, None).on_click(
                 cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.confirm_close_export(window, cx)
                 }),
@@ -218,7 +281,7 @@ pub fn render_close_export(
                     .ok();
             }
         },
-        "Cancel running export?",
+        title,
         None,
         body,
         None,
@@ -438,4 +501,18 @@ pub fn render_table_op(
     )
     .track_focus(&state.focus)
     .focus_trap("table-op-dialog-trap", &state.focus)
+}
+
+#[cfg(test)]
+mod close_reason_tests {
+    use super::{CloseReason, close_reason};
+
+    #[test]
+    fn ctrl_w_asks_for_running_work_and_unsaved_changes_only() {
+        assert_eq!(close_reason(false, false, false, false), None);
+        assert_eq!(close_reason(false, false, false, true), Some(CloseReason::Unsaved));
+        assert_eq!(close_reason(false, false, true, false), Some(CloseReason::Terminal));
+        assert_eq!(close_reason(false, true, false, true), Some(CloseReason::Agent));
+        assert_eq!(close_reason(true, true, true, true), Some(CloseReason::Export));
+    }
 }

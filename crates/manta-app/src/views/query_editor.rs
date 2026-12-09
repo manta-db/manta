@@ -517,6 +517,23 @@ impl QueryView {
         }
     }
 
+    /// Whether closing the tab loses text: it differs from the `.sql` file or saved query it
+    /// saves to, or the tab saves nowhere. Reads the file, so call it only on a close.
+    pub fn has_unsaved_text(&self, cx: &App) -> bool {
+        let text = self.editor.read(cx).value().to_string();
+        let baseline = match (&self.file, &self.saved) {
+            (Some(path), _) => std::fs::read_to_string(path).ok(),
+            (None, Some(id)) => self
+                .library
+                .read(cx)
+                .data()
+                .saved_query(&self.key, id)
+                .map(|q| q.sql.clone()),
+            (None, None) => None,
+        };
+        query_text_unsaved(&text, baseline.as_deref())
+    }
+
     /// After saved query `id` was deleted: this tab keeps its text but no longer saves to it.
     pub fn unlink(&mut self, id: &str) {
         if self.saved.as_deref() == Some(id) {
@@ -3076,11 +3093,24 @@ fn bottom_sub_strip_status(
     }
 }
 
+/// Non-blank `text` that differs from what the tab saves to (`None`: saves nowhere).
+fn query_text_unsaved(text: &str, saved: Option<&str>) -> bool {
+    !text.trim().is_empty() && saved != Some(text)
+}
+
 #[cfg(test)]
 mod tests {
     use manta_app::query::QueryBottomTab;
 
-    use super::{bottom_sub_strip_status, shows_results_footer};
+    use super::{bottom_sub_strip_status, query_text_unsaved, shows_results_footer};
+
+    #[test]
+    fn query_text_is_unsaved_only_when_it_differs_from_its_save_target() {
+        assert!(!query_text_unsaved("  \n", None));
+        assert!(query_text_unsaved("SELECT 1", None));
+        assert!(!query_text_unsaved("SELECT 1", Some("SELECT 1")));
+        assert!(query_text_unsaved("SELECT 2", Some("SELECT 1")));
+    }
 
     #[test]
     fn narrow_header_keeps_only_pinned_columns_and_more() {

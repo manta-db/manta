@@ -123,7 +123,8 @@ use crate::views::profiles_dialog::{ProfilesDialog, ProfilesDialogEvent};
 use crate::views::transfer_dialog::{TransferDialog, TransferEvent};
 use crate::views::server_dashboard::{ServerDashboardEvent, ServerDashboardView};
 use crate::views::confirm_dialog::{
-    self, CloseExportConfirm, DeleteConfirm, GroupDeleteConfirm, TableOpConfirm,
+    self, CloseExportConfirm, CloseReason, DeleteConfirm, GroupDeleteConfirm, TableOpConfirm,
+    close_reason,
 };
 use crate::views::connection_form::{ConnectionFormView, FormEvent, FormServices};
 use crate::views::connection_import_dialog::{
@@ -2905,23 +2906,81 @@ impl Shell {
         let slot = (key.clone(), tab);
         if !self.exporting(&slot, cx) {
             self.close_tab(key, tab, cx);
-        } else if self.close_export_confirm.is_none()
-            && self.delete_confirm.is_none()
-            && self.table_confirm.is_none()
-        {
-            self.dismiss_explorer_popovers();
-            let keep_focus = cx.focus_handle();
-            let restore_focus = window.focused(cx);
-            keep_focus.focus(window, cx);
-            self.close_export_confirm = Some(CloseExportConfirm {
-                key: key.clone(),
-                tab,
-                focus: cx.focus_handle(),
-                keep_focus,
-                restore_focus,
-            });
-            cx.notify();
+        } else {
+            self.open_close_confirm(key, tab, CloseReason::Export, window, cx);
         }
+    }
+
+    /// Ctrl+W: closes the active pane, but only when keys reach it from the workspace (no
+    /// modal, Settings or data-file view; the sidebar and right panel swallow the action), and
+    /// asks first when that stops a live agent or terminal, an export, or loses unsaved work.
+    fn close_active_pane_from_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_modal_open(cx) || self.data_file_view.is_some() {
+            return;
+        }
+        let Some(key) = self.state.active_worktree_key().cloned() else {
+            return;
+        };
+        let Some(tab) = self
+            .state
+            .worktree(&key)
+            .and_then(|wt| wt.tabs.iter().find(|t| Some(t.id) == wt.active_tab()))
+            .cloned()
+        else {
+            return;
+        };
+        let slot = (key.clone(), tab.id);
+        let running_agent = match &tab.kind {
+            TabKind::Agent { agent_session_id } => self
+                .agents
+                .get(agent_session_id)
+                .is_some_and(|a| a.exit.is_none()),
+            _ => false,
+        };
+        let running_terminal = self.cli_tabs.get(&slot).is_some_and(|c| c.exit.is_none());
+        let dirty = workspace_pane::schema_dirty(self, &key, &tab, cx)
+            || self
+                .tables
+                .get(&slot)
+                .is_some_and(|(v, _)| v.read(cx).has_staged_rows())
+            || self
+                .queries
+                .get(&slot)
+                .is_some_and(|(v, _)| v.read(cx).has_unsaved_text(cx));
+        match close_reason(self.exporting(&slot, cx), running_agent, running_terminal, dirty) {
+            None => self.close_tab(&key, tab.id, cx),
+            Some(reason) => self.open_close_confirm(&key, tab.id, reason, window, cx),
+        }
+    }
+
+    /// Opens the "close this pane?" confirm, unless another confirm is up.
+    fn open_close_confirm(
+        &mut self,
+        key: &WorktreeKey,
+        tab: TabId,
+        reason: CloseReason,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.close_export_confirm.is_some()
+            || self.delete_confirm.is_some()
+            || self.table_confirm.is_some()
+        {
+            return;
+        }
+        self.dismiss_explorer_popovers();
+        let keep_focus = cx.focus_handle();
+        let restore_focus = window.focused(cx);
+        keep_focus.focus(window, cx);
+        self.close_export_confirm = Some(CloseExportConfirm {
+            key: key.clone(),
+            tab,
+            reason,
+            focus: cx.focus_handle(),
+            keep_focus,
+            restore_focus,
+        });
+        cx.notify();
     }
 
     /// Whether the Table, Query, or Result tab at `slot` is running an export.
@@ -3074,7 +3133,7 @@ impl Shell {
         }
     }
 
-    /// Keep exporting (or Esc) in the close confirm: closes it and gives focus back.
+    /// Keep exporting / Keep open (or Esc) in the close confirm: closes it and gives focus back.
     pub(crate) fn keep_exporting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(confirm) = self.close_export_confirm.take() else {
             return;
@@ -3086,8 +3145,8 @@ impl Shell {
         cx.notify();
     }
 
-    /// Cancel export and close in the close confirm: closing the tab drops its view, which
-    /// cancels the export and removes its `.part` file.
+    /// The close button of the close confirm: closing the tab drops its view (cancelling an
+    /// export and removing its `.part` file) or stops its agent or terminal.
     pub(crate) fn confirm_close_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(confirm) = self.close_export_confirm.take() else {
             return;
@@ -8273,12 +8332,7 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &ToggleExplorer, _, cx| this.toggle_explorer(cx)))
             .on_action(cx.listener(|this, _: &ToggleRightDock, _, cx| this.toggle_right_dock(cx)))
             .on_action(cx.listener(|this, _: &ClosePane, window, cx| {
-                let Some(key) = this.state.active_worktree_key().cloned() else {
-                    return;
-                };
-                if let Some(tab) = this.state.worktree(&key).and_then(|wt| wt.active_tab()) {
-                    this.request_close_tab(&key, tab, window, cx);
-                }
+                this.close_active_pane_from_key(window, cx)
             }))
             .on_action(
                 cx.listener(|this, _: &OpenConnectionHub, _, cx| this.open_connection_hub(cx)),
@@ -8362,6 +8416,9 @@ impl Render for Shell {
                                         .children(right_dock_visible.then(|| {
                                             div()
                                                 .size_full()
+                                                // Ctrl+W typed in a right-panel field never
+                                                // closes the pane.
+                                                .on_action(|_: &ClosePane, _, _| {})
                                                 .mr(px(CARD_GAP))
                                                 .mb(px(CARD_GAP))
                                                 .child(card_frame(&p, false).size_full().child(
