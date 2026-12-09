@@ -398,10 +398,17 @@ impl Shell {
         let filtering = !self.conn_filter.read(cx).value().trim().is_empty();
         match &r.kind {
             RowKind::Section { key, .. } => self.toggle_connection_group(key.clone(), cx),
-            RowKind::Connection { section, conn_id } => {
+            // The filter's Enter always goes to the row; a plain click or Enter toggles an open one.
+            RowKind::Connection { section, conn_id } if filtering => {
                 self.click_connection(section, conn_id.clone(), cx)
             }
-            RowKind::Database { section, key } => self.click_database(section, key.clone(), cx),
+            RowKind::Connection { section, conn_id } => {
+                self.press_connection(section, conn_id.clone(), cx)
+            }
+            RowKind::Database { section, key } if filtering => {
+                self.click_database(section, key.clone(), cx)
+            }
+            RowKind::Database { section, key } => self.press_database(section, key.clone(), cx),
             RowKind::Object { key, object, .. } => {
                 if self.ensure_worktree_active(key, cx) {
                     self.open_object(key, object.clone(), cx);
@@ -727,7 +734,7 @@ impl Shell {
             .when(!active, |d| d.hover(|s| s.bg(rgb(p.hover))))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.tree_focus.focus(window, cx);
-                this.click_database(&click_section, click_key.clone(), cx);
+                this.press_database(&click_section, click_key.clone(), cx);
             }))
             .context_menu(menu())
             .when(active, |d| {

@@ -713,7 +713,7 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
         .when(dimmed, |d| d.opacity(0.35))
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             this.tree_focus.focus(window, cx);
-            this.click_connection(&section, id.clone(), cx);
+            this.press_connection(&section, id.clone(), cx);
         }))
         .when(draggable, |d| {
             let weak = cx.entity().downgrade();

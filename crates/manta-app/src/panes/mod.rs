@@ -5748,6 +5748,28 @@ impl Shell {
         cx.notify();
     }
 
+    /// A row click: collapses an open row of the selected connection, else `click_connection`.
+    pub(crate) fn press_connection(&mut self, section: &str, conn_id: String, cx: &mut Context<Self>) {
+        let row = format!("{section}|{conn_id}");
+        if self.tree_node_open(&row) && self.state.selected_connection() == Some(conn_id.as_str()) {
+            self.set_tree_row_open(&row, false);
+            cx.notify();
+        } else {
+            self.click_connection(section, conn_id, cx);
+        }
+    }
+
+    /// A row click: collapses an open row of the active database, else `click_database`.
+    pub(crate) fn press_database(&mut self, section: &str, key: WorktreeKey, cx: &mut Context<Self>) {
+        let row = format!("{section}|{}|{}", key.connection_id, key.database);
+        if self.tree_node_open(&row) && self.state.active_worktree_key() == Some(&key) {
+            self.set_tree_row_open(&row, false);
+            cx.notify();
+        } else {
+            self.click_database(section, key, cx);
+        }
+    }
+
     pub(crate) fn click_database(&mut self, section: &str, key: WorktreeKey, cx: &mut Context<Self>) {
         self.select_worktree(key.clone(), cx);
         self.set_tree_row_open(&format!("{section}|{}|{}", key.connection_id, key.database), true);
