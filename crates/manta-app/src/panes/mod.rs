@@ -5709,7 +5709,7 @@ impl Shell {
         let id = format!("{section}|{conn_id}");
         self.set_tree_row_open(&id, true);
         // A failed load stays as is: its prompt (Trust / Retry) is what the user came to see.
-        if self.databases.get(conn_id).is_none() {
+        if !self.databases.contains_key(conn_id) {
             self.load_databases(conn_id.to_string(), cx);
         }
         cx.notify();
