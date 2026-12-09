@@ -22,7 +22,7 @@ use manta_app::ui::chrome::{
     CornerExt as _, TypeStyleExt, empty_state, pane_footer_frame, ui_rem,
 };
 use manta_app::ui::components::{
-    ACCESS_PILL_ALPHA, composite, empty_view, error_state, ghost_button, icon_button, kbd,
+    empty_view, error_state, ghost_button, icon_button, kbd,
     primary_button,
 };
 use manta_app::ui::shortcuts::SHORTCUTS_SHORTCUT_LABEL;
@@ -273,7 +273,7 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                         let mut rows: Vec<AnyElement> = sections
                             .into_iter()
                             .map(|sec| {
-                                render_section(shell, p, "conn", true, sec, &filter, cx)
+                                render_section(shell, p, "conn", true, sec, cx)
                                     .into_any_element()
                             })
                             .collect();
@@ -297,7 +297,6 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
     let query_non_empty = !filter.query.trim().is_empty();
     let view_prefs = shell.ui_prefs.connection_view;
     let view_this = cx.entity().downgrade();
-    let active_tag = shell.conn_filter_tag.clone();
     let can_new_group = view_prefs.group_by == GroupBy::Group && !filter.is_active();
 
     div()
@@ -415,31 +414,6 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                                 )
                             }),
                     )
-                    .when_some(active_tag, |d, tag| {
-                        d.child(
-                            div().flex().items_center().child(
-                                div()
-                                    .id("active-tag-filter-pill")
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .px_1p5()
-                                    .py(px(1.))
-                                    .corner_sm()
-                                    .bg(rgb(composite(p.accent, ACCESS_PILL_ALPHA, canvas_color(p))))
-                                    .text_color(rgb(p.accent))
-                                    .type_role(TypeRole::Micro)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.conn_filter_tag = None;
-                                        cx.notify();
-                                    }))
-                                    .child(Icon::new(IconName::Tag).size(px(10.)))
-                                    .child(div().max_w(px(120.)).truncate().child(tag))
-                                    .child(Icon::new(IconName::Close).size(px(10.))),
-                            ),
-                        )
-                    }),
             )
         })
         .when_some(shell.delete_error.clone(), |d, err| {

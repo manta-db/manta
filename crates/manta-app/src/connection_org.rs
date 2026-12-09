@@ -24,12 +24,11 @@ pub fn group_section_key(name: &str) -> String {
 pub struct ConnectionFilter {
     pub query: String,
     pub favorites_only: bool,
-    pub tag: Option<String>,
 }
 
 impl ConnectionFilter {
     pub fn is_active(&self) -> bool {
-        !self.query.trim().is_empty() || self.favorites_only || self.tag.is_some()
+        !self.query.trim().is_empty() || self.favorites_only
     }
 }
 
@@ -45,12 +44,6 @@ fn env_label(tag: EnvTag) -> &'static str {
 pub fn matches_filter(conn: &ConnectionConfig, filter: &ConnectionFilter) -> bool {
     if filter.favorites_only && !conn.favorite {
         return false;
-    }
-    if let Some(tag) = filter.tag.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        let wanted = tag.to_lowercase();
-        if !conn.tags.iter().any(|t| t.to_lowercase() == wanted) {
-            return false;
-        }
     }
     let query = filter.query.trim();
     if query.is_empty() {
@@ -630,12 +623,6 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(build_sections(&list, &view(&[]), &q)[0].items[0].name, "Orders");
-
-        let by_tag = ConnectionFilter {
-            tag: Some("readonly".into()),
-            ..Default::default()
-        };
-        assert_eq!(build_sections(&list, &view(&[]), &by_tag)[0].items[0].name, "Orders");
         assert_eq!(all_tags(&list), vec!["dev", "EU", "ReadOnly"]);
     }
 

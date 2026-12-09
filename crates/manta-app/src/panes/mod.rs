@@ -233,8 +233,6 @@ pub struct Shell {
     version_copied_seq: u64,
     /// Reconciled connection group names in manual order.
     pub(crate) connection_groups: Vec<String>,
-    /// Active sidebar tag filter (set by clicking a tag pill on a connection row).
-    pub(crate) conn_filter_tag: Option<String>,
     /// Connection IDs whose favorite toggle is currently writing to disk.
     favorite_in_flight: HashSet<String>,
     /// Databases (worktrees) per connection id, loaded when the connection is selected.
@@ -518,7 +516,6 @@ impl Shell {
             version_copied: false,
             version_copied_seq: 0,
             connection_groups: Vec::new(),
-            conn_filter_tag: None,
             favorite_in_flight: HashSet::new(),
             databases: HashMap::new(),
             objects: HashMap::new(),
@@ -4509,7 +4506,6 @@ impl Shell {
         ConnectionFilter {
             query: self.conn_filter.read(cx).value().to_string(),
             favorites_only: self.ui_prefs.connection_view.favorites_only,
-            tag: self.conn_filter_tag.clone(),
         }
     }
 
@@ -4886,19 +4882,6 @@ impl Shell {
         }
     }
 
-    pub(crate) fn toggle_tag_filter(&mut self, tag: String, cx: &mut Context<Self>) {
-        if self
-            .conn_filter_tag
-            .as_deref()
-            .is_some_and(|cur| cur.to_lowercase() == tag.to_lowercase())
-        {
-            self.conn_filter_tag = None;
-        } else {
-            self.conn_filter_tag = Some(tag);
-        }
-        cx.notify();
-    }
-
     pub(crate) fn clear_connection_filters(
         &mut self,
         window: &mut Window,
@@ -4906,7 +4889,6 @@ impl Shell {
     ) {
         self.conn_filter
             .update(cx, |state, cx| state.set_value("", window, cx));
-        self.conn_filter_tag = None;
         self.set_connection_view(|v| v.favorites_only = false, cx);
     }
 

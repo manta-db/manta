@@ -184,8 +184,8 @@ impl Default for AiUsagePrefs {
     }
 }
 
-/// Connections sidebar View options (grouping, sorting, tag/favorite filters).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Connections sidebar View options (grouping, sorting, favorite filter).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionViewPrefs {
     #[serde(default)]
     pub group_by: GroupBy,
@@ -193,22 +193,8 @@ pub struct ConnectionViewPrefs {
     pub sort_by: SortBy,
     #[serde(default)]
     pub group_order: GroupOrder,
-    #[serde(default = "default_true_bool")]
-    pub show_tags: bool,
     #[serde(default)]
     pub favorites_only: bool,
-}
-
-impl Default for ConnectionViewPrefs {
-    fn default() -> Self {
-        Self {
-            group_by: GroupBy::default(),
-            sort_by: SortBy::default(),
-            group_order: GroupOrder::default(),
-            show_tags: true,
-            favorites_only: false,
-        }
-    }
 }
 
 /// Persisted AI agent preferences (`default_agent`, per-builtin overrides, custom CLI profiles,
@@ -715,9 +701,6 @@ impl UiPrefs {
             {
                 d.group_order = x;
             }
-            if let Some(x) = cv.get("show_tags").and_then(|v| v.as_bool()) {
-                d.show_tags = x;
-            }
             if let Some(x) = cv.get("favorites_only").and_then(|v| v.as_bool()) {
                 d.favorites_only = x;
             }
@@ -888,7 +871,6 @@ mod tests {
                 group_by: GroupBy::Engine,
                 sort_by: SortBy::Name,
                 group_order: GroupOrder::Name,
-                show_tags: false,
                 favorites_only: true,
             },
             ..UiPrefs::default()
@@ -902,7 +884,6 @@ mod tests {
         let v = load_text(r#"{"connection_view":{"group_by":"bogus","show_tags":false}}"#)
             .connection_view;
         assert_eq!(v.group_by, GroupBy::Group);
-        assert!(!v.show_tags);
     }
 
     fn load_text(text: &str) -> UiPrefs {

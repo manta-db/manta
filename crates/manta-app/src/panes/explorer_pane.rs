@@ -13,7 +13,7 @@ use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_org::{
-    ConnectionFilter, ConnectionSection, DropPos, GroupBy, GroupOrder, SectionKind, SortBy,
+    ConnectionSection, DropPos, GroupBy, GroupOrder, SectionKind, SortBy,
     set_connection_group,
 };
 use manta_app::connection_url::copy_text;
@@ -22,16 +22,15 @@ use manta_app::ui::prefs::ConnectionViewPrefs;
 use manta_app::explorer::{LoadError, Loadable};
 use manta_app::ui::chrome::TypeStyleExt;
 use manta_app::ui::components::{
-    ACCESS_PILL_ALPHA, composite, engine_badge, env_dot, ghost_button, icon_button,
+    engine_badge, env_dot, ghost_button, icon_button,
 };
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::{Palette, TypeRole, canvas_color};
+use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_core::connection::{ConnectionConfig, EngineKind, WorktreeKey};
 
 use super::Shell;
 use crate::views::backup_restore_dialog::BackupRestoreTab;
 
-const MAX_VISIBLE_TAGS: usize = 3;
 
 /// `⚠ N`: approvals waiting in a database or connection that is not currently active.
 pub(crate) fn approval_badge(p: &Palette, count: usize) -> Div {
@@ -168,8 +167,6 @@ pub(super) struct ConnRowProps<'a> {
     groups: &'a [String],
     selected: bool,
     pending_approvals: usize,
-    active_tag: Option<&'a str>,
-    show_tags: bool,
     /// The row starts a drag.
     draggable: bool,
     /// The row is a before/after drop target.
@@ -334,11 +331,8 @@ pub(super) fn render_section(
     id_scope: &'static str,
     interactive: bool,
     section: ConnectionSection<'_>,
-    filter: &ConnectionFilter,
     cx: &Context<Shell>,
 ) -> Div {
-    // The pinned strip never shows tags.
-    let show_tags = interactive && shell.ui_prefs.connection_view.show_tags;
     let in_favorites = matches!(section.kind, SectionKind::Favorites);
     let collapsed = section.show_header && shell.is_connection_group_collapsed(&section.key);
 
@@ -584,8 +578,6 @@ pub(super) fn render_section(
                         selected,
                         pending_approvals: badge,
                         groups: &shell.connection_groups,
-                        active_tag: filter.tag.as_deref(),
-                        show_tags,
                         draggable,
                         reorder,
                         dimmed: draggable && dragged == Some(conn.id.as_str()),
@@ -639,8 +631,6 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
         groups,
         selected,
         pending_approvals,
-        active_tag,
-        show_tags,
         draggable,
         reorder,
         dimmed,
@@ -654,17 +644,6 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
     let button_menu = connection_menu(row_weak, conn, groups.to_vec());
     let group = SharedString::from(format!("{prefix}-conn-{}", conn.id));
     let is_fav = conn.favorite;
-    let tags = &conn.tags;
-    let visible_tags = if show_tags {
-        tags.len().min(MAX_VISIBLE_TAGS)
-    } else {
-        0
-    };
-    let overflow_tags = if show_tags {
-        tags.len().saturating_sub(MAX_VISIBLE_TAGS)
-    } else {
-        0
-    };
 
     div()
         .id(group.clone())
@@ -676,7 +655,7 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
         .mx(px(6.))
         .my(px(1.))
         .px_2()
-        .py(px(if show_tags { 6. } else { 4. }))
+        .py(px(4.))
         .corner_md()
         .type_role(TypeRole::Body)
         .cursor_pointer()
@@ -812,52 +791,6 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
                         ),
                 ),
         )
-        .when(visible_tags > 0, |d| {
-            d.child(
-                div()
-                    .pl(px(40.))
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1()
-                    .children(tags.iter().take(visible_tags).enumerate().map(|(i, tag)| {
-                        let is_active = active_tag
-                            .is_some_and(|active| active.to_lowercase() == tag.to_lowercase());
-                        let tag_value = tag.clone();
-                        div()
-                            .id(SharedString::from(format!(
-                                "{prefix}-tag-{}-{i}",
-                                conn.id
-                            )))
-                            .max_w(px(72.))
-                            .truncate()
-                            .px_1()
-                            .py(px(0.5))
-                            .corner_sm()
-                            .type_role(TypeRole::Micro)
-                            .bg(rgb(if is_active {
-                                composite(p.accent, ACCESS_PILL_ALPHA, canvas_color(p))
-                            } else {
-                                p.hover
-                            }))
-                            .text_color(rgb(if is_active { p.accent } else { p.muted }))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_tag_filter(tag_value.clone(), cx);
-                            }))
-                            .child(tag.clone())
-                    }))
-                    .when(overflow_tags > 0, |d| {
-                        d.child(
-                            div()
-                                .type_role(TypeRole::Micro)
-                                .text_color(rgb(p.muted))
-                                .child(format!("+{overflow_tags}")),
-                        )
-                    }),
-            )
-        })
 }
 
 /// The connection actions menu (right-click on a row, or its `⋯` button).
@@ -1159,9 +1092,6 @@ pub(super) fn connection_view_menu(
         ))
     })
     .separator()
-    .item(item("Show tags", cur.show_tags, false, this, |v| {
-        v.show_tags = !v.show_tags
-    }))
     .item(item("Favorites only", cur.favorites_only, false, this, |v| {
         v.favorites_only = !v.favorites_only
     }))
