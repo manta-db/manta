@@ -2,6 +2,7 @@
 //! HashiCorp Vault) and reusable SSH Tunnel Profiles, plus `$ENV_VAR` reference.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _, checkbox_sized};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -10,7 +11,7 @@ use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec, ui_rem};
@@ -615,7 +616,7 @@ impl Render for ProfilesDialog {
                             .flex_col()
                             .gap_1()
                             .child(field_label("Profile name", p.text))
-                            .child(Input::new(&self.cred_name).small()),
+                            .child(Input::new(&self.cred_name).manta_input(InputSize::Regular)),
                     )
                     .child(
                         div()
@@ -627,7 +628,12 @@ impl Render for ProfilesDialog {
                                 div()
                                     .flex()
                                     .gap_1p5()
-                                    .child(div().flex_1().child(Input::new(&self.cred_arg).small()))
+                                    .child(
+                                        div().flex_1().child(
+                                            Input::new(&self.cred_arg)
+                                                .manta_input(InputSize::Regular),
+                                        ),
+                                    )
                                     .when(self.cred_kind == CredKind::File, |d| {
                                         d.child(
                                             ghost_button(
@@ -656,7 +662,10 @@ impl Render for ProfilesDialog {
                                 .flex_col()
                                 .gap_1()
                                 .child(field_label("Vault field", p.text))
-                                .child(Input::new(&self.cred_vault_field).small()),
+                                .child(
+                                    Input::new(&self.cred_vault_field)
+                                        .manta_input(InputSize::Regular),
+                                ),
                         )
                     })
                     .child(
@@ -857,7 +866,7 @@ impl Render for ProfilesDialog {
                             .flex_col()
                             .gap_1()
                             .child(field_label("Profile name", p.text))
-                            .child(Input::new(&self.ssh_name).small()),
+                            .child(Input::new(&self.ssh_name).manta_input(InputSize::Regular)),
                     )
                     .child(
                         div()
@@ -870,7 +879,9 @@ impl Render for ProfilesDialog {
                                     .flex_col()
                                     .gap_1()
                                     .child(field_label("SSH host", p.text))
-                                    .child(Input::new(&self.ssh_host).small()),
+                                    .child(
+                                        Input::new(&self.ssh_host).manta_input(InputSize::Regular),
+                                    ),
                             )
                             .child(
                                 div()
@@ -879,7 +890,9 @@ impl Render for ProfilesDialog {
                                     .flex_col()
                                     .gap_1()
                                     .child(field_label("Port", p.text))
-                                    .child(Input::new(&self.ssh_port).small()),
+                                    .child(
+                                        Input::new(&self.ssh_port).manta_input(InputSize::Regular),
+                                    ),
                             ),
                     )
                     .child(
@@ -888,7 +901,7 @@ impl Render for ProfilesDialog {
                             .flex_col()
                             .gap_1()
                             .child(field_label("SSH username", p.text))
-                            .child(Input::new(&self.ssh_user).small()),
+                            .child(Input::new(&self.ssh_user).manta_input(InputSize::Regular)),
                     )
                     .child(
                         div()
@@ -901,7 +914,10 @@ impl Render for ProfilesDialog {
                                     .flex()
                                     .gap_1p5()
                                     .child(
-                                        div().flex_1().child(Input::new(&self.ssh_key_path).small()),
+                                        div().flex_1().child(
+                                            Input::new(&self.ssh_key_path)
+                                                .manta_input(InputSize::Regular),
+                                        ),
                                     )
                                     .child(
                                         ghost_button(
@@ -923,7 +939,7 @@ impl Render for ProfilesDialog {
                             ),
                     )
                     .child(
-                        Checkbox::new("ssh-prof-agent")
+                        checkbox_sized(Checkbox::new("ssh-prof-agent"))
                             .label("Authenticate with SSH Agent")
                             .checked(self.ssh_use_agent)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {

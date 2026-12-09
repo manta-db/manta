@@ -5,6 +5,7 @@
 //!   SOCKS5 proxy connections.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _, checkbox_sized};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -13,7 +14,6 @@ use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::manta_bundle::default_port_for_cloud_preset_engine;
@@ -583,7 +583,10 @@ impl Render for CloudDiscoveryDialog {
                                     .flex_col()
                                     .gap_1()
                                     .child(field_label("AWS CLI profile", p.text))
-                                    .child(Input::new(&self.aws_profile).small()),
+                                    .child(
+                                        Input::new(&self.aws_profile)
+                                            .manta_input(InputSize::Regular),
+                                    ),
                             )
                             .child(
                                 div()
@@ -592,11 +595,14 @@ impl Render for CloudDiscoveryDialog {
                                     .flex_col()
                                     .gap_1()
                                     .child(field_label("AWS region", p.text))
-                                    .child(Input::new(&self.aws_region).small()),
+                                    .child(
+                                        Input::new(&self.aws_region)
+                                            .manta_input(InputSize::Regular),
+                                    ),
                             ),
                     )
                     .child(
-                        Checkbox::new("cloud-rds-iam")
+                        checkbox_sized(Checkbox::new("cloud-rds-iam"))
                             .label("Enable AWS IAM SigV4 token auth for IAM-enabled instances")
                             .checked(self.use_iam_auth)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
@@ -705,7 +711,9 @@ impl Render for CloudDiscoveryDialog {
                                 .border_1()
                                 .border_color(rgb(p.border))
                                 .child(
-                                    Checkbox::new(SharedString::from(format!("rds-chk-{idx}")))
+                                    checkbox_sized(Checkbox::new(
+                                        SharedString::from(format!("rds-chk-{idx}")),
+                                    ))
                                         .checked(*checked)
                                         .on_click(cx.listener(move |this, val: &bool, _, cx| {
                                             if let Some(slot) = this.discovered.get_mut(idx) {
@@ -873,7 +881,7 @@ impl Render for CloudDiscoveryDialog {
                             .flex_col()
                             .gap_1()
                             .child(field_label("Connection name", p.text))
-                            .child(Input::new(&self.conn_name).small()),
+                            .child(Input::new(&self.conn_name).manta_input(InputSize::Regular)),
                     )
                     .child(
                         div()
@@ -886,7 +894,10 @@ impl Render for CloudDiscoveryDialog {
                                     .flex_col()
                                     .gap_1()
                                     .child(field_label(self.preset.target_label(), p.text))
-                                    .child(Input::new(&self.target_input).small()),
+                                    .child(
+                                        Input::new(&self.target_input)
+                                            .manta_input(InputSize::Regular),
+                                    ),
                             )
                             .child(
                                 div()
@@ -895,7 +906,10 @@ impl Render for CloudDiscoveryDialog {
                                     .flex_col()
                                     .gap_1()
                                     .child(field_label(self.preset.aux_port_label(), p.text))
-                                    .child(Input::new(&self.local_or_proxy_port).small()),
+                                    .child(
+                                        Input::new(&self.local_or_proxy_port)
+                                            .manta_input(InputSize::Regular),
+                                    ),
                             ),
                     )
                     .when(self.preset == TunnelPreset::Socks5, |d| {
@@ -910,7 +924,10 @@ impl Render for CloudDiscoveryDialog {
                                         .flex_col()
                                         .gap_1()
                                         .child(field_label("Database host", p.text))
-                                        .child(Input::new(&self.db_host_input).small()),
+                                        .child(
+                                            Input::new(&self.db_host_input)
+                                                .manta_input(InputSize::Regular),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -919,7 +936,10 @@ impl Render for CloudDiscoveryDialog {
                                         .flex_col()
                                         .gap_1()
                                         .child(field_label("DB port", p.text))
-                                        .child(Input::new(&self.db_port_input).small()),
+                                        .child(
+                                            Input::new(&self.db_port_input)
+                                                .manta_input(InputSize::Regular),
+                                        ),
                                 ),
                         )
                     })
@@ -934,7 +954,10 @@ impl Render for CloudDiscoveryDialog {
                                     .flex_col()
                                     .gap_1()
                                     .child(field_label("Username", p.text))
-                                    .child(Input::new(&self.db_user_input).small()),
+                                    .child(
+                                        Input::new(&self.db_user_input)
+                                            .manta_input(InputSize::Regular),
+                                    ),
                             )
                             .child(
                                 div()
@@ -943,7 +966,10 @@ impl Render for CloudDiscoveryDialog {
                                     .flex_col()
                                     .gap_1()
                                     .child(field_label("Default database (optional)", p.text))
-                                    .child(Input::new(&self.db_name_input).small()),
+                                    .child(
+                                        Input::new(&self.db_name_input)
+                                            .manta_input(InputSize::Regular),
+                                    ),
                             ),
                     )
                     .when_some(preview, |d, cmd| {

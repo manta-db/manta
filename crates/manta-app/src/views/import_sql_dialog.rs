@@ -1,11 +1,12 @@
 //! Modal dialog for executing `.sql` / `.sql.gz` files against the active database.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::export::dialog::size_label;
@@ -397,7 +398,10 @@ impl Render for ImportSqlDialog {
                                     .child(
                                         div()
                                             .w(px(240.))
-                                            .child(Input::new(&self.prod_input).small()),
+                                            .child(
+                                                Input::new(&self.prod_input)
+                                                    .manta_input(InputSize::Regular),
+                                            ),
                                     ),
                             )
                         });

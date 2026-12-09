@@ -5,11 +5,12 @@
 //! Entries and filtering come from [`manta_app::plus_menu`].
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _, popover_frame};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Selectable, Sizable as _};
+use gpui_kit::component::{Icon, Selectable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::plus_menu::{PlusAction, PlusAgentItem, PlusEntry};
@@ -192,7 +193,7 @@ pub fn plus_menu(shell: &Shell, menu: &PlusMenuState, cx: &mut Context<Shell>) -
             .ok();
         })
         .trigger(icon_button(id, IconName::Plus, "New tab…").selected(open))
-        .p_1p5()
+        .map(|pop| popover_frame(pop, cx))
         .child(
             div()
                 .key_context(PLUS_MENU)
@@ -211,7 +212,7 @@ pub fn plus_menu(shell: &Shell, menu: &PlusMenuState, cx: &mut Context<Shell>) -
                 .child(
                     div().pb_1p5().child(
                         Input::new(&menu.search)
-                            .small()
+                            .manta_input(InputSize::Large)
                             .cleanable(true)
                             .prefix(Icon::new(IconName::Search).size_3p5()),
                     ),
@@ -296,14 +297,18 @@ fn custom_submenu(
             this.set_plus_custom_open(*open, window, cx);
         }))
         .trigger(trigger)
-        .p_1p5()
+        .map(|pop| popover_frame(pop, cx))
         .track_focus(&menu.custom.focus_handle(cx))
         .child(
             div()
                 .w(ui_rem(SUBMENU_WIDTH))
                 .flex()
                 .flex_col()
-                .child(div().pb_1p5().child(Input::new(&menu.custom).small()))
+                .child(
+                    div()
+                        .pb_1p5()
+                        .child(Input::new(&menu.custom).manta_input(InputSize::Regular)),
+                )
                 .child(as_tab),
         )
 }

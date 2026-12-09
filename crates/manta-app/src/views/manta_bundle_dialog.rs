@@ -2,6 +2,7 @@
 //! encrypted) and Linked Connection Folder team sync.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _, checkbox_sized};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -10,7 +11,7 @@ use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::manta_bundle::{
@@ -645,9 +646,9 @@ impl Render for MantaBundleDialog {
                                         .border_1()
                                         .border_color(rgb(p.border))
                                         .child(
-                                            Checkbox::new(SharedString::from(format!(
+                                            checkbox_sized(Checkbox::new(SharedString::from(format!(
                                                 "bundle-exp-chk-{idx}"
-                                            )))
+                                            ))))
                                             .checked(checked)
                                             .on_click(cx.listener(
                                                 move |this, val: &bool, _, cx| {
@@ -674,7 +675,7 @@ impl Render for MantaBundleDialog {
                         )
                     })
                     .child(
-                        Checkbox::new("manta-bundle-encrypt")
+                        checkbox_sized(Checkbox::new("manta-bundle-encrypt"))
                             .label("Encrypt with AES-256-GCM (includes passwords & SSH keys)")
                             .checked(self.encrypt_export)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
@@ -691,8 +692,11 @@ impl Render for MantaBundleDialog {
                         )
                     })
                     .when(self.encrypt_export, |d| {
-                        d.child(Input::new(&self.export_passphrase).small())
-                            .child(Input::new(&self.export_passphrase_confirm).small())
+                        d.child(Input::new(&self.export_passphrase).manta_input(InputSize::Regular))
+                            .child(
+                                Input::new(&self.export_passphrase_confirm)
+                                    .manta_input(InputSize::Regular),
+                            )
                     })
                     .child(
                         div().flex().child(
@@ -767,7 +771,10 @@ impl Render for MantaBundleDialog {
                                         .text_color(rgb(p.warning))
                                         .child("Encrypted AES-256-GCM bundle detected — enter passphrase to preview:"),
                                 )
-                                .child(Input::new(&self.import_passphrase).small())
+                                .child(
+                                    Input::new(&self.import_passphrase)
+                                        .manta_input(InputSize::Regular),
+                                )
                                 .child(
                                     div().flex().child(
                                         primary_button(
@@ -831,7 +838,7 @@ impl Render for MantaBundleDialog {
                         }))
                         .when(dup_count > 0, |d| {
                             d.child(
-                                Checkbox::new("manta-bundle-overwrite")
+                                checkbox_sized(Checkbox::new("manta-bundle-overwrite"))
                                     .label(format!(
                                         "Overwrite {dup_count} matching connection(s) (unchecked skips duplicates)"
                                     ))

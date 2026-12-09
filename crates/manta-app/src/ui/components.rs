@@ -3,16 +3,20 @@
 
 use crate::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Icon;
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::Input;
+use gpui_kit::component::{Icon, Sizable as _, Size};
 use gpui_kit::*;
 use manta_core::classifier::StatementKind;
 use manta_core::connection::{AccessMode, EngineKind, EnvTag};
 
 use super::brand::{BrandIcon, resolve_engine_icon};
 use super::button::{ButtonSize, MantaButton};
-use super::chrome::{TypeStyleExt as _, access_mode_label, env_label};
+use super::chrome::{TypeStyleExt as _, access_mode_label, env_label, ui_rem};
 use super::theme_runtime::{mono_font, palette, with_alpha};
-use super::tokens::{Palette, TypeRole, env_color};
+use super::tokens::{
+    INPUT_HEIGHT, INPUT_LARGE_HEIGHT, Palette, RADIUS_MD, RADIUS_TAB, TypeRole, env_color,
+};
 
 const WHITE: u32 = 0xffffff;
 
@@ -73,6 +77,72 @@ pub fn icon_button(id: impl Into<ElementId>, icon: IconName, tooltip: &'static s
         .size(ButtonSize::Icon)
         .tooltip(tooltip)
         .accessibility_label(tooltip)
+}
+
+/// Herdr's input sizes. `Large` is for the command palette and the plus-menu
+/// search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputSize {
+    Regular,
+    Large,
+}
+
+impl InputSize {
+    /// `(height, px, text, radius)` in px at 100% UI scale.
+    pub const fn metrics(self) -> (f32, f32, f32, f32) {
+        let text = TypeRole::Menu.px_at_100();
+        match self {
+            Self::Regular => (INPUT_HEIGHT, 10.0, text, RADIUS_MD),
+            Self::Large => (INPUT_LARGE_HEIGHT, 10.0, text, RADIUS_TAB),
+        }
+    }
+}
+
+pub trait MantaInputExt {
+    fn manta_input(self, size: InputSize) -> Self;
+}
+
+/// Sizes the library `Input` frame directly. `Input::render` applies the
+/// caller's style with `refine_style` (gpui-component 0.11.0
+/// `src/input/input.rs:876`) after its own size table (`input_px`/`input_py`
+/// :855, `input_h` :857, `input_text_size` :858, `rounded` :866), so height,
+/// padding, radius and text size all take; the text element reads the
+/// inherited `window.text_style()` (gpui-base `input/base/element.rs:1800`),
+/// so no wrapping element is needed. `Size::Medium` keeps the suffix padding
+/// and prefix gap in step with the 10px padding.
+impl MantaInputExt for Input {
+    fn manta_input(self, size: InputSize) -> Self {
+        let (h, px, text, _) = size.metrics();
+        let input = self
+            .with_size(Size::Medium)
+            .h(ui_rem(h))
+            .px(ui_rem(px))
+            .text_size(ui_rem(text));
+        match size {
+            InputSize::Regular => input.corner_md(),
+            InputSize::Large => input.corner_tab(),
+        }
+    }
+}
+
+/// Herdr's popover surface on a library `Popover` (its style refines the
+/// content panel): `popover` fill, 1px `popover_border`, `RADIUS_POPOVER`,
+/// `shadow_lg`, 5px padding.
+pub fn popover_frame<E: Styled>(e: E, cx: &App) -> E {
+    let p = palette(cx);
+    e.bg(rgb(p.popover))
+        .border_1()
+        .border_color(rgb(p.popover_border))
+        .corner_popover()
+        .shadow_lg()
+        .p(ui_rem(5.))
+}
+
+/// A library `Checkbox` with a `Body` label. Its box only comes in rem steps
+/// (gpui-component 0.11.0 `src/checkbox.rs:265`); `Large` (1.125rem, 14.6px at
+/// 100%) is the nearest to herdr's 16px.
+pub fn checkbox_sized(c: Checkbox) -> Checkbox {
+    c.large().text_role(TypeRole::Body)
 }
 
 /// Side of the artwork inside a badge of `size` px (square chip, ~12% padding).

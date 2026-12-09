@@ -1,13 +1,14 @@
 //! Modal dialog for importing CSV / TSV / JSON / JSONL / XLSX into an existing or new table.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _, checkbox_sized, popover_frame};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::export::Delimiter;
@@ -329,7 +330,7 @@ impl ImportDialog {
                         });
                     })
                     .trigger(trigger)
-                    .p_1()
+                    .map(|pop| popover_frame(pop, cx))
                     .child(
                         div()
                             .id("import-table-list")
@@ -391,7 +392,7 @@ impl ImportDialog {
                                     });
                                 })
                                 .trigger(trigger)
-                                .p_1()
+                                .map(|pop| popover_frame(pop, cx))
                                 .child(
                                     div()
                                         .id("import-schema-list")
@@ -429,7 +430,7 @@ impl ImportDialog {
                 row.child(
                     div()
                         .w(px(200.))
-                        .child(Input::new(&self.new_table_input).small()),
+                        .child(Input::new(&self.new_table_input).manta_input(InputSize::Regular)),
                 )
                 .into_any_element()
             }
@@ -520,7 +521,7 @@ impl ImportDialog {
                         })),
                 )
                 .child(
-                    Checkbox::new("import-csv-header")
+                    checkbox_sized(Checkbox::new("import-csv-header"))
                         .label("Header row")
                         .checked(opts.has_header)
                         .on_click(cx.listener(|this, checked: &bool, window, cx| {
@@ -529,7 +530,7 @@ impl ImportDialog {
                         })),
                 )
                 .child(
-                    Checkbox::new("import-csv-null")
+                    checkbox_sized(Checkbox::new("import-csv-null"))
                         .label("Empty → NULL")
                         .checked(opts.null_empty)
                         .on_click(cx.listener(|this, checked: &bool, window, cx| {
@@ -538,7 +539,7 @@ impl ImportDialog {
                         })),
                 )
                 .child(
-                    Checkbox::new("import-csv-trim")
+                    checkbox_sized(Checkbox::new("import-csv-trim"))
                         .label("Trim")
                         .checked(opts.trim)
                         .on_click(cx.listener(|this, checked: &bool, window, cx| {
@@ -618,7 +619,7 @@ impl ImportDialog {
                             });
                         })
                         .trigger(trigger)
-                        .p_1()
+                        .map(|pop| popover_frame(pop, cx))
                         .child(
                             div()
                                 .id(("imp-map-list", idx))
@@ -805,10 +806,18 @@ impl ImportDialog {
                             .text_color(rgb(p.muted))
                             .child(col.source_name.clone()),
                     )
-                    .child(div().w(px(160.)).child(Input::new(name_in).small()))
-                    .child(div().w(px(150.)).child(Input::new(type_in).small()))
                     .child(
-                        Checkbox::new(("imp-col-null", idx))
+                        div()
+                            .w(px(160.))
+                            .child(Input::new(name_in).manta_input(InputSize::Regular)),
+                    )
+                    .child(
+                        div()
+                            .w(px(150.))
+                            .child(Input::new(type_in).manta_input(InputSize::Regular)),
+                    )
+                    .child(
+                        checkbox_sized(Checkbox::new(("imp-col-null", idx)))
                             .label("Nullable")
                             .checked(col.nullable)
                             .on_click(cx.listener(move |this, checked: &bool, _, cx| {
@@ -1013,7 +1022,7 @@ impl ImportDialog {
             .gap_2p5()
             .child(row_label(p, "Safety"))
             .child(
-                Checkbox::new("import-single-tx")
+                checkbox_sized(Checkbox::new("import-single-tx"))
                     .label("Run in a single transaction")
                     .checked(tx)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
@@ -1091,7 +1100,11 @@ impl ImportDialog {
                 .child(format!(
                     "Production connection: type \"{expected}\" below to confirm importing into this table."
                 ))
-                .child(div().w(px(240.)).child(Input::new(&self.prod_input).small())),
+                .child(
+                    div()
+                        .w(px(240.))
+                        .child(Input::new(&self.prod_input).manta_input(InputSize::Regular)),
+                ),
         )
     }
 }

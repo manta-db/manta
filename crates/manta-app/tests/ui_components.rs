@@ -142,3 +142,12 @@ fn manta_button_builder_chains() {
         .success()
         .size(ButtonSize::Compact);
 }
+
+#[test]
+fn input_and_switch_metrics_match_herdr() {
+    use manta_app::ui::components::InputSize;
+    use manta_app::ui::switch::SWITCH_METRICS;
+    assert_eq!(InputSize::Regular.metrics(), (32.0, 10.0, 12.8, 7.0));
+    assert_eq!(InputSize::Large.metrics(), (36.0, 10.0, 12.8, 9.0));
+    assert_eq!(SWITCH_METRICS, (36.0, 20.0, 10.0, 16.0));
+}

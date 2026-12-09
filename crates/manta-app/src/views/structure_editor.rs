@@ -7,6 +7,7 @@
 //! - `TabKind::NewTable` (`EditorMode::Create`)
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _, popover_frame};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -22,7 +23,7 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::form::engine_label;
@@ -1052,7 +1053,7 @@ impl StructureEditor {
                             .ok();
                         })
                         .trigger(trigger)
-                        .p_1()
+                        .map(|pop| popover_frame(pop, cx))
                         .child(
                             div()
                                 .id("new-table-schema-list")
@@ -1112,7 +1113,11 @@ impl StructureEditor {
                     .when(show_err_ring, |d| {
                         d.border_1().border_color(with_alpha(p.danger, 0.7))
                     })
-                    .child(Input::new(&self.table_name_input).small().disabled(read_only)),
+                    .child(
+                        Input::new(&self.table_name_input)
+                            .manta_input(InputSize::Regular)
+                            .disabled(read_only),
+                    ),
             )
             .when_some(header_err.filter(|_| show_err_ring), |d, msg| {
                 d.child(
@@ -1659,7 +1664,7 @@ impl StructureEditor {
                 .on_action(cx.listener(|this, _: &OutdentInline, window, cx| {
                     this.step_edit(true, window, cx);
                 }))
-                .child(Input::new(&self.edit_input).small());
+                .child(Input::new(&self.edit_input).manta_input(InputSize::Regular));
 
             let inner: AnyElement = if with_type_presets {
                 let query = self.edit_input.read(cx).value().to_string();
@@ -2296,7 +2301,7 @@ impl StructureEditor {
                     .w_full(),
             )
             .trigger_style(StyleRefinement::default().flex_1().min_w_0())
-            .p_1()
+            .map(|pop| popover_frame(pop, cx))
             .child(if tables.is_empty() {
                 div()
                     .w(px(210.))
@@ -2519,7 +2524,7 @@ impl StructureEditor {
                 })
                 .trigger(cols_btn)
                 .trigger_style(StyleRefinement::default().flex_1().min_w_0())
-                .p_1()
+                .map(|pop| popover_frame(pop, cx))
                 .child(popover_body)
                 .into_any_element()
         };
@@ -2610,7 +2615,7 @@ impl StructureEditor {
                 })
                 .trigger(trigger)
                 .trigger_style(StyleRefinement::default().w_full().min_w_0())
-                .p_1()
+                .map(|pop| popover_frame(pop, cx))
                 .child(
                     div()
                         .w(px(150.))
@@ -3519,7 +3524,7 @@ impl StructureEditor {
                     })
                     .trigger(trigger)
                     .trigger_style(StyleRefinement::default().w_full().min_w_0())
-                    .p_1p5()
+                    .map(|pop| popover_frame(pop, cx))
                     .child(render_column_checklist(
                         list_id,
                         &all_owned,

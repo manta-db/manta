@@ -10,6 +10,7 @@
 //!   Server, Appearance, Data Grid, Query History, and Storage & Layouts.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -19,9 +20,9 @@ use gpui_kit::base::actions::Cancel;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
-use gpui_kit::component::switch::Switch;
+use manta_app::ui::switch::MantaSwitch;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::mcp::{McpClientPreset, client_snippet};
@@ -1192,7 +1193,11 @@ impl SettingsPage {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.search_input).appearance(false).small()),
+                            .child(
+                                Input::new(&self.search_input)
+                                    .appearance(false)
+                                    .manta_input(InputSize::Regular),
+                            ),
                     )
                     .child(
                         div()
@@ -1530,8 +1535,7 @@ impl SettingsPage {
             }
         }
 
-        let bar_switch = Switch::new("settings-agents-bottom-bar")
-            .small()
+        let bar_switch = MantaSwitch::new("settings-agents-bottom-bar")
             .checked(self.ai_usage.show_bottom_bar)
             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                 this.ai_usage.show_bottom_bar = *checked;
@@ -1725,8 +1729,7 @@ impl SettingsPage {
                             div()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .child(
-                                    Switch::new(("settings-agent-en", agent as usize))
-                                        .small()
+                                    MantaSwitch::new(("settings-agent-en", agent as usize))
                                         .checked(enabled)
                                         .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                             this.ai_agents
@@ -1877,8 +1880,7 @@ impl SettingsPage {
                                     })),
                             )
                             .child(
-                                Switch::new(("custom-en", idx))
-                                    .small()
+                                MantaSwitch::new(("custom-en", idx))
                                     .checked(prof.enabled)
                                     .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                         if let Some(p) = this
@@ -1922,8 +1924,17 @@ impl SettingsPage {
             .flex()
             .items_center()
             .gap_2()
-            .child(div().w(px(150.)).child(Input::new(&self.new_profile_name).small()))
-            .child(div().flex_1().min_w_0().child(Input::new(&self.new_profile_cmd).small()))
+            .child(
+                div()
+                    .w(px(150.))
+                    .child(Input::new(&self.new_profile_name).manta_input(InputSize::Regular)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.new_profile_cmd).manta_input(InputSize::Regular)),
+            )
             .child(
                 primary_button("settings-add-custom", "Add", Some(IconName::Plus)).on_click(
                     cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -2060,8 +2071,7 @@ impl SettingsPage {
             .child(Self::card_row(
                 "Show in + menu and Command Palette",
                 Some("Include this agent in workspace launch pickers.".into()),
-                Switch::new("settings-detail-enabled")
-                    .small()
+                MantaSwitch::new("settings-detail-enabled")
                     .checked(enabled)
                     .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                         this.ai_agents
@@ -2107,7 +2117,9 @@ impl SettingsPage {
                                     .text_color(rgb(p.muted))
                                     .child("Binary Path Override"),
                             )
-                            .child(Input::new(&self.builtin_bin_input).small()),
+                            .child(
+                                Input::new(&self.builtin_bin_input).manta_input(InputSize::Regular),
+                            ),
                     )
                     .child(
                         div()
@@ -2120,7 +2132,10 @@ impl SettingsPage {
                                     .text_color(rgb(p.muted))
                                     .child("Extra CLI Arguments"),
                             )
-                            .child(Input::new(&self.builtin_args_input).small()),
+                            .child(
+                                Input::new(&self.builtin_args_input)
+                                    .manta_input(InputSize::Regular),
+                            ),
                     )
                     .child(
                         div()
@@ -2382,7 +2397,7 @@ impl SettingsPage {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&self.new_account_label).small()),
+                        .child(Input::new(&self.new_account_label).manta_input(InputSize::Regular)),
                 )
                 .child(
                     ghost_button("acct-add-cancel", "Cancel", None).on_click(cx.listener(
@@ -2551,8 +2566,7 @@ impl SettingsPage {
             .child(Self::card_row(
                 "Show usage meters in status bar",
                 Some("Display live quota meters in the status bar.".into()),
-                Switch::new("settings-usage-show-bar")
-                    .small()
+                MantaSwitch::new("settings-usage-show-bar")
                     .checked(self.ai_usage.show_bottom_bar)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.ai_usage.show_bottom_bar = *checked;
@@ -2833,8 +2847,7 @@ impl SettingsPage {
                     .gap_2p5()
                     .child(status_pill)
                     .child(
-                        Switch::new("settings-mcp-enabled")
-                            .small()
+                        MantaSwitch::new("settings-mcp-enabled")
                             .checked(self.mcp.enabled)
                             .disabled(self.mcp.bridge_error.is_some())
                             .on_click(cx.listener(|_, checked: &bool, _, cx| {
@@ -3016,8 +3029,7 @@ impl SettingsPage {
                             .child(access_pill(conn.access_mode, cx)),
                     )
                     .child(
-                        Switch::new(("settings-mcp-conn-sw", idx))
-                            .small()
+                        MantaSwitch::new(("settings-mcp-conn-sw", idx))
                             .checked(checked)
                             .on_click(cx.listener(move |_, _: &bool, _, cx| {
                                 cx.emit(SettingsEvent::ToggleMcpConnection(cid.clone()));
@@ -3915,7 +3927,7 @@ impl SettingsPage {
                 Some("Displayed in the Theme Gallery and saved as a JSON filename slug.".into()),
                 div()
                     .w(ui_rem(240.))
-                    .child(Input::new(&draft.name_input).small()),
+                    .child(Input::new(&draft.name_input).manta_input(InputSize::Regular)),
                 false,
                 p,
             ))
@@ -4220,7 +4232,9 @@ impl SettingsPage {
                                 div()
                                     .w(ui_rem(96.))
                                     .font_family(mono.clone())
-                                    .child(Input::new(&sw.hex_input).small()),
+                                    .child(
+                                        Input::new(&sw.hex_input).manta_input(InputSize::Regular),
+                                    ),
                             )
                             .child(
                                 ColorPicker::new(&sw.picker)
@@ -4327,8 +4341,7 @@ impl SettingsPage {
     // ─── Section 7: Query History ─────────────────────────────────────────────
 
     fn render_history_section(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let paused_switch = Switch::new("settings-history-paused")
-            .small()
+        let paused_switch = MantaSwitch::new("settings-history-paused")
             .checked(self.history_paused)
             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                 this.history_paused = *checked;

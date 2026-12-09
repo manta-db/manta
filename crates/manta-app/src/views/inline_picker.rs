@@ -3,6 +3,7 @@
 //! host (`TableView`).
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _, checkbox_sized};
 use std::collections::HashSet;
 
 use chrono::{Datelike as _, Duration, FixedOffset, Local, NaiveDate, NaiveTime, Utc};
@@ -11,7 +12,7 @@ use gpui_kit::base::actions::Cancel as PopoverCancel;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::rich_value::{
@@ -521,7 +522,7 @@ impl InlinePicker {
             .when_some(self.search_input.as_ref(), |d, search| {
                 d.child(
                     Input::new(search)
-                        .small()
+                        .manta_input(InputSize::Regular)
                         .cleanable(true)
                         .prefix(Icon::new(IconName::Search).size_3p5()),
                 )
@@ -559,8 +560,7 @@ impl InlinePicker {
                         .corner_sm()
                         .hover(|s| s.bg(rgb(p.hover)))
                         .child(
-                            Checkbox::new(("inline-set-cb", i))
-                                .small()
+                            checkbox_sized(Checkbox::new(("inline-set-cb", i)))
                                 .w_full()
                                 .font_family(mono.clone())
                                 .checked(is_checked)
@@ -855,7 +855,7 @@ impl InlinePicker {
                                 .flex_1()
                                 .min_w_0()
                                 .font_family(mono.clone())
-                                .child(Input::new(input_entity).small()),
+                                .child(Input::new(input_entity).manta_input(InputSize::Regular)),
                         ),
                 )
                 .when_some(self.time_error.clone(), |d, err| {

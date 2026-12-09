@@ -2,6 +2,7 @@
 //! connection — including cross-engine type conversion with live DDL preview and warnings.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _, checkbox_sized};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -951,7 +952,9 @@ impl TransferDialog {
                                         .border_b_1()
                                         .border_color(rgb(p.grid_line))
                                         .child(
-                                            Checkbox::new(("transfer-multi-tbl", idx))
+                                            checkbox_sized(Checkbox::new(
+                                                ("transfer-multi-tbl", idx),
+                                            ))
                                                 .label(tbl.name.clone())
                                                 .checked(checked)
                                                 .disabled(self.running)
@@ -1030,7 +1033,10 @@ impl TransferDialog {
                         div()
                             .w(px(260.))
                             .font_family(mono)
-                            .child(Input::new(&self.target_table_input).small()),
+                            .child(
+                                Input::new(&self.target_table_input)
+                                    .manta_input(InputSize::Regular),
+                            ),
                     ),
             )
             .child(
@@ -1041,7 +1047,7 @@ impl TransferDialog {
                     .gap_4()
                     .pl(px(88.))
                     .child(
-                        Checkbox::new("transfer-multi-ddl")
+                        checkbox_sized(Checkbox::new("transfer-multi-ddl"))
                             .label("Create tables")
                             .checked(self.create_table)
                             .disabled(self.running)
@@ -1052,7 +1058,7 @@ impl TransferDialog {
                             })),
                     )
                     .child(
-                        Checkbox::new("transfer-multi-ine")
+                        checkbox_sized(Checkbox::new("transfer-multi-ine"))
                             .label("IF NOT EXISTS")
                             .checked(self.if_not_exists)
                             .disabled(self.running || !self.create_table)
@@ -1063,7 +1069,7 @@ impl TransferDialog {
                             })),
                     )
                     .child(
-                        Checkbox::new("transfer-multi-data")
+                        checkbox_sized(Checkbox::new("transfer-multi-data"))
                             .label("Copy data")
                             .checked(self.copy_data)
                             .disabled(self.running)
@@ -1074,7 +1080,7 @@ impl TransferDialog {
                             })),
                     )
                     .child(
-                        Checkbox::new("transfer-multi-cont")
+                        checkbox_sized(Checkbox::new("transfer-multi-cont"))
                             .label("Continue on error")
                             .checked(self.continue_on_error)
                             .disabled(self.running)
@@ -1101,11 +1107,9 @@ impl TransferDialog {
                                 .size(px(14.))
                                 .text_color(rgb(p.danger)),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(Input::new(&self.prod_confirm_input).small()),
-                        ),
+                        .child(div().flex_1().child(
+                            Input::new(&self.prod_confirm_input).manta_input(InputSize::Regular),
+                        )),
                 )
             })
             .when_some(self.multi_outcome.as_ref(), |d, res| match res {
@@ -1414,7 +1418,10 @@ impl Render for TransferDialog {
                         div()
                             .w(px(260.))
                             .font_family(mono.clone())
-                            .child(Input::new(&self.target_table_input).small()),
+                            .child(
+                                Input::new(&self.target_table_input)
+                                    .manta_input(InputSize::Regular),
+                            ),
                     ),
             )
             .child(
@@ -1425,7 +1432,7 @@ impl Render for TransferDialog {
                     .gap_4()
                     .pl(px(88.))
                     .child(
-                        Checkbox::new("transfer-opt-ddl")
+                        checkbox_sized(Checkbox::new("transfer-opt-ddl"))
                             .label("Create table (DDL)")
                             .checked(self.create_table)
                             .disabled(self.running)
@@ -1436,7 +1443,7 @@ impl Render for TransferDialog {
                             })),
                     )
                     .child(
-                        Checkbox::new("transfer-opt-ine")
+                        checkbox_sized(Checkbox::new("transfer-opt-ine"))
                             .label("IF NOT EXISTS")
                             .checked(self.if_not_exists)
                             .disabled(self.running || !self.create_table)
@@ -1447,7 +1454,7 @@ impl Render for TransferDialog {
                             })),
                     )
                     .child(
-                        Checkbox::new("transfer-opt-data")
+                        checkbox_sized(Checkbox::new("transfer-opt-data"))
                             .label("Copy data")
                             .checked(self.copy_data)
                             .disabled(self.running)
@@ -1479,7 +1486,10 @@ impl Render for TransferDialog {
                             .child(
                                 div()
                                     .flex_1()
-                                    .child(Input::new(&self.prod_confirm_input).small()),
+                                    .child(
+                                        Input::new(&self.prod_confirm_input)
+                                            .manta_input(InputSize::Regular),
+                                    ),
                             ),
                     )
                 },

@@ -7,9 +7,10 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
 use manta_app::ui::menu::{DropdownMenuExt as _, MenuItem};
+use manta_app::ui::components::{InputSize, MantaInputExt as _, popover_frame};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_org::{GroupBy, SectionKind, build_sections};
@@ -392,7 +393,7 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                                     .bg(rgb(field_fill(p)))
                                     .child(
                                         Input::new(&shell.conn_filter)
-                                            .small()
+                                            .manta_input(InputSize::Regular)
                                             .h_full()
                                             .appearance(false),
                                     ),
@@ -581,7 +582,7 @@ fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
             .size(ButtonSize::IconSm)
             .selected(shell.help_menu_open),
         )
-        .p_1p5()
+        .map(|pop| popover_frame(pop, cx))
         .when(shell.help_menu_open, |pop| pop.child(render_help_menu(cx)));
 
     let mcp_active = shell.mcp_active();

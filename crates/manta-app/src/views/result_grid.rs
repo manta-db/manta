@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use manta_app::ui::menu::{DropdownMenuExt as _, Menu, MenuItem};
+use manta_app::ui::components::popover_frame;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -1217,7 +1218,7 @@ pub(crate) fn render_columns_popover_button<V: ResultGridHost>(
             .ok();
         })
         .trigger(cols_btn)
-        .p_2p5()
+        .map(|pop| popover_frame(pop, cx))
         .when(grid.columns_popover_open, |pop| {
             pop.child(grid.columns_popover.clone())
         })

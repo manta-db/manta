@@ -5,6 +5,7 @@
 //! shell gathers the items when the palette opens.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use std::cell::Cell;
 
 use gpui_kit::assets::IconName;
@@ -229,7 +230,7 @@ pub fn render(state: &PaletteState, cx: &mut Context<Shell>) -> Stateful<Div> {
                 .border_color(rgb(p.border))
                 .child(
                     div().flex_1().min_w_0().child(
-                        Input::new(&state.search)
+                        Input::new(&state.search).manta_input(InputSize::Large)
                             .cleanable(true)
                             .prefix(Icon::new(IconName::Search).size_4()),
                     ),

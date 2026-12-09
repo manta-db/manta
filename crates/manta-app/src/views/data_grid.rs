@@ -7,6 +7,7 @@
 //! staged cells get the accent tint with an inset border; the selected row is `selected`.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _, checkbox_sized};
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
@@ -19,7 +20,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use manta_app::ui::menu::{ContextMenuExt as _, Menu};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::grid::{
@@ -2047,8 +2048,7 @@ impl Render for ColumnsPopover {
                     .corner_sm()
                     .hover(|s| s.bg(rgb(p.hover)))
                     .child(
-                        Checkbox::new(("col-vis-cb", col_idx))
-                            .small()
+                        checkbox_sized(Checkbox::new(("col-vis-cb", col_idx)))
                             .accessibility_label(item.name.clone())
                             .checked(visible)
                             .disabled(disable_hide)
@@ -2151,7 +2151,7 @@ impl Render for ColumnsPopover {
             .gap_1p5()
             .child(
                 Input::new(&self.search_input)
-                    .small()
+                    .manta_input(InputSize::Regular)
                     .cleanable(true)
                     .prefix(Icon::new(IconName::Search).size_3p5()),
             )

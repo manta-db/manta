@@ -2,6 +2,7 @@
 //! conditional row/cell highlight rules for the Data Grid (`TableView`).
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _, checkbox_sized, popover_frame};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::grid::check_filter;
@@ -1084,7 +1085,7 @@ impl FilterBar {
                 .ok();
             })
             .trigger(filter_trigger)
-            .p_3()
+            .map(|pop| popover_frame(pop, cx))
             .when(builder_open, |pop| {
                 pop.child(self.render_filter_builder_popover(p, mono.clone(), cx))
             });
@@ -1172,7 +1173,7 @@ impl FilterBar {
             .gap_1p5()
             .child(
                 div().flex_1().min_w_0().font_family(mono).child(
-                    Input::new(&self.raw_sql_input).small().prefix(
+                    Input::new(&self.raw_sql_input).manta_input(InputSize::Regular).prefix(
                         div()
                             .flex()
                             .items_center()
@@ -1247,7 +1248,7 @@ impl FilterBar {
                     .ok();
             })
             .trigger(saved_btn)
-            .p_2p5()
+            .map(|pop| popover_frame(pop, cx))
             .when(saved_open, |pop| {
                 pop.child(self.render_saved_filters_popover(p, mono.clone(), cx))
             });
@@ -1278,7 +1279,7 @@ impl FilterBar {
                     .ok();
             })
             .trigger(hi_btn)
-            .p_3()
+            .map(|pop| popover_frame(pop, cx))
             .when(highlights_open, |pop| {
                 pop.child(self.render_highlights_popover(p, mono, cx))
             });
@@ -1513,8 +1514,7 @@ impl FilterBar {
             .gap_1p5()
             .opacity(if rule.enabled { 1.0 } else { 0.55 })
             .child(
-                Checkbox::new(("fb-rule-en", id))
-                    .small()
+                checkbox_sized(Checkbox::new(("fb-rule-en", id)))
                     .checked(rule.enabled)
                     .on_change(cx.listener(move |this, checked: &bool, _, cx| {
                         if let Some(r) = this.draft_rules.iter_mut().find(|r| r.id == id) {
@@ -1959,8 +1959,7 @@ impl FilterBar {
                     .items_center()
                     .gap_1p5()
                     .child(
-                        Checkbox::new(("hi-rule-en", id))
-                            .small()
+                        checkbox_sized(Checkbox::new(("hi-rule-en", id)))
                             .checked(rule.enabled)
                             .on_change(cx.listener(move |this, checked: &bool, _, cx| {
                                 if let Some(r) =
@@ -2043,7 +2042,7 @@ impl FilterBar {
                 .ok();
             })
             .trigger(trigger)
-            .p_1()
+            .map(|pop| popover_frame(pop, cx))
             .when(open, |pop| pop.child(build_content(self, cx)))
             .into_any_element()
     }
@@ -2314,7 +2313,7 @@ impl FilterBar {
                         .flex_1()
                         .min_w_0()
                         .font_family(mono.clone())
-                        .child(Input::new(&inputs.value).small()),
+                        .child(Input::new(&inputs.value).manta_input(InputSize::Regular)),
                 )
                 .child(
                     div()
@@ -2327,7 +2326,7 @@ impl FilterBar {
                         .flex_1()
                         .min_w_0()
                         .font_family(mono)
-                        .child(Input::new(&inputs.value_end).small()),
+                        .child(Input::new(&inputs.value_end).manta_input(InputSize::Regular)),
                 );
         }
 
@@ -2337,7 +2336,7 @@ impl FilterBar {
                 .flex_1()
                 .min_w_0()
                 .font_family(mono.clone())
-                .child(Input::new(&inputs.value).small()),
+                .child(Input::new(&inputs.value).manta_input(InputSize::Regular)),
         )
         .when(!suggestions.is_empty(), |d| {
             let nested_kind = match rule_kind {
@@ -2457,10 +2456,9 @@ impl FilterBar {
                     .items_center()
                     .gap_1p5()
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.save_name_input).small()),
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.save_name_input).manta_input(InputSize::Regular),
+                        ),
                     )
                     .child(
                         primary_button((id_prefix, 1usize), "Save", None)

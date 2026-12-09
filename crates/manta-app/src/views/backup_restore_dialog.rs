@@ -2,6 +2,7 @@
 //! Reuses each connection's saved SSH tunnel, TLS configuration, and keyring credentials.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,9 +13,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::switch::Switch;
+use manta_app::ui::switch::MantaSwitch;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::backup::run::{BackupContext, run_backup, run_restore};
@@ -970,7 +971,7 @@ impl Render for BackupRestoreDialog {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&self.custom_tool_input).small()),
+                        .child(Input::new(&self.custom_tool_input).manta_input(InputSize::Regular)),
                 )
                 .child(
                     ghost_button("browse-custom-tool", "Browse…", Some(IconName::FolderOpen))
@@ -1116,7 +1117,10 @@ impl Render for BackupRestoreDialog {
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .child(Input::new(&self.output_input).small()),
+                                                .child(
+                                                    Input::new(&self.output_input)
+                                                        .manta_input(InputSize::Regular),
+                                                ),
                                         )
                                         .child(
                                             ghost_button(
@@ -1140,7 +1144,7 @@ impl Render for BackupRestoreDialog {
                                     .flex_wrap()
                                     .gap_3()
                                     .child(
-                                        Switch::new("bk-schema")
+                                        MantaSwitch::new("bk-schema")
                                             .checked(self.backup_opts.include_schema)
                                             .label("Include schema (DDL)")
                                             .on_click(cx.listener(|this, v: &bool, _, cx| {
@@ -1152,7 +1156,7 @@ impl Render for BackupRestoreDialog {
                                             })),
                                     )
                                     .child(
-                                        Switch::new("bk-data")
+                                        MantaSwitch::new("bk-data")
                                             .checked(self.backup_opts.include_data)
                                             .label("Include data")
                                             .on_click(cx.listener(|this, v: &bool, _, cx| {
@@ -1161,7 +1165,7 @@ impl Render for BackupRestoreDialog {
                                             })),
                                     )
                                     .child(
-                                        Switch::new("bk-drop")
+                                        MantaSwitch::new("bk-drop")
                                             .checked(self.backup_opts.add_drop)
                                             .disabled(!self.backup_opts.include_schema)
                                             .label("Add DROP statements")
@@ -1172,7 +1176,7 @@ impl Render for BackupRestoreDialog {
                                     )
                                     .when(is_mysql, |d| {
                                         d.child(
-                                            Switch::new("bk-single-tx")
+                                            MantaSwitch::new("bk-single-tx")
                                                 .checked(self.backup_opts.single_transaction)
                                                 .label("Single transaction")
                                                 .on_click(cx.listener(|this, v: &bool, _, cx| {
@@ -1181,7 +1185,7 @@ impl Render for BackupRestoreDialog {
                                                 })),
                                         )
                                         .child(
-                                            Switch::new("bk-routines")
+                                            MantaSwitch::new("bk-routines")
                                                 .checked(self.backup_opts.include_routines)
                                                 .disabled(
                                                     !self.backup_opts.include_schema
@@ -1433,7 +1437,7 @@ impl Render for BackupRestoreDialog {
                                                 .min_w_0()
                                                 .child(
                                                     Input::new(&self.input_file)
-                                                        .small()
+                                                        .manta_input(InputSize::Regular)
                                                         .disabled(read_only),
                                                 ),
                                         )
@@ -1484,7 +1488,7 @@ impl Render for BackupRestoreDialog {
                                             "Clean existing objects before restore (--clean --if-exists)"
                                         };
                                         d.child(
-                                            Switch::new("rs-clean")
+                                            MantaSwitch::new("rs-clean")
                                                 .checked(self.restore_opts.clean_before_restore)
                                                 .disabled(read_only)
                                                 .label(label)
@@ -1496,7 +1500,7 @@ impl Render for BackupRestoreDialog {
                                     })
                                     .when(show_stop, |d| {
                                         d.child(
-                                            Switch::new("rs-stop")
+                                            MantaSwitch::new("rs-stop")
                                                 .checked(self.restore_opts.stop_on_error)
                                                 .disabled(read_only)
                                                 .label("Stop on first error")
@@ -1540,7 +1544,10 @@ impl Render for BackupRestoreDialog {
                                                 self.worktree.database
                                             )),
                                     )
-                                    .child(Input::new(&self.prod_confirm).small()),
+                                    .child(
+                                        Input::new(&self.prod_confirm)
+                                            .manta_input(InputSize::Regular),
+                                    ),
                             )
                         })
                         .into_any_element()

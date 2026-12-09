@@ -1,12 +1,12 @@
 //! Keyboard Shortcuts modal dialog: live search filtering + click-to-rebind custom shortcuts.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use std::collections::BTreeMap;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::Icon;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -182,7 +182,7 @@ impl Render for ShortcutsDialog {
             .child(
                 div().flex_1().min_w_0().child(
                     Input::new(&self.search)
-                        .small()
+                        .manta_input(InputSize::Regular)
                         .prefix(Icon::new(IconName::Search).size_3()),
                 ),
             )

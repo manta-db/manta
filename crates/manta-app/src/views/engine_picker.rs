@@ -2,6 +2,7 @@
 //! state ([`manta_app::connection_dialog::Picker`]) lives on [`ConnectionFormView`].
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::Icon;
@@ -24,7 +25,7 @@ pub fn render_body(view: &ConnectionFormView, cx: &mut Context<ConnectionFormVie
     let visible = view.picker.visible();
     let current = view.picker.current();
     let mut body = div().flex().flex_col().gap_3().child(
-        Input::new(&view.search)
+        Input::new(&view.search).manta_input(InputSize::Regular)
             .cleanable(true)
             .prefix(Icon::new(IconName::Search).size_4()),
     );

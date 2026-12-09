@@ -3,13 +3,14 @@
 //! options menu, the active database's actions menu, and the connect error / SSH host-key prompt.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _};
 
 use gpui_kit::assets::IconName;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::Input;
 use manta_app::ui::menu::{ContextMenuExt as _, DropdownMenuExt as _, Menu, MenuItem};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_org::{
@@ -612,7 +613,7 @@ pub(super) fn group_edit_row(shell: &Shell, p: &Palette) -> Div {
         .gap_0p5()
         .mx(px(6.))
         .mt_1()
-        .child(Input::new(&edit.input).small())
+        .child(Input::new(&edit.input).manta_input(InputSize::Regular))
         .when_some(edit.error.clone(), |d, err| {
             d.child(
                 div()

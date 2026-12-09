@@ -3,6 +3,7 @@
 //! pinned Focus mode, 260px collapsible Right Inspector, and atomic SVG/PNG/Mermaid export.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
@@ -16,7 +17,7 @@ use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use manta_app::ui::menu::{DropdownMenuExt as _, Menu, MenuItem};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Sizable as _, Theme};
+use gpui_kit::component::{Icon, Theme};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::er::export::{ErExportOptions, render_mermaid, render_png, render_svg};
@@ -1532,7 +1533,7 @@ impl ErDiagramView {
             sub_strip_frame(p).child(
                 div().w(px(220.)).min_w(px(96.)).child(
                     Input::new(&self.search_input)
-                        .small()
+                        .manta_input(InputSize::Regular)
                         .prefix(
                             Icon::new(IconName::Search)
                                 .size(px(12.))

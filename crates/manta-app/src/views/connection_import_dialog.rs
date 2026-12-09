@@ -3,6 +3,7 @@
 //! connections from a local project folder.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -676,7 +677,9 @@ impl Render for ImportConnectionsDialog {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(&self.folder_input).small()),
+                                .child(
+                                    Input::new(&self.folder_input).manta_input(InputSize::Regular),
+                                ),
                         )
                         .child(
                             ghost_button(
@@ -956,7 +959,10 @@ impl Render for ImportConnectionsDialog {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Input::new(&self.group_override).small()),
+                                    .child(
+                                        Input::new(&self.group_override)
+                                            .manta_input(InputSize::Regular),
+                                    ),
                             ),
                     )
                     .when_some(self.skipped_summary.clone(), |d, summary| {

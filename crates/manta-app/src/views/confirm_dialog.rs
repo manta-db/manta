@@ -4,9 +4,9 @@
 //! shortcuts do nothing and a click outside the panel only keeps focus in it.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_edit::{DeleteImpact, delete_message};
@@ -420,9 +420,11 @@ pub fn render_table_op(
                             .child(prompt),
                     )
                     .child(
-                        div()
-                            .font_family(mono_font(cx))
-                            .child(Input::new(&state.input).small().disabled(state.running)),
+                        div().font_family(mono_font(cx)).child(
+                            Input::new(&state.input)
+                                .manta_input(InputSize::Regular)
+                                .disabled(state.running),
+                        ),
                     )
                     .when_some(validation_line, |col, (msg, color)| {
                         col.child(

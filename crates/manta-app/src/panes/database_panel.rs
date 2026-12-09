@@ -3,9 +3,10 @@
 //! Routines) with an inline filter; or the connection-level state (connecting, error, empty).
 use gpui_kit::assets::IconName;
 use manta_app::ui::button::{ButtonSize, MantaButton};
+use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use gpui_kit::component::input::Input;
 use manta_app::ui::menu::{ContextMenuExt as _, DropdownMenuExt as _, Menu, MenuItem};
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::ui::chrome::{CornerExt as _, TypeStyleExt, ui_rem};
@@ -154,7 +155,7 @@ fn active_database(
         .child(
             div().flex_1().min_w_0().child(
                 Input::new(&shell.tree_filter)
-                    .small()
+                    .manta_input(InputSize::Regular)
                     .prefix(Icon::new(IconName::Search).size(px(12.))),
             ),
         )
@@ -1514,7 +1515,12 @@ fn linked_sql_folder_section(
                         cx.stop_propagation();
                     }
                 }))
-                .child(div().flex_1().min_w_0().child(Input::new(input).small()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(input).manta_input(InputSize::Regular)),
+                )
                 .child(
                     icon_button("linked-sql-new-ok", IconName::Check, "Create")
                         .size(ButtonSize::IconSm)
@@ -1625,7 +1631,12 @@ fn table_folders_section(
                                 cx.stop_propagation();
                             }
                         }))
-                        .child(div().flex_1().min_w_0().child(Input::new(input).small()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(input).manta_input(InputSize::Regular)),
+                        )
                         .child(
                             icon_button("new-folder-ok", IconName::Check, "Create")
                                 .size(ButtonSize::IconSm)

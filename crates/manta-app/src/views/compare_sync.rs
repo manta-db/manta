@@ -11,6 +11,7 @@
 //!    and bottom-left tab-local Toast.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _, checkbox_sized, popover_frame};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
@@ -27,9 +28,7 @@ use manta_app::ui::menu::{DropdownMenuExt as _, MenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{
-    Disableable as _, Icon, Sizable as _,
-};
+use gpui_kit::component::{Disableable as _, Icon};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::compare::presets::{ComparePreset, ComparePresetStore, PresetEndpoint};
@@ -1912,7 +1911,7 @@ impl CompareSyncView {
                     .items_center()
                     .child(
                         Input::new(&self.search_input)
-                            .small()
+                            .manta_input(InputSize::Regular)
                             .prefix(Icon::new(IconName::Search).size(px(12.)).text_color(rgb(p.muted)))
                             .when(has_search, |inp| {
                                 inp.suffix(
@@ -2221,8 +2220,9 @@ impl CompareSyncView {
                                                         },
                                                     )
                                                     .child(
-                                                        Checkbox::new(("cmp-tbl-cb", orig_idx))
-                                                            .small()
+                                                        checkbox_sized(Checkbox::new(
+                                                            ("cmp-tbl-cb", orig_idx),
+                                                        ))
                                                             .checked(checked)
                                                             .indeterminate(indeterminate)
                                                             .disabled(disabled)
@@ -2348,8 +2348,9 @@ impl CompareSyncView {
                                                         },
                                                     )
                                                     .child(
-                                                        Checkbox::new(("cmp-obj-cb", orig_idx))
-                                                            .small()
+                                                        checkbox_sized(Checkbox::new(
+                                                            ("cmp-obj-cb", orig_idx),
+                                                        ))
                                                             .checked(obj.checked)
                                                             .disabled(disabled)
                                                             .accessibility_label(format!(
@@ -2790,8 +2791,7 @@ impl CompareSyncView {
                     .min_w_0()
                     .when(table.status != DiffStatus::Identical, |d| {
                         d.child(
-                            Checkbox::new(("cmp-detail-tbl-cb", table_idx))
-                                .small()
+                            checkbox_sized(Checkbox::new(("cmp-detail-tbl-cb", table_idx)))
                                 .checked(checked)
                                 .indeterminate(indeterminate)
                                 .disabled(cb_disabled)
@@ -2931,8 +2931,7 @@ impl CompareSyncView {
                 .type_role(TypeRole::Body)
                 .child(
                     div().w(px(22.)).flex_none().child(
-                        Checkbox::new(("cmp-item-cb", table_idx * 4096 + item_idx))
-                            .small()
+                        checkbox_sized(Checkbox::new(("cmp-item-cb", table_idx * 4096 + item_idx)))
                             .checked(item.checked)
                             .disabled(item_disabled)
                             .accessibility_label(format!("Select {}", item.name))
@@ -3492,7 +3491,7 @@ impl CompareSyncView {
                         .ok();
                 })
                 .trigger(keys_trigger)
-                .p_1p5()
+                .map(|pop| popover_frame(pop, cx))
                 .child(
                     div()
                         .id("compare-rows-keys-list")
@@ -3536,8 +3535,7 @@ impl CompareSyncView {
                                                     cx.stop_propagation();
                                                 })
                                                 .child(
-                                                    Checkbox::new(("cmp-key-cb", i))
-                                                        .small()
+                                                    checkbox_sized(Checkbox::new(("cmp-key-cb", i)))
                                                         .checked(is_checked)
                                                         .accessibility_label(format!(
                                                             "Use key column {}",
@@ -3638,7 +3636,7 @@ impl CompareSyncView {
                     })
                     .child(
                         Input::new(&self.where_input)
-                            .small()
+                            .manta_input(InputSize::Regular)
                             .disabled(disabled)
                             .prefix(
                                 div()
@@ -3892,8 +3890,7 @@ impl CompareSyncView {
                                         .border_r_1()
                                         .border_color(rgb(p_copy.grid_line))
                                         .child(
-                                            Checkbox::new(("cmp-row-cb", orig_idx))
-                                                .small()
+                                            checkbox_sized(Checkbox::new(("cmp-row-cb", orig_idx)))
                                                 .checked(entry.checked)
                                                 .disabled(cb_disabled)
                                                 .accessibility_label(format!(
@@ -4597,7 +4594,10 @@ impl CompareSyncView {
                         .child(
                             div()
                                 .font_family(mono)
-                                .child(Input::new(&self.prod_confirm_input).small()),
+                                .child(
+                                    Input::new(&self.prod_confirm_input)
+                                        .manta_input(InputSize::Regular),
+                                ),
                         ),
                 )
             });
@@ -4830,11 +4830,9 @@ impl Render for CompareSyncView {
                                 .text_color(rgb(p.muted))
                                 .child("Save preset:"),
                         )
-                        .child(
-                            div()
-                                .w(px(260.))
-                                .child(Input::new(&self.preset_name_input).small()),
-                        )
+                        .child(div().w(px(260.)).child(
+                            Input::new(&self.preset_name_input).manta_input(InputSize::Regular),
+                        ))
                         .child(
                             primary_button("cmp-preset-save-ok", "Save", Some(IconName::Check))
                                 .disabled(name_empty)

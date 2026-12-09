@@ -14,6 +14,7 @@
 //! Analyze (Ctrl+Shift+E, PostgreSQL and MySQL) really runs it, read-only, to measure it.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _, popover_frame};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -28,7 +29,7 @@ use gpui_kit::component::input::{
 };
 use manta_app::ui::menu::{DropdownMenuExt as _, Menu, MenuItem};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lsp_types::{
@@ -1761,7 +1762,11 @@ impl QueryView {
                             .items_center()
                             .gap_1()
                             .child(div().font_family(mono.clone()).child(format!(":{name}")))
-                            .child(div().w(ui_rem(140.)).child(Input::new(input).small())),
+                            .child(
+                                div()
+                                    .w(ui_rem(140.))
+                                    .child(Input::new(input).manta_input(InputSize::Regular)),
+                            ),
                     )
                 })),
         )
@@ -2120,7 +2125,7 @@ impl QueryView {
                 .on_action(
                     cx.listener(|this, _: &CloseOverlay, window, cx| this.close_naming(window, cx)),
                 )
-                .child(div().w(px(200.)).child(Input::new(input).small()))
+                .child(div().w(px(200.)).child(Input::new(input).manta_input(InputSize::Regular)))
                 .child(primary_button("query-save-confirm", "Save", None).on_click(
                     cx.listener(|this, _: &ClickEvent, window, cx| this.confirm_name(window, cx)),
                 ))
@@ -2681,7 +2686,7 @@ impl ResultGridHost for QueryView {
                 }
             })
             .trigger(fk_peek::CellAnchor(cell_el))
-            .p_2()
+            .map(|pop| popover_frame(pop, cx))
             .child(fk_peek::peek_popover_card(
                 &p,
                 pop_target,

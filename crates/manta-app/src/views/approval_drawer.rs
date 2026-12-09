@@ -8,10 +8,11 @@
 //! approved statement (and re-checks an edited one against the policy).
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use gpui_kit::assets::IconName;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
-use gpui_kit::component::{Icon, Sizable as _, Theme};
+use gpui_kit::component::{Icon, Theme};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::state::{
@@ -344,9 +345,11 @@ impl ApprovalCard {
             ),
             Mode::Reject => row
                 .child(
-                    div()
-                        .w_full()
-                        .child(Input::new(&self.note).small().disabled(off)),
+                    div().w_full().child(
+                        Input::new(&self.note)
+                            .manta_input(InputSize::Regular)
+                            .disabled(off),
+                    ),
                 )
                 .child(cancel_button(off, cx))
                 .child(

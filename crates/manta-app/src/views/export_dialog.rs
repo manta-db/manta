@@ -8,6 +8,7 @@
 //! cancels.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
@@ -15,9 +16,7 @@ use gpui_kit::base::{Checkbox, CheckboxState, FocusTrapElement as _, Radio};
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{
-    Icon, Sizable as _, ThemeStyled as _,
-};
+use gpui_kit::component::{Icon, ThemeStyled as _};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use manta_app::export::dialog::{ExportDialogModel, ExportOrigin, RowsChoice, thousands};
@@ -360,7 +359,7 @@ impl ExportDialog {
                     div()
                         .w(px(220.))
                         .font_family(mono_font(cx))
-                        .child(Input::new(&self.table_input).small()),
+                        .child(Input::new(&self.table_input).manta_input(InputSize::Regular)),
                     p,
                 ))
                 // Why Export… is off, where the keyboard user is.

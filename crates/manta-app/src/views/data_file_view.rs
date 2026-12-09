@@ -9,7 +9,7 @@ use std::rc::Rc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use manta_app::ui::menu::{DropdownMenuExt as _, MenuItem};
-use gpui_kit::component::Sizable as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::chart::format_compact_num;
@@ -579,7 +579,7 @@ impl Render for DataFileView {
                     div()
                         .w(px(200.))
                         .min_w(px(80.))
-                        .child(Input::new(&self.filter_input).small()),
+                        .child(Input::new(&self.filter_input).manta_input(InputSize::Regular)),
                 )
             })
             .when(!save_in_menu, |d| {
@@ -604,10 +604,12 @@ impl Render for DataFileView {
             );
 
         let filter_strip = filter_in_strip.then(|| {
-            sub_strip_frame(&p)
-                .w_full()
-                .min_w_0()
-                .child(div().flex_1().min_w_0().child(Input::new(&self.filter_input).small()))
+            sub_strip_frame(&p).w_full().min_w_0().child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.filter_input).manta_input(InputSize::Regular)),
+            )
         });
 
         let discard_banner = self.confirm_discard.then(|| {
@@ -663,7 +665,7 @@ impl Render for DataFileView {
                     div()
                         .flex_1()
                         .min_w(px(200.))
-                        .child(Input::new(&self.sql_input).small()),
+                        .child(Input::new(&self.sql_input).manta_input(InputSize::Regular)),
                 )
                 .child(
                     primary_button("df-sql-run", "Run SQL", Some(IconName::Play))
@@ -732,8 +734,16 @@ impl Render for DataFileView {
             sub_strip_frame(&p)
                 .type_role(TypeRole::Secondary)
                 .child(col_picker)
-                .child(div().w(px(170.)).child(Input::new(&self.find_input).small()))
-                .child(div().w(px(170.)).child(Input::new(&self.replace_input).small()))
+                .child(
+                    div()
+                        .w(px(170.))
+                        .child(Input::new(&self.find_input).manta_input(InputSize::Regular)),
+                )
+                .child(
+                    div()
+                        .w(px(170.))
+                        .child(Input::new(&self.replace_input).manta_input(InputSize::Regular)),
+                )
                 .child(
                     primary_button("df-replace-all", "Replace All", None)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {

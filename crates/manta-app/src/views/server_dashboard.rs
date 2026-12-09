@@ -7,6 +7,7 @@
 //!   and inline output display.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -16,8 +17,7 @@ use gpui_kit::assets::IconName;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use manta_app::ui::menu::{DropdownMenuExt as _, MenuItem};
-use gpui_kit::component::switch::Switch;
-use gpui_kit::component::Sizable as _;
+use manta_app::ui::switch::MantaSwitch;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
@@ -1087,8 +1087,7 @@ impl ServerDashboardView {
             })
             .when(is_inline(SdControl::ActiveOnly), |d| {
                 d.child(
-                    Switch::new("sd-active-only")
-                        .small()
+                    MantaSwitch::new("sd-active-only")
                         .checked(self.active_only)
                         .label("Active only")
                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
@@ -1099,8 +1098,7 @@ impl ServerDashboardView {
             })
             .when(is_inline(SdControl::AutoRefresh), |d| {
                 d.child(
-                    Switch::new("sd-auto-refresh")
-                        .small()
+                    MantaSwitch::new("sd-auto-refresh")
                         .checked(self.auto_refresh)
                         .label("Auto 5s")
                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
@@ -1165,8 +1163,14 @@ impl ServerDashboardView {
             DashboardSubTab::Maintenance => return None,
         };
         let typed = !input.read(cx).value().is_empty();
-        (self.search_open || typed)
-            .then(|| sub_strip_frame(p).child(div().w(px(260.)).min_w(px(96.)).child(Input::new(input).small())))
+        (self.search_open || typed).then(|| {
+            sub_strip_frame(p).child(
+                div()
+                    .w(px(260.))
+                    .min_w(px(96.))
+                    .child(Input::new(input).manta_input(InputSize::Regular)),
+            )
+        })
     }
 
     fn render_sessions(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -2121,11 +2125,9 @@ impl ServerDashboardView {
                             }),
                     )
                     .when(self.grant_scope == GrantScopeKind::Columns, |d| {
-                        d.child(
-                            div()
-                                .max_w(px(360.))
-                                .child(Input::new(&self.grant_columns_input).small()),
-                        )
+                        d.child(div().max_w(px(360.)).child(
+                            Input::new(&self.grant_columns_input).manta_input(InputSize::Regular),
+                        ))
                     })
                     .child(
                         div()

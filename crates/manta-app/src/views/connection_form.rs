@@ -3,6 +3,7 @@
 //! [`ConnectionStore`] off the UI thread.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -11,7 +12,7 @@ use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::Icon;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use manta_app::ui::menu::{DropdownMenuExt as _, MenuItem};
-use gpui_kit::component::switch::Switch;
+use manta_app::ui::switch::MantaSwitch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Sizable as _;
@@ -1106,7 +1107,7 @@ impl ConnectionFormView {
             .flex_col()
             .gap_1()
             .child(field_label(label, p))
-            .child(Input::new(input).small().disabled(disabled))
+            .child(Input::new(input).manta_input(InputSize::Regular).disabled(disabled))
             .when_some(error, |d, msg| {
                 d.child(
                     div()
@@ -1146,7 +1147,10 @@ impl ConnectionFormView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(which.input(&self.inputs)).small()),
+                            .child(
+                                Input::new(which.input(&self.inputs))
+                                    .manta_input(InputSize::Regular),
+                            ),
                     )
                     .when(clearable, |d| {
                         d.child(
@@ -1238,7 +1242,7 @@ impl ConnectionFormView {
                     ),
             )
             .child(
-                Switch::new("pin-favorite")
+                MantaSwitch::new("pin-favorite")
                     .checked(self.model.favorite)
                     .label("Pin to Favorites")
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
@@ -1352,7 +1356,7 @@ impl ConnectionFormView {
                         .flex_col()
                         .gap_1()
                         .child(field_label("URL", &p))
-                        .child(Input::new(&self.url_input).small())
+                        .child(Input::new(&self.url_input).manta_input(InputSize::Regular))
                         .when_some(self.url_error.clone(), |d, msg| {
                             d.child(
                                 div()
@@ -1672,7 +1676,7 @@ impl ConnectionFormView {
                         .border_t_1()
                         .border_color(rgb(p.border))
                         .child(
-                            Switch::new("ssh-jump-enabled")
+                            MantaSwitch::new("ssh-jump-enabled")
                                 .checked(jump_enabled)
                                 .label("Connect via jump host (bastion)")
                                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
@@ -1818,7 +1822,7 @@ impl ConnectionFormView {
         let enabled = self.model.tls_enabled;
         tab_body()
             .child(
-                Switch::new("tls-enabled")
+                MantaSwitch::new("tls-enabled")
                     .checked(enabled)
                     .label("Encrypt with TLS")
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
@@ -1842,7 +1846,7 @@ impl ConnectionFormView {
                         cx,
                     ))
                     .child(
-                        Switch::new("tls-accept-invalid")
+                        MantaSwitch::new("tls-accept-invalid")
                             .checked(self.model.tls_accept_invalid_certs)
                             .label("Accept invalid server certificates (insecure)")
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
@@ -1865,10 +1869,9 @@ impl ConnectionFormView {
                     .items_center()
                     .gap_2()
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.inputs.repo_path).small()),
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.inputs.repo_path).manta_input(InputSize::Regular),
+                        ),
                     )
                     .child(
                         ghost_button("pick-repo", "Choose…", Some(IconName::FolderOpen)).on_click(
@@ -1902,7 +1905,7 @@ impl ConnectionFormView {
                     }),
             )
             .child(
-                Switch::new("read-only")
+                MantaSwitch::new("read-only")
                     .checked(mode == AccessMode::ReadOnly)
                     .label("Read-only")
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
@@ -1915,7 +1918,7 @@ impl ConnectionFormView {
                     })),
             )
             .child(
-                Switch::new("auto-approve")
+                MantaSwitch::new("auto-approve")
                     .checked(mode == AccessMode::AutoApprove)
                     .label("Auto-approve AI writes")
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {

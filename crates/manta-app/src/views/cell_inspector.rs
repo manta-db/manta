@@ -5,6 +5,7 @@
 //! vertical `Row` editing, draft row `DEFAULT`/`NULL` controls, FK peeks, and `Referenced by`.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _, checkbox_sized, popover_frame};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -1866,16 +1867,15 @@ impl CellInspector {
                         )
                         .when(*is_obj, |d| {
                             d.child(
-                                div()
-                                    .font_family(mono.clone())
-                                    .child(Input::new(&self.json_add_key_input).small()),
+                                div().font_family(mono.clone()).child(
+                                    Input::new(&self.json_add_key_input)
+                                        .manta_input(InputSize::Regular),
+                                ),
                             )
                         })
-                        .child(
-                            div()
-                                .font_family(mono.clone())
-                                .child(Input::new(&self.json_add_val_input).small()),
-                        )
+                        .child(div().font_family(mono.clone()).child(
+                            Input::new(&self.json_add_val_input).manta_input(InputSize::Regular),
+                        ))
                         .child(
                             div()
                                 .flex()
@@ -1964,7 +1964,7 @@ impl CellInspector {
                         .flex_1()
                         .min_w_0()
                         .font_family(mono.clone())
-                        .child(Input::new(&self.json_leaf_input).small()),
+                        .child(Input::new(&self.json_leaf_input).manta_input(InputSize::Regular)),
                 )
                 .child(
                     icon_button(("insp-leaf-ok", idx), IconName::Check, "Stage value")
@@ -2270,7 +2270,11 @@ impl CellInspector {
                                         .flex_1()
                                         .min_w_0()
                                         .font_family(mono.clone())
-                                        .child(Input::new(inp).small().disabled(!editable))
+                                        .child(
+                                            Input::new(inp)
+                                                .manta_input(InputSize::Regular)
+                                                .disabled(!editable),
+                                        )
                                         .into_any_element()
                                 } else {
                                     div().flex_1().into_any_element()
@@ -2662,7 +2666,7 @@ impl CellInspector {
             .when(col.enum_values.len() > ENUM_SEARCH_THRESHOLD, |d| {
                 d.child(
                     Input::new(&self.enum_search_input)
-                        .small()
+                        .manta_input(InputSize::Regular)
                         .cleanable(true)
                         .prefix(Icon::new(IconName::Search).size_3p5()),
                 )
@@ -2769,8 +2773,7 @@ impl CellInspector {
                     .children(col.enum_values.iter().enumerate().map(|(i, val)| {
                         let checked = self.set_selected.contains(val.as_str());
                         let owned = val.clone();
-                        Checkbox::new(("insp-set-cb", i))
-                            .small()
+                        checkbox_sized(Checkbox::new(("insp-set-cb", i)))
                             .w_full()
                             .disabled(!editable)
                             .font_family(mono.clone())
@@ -3009,11 +3012,11 @@ impl CellInspector {
                         .gap_2()
                         .child(div().type_role(TypeRole::Body).text_color(rgb(p.muted)).child("Time"))
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_family(mono)
-                                .child(Input::new(&self.cal_time_input).small().disabled(!editable)),
+                            div().flex_1().min_w_0().font_family(mono).child(
+                                Input::new(&self.cal_time_input)
+                                    .manta_input(InputSize::Regular)
+                                    .disabled(!editable),
+                            ),
                         ),
                 )
                 .when_some(self.cal_time_error.clone(), |d, err| {
@@ -3078,9 +3081,11 @@ impl CellInspector {
             .flex_col()
             .gap_1p5()
             .child(
-                div()
-                    .font_family(mono)
-                    .child(Input::new(&self.scalar_input).small().readonly(!editable)),
+                div().font_family(mono).child(
+                    Input::new(&self.scalar_input)
+                        .manta_input(InputSize::Regular)
+                        .readonly(!editable),
+                ),
             )
             .when_some(self.scalar_error.clone(), |d, err| {
                 d.child(inline_error_banner(p, err))
@@ -3231,7 +3236,7 @@ impl CellInspector {
             .child(
                 div().flex_1().min_w(px(64.)).child(
                     Input::new(&self.row_filter_input)
-                        .small()
+                        .manta_input(InputSize::Regular)
                         .cleanable(true)
                         .prefix(Icon::new(IconName::Search).size_3()),
                 ),
@@ -3735,7 +3740,7 @@ impl CellInspector {
                         .ok();
                     })
                     .trigger(trigger)
-                    .p_1()
+                    .map(|pop| popover_frame(pop, cx))
                     .when(open, |pop| {
                         pop.child(
                             div()
@@ -3821,7 +3826,7 @@ impl CellInspector {
                         .ok();
                     })
                     .trigger(trigger)
-                    .p_2()
+                    .map(|pop| popover_frame(pop, cx))
                     .when(open, |pop| {
                         let members_apply = members.clone();
                         pop.child(
@@ -3842,8 +3847,8 @@ impl CellInspector {
                                             let checked =
                                                 self.row_set_selected.contains(val.as_str());
                                             let owned = val.clone();
-                                            Checkbox::new(("insp-row-set-cb", c * 1024 + si))
-                                                .small()
+                                            let id = ("insp-row-set-cb", c * 1024 + si);
+                                            checkbox_sized(Checkbox::new(id))
                                                 .font_family(mono.clone())
                                                 .checked(checked)
                                                 .label(val)
@@ -3891,7 +3896,7 @@ impl CellInspector {
                             d.corner_sm()
                                 .bg(with_alpha(p.staged, p.staged_bg_alpha))
                         })
-                        .child(Input::new(input).small())
+                        .child(Input::new(input).manta_input(InputSize::Regular))
                         .into_any_element()
                 } else {
                     let summary = match state {

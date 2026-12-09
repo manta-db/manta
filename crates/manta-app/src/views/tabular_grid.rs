@@ -3,6 +3,7 @@
 //! A Schema tab hosts [`StructureEditor`] alone. All driver calls run on the tokio runtime.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _, popover_frame};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -17,7 +18,6 @@ use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use manta_app::ui::menu::{DropdownMenuExt as _, Menu, MenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
@@ -2290,7 +2290,11 @@ impl TableView {
                 .border_b_1()
                 .border_color(rgb(p.border))
                 .type_role(TypeRole::Secondary)
-                .child(div().w(px(200.)).child(Input::new(&find.query).small()))
+                .child(
+                    div()
+                        .w(px(200.))
+                        .child(Input::new(&find.query).manta_input(InputSize::Regular)),
+                )
                 .child(div().min_w(px(64.)).text_color(rgb(p.muted)).child(count))
                 .child(
                     icon_button(
@@ -2309,7 +2313,11 @@ impl TableView {
                         }),
                     ),
                 )
-                .child(div().w(px(200.)).child(Input::new(&find.replace).small()))
+                .child(
+                    div()
+                        .w(px(200.))
+                        .child(Input::new(&find.replace).manta_input(InputSize::Regular)),
+                )
                 .child(
                     ghost_button("find-replace", "Replace", None)
                         .disabled(!can_replace)
@@ -3532,7 +3540,7 @@ impl TableView {
                     .ok();
             })
             .trigger(cols_btn)
-            .p_2p5()
+            .map(|pop| popover_frame(pop, cx))
             .when(self.columns_popover_open, |pop| {
                 pop.child(self.columns_popover.clone())
             });
@@ -4349,6 +4357,7 @@ impl TableView {
         row: GridRow,
         col: usize,
         weak_self: &WeakEntity<Self>,
+        cx: &App,
     ) -> AnyElement {
         let Some(((pr, pc), ref picker, _)) = self.inline_picker else {
             return cell_el;
@@ -4368,7 +4377,7 @@ impl TableView {
                 }
             })
             .trigger(fk_peek::CellAnchor(cell_el))
-            .p_2()
+            .map(|pop| popover_frame(pop, cx))
             .child(picker.clone())
             .into_any_element()
     }
@@ -4821,7 +4830,10 @@ impl TableView {
                                     .on_action(
                                         cx.listener(|this, _: &Escape, _, cx| this.cancel_edit(cx)),
                                     )
-                                    .child(Input::new(&self.edit_input).small()),
+                                    .child(
+                                        Input::new(&self.edit_input)
+                                            .manta_input(InputSize::Regular),
+                                    ),
                             )
                         } else {
                             let content = match &val_opt {
@@ -4870,7 +4882,7 @@ impl TableView {
                                 }),
                             )
                             .into_any_element();
-                        self.wrap_inline_picker(cell_el, cell_id, grid_row, c, &weak_self)
+                        self.wrap_inline_picker(cell_el, cell_id, grid_row, c, &weak_self, cx)
                     });
                     if !pinned_zone {
                         visible_tones
@@ -5007,7 +5019,9 @@ impl TableView {
                                 .on_action(
                                     cx.listener(|this, _: &Escape, _, cx| this.cancel_edit(cx)),
                                 )
-                                .child(Input::new(&self.edit_input).small()),
+                                .child(
+                                    Input::new(&self.edit_input).manta_input(InputSize::Regular),
+                                ),
                         )
                     } else {
                         cell.child(data_grid::rich_cell_value(&p, kind, value, staged.is_some()))
@@ -5064,7 +5078,7 @@ impl TableView {
                                 }
                             })
                             .trigger(fk_peek::CellAnchor(cell_el))
-                            .p_2()
+                            .map(|pop| popover_frame(pop, cx))
                             .child(fk_peek::peek_popover_card(
                                 &p,
                                 target,
@@ -5082,7 +5096,7 @@ impl TableView {
                             ))
                             .into_any_element()
                     } else {
-                        self.wrap_inline_picker(cell_el, cell_id, grid_row, c, &weak_self)
+                        self.wrap_inline_picker(cell_el, cell_id, grid_row, c, &weak_self, cx)
                     }
                 });
                 let row = data_grid::body_row_with_metrics(&p, r, tone, m);
@@ -5597,7 +5611,7 @@ impl TableView {
                                 this.grid_focus.focus(window, cx);
                                 cx.notify();
                             }))
-                            .child(Input::new(&self.page_input).small()),
+                            .child(Input::new(&self.page_input).manta_input(InputSize::Regular)),
                     )
                     .when_some(pages_total, |d, total_p| {
                         d.child(

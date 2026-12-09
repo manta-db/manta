@@ -3,12 +3,12 @@
 //! right the selected run's whole SQL, its details and Load.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use chrono::Local;
 use gpui_kit::assets::IconName;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::{Editor, EditorState, Escape, Input, InputEvent, InputState};
 use manta_app::ui::menu::{DropdownMenuExt as _, MenuItem};
-use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::history::format::{
@@ -657,7 +657,7 @@ impl HistoryDrawer {
                 div()
                     .flex_1()
                     .min_w(px(120.))
-                    .child(Input::new(&self.search).small()),
+                    .child(Input::new(&self.search).manta_input(InputSize::Regular)),
             )
             .child(scope_menu)
             .child(outcome_menu)
