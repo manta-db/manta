@@ -26,6 +26,21 @@ const BRAND: &[(&str, &[u8])] = &[
     ),
 ];
 
+/// Concave feet beside the active tab (herdr `sheet-tabs`).
+pub const TAB_FOOT_LEFT_ASSET: &str = "icons/tab-foot-left.svg";
+pub const TAB_FOOT_RIGHT_ASSET: &str = "icons/tab-foot-right.svg";
+
+const TAB_FEET: &[(&str, &[u8])] = &[
+    (
+        TAB_FOOT_LEFT_ASSET,
+        include_bytes!("../../assets/icons/tab-foot-left.svg"),
+    ),
+    (
+        TAB_FOOT_RIGHT_ASSET,
+        include_bytes!("../../assets/icons/tab-foot-right.svg"),
+    ),
+];
+
 /// Geist (UI) and JetBrains Mono (code), SIL OFL 1.1 (licences beside the files).
 pub const FONTS: &[(&str, &[u8])] = &[
     (
@@ -84,6 +99,9 @@ impl AssetSource for MantaAssets {
                 .find(|(p, _)| *p == path)
                 .map(|(_, bytes)| Cow::Borrowed(*bytes)));
         }
+        if let Some((_, bytes)) = TAB_FEET.iter().find(|(p, _)| *p == path) {
+            return Ok(Some(Cow::Borrowed(*bytes)));
+        }
         AllAssets.load(path)
     }
 
@@ -91,6 +109,7 @@ impl AssetSource for MantaAssets {
         let mut paths: Vec<SharedString> = LOGO
             .iter()
             .chain(BRAND.iter())
+            .chain(TAB_FEET.iter())
             .filter(|(p, _)| p.starts_with(path))
             .map(|(p, _)| SharedString::from(*p))
             .collect();

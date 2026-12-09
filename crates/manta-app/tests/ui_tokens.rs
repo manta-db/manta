@@ -1,5 +1,5 @@
 use manta_app::ui::tokens::{
-    RADIUS_LG, RADIUS_MD, RADIUS_SM, canvas_color, field_fill, field_hover_fill, TAB_ROW_HEIGHT, PANE_HEADER_HEIGHT,
+    RADIUS_LG, RADIUS_MD, RADIUS_SM, canvas_color, field_fill, field_hover_fill, TAB_ROW_HEIGHT, TAB_FOOT, TAB_PAD_X, TAB_RADIUS, PANE_HEADER_HEIGHT,
     PANE_FOOTER_HEIGHT, STATUS_BAR_HEIGHT, SIDEBAR_HEADER_HEIGHT, CARD_GAP,
     BASE_REM_PX, DARK, DEFAULT_MONO_FONT_SIZE, EXPLORER_DEFAULT_WIDTH, EXPLORER_MAX_WIDTH,
     EXPLORER_MIN_WIDTH, GridDensity, LIGHT, MAX_MONO_FONT_SIZE, MIN_MONO_FONT_SIZE,
@@ -550,4 +550,11 @@ fn blend(fg: u32, bg: u32, alpha: f32) -> u32 {
         ((f * alpha + b * (1.0 - alpha)).round() as u32) << shift
     };
     ch(16) | ch(8) | ch(0)
+}
+
+#[test]
+fn sheet_tab_metrics_match_herdr() {
+    assert_eq!((TAB_HEIGHT, TAB_FOOT, TAB_PAD_X, TAB_RADIUS), (35., 9., 13., 9.));
+    // Manta's row is 46 (it lines up with the sidebar header), 4 taller than herdr's 42.
+    assert_eq!(TAB_ROW_HEIGHT - TAB_HEIGHT, 11.);
 }

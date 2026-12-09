@@ -270,7 +270,9 @@ impl<'de> serde::Deserialize<'de> for UiScale {
             type Value = UiScale;
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a UI scale string (\"s90\"..\"s130\") or integer percentage (90..=130)")
+                f.write_str(
+                    "a UI scale string (\"s90\"..\"s130\") or integer percentage (90..=130)",
+                )
             }
 
             fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
@@ -319,6 +321,10 @@ pub const EXPLORER_MIN_WIDTH: f32 = 180.0;
 pub const EXPLORER_MAX_WIDTH: f32 = 480.0;
 pub const TAB_ROW_HEIGHT: f32 = 46.0;
 pub const TAB_HEIGHT: f32 = 35.0;
+/// Side of the concave foot beside the active tab, which is also its slot's side padding.
+pub const TAB_FOOT: f32 = 9.0;
+pub const TAB_PAD_X: f32 = 13.0;
+pub const TAB_RADIUS: f32 = RADIUS_TAB;
 pub const PANE_HEADER_HEIGHT: f32 = 32.0;
 pub const PANE_FOOTER_HEIGHT: f32 = 26.0;
 pub const STATUS_BAR_HEIGHT: f32 = 28.0;

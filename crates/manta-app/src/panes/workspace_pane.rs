@@ -31,7 +31,8 @@ use manta_app::ui::components::{
     outline_button, primary_button,
 };
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::{CARD_GAP, Palette, RADIUS_LG, TAB_HEIGHT, TAB_ROW_HEIGHT, TypeRole};
+use manta_app::ui::tokens::{CARD_GAP, Palette, RADIUS_LG, TAB_FOOT, TAB_HEIGHT, TAB_PAD_X, TAB_ROW_HEIGHT, TypeRole};
+use manta_app::ui::assets::{TAB_FOOT_LEFT_ASSET, TAB_FOOT_RIGHT_ASSET};
 use manta_app::ui::window_chrome::ChromeLayout;
 use manta_core::approval::ApprovalState;
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
@@ -665,7 +666,7 @@ pub fn first_tab_joins_surface(shell: &Shell) -> bool {
     !shell.ui_prefs.explorer_collapsed
         && shown_worktree(shell).is_some_and(|(_, worktree)| {
             let layouts = worktree.layouts();
-            layouts.tabs().first().map(|l| l.id) == layouts.active()
+            layouts.shown_tabs().first().copied() == layouts.active()
                 && layouts.active().is_some()
         })
 }
@@ -795,9 +796,11 @@ fn layout_tab_item(
     worktree: &WorktreeState,
     layout: &LayoutTab,
     cx: &mut Context<Shell>,
-) -> Stateful<Div> {
+) -> Div {
     let p = palette(cx);
     let active = worktree.layouts().active() == Some(layout.id);
+    // The first shown tab sits on the surface's left edge: no left foot there.
+    let left_foot = !(active && first_tab_joins_surface(shell));
     let lead = worktree
         .layout_lead(layout.id)
         .and_then(|id| worktree.tabs.iter().find(|t| t.id == id));
@@ -817,18 +820,15 @@ fn layout_tab_item(
         layout: id,
         title: lead.map_or_else(SharedString::default, |t| tab_label(shell, key, t).into()),
     };
-    div()
+    let tab = div()
         .id(name.clone())
         .group(name.clone())
         .flex()
         .min_w_0()
         .items_center()
         .gap(ui_rem(7.))
-        // Browser-style: the tab reaches the row's bottom edge, where the content surface
-        // starts, so the active one (filled with the surface colour) joins it.
-        .self_end()
         .h(ui_rem(TAB_HEIGHT))
-        .px(ui_rem(13.))
+        .px(ui_rem(TAB_PAD_X))
         .corner_tab_top()
         .cursor_pointer()
         .type_role(TypeRole::Control)
@@ -932,7 +932,31 @@ fn layout_tab_item(
                         this.request_close_layout(&close_key, id, window, cx);
                     })),
                 ),
-        )
+        );
+    // Browser-style: the slot reaches the row's bottom edge, where the content surface starts,
+    // so the active tab (sheet colour) and its two concave feet join it.
+    let foot = |asset: &'static str| {
+        svg()
+            .path(asset)
+            .absolute()
+            .bottom_0()
+            .size(ui_rem(TAB_FOOT))
+            .text_color(rgb(p.bg))
+    };
+    div()
+        .relative()
+        .flex()
+        .flex_none()
+        .min_w_0()
+        .self_end()
+        .h(ui_rem(TAB_HEIGHT))
+        .when(active, |d| {
+            d.pr(ui_rem(TAB_FOOT))
+                .when(left_foot, |d| d.pl(ui_rem(TAB_FOOT)))
+                .when(left_foot, |d| d.child(foot(TAB_FOOT_LEFT_ASSET).left_0()))
+                .child(foot(TAB_FOOT_RIGHT_ASSET).right_0())
+        })
+        .child(tab)
 }
 
 /// A pane being dragged: what the drop needs, plus the ghost's icon and title.
