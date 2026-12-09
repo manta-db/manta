@@ -1121,6 +1121,14 @@ impl Shell {
         let Some(peek) = self.peek.take() else {
             return;
         };
+        // Only when the user was typing in the peek; a dialog or palette keeps its focus.
+        let in_peek = self.agents.get(&peek.session).is_some_and(|a| {
+            a.terminal.focus_handle(cx).contains_focused(window, cx)
+        });
+        if !in_peek {
+            cx.notify();
+            return;
+        }
         if let Some(pane) = self.state.worktree(&peek.key).and_then(|wt| wt.active_tab()) {
             self.activate_tab(&peek.key, pane, window, cx);
         }
@@ -4858,9 +4866,7 @@ impl Shell {
     }
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.peek.is_some() {
-            self.close_peek(window, cx);
-        } else if self.rename_layout.is_some() {
+        if self.rename_layout.is_some() {
             self.cancel_rename_layout(cx);
             self.focus.focus(window, cx);
         } else if self.group_edit.is_some() {
@@ -4908,6 +4914,8 @@ impl Shell {
             self.set_plus_menu_open(false, window, cx);
         } else if self.help_menu_open {
             self.set_help_menu_open(false, cx);
+        } else if self.peek.is_some() {
+            self.close_peek(window, cx);
         } else {
             cx.propagate();
         }
