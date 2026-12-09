@@ -22,15 +22,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::assets::IconName;
-// shortcut: DropdownButton takes the library button until Manta has its own split button.
-use gpui_kit::component::button::{Button as LibraryButton, ButtonVariants as _, DropdownButton};
 use gpui_kit::component::input::{
     CompletionProvider, Editor, EditorState, Escape, Input, InputEvent, InputState, Rope,
     RopeExt as _,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lsp_types::{
@@ -58,7 +56,7 @@ use manta_app::ui::chrome::{
     TypeStyleExt, access_mode_label, empty_state, partition_toolbar_actions, section_tab_item, sub_strip_frame,
     ui_rem,
 };
-use manta_app::ui::button::ButtonSize;
+use manta_app::ui::button::{ButtonSize, MantaButton};
 use manta_app::ui::components::{
     access_pill, focus_on_press, ghost_button, icon_button, primary_button,
 };
@@ -1782,23 +1780,19 @@ impl QueryView {
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx)))
                 .into_any_element()
         } else {
-            DropdownButton::new("query-run-split")
-                .button(
-                    LibraryButton::new("query-run")
-                        .label("Run")
-                        .icon(Icon::new(IconName::Play))
-                        .small()
-                        .primary()
-                        .tooltip(format!(
-                            "Run selection or statement at cursor ({RUN_SHORTCUT})"
-                        ))
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.reclaim_focus(window, cx);
-                            this.run(cx)
-                        })),
-                )
-                .menu_accessibility_label("Run options")
-                .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+            MantaButton::new("query-run")
+                .label("Run")
+                .icon(Icon::new(IconName::Play))
+                .primary()
+                .size(ButtonSize::Regular)
+                .tooltip(format!(
+                    "Run selection or statement at cursor ({RUN_SHORTCUT})"
+                ))
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.reclaim_focus(window, cx);
+                    this.run(cx)
+                }))
+                .split(move |menu, _, _| {
                     menu.action_context(run_menu_target.clone())
                         .menu(
                             format!("Run statement ({RUN_SHORTCUT})"),
@@ -1810,23 +1804,19 @@ impl QueryView {
         };
         let menu_target = self.editor.focus_handle(cx);
         let can_analyze = supports_analyze(self.engine);
-        let explain = DropdownButton::new("query-explain")
-            .button(
-                LibraryButton::new("query-explain-main")
-                    .label("Explain")
-                    .icon(Icon::new(IconName::ListTree))
-                    .small()
-                    .ghost()
-                    .tooltip("Show the plan (Explain ▾ for Explain Analyze)")
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.reclaim_focus(window, cx);
-                        this.explain(false, cx)
-                    })),
-            )
-            .menu_accessibility_label("Explain options")
+        let explain = MantaButton::new("query-explain-main")
+            .label("Explain")
+            .icon(Icon::new(IconName::ListTree))
+            .ghost()
+            .size(ButtonSize::Regular)
+            .tooltip("Show the plan (Explain ▾ for Explain Analyze)")
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.reclaim_focus(window, cx);
+                this.explain(false, cx)
+            }))
             .disabled(self.running.is_some())
             // Open to the right, under the button, not over the database column.
-            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+            .split(move |menu, _, _| {
                 menu.action_context(menu_target.clone())
                     .menu("Explain", Box::new(ExplainQuery))
                     .menu_with_disabled(
@@ -1849,20 +1839,14 @@ impl QueryView {
             Some(path) => format!("Save to {} ({SAVE_SHORTCUT})", file_label(path)),
             None => format!("Save query ({SAVE_SHORTCUT})"),
         };
-        let save = DropdownButton::new("query-save-split")
-            .button(
-                LibraryButton::new("query-save")
-                    .label("Save")
-                    .icon(Icon::new(IconName::Save))
-                    .small()
-                    .ghost()
-                    .tooltip(save_tooltip)
-                    .on_click(
-                        cx.listener(|this, _: &ClickEvent, window, cx| this.save(window, cx)),
-                    ),
-            )
-            .menu_accessibility_label("Save options")
-            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+        let save = MantaButton::new("query-save")
+            .label("Save")
+            .icon(Icon::new(IconName::Save))
+            .ghost()
+            .size(ButtonSize::Regular)
+            .tooltip(save_tooltip)
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.save(window, cx)))
+            .split(move |menu, _, _| {
                 menu.action_context(save_target.clone())
                     .menu("Save to File…", Box::new(SaveQueryToFile))
                     .menu("Open SQL File…", Box::new(OpenSqlFile))

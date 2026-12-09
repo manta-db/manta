@@ -14,8 +14,12 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use super::chrome::{CornerExt as _, TypeStyleExt as _, ui_rem};
+use super::menu::{DropdownMenuExt, Menu};
+use super::theme_runtime::palette;
 use super::tokens::{
     COMPACT_HEIGHT, CONTROL_HEIGHT, DIALOG_BUTTON_HEIGHT, ICON_BUTTON, ICON_BUTTON_SM, RADIUS_MD,
     RADIUS_POPOVER, RADIUS_SM, TypeRole,
@@ -31,6 +35,8 @@ const FOCUS_LINE_GAP: f32 = 0.125;
 const SPINNER_PX: f32 = 12.0;
 /// The trailing dropdown caret (px at 100%).
 const CARET_PX: f32 = 12.0;
+
+type SplitMenu = Rc<dyn Fn(Menu, &mut Window, &mut Context<Menu>) -> Menu>;
 
 /// Herdr's button sizes. Labeled: `Compact`, `Regular`, `Dialog`; icon-only:
 /// `Icon`, `IconSm`.
@@ -135,6 +141,7 @@ pub struct MantaButton {
     expanded: Option<bool>,
     dropdown_caret: bool,
     focus_handle: Option<FocusHandle>,
+    split: Option<(Anchor, SplitMenu)>,
 }
 
 impl MantaButton {
@@ -156,6 +163,7 @@ impl MantaButton {
             expanded: None,
             dropdown_caret: false,
             focus_handle: None,
+            split: None,
         }
     }
 
@@ -240,6 +248,24 @@ impl MantaButton {
         self
     }
 
+    /// Split button: this button plus a chevron half that opens a menu below it.
+    pub fn split(
+        self,
+        f: impl Fn(Menu, &mut Window, &mut Context<Menu>) -> Menu + 'static,
+    ) -> Self {
+        self.split_with_anchor(Anchor::TopLeft, f)
+    }
+
+    /// [`Self::split`] with the menu's anchor corner, as in `dropdown_menu_with_anchor`.
+    pub fn split_with_anchor(
+        mut self,
+        anchor: Anchor,
+        f: impl Fn(Menu, &mut Window, &mut Context<Menu>) -> Menu + 'static,
+    ) -> Self {
+        self.split = Some((anchor, Rc::new(f)));
+        self
+    }
+
     /// Runs on pointer click and on Enter/Space while focused.
     pub fn on_click(
         mut self,
@@ -294,7 +320,49 @@ impl InteractiveElement for MantaButton {
 }
 
 impl RenderOnce for MantaButton {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        match self.split.take() {
+            Some((anchor, menu)) => self.render_split(anchor, menu, cx).into_any_element(),
+            None => self.render_button(window, cx).into_any_element(),
+        }
+    }
+}
+
+impl MantaButton {
+    /// The two halves share one outer radius and sit 1px apart on a `border` line; each is
+    /// its own Tab stop.
+    fn render_split(self, anchor: Anchor, menu: SplitMenu, cx: &App) -> Div {
+        let chevron_label = match &self.label {
+            Some(label) => format!("{label} options"),
+            None => "More options".to_string(),
+        };
+        let chevron = MantaButton::new(ElementId::NamedChild(
+            Arc::new(self.id.clone()),
+            "menu".into(),
+        ))
+        .icon(Icon::new(IconName::ChevronDown))
+        .accessibility_label(chevron_label)
+        .size(self.size)
+        .disabled(self.disabled)
+        .map(|mut this| {
+            this.variant = self.variant;
+            this.outline = self.outline;
+            this
+        })
+        .rounded_l(px(0.));
+        // Qualified: the library's `DropdownMenu` stays implemented until every menu moves.
+        let chevron =
+            DropdownMenuExt::dropdown_menu_with_anchor(chevron, anchor, move |m, window, cx| {
+                menu(m, window, cx)
+            });
+        h_flex()
+            .flex_shrink_0()
+            .child(self.rounded_r(px(0.)))
+            .child(div().w(px(1.)).self_stretch().bg(rgb(palette(cx).border)))
+            .child(chevron)
+    }
+
+    fn render_button(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let variant = self.variant;
         let outline = self.outline;
         let disabled = self.disabled;

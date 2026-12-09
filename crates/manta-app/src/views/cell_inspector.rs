@@ -11,13 +11,10 @@ use std::sync::Arc;
 
 use chrono::{Datelike as _, FixedOffset, NaiveDate};
 use gpui_kit::assets::IconName;
-// shortcut: DropdownButton takes the library button until Manta has its own split button.
-use gpui_kit::component::button::{Button as LibraryButton, ButtonVariants as _, DropdownButton};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{
     Escape, Input, InputEvent, InputState, Textarea, TextareaState,
 };
-use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
@@ -35,6 +32,7 @@ use manta_app::rich_value::{
 use manta_app::row_ops::parse_new_cell_input;
 use manta_app::ui::chrome::{TypeStyleExt, ui_rem};
 use manta_app::ui::button::{ButtonSize, MantaButton};
+use manta_app::ui::menu::MenuItem;
 use manta_app::ui::components::{danger_button, ghost_button, icon_button, primary_button};
 use manta_app::ui::shortcuts::{CELL_INSPECTOR, CloseOverlay, CommitStaged};
 use manta_app::ui::theme_runtime::{
@@ -3952,17 +3950,16 @@ impl CellInspector {
         let can_delete = !is_read_only && snap.edit_blocked.is_none() && !snap.committing;
 
         let weak = cx.entity().downgrade();
-        let copy_menu = DropdownButton::new("insp-row-copy-split")
-            .button(
-                LibraryButton::new("insp-row-copy-btn")
-                    .label("Copy")
-                    .icon(Icon::new(IconName::Copy))
-                    .tooltip("Copy row as TSV")
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                        cx.emit(CellInspectorEvent::CopyRow(CopyFormat::Tsv));
-                    })),
-            )
-            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+        let copy_menu = MantaButton::new("insp-row-copy-btn")
+            .label("Copy")
+            .icon(Icon::new(IconName::Copy))
+            .ghost()
+            .size(ButtonSize::Regular)
+            .tooltip("Copy row as TSV")
+            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                cx.emit(CellInspectorEvent::CopyRow(CopyFormat::Tsv));
+            }))
+            .split_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
                 [
                     ("TSV", CopyFormat::Tsv),
                     ("CSV", CopyFormat::Csv),
@@ -3975,16 +3972,14 @@ impl CellInspector {
                 .into_iter()
                 .fold(menu, |m, (label, fmt)| {
                     let w = weak.clone();
-                    m.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                    m.item(MenuItem::new(label).on_click(move |_, _, cx| {
                         w.update(cx, |_, cx| {
                             cx.emit(CellInspectorEvent::CopyRow(fmt));
                         })
                         .ok();
                     }))
                 })
-            })
-            .small()
-            .ghost();
+            });
 
         div()
             .flex()

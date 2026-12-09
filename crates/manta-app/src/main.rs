@@ -244,6 +244,7 @@ fn main() {
         .with_assets(MantaAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            manta_app::ui::menu::bind_keys(cx);
             bind_keys(cx);
             let embedded_fonts = match register_fonts(cx) {
                 Ok(()) => true,

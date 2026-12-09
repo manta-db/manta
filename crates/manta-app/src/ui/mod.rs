@@ -8,6 +8,7 @@ pub mod brand;
 pub mod button;
 pub mod chrome;
 pub mod components;
+pub mod menu;
 pub mod palette_search;
 pub mod prefs;
 pub mod shortcuts;

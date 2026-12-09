@@ -381,10 +381,6 @@ fn no_library_button_outside_ui() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let button_rs = src.join("ui/button.rs");
     let menu_dir = src.join("ui/menu");
-    let dropdown_hosts = [
-        src.join("views/query_editor.rs"),
-        src.join("views/cell_inspector.rs"),
-    ];
     let mut files = Vec::new();
     collect_rs(&src, &mut files);
     files.sort();
@@ -394,13 +390,9 @@ fn no_library_button_outside_ui() {
         if file == button_rs || file.starts_with(&menu_dir) {
             continue;
         }
-        let dropdown_host = dropdown_hosts.iter().any(|p| p == &file);
         let text = std::fs::read_to_string(&file).unwrap();
         for (i, line) in text.lines().enumerate() {
             if !line.contains("component::button::") {
-                continue;
-            }
-            if dropdown_host && line.contains("DropdownButton") {
                 continue;
             }
             offenders.push(format!("{}:{}: {}", file.display(), i + 1, line.trim()));
