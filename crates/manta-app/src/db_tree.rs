@@ -1641,4 +1641,42 @@ mod tests {
         assert_eq!(match_range("orders", "  "), None);
         assert_eq!(match_range("or", "ord"), None);
     }
+
+    /// Run with `cargo test -p manta-app --lib --release size_check -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn size_check_5x500() {
+        let c = conn("c1", EngineKind::Postgres);
+        let mut m = maps();
+        let dbs: Vec<String> = (0..5).map(|i| format!("db{i}")).collect();
+        m.0.insert("c1".into(), Loadable::Ready(dbs.clone()));
+        let mut toggled = set(&[uid("c1")]);
+        for db in &dbs {
+            let key = WorktreeKey::new("c1", db.as_str());
+            let tables: Vec<String> = (0..500).map(|i| format!("t_{i}")).collect();
+            let views: Vec<String> = (0..5).map(|i| format!("v_{i}")).collect();
+            m.1.insert(
+                key.clone(),
+                Loadable::Ready(vec![SchemaGroup {
+                    schema: None,
+                    kinds: vec![
+                        kind("table", &tables.iter().map(String::as_str).collect::<Vec<_>>()),
+                        kind("view", &views.iter().map(String::as_str).collect::<Vec<_>>()),
+                    ],
+                }]),
+            );
+            let routines = (0..50).map(|i| seq(&format!("s_{i}"), None)).collect();
+            m.2.insert(key, Loadable::Ready(routines));
+            toggled.insert(uid(&format!("c1|{db}")));
+        }
+        for q in ["", "t_4"] {
+            let n = 50;
+            let start = std::time::Instant::now();
+            let mut rows = 0;
+            for _ in 0..n {
+                rows = build_rows(&input(vec![ungrouped(&c)], &m), &toggled, q).rows.len();
+            }
+            println!("query {q:?}: {rows} rows, {:?}/call", start.elapsed() / n);
+        }
+    }
 }
