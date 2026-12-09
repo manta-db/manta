@@ -683,8 +683,8 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
     let id = conn.id.clone();
     let star_id = conn.id.clone();
     let row_weak = cx.entity().downgrade();
-    let row_menu = connection_menu(row_weak.clone(), conn, groups.to_vec());
-    let button_menu = connection_menu(row_weak, conn, groups.to_vec());
+    let row_menu = connection_menu(row_weak.clone(), conn, section.clone(), groups.to_vec());
+    let button_menu = connection_menu(row_weak, conn, section.clone(), groups.to_vec());
     let group = SharedString::from(format!("{prefix}-conn-{}", conn.id));
     let is_fav = conn.favorite;
     let (chevron_section, chevron_conn) = (section.clone(), conn.id.clone());
@@ -843,6 +843,7 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
 pub(super) fn connection_menu(
     shell: WeakEntity<Shell>,
     conn: &ConnectionConfig,
+    section: String,
     groups: Vec<String>,
 ) -> impl Fn(Menu, &mut Window, &mut Context<Menu>) -> Menu + 'static {
     let id = conn.id.clone();
@@ -867,13 +868,25 @@ pub(super) fn connection_menu(
             id.clone(),
         );
         let (move_shell, move_id) = (shell.clone(), id.clone());
+        let (reconnect, reconnect_id) = (shell.clone(), id.clone());
+        let connect_section = section.clone();
         let (groups, current_group) = (groups.clone(), current_group.clone());
         menu.item(
             MenuItem::new("Connect")
                 .icon(IconName::Play)
                 .on_click(move |_, _, cx| {
                     let id = connect_id.clone();
-                    connect.update(cx, |this, cx| this.select_connection(id, cx)).ok();
+                    connect
+                        .update(cx, |this, cx| this.click_connection(&connect_section, id, cx))
+                        .ok();
+                }),
+        )
+        .item(
+            MenuItem::new("Reconnect")
+                .icon(IconName::PlugZap)
+                .on_click(move |_, _, cx| {
+                    let id = reconnect_id.clone();
+                    reconnect.update(cx, |this, cx| this.reconnect(id, cx)).ok();
                 }),
         )
         .item(
