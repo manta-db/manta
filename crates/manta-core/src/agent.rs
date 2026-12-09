@@ -14,6 +14,7 @@ use serde_json::json;
 use crate::agent_detect::{
     AgentSearchEnv, is_windows_batch_shim, parse_command_line, wrap_windows_batch_command,
 };
+use crate::codex_notify::UserNotify;
 use crate::connection::{AccessMode, EngineKind, WorktreeKey};
 use crate::ipc::resolve_bridge_endpoint;
 use crate::skill::render_skill;
@@ -147,6 +148,9 @@ pub struct SessionBundle {
     pub dir: PathBuf,
     pub skill_file: PathBuf,
     pub mcp_config: Option<PathBuf>,
+    /// True when this launch actually installed status hooks (Claude settings with `hooks`,
+    /// or the Codex `notify` arg). Set by `build_builtin_launch`.
+    pub status_hooks: bool,
 }
 
 impl SessionBundle {
@@ -193,6 +197,7 @@ impl SessionBundle {
             dir,
             skill_file,
             mcp_config,
+            status_hooks: false,
         })
     }
 
@@ -349,7 +354,10 @@ fn launch_env(
         ("PATH".into(), search.build_path_env(&front)?),
     ];
     if let Some(mcp) = &bundle.mcp_config {
-        env.push(("MANTA_MCP_CONFIG".into(), mcp.to_string_lossy().into_owned()));
+        env.push((
+            "MANTA_MCP_CONFIG".into(),
+            mcp.to_string_lossy().into_owned(),
+        ));
     }
     for (k, v) in &ctx.account_env {
         let reserved = k.starts_with("MANTA_") || k.eq_ignore_ascii_case("PATH");
@@ -498,7 +506,7 @@ impl AgentRegistry {
         agent: BuiltInAgent,
         ctx: &AgentLaunchContext,
     ) -> Result<(AgentLaunchSpec, SessionBundle)> {
-        let bundle = SessionBundle::prepare(ctx)?;
+        let mut bundle = SessionBundle::prepare(ctx)?;
         let search = ctx
             .search_env
             .clone()
@@ -522,6 +530,11 @@ impl AgentRegistry {
         let cli_path = manta_cli_path(&ctx.cli_bin_dir);
         let cli_present = cli_path.is_file();
 
+        // Per-session status hooks (Step 5): verified locally only for Claude Code (`claude
+        // --settings` accepts a hooks doc, see commit body). Codex `-c notify=[..]` is from its
+        // public docs, not run locally. Gemini CLI, OpenCode and Pi were not installed here and
+        // are not verified: none has a per-launch hook flag or env known to leave user config
+        // alone (OpenCode's `OPENCODE_CONFIG_CONTENT` is plugin-based), so they get no hooks.
         match agent {
             BuiltInAgent::ClaudeCode => {
                 args.push("--append-system-prompt-file".into());
@@ -540,10 +553,32 @@ impl AgentRegistry {
                         shell_quote_arg(&cache_path.to_string_lossy()),
                     );
                     let settings_path = bundle.dir.join("claude-settings.json");
+                    let hook = |word: &str| {
+                        format!(
+                            "{} agent-status {word}",
+                            shell_quote_arg(&cli_path.to_string_lossy())
+                        )
+                    };
+                    let entry = |matcher: Option<&str>, word: &str| {
+                        let mut e = json!({
+                            "hooks": [{"type": "command", "command": hook(word)}]
+                        });
+                        if let Some(m) = matcher {
+                            e["matcher"] = json!(m);
+                        }
+                        json!([e])
+                    };
                     let settings_doc = json!({
                         "statusLine": {
                             "type": "command",
                             "command": status_cmd,
+                        },
+                        "hooks": {
+                            "UserPromptSubmit": entry(None, "working"),
+                            "PreToolUse": entry(Some("*"), "working"),
+                            "PostToolUse": entry(Some("*"), "working"),
+                            "Notification": entry(Some("permission_prompt"), "needs-you"),
+                            "Stop": entry(None, "idle"),
                         }
                     });
                     if let Ok(body) = serde_json::to_string_pretty(&settings_doc)
@@ -551,14 +586,17 @@ impl AgentRegistry {
                     {
                         args.push("--settings".into());
                         args.push(settings_path.to_string_lossy().into_owned());
+                        bundle.status_hooks = true;
                     }
                 }
             }
             BuiltInAgent::Codex => {
-                let skill_text =
-                    render_skill(ctx.engine, &ctx.worktree.database, ctx.access_mode);
+                let skill_text = render_skill(ctx.engine, &ctx.worktree.database, ctx.access_mode);
                 args.push("-c".into());
-                args.push(format!("developer_instructions={}", toml_quote(&skill_text)));
+                args.push(format!(
+                    "developer_instructions={}",
+                    toml_quote(&skill_text)
+                ));
                 if cli_present {
                     args.push("-c".into());
                     args.push(format!(
@@ -577,6 +615,35 @@ impl AgentRegistry {
                         "mcp_servers.manta.env.MANTA_TOKEN={}",
                         toml_quote(&ctx.token)
                     ));
+                    // Read-only: the user's own config is never written.
+                    let user = match crate::codex_notify::codex_config_path(&ctx.account_env) {
+                        Some(path) => match std::fs::read_to_string(&path) {
+                            Ok(text) => crate::codex_notify::parse_codex_notify(&text),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => UserNotify::Unset,
+                            Err(_) => UserNotify::Unreadable,
+                        },
+                        None => UserNotify::Unset,
+                    };
+                    let chain = match user {
+                        UserNotify::Unset => Some(Vec::new()),
+                        UserNotify::Set(argv) => Some(argv),
+                        UserNotify::Unreadable => None,
+                    };
+                    if let Some(then) = chain {
+                        let mut items = vec![
+                            cli_path.to_string_lossy().into_owned(),
+                            "agent-status".into(),
+                            "idle".into(),
+                        ];
+                        if !then.is_empty() {
+                            items.push("--then".into());
+                            items.extend(then);
+                        }
+                        let items: Vec<String> = items.iter().map(|s| toml_quote(s)).collect();
+                        args.push("-c".into());
+                        args.push(format!("notify=[{}]", items.join(",")));
+                        bundle.status_hooks = true;
+                    }
                 }
             }
             BuiltInAgent::GeminiCli => {
@@ -675,5 +742,144 @@ impl AgentRegistry {
             },
             bundle,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fx {
+        data: tempfile::TempDir,
+        cli: tempfile::TempDir,
+        codex_home: tempfile::TempDir,
+    }
+
+    fn fx() -> Fx {
+        let f = Fx {
+            data: tempfile::tempdir().unwrap(),
+            cli: tempfile::tempdir().unwrap(),
+            codex_home: tempfile::tempdir().unwrap(),
+        };
+        std::fs::write(manta_cli_path(f.cli.path()), b"#!/bin/sh\n").unwrap();
+        f
+    }
+
+    fn launch(f: &Fx, agent: BuiltInAgent) -> (AgentLaunchSpec, SessionBundle) {
+        let ctx = AgentLaunchContext {
+            worktree: WorktreeKey::new("conn-1", "appdb"),
+            engine: EngineKind::Postgres,
+            access_mode: AccessMode::ApprovalRequired,
+            socket_path: PathBuf::from("/tmp/manta.sock"),
+            token: "tok".into(),
+            agent_session_id: "sess-1".into(),
+            project_repo_path: None,
+            data_dir: f.data.path().to_path_buf(),
+            cli_bin_dir: f.cli.path().to_path_buf(),
+            custom_command: None,
+            binary_override: None,
+            extra_args: None,
+            search_env: None,
+            account_env: vec![(
+                "CODEX_HOME".into(),
+                f.codex_home.path().to_string_lossy().into_owned(),
+            )],
+            account_id: None,
+        };
+        AgentRegistry::new()
+            .build_builtin_launch(agent, &ctx)
+            .unwrap()
+    }
+
+    fn notify_arg(spec: &AgentLaunchSpec) -> Option<&String> {
+        spec.args.iter().find(|a| a.starts_with("notify="))
+    }
+
+    #[test]
+    fn claude_settings_carry_status_hooks() {
+        let f = fx();
+        let (_, bundle) = launch(&f, BuiltInAgent::ClaudeCode);
+        assert!(bundle.status_hooks);
+        let doc: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(bundle.dir.join("claude-settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(doc["statusLine"]["type"], "command");
+        let cli = shell_quote_arg(&manta_cli_path(f.cli.path()).to_string_lossy());
+        let cmd = |w: &str| format!("{cli} agent-status {w}");
+        let hook = |event: &str, matcher: Option<&str>, word: &str| {
+            let entry = &doc["hooks"][event][0];
+            assert_eq!(
+                entry.get("matcher").and_then(|m| m.as_str()),
+                matcher,
+                "{event}"
+            );
+            assert_eq!(entry["hooks"][0]["type"], "command", "{event}");
+            assert_eq!(entry["hooks"][0]["command"], cmd(word).as_str(), "{event}");
+        };
+        hook("UserPromptSubmit", None, "working");
+        hook("PreToolUse", Some("*"), "working");
+        hook("PostToolUse", Some("*"), "working");
+        hook("Notification", Some("permission_prompt"), "needs-you");
+        hook("Stop", None, "idle");
+        assert_eq!(doc["hooks"].as_object().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn no_cli_means_no_status_hooks() {
+        let f = fx();
+        std::fs::remove_file(manta_cli_path(f.cli.path())).unwrap();
+        let (spec, bundle) = launch(&f, BuiltInAgent::ClaudeCode);
+        assert!(!bundle.status_hooks);
+        assert!(!spec.args.contains(&"--settings".to_string()));
+    }
+
+    #[test]
+    fn codex_without_user_notify_reports_idle() {
+        let f = fx();
+        let (spec, bundle) = launch(&f, BuiltInAgent::Codex);
+        let cli = toml_quote(&manta_cli_path(f.cli.path()).to_string_lossy());
+        assert_eq!(
+            notify_arg(&spec).unwrap(),
+            &format!("notify=[{cli},\"agent-status\",\"idle\"]")
+        );
+        assert!(bundle.status_hooks);
+        assert!(!f.codex_home.path().join("config.toml").exists());
+    }
+
+    #[test]
+    fn codex_notify_chains_user_command() {
+        let f = fx();
+        std::fs::write(
+            f.codex_home.path().join("config.toml"),
+            "notify = [\"python3\", \"/a/n.py\"]\n",
+        )
+        .unwrap();
+        let (spec, bundle) = launch(&f, BuiltInAgent::Codex);
+        let cli = toml_quote(&manta_cli_path(f.cli.path()).to_string_lossy());
+        assert_eq!(
+            notify_arg(&spec).unwrap(),
+            &format!("notify=[{cli},\"agent-status\",\"idle\",\"--then\",\"python3\",\"/a/n.py\"]")
+        );
+        assert!(bundle.status_hooks);
+    }
+
+    #[test]
+    fn unparseable_notify_skips_manta_hook() {
+        let f = fx();
+        std::fs::write(
+            f.codex_home.path().join("config.toml"),
+            "notify = [\n \"a\",\n]\n",
+        )
+        .unwrap();
+        let (spec, bundle) = launch(&f, BuiltInAgent::Codex);
+        assert!(notify_arg(&spec).is_none());
+        assert!(!bundle.status_hooks);
+        // config.toml read error other than not-found (a directory) also skips.
+        let f = fx();
+        std::fs::create_dir(f.codex_home.path().join("config.toml")).unwrap();
+        let (spec, bundle) = launch(&f, BuiltInAgent::Codex);
+        assert!(notify_arg(&spec).is_none());
+        assert!(!bundle.status_hooks);
     }
 }
