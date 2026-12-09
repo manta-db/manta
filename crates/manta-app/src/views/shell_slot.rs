@@ -51,7 +51,7 @@ impl Render for ShellSlot {
         shell
             .update(cx, |shell, cx| render(shell, window, cx))
             .rounded_bl(self.rounded_bl)
-            // Ctrl+W typed in a sidebar or Database-panel field never closes the pane.
+            // Ctrl+W typed in a sidebar field (connection filter, tree inputs) never closes the pane.
             .on_action(|_: &ClosePane, _, _| {})
     }
 }
