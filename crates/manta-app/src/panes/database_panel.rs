@@ -1,22 +1,23 @@
-//! Right-panel Database panel: the active database's object tree (Saved queries, linked SQL
-//! folder, table folders, Schemas -> Tables / Views, Routines) with an inline filter.
+//! Right-panel Database panel: the selected connection's databases, the active one expanded into
+//! its object tree (Saved queries, linked SQL folder, table folders, Schemas -> Tables / Views,
+//! Routines) with an inline filter; or the connection-level state (connecting, error, empty).
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::ui::chrome::{CornerExt as _, TypeStyleExt, ui_rem};
 use manta_app::ui::theme_runtime::{palette, with_alpha};
-use manta_app::ui::tokens::{SUB_STRIP_HEIGHT, TypeRole};
+use manta_app::ui::tokens::{Palette, SUB_STRIP_HEIGHT, TypeRole};
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 use manta_core::driver::RoutineInfo;
 
 use std::collections::{HashMap, HashSet};
 
 use manta_app::explorer::{
-    FilteredExplorer, Loadable, RoutineGroup, SchemaGroup, filter_explorer_tree,
+    FilteredExplorer, LoadError, Loadable, RoutineGroup, SchemaGroup, filter_explorer_tree,
     group_routines, kind_heading, shows_schema_level, tree_schemas,
 };
 use manta_app::grid::{object_ref, split_object_ref};
@@ -27,34 +28,119 @@ use manta_core::connection::{AccessMode, EngineKind};
 use manta_drivers::sql_util::quote_qualified;
 
 use super::Shell;
-use super::explorer_pane::retry_button;
+use super::explorer_pane::{approval_badge, database_error, render_header_menu, retry_button};
 use crate::views::routine_view::routine_icon;
 use manta_app::ui::components::{COUNT_CHIP_ALPHA, empty_view, ghost_button, icon_button, section_label};
 
 const INDENT: f32 = 12.;
 
-/// Active worktree and its connection, once the database list is loaded; `None` while the
-/// connection-level states (connecting, host-key trust, errors) are showing in the center.
-fn active(shell: &Shell) -> Option<(&ConnectionConfig, &WorktreeKey)> {
-    let key = shell.state.active_worktree_key()?;
-    let conn = shell.connection(&key.connection_id)?;
-    match shell.databases.get(&conn.id) {
-        Some(Loadable::Ready(dbs)) if !dbs.is_empty() => Some((conn, key)),
-        _ => None,
-    }
+const PREFIX: &str = "dbpanel";
+
+fn selected(shell: &Shell) -> Option<&ConnectionConfig> {
+    shell
+        .state
+        .selected_connection()
+        .and_then(|id| shell.connection(id))
 }
 
-/// `"{connection} / {database}"` and the key to refresh, for the right dock's header row.
-pub(crate) fn header_info(shell: &Shell) -> Option<(String, WorktreeKey)> {
-    let (conn, key) = active(shell)?;
-    Some((format!("{} / {}", conn.name, key.database), key.clone()))
+/// The selected connection's name for the right dock's subtitle, and the active database's key
+/// to refresh while its tree shows.
+pub(crate) fn header_info(shell: &Shell) -> Option<(String, Option<WorktreeKey>)> {
+    let conn = selected(shell)?;
+    let listed =
+        matches!(shell.databases.get(&conn.id), Some(Loadable::Ready(dbs)) if !dbs.is_empty());
+    let key = shell
+        .state
+        .active_worktree_key()
+        .filter(|k| listed && k.connection_id == conn.id)
+        .cloned();
+    Some((conn.name.clone(), key))
 }
 
+/// A failed connection's prompt (host-key trust, retry) draws here only while the center shows
+/// something else (an open database of that connection, or a data file); otherwise the center
+/// card carries it and this panel shows a one-line status.
+fn prompt_in_panel(data_file_open: bool, owns_active: bool) -> bool {
+    data_file_open || owns_active
+}
+
+/// The selected connection's databases, one row each, with the active one expanded into its
+/// filter and object tree, all in one scroll; or the connection-level state when there is no list.
 pub(super) fn render(shell: &Shell, _: &mut Window, cx: &mut Context<Shell>) -> Div {
     let p = palette(cx);
-    let Some((conn, key)) = active(shell) else {
-        return div().size_full().child(empty_view(IconName::Database, "Not connected", cx));
+    let Some(conn) = selected(shell) else {
+        return div().size_full().child(empty_view(IconName::Database, "No connection", cx));
     };
+    let active_key = shell
+        .state
+        .active_worktree_key()
+        .filter(|k| k.connection_id == conn.id);
+    let dbs = match shell.databases.get(&conn.id) {
+        None | Some(Loadable::Loading) => {
+            return div().size_full().child(empty_view(IconName::Database, "Connecting…", cx));
+        }
+        Some(Loadable::Failed(err)) => {
+            let body = if prompt_in_panel(shell.data_file_view.is_some(), active_key.is_some()) {
+                database_error(PREFIX, &conn.id, err, cx)
+            } else {
+                let label = match err {
+                    LoadError::HostKeyUnknown { .. } => "SSH host key",
+                    _ => "Connection error",
+                };
+                div()
+                    .px_3()
+                    .py_3()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .type_role(TypeRole::Secondary)
+                    .text_color(rgb(p.danger))
+                    .child(Icon::new(IconName::CircleAlert).size(px(12.)).flex_none())
+                    .child(label)
+            };
+            return div()
+                .size_full()
+                .child(
+                    div()
+                        .id("database-panel-error")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .child(body),
+                );
+        }
+        Some(Loadable::Ready(dbs)) if dbs.is_empty() => {
+            return div().size_full().child(empty_view(IconName::Database, "No databases", cx));
+        }
+        Some(Loadable::Ready(dbs)) => dbs,
+    };
+    div().size_full().flex().flex_col().child(
+        div()
+            .id("database-panel-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .py_1()
+            .children(dbs.iter().map(|db| {
+                let row = database_row(shell, &p, conn, db, cx);
+                match active_key.filter(|k| k.database == *db) {
+                    Some(key) => div()
+                        .child(row)
+                        .child(div().pl(px(INDENT)).child(active_database(shell, conn, key, cx)))
+                        .into_any_element(),
+                    None => row,
+                }
+            })),
+    )
+}
+
+/// The active database's filter and object tree, under its row.
+fn active_database(
+    shell: &Shell,
+    conn: &ConnectionConfig,
+    key: &WorktreeKey,
+    cx: &Context<Shell>,
+) -> Div {
+    let p = palette(cx);
     let tree_query = shell.tree_filter.read(cx).value().to_string();
     let filter = div()
         .h(ui_rem(SUB_STRIP_HEIGHT))
@@ -84,18 +170,104 @@ pub(super) fn render(shell: &Shell, _: &mut Window, cx: &mut Context<Shell>) -> 
             )
         });
     div()
-        .size_full()
         .flex()
         .flex_col()
         .child(filter)
+        .child(render_active_database_tree(shell, conn, key, &tree_query, cx))
+}
+
+/// One database of the selected connection: icon, name, tab count, approvals, and on the active
+/// one the `⋯` / right-click actions menu.
+fn database_row(
+    shell: &Shell,
+    p: &Palette,
+    conn: &ConnectionConfig,
+    db: &str,
+    cx: &Context<Shell>,
+) -> AnyElement {
+    let key = WorktreeKey::new(conn.id.clone(), db.to_string());
+    let active = shell.state.active_worktree_key() == Some(&key);
+    let tabs = shell
+        .state
+        .worktree(&key)
+        .map_or(0, |wt| wt.layouts().tabs().len());
+    let badge = shell.state.badge_count(&key);
+    let row_id = SharedString::from(format!("{PREFIX}-db-{}-{db}", conn.id));
+    let target = key.clone();
+    let row = div()
+        .id(row_id.clone())
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .mx(px(6.))
+        .px_2()
+        .py(px(3.))
+        .corner_md()
+        .type_role(TypeRole::Body)
+        .cursor_pointer()
+        .when(active, |d| d.bg(rgb(p.selected)))
+        .when(!active, |d| d.hover(|s| s.bg(rgb(p.hover))))
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            this.focus.focus(window, cx);
+            this.select_worktree(target.clone(), cx);
+        }))
+        .child(
+            Icon::new(IconName::Database)
+                .size(px(12.))
+                .flex_none()
+                .text_color(rgb(if active { p.accent } else { p.muted })),
+        )
         .child(
             div()
                 .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .child(render_active_database_tree(shell, conn, key, &tree_query, cx)),
+                .min_w_0()
+                .truncate()
+                .when(active, |d| {
+                    d.font_weight(FontWeight::SEMIBOLD).text_color(rgb(p.text))
+                })
+                .child(db.to_string()),
         )
+        .when(tabs > 0, |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .type_role(TypeRole::Micro)
+                    .text_color(rgb(p.muted))
+                    .child(if tabs == 1 {
+                        "1 tab".to_string()
+                    } else {
+                        format!("{tabs} tabs")
+                    }),
+            )
+        })
+        .when(badge > 0, |d| d.child(approval_badge(p, badge)));
+    if !active {
+        return row.into_any_element();
+    }
+    let read_only = conn.access_mode == AccessMode::ReadOnly;
+    let import_disabled = read_only || shell.is_import_running(&key);
+    let menu = || {
+        render_header_menu(
+            cx.entity().downgrade(),
+            conn.id.clone(),
+            key.clone(),
+            read_only,
+            import_disabled,
+        )
+    };
+    row.child(
+        div().flex_none().my(px(-2.)).child(
+            icon_button(
+                SharedString::from(format!("{row_id}-actions")),
+                IconName::Ellipsis,
+                "Database actions",
+            )
+            .xsmall()
+            .dropdown_menu(menu()),
+        ),
+    )
+    .context_menu(menu())
+    .into_any_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -162,13 +334,13 @@ fn render_active_database_tree(
         && !has_table_folder_match
     {
         return div()
-            .flex_1()
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
             .gap_2()
             .px_3()
+            .py_4()
             .child(
                 div()
                     .type_role(TypeRole::Secondary)
@@ -188,9 +360,6 @@ fn render_active_database_tree(
     }
 
     div()
-        .id("explorer-object-tree")
-        .flex_1()
-        .overflow_y_scroll()
         .pb_2()
         .child(saved_queries(shell, key, &filtered, cx))
         .child(linked_sql_folder_section(shell, key, tree_query, cx))
@@ -1674,3 +1843,18 @@ fn table_folders_section(
         .when(!collapsed, |d| d.children(blocks))
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::prompt_in_panel;
+
+    #[test]
+    fn connect_prompt_draws_where_the_center_does_not() {
+        // The center shows the prompt card: the panel shows only a status line.
+        assert!(!prompt_in_panel(false, false));
+        // The center shows tabs of the connection's open database, or a data file.
+        assert!(prompt_in_panel(false, true));
+        assert!(prompt_in_panel(true, false));
+        assert!(prompt_in_panel(true, true));
+    }
+}

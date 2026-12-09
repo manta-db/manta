@@ -225,8 +225,6 @@ pub struct Shell {
     pub(crate) confirm_delete_folder: Option<(WorktreeKey, String)>,
     /// Collapsed schema/section/folder keys in the active database Explorer tree.
     collapsed_tree_nodes: HashSet<String>,
-    /// Connections whose database rows show in the sidebar.
-    pub(crate) sidebar_expanded: HashSet<String>,
     /// Whether the bottom-left Explorer Help popover is open.
     pub(crate) help_menu_open: bool,
     /// Brief "Copied" feedback shown on the Explorer footer version label after copying info.
@@ -516,7 +514,6 @@ impl Shell {
             new_folder_input: None,
             confirm_delete_folder: None,
             collapsed_tree_nodes: HashSet::new(),
-            sidebar_expanded: HashSet::new(),
             help_menu_open: false,
             version_copied: false,
             version_copied_seq: 0,
@@ -1044,7 +1041,6 @@ impl Shell {
         }
         self.dismiss_explorer_popovers();
         self.data_file_view = None;
-        self.sidebar_expanded.insert(id.clone());
         self.state.select_connection(id.clone());
         match self.databases.get(&id) {
             Some(Loadable::Ready(dbs)) => {
@@ -1223,14 +1219,6 @@ impl Shell {
 
     fn dismiss_explorer_popovers(&mut self) {
         self.help_menu_open = false;
-    }
-
-    /// Shows or hides a connection's database rows in the sidebar.
-    pub(crate) fn toggle_sidebar_connection(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.sidebar_expanded.remove(id) {
-            self.sidebar_expanded.insert(id.to_string());
-        }
-        cx.notify();
     }
 
     /// True when the Built-in MCP Server is enabled and the local bridge is running.

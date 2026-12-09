@@ -18,8 +18,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
 use manta_app::state::{
-    DropAnchor, DropTarget, LayoutId, LayoutTab, PaneDrop, SplitAxis, SplitNode, SplitSide, TabId,
-    TabKind, TabState, WorktreeState, approval_strip_text, pane_drop_zone,
+    DropAnchor, DropTarget, LayoutId, LayoutTab, PaneDrop, RightDockTab, SplitAxis, SplitNode,
+    SplitSide, TabId, TabKind, TabState, WorktreeState, approval_strip_text, pane_drop_zone,
 };
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::{
@@ -465,12 +465,27 @@ fn render_pending_connection(
             )
             .into_any_element()
         }
-        Some(Loadable::Ready(_)) => empty_view(
-            IconName::Database,
-            "Select a database to open its workspace",
-            cx,
-        )
-        .into_any_element(),
+        Some(Loadable::Ready(_)) => {
+            let listed = shell.right_dock.open && shell.right_dock.tab == RightDockTab::Database;
+            empty_view(
+                IconName::Database,
+                "Select a database in the right panel's Database list to open its workspace",
+                cx,
+            )
+            .when(!listed, |d| {
+                d.child(
+                    ghost_button(
+                        "center-show-databases",
+                        "Show Databases",
+                        Some(IconName::PanelRightOpen),
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.open_right_dock_tab(RightDockTab::Database, cx);
+                    })),
+                )
+            })
+            .into_any_element()
+        }
     };
 
     div()

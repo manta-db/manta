@@ -17,6 +17,7 @@ use manta_app::connection_org::{
     set_connection_group,
 };
 use manta_app::connection_url::copy_text;
+use manta_app::state::RightDockTab;
 use manta_app::ui::prefs::ConnectionViewPrefs;
 use manta_app::explorer::{LoadError, Loadable};
 use manta_app::ui::chrome::TypeStyleExt;
@@ -43,7 +44,7 @@ pub(crate) fn approval_badge(p: &Palette, count: usize) -> Div {
 
 type ShellAction = Box<dyn Fn(&mut Shell, &mut Window, &mut Context<Shell>)>;
 
-/// The active database's actions menu (its sidebar row's `⋯` or right-click).
+/// The active database's actions menu (its Database panel row's `⋯` or right-click).
 pub(super) fn render_header_menu(
     shell: WeakEntity<Shell>,
     conn_id: String,
@@ -177,9 +178,7 @@ pub(super) struct ConnRowProps<'a> {
     dimmed: bool,
     /// Insertion bar on the row's top (`true`) or bottom (`false`) edge.
     bar: Option<bool>,
-    /// The chevron's state (`true`: database rows shown); `None` while there is nothing to show.
-    expanded: Option<bool>,
-    /// Connecting / failed glyph with its colour and tooltip, shown collapsed or expanded.
+    /// Connecting / failed glyph with its colour and tooltip.
     status: Option<(IconName, u32, &'static str)>,
 }
 
@@ -577,11 +576,7 @@ pub(super) fn render_section(
                     }
                     _ => None,
                 };
-                let expanded = shell
-                    .databases
-                    .contains_key(&conn.id)
-                    .then(|| shell.sidebar_expanded.contains(&conn.id));
-                let row = connection_row(
+                connection_row(
                     p,
                     ConnRowProps {
                         prefix,
@@ -595,7 +590,6 @@ pub(super) fn render_section(
                         reorder,
                         dimmed: draggable && dragged == Some(conn.id.as_str()),
                         bar,
-                        expanded,
                         status: match shell.databases.get(&conn.id) {
                             Some(Loadable::Loading) => {
                                 Some((IconName::RefreshCw, p.muted, "Connecting…"))
@@ -610,10 +604,7 @@ pub(super) fn render_section(
                         },
                     },
                     cx,
-                );
-                div()
-                    .child(row)
-                    .children(super::sidebar::database_rows(shell, p, prefix, conn, cx))
+                )
             }))
         })
 }
@@ -654,12 +645,10 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
         reorder,
         dimmed,
         bar,
-        expanded,
         status,
     } = props;
     let id = conn.id.clone();
     let star_id = conn.id.clone();
-    let toggle_id = conn.id.clone();
     let row_weak = cx.entity().downgrade();
     let row_menu = connection_menu(row_weak.clone(), conn, groups.to_vec());
     let button_menu = connection_menu(row_weak, conn, groups.to_vec());
@@ -697,6 +686,7 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             this.focus.focus(window, cx);
             this.select_connection(id.clone(), cx);
+            this.open_right_dock_tab(RightDockTab::Database, cx);
         }))
         .when(draggable, |d| {
             let weak = cx.entity().downgrade();
@@ -748,31 +738,6 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .child(
-                    div()
-                        .id(SharedString::from(format!("{prefix}-expand-{}", conn.id)))
-                        .flex_none()
-                        .size(px(12.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when_some(expanded, |d, expanded| {
-                            d.cursor_pointer()
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_sidebar_connection(&toggle_id, cx);
-                                }))
-                                .child(
-                                    Icon::new(if expanded {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronRight
-                                    })
-                                    .size(px(11.))
-                                    .text_color(rgb(p.muted)),
-                                )
-                        }),
-                )
                 .child(engine_badge(conn.engine, px(18.), cx))
                 .child(
                     div()

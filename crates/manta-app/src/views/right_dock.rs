@@ -123,9 +123,9 @@ pub fn render(
                 .text_color(rgb(p.text))
                 .child(tab.label()),
         )
-        .children(subtitle.map(|s| div().text_color(rgb(p.muted)).child(s)))
+        .children(subtitle.map(|s| div().min_w_0().truncate().text_color(rgb(p.muted)).child(s)))
         .child(div().flex_1().min_w_0())
-        .children(db_header.map(|(_, key)| {
+        .children(db_header.and_then(|(_, key)| key).map(|key| {
             icon_button("database-refresh", IconName::RefreshCw, "Refresh objects")
                 .xsmall()
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {

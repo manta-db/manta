@@ -1,18 +1,19 @@
-//! Left sidebar: a `42px` header (logo, search, toggle), the Connections list where each
-//! connection expands to its databases, the Agents list (all connections, grouped by status,
-//! split from Connections by a draggable divider), and a footer with Settings, Help, the MCP button and
-//! `+ New Connection`. Connect progress, host-key prompts and errors render in the center.
+//! Left sidebar: a `42px` header (logo, search, toggle), the Connections list (one row per
+//! connection; its databases list in the right panel's Database panel), the Agents list (all
+//! connections, grouped by status, split from Connections by a draggable divider), and a footer
+//! with Settings, Help, the MCP button and `+ New Connection`. Connect progress, host-key prompts
+//! and errors render in the center or the Database panel.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_org::{GroupBy, SectionKind, build_sections};
-use manta_app::explorer::{LoadError, Loadable};
+use manta_app::explorer::Loadable;
 use manta_app::sidebar::{AgentGroup, AgentRow, elapsed_label, group_agents};
 use manta_app::state::now_ms;
 use manta_app::ui::assets::APP_LOGO_ASSET;
@@ -27,13 +28,12 @@ use manta_app::ui::components::{
 use manta_app::ui::shortcuts::SHORTCUTS_SHORTCUT_LABEL;
 use manta_app::ui::theme_runtime::{palette, ui_scale_factor};
 use manta_app::ui::tokens::{Palette, SIDEBAR_HEADER_HEIGHT, TypeRole, canvas_color, field_fill, field_hover_fill};
-use manta_core::connection::{AccessMode, ConnectionConfig, WorktreeKey};
 
 use super::Shell;
 use super::workspace_pane::agent_status_glyph;
 use super::explorer_pane::{
-    DraggedConnection, DraggedGroup, approval_badge, connection_view_menu, database_error,
-    group_edit_row, list_drop_tail, render_header_menu, render_section,
+    DraggedConnection, DraggedGroup, approval_badge, connection_view_menu, group_edit_row,
+    list_drop_tail, render_section,
 };
 use crate::views::connection_import_dialog::ImportTab;
 use crate::views::plus_menu::menu_item;
@@ -587,175 +587,6 @@ fn agent_row(
         .children(glyph)
 }
 
-/// The database rows under an expanded connection, or its connect state.
-pub(super) fn database_rows(
-    shell: &Shell,
-    p: &Palette,
-    prefix: &str,
-    conn: &ConnectionConfig,
-    cx: &Context<Shell>,
-) -> Option<Div> {
-    let rows = div()
-        .flex()
-        .flex_col()
-        .ml(px(22.))
-        .mr(px(6.))
-        .mb(px(2.))
-        .pl_1()
-        .border_l_1()
-        .border_color(rgb(p.border));
-    let status = |color: u32| {
-        div()
-            .px_2()
-            .py(px(3.))
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .type_role(TypeRole::Secondary)
-            .text_color(rgb(color))
-    };
-    let state = shell.databases.get(&conn.id)?;
-    // With a database open the center shows its tabs, not the connect prompt, so the prompt
-    // (host-key trust, retry) shows here.
-    let owns_active = shell
-        .state
-        .active_worktree_key()
-        .is_some_and(|k| k.connection_id == conn.id);
-    let (rows_shown, prompt_shown) = shown_parts(
-        shell.sidebar_expanded.contains(&conn.id),
-        matches!(state, Loadable::Failed(_)),
-        owns_active,
-    );
-    if !rows_shown {
-        return match state {
-            Loadable::Failed(err) if prompt_shown => {
-                Some(rows.child(database_error(prefix, &conn.id, err, cx)))
-            }
-            _ => None,
-        };
-    }
-    Some(match state {
-        Loadable::Loading => rows.child(status(p.muted).child("connecting…")),
-        Loadable::Failed(err) => {
-            let label = match err {
-                LoadError::HostKeyUnknown { .. } => "host key",
-                _ => "connection error",
-            };
-            rows.child(
-                status(p.danger)
-                    .child(Icon::new(IconName::CircleAlert).size(px(12.)).flex_none())
-                    .child(label),
-            )
-            .when(prompt_shown, |d| {
-                d.child(database_error(prefix, &conn.id, err, cx))
-            })
-        }
-        Loadable::Ready(dbs) if dbs.is_empty() => rows.child(status(p.muted).child("no databases")),
-        Loadable::Ready(dbs) => rows.children(
-            dbs.iter()
-                .map(|db| database_row(shell, p, prefix, conn, db, cx)),
-        ),
-    })
-}
-
-/// Which parts of `database_rows` draw: (database rows or connect state, connect prompt). The
-/// prompt ignores `expanded`: collapsing must never hide a host-key or retry prompt.
-fn shown_parts(expanded: bool, failed: bool, owns_active: bool) -> (bool, bool) {
-    (expanded, failed && owns_active)
-}
-
-fn database_row(
-    shell: &Shell,
-    p: &Palette,
-    prefix: &str,
-    conn: &ConnectionConfig,
-    db: &str,
-    cx: &Context<Shell>,
-) -> AnyElement {
-    let key = WorktreeKey::new(conn.id.clone(), db.to_string());
-    let active = shell.state.active_worktree_key() == Some(&key);
-    let tabs = shell
-        .state
-        .worktree(&key)
-        .map_or(0, |wt| wt.layouts().tabs().len());
-    let badge = shell.state.badge_count(&key);
-    let row_id = SharedString::from(format!("{prefix}-db-{}-{db}", conn.id));
-    let target = key.clone();
-    let row = div()
-        .id(row_id.clone())
-        .flex()
-        .items_center()
-        .gap_1p5()
-        .px_2()
-        .py(px(3.))
-        .corner_md()
-        .type_role(TypeRole::Body)
-        .cursor_pointer()
-        .when(active, |d| d.bg(rgb(p.selected)))
-        .when(!active, |d| d.hover(|s| s.bg(rgb(p.hover))))
-        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-            this.focus.focus(window, cx);
-            this.select_worktree(target.clone(), cx);
-        }))
-        .child(
-            Icon::new(IconName::Database)
-                .size(px(12.))
-                .flex_none()
-                .text_color(rgb(if active { p.accent } else { p.muted })),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .when(active, |d| {
-                    d.font_weight(FontWeight::SEMIBOLD).text_color(rgb(p.text))
-                })
-                .child(db.to_string()),
-        )
-        .when(tabs > 0, |d| {
-            d.child(
-                div()
-                    .flex_none()
-                    .type_role(TypeRole::Micro)
-                    .text_color(rgb(p.muted))
-                    .child(if tabs == 1 {
-                        "1 tab".to_string()
-                    } else {
-                        format!("{tabs} tabs")
-                    }),
-            )
-        })
-        .when(badge > 0, |d| d.child(approval_badge(p, badge)));
-    if !active {
-        return row.into_any_element();
-    }
-    let read_only = conn.access_mode == AccessMode::ReadOnly;
-    let import_disabled = read_only || shell.is_import_running(&key);
-    let menu = || {
-        render_header_menu(
-            cx.entity().downgrade(),
-            conn.id.clone(),
-            key.clone(),
-            read_only,
-            import_disabled,
-        )
-    };
-    row.child(
-        div().flex_none().my(px(-2.)).child(
-            icon_button(
-                SharedString::from(format!("{row_id}-actions")),
-                IconName::Ellipsis,
-                "Database actions",
-            )
-            .xsmall()
-            .dropdown_menu(menu()),
-        ),
-    )
-    .context_menu(menu())
-    .into_any_element()
-}
-
 fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
     let weak_help = cx.entity().downgrade();
     let help_menu = Popover::new("explorer-help-menu-popover")
@@ -955,19 +786,4 @@ fn render_help_menu(cx: &mut Context<Shell>) -> Div {
                     this.copy_version_info(cx);
                 })),
         )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::shown_parts;
-
-    #[test]
-    fn connect_prompt_shows_even_when_collapsed() {
-        // A failed reconnect on the open database: prompt shown, collapsed or expanded.
-        assert_eq!(shown_parts(false, true, true), (false, true));
-        assert_eq!(shown_parts(true, true, true), (true, true));
-        // The center shows the prompt when no database of the connection is open.
-        assert_eq!(shown_parts(true, true, false), (true, false));
-        assert_eq!(shown_parts(false, false, true), (false, false));
-    }
 }
