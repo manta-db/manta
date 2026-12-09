@@ -686,7 +686,10 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             this.focus.focus(window, cx);
             this.select_connection(id.clone(), cx);
-            this.open_right_dock_tab(RightDockTab::Database, cx);
+            // select_connection refuses while a modal is open or a data file is dirty.
+            if this.state.selected_connection() == Some(id.as_str()) {
+                this.open_right_dock_tab(RightDockTab::Database, cx);
+            }
         }))
         .when(draggable, |d| {
             let weak = cx.entity().downgrade();
