@@ -165,6 +165,16 @@ fn canvas_is_darker_than_bg_and_keeps_text_aa_on_every_builtin_theme() {
 }
 
 #[test]
+fn text_keeps_aa_on_settings_group_fill_on_every_builtin_theme() {
+    // Settings groups fill with `bg` inside the `panel` dialog.
+    for def in manta_app::ui::theme_catalog::built_in_themes() {
+        let p = manta_app::ui::theme_catalog::derive_palette(&def);
+        let (t, m) = (contrast(p.text, p.bg), contrast(p.muted, p.bg));
+        assert!(t >= 4.5 && m >= 4.5, "{}: text {t} / muted {m} on bg", def.name);
+    }
+}
+
+#[test]
 fn muted_text_keeps_aa_on_search_field_fills_on_every_builtin_theme() {
     for def in manta_app::ui::theme_catalog::built_in_themes() {
         let p = manta_app::ui::theme_catalog::derive_palette(&def);

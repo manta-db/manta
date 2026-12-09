@@ -1,8 +1,11 @@
-//! Full-Page Settings view (Orca-style architecture):
-//! - Fixed 236px left sidebar with `← Back to app`, live `Search settings` (`Ctrl+F`), and 3
-//!   navigation groups (`AI CAPABILITIES`, `WORKSPACE`, `DATA & STORAGE`).
-//! - Sticky breadcrumb header (`Settings / Agents / Claude`) + top-right close button.
-//! - Centered max-width 670px content column with hairline-bordered grouped cards.
+//! Settings dialog (herdr-style), centered over a dimmed, click-to-close backdrop:
+//! - Dialog `min(880, window − 80)` × `min(640, window − 80)`.
+//! - 190px left nav: `Settings` title with a close button (and the `{n} needs approval` chip
+//!   under it while approvals wait), live `Search settings` (`Ctrl+F`), and 3 navigation groups
+//!   (`AI CAPABILITIES`, `WORKSPACE`, `DATA & STORAGE`).
+//! - Scrolling content: section titles above rounded grouped cards; each row is title + muted
+//!   description on the left, the control on the right, hairlines between rows. A breadcrumb
+//!   bar (`Settings / Agents / Claude`) shows only for sub-pages and search results.
 //! - Unifies AI Agents (Master → Detail), AI Provider Accounts, Usage & Limits, Built-in MCP
 //!   Server, Appearance, Data Grid, Query History, and Storage & Layouts.
 
@@ -27,10 +30,10 @@ use manta_app::settings_state::{
     format_hex_rgb, navigate_settings_route, parse_hex_rgb, search_settings, step_mono_font_size,
 };
 use manta_app::ui::brand::agent_icon;
-use manta_app::ui::chrome::{TypeStyleExt as _, segmented_switch, ui_rem};
+use manta_app::ui::chrome::{BACKDROP_RGBA, TypeStyleExt as _, segmented_switch, ui_rem};
 use manta_app::ui::components::{
-    access_pill, danger_button, engine_badge, env_dot, ghost_button, outline_button, pill,
-    primary_button,
+    access_pill, danger_button, engine_badge, env_dot, ghost_button, icon_button, outline_button,
+    pill, primary_button,
 };
 use manta_app::ui::prefs::{
     AiAgentPrefs, AiUsagePrefs, HistoryRetentionDays, PageSize, QueryRowLimit, ThemePref, UiPrefs,
@@ -66,9 +69,10 @@ use crate::views::usage_bar::{
 };
 use crate::views::window_frame;
 
-const SIDEBAR_WIDTH: f32 = 236.;
-const TOPBAR_HEIGHT: f32 = 44.;
-const CONTENT_MAX_WIDTH: f32 = 720.;
+const SIDEBAR_WIDTH: f32 = 190.;
+const HEADER_HEIGHT: f32 = 44.;
+const DIALOG_WIDTH: f32 = 880.;
+const DIALOG_HEIGHT: f32 = 640.;
 
 #[derive(Debug, Clone)]
 pub struct SettingsPaths {
@@ -985,7 +989,8 @@ impl SettingsPage {
             .corner_lg()
             .border_1()
             .border_color(rgb(p.border))
-            .bg(rgb(p.panel))
+            // A step off the dialog's `panel`; text/muted AA on it is guarded in ui_tokens.rs.
+            .bg(rgb(p.bg))
             .overflow_hidden()
             .flex()
             .flex_col()
@@ -999,25 +1004,30 @@ impl SettingsPage {
         p: &Palette,
     ) -> Div {
         div()
+            .min_h(ui_rem(52.))
             .px_4()
             .py_3()
             .when(divided, |d| d.border_t_1().border_color(rgb(p.border)))
             .flex()
+            // A control too wide for the row wraps below the title instead of clipping.
+            .flex_wrap()
             .items_center()
             .justify_between()
-            .gap_4()
+            .gap_x_4()
+            .gap_y_2()
             .child(
                 div()
-                    .flex_1()
+                    .flex_grow(1.)
+                    .flex_basis(ui_rem(130.))
                     .min_w_0()
                     .flex()
                     .flex_col()
                     .gap_0p5()
                     .child(
                         div()
-                            .text_role(TypeRole::Body)
-                            .font_weight(FontWeight::MEDIUM)
+                            .type_role(TypeRole::Body)
                             .text_color(rgb(p.text))
+                            .truncate()
                             .child(title.into()),
                     )
                     .when_some(description, |d, desc| {
@@ -1029,7 +1039,7 @@ impl SettingsPage {
                         )
                     }),
             )
-            .child(div().flex_none().child(control))
+            .child(div().flex_none().max_w_full().child(control))
     }
 
     fn section_header(
@@ -1088,29 +1098,60 @@ impl SettingsPage {
             .children(trailing)
     }
 
-    // ─── Sidebar & Top Bar ────────────────────────────────────────────────────
+    // ─── Nav & Breadcrumb ─────────────────────────────────────────────────────
 
     fn render_sidebar(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let back_btn = div()
-            .id("settings-back-to-app")
-            .h(ui_rem(TOPBAR_HEIGHT))
-            .px_3p5()
-            // The macOS traffic lights sit at the window's top-left, over this row.
-            .when(cfg!(target_os = "macos"), |d| {
-                d.pl(px(window_frame::TRAFFIC_LIGHTS_WIDTH))
-            })
+        let pending = self.pending_approvals;
+        // Same look as the tab row's Approvals badge, which the backdrop covers while open.
+        let approvals_chip = (pending > 0).then(|| {
+            div()
+                .id("settings-approvals-chip")
+                .flex_none()
+                .px_1p5()
+                .rounded_full()
+                .bg(rgb(p.accent_fill))
+                .text_color(rgb(p.on_accent))
+                .type_role(TypeRole::Micro)
+                .cursor_pointer()
+                .tooltip(|w, cx| Tooltip::new("Open Approvals").build(w, cx))
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    // Emitted before `Closed` so the shell still holds the subscription.
+                    cx.emit(SettingsEvent::OpenApprovals);
+                    this.close_settings(window, cx);
+                }))
+                .child(format!("{pending} needs approval"))
+        });
+        // The chip sits on its own line: beside the title it would not fit 190px.
+        let header = div()
+            .flex_none()
+            .pl_4()
+            .pr_2()
             .flex()
-            .items_center()
-            .gap_2()
-            .type_role(TypeRole::Body)
-            .text_color(rgb(p.muted))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.text)))
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                this.close_settings(window, cx);
-            }))
-            .child(Icon::new(IconName::ArrowLeft).size_3p5())
-            .child("Back to app");
+            .flex_col()
+            .child(
+                div()
+                    .h(ui_rem(HEADER_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .type_role(TypeRole::ModalTitle)
+                            .text_color(rgb(p.text))
+                            .child("Settings"),
+                    )
+                    .child(
+                        icon_button("settings-close-btn", IconName::Close, "Close (Esc)")
+                            .flex_none()
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.close_settings(window, cx);
+                            })),
+                    ),
+            )
+            .when_some(approvals_chip, |d, chip| d.child(div().flex().pb_2().child(chip)));
 
         let search_box = div()
             .px_3()
@@ -1229,12 +1270,11 @@ impl SettingsPage {
             .w(ui_rem(SIDEBAR_WIDTH))
             .flex_none()
             .h_full()
-            .bg(rgb(p.sidebar))
             .border_r_1()
             .border_color(rgb(p.border))
             .flex()
             .flex_col()
-            .child(back_btn)
+            .child(header)
             .child(search_box)
             .child(
                 div()
@@ -1251,14 +1291,8 @@ impl SettingsPage {
             )
     }
 
-    /// The page's top bar is the window's drag area while it is open, with the window controls
-    /// at its right end.
-    fn render_topbar(
-        &self,
-        p: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    /// Breadcrumb bar above sub-pages and search results; plain sections show none.
+    fn render_breadcrumb(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
         let crumb = if !self.search_query.trim().is_empty() {
             div()
                 .flex()
@@ -1269,6 +1303,8 @@ impl SettingsPage {
                 .child(div().text_color(rgb(p.muted)).child("/"))
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_color(rgb(p.text))
                         .font_weight(FontWeight::MEDIUM)
                         .child(format!("Search \"{}\"", self.search_query.trim())),
@@ -1345,79 +1381,20 @@ impl SettingsPage {
                         .child(editor_crumb),
                 )
         } else {
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_role(TypeRole::Body)
-                .child(div().text_color(rgb(p.muted)).child("Settings"))
-                .child(div().text_color(rgb(p.muted)).child("/"))
-                .child(
-                    div()
-                        .text_color(rgb(p.text))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(self.route.section.label()),
-                )
+            return None;
         };
 
-        let chrome = window_frame::chrome(window);
-        let pending = self.pending_approvals;
-        // Same look as the tab row's Approvals badge, which the page covers while it is open.
-        let approvals_chip = (pending > 0).then(|| {
+        Some(
             div()
-                .id("settings-approvals-chip")
+                .h(ui_rem(HEADER_HEIGHT))
                 .flex_none()
-                .px_1p5()
-                .rounded_full()
-                .bg(rgb(p.accent_fill))
-                .text_color(rgb(p.on_accent))
-                .type_role(TypeRole::Micro)
-                .cursor_pointer()
-                .tooltip(|w, cx| Tooltip::new("Open Approvals").build(w, cx))
-                // A press here is a click, never the start of a window move.
-                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    // Emitted before `Closed` so the shell still holds the subscription.
-                    cx.emit(SettingsEvent::OpenApprovals);
-                    this.close_settings(window, cx);
-                }))
-                .child(format!("{pending} needs approval"))
-        });
-        window_frame::drag_region("settings-drag", window, cx)
-            .h(ui_rem(TOPBAR_HEIGHT))
-            .flex_none()
-            .pl_5()
-            .when(!chrome.show_controls, |d| d.pr_5())
-            .border_b_1()
-            .border_color(rgb(p.border))
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(crumb.flex_1())
-            .children(approvals_chip)
-            .child(
-                div()
-                    .id("settings-close-btn")
-                    .w(px(28.))
-                    .h(px(28.))
-                    .corner_md()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(rgb(p.muted))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.text)))
-                    .tooltip(|w, cx| Tooltip::new("Back to app (Esc)").build(w, cx))
-                    // A press here is a click, never the start of a window move.
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.close_settings(window, cx);
-                    }))
-                    .child(Icon::new(IconName::Close).size_4()),
-            )
-            .when(chrome.show_controls, |d| {
-                d.child(window_frame::window_controls(chrome, window, cx))
-            })
+                .px_6()
+                .border_b_1()
+                .border_color(rgb(p.border))
+                .flex()
+                .items_center()
+                .child(crumb.min_w_0()),
+        )
     }
 
     // ─── Search Results ───────────────────────────────────────────────────────
@@ -4611,6 +4588,7 @@ impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         let corners = window_frame::chrome(window).corners;
+        let viewport = window.viewport_size();
 
         let body_content = if !self.search_query.trim().is_empty() {
             self.render_search_results(&p, cx)
@@ -4662,44 +4640,60 @@ impl Render for SettingsPage {
             .left_0()
             .right_0()
             .bottom_0()
-            // Presses must not reach the shell's drag areas (sidebar header, tab row) beneath.
+            // Presses must not reach the shell beneath (drag areas, tab row, panes).
             .occlude()
-            .bg(rgb(p.bg))
-            // The page covers the whole window, so it rounds the window's corners itself.
+            .bg(rgba(BACKDROP_RGBA))
+            // The scrim covers the whole window, so it rounds the window's corners itself.
             .rounded_tl(px(corners.top_left))
             .rounded_tr(px(corners.top_right))
             .rounded_bl(px(corners.bottom_left))
             .rounded_br(px(corners.bottom_right))
             .flex()
-            .overflow_hidden()
-            .child(
-                self.render_sidebar(&p, cx)
-                    .rounded_tl(px(corners.top_left))
-                    .rounded_bl(px(corners.bottom_left)),
+            .items_center()
+            .justify_center()
+            // A press on the scrim outside the dialog closes it; popovers mark theirs handled.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    if !window.default_prevented() {
+                        this.close_settings(window, cx);
+                    }
+                }),
             )
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
+                    .id("settings-dialog")
+                    .w(ui_rem(DIALOG_WIDTH))
+                    .max_w(viewport.width - px(80.))
+                    .h(ui_rem(DIALOG_HEIGHT))
+                    .max_h(viewport.height - px(80.))
+                    .corner_lg()
+                    .border_1()
+                    .border_color(rgb(p.popover_border))
+                    .bg(rgb(p.panel))
+                    .shadow_lg()
+                    .text_color(rgb(p.text))
                     .flex()
-                    .flex_col()
-                    .child(self.render_topbar(&p, window, cx))
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.render_sidebar(&p, cx))
                     .child(
                         div()
-                            .id("settings-page-scroll")
                             .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .px_8()
-                            .py_6()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .children(self.render_breadcrumb(&p, cx))
                             .child(
                                 div()
-                                    .w_full()
-                                    .max_w(ui_rem(CONTENT_MAX_WIDTH))
-                                    .mx_auto()
-                                    .pb_8()
-                                    .child(body_content),
+                                    .id("settings-page-scroll")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .px_6()
+                                    .py_5()
+                                    .child(div().w_full().pb_4().child(body_content)),
                             ),
                     ),
             )

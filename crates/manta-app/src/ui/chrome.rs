@@ -68,7 +68,7 @@ impl<T: Styled> TypeStyleExt for T {
 }
 
 /// Black at ~55% alpha for full-window modal backdrops.
-const BACKDROP_RGBA: u32 = 0x0000_008c;
+pub const BACKDROP_RGBA: u32 = 0x0000_008c;
 
 /// Canonical modal width tiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
