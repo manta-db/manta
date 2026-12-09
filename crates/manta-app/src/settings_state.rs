@@ -167,7 +167,7 @@ pub const SETTINGS_SEARCH_INDEX: &[SettingsSearchItem] = &[
         section: SettingsSection::Usage,
         agent_detail: None,
         title: "Usage & Rate Limits",
-        description: "Bottom usage bar visibility, Used/Remaining display mode, 5h & weekly windows",
+        description: "Status bar usage meters, Used/Remaining display mode, 5h & weekly windows",
         keywords: "usage quota rate limit 5h weekly bottom bar status bar popover tokens",
     },
     SettingsSearchItem {

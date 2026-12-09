@@ -38,6 +38,10 @@ pub fn render(shell: &Shell, corners: CornerRadii, cx: &mut Context<Shell>) -> D
         .items_center()
         .gap_3()
         .px_3()
+        // Never wraps: the location (ellipsis), meters and palette hint shrink; the counts keep
+        // their width, so the approvals count is never the one clipped.
+        .overflow_hidden()
+        .whitespace_nowrap()
         .bg(rgb(canvas_color(&p)))
         .type_role(TypeRole::Secondary)
         .text_color(rgb(p.muted))
@@ -45,18 +49,20 @@ pub fn render(shell: &Shell, corners: CornerRadii, cx: &mut Context<Shell>) -> D
         .rounded_br(px(corners.bottom_right))
         .child(
             div()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .gap_2()
                 .children(conn.map(|c| env_dot(c.env_tag, cx)))
-                .child(location),
+                .child(div().min_w_0().truncate().child(location)),
         )
         .children(conn.map(|c| access_pill(c.access_mode, cx)))
-        .child(format!("{agents} agents"))
+        .child(div().flex_none().child(agents_label(agents)))
         .when(pending > 0, |d| {
             d.child(
                 div()
                     .id("status-approvals")
+                    .flex_none()
                     .text_color(rgb(p.danger))
                     .cursor_pointer()
                     .hover(|s| s.underline())
@@ -71,6 +77,8 @@ pub fn render(shell: &Shell, corners: CornerRadii, cx: &mut Context<Shell>) -> D
             d.child(
                 div()
                     .id("status-usage")
+                    .min_w_0()
+                    .overflow_hidden()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.open_right_dock_tab(RightDockTab::Usage, cx);
@@ -81,6 +89,8 @@ pub fn render(shell: &Shell, corners: CornerRadii, cx: &mut Context<Shell>) -> D
         .child(
             div()
                 .id("status-palette")
+                .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap_1p5()
@@ -91,4 +101,21 @@ pub fn render(shell: &Shell, corners: CornerRadii, cx: &mut Context<Shell>) -> D
                 .child(kbd("Ctrl K", cx))
                 .child("commands"),
         )
+}
+
+/// `1 agent`, `N agents`.
+fn agents_label(n: usize) -> String {
+    if n == 1 { "1 agent".into() } else { format!("{n} agents") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::agents_label;
+
+    #[test]
+    fn agents_label_is_singular_for_one() {
+        assert_eq!(agents_label(0), "0 agents");
+        assert_eq!(agents_label(1), "1 agent");
+        assert_eq!(agents_label(2), "2 agents");
+    }
 }

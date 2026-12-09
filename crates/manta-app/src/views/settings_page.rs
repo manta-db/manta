@@ -1565,8 +1565,8 @@ impl SettingsPage {
                 p,
             ))
             .child(Self::card_row(
-                "Bottom usage status bar",
-                Some("Show live 5h/weekly quota strip at the bottom of the workspace.".into()),
+                "Usage meters in status bar",
+                Some("Show live 5h/weekly quota meters in the status bar.".into()),
                 bar_switch,
                 true,
                 p,
@@ -2561,8 +2561,8 @@ impl SettingsPage {
 
         let display_card = Self::card(p)
             .child(Self::card_row(
-                "Show bottom usage bar",
-                Some("Display live quota strip at the bottom of Manta workspace.".into()),
+                "Show usage meters in status bar",
+                Some("Display live quota meters in the status bar.".into()),
                 Switch::new("settings-usage-show-bar")
                     .small()
                     .checked(self.ai_usage.show_bottom_bar)

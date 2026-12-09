@@ -365,7 +365,7 @@ pub struct UiPrefs {
     pub linked_connection_folders: Vec<PathBuf>,
     /// Embedded CLI AI agent preferences (enabled providers, binary overrides, custom profiles).
     pub ai_agents: AiAgentPrefs,
-    /// Bottom usage status bar and floating popover display preferences.
+    /// Status bar usage meters and floating popover display preferences.
     pub ai_usage: AiUsagePrefs,
     /// Connections sidebar View options popover state.
     pub connection_view: ConnectionViewPrefs,
