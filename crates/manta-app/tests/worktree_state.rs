@@ -1285,12 +1285,12 @@ fn open_connection_hub_preserves_worktrees() {
 fn right_dock_toggles_and_switches_tabs() {
     let mut dock = RightDockState::default();
     assert!(!dock.open);
-    assert_eq!(dock.tab, RightDockTab::Database);
+    assert_eq!(dock.tab, RightDockTab::Inspector);
 
     dock.toggle();
     assert!(dock.open);
 
-    dock.toggle_tab(RightDockTab::Database);
+    dock.toggle_tab(RightDockTab::Inspector);
     assert!(!dock.open);
 
     dock.toggle_tab(RightDockTab::Approvals);
@@ -1310,7 +1310,7 @@ fn right_dock_tab_keys_round_trip() {
         assert_eq!(RightDockTab::from_key(t.key()), Some(t));
     }
     assert_eq!(RightDockTab::from_key("x"), None);
-    assert_eq!(RightDockTab::default(), RightDockTab::Database);
+    assert_eq!(RightDockTab::default(), RightDockTab::Inspector);
 }
 
 #[test]

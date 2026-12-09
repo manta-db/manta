@@ -22,7 +22,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
 use manta_app::state::{
-    DropAnchor, DropTarget, LayoutId, LayoutTab, PaneDrop, RightDockTab, SplitAxis, SplitNode,
+    DropAnchor, DropTarget, LayoutId, LayoutTab, PaneDrop, SplitAxis, SplitNode,
     SplitSide, TabId, TabKind, TabState, WorktreeState, approval_strip_text, pane_drop_zone,
 };
 use manta_app::ui::brand::agent_icon;
@@ -137,13 +137,13 @@ fn render_agent_error_banner(shell: &Shell, cx: &mut Context<Shell>) -> Option<D
     )
 }
 
-/// The connect-prompt banner shows while the prompt lives in the Database panel (see
-/// `database_panel::prompt_in_panel`) and that panel is not showing; it never opens anything.
-fn connect_banner_shown(failed: bool, prompt_in_panel: bool, panel_on_database: bool) -> bool {
-    failed && prompt_in_panel && !panel_on_database
+/// The connect-prompt banner shows while the prompt lives in the sidebar tree (see
+/// `database_panel::prompt_in_panel`) and the sidebar is collapsed; it never opens anything.
+fn connect_banner_shown(failed: bool, prompt_in_panel: bool, sidebar_collapsed: bool) -> bool {
+    failed && prompt_in_panel && sidebar_collapsed
 }
 
-/// Points at a failed reconnect's prompt (host-key trust, retry) in the Database panel.
+/// Points at a failed reconnect's prompt (host-key trust, retry) in the sidebar tree.
 fn render_connect_banner(shell: &Shell, cx: &mut Context<Shell>) -> Option<Div> {
     let conn = shell
         .state
@@ -158,8 +158,7 @@ fn render_connect_banner(shell: &Shell, cx: &mut Context<Shell>) -> Option<Div> 
         .active_worktree_key()
         .is_some_and(|k| k.connection_id == conn.id);
     let in_panel = database_panel::prompt_in_panel(shell.data_file_view.is_some(), owns_active);
-    let on_database = shell.right_dock.open && shell.right_dock.tab == RightDockTab::Database;
-    if !connect_banner_shown(true, in_panel, on_database) {
+    if !connect_banner_shown(true, in_panel, shell.ui_prefs.explorer_collapsed) {
         return None;
     }
     let text = match err {
@@ -169,6 +168,7 @@ fn render_connect_banner(shell: &Shell, cx: &mut Context<Shell>) -> Option<Div> 
         LoadError::Other(msg) => format!("Connection error: {msg}"),
     };
     let p = palette(cx);
+    let reveal_id = conn.id.clone();
     Some(
         div()
             .flex()
@@ -191,8 +191,8 @@ fn render_connect_banner(shell: &Shell, cx: &mut Context<Shell>) -> Option<Div> 
             .child(
                 div().flex_none().child(
                     ghost_button("connect-banner-review", "Review", None)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.open_right_dock_tab(RightDockTab::Database, cx);
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.reveal_connection_in_tree(&reveal_id, cx);
                         })),
                 ),
             ),
@@ -638,21 +638,21 @@ fn render_pending_connection(
             .into_any_element()
         }
         Some(Loadable::Ready(_)) => {
-            let listed = shell.right_dock.open && shell.right_dock.tab == RightDockTab::Database;
+            let reveal_id = conn_id.clone();
             empty_view(
                 IconName::Database,
-                "Select a database in the Database panel",
+                "Select a database in the sidebar",
                 cx,
             )
-            .when(!listed, |d| {
+            .when(shell.ui_prefs.explorer_collapsed, |d| {
                 d.child(
                     ghost_button(
                         "center-show-databases",
                         "Show Databases",
-                        Some(IconName::PanelRightOpen),
+                        Some(IconName::PanelLeftOpen),
                     )
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.open_right_dock_tab(RightDockTab::Database, cx);
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.reveal_connection_in_tree(&reveal_id, cx);
                     })),
                 )
             })
@@ -1407,7 +1407,7 @@ impl Render for DraggedLayout {
     }
 }
 
-/// A table being dragged from the Database panel.
+/// A table being dragged from the sidebar tree.
 #[derive(Clone)]
 pub(crate) struct DraggedObject {
     pub key: WorktreeKey,
@@ -2104,22 +2104,10 @@ mod tests {
     use super::connect_banner_shown;
 
     #[test]
-    fn connect_banner_only_when_the_panel_prompt_is_not_showing() {
-        for failed in [false, true] {
-            for in_panel in [false, true] {
-                for on_database in [false, true] {
-                    assert_eq!(
-                        connect_banner_shown(failed, in_panel, on_database),
-                        failed && in_panel && !on_database,
-                        "failed={failed} in_panel={in_panel} on_database={on_database}"
-                    );
-                }
-            }
-        }
-        // The one case that would otherwise hide a prompt: failed, prompt in the panel, panel
-        // closed or on another tab.
-        assert!(connect_banner_shown(true, true, false));
-        assert!(!connect_banner_shown(true, true, true));
-        assert!(!connect_banner_shown(true, false, false));
+    fn connect_banner_shows_only_when_the_tree_prompt_is_hidden() {
+        assert!(connect_banner_shown(true, true, true));
+        assert!(!connect_banner_shown(true, true, false));
+        assert!(!connect_banner_shown(true, false, true));
+        assert!(!connect_banner_shown(false, true, true));
     }
 }

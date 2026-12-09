@@ -349,11 +349,11 @@ fn history_retention_days_parses_numbers_variants_and_falls_back() {
 }
 
 #[test]
-fn right_panel_prefs_default_open_on_database_and_ignore_legacy_key() {
+fn right_panel_prefs_default_open_on_inspector_and_ignore_legacy_key() {
     let d = tempfile::tempdir().unwrap();
     let got = UiPrefs::load(&write(&d, r#"{"right_dock_open": false}"#));
     assert!(got.right_panel_open);
-    assert_eq!(got.right_panel_tab, RightDockTab::Database);
+    assert_eq!(got.right_panel_tab, RightDockTab::Inspector);
 
     let want = UiPrefs {
         right_panel_tab: RightDockTab::Usage,

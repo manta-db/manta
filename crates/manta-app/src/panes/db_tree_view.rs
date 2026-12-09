@@ -1,5 +1,5 @@
 //! The sidebar tree: sections, connections, their databases and each database's objects as one
-//! virtual list over `db_tree` rows. Rows reuse the Connections list and Database panel builders.
+//! virtual list over `db_tree` rows. Rows reuse the Connections list and `database_panel` builders.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -13,7 +13,7 @@ use manta_app::db_tree::{
     DbExtras, NavKey, NavOutcome, RowKind, SectionInput, TreeInput, TreeRow, build_rows,
     match_range, navigate,
 };
-use manta_app::explorer::{Loadable, filter_explorer_tree, kind_heading};
+use manta_app::explorer::{LoadError, Loadable, filter_explorer_tree, kind_heading};
 use manta_app::state::TabKind;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use manta_app::ui::chrome::{CornerExt as _, TypeStyleExt, ui_rem};
@@ -27,7 +27,7 @@ use manta_core::connection::{AccessMode, EngineKind, WorktreeKey};
 use super::Shell;
 use super::database_panel::{
     INDENT, ObjectMenuCtx, count_label, kind_icon, linked_sql_folder_section, object_row,
-    routine_row, row, saved_queries, schema_context_menu, table_folders_section,
+    prompt_in_panel, routine_row, row, saved_queries, schema_context_menu, table_folders_section,
 };
 use super::explorer_pane::{
     approval_badge, database_error, render_header_menu, retry_button, section_connection_row,
@@ -463,6 +463,29 @@ impl Shell {
             },
             RowKind::Connecting { .. } => note(depth, "Connecting…", p),
             RowKind::ConnError { conn_id } => match self.databases.get(conn_id) {
+                // The center card carries the selected connection's prompt while nothing of it
+                // is open there (`prompt_in_panel`); the tree then shows a one-line status.
+                Some(Loadable::Failed(err))
+                    if self.state.selected_connection() == Some(conn_id.as_str())
+                        && !prompt_in_panel(
+                            self.data_file_view.is_some(),
+                            self.state
+                                .active_worktree_key()
+                                .is_some_and(|k| k.connection_id == *conn_id),
+                        ) =>
+                {
+                    let label = match err {
+                        LoadError::HostKeyUnknown { .. } => "SSH host key",
+                        _ => "Connection error",
+                    };
+                    row(depth)
+                        .gap_1p5()
+                        .text_color(rgb(p.danger))
+                        .child(tree_chevron(None, p.danger))
+                        .child(Icon::new(IconName::CircleAlert).size(px(12.)).flex_none())
+                        .child(label)
+                        .into_any_element()
+                }
                 Some(Loadable::Failed(err)) => indent()
                     .child(database_error("tree", conn_id, err, cx))
                     .into_any_element(),
@@ -659,7 +682,6 @@ impl Shell {
                 routine_icon(routine.kind),
                 routine.clone(),
                 &query,
-                true,
                 cx,
             ),
             RowKind::Footnote => div()

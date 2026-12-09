@@ -863,7 +863,6 @@ impl WorktreeState {
 #[serde(rename_all = "lowercase")]
 pub enum RightDockTab {
     #[default]
-    Database,
     Inspector,
     Approvals,
     History,
@@ -871,18 +870,12 @@ pub enum RightDockTab {
 }
 
 impl RightDockTab {
-    pub const ALL: [RightDockTab; 5] = [
-        Self::Database,
-        Self::Inspector,
-        Self::Approvals,
-        Self::History,
-        Self::Usage,
-    ];
+    pub const ALL: [RightDockTab; 4] =
+        [Self::Inspector, Self::Approvals, Self::History, Self::Usage];
 
     /// Stable key stored in `ui.json`.
     pub fn key(self) -> &'static str {
         match self {
-            Self::Database => "database",
             Self::Inspector => "inspector",
             Self::Approvals => "approvals",
             Self::History => "history",
@@ -891,12 +884,15 @@ impl RightDockTab {
     }
 
     pub fn from_key(s: &str) -> Option<Self> {
+        // The Database tab moved into the sidebar tree; old prefs open the Inspector.
+        if s == "database" {
+            return Some(Self::Inspector);
+        }
         Self::ALL.into_iter().find(|t| t.key() == s)
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Database => "Database",
             Self::Inspector => "Inspector",
             Self::Approvals => "Approvals",
             Self::History => "History",

@@ -1,5 +1,5 @@
-//! Right panel: a card hosting one of five panels (`Database`, `Inspector`, `Approvals`,
-//! `History`, `Usage`), switched by the toggles at the right of the workspace tab row.
+//! Right panel: a card hosting one of four panels (`Inspector`, `Approvals`, `History`,
+//! `Usage`), switched by the toggles at the right of the workspace tab row.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -12,7 +12,7 @@ use manta_app::ui::shortcuts::CloseOverlay;
 use manta_app::ui::theme_runtime::palette;
 use manta_app::ui::tokens::TypeRole;
 
-use crate::panes::{Shell, database_panel};
+use crate::panes::Shell;
 use crate::panes::workspace_pane::CARD_CONTENT_INSET;
 use crate::views::approval_drawer::{self, ApprovalCard};
 
@@ -94,25 +94,14 @@ pub fn panel_toggles(shell: &Shell, cx: &mut Context<Shell>) -> Div {
         }))
 }
 
-pub fn render(
-    shell: &Shell,
-    inspector: Option<AnyElement>,
-    database: Option<AnyElement>,
-    cx: &mut Context<Shell>,
-) -> Div {
+pub fn render(shell: &Shell, inspector: Option<AnyElement>, cx: &mut Context<Shell>) -> Div {
     let p = palette(cx);
     let tab = shell.right_dock.tab;
     let (cards, waiting) = collect_approvals(shell);
-    let db_header = (tab == RightDockTab::Database)
-        .then(|| database_panel::header_info(shell))
-        .flatten();
-    let subtitle = match &db_header {
-        Some((s, _)) => Some(s.clone()),
-        None => match tab {
-            RightDockTab::Approvals => (waiting > 0).then(|| format!("{waiting} waiting")),
-            RightDockTab::Usage => Some(format!("{} agents", shell.usage_tracked_providers().len())),
-            _ => None,
-        },
+    let subtitle = match tab {
+        RightDockTab::Approvals => (waiting > 0).then(|| format!("{waiting} waiting")),
+        RightDockTab::Usage => Some(format!("{} agents", shell.usage_tracked_providers().len())),
+        _ => None,
     };
 
     let header = pane_header_frame()
@@ -124,13 +113,6 @@ pub fn render(
         )
         .children(subtitle.map(|s| div().min_w_0().truncate().text_color(rgb(p.muted)).child(s)))
         .child(div().flex_1().min_w_0())
-        .children(db_header.and_then(|(_, key)| key).map(|key| {
-            icon_button("database-refresh", IconName::RefreshCw, "Refresh objects")
-                .size(ButtonSize::IconSm)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.load_objects(key.clone(), cx);
-                }))
-        }))
         .child(
             icon_button(
                 "right-dock-close",
@@ -150,10 +132,6 @@ pub fn render(
             .child(empty_view(IconName::PanelRightOpen, text, cx))
     };
     let body = match tab {
-        RightDockTab::Database => match database {
-            Some(el) => div().flex_1().min_h_0().flex().flex_col().child(el),
-            None => placeholder("Database"),
-        },
         RightDockTab::History => approval_drawer::history_list(&collect_history(shell), cx),
         RightDockTab::Usage => super::usage_bar::render_usage_panel(shell, cx),
         RightDockTab::Inspector => match inspector {

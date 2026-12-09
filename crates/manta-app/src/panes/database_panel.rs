@@ -1,42 +1,34 @@
-//! Right-panel Database panel: the selected connection's databases, the active one expanded into
-//! its object tree (Saved queries, linked SQL folder, table folders, Schemas -> Tables / Views,
-//! Routines) with an inline filter; or the connection-level state (connecting, error, empty).
+//! Row builders for a database's objects in the sidebar tree (Saved queries, linked SQL folder,
+//! table folders, schemas, objects, routines) and their context menus.
 use gpui_kit::assets::IconName;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use gpui_kit::component::input::Input;
-use manta_app::ui::menu::{ContextMenuExt as _, DropdownMenuExt as _, Menu, MenuItem};
+use manta_app::ui::menu::{ContextMenuExt as _, Menu, MenuItem};
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::ui::chrome::{CornerExt as _, TypeStyleExt, ui_rem};
 use manta_app::ui::theme_runtime::{palette, with_alpha};
-use manta_app::ui::tokens::{Palette, ROW_HEIGHT, TypeRole};
-use manta_core::connection::{ConnectionConfig, WorktreeKey};
+use manta_app::ui::tokens::{ROW_HEIGHT, TypeRole};
+use manta_core::connection::WorktreeKey;
 use manta_core::driver::RoutineInfo;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-use manta_app::explorer::{
-    FilteredExplorer, LoadError, Loadable, RoutineGroup, SchemaGroup, filter_explorer_tree,
-    group_routines, kind_heading, shows_schema_level, tree_schemas,
-};
-use manta_app::grid::{object_ref, split_object_ref};
-use manta_app::state::{SplitSide, TabKind};
+use manta_app::explorer::FilteredExplorer;
+use manta_app::grid::split_object_ref;
+use manta_app::state::SplitSide;
 use super::workspace_pane::DraggedObject;
 use manta_app::table_ops::TableOpKind;
-use manta_core::connection::{AccessMode, EngineKind};
+use manta_core::connection::EngineKind;
 use manta_drivers::sql_util::quote_qualified;
 
 use super::Shell;
 use super::db_tree_view::match_label;
-use super::explorer_pane::{approval_badge, database_error, render_header_menu, retry_button};
-use crate::views::routine_view::routine_icon;
-use manta_app::ui::components::{COUNT_CHIP_ALPHA, empty_view, ghost_button, icon_button, section_label};
+use manta_app::ui::components::{COUNT_CHIP_ALPHA, ghost_button, icon_button, section_label};
 
 pub(super) const INDENT: f32 = 12.;
-
-const PREFIX: &str = "dbpanel";
 
 /// Runs `act` on the shell once `key` is the active database (a tree action in another database
 /// selects it first); skips it when the select is refused (modal, dirty data file).
@@ -55,321 +47,11 @@ pub(super) fn in_db(
         .ok();
 }
 
-fn selected(shell: &Shell) -> Option<&ConnectionConfig> {
-    shell
-        .state
-        .selected_connection()
-        .and_then(|id| shell.connection(id))
-}
-
-/// The selected connection's name for the right dock's subtitle, and the active database's key
-/// to refresh while its tree shows.
-pub(crate) fn header_info(shell: &Shell) -> Option<(String, Option<WorktreeKey>)> {
-    let conn = selected(shell)?;
-    let listed =
-        matches!(shell.databases.get(&conn.id), Some(Loadable::Ready(dbs)) if !dbs.is_empty());
-    let key = shell
-        .state
-        .active_worktree_key()
-        .filter(|k| listed && k.connection_id == conn.id)
-        .cloned();
-    Some((conn.name.clone(), key))
-}
-
-/// A failed connection's prompt (host-key trust, retry) draws here only while the center shows
-/// something else (an open database of that connection, or a data file); otherwise the center
-/// card carries it and this panel shows a one-line status.
+/// A failed connection's prompt (host-key trust, retry) draws under its row in the sidebar tree
+/// only while the center shows something else (an open database of that connection, or a data
+/// file); otherwise the center card carries it and the tree shows a one-line status.
 pub(super) fn prompt_in_panel(data_file_open: bool, owns_active: bool) -> bool {
     data_file_open || owns_active
-}
-
-/// The selected connection's databases, one row each, with the active one expanded into its
-/// filter and object tree, all in one scroll; or the connection-level state when there is no list.
-pub(super) fn render(shell: &Shell, _: &mut Window, cx: &mut Context<Shell>) -> Div {
-    let p = palette(cx);
-    let Some(conn) = selected(shell) else {
-        return div().size_full().child(empty_view(IconName::Database, "No connection", cx));
-    };
-    let active_key = shell
-        .state
-        .active_worktree_key()
-        .filter(|k| k.connection_id == conn.id);
-    let dbs = match shell.databases.get(&conn.id) {
-        None | Some(Loadable::Loading) => {
-            return div().size_full().child(empty_view(IconName::Database, "Connecting…", cx));
-        }
-        Some(Loadable::Failed(err)) => {
-            let body = if prompt_in_panel(shell.data_file_view.is_some(), active_key.is_some()) {
-                database_error(PREFIX, &conn.id, err, cx)
-            } else {
-                let label = match err {
-                    LoadError::HostKeyUnknown { .. } => "SSH host key",
-                    _ => "Connection error",
-                };
-                div()
-                    .px_3()
-                    .py_3()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .type_role(TypeRole::Secondary)
-                    .text_color(rgb(p.danger))
-                    .child(Icon::new(IconName::CircleAlert).size(px(12.)).flex_none())
-                    .child(label)
-            };
-            return div()
-                .size_full()
-                .child(
-                    div()
-                        .id("database-panel-error")
-                        .size_full()
-                        .overflow_y_scroll()
-                        .child(body),
-                );
-        }
-        Some(Loadable::Ready(dbs)) if dbs.is_empty() => {
-            return div().size_full().child(empty_view(IconName::Database, "No databases", cx));
-        }
-        Some(Loadable::Ready(dbs)) => dbs,
-    };
-    div().size_full().flex().flex_col().child(
-        div()
-            .id("database-panel-list")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .py_1()
-            .children(dbs.iter().map(|db| {
-                let row = database_row(shell, &p, conn, db, cx);
-                match active_key.filter(|k| k.database == *db) {
-                    Some(key) => div()
-                        .child(row)
-                        .child(div().pl(px(INDENT)).child(active_database(shell, conn, key, cx)))
-                        .into_any_element(),
-                    None => row,
-                }
-            })),
-    )
-}
-
-/// The active database's object tree, under its row.
-fn active_database(
-    shell: &Shell,
-    conn: &ConnectionConfig,
-    key: &WorktreeKey,
-    cx: &Context<Shell>,
-) -> Div {
-    // shortcut: the sidebar tree's filter drives this panel too until the panel is removed.
-    let tree_query = shell.conn_filter.read(cx).value().to_string();
-    div()
-        .flex()
-        .flex_col()
-        .child(render_active_database_tree(shell, conn, key, &tree_query, cx))
-}
-
-/// One database of the selected connection: icon, name, tab count, approvals, and on the active
-/// one the `⋯` / right-click actions menu.
-fn database_row(
-    shell: &Shell,
-    p: &Palette,
-    conn: &ConnectionConfig,
-    db: &str,
-    cx: &Context<Shell>,
-) -> AnyElement {
-    let key = WorktreeKey::new(conn.id.clone(), db.to_string());
-    let active = shell.state.active_worktree_key() == Some(&key);
-    let tabs = shell
-        .state
-        .worktree(&key)
-        .map_or(0, |wt| wt.layouts().tabs().len());
-    let badge = shell.state.badge_count(&key);
-    let row_id = SharedString::from(format!("{PREFIX}-db-{}-{db}", conn.id));
-    let target = key.clone();
-    let row = div()
-        .id(row_id.clone())
-        .flex()
-        .items_center()
-        .gap(ui_rem(9.))
-        .mx(ui_rem(6.))
-        .px(ui_rem(8.))
-        .h(ui_rem(ROW_HEIGHT))
-        .corner_md()
-        .type_role(TypeRole::Body)
-        .cursor_pointer()
-        .when(active, |d| d.bg(rgb(p.selected)))
-        .when(!active, |d| d.hover(|s| s.bg(rgb(p.hover))))
-        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-            this.focus.focus(window, cx);
-            this.select_worktree(target.clone(), cx);
-        }))
-        .child(
-            Icon::new(IconName::Database)
-                .size(ui_rem(14.))
-                .flex_none()
-                .text_color(rgb(if active { p.accent } else { p.muted })),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .when(active, |d| {
-                    d.font_weight(FontWeight::MEDIUM).text_color(rgb(p.text))
-                })
-                .child(db.to_string()),
-        )
-        .when(tabs > 0, |d| {
-            d.child(
-                div()
-                    .flex_none()
-                    .type_role(TypeRole::Micro)
-                    .text_color(rgb(p.muted))
-                    .child(if tabs == 1 {
-                        "1 tab".to_string()
-                    } else {
-                        format!("{tabs} tabs")
-                    }),
-            )
-        })
-        .when(badge > 0, |d| d.child(approval_badge(p, badge)));
-    if !active {
-        return row.into_any_element();
-    }
-    let read_only = conn.access_mode == AccessMode::ReadOnly;
-    let import_disabled = read_only || shell.is_import_running(&key);
-    let menu = || {
-        render_header_menu(
-            cx.entity().downgrade(),
-            conn.id.clone(),
-            key.clone(),
-            read_only,
-            import_disabled,
-        )
-    };
-    row.child(
-        div().flex_none().my(px(-2.)).child(
-            icon_button(
-                SharedString::from(format!("{row_id}-actions")),
-                IconName::Ellipsis,
-                "Database actions",
-            )
-            .size(ButtonSize::IconSm)
-            .dropdown_menu(menu()),
-        ),
-    )
-    .context_menu(menu())
-    .into_any_element()
-}
-
-// ---------------------------------------------------------------------------
-// Active database object tree (Saved Queries, Schemas/Tables/Views, Routines, Agents)
-// ---------------------------------------------------------------------------
-
-fn render_active_database_tree(
-    shell: &Shell,
-    conn: &ConnectionConfig,
-    key: &WorktreeKey,
-    tree_query: &str,
-    cx: &Context<Shell>,
-) -> AnyElement {
-    let p = palette(cx);
-    let saved = shell.library.read(cx).data().saved(key);
-    let saved_pairs: Vec<(String, String)> = saved
-        .iter()
-        .map(|q| (q.id.clone(), q.name.clone()))
-        .collect();
-    let all_groups: &[SchemaGroup] = match shell.objects.get(key) {
-        Some(Loadable::Ready(groups)) => groups.as_slice(),
-        _ => &[],
-    };
-    let all_routines: &[RoutineInfo] = match shell.routines.get(key) {
-        Some(Loadable::Ready(list)) => list.as_slice(),
-        _ => &[],
-    };
-    let filtered = filter_explorer_tree(
-        tree_query,
-        &saved_pairs,
-        all_groups,
-        all_routines,
-        &[],
-    );
-
-    let q_lower = tree_query.trim().to_ascii_lowercase();
-    let fkey =
-        manta_app::workspace_folders::worktree_folder_key(&key.connection_id, &key.database);
-    let has_linked_sql_match = !q_lower.is_empty()
-        && shell.linked_sql_cache.get(&fkey).is_some_and(|files| {
-            files
-                .iter()
-                .any(|f| f.rel_path.to_ascii_lowercase().contains(&q_lower))
-        });
-    let has_table_folder_match = !q_lower.is_empty()
-        && shell
-            .ui_prefs
-            .table_folders
-            .get(&fkey)
-            .is_some_and(|folders| {
-                folders.iter().any(|(name, objs)| {
-                    name.to_ascii_lowercase().contains(&q_lower)
-                        || objs.iter().any(|o| o.to_ascii_lowercase().contains(&q_lower))
-                })
-            });
-
-    if filtered.query_active
-        && matches!(shell.objects.get(key), Some(Loadable::Ready(_)))
-        && filtered.saved_query_ids.is_empty()
-        && filtered.schemas.is_empty()
-        && filtered.routines.is_empty()
-        && filtered.agent_session_ids.is_empty()
-        && !has_linked_sql_match
-        && !has_table_folder_match
-    {
-        return div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .px_3()
-            .py_4()
-            .child(
-                div()
-                    .type_role(TypeRole::Secondary)
-                    .text_color(rgb(p.muted))
-                    .child("No matching items"),
-            )
-            .child(
-                ghost_button("clear-explorer-tree-filter", "Clear filter", None)
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.conn_filter
-                            .update(cx, |s, cx| s.set_value("", window, cx));
-                        cx.notify();
-                    })),
-            )
-            .into_any_element();
-    }
-
-    div()
-        .pb_2()
-        .child(saved_queries(
-            shell,
-            key,
-            &filtered,
-            format!("saved:{}", key.as_slug()),
-            cx,
-        ))
-        .child(linked_sql_folder_section(shell, key, tree_query, "", cx))
-        .child(table_folders_section(shell, key, tree_query, "", cx))
-        .child(object_tree(
-            shell,
-            conn,
-            key,
-            all_groups,
-            all_routines,
-            &filtered,
-            cx,
-        ))
-        .into_any_element()
 }
 
 pub(super) fn row(depth: usize) -> Div {
@@ -579,175 +261,12 @@ pub(super) fn saved_queries(
         .when(!collapsed, |d| d.children(rows))
 }
 
-struct KindTotals {
-    objects: HashMap<(Option<String>, String), usize>,
-    routines: HashMap<(Option<String>, manta_core::driver::RoutineKind), usize>,
-}
-
-fn total_kind_counts(groups: &[SchemaGroup], routines: &[RoutineInfo]) -> KindTotals {
-    let mut objects = HashMap::new();
-    for g in groups {
-        for k in &g.kinds {
-            objects.insert((g.schema.clone(), k.kind.clone()), k.objects.len());
-        }
-    }
-    let mut routine_map = HashMap::new();
-    for (schema, list) in group_routines(routines) {
-        for rg in list {
-            routine_map.insert((schema.clone(), rg.kind), rg.items.len());
-        }
-    }
-    KindTotals {
-        objects,
-        routines: routine_map,
-    }
-}
-
-fn object_tree(
-    shell: &Shell,
-    conn: &ConnectionConfig,
-    key: &WorktreeKey,
-    all_groups: &[SchemaGroup],
-    all_routines: &[RoutineInfo],
-    filtered: &FilteredExplorer,
-    cx: &Context<Shell>,
-) -> Div {
-    let p = palette(cx);
-    let read_only = conn.access_mode == AccessMode::ReadOnly;
-    let engine = conn.engine;
-    let totals = total_kind_counts(all_groups, all_routines);
-
-    let tree = match shell.objects.get(key) {
-        None | Some(Loadable::Loading) => {
-            row(0).text_color(rgb(p.muted)).child("Loading objects…")
-        }
-        Some(Loadable::Failed(err)) => {
-            let target = key.clone();
-            div()
-                .pl(px(14.))
-                .pr_3()
-                .py_1()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .type_role(TypeRole::Secondary)
-                        .text_color(rgb(p.danger))
-                        .child(err.to_string()),
-                )
-                .child(retry_button(
-                    format!("retry-objects-{}", key.as_slug()),
-                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.reconnect(target.connection_id.clone(), cx);
-                    }),
-                ))
-        }
-        Some(Loadable::Ready(groups)) if groups.is_empty() && all_routines.is_empty() => {
-            let empty = row(0)
-                .text_color(rgb(p.muted))
-                .child(div().flex_1().min_w_0().truncate().child("No tables or views"));
-            if !read_only {
-                let target = key.clone();
-                empty.child(
-                    icon_button(
-                        SharedString::from(format!("new-table-empty-{}", key.as_slug())),
-                        IconName::Plus,
-                        "New table",
-                    )
-                    .size(ButtonSize::IconSm)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.focus.focus(window, cx);
-                        this.open_new_table(target.clone(), None, window, cx);
-                    })),
-                )
-            } else {
-                empty
-            }
-        }
-        Some(Loadable::Ready(_)) => {
-            let all_schemas: Vec<SchemaGroup> = tree_schemas(all_groups, all_routines)
-                .into_iter()
-                .map(|schema| SchemaGroup {
-                    schema,
-                    kinds: Vec::new(),
-                })
-                .collect();
-            let with_schema = shows_schema_level(&key.database, &all_schemas);
-            let visible_schemas = tree_schemas(&filtered.schemas, &filtered.routines);
-            let mut routine_groups = group_routines(&filtered.routines);
-            let active_object = shell
-                .state
-                .worktree(key)
-                .and_then(|wt| wt.active_tab().and_then(|id| wt.tabs.iter().find(|t| t.id == id)))
-                .and_then(|tab| match &tab.kind {
-                    TabKind::Table { object, .. } | TabKind::Schema { object } => {
-                        Some(object.as_str())
-                    }
-                    _ => None,
-                });
-
-            div().children(visible_schemas.into_iter().map(|schema| {
-                let empty_group = SchemaGroup {
-                    schema: schema.clone(),
-                    kinds: Vec::new(),
-                };
-                let group = filtered
-                    .schemas
-                    .iter()
-                    .find(|g| g.schema == schema)
-                    .unwrap_or(&empty_group);
-                let routines = routine_groups.remove(&schema).unwrap_or_default();
-                schema_group(
-                    SchemaGroupCtx {
-                        shell,
-                        key,
-                        engine,
-                        read_only,
-                        group,
-                        routines,
-                        with_schema,
-                        query_active: filtered.query_active,
-                        active_object,
-                        object_totals: &totals.objects,
-                        routine_totals: &totals.routines,
-                    },
-                    cx,
-                )
-            }))
-        }
-    };
-
-    match (shell.objects.get(key), shell.routines.get(key)) {
-        (Some(Loadable::Ready(_)), Some(Loadable::Failed(err))) => tree.child(
-            row(0)
-                .text_color(rgb(p.muted))
-                .child(format!("Couldn't load routines: {err}")),
-        ),
-        _ => tree,
-    }
-}
-
 pub(super) fn kind_icon(kind: &str) -> IconName {
     if kind.contains("view") {
         IconName::Eye
     } else {
         IconName::Table
     }
-}
-
-struct SchemaGroupCtx<'a> {
-    shell: &'a Shell,
-    key: &'a WorktreeKey,
-    engine: EngineKind,
-    read_only: bool,
-    group: &'a SchemaGroup,
-    routines: Vec<RoutineGroup>,
-    with_schema: bool,
-    query_active: bool,
-    active_object: Option<&'a str>,
-    object_totals: &'a HashMap<(Option<String>, String), usize>,
-    routine_totals: &'a HashMap<(Option<String>, manta_core::driver::RoutineKind), usize>,
 }
 
 /// A schema row's right-click menu (not on Redis / MongoDB); each action selects `key` first.
@@ -803,173 +322,6 @@ pub(super) fn schema_context_menu(
     }
 }
 
-fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
-    let SchemaGroupCtx {
-        shell,
-        key,
-        engine,
-        read_only,
-        group,
-        routines,
-        with_schema,
-        query_active,
-        active_object,
-        object_totals,
-        routine_totals,
-    } = ctx;
-    let p = palette(cx);
-    let weak_shell = cx.entity().downgrade();
-    let has_focus = shell.state.worktree(key).is_some_and(|wt| wt.active_tab().is_some());
-    let (header, depth, schema_collapsed) = match &group.schema {
-        Some(schema) if with_schema => {
-            let collapse_key = format!("schema:{}:{schema}", key.as_slug());
-            let collapsed = !query_active && !shell.tree_node_open(&collapse_key);
-            let toggle_key = collapse_key;
-            let has_context_menu = !matches!(engine, EngineKind::Redis | EngineKind::MongoDb);
-            let schema_row = row(0)
-                .id(SharedString::from(format!(
-                    "schema-{}-{schema}",
-                    key.as_slug()
-                )))
-                .gap_1p5()
-                .when(!query_active || has_context_menu, |r| {
-                    r.hover(|s| s.bg(rgb(p.hover)))
-                })
-                .when(!query_active, |r| {
-                    r.cursor_pointer()
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.toggle_tree_row(toggle_key.clone(), cx);
-                        }))
-                })
-                .child(
-                    Icon::new(if collapsed {
-                        IconName::ChevronRight
-                    } else {
-                        IconName::ChevronDown
-                    })
-                    .size(px(11.))
-                    .text_color(rgb(p.muted)),
-                )
-                .child(
-                    Icon::new(IconName::Layers)
-                        .size(ui_rem(14.))
-                        .text_color(rgb(p.muted)),
-                )
-                .child(div().flex_1().min_w_0().truncate().child(schema.clone()));
-            let header = if has_context_menu {
-                schema_row
-                    .context_menu(schema_context_menu(
-                        weak_shell.clone(),
-                        key.clone(),
-                        schema.clone(),
-                    ))
-                    .into_any_element()
-            } else {
-                schema_row.into_any_element()
-            };
-            (Some(header), 1, collapsed)
-        }
-        _ => (None, 0, false),
-    };
-
-    let schema_key = group.schema.as_deref().unwrap_or("");
-    div()
-        .children(header)
-        .when(!schema_collapsed, |d| {
-            d.children(group.kinds.iter().map(|kind| {
-                let icon = kind_icon(&kind.kind);
-                let is_table = kind.kind == "table";
-                let total = object_totals
-                    .get(&(group.schema.clone(), kind.kind.clone()))
-                    .copied()
-                    .unwrap_or(kind.objects.len());
-                let new_table_btn = (is_table && !read_only).then(|| {
-                    let target = key.clone();
-                    let schema = group.schema.clone();
-                    let schema_slug = schema.as_deref().unwrap_or("default");
-                    icon_button(
-                        SharedString::from(format!("new-table-{}-{schema_slug}", key.as_slug())),
-                        IconName::Plus,
-                        "New table",
-                    )
-                    .size(ButtonSize::IconSm)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        cx.stop_propagation();
-                        this.focus.focus(window, cx);
-                        this.open_new_table(target.clone(), schema.clone(), window, cx);
-                    }))
-                });
-                let collapse_key = format!("kind:{}:{schema_key}:{}", key.as_slug(), kind.kind);
-                let collapsed = !query_active && !shell.tree_node_open(&collapse_key);
-                div()
-                    .child(section_count_heading(
-                        collapse_key,
-                        collapsed,
-                        depth,
-                        &kind_heading(&kind.kind),
-                        kind.objects.len(),
-                        total,
-                        query_active,
-                        new_table_btn,
-                        cx,
-                    ))
-                    .when(!collapsed, |d| {
-                        d.children(kind.objects.iter().map(|name| {
-                            let object = object_ref(engine, group.schema.as_deref(), name);
-                            let is_active = active_object == Some(object.as_str());
-                            object_row(
-                                row(depth),
-                                name,
-                                "",
-                                is_active,
-                                None,
-                                ObjectMenuCtx {
-                                    key: key.clone(),
-                                    section: String::new(),
-                                    engine,
-                                    object,
-                                    open_icon: icon,
-                                    is_table,
-                                    read_only,
-                                    has_focus,
-                                },
-                                cx,
-                            )
-                        }))
-                    })
-            }))
-            .children(routines.into_iter().map(|g| {
-                let icon = routine_icon(g.kind);
-                let total = routine_totals
-                    .get(&(group.schema.clone(), g.kind))
-                    .copied()
-                    .unwrap_or(g.items.len());
-                let collapse_key =
-                    format!("routine:{}:{schema_key}:{}", key.as_slug(), g.kind.as_str());
-                let collapsed = !query_active && !shell.tree_node_open(&collapse_key);
-                div()
-                    .child(section_count_heading(
-                        collapse_key,
-                        collapsed,
-                        depth,
-                        &kind_heading(g.kind.as_str()),
-                        g.items.len(),
-                        total,
-                        query_active,
-                        None,
-                        cx,
-                    ))
-                    .when(!collapsed, |d| {
-                        d.children(
-                            g.items
-                                .into_iter()
-                                .map(|r| routine_row(row(depth), key, icon, r, "", false, cx)),
-                        )
-                    })
-            }))
-        })
-}
-
 /// A routine row on `base`: icon, name with signature / table, click to open, routine menu.
 pub(super) fn routine_row(
     base: Div,
@@ -977,8 +329,6 @@ pub(super) fn routine_row(
     icon: IconName,
     routine: RoutineInfo,
     query: &str,
-    // In the sidebar tree (a click focuses the tree) rather than the Database panel.
-    in_tree: bool,
     cx: &Context<Shell>,
 ) -> AnyElement {
     let p = palette(cx);
@@ -1018,11 +368,7 @@ pub(super) fn routine_row(
                 }),
         )
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-            if in_tree {
-                this.tree_focus.focus(window, cx);
-            } else {
-                this.focus.focus(window, cx);
-            }
+            this.tree_focus.focus(window, cx);
             if this.ensure_worktree_active(&target, cx) {
                 this.open_routine(&target, open.clone(), cx);
             }
@@ -1111,8 +457,6 @@ pub(super) fn object_row(
 ) -> AnyElement {
     let p = palette(cx);
     let (icon, target, object) = (ctx.open_icon, ctx.key.clone(), ctx.object.clone());
-    // Only the Database panel's rows have no section; a tree row's click focuses the tree.
-    let in_tree = !ctx.section.is_empty();
     let payload = DraggedObject {
         key: ctx.key.clone(),
         object: ctx.object.clone(),
@@ -1143,11 +487,7 @@ pub(super) fn object_row(
     )
     .children(trailing)
     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-        if in_tree {
-            this.tree_focus.focus(window, cx);
-        } else {
-            this.focus.focus(window, cx);
-        }
+        this.tree_focus.focus(window, cx);
         if this.ensure_worktree_active(&target, cx) {
             this.open_object(&target, object.clone(), cx);
         }
@@ -1159,7 +499,7 @@ pub(super) fn object_row(
 
 pub(super) struct ObjectMenuCtx {
     pub key: WorktreeKey,
-    /// Sidebar section of the row (`""` in the Database panel): inline editors draw only there.
+    /// Sidebar section of the row: inline editors draw only there.
     pub section: String,
     pub engine: EngineKind,
     pub object: String,

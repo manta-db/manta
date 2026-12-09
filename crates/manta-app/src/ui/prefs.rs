@@ -367,7 +367,7 @@ impl Default for UiPrefs {
             mono_font_size: DEFAULT_MONO_FONT_SIZE,
             explorer_collapsed: false,
             right_panel_open: true,
-            right_panel_tab: RightDockTab::Database,
+            right_panel_tab: RightDockTab::Inspector,
             grid_density: GridDensity::default(),
             default_page_size: PageSize::default(),
             query_row_limit: QueryRowLimit::default(),
@@ -891,6 +891,17 @@ mod tests {
         let p = d.path().join("ui.json");
         std::fs::write(&p, text).unwrap();
         UiPrefs::load(&p)
+    }
+
+    #[test]
+    fn legacy_database_tab_loads_as_inspector() {
+        let loaded = load_text(r#"{"right_panel_tab":"database"}"#);
+        assert_eq!(loaded.right_panel_tab, RightDockTab::Inspector);
+    }
+
+    #[test]
+    fn default_right_panel_tab_is_inspector() {
+        assert_eq!(UiPrefs::default().right_panel_tab, RightDockTab::Inspector);
     }
 
     #[test]

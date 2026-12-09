@@ -404,7 +404,6 @@ pub struct Shell {
     /// Unified left Explorer sidebar as a cached view, so a re-render of `Shell` caused by a
     /// child (a grid scroll) does not rebuild it; it re-renders when `Shell` notifies.
     explorer_slot: Entity<ShellSlot>,
-    database_slot: Entity<ShellSlot>,
     /// The session history in the drawer is unfolded.
     /// The tab strip's "+" menu.
     plus_menu: PlusMenuState,
@@ -412,7 +411,7 @@ pub struct Shell {
     settled_menu_open: bool,
     /// The tab being dragged and where it would land (set by drag-move handlers).
     tab_drag: Option<TabDrag>,
-    /// Where the table being dragged from the Database panel would land.
+    /// Where the table being dragged from the sidebar tree would land.
     object_drop: Option<DropTarget>,
     /// The command palette (Ctrl+K).
     palette: PaletteState,
@@ -557,9 +556,6 @@ impl Shell {
         };
         let this = cx.entity();
         let explorer_slot = cx.new(|cx| ShellSlot::new(&this, sidebar::render, true, cx));
-        let database_slot = cx.new(|cx| {
-            ShellSlot::new(&this, |s, w, cx| database_panel::render(s, w, cx), false, cx)
-        });
         let right_dock = RightDockState {
             open: ui_prefs.right_panel_open,
             tab: ui_prefs.right_panel_tab,
@@ -648,7 +644,6 @@ impl Shell {
             cards: HashMap::new(),
             right_dock,
             explorer_slot,
-            database_slot,
             plus_menu,
             settled_menu_open: false,
             tab_drag: None,
@@ -5687,6 +5682,38 @@ impl Shell {
         cx.notify();
     }
 
+    /// Shows `conn_id` in the sidebar tree: uncollapses the sidebar and the connection's first
+    /// section, opens its row (loading its databases) and scrolls the row into view.
+    pub(super) fn reveal_connection_in_tree(&mut self, conn_id: &str, cx: &mut Context<Self>) {
+        if self.ui_prefs.explorer_collapsed {
+            self.toggle_explorer(cx);
+        }
+        let Loadable::Ready(list) = &self.connections else {
+            return;
+        };
+        let filter = ConnectionFilter {
+            query: String::new(),
+            favorites_only: self.ui_prefs.connection_view.favorites_only,
+        };
+        let Some((section, show_header)) =
+            manta_app::connection_org::build_sections(list, &self.section_view(true), &filter)
+                .into_iter()
+                .find(|s| s.items.iter().any(|c| c.id == conn_id))
+                .map(|s| (s.key, s.show_header))
+        else {
+            return;
+        };
+        if show_header && self.is_connection_group_collapsed(&section) {
+            self.toggle_connection_group(section.clone(), cx);
+        }
+        self.expand_connection(&section, conn_id.to_string(), cx);
+        self.sync_tree_rows(cx);
+        let id = format!("{section}|{conn_id}");
+        if let Some(ix) = self.tree_rows.iter().position(|r| r.id == id) {
+            self.tree_list.scroll_to_reveal_item(ix);
+        }
+    }
+
     pub(crate) fn expand_database(&mut self, section: &str, key: WorktreeKey, cx: &mut Context<Self>) {
         self.set_tree_row_open(&format!("{section}|{}|{}", key.connection_id, key.database), true);
         if !matches!(
@@ -9079,8 +9106,6 @@ impl Render for Shell {
         let inspector = (right_dock_visible && self.right_dock.tab == RightDockTab::Inspector)
             .then(|| self.active_inspector_element(cx))
             .flatten();
-        let database = (right_dock_visible && self.right_dock.tab == RightDockTab::Database)
-            .then(|| pane_slot(&self.database_slot, px(0.), cx));
         let hoisted_modals = self.hoisted_view_modals(window, cx);
         let center = workspace_pane::render(self, cx);
         let first_tab_joins = workspace_pane::first_tab_joins_surface(self);
@@ -9298,7 +9323,7 @@ impl Render for Shell {
                                                     // closes the pane.
                                                     .on_action(|_: &ClosePane, _, _| {})
                                                     .child(right_dock::render(
-                                                        self, inspector, database, cx,
+                                                        self, inspector, cx,
                                                     ))
                                             })),
                                     ),
