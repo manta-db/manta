@@ -134,7 +134,7 @@ the name "Manta" and the Manta logo are covered separately by [`TRADEMARKS.md`](
 <summary>third-party notices</summary>
 
 - PostgreSQL, SQLite, MariaDB, MySQL, Claude, and Codex are trademarks of their respective owners. Manta is not affiliated with or endorsed by them.
-- bundled PostgreSQL and MariaDB logos (`crates/manta-app/assets/brand`) are used unmodified only to identify database engines; see [`NOTICE.md`](crates/manta-app/assets/brand/NOTICE.md).
+- bundled database engine and coding agent logos (`crates/manta-app/assets/brand`, Simple Icons CC0 and LobeHub MIT) are used only to identify engines and agents; see [`NOTICE.md`](crates/manta-app/assets/brand/NOTICE.md).
 - embedded fonts Geist and JetBrains Mono are licensed under the SIL Open Font License 1.1 (license texts live in `crates/manta-app/assets/fonts`).
 - `vendor/xim-ctext` is MIT-licensed, matching the upstream crate.
 - `crates/manta-app/src/ui/button.rs` is ported from [gpui-component](https://github.com/longbridge/gpui-component) 0.11.0, licensed under Apache-2.0.

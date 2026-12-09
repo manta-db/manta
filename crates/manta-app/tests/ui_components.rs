@@ -18,10 +18,11 @@ fn env_label_texts() {
 fn badge_metrics_fit_inside_chip() {
     for size in [14.0, 18.0, 24.0, 32.0] {
         let inner = badge_inner_px(size);
-        assert!(inner < size && inner >= size * 0.7, "{size}: {inner}");
+        assert!(inner < size && inner >= size * 0.5, "{size}: {inner}");
         assert!(badge_letters_px(size) <= size, "{size}");
     }
-    assert_eq!(badge_inner_px(18.0), 14.0);
+    assert_eq!(badge_inner_px(18.0), 13.0);
+    assert_eq!(badge_inner_px(26.0), 15.0);
     assert_eq!(badge_letters_px(18.0), 9.0);
 }
 

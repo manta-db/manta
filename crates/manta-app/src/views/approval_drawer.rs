@@ -7,8 +7,9 @@
 //! The card only records the decision through [`ApprovalManager::decide`]; the bridge runs the
 //! approved statement (and re-checks an edited one against the policy).
 
+use manta_app::ui::brand::IconRef;
 use manta_app::ui::chrome::CornerExt as _;
-use manta_app::ui::components::{InputSize, MantaInputExt as _};
+use manta_app::ui::components::{InputSize, MantaInputExt as _, logo_or};
 use gpui_kit::assets::IconName;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
@@ -57,7 +58,7 @@ pub struct CardMeta {
     /// The connection's access mode, for pre-checking an edited statement.
     pub access: AccessMode,
     /// Icon of the requesting agent's kind.
-    pub agent_icon: IconName,
+    pub agent_icon: IconRef,
     /// `connection/database` of the approval.
     pub location: SharedString,
 }
@@ -293,7 +294,9 @@ impl ApprovalCard {
                     .gap_1()
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
-                    .child(Icon::new(self.meta.agent_icon).size_3().flex_none())
+                    .child(logo_or(self.meta.agent_icon, 10., cx, |i| {
+                        i.size_3().flex_none()
+                    }))
                     .child(
                         div()
                             .min_w_0()

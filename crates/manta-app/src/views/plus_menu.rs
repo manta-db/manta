@@ -15,9 +15,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::state::SplitSide;
 use manta_app::plus_menu::{PlusAction, PlusAgentItem, PlusEntry};
-use manta_app::ui::brand::agent_icon;
+use manta_app::ui::brand::{IconRef, agent_icon};
 use manta_app::ui::chrome::{TypeStyleExt as _, ui_rem};
-use manta_app::ui::components::{kbd, tab_row_button};
+use manta_app::ui::components::{kbd, logo_or, tab_row_button};
 use manta_app::ui::shortcuts::{ConfirmSelection, PLUS_MENU, SelectNext, SelectPrev};
 use manta_app::ui::theme_runtime::palette;
 use manta_app::ui::tokens::{MENU_ITEM_HEIGHT, TypeRole};
@@ -85,7 +85,7 @@ impl RenderOnce for MenuRow {
 /// highlight (`highlighted`) the `selected` fill.
 fn menu_row(
     id: impl Into<ElementId>,
-    icon: IconName,
+    icon: IconRef,
     label: &str,
     enabled: bool,
     highlighted: bool,
@@ -106,12 +106,9 @@ fn menu_row(
             d.cursor_pointer().hover(|s| s.bg(rgb(p.hover)))
         })
         .when(highlighted, |d| d.bg(rgb(p.selected)))
-        .child(
-            Icon::new(icon)
-                .size(ui_rem(14.))
-                .flex_none()
-                .text_color(rgb(p.muted)),
-        )
+        .child(logo_or(icon, 14., cx, |i| {
+            i.size(ui_rem(14.)).flex_none().text_color(rgb(p.muted))
+        }))
         .child(div().flex_1().min_w_0().truncate().child(label.to_string()));
     MenuRow {
         base,
@@ -122,15 +119,15 @@ fn menu_row(
 /// An enabled icon + label row, for the other popover menus (the connection row menu).
 pub(crate) fn menu_item(
     id: impl Into<ElementId>,
-    icon: IconName,
+    icon: impl Into<IconRef>,
     label: &str,
     cx: &App,
 ) -> Stateful<Div> {
-    menu_row(id, icon, label, true, false, cx).base
+    menu_row(id, icon.into(), label, true, false, cx).base
 }
 
-fn entry_icon(action: &PlusAction) -> IconName {
-    match action {
+fn entry_icon(action: &PlusAction) -> IconRef {
+    let icon = match action {
         PlusAction::NewQuery => IconName::SquareCode,
         PlusAction::OpenTable => IconName::Table,
         PlusAction::NewTable => IconName::TableProperties,
@@ -139,10 +136,11 @@ fn entry_icon(action: &PlusAction) -> IconName {
         PlusAction::OpenErDiagram => IconName::Network,
         PlusAction::OpenCompareSync => IconName::ArrowLeftRight,
         PlusAction::OpenServerDashboard => IconName::Activity,
-        PlusAction::LaunchAgent { id } => agent_icon(id),
+        PlusAction::LaunchAgent { id } => return agent_icon(id),
         PlusAction::ConfigureAiAgents => IconName::Settings,
-        PlusAction::CustomCommand => agent_icon(&AgentId::AdHocCustom),
-    }
+        PlusAction::CustomCommand => return agent_icon(&AgentId::AdHocCustom),
+    };
+    icon.into()
 }
 
 fn separator(cx: &App) -> Div {
@@ -297,7 +295,7 @@ fn custom_submenu(
     };
     let as_tab = menu_row(
         SharedString::from(format!("plus-sub-{label}-tab")),
-        IconName::SquarePlus,
+        IconName::SquarePlus.into(),
         "Open as tab",
         true,
         false,

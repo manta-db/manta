@@ -17,7 +17,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::popover::Popover;
 use manta_app::agent_status::AgentState;
 use gpui_kit::component::input::Input;
-use manta_app::ui::components::{InputSize, MantaInputExt as _};
+use manta_app::ui::components::{InputSize, MantaInputExt as _, logo_or};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::db_tree::{RowKind, TreeRow};
@@ -26,7 +26,7 @@ use manta_app::state::{
     DropAnchor, DropTarget, LayoutId, LayoutTab, PaneDrop, SplitAxis, SplitNode,
     SplitSide, TabId, TabKind, TabState, WorktreeState, approval_strip_text, pane_drop_zone,
 };
-use manta_app::ui::brand::agent_icon;
+use manta_app::ui::brand::{IconRef, agent_icon};
 use manta_app::ui::chrome::{
     TypeStyleExt, card_frame, empty_state, pane_header_frame, ui_rem,
 };
@@ -356,11 +356,9 @@ fn peek_overlay(shell: &Shell, worktree: &WorktreeState, cx: &mut Context<Shell>
         .border_b_1()
         .border_color(rgb(p.popover_border))
         .child(status_glyph(state, &p))
-        .child(
-            Icon::new(agent_icon(&agent.id))
-                .size(ui_rem(15.))
-                .text_color(rgb(p.muted)),
-        )
+        .child(logo_or(agent_icon(&agent.id), 15., cx, |i| {
+            i.size(ui_rem(15.)).text_color(rgb(p.muted))
+        }))
         .child(
             div()
                 .min_w_0()
@@ -701,12 +699,12 @@ fn tab_label(shell: &Shell, key: &WorktreeKey, tab: &TabState) -> String {
     }
 }
 
-fn tab_icon(shell: &Shell, tab: &TabState) -> IconName {
-    match &tab.kind {
-        TabKind::Agent { agent_session_id } => shell
-            .agents
-            .get(agent_session_id)
-            .map_or(IconName::Terminal, |a| agent_icon(&a.id)),
+fn tab_icon(shell: &Shell, tab: &TabState) -> IconRef {
+    let icon = match &tab.kind {
+        TabKind::Agent { agent_session_id } => match shell.agents.get(agent_session_id) {
+            Some(a) => return agent_icon(&a.id),
+            None => IconName::Terminal,
+        },
         TabKind::Cli { .. } => IconName::Terminal,
         TabKind::Table { .. } => IconName::Table,
         TabKind::Schema { .. } | TabKind::NewTable { .. } => IconName::TableProperties,
@@ -716,7 +714,8 @@ fn tab_icon(shell: &Shell, tab: &TabState) -> IconName {
         TabKind::Routine { routine } => routine_icon(routine.kind),
         TabKind::CompareSync => IconName::GitCompare,
         TabKind::ServerDashboard => IconName::Server,
-    }
+    };
+    icon.into()
 }
 
 /// Running agents and DB CLI sessions get a green dot after their title; exited ones none.
@@ -864,7 +863,7 @@ fn settled_chip(
                 (None, Some(tab)) => tab_label(shell, key, tab),
                 (None, None) => String::new(),
             };
-            let icon = lead.map_or(IconName::Terminal, |t| tab_icon(shell, t));
+            let icon = lead.map_or(IconName::Terminal.into(), |t| tab_icon(shell, t));
             let (open_key, id) = (key.clone(), layout.id);
             menu_item(format!("settled-{}", id.0), icon, &title, cx)
                 .children(layout_status(shell, worktree, id).map(|s| status_glyph(s, &p)))
@@ -1205,7 +1204,7 @@ fn layout_tab_item(
                 div()
                     .flex_none()
                     .when(!active, |d| d.opacity(0.6))
-                    .child(Icon::new(tab_icon(shell, tab)).size(ui_rem(14.))),
+                    .child(logo_or(tab_icon(shell, tab), 14., cx, |i| i.size(ui_rem(14.)))),
             )
                 .child(match &rename_input {
                     Some(input) => div()
@@ -1369,7 +1368,7 @@ fn layout_tab_menu(
 pub(crate) struct DraggedTab {
     pub key: WorktreeKey,
     pub tab: TabId,
-    pub icon: IconName,
+    pub icon: IconRef,
     pub title: SharedString,
 }
 
@@ -1391,7 +1390,7 @@ impl Render for DraggedTab {
             .type_role(TypeRole::Body)
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(p.text))
-            .child(Icon::new(self.icon).size_3p5())
+            .child(logo_or(self.icon, 11.5, cx, |i| i.size_3p5()))
             .child(self.title.clone())
     }
 }
@@ -1883,7 +1882,7 @@ fn pane_header(
             div()
                 .flex_none()
                 .when(!focused, |d| d.opacity(0.6))
-                .child(Icon::new(tab_icon(shell, tab)).size(ui_rem(14.))),
+                .child(logo_or(tab_icon(shell, tab), 14., cx, |i| i.size(ui_rem(14.)))),
         )
         .child(
             div()

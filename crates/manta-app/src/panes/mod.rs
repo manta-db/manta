@@ -872,7 +872,7 @@ impl Shell {
                 agent_icon: self
                     .agents
                     .get(&record.request.agent_session_id)
-                    .map_or(IconName::Bot, |a| agent_icon(&a.id)),
+                    .map_or(IconName::Bot.into(), |a| agent_icon(&a.id)),
                 location,
             };
             let card = cx.new(|cx| ApprovalCard::new(record, meta, approvals, runtime, window, cx));

@@ -14,9 +14,9 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_app::ui::brand::agent_icon;
+use manta_app::ui::brand::{IconRef, agent_icon};
 use manta_app::ui::chrome::{TypeStyleExt as _, ui_rem};
-use manta_app::ui::components::kbd;
+use manta_app::ui::components::{kbd, logo_or};
 use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, PaletteTarget, search};
 use manta_app::ui::shortcuts::{
     COMMAND_PALETTE, CloseOverlay, ConfirmSelection, SelectNext, SelectPrev, swallow_app_shortcuts,
@@ -98,13 +98,13 @@ fn kind_heading(kind: PaletteKind) -> &'static str {
     }
 }
 
-fn item_icon(item: &PaletteItem) -> IconName {
-    match (&item.kind, &item.target) {
+fn item_icon(item: &PaletteItem) -> IconRef {
+    let icon = match (&item.kind, &item.target) {
         (_, PaletteTarget::Action(action)) => match action {
             AppAction::NewQuery => IconName::SquareCode,
             AppAction::NewTable => IconName::TableProperties,
             AppAction::NewConnection => IconName::Plus,
-            AppAction::LaunchAgent(id) => agent_icon(id),
+            AppAction::LaunchAgent(id) => return agent_icon(id),
             AppAction::OpenAiAgentSettings => IconName::Bot,
             AppAction::OpenApprovals => IconName::Shield,
             AppAction::Reconnect => IconName::PlugZap,
@@ -150,7 +150,8 @@ fn item_icon(item: &PaletteItem) -> IconName {
         (PaletteKind::Tab, _) => IconName::AppWindow,
         (PaletteKind::Agent, _) => IconName::Bot,
         (PaletteKind::Action, _) => IconName::Command,
-    }
+    };
+    icon.into()
 }
 
 /// The palette over the whole window: a click outside the panel closes it.
@@ -340,12 +341,9 @@ fn row(
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             this.run_palette_target(target.clone(), window, cx);
         }))
-        .child(
-            Icon::new(item_icon(item))
-                .size_4()
-                .flex_none()
-                .text_color(rgb(p.muted)),
-        )
+        .child(logo_or(item_icon(item), 13., cx, |i| {
+            i.size_4().flex_none().text_color(rgb(p.muted))
+        }))
         .child(
             div()
                 .flex_1()

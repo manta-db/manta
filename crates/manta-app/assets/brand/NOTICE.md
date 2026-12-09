@@ -1,15 +1,16 @@
 # Brand logos
 
-These files are the official logos of third-party projects, copied byte for byte
-(unmodified) from each owner's logo page. Manta shows them only to identify the
-database engine of a connection. Each logo is a trademark of its owner; Manta is
-not affiliated with, sponsored by or endorsed by any of them.
+Manta shows these logos only to identify a connection's database engine or a
+coding agent. Each logo is a trademark of its owner; Manta is not affiliated
+with, sponsored by or endorsed by any of them, and these licences grant no
+trademark rights.
 
-| File | Owner | Source (downloaded 2026-11-27) | Terms |
-|---|---|---|---|
-| `postgresql.svg` | PostgreSQL Community Association | <https://wiki.postgresql.org/wiki/Logo> (`PostgreSQL_logo.3colors.svg`, <https://wiki.postgresql.org/images/a/a4/PostgreSQL_logo.3colors.svg>) | PostgreSQL Trademark Policy, <https://www.postgresql.org/about/policies/trademarks/> |
-| `mariadb.svg` | MariaDB plc | <https://mariadb.com/about-us/logos/> ("Black vertical logo SVG", <https://mariadb.com/wp-content/uploads/2026/11/mariaDBLogo_vertical_dark_transparent.svg>) | MariaDB trademark policy, <https://mariadb.com/trademarks/> |
+| Files | Source | Terms |
+|---|---|---|
+| `postgresql.svg`, `mysql.svg`, `sqlite.svg`, `mongodb.svg`, `redis.svg`, `gemini.svg`, `opencode.svg`, `cursor.svg`, `goose.svg`, `pi.svg` | herdr-app `defaults/icons` (<https://github.com/herdrdev/herdr-app>, commit `9136d63`), which takes them from Simple Icons (<https://simpleicons.org>) and the agents' own marks | Simple Icons: CC0 1.0 |
+| `mariadb.svg`, `clickhouse.svg`, `duckdb.svg` | Simple Icons 16.40.0 (<https://simpleicons.org>) | CC0 1.0 |
+| `claude-code.svg`, `codex.svg`, `antigravity.svg` | herdr-app `defaults/icons` (as above), from LobeHub icons | MIT, [LICENSE-LobeHub.txt](LICENSE-LobeHub.txt) |
+| `codex-mono.svg`, `antigravity-mono.svg`, `gemini-color.svg` | LobeHub icons `@lobehub/icons-static-svg` 1.107.0 (<https://github.com/lobehub/lobe-icons>) | MIT, [LICENSE-LobeHub.txt](LICENSE-LobeHub.txt) |
 
-MySQL has no logo here: Oracle restricts the MySQL logo to holders of a written
-agreement, so Manta draws a generic Lucide `database` icon on orange instead.
-Claude Code and Codex are shown with generic Lucide icons and their names.
+MS SQL Server has no logo here (no freely licensed source); Manta draws a
+letter badge instead. Aider and Devin are shown with generic Lucide icons.

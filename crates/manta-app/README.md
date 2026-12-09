@@ -12,7 +12,7 @@ native desktop database workspace built on Rust and GPUI.
 ## assets
 
 - `assets/logo/` — Manta icons (`desktop/manta-*.png`, embedded 256px X11 window icon) and Linux `manta.desktop` entry matching `APP_ID = "manta"`.
-- `assets/brand/` — unmodified PostgreSQL and MariaDB logos; see [`assets/brand/NOTICE.md`](assets/brand/NOTICE.md).
+- `assets/brand/` — database engine and coding agent logos (Simple Icons, LobeHub); see [`assets/brand/NOTICE.md`](assets/brand/NOTICE.md).
 - `assets/fonts/` — embedded Geist and JetBrains Mono fonts (SIL OFL 1.1).
 
 ## build & run

@@ -11,10 +11,10 @@ use gpui_kit::*;
 use manta_core::classifier::StatementKind;
 use manta_core::connection::{AccessMode, EngineKind, EnvTag};
 
-use super::brand::{BrandIcon, resolve_engine_icon};
+use super::brand::{BrandIcon, IconRef, resolve_engine_icon};
 use super::button::{ButtonSize, MantaButton};
 use super::chrome::{TypeStyleExt as _, access_mode_label, env_label, ui_rem};
-use super::theme_runtime::{mono_font, palette, with_alpha};
+use super::theme_runtime::{mono_font, palette, ui_scale_factor, with_alpha};
 use super::tokens::{
     CONTROL_HEIGHT, INPUT_HEIGHT, INPUT_LARGE_HEIGHT, Palette, RADIUS_MD, RADIUS_TAB, TypeRole, env_color,
 };
@@ -167,9 +167,11 @@ pub fn tooltip_sized(t: Tooltip) -> Tooltip {
         .corner_sm()
 }
 
-/// Side of the artwork inside a badge of `size` px (square chip, ~12% padding).
+/// Side of the logo inside a badge of `size` px (herdr: a 15px glyph on a 26px
+/// tile); inline tiles under 20px give the logo more room so it stays legible.
 pub fn badge_inner_px(size: f32) -> f32 {
-    (size * 0.76).round().max(1.0)
+    let ratio = if size < 20.0 { 0.7 } else { 15.0 / 26.0 };
+    (size * ratio).round().max(1.0)
 }
 
 /// Font size for the letters fallback in a badge of `size` px.
@@ -177,34 +179,50 @@ pub fn badge_letters_px(size: f32) -> f32 {
     (size * 0.5).round().max(8.0)
 }
 
-/// Engine logo chip. Official SVGs sit unmodified on a white chip in both
-/// themes (near-black logos stay visible); dark mode adds a 1px border.
+/// Engine logo tile ([`brand_badge`]).
 pub fn engine_badge(engine: EngineKind, size: Pixels, cx: &App) -> Div {
-    let p = palette(cx);
+    brand_badge(resolve_engine_icon(engine, cx.asset_source().as_ref()), size)
+}
+
+/// A multi-colour agent logo `size_px` wide (at 100% UI scale) in its own colours,
+/// bare: a tile would ring it on the sidebar's dark rows. Any other icon (Lucide or
+/// one-colour logo) as `lucide` styles it.
+pub fn logo_or(
+    icon: IconRef,
+    size_px: f32,
+    cx: &App,
+    lucide: impl FnOnce(Icon) -> Icon,
+) -> AnyElement {
+    match icon {
+        IconRef::Logo {
+            tile: BrandIcon::Picture { path, .. },
+            ..
+        } => img(path)
+            .size(px(size_px * ui_scale_factor(cx)))
+            .flex_none()
+            .into_any_element(),
+        _ => lucide(Icon::new(icon)).into_any_element(),
+    }
+}
+
+/// herdr's program tile: the brand colour with a faint light rim, the logo on it.
+pub fn brand_badge(icon: BrandIcon, size: Pixels) -> Div {
     let px_size = f32::from(size);
+    let inner = px(badge_inner_px(px_size));
     let chip = div()
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
         .size(size)
-        .corner_md();
-    match resolve_engine_icon(engine, cx.asset_source().as_ref()) {
-        BrandIcon::Svg(path) => {
-            let inner = px(badge_inner_px(px_size));
-            let chip = chip.bg(rgb(WHITE));
-            let chip = if p.is_dark() {
-                chip.border_1().border_color(rgb(p.border))
-            } else {
-                chip
-            };
-            chip.child(img(path).size(inner))
-        }
-        BrandIcon::Glyph { icon, fg, bg } => chip.bg(rgb(bg)).child(
-            Icon::new(icon)
-                .size(px(badge_inner_px(px_size)))
-                .text_color(rgb(fg)),
-        ),
+        .corner_md()
+        .border_1()
+        .border_color(with_alpha(WHITE, 0.08));
+    match icon {
+        BrandIcon::Mono { path, fg, bg } => chip
+            .bg(rgb(bg))
+            .child(Icon::default().path(path).size(inner).text_color(rgb(fg))),
+        BrandIcon::Picture { path, bg } => chip.bg(rgb(bg)).child(img(path).size(inner)),
         BrandIcon::Letters { text, fg, bg } => chip
             .bg(rgb(bg))
             .text_color(rgb(fg))

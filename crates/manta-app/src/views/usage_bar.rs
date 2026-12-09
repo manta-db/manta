@@ -9,8 +9,9 @@ use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::settings_state::{SettingsRoute, SettingsSection};
-use manta_app::ui::brand::{agent_accent_color, agent_icon};
+use manta_app::ui::brand::{agent_accent_color, agent_brand, agent_icon};
 use manta_app::ui::chrome::{TypeStyleExt, segmented_switch, ui_rem};
+use manta_app::ui::components::{brand_badge, logo_or};
 use manta_app::ui::prefs::{UsageDisplayMode, UsagePopoverDensity};
 use manta_app::ui::theme_runtime::{palette, with_alpha};
 use manta_app::ui::tokens::{Palette, TypeRole};
@@ -73,6 +74,9 @@ pub fn progress_track(fill: f32, color: u32, height: f32, p: &Palette) -> Div {
 
 /// Reusable tinted brand icon tile for any built-in agent.
 pub fn agent_icon_tile(agent: BuiltInAgent, box_size: f32, icon_size: f32) -> Div {
+    if let Some(logo) = agent_brand(agent) {
+        return brand_badge(logo, px(box_size));
+    }
     let tint = agent_accent_color(agent);
     div()
         .w(px(box_size))
@@ -193,13 +197,14 @@ pub fn render_status_meters(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                 .text_color(rgb(p.muted))
                 .child(shell.ui_prefs.ai_usage.display_mode.short_label()),
         )
-        .children(build_bar_segments(shell, &providers, &p))
+        .children(build_bar_segments(shell, &providers, &p, cx))
 }
 
 fn build_bar_segments(
     shell: &Shell,
     providers: &[BuiltInAgent],
     p: &Palette,
+    cx: &App,
 ) -> Vec<AnyElement> {
     let mode = shell.ui_prefs.ai_usage.display_mode;
     let mut out: Vec<AnyElement> = Vec::new();
@@ -249,11 +254,9 @@ fn build_bar_segments(
                 .items_center()
                 .gap_1p5()
                 .type_role(TypeRole::Secondary)
-                .child(
-                    Icon::new(agent_icon(&AgentId::BuiltIn(agent)))
-                        .size(ui_rem(13.))
-                        .text_color(rgb(tint)),
-                )
+                .child(logo_or(agent_icon(&AgentId::BuiltIn(agent)), 13., cx, |i| {
+                    i.size(ui_rem(13.)).text_color(rgb(tint))
+                }))
                 .child(
                     div()
                         .w(px(30.))

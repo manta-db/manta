@@ -14,16 +14,36 @@ const LOGO: &[(&str, &[u8])] = &[(
     include_bytes!("../../assets/logo/desktop/manta-64.png"),
 )];
 
-/// Official, unmodified logos (see `assets/brand/NOTICE.md`).
+macro_rules! brand {
+    ($name:literal) => {
+        (
+            concat!("brand/", $name, ".svg"),
+            include_bytes!(concat!("../../assets/brand/", $name, ".svg")) as &[u8],
+        )
+    };
+}
+
+/// Engine and agent logos (see `assets/brand/NOTICE.md`).
 const BRAND: &[(&str, &[u8])] = &[
-    (
-        "brand/postgresql.svg",
-        include_bytes!("../../assets/brand/postgresql.svg"),
-    ),
-    (
-        "brand/mariadb.svg",
-        include_bytes!("../../assets/brand/mariadb.svg"),
-    ),
+    brand!("postgresql"),
+    brand!("mysql"),
+    brand!("mariadb"),
+    brand!("sqlite"),
+    brand!("clickhouse"),
+    brand!("duckdb"),
+    brand!("mongodb"),
+    brand!("redis"),
+    brand!("claude-code"),
+    brand!("codex"),
+    brand!("codex-mono"),
+    brand!("antigravity"),
+    brand!("antigravity-mono"),
+    brand!("gemini"),
+    brand!("gemini-color"),
+    brand!("opencode"),
+    brand!("cursor"),
+    brand!("goose"),
+    brand!("pi"),
 ];
 
 /// Concave feet beside the active tab (herdr `sheet-tabs`).

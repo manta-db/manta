@@ -3,8 +3,9 @@ use std::path::Path;
 use gpui_kit::AssetSource;
 use gpui_kit::assets::IconName;
 use manta_app::ui::assets::{APP_LOGO_ASSET, FONTS, MantaAssets};
+use gpui_kit::component::IconNamed as _;
 use manta_app::ui::brand::{
-    BrandIcon, agent_icon, brand_fallback, engine_icon, resolve_engine_icon,
+    BrandIcon, IconRef, agent_brand, agent_icon, brand_fallback, engine_icon, resolve_engine_icon,
 };
 use manta_app::ui::prefs::ThemePref;
 use manta_app::ui::theme_runtime::{component_colors, resolve_palette};
@@ -74,31 +75,41 @@ fn component_colors_from_tokens() {
 fn brand_icon_table() {
     assert_eq!(
         engine_icon(EngineKind::Postgres),
-        BrandIcon::Svg("brand/postgresql.svg")
-    );
-    assert_eq!(
-        engine_icon(EngineKind::MariaDb),
-        BrandIcon::Svg("brand/mariadb.svg")
-    );
-    assert_eq!(
-        engine_icon(EngineKind::MySql),
-        BrandIcon::Glyph {
-            icon: IconName::Database,
-            fg: 0x1d1d1f,
-            bg: 0xe48e00
+        BrandIcon::Mono {
+            path: "brand/postgresql.svg",
+            fg: 0xffffff,
+            bg: 0x4169e1
         }
     );
-    for e in [
-        EngineKind::Sqlite,
-        EngineKind::MsSql,
-        EngineKind::ClickHouse,
-        EngineKind::DuckDb,
-        EngineKind::MongoDb,
-        EngineKind::Redis,
-    ] {
-        assert!(matches!(engine_icon(e), BrandIcon::Letters { .. }), "{e:?}");
+    assert!(matches!(engine_icon(EngineKind::MsSql), BrandIcon::Letters { .. }));
+    // Every logo the tables name is embedded, and a one-colour logo stays visible on
+    // its tile (WCAG 1.4.11 non-text contrast, 3:1).
+    let tiles = ENGINES
+        .into_iter()
+        .map(engine_icon)
+        .chain(BuiltInAgent::ALL.into_iter().filter_map(agent_brand));
+    for icon in tiles {
+        let path = match icon {
+            BrandIcon::Mono { path, fg, bg } => {
+                let r = contrast(fg, bg);
+                assert!(r >= 3.0, "{path}: {fg:06x} on {bg:06x} = {r}");
+                path
+            }
+            BrandIcon::Picture { path, .. } => path,
+            BrandIcon::Letters { .. } => continue,
+        };
+        let bytes = MantaAssets.load(path).unwrap().expect(path);
+        assert!(bytes.windows(4).any(|w| w == b"<svg"), "{path}");
     }
-    // Agents: neutral Lucide icons only, never a logo.
+    // Agents: a logo glyph where one ships, else a Lucide icon; every path loads.
+    assert_eq!(
+        agent_icon(&AgentId::BuiltIn(BuiltInAgent::Codex)).path(),
+        "brand/codex-mono.svg"
+    );
+    assert_eq!(
+        agent_icon(&AgentId::BuiltIn(BuiltInAgent::Aider)),
+        IconRef::Lucide(IconName::Bot)
+    );
     for id in BuiltInAgent::ALL
         .into_iter()
         .map(AgentId::BuiltIn)
@@ -108,14 +119,7 @@ fn brand_icon_table() {
         ])
     {
         let path = agent_icon(&id).path();
-        assert!(path.starts_with("icons/"), "{id:?}: {path}");
-    }
-    // Every logo the table names is embedded.
-    for e in ENGINES {
-        if let BrandIcon::Svg(path) = engine_icon(e) {
-            let bytes = MantaAssets.load(path).unwrap().expect(path);
-            assert!(bytes.windows(4).any(|w| w == b"<svg"), "{path}");
-        }
+        assert!(MantaAssets.load(&path).unwrap().is_some(), "{id:?}: {path}");
     }
     // App logo asset is embedded as a valid PNG.
     let logo_bytes = MantaAssets
@@ -145,7 +149,7 @@ fn brand_icon_falls_back() {
         assert!(r >= 4.5, "{e:?} letters {fg:06x} on {bg:06x}: {r}");
         // With no logo assets available, views get the letters.
         let expected = match engine_icon(e) {
-            BrandIcon::Svg(_) => fallback,
+            BrandIcon::Mono { .. } | BrandIcon::Picture { .. } => fallback,
             other => other,
         };
         assert_eq!(resolve_engine_icon(e, &()), expected, "{e:?}");

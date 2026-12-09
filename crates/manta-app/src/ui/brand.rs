@@ -1,22 +1,26 @@
-//! Engine and agent icons. Each brand sits behind one table entry, so switching
-//! between an official logo and a neutral icon is a one-line change.
+//! Engine and agent icons, herdr style: a one-colour logo in `fg` on a tile in
+//! the brand colour, or a multi-colour logo on a dark tile. Each brand sits
+//! behind one table entry. Sources and terms: `assets/brand/NOTICE.md`.
 //!
-//! PostgreSQL and MariaDB use their official, unmodified logos. SQLite uses the
-//! letters fallback (its logo is a wide wordmark, unreadable at badge size). MySQL
-//! uses the Lucide database glyph on MySQL orange (no dolphin: Oracle restricts
-//! the logo). Agents use neutral Lucide icons (no third-party logos).
+//! MS SQL keeps the letters fallback (no clean logo source). Aider and Devin keep
+//! neutral Lucide icons.
 
-use gpui_kit::AssetSource;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::IconNamed;
+use gpui_kit::{AssetSource, SharedString};
 use manta_core::agent::{AgentId, BuiltInAgent};
 use manta_core::connection::EngineKind;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BrandIcon {
-    /// Multi-colour SVG served by `MantaAssets` at this path.
-    Svg(&'static str),
-    /// A Lucide icon in `fg` on a rounded `bg` square.
-    Glyph { icon: IconName, fg: u32, bg: u32 },
+    /// One-colour SVG served by `MantaAssets`, drawn in `fg` on a rounded `bg` square.
+    Mono {
+        path: &'static str,
+        fg: u32,
+        bg: u32,
+    },
+    /// Multi-colour SVG served by `MantaAssets`, drawn as-is on a rounded `bg` square.
+    Picture { path: &'static str, bg: u32 },
     /// A two-letter code in `fg` on a rounded `bg` square.
     Letters {
         text: &'static str,
@@ -25,21 +29,51 @@ pub enum BrandIcon {
     },
 }
 
+/// A Lucide icon or an agent logo. `Icon::new` draws either in one colour (the
+/// logo's `glyph`); `components::logo_or` draws a multi-colour logo in its colours.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum IconRef {
+    Lucide(IconName),
+    Logo {
+        glyph: &'static str,
+        tile: BrandIcon,
+    },
+}
+
+impl From<IconName> for IconRef {
+    fn from(icon: IconName) -> Self {
+        Self::Lucide(icon)
+    }
+}
+
+impl IconNamed for IconRef {
+    fn path(self) -> SharedString {
+        match self {
+            Self::Lucide(icon) => icon.path(),
+            Self::Logo { glyph, .. } => glyph.into(),
+        }
+    }
+}
+
 const WHITE: u32 = 0xffffff;
 const INK: u32 = 0x1d1d1f;
 const MYSQL_ORANGE: u32 = 0xe48e00;
+/// herdr's tile behind agent logos.
+const AGENT_TILE: u32 = 0x1c1d21;
 
 pub fn engine_icon(e: EngineKind) -> BrandIcon {
-    match e {
-        EngineKind::Postgres => BrandIcon::Svg("brand/postgresql.svg"),
-        EngineKind::MariaDb => BrandIcon::Svg("brand/mariadb.svg"),
-        EngineKind::MySql => BrandIcon::Glyph {
-            icon: IconName::Database,
-            fg: INK,
-            bg: MYSQL_ORANGE,
-        },
-        _ => brand_fallback(e),
-    }
+    let (path, fg, bg) = match e {
+        EngineKind::Postgres => ("brand/postgresql.svg", WHITE, 0x4169e1),
+        EngineKind::MySql => ("brand/mysql.svg", WHITE, 0x4479a1),
+        EngineKind::MariaDb => ("brand/mariadb.svg", WHITE, 0x003545),
+        EngineKind::Sqlite => ("brand/sqlite.svg", WHITE, 0x003b57),
+        EngineKind::ClickHouse => ("brand/clickhouse.svg", INK, 0xffcc01),
+        EngineKind::DuckDb => ("brand/duckdb.svg", INK, 0xfff000),
+        EngineKind::MongoDb => ("brand/mongodb.svg", WHITE, 0x47a248),
+        EngineKind::Redis => ("brand/redis.svg", WHITE, 0xff4438),
+        EngineKind::MsSql => return brand_fallback(e),
+    };
+    BrandIcon::Mono { path, fg, bg }
 }
 
 /// Letter badge for any engine; used when a logo asset is absent.
@@ -64,19 +98,62 @@ pub fn brand_fallback(e: EngineKind) -> BrandIcon {
 /// `assets`. Views pass `cx.asset_source()`.
 pub fn resolve_engine_icon(e: EngineKind, assets: &dyn AssetSource) -> BrandIcon {
     match engine_icon(e) {
-        BrandIcon::Svg(path) if !matches!(assets.load(path), Ok(Some(_))) => brand_fallback(e),
+        BrandIcon::Mono { path, .. } | BrandIcon::Picture { path, .. }
+            if !matches!(assets.load(path), Ok(Some(_))) =>
+        {
+            brand_fallback(e)
+        }
         icon => icon,
     }
 }
 
-pub fn agent_icon(id: &AgentId) -> IconName {
+/// An agent's logo tile and its one-colour glyph; `None` for agents without a logo.
+fn agent_logo(agent: BuiltInAgent) -> Option<(BrandIcon, &'static str)> {
+    let mono = |path, bg| {
+        (
+            BrandIcon::Mono {
+                path,
+                fg: WHITE,
+                bg,
+            },
+            path,
+        )
+    };
+    let picture = |path, glyph| {
+        (
+            BrandIcon::Picture {
+                path,
+                bg: AGENT_TILE,
+            },
+            glyph,
+        )
+    };
+    Some(match agent {
+        BuiltInAgent::ClaudeCode => picture("brand/claude-code.svg", "brand/claude-code.svg"),
+        BuiltInAgent::Codex => picture("brand/codex.svg", "brand/codex-mono.svg"),
+        BuiltInAgent::Antigravity => picture("brand/antigravity.svg", "brand/antigravity-mono.svg"),
+        BuiltInAgent::GeminiCli => picture("brand/gemini-color.svg", "brand/gemini.svg"),
+        BuiltInAgent::OpenCode => mono("brand/opencode.svg", AGENT_TILE),
+        BuiltInAgent::CursorAgent => mono("brand/cursor.svg", AGENT_TILE),
+        BuiltInAgent::Goose => mono("brand/goose.svg", AGENT_TILE),
+        BuiltInAgent::Pi => mono("brand/pi.svg", AGENT_TILE),
+        BuiltInAgent::Aider | BuiltInAgent::Devin => return None,
+    })
+}
+
+/// The agent's logo tile, if it has a logo.
+pub fn agent_brand(agent: BuiltInAgent) -> Option<BrandIcon> {
+    agent_logo(agent).map(|(tile, _)| tile)
+}
+
+/// Icon for rows, tabs and menus: the agent's logo, else a Lucide icon.
+pub fn agent_icon(id: &AgentId) -> IconRef {
     match id {
-        AgentId::BuiltIn(BuiltInAgent::ClaudeCode) => IconName::Bot,
-        AgentId::BuiltIn(BuiltInAgent::Codex) => IconName::SquareTerminal,
-        AgentId::BuiltIn(BuiltInAgent::GeminiCli) => IconName::Sparkles,
-        AgentId::BuiltIn(BuiltInAgent::Antigravity) => IconName::Rocket,
-        AgentId::BuiltIn(_) => IconName::Bot,
-        AgentId::CustomProfile(_) | AgentId::AdHocCustom => IconName::Terminal,
+        AgentId::BuiltIn(agent) => match agent_logo(*agent) {
+            Some((tile, glyph)) => IconRef::Logo { glyph, tile },
+            None => IconRef::Lucide(IconName::Bot),
+        },
+        AgentId::CustomProfile(_) | AgentId::AdHocCustom => IconRef::Lucide(IconName::Terminal),
     }
 }
 

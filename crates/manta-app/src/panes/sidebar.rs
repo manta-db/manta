@@ -7,7 +7,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
 use manta_app::ui::menu::{DropdownMenuExt as _, MenuItem};
-use manta_app::ui::components::{InputSize, MantaInputExt as _, popover_frame};
+use manta_app::ui::components::{InputSize, MantaInputExt as _, logo_or, popover_frame};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::Icon;
@@ -542,9 +542,9 @@ fn agent_row(
             }
         }))
         .children(agent.map(|a| {
-            Icon::new(agent_icon(&a.id))
-                .size(ui_rem(15.))
-                .text_color(rgb(p.muted))
+            logo_or(agent_icon(&a.id), 15., cx, |i| {
+                i.size(ui_rem(15.)).text_color(rgb(p.muted))
+            })
         }))
         .child(
             div()
