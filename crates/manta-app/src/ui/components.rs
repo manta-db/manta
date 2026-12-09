@@ -221,7 +221,7 @@ pub fn env_dot(tag: EnvTag, cx: &App) -> Div {
         .flex()
         .items_center()
         .gap_1p5()
-        .child(div().size(px(6.0)).rounded_full().bg(rgb(env_color(tag))))
+        .child(div().size(ui_rem(6.0)).rounded_full().bg(rgb(env_color(tag))))
         .child(
             div()
                 .type_role(TypeRole::Secondary)

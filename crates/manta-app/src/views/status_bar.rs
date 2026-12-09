@@ -36,8 +36,8 @@ pub fn render(shell: &Shell, corners: CornerRadii, cx: &mut Context<Shell>) -> D
         .flex_none()
         .flex()
         .items_center()
-        .gap_3()
-        .px_3()
+        .gap(ui_rem(16.))
+        .px(ui_rem(14.))
         // Never wraps: the location (ellipsis), meters and palette hint shrink; the counts keep
         // their width, so the approvals count is never the one clipped.
         .overflow_hidden()

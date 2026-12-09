@@ -19,7 +19,7 @@ use manta_app::ui::chrome::{TypeStyleExt as _, ui_rem};
 use manta_app::ui::components::{kbd, tab_row_button};
 use manta_app::ui::shortcuts::{ConfirmSelection, PLUS_MENU, SelectNext, SelectPrev};
 use manta_app::ui::theme_runtime::palette;
-use manta_app::ui::tokens::TypeRole;
+use manta_app::ui::tokens::{MENU_ITEM_HEIGHT, TypeRole};
 use manta_core::agent::AgentId;
 
 use crate::panes::Shell;
@@ -95,11 +95,11 @@ fn menu_row(
         .id(id.into())
         .flex()
         .items_center()
-        .gap_2()
-        .h(ui_rem(28.))
-        .px_2()
+        .gap(ui_rem(9.))
+        .h(ui_rem(MENU_ITEM_HEIGHT))
+        .px(ui_rem(8.))
         .corner_md()
-        .type_role(TypeRole::Body)
+        .type_role(TypeRole::Menu)
         .text_color(rgb(if enabled { p.text } else { p.muted }))
         .when(enabled, |d| {
             d.cursor_pointer().hover(|s| s.bg(rgb(p.hover)))
@@ -107,7 +107,7 @@ fn menu_row(
         .when(highlighted, |d| d.bg(rgb(p.selected)))
         .child(
             Icon::new(icon)
-                .size_4()
+                .size(ui_rem(14.))
                 .flex_none()
                 .text_color(rgb(p.muted)),
         )
@@ -214,7 +214,7 @@ pub fn plus_menu(shell: &Shell, menu: &PlusMenuState, cx: &mut Context<Shell>) -
                         Input::new(&menu.search)
                             .manta_input(InputSize::Large)
                             .cleanable(true)
-                            .prefix(Icon::new(IconName::Search).size_3p5()),
+                            .prefix(Icon::new(IconName::Search).size(ui_rem(14.))),
                     ),
                 )
                 .children(rows),
@@ -271,7 +271,7 @@ fn custom_submenu(
     let trigger = MenuRow {
         base: row.base.child(
             Icon::new(IconName::ChevronRight)
-                .size_3p5()
+                .size(ui_rem(14.))
                 .flex_none()
                 .text_color(rgb(p.muted)),
         ),

@@ -17,7 +17,7 @@ use manta_app::export::dialog::{
     ExportDialogModel, failure_text, progress_label, rows_word, size_label,
 };
 use manta_app::export::run::{ExportProgress, ExportSummary};
-use manta_app::ui::chrome::TypeStyleExt as _;
+use manta_app::ui::chrome::{TypeStyleExt as _, ui_rem};
 use manta_app::ui::components::{ghost_button, icon_button};
 use manta_app::ui::theme_runtime::{mono_font, palette};
 use manta_app::ui::tokens::TypeRole;
@@ -237,14 +237,15 @@ pub fn render_toast(state: &ExportState, actions: ToastActions, cx: &App) -> Opt
             .absolute()
             .right(px(14.))
             .bottom(px(10.))
-            .w(px(340.))
+            .w(ui_rem(340.))
+            .min_h(ui_rem(70.))
             .max_w(relative(0.9))
             .flex()
             .items_start()
-            .gap_2p5()
-            .px_3()
-            .py_2p5()
-            .corner_md()
+            .gap(ui_rem(12.))
+            .px(ui_rem(18.))
+            .py(ui_rem(12.))
+            .corner_popover()
             .border_1()
             .border_color(rgb(p.popover_border))
             .bg(rgb(p.popover))
@@ -254,7 +255,7 @@ pub fn render_toast(state: &ExportState, actions: ToastActions, cx: &App) -> Opt
             .child(
                 Icon::new(icon)
                     .flex_none()
-                    .size_4()
+                    .size(ui_rem(18.))
                     .mt_0p5()
                     .text_color(rgb(color)),
             )
@@ -265,7 +266,7 @@ pub fn render_toast(state: &ExportState, actions: ToastActions, cx: &App) -> Opt
                     .flex_1()
                     .min_w_0()
                     .gap_0p5()
-                    .child(div().font_weight(FontWeight::MEDIUM).truncate().child(title))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(title))
                     .children(detail),
             )
             .children(button)

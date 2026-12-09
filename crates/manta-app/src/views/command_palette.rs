@@ -5,6 +5,7 @@
 //! shell gathers the items when the palette opens.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::tokens::LIST_ROW_HEIGHT;
 use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use std::cell::Cell;
 
@@ -15,7 +16,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::{TypeStyleExt as _, ui_rem};
-use manta_app::ui::components::{kbd, section_label};
+use manta_app::ui::components::kbd;
 use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, PaletteTarget, search};
 use manta_app::ui::shortcuts::{
     COMMAND_PALETTE, CloseOverlay, ConfirmSelection, SelectNext, SelectPrev, swallow_app_shortcuts,
@@ -26,7 +27,7 @@ use manta_app::ui::tokens::TypeRole;
 use crate::panes::Shell;
 use crate::views::routine_view::routine_icon;
 
-const WIDTH: f32 = 560.;
+const WIDTH: f32 = 620.;
 const LIST_MAX_HEIGHT: f32 = 380.;
 
 /// Open state, search field and gathered items of the palette; owned by the shell.
@@ -166,10 +167,15 @@ pub fn render(state: &PaletteState, cx: &mut Context<Shell>) -> Stateful<Div> {
         if query_empty && previous_kind != Some(item.kind) {
             rows.push(
                 div()
-                    .px_2()
-                    .pt_2()
-                    .pb_1()
-                    .child(section_label(kind_heading(item.kind), None, cx))
+                    .h(ui_rem(26.))
+                    .px(ui_rem(14.))
+                    .pb(ui_rem(4.))
+                    .flex()
+                    .items_center()
+                    .type_role(TypeRole::Micro)
+                    .font_weight(FontWeight(600.))
+                    .text_color(rgb(p.muted))
+                    .child(kind_heading(item.kind))
                     .into_any_element(),
             );
             previous_kind = Some(item.kind);
@@ -214,7 +220,9 @@ pub fn render(state: &PaletteState, cx: &mut Context<Shell>) -> Stateful<Div> {
         .max_w(relative(0.9))
         .flex()
         .flex_col()
-        .corner_lg()
+        .p(ui_rem(18.))
+        .gap(ui_rem(10.))
+        .corner_popover()
         .border_1()
         .border_color(rgb(p.popover_border))
         .bg(rgb(p.popover))
@@ -225,14 +233,11 @@ pub fn render(state: &PaletteState, cx: &mut Context<Shell>) -> Stateful<Div> {
                 .flex()
                 .items_center()
                 .gap_2()
-                .p_2()
-                .border_b_1()
-                .border_color(rgb(p.border))
                 .child(
                     div().flex_1().min_w_0().child(
                         Input::new(&state.search).manta_input(InputSize::Large)
                             .cleanable(true)
-                            .prefix(Icon::new(IconName::Search).size_4()),
+                            .prefix(Icon::new(IconName::Search).size(ui_rem(16.))),
                     ),
                 )
                 .when(state.filter == Some(PaletteKind::Table), |d| {
@@ -258,7 +263,6 @@ pub fn render(state: &PaletteState, cx: &mut Context<Shell>) -> Stateful<Div> {
                 .track_scroll(&state.scroll)
                 .overflow_y_scroll()
                 .max_h(ui_rem(LIST_MAX_HEIGHT))
-                .p_1p5()
                 .flex()
                 .flex_col()
                 .children(rows),
@@ -268,8 +272,6 @@ pub fn render(state: &PaletteState, cx: &mut Context<Shell>) -> Stateful<Div> {
                 .flex()
                 .items_center()
                 .gap_3()
-                .px_3()
-                .py_1p5()
                 .border_t_1()
                 .border_color(rgb(p.border))
                 .type_role(TypeRole::Secondary)
@@ -323,11 +325,12 @@ fn row(
         .id(("palette-row", pos))
         .flex()
         .items_center()
-        .gap_2()
-        .h(ui_rem(30.))
-        .px_2()
+        .gap(ui_rem(10.))
+        .h(ui_rem(LIST_ROW_HEIGHT))
+        .mx(ui_rem(6.))
+        .px(ui_rem(10.))
         .corner_md()
-        .type_role(TypeRole::Body)
+        .type_role(TypeRole::Menu)
         .cursor_pointer()
         .when(highlighted, |d| d.bg(rgb(p.selected)))
         .when(!highlighted, |d| d.hover(|s| s.bg(rgb(p.hover))))
@@ -352,7 +355,7 @@ fn row(
                 .flex_none()
                 .max_w(px(220.))
                 .truncate()
-                .type_role(TypeRole::Secondary)
+                .text_role(TypeRole::GroupLabel)
                 .text_color(rgb(p.muted))
                 .child(s)
         }))

@@ -55,7 +55,7 @@ pub fn render_body(view: &ConnectionFormView, cx: &mut Context<ConnectionFormVie
                 div()
                     .type_role(TypeRole::GroupLabel)
                     .text_color(rgb(p.muted))
-                    .child(group[0].category.label().to_uppercase()),
+                    .child(group[0].category.label()),
             );
         }
         body = body.child(

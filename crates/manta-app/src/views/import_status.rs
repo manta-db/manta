@@ -15,7 +15,7 @@ use manta_app::export::dialog::{rows_word, thousands};
 use manta_app::import::dialog::{ImportDataModel, ImportSqlModel};
 use manta_app::import::failed_writer::{FailedRowsFile, SqlErrorLogFile};
 use manta_app::import::run::{ImportFailure, ImportProgress, ImportSuccess, ImportSuccessKind};
-use manta_app::ui::chrome::TypeStyleExt as _;
+use manta_app::ui::chrome::{TypeStyleExt as _, ui_rem};
 use manta_app::ui::components::{ghost_button, icon_button};
 use manta_app::ui::theme_runtime::{mono_font, palette};
 use manta_app::ui::tokens::TypeRole;
@@ -355,14 +355,15 @@ pub fn render_toast(
             .absolute()
             .right(px(14.))
             .bottom(px(12.))
-            .w(px(380.))
+            .w(ui_rem(340.))
+            .min_h(ui_rem(70.))
             .max_w(relative(0.9))
             .flex()
             .items_start()
-            .gap_2p5()
-            .px_3()
-            .py_2p5()
-            .corner_md()
+            .gap(ui_rem(12.))
+            .px(ui_rem(18.))
+            .py(ui_rem(12.))
+            .corner_popover()
             .border_1()
             .border_color(rgb(p.popover_border))
             .bg(rgb(p.popover))
@@ -372,7 +373,7 @@ pub fn render_toast(
             .child(
                 Icon::new(icon)
                     .flex_none()
-                    .size_4()
+                    .size(ui_rem(18.))
                     .mt_0p5()
                     .text_color(rgb(color)),
             )
@@ -383,7 +384,7 @@ pub fn render_toast(
                     .flex_1()
                     .min_w_0()
                     .gap_1()
-                    .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
                     .children(detail)
                     .when_some(primary_btn, |d, btn| {
                         d.child(div().flex().items_center().gap_1p5().mt_0p5().child(btn))

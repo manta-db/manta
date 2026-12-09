@@ -12,7 +12,7 @@ use gpui_kit::*;
 use manta_app::connection_edit::{DeleteImpact, delete_message};
 use manta_app::state::TabId;
 use manta_app::table_ops::{TableOpKind, TableOpState};
-use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec};
+use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec, ui_rem};
 use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{composite, danger_button, env_dot, ghost_button, primary_button};
 use manta_app::ui::theme_runtime::{mono_font, mono_font_size, palette};
@@ -46,9 +46,9 @@ pub fn render(
     let (size, policy, allow_esc) = modal_spec(ModalKind::Confirm, false, false);
     let shell = cx.entity().downgrade();
     let body = div()
-        .px_4()
-        .py_3()
+        .p(ui_rem(18.))
         .type_role(TypeRole::Body)
+        .text_color(rgb(palette(cx).muted))
         .child(delete_message(state.impact));
     let footer_right = div()
         .flex()
@@ -113,7 +113,7 @@ pub fn render_group_delete(
 ) -> impl IntoElement {
     let (size, policy, allow_esc) = modal_spec(ModalKind::Confirm, false, false);
     let shell = cx.entity().downgrade();
-    let body = div().px_4().py_3().type_role(TypeRole::Body).child(format!(
+    let body = div().p(ui_rem(18.)).type_role(TypeRole::Body).text_color(rgb(palette(cx).muted)).child(format!(
         "{} {} Ungrouped.",
         state.count,
         if state.count == 1 {
@@ -248,9 +248,9 @@ pub fn render_close_export(
     let shell = cx.entity().downgrade();
     let (title, message, keep, close) = state.reason.copy();
     let body = div()
-        .px_4()
-        .py_3()
+        .p(ui_rem(18.))
         .type_role(TypeRole::Body)
+        .text_color(rgb(palette(cx).muted))
         .child(message);
     let footer_right = div()
         .flex()
@@ -375,11 +375,10 @@ pub fn render_table_op(
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .px_4()
-        .py_3()
+        .p(ui_rem(18.))
         .flex()
         .flex_col()
-        .gap_3()
+        .gap(ui_rem(12.))
         .when(state.state.object != bare_name, |d| {
             d.child(
                 div()
@@ -391,7 +390,7 @@ pub fn render_table_op(
                     .child(state.state.object.clone()),
             )
         })
-        .child(div().type_role(TypeRole::Body).child(consequence))
+        .child(div().type_role(TypeRole::Body).text_color(rgb(p.muted)).child(consequence))
         .when(shows_input, |d| {
             let prompt = if state.state.kind == TableOpKind::Rename {
                 "New table name".to_string()

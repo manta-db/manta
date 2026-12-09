@@ -1020,15 +1020,15 @@ impl SettingsPage {
     ) -> Div {
         div()
             .min_h(ui_rem(52.))
-            .px_4()
-            .py_3()
+            .px(ui_rem(16.))
+            .py(ui_rem(12.))
             .when(divided, |d| d.border_t_1().border_color(rgb(p.border)))
             .flex()
             // A control too wide for the row wraps below the title instead of clipping.
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap_x_4()
+            .gap_x(ui_rem(12.))
             .gap_y_2()
             .child(
                 div()
@@ -1040,7 +1040,7 @@ impl SettingsPage {
                     .gap_0p5()
                     .child(
                         div()
-                            .type_role(TypeRole::Body)
+                            .text_role(TypeRole::SectionTitle)
                             .text_color(rgb(p.text))
                             .truncate()
                             .child(title.into()),
@@ -1049,6 +1049,7 @@ impl SettingsPage {
                         d.child(
                             div()
                                 .type_role(TypeRole::Secondary)
+                                .line_height(ui_rem(17.))
                                 .text_color(rgb(p.muted))
                                 .child(desc),
                         )
@@ -1069,7 +1070,7 @@ impl SettingsPage {
             .items_center()
             .justify_between()
             .gap_3()
-            .mb_2()
+            .pb(ui_rem(8.))
             .child(
                 div()
                     .flex()
@@ -1082,7 +1083,8 @@ impl SettingsPage {
                             .gap_2()
                             .child(
                                 div()
-                                    .type_role(TypeRole::SectionTitle)
+                                    .text_role(TypeRole::Body)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(p.text))
                                     .child(title.into()),
                             )
@@ -1139,8 +1141,8 @@ impl SettingsPage {
         // The chip sits on its own line: beside the title it would not fit 190px.
         let header = div()
             .flex_none()
-            .pl_4()
-            .pr_2()
+            .pl(ui_rem(20.))
+            .pr(ui_rem(10.))
             .flex()
             .flex_col()
             .child(
@@ -1169,7 +1171,7 @@ impl SettingsPage {
             .when_some(approvals_chip, |d, chip| d.child(div().flex().pb_2().child(chip)));
 
         let search_box = div()
-            .px_3()
+            .px(ui_rem(10.))
             .pb_2p5()
             .pt_1()
             .child(
@@ -1178,7 +1180,7 @@ impl SettingsPage {
                     .items_center()
                     .gap_1p5()
                     .px_2()
-                    .py_1()
+                    .h(ui_rem(32.))
                     .corner_md()
                     .bg(rgb(p.bg))
                     .border_1()
@@ -1196,7 +1198,8 @@ impl SettingsPage {
                             .child(
                                 Input::new(&self.search_input)
                                     .appearance(false)
-                                    .manta_input(InputSize::Regular),
+                                    .manta_input(InputSize::Regular)
+                                    .h_full(),
                             ),
                     )
                     .child(
@@ -1224,19 +1227,17 @@ impl SettingsPage {
                         self.search_query.trim().is_empty() && self.route.section == section;
                     div()
                         .id(SharedString::from(format!("settings-nav-{section:?}")))
-                        .h(ui_rem(32.))
-                        .px_2p5()
+                        .px(ui_rem(10.))
+                        .py(ui_rem(7.))
                         .corner_md()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap_2()
-                        .text_role(TypeRole::Body)
+                        .gap(ui_rem(10.))
+                        .text_role(TypeRole::SectionTitle)
                         .cursor_pointer()
                         .when(active, |d| {
-                            d.bg(rgb(p.selected))
-                                .text_color(rgb(p.text))
-                                .font_weight(FontWeight::MEDIUM)
+                            d.bg(rgb(p.selected)).text_color(rgb(p.text))
                         })
                         .when(!active, |d| {
                             d.text_color(rgb(p.muted))
@@ -1249,9 +1250,14 @@ impl SettingsPage {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_2()
+                                .gap(ui_rem(10.))
                                 .min_w_0()
-                                .child(Icon::new(Self::section_icon(section)).size_3p5().flex_none())
+                                .child(
+                                    Icon::new(Self::section_icon(section))
+                                        .size(ui_rem(15.))
+                                        .flex_none()
+                                        .when(active, |i| i.text_color(rgb(p.accent))),
+                                )
                                 .child(div().truncate().child(section.label())),
                         )
                         .when_some(section.optional_badge(), |d, badge| {
@@ -1301,11 +1307,11 @@ impl SettingsPage {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px_2p5()
+                    .px(ui_rem(10.))
                     .pb_4()
                     .flex()
                     .flex_col()
-                    .gap_2p5()
+                    .gap(ui_rem(2.))
                     .children(nav_groups),
             )
     }
@@ -1959,7 +1965,7 @@ impl SettingsPage {
         div()
             .flex()
             .flex_col()
-            .gap_6()
+            .gap(ui_rem(26.))
             .child(Self::page_hero(
                 "AI Agents",
                 "Manage embedded CLI coding agents, isolated provider accounts, and launch defaults.",
@@ -2165,7 +2171,7 @@ impl SettingsPage {
         div()
             .flex()
             .flex_col()
-            .gap_6()
+            .gap(ui_rem(26.))
             .child(header)
             .child(accounts_section)
             .child(
@@ -2495,7 +2501,7 @@ impl SettingsPage {
         div()
             .flex()
             .flex_col()
-            .gap_6()
+            .gap(ui_rem(26.))
             .child(Self::page_hero(
                 "AI Provider Accounts",
                 "Run multiple subscriptions side-by-side with isolated profile directories. Your System account is never modified or deleted.",
@@ -2772,7 +2778,7 @@ impl SettingsPage {
         div()
             .flex()
             .flex_col()
-            .gap_6()
+            .gap(ui_rem(26.))
             .child(Self::page_hero(
                 "Usage & Limits",
                 "Track 5-hour and weekly rate limits, model groups, and local CLI activity across accounts.",
@@ -3041,7 +3047,7 @@ impl SettingsPage {
         div()
             .flex()
             .flex_col()
-            .gap_6()
+            .gap(ui_rem(26.))
             .child(Self::page_hero(
                 "MCP Server",
                 "Connect external coding agents and IDEs to Manta over local IPC without sharing database credentials.",
@@ -3614,6 +3620,9 @@ impl SettingsPage {
                         MantaButton::new("settings-mono-dec")
                             .label("−")
                             .ghost()
+                            .size(ButtonSize::Icon)
+                            .w(ui_rem(28.))
+                            .h(ui_rem(28.))
                             .disabled(current_mono <= MIN_MONO_FONT_SIZE + 0.01)
                             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                                 cx.emit(SettingsEvent::SetMonoFontSize(step_mono_font_size(
@@ -3636,6 +3645,9 @@ impl SettingsPage {
                         MantaButton::new("settings-mono-inc")
                             .label("+")
                             .ghost()
+                            .size(ButtonSize::Icon)
+                            .w(ui_rem(28.))
+                            .h(ui_rem(28.))
                             .disabled(current_mono >= MAX_MONO_FONT_SIZE - 0.01)
                             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                                 cx.emit(SettingsEvent::SetMonoFontSize(step_mono_font_size(
@@ -3773,7 +3785,7 @@ impl SettingsPage {
         div()
             .flex()
             .flex_col()
-            .gap_6()
+            .gap(ui_rem(26.))
             .child(Self::page_hero(
                 "Appearance & General",
                 "Personalize color themes, import VS Code themes, and tune typography scaling.",
@@ -4254,7 +4266,7 @@ impl SettingsPage {
         div()
             .flex()
             .flex_col()
-            .gap_5()
+            .gap(ui_rem(26.))
             .child(header)
             .when_some(self.theme_editor_error.clone(), |d, err| {
                 d.child(warning_banner(p.danger, err))
@@ -4306,7 +4318,7 @@ impl SettingsPage {
         div()
             .flex()
             .flex_col()
-            .gap_6()
+            .gap(ui_rem(26.))
             .child(Self::page_hero(
                 "Data Grid & Explorer",
                 "Control pagination and SQL query row caps.",
@@ -4369,7 +4381,7 @@ impl SettingsPage {
         div()
             .flex()
             .flex_col()
-            .gap_6()
+            .gap(ui_rem(26.))
             .child(Self::page_hero(
                 "Query History",
                 "Manage local SQL execution recording and automatic retention pruning.",
@@ -4492,7 +4504,7 @@ impl SettingsPage {
         div()
             .flex()
             .flex_col()
-            .gap_6()
+            .gap(ui_rem(26.))
             .child(Self::page_hero(
                 "Storage & Layouts",
                 "Inspect local configuration, data, session, and isolated account directories.",
@@ -4697,8 +4709,8 @@ impl Render for SettingsPage {
                                     .flex_1()
                                     .min_h_0()
                                     .overflow_y_scroll()
-                                    .px_6()
-                                    .py_5()
+                                    .px(ui_rem(28.))
+                                    .py(ui_rem(22.))
                                     .child(div().w_full().pb_4().child(body_content)),
                             ),
                     ),

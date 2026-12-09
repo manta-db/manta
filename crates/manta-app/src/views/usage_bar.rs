@@ -10,7 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::settings_state::{SettingsRoute, SettingsSection};
 use manta_app::ui::brand::{agent_accent_color, agent_icon};
-use manta_app::ui::chrome::{TypeStyleExt, segmented_switch};
+use manta_app::ui::chrome::{TypeStyleExt, segmented_switch, ui_rem};
 use manta_app::ui::prefs::{UsageDisplayMode, UsagePopoverDensity};
 use manta_app::ui::theme_runtime::{palette, with_alpha};
 use manta_app::ui::tokens::{Palette, TypeRole};
@@ -251,7 +251,7 @@ fn build_bar_segments(
                 .type_role(TypeRole::Secondary)
                 .child(
                     Icon::new(agent_icon(&AgentId::BuiltIn(agent)))
-                        .size_3()
+                        .size(ui_rem(13.))
                         .text_color(rgb(tint)),
                 )
                 .child(
