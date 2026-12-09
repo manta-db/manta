@@ -83,7 +83,11 @@ pub fn style_terminal(terminal: &Entity<TerminalView>, cx: &mut App) {
 }
 
 /// Which states the agent kind's hooks report (the rest come from its terminal title).
-pub fn hook_coverage(id: &AgentId) -> HookCoverage {
+/// `status_hooks` is false when the launch did not install them, so the title is all there is.
+pub fn hook_coverage(id: &AgentId, status_hooks: bool) -> HookCoverage {
+    if !status_hooks {
+        return HookCoverage::NONE;
+    }
     match id {
         AgentId::BuiltIn(BuiltInAgent::ClaudeCode) => HookCoverage::CLAUDE,
         AgentId::BuiltIn(BuiltInAgent::Codex) => HookCoverage::CODEX,
@@ -261,5 +265,17 @@ impl CliTab {
             })
             .child(access_pill(s.access_mode, cx))
             .child(env_dot(s.env_tag, cx).flex_none())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test] // `use super::*` pulls in gpui::test
+    fn coverage_needs_installed_hooks() {
+        let claude = AgentId::BuiltIn(BuiltInAgent::ClaudeCode);
+        assert_eq!(hook_coverage(&claude, true), HookCoverage::CLAUDE);
+        assert_eq!(hook_coverage(&claude, false), HookCoverage::NONE);
     }
 }

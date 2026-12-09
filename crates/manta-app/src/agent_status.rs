@@ -42,8 +42,19 @@ pub enum Reported {
     Idle,
 }
 
+impl From<manta_core::ipc::ReportedStatus> for Reported {
+    fn from(s: manta_core::ipc::ReportedStatus) -> Self {
+        use manta_core::ipc::ReportedStatus as R;
+        match s {
+            R::Working => Self::Working,
+            R::NeedsYou => Self::NeedsYou,
+            R::Idle => Self::Idle,
+        }
+    }
+}
+
 /// Which states an agent kind's hooks report; the rest come from the title.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HookCoverage {
     pub working: bool,
     pub needs_you: bool,

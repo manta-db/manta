@@ -173,6 +173,8 @@ pub struct LaunchedAgent {
     pub token: String,
     pub session_dir: PathBuf,
     pub display_name: String,
+    /// Whether the launch installed status hooks (else the tab is title-only).
+    pub status_hooks: bool,
 }
 
 /// Issues a session token scoped to the request's worktree, prepares the per-session context
@@ -236,6 +238,7 @@ pub async fn launch_agent(
             token,
             session_dir: bundle.dir,
             display_name,
+            status_hooks: bundle.status_hooks,
         }),
         Err(err) => {
             bridge.revoke_token(&token).await;

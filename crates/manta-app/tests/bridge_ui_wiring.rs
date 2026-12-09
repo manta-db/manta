@@ -747,3 +747,40 @@ fn emptied_overflow_layout_leaves_no_stale_hint() {
     assert!(wt.move_to_layout(t4, other_l));
     assert_eq!(wt.agent_overflow_count(l), 0);
 }
+
+#[test]
+fn agent_status_event_reaches_tracker() {
+    use manta_app::agent_status::{AgentState, HookCoverage, Reported, StatusTracker};
+    use manta_core::ipc::ReportedStatus;
+    assert_eq!(Reported::from(ReportedStatus::Working), Reported::Working);
+    assert_eq!(Reported::from(ReportedStatus::NeedsYou), Reported::NeedsYou);
+    assert_eq!(Reported::from(ReportedStatus::Idle), Reported::Idle);
+    let mut t = StatusTracker::new(HookCoverage::CLAUDE, 0);
+    t.on_hook(ReportedStatus::NeedsYou.into(), 10);
+    assert_eq!(t.state(), AgentState::NeedsYou);
+}
+
+#[test]
+fn apply_ui_event_ignores_agent_status() {
+    use manta_core::ipc::ReportedStatus;
+    let key = db("a");
+    let mut ws = WorktreeStateProbe::new(&key);
+    ws.apply(UiEvent::AgentStatus {
+        worktree: key.clone(),
+        agent_session_id: "s".into(),
+        status: ReportedStatus::NeedsYou,
+    });
+    assert_eq!(ws.0.active_worktree_key(), Some(&key));
+}
+
+struct WorktreeStateProbe(WorkspaceState);
+impl WorktreeStateProbe {
+    fn new(key: &WorktreeKey) -> Self {
+        let mut ws = WorkspaceState::default();
+        ws.select_worktree(key.clone());
+        Self(ws)
+    }
+    fn apply(&mut self, e: UiEvent) {
+        self.0.apply_ui_event(e);
+    }
+}

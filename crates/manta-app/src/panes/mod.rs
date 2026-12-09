@@ -669,6 +669,15 @@ impl Shell {
                 while let Some(event) = rx.recv().await {
                     if this
                         .update(cx, |shell, cx| {
+                            if let UiEvent::AgentStatus {
+                                worktree,
+                                agent_session_id,
+                                status,
+                            } = event
+                            {
+                                shell.apply_agent_status(&worktree, &agent_session_id, status, cx);
+                                return;
+                            }
                             shell.state.apply_ui_event(event);
                             cx.notify();
                         })
@@ -1085,6 +1094,26 @@ impl Shell {
             AgentState::Done => a.looked,
             _ => false,
         })
+    }
+
+    /// Feeds a hook report to its agent tab's tracker. Unknown sessions are ignored. Moves no
+    /// focus, tab or worktree; notifies like a title change so status-showing slots repaint.
+    fn apply_agent_status(
+        &mut self,
+        worktree: &WorktreeKey,
+        session_id: &str,
+        status: manta_core::ipc::ReportedStatus,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(agent) = self.agents.get_mut(session_id) else {
+            return;
+        };
+        if &agent.worktree != worktree {
+            return;
+        }
+        agent.tracker.on_hook(status.into(), now_ms());
+        self.ensure_status_timer(cx);
+        cx.notify();
     }
 
     /// Starts the 500ms status tick unless it runs or nothing needs it; it stops once nothing
@@ -2006,7 +2035,7 @@ impl Shell {
             cli_missing: !manta_cli_present(&request.cli_bin_dir),
             account_label,
         };
-        let tracker = StatusTracker::new(hook_coverage(&request.id), now_ms());
+        let tracker = StatusTracker::new(hook_coverage(&request.id, launched.status_hooks), now_ms());
         self.agents.insert(
             session_id,
             AgentTab {
