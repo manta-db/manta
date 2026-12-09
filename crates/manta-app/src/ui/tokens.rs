@@ -114,7 +114,7 @@ pub fn env_color(tag: EnvTag) -> u32 {
     }
 }
 
-pub const BASE_REM_PX: f32 = 15.0;
+pub const BASE_REM_PX: f32 = 13.0;
 pub const DEFAULT_MONO_FONT_SIZE: f32 = 13.0;
 pub const MIN_MONO_FONT_SIZE: f32 = 12.0;
 pub const MAX_MONO_FONT_SIZE: f32 = 18.0;

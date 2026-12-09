@@ -315,7 +315,7 @@ pub fn render_chart_svg(
         );
         let _ = writeln!(
             svg,
-            r#"  <text x="{:.1}" y="{:.1}" fill="{muted}" font-family="Inter, sans-serif" font-size="11" text-anchor="end">{}</text>"#,
+            r#"  <text x="{:.1}" y="{:.1}" fill="{muted}" font-family="Geist, sans-serif" font-size="11" text-anchor="end">{}</text>"#,
             pad_l - 8.0,
             y + 4.0,
             xml_esc(&format_compact_num(tick))
@@ -407,7 +407,7 @@ pub fn render_chart_svg(
             let short: String = pt.label.chars().take(14).collect();
             let _ = writeln!(
                 svg,
-                r#"  <text x="{x:.1}" y="{:.1}" fill="{muted}" font-family="Inter, sans-serif" font-size="10.5" text-anchor="middle">{}</text>"#,
+                r#"  <text x="{x:.1}" y="{:.1}" fill="{muted}" font-family="Geist, sans-serif" font-size="10.5" text-anchor="middle">{}</text>"#,
                 pad_t + plot_h + 18.0,
                 xml_esc(&short)
             );
@@ -417,7 +417,7 @@ pub fn render_chart_svg(
     // Axis titles.
     let _ = writeln!(
         svg,
-        r#"  <text x="{:.1}" y="{:.1}" fill="{text}" font-family="Inter, sans-serif" font-size="11" font-weight="600" text-anchor="middle">{} vs {}</text>"#,
+        r#"  <text x="{:.1}" y="{:.1}" fill="{text}" font-family="Geist, sans-serif" font-size="11" font-weight="600" text-anchor="middle">{} vs {}</text>"#,
         pad_l + plot_w * 0.5,
         h - 8.0,
         xml_esc(&data.x_label),

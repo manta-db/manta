@@ -325,7 +325,7 @@ fn append_card_svg(
     let (header_name, _) = truncate_svg_text(&table.name, (card.w - 20.0).max(0.0), 12.0, false);
     let _ = writeln!(
         out,
-        r#"      <text x="{:.1}" y="{:.1}" font-family="Inter, sans-serif" font-size="12" font-weight="600" fill="{}">{}</text>"#,
+        r#"      <text x="{:.1}" y="{:.1}" font-family="Geist, sans-serif" font-size="12" font-weight="600" fill="{}">{}</text>"#,
         card.x + 10.0,
         card.y + HEADER_H * 0.5 + 4.0,
         colors.text,
@@ -368,7 +368,7 @@ fn append_card_svg(
         if !name_text.is_empty() {
             let _ = writeln!(
                 out,
-                r#"      <text x="{col_x:.1}" y="{text_y:.1}" font-family="Inter, sans-serif" font-size="11.5" fill="{}">{}</text>"#,
+                r#"      <text x="{col_x:.1}" y="{text_y:.1}" font-family="Geist, sans-serif" font-size="11.5" fill="{}">{}</text>"#,
                 colors.text,
                 xml_escape(&name_text)
             );
@@ -398,7 +398,7 @@ fn append_card_svg(
         );
         let _ = writeln!(
             out,
-            r#"      <text x="{:.1}" y="{:.1}" font-family="Inter, sans-serif" font-size="10" fill="{}">{}</text>"#,
+            r#"      <text x="{:.1}" y="{:.1}" font-family="Geist, sans-serif" font-size="10" fill="{}">{}</text>"#,
             card.x + 10.0,
             footer_y + FOOTER_H * 0.5 + 3.5,
             colors.muted,
@@ -491,7 +491,7 @@ pub fn render_png(svg: &str) -> Result<Vec<u8>, String> {
     }
 
     let opt = usvg::Options {
-        font_family: "Inter".to_owned(),
+        font_family: "Geist".to_owned(),
         fontdb: Arc::new(db),
         ..Default::default()
     };
@@ -822,7 +822,7 @@ mod tests {
         let text_only_svg = format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="60" viewBox="0 0 200 60">
                 <rect width="200" height="60" fill="#{bg:06x}"/>
-                <text x="16" y="36" font-family="Inter" font-size="20" fill="#{fg:06x}">users</text>
+                <text x="16" y="36" font-family="Geist" font-size="20" fill="#{fg:06x}">users</text>
             </svg>"##,
             bg = DARK.bg,
             fg = DARK.text
@@ -836,7 +836,7 @@ mod tests {
             .count();
         assert!(
             text_pixels > 50,
-            "expected embedded Inter font to rasterize text pixels, got {text_pixels}"
+            "expected embedded Geist font to rasterize text pixels, got {text_pixels}"
         );
     }
 

@@ -181,7 +181,7 @@ impl Global for ActiveTheme {}
 struct ThemeSettings {
     prefs_path: Option<PathBuf>,
     themes_dir: Option<PathBuf>,
-    /// Inter and JetBrains Mono were registered; otherwise keep the system fonts
+    /// Geist and JetBrains Mono were registered; otherwise keep the system fonts
     /// (GPUI panics on a family it cannot find).
     embedded_fonts: bool,
     /// The one writer of `ui.json` (theme switch and column toggles alike).
@@ -601,7 +601,7 @@ fn apply(window: &mut Window, cx: &mut App) {
     Theme::update(cx, |theme| {
         apply_component_colors(&overrides, &mut theme.colors);
         if embedded_fonts {
-            theme.font_family = "Inter".into();
+            theme.font_family = "Geist".into();
             theme.mono_font_family = "JetBrains Mono".into();
         }
         theme.font_size = px(BASE_REM_PX * ui_scale.factor());

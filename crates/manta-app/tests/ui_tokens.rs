@@ -189,7 +189,7 @@ fn grid_density_metrics_and_toggle() {
 
 #[test]
 fn type_role_scale_floor_and_ordering() {
-    assert_eq!(BASE_REM_PX, 15.0);
+    assert_eq!(BASE_REM_PX, 13.0);
     assert!((ui_rem_factor(BASE_REM_PX) - 1.0).abs() < 1e-6);
     for role in TypeRole::ALL {
         assert!(role.px_at_100() >= 11.0, "{role:?} below 11px floor");

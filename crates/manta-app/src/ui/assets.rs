@@ -26,19 +26,19 @@ const BRAND: &[(&str, &[u8])] = &[
     ),
 ];
 
-/// Inter (UI) and JetBrains Mono (code), SIL OFL 1.1 (licences beside the files).
+/// Geist (UI) and JetBrains Mono (code), SIL OFL 1.1 (licences beside the files).
 pub const FONTS: &[(&str, &[u8])] = &[
     (
-        "Inter-Regular.ttf",
-        include_bytes!("../../assets/fonts/Inter-Regular.ttf"),
+        "Geist-Regular.ttf",
+        include_bytes!("../../assets/fonts/Geist-Regular.ttf"),
     ),
     (
-        "Inter-Medium.ttf",
-        include_bytes!("../../assets/fonts/Inter-Medium.ttf"),
+        "Geist-Medium.ttf",
+        include_bytes!("../../assets/fonts/Geist-Medium.ttf"),
     ),
     (
-        "Inter-SemiBold.ttf",
-        include_bytes!("../../assets/fonts/Inter-SemiBold.ttf"),
+        "Geist-SemiBold.ttf",
+        include_bytes!("../../assets/fonts/Geist-SemiBold.ttf"),
     ),
     (
         "JetBrainsMono-Regular.ttf",
@@ -97,7 +97,7 @@ pub fn register_fonts(cx: &App) -> std::result::Result<(), String> {
     text.add_fonts(FONTS.iter().map(|(_, b)| Cow::Borrowed(*b)).collect())
         .map_err(|e| e.to_string())?;
     let names = text.all_font_names();
-    for family in ["Inter", "JetBrains Mono"] {
+    for family in ["Geist", "JetBrains Mono"] {
         if !names.iter().any(|n| n == family) {
             return Err(format!(
                 "font family {family:?} not available after loading"

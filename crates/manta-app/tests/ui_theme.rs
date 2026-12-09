@@ -161,9 +161,9 @@ fn fonts_register_or_fallback() {
     assert_eq!(
         names,
         [
-            "Inter-Regular.ttf",
-            "Inter-Medium.ttf",
-            "Inter-SemiBold.ttf",
+            "Geist-Regular.ttf",
+            "Geist-Medium.ttf",
+            "Geist-SemiBold.ttf",
             "JetBrainsMono-Regular.ttf",
             "JetBrainsMono-Italic.ttf",
             "JetBrainsMono-Medium.ttf",
