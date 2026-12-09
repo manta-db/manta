@@ -15,7 +15,7 @@ use super::shortcuts::{CloseOverlay, swallow_app_shortcuts};
 use super::theme_runtime::{palette, ui_scale_factor, with_alpha};
 use super::tokens::{
     MODAL_FOOTER_HEIGHT, MODAL_HEADER_HEIGHT, MODAL_LG_WIDTH, MODAL_MD_WIDTH, MODAL_SM_WIDTH,
-    PANE_FOOTER_HEIGHT, PANE_HEADER_HEIGHT, Palette, RADIUS_LG, RADIUS_MD, RADIUS_SM, SUB_STRIP_HEIGHT, TypeRole,
+    PANE_FOOTER_HEIGHT, PANE_HEADER_HEIGHT, Palette, RADIUS_LG, RADIUS_MD, RADIUS_POPOVER, RADIUS_SM, RADIUS_TAB, SUB_STRIP_HEIGHT, TypeRole,
     env_color,
     ui_rem_factor,
 };
@@ -30,6 +30,12 @@ pub trait CornerExt: Styled {
     }
     fn corner_lg(self) -> Self {
         self.rounded(px(RADIUS_LG))
+    }
+    fn corner_popover(self) -> Self {
+        self.rounded(px(RADIUS_POPOVER))
+    }
+    fn corner_tab(self) -> Self {
+        self.rounded(px(RADIUS_TAB))
     }
 }
 
@@ -82,15 +88,7 @@ pub trait TypeStyleExt: Styled {
 
 impl<T: Styled> TypeStyleExt for T {
     fn type_role(self, role: TypeRole) -> Self {
-        let weight = match role {
-            TypeRole::Body | TypeRole::Secondary => FontWeight::NORMAL,
-            TypeRole::Micro => FontWeight::MEDIUM,
-            TypeRole::PageTitle
-            | TypeRole::ModalTitle
-            | TypeRole::SectionTitle
-            | TypeRole::ColHeader
-            | TypeRole::GroupLabel => FontWeight::SEMIBOLD,
-        };
+        let weight = FontWeight(role.weight() as f32);
         self.text_role(role).font_weight(weight)
     }
 
@@ -583,9 +581,11 @@ mod tests {
             (TypeRole::ModalTitle, FontWeight::SEMIBOLD),
             (TypeRole::SectionTitle, FontWeight::SEMIBOLD),
             (TypeRole::Body, FontWeight::NORMAL),
+            (TypeRole::Menu, FontWeight::NORMAL),
+            (TypeRole::Control, FontWeight::NORMAL),
             (TypeRole::ColHeader, FontWeight::SEMIBOLD),
             (TypeRole::Secondary, FontWeight::NORMAL),
-            (TypeRole::GroupLabel, FontWeight::SEMIBOLD),
+            (TypeRole::GroupLabel, FontWeight::MEDIUM),
             (TypeRole::Micro, FontWeight::MEDIUM),
         ];
         for (role, expected_weight) in cases {

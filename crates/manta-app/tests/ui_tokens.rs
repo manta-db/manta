@@ -5,7 +5,9 @@ use manta_app::ui::tokens::{
     EXPLORER_MIN_WIDTH, GridDensity, LIGHT, MAX_MONO_FONT_SIZE, MIN_MONO_FONT_SIZE,
     MODAL_FOOTER_HEIGHT, MODAL_HEADER_HEIGHT, MODAL_LG_WIDTH, MODAL_MD_WIDTH, MODAL_SM_WIDTH,
     RIGHT_DOCK_DEFAULT_WIDTH, RIGHT_DOCK_MAX_WIDTH, RIGHT_DOCK_MIN_WIDTH,
-    SUB_STRIP_HEIGHT, TAB_STRIP_HEIGHT, TypeRole, UiScale,
+    SUB_STRIP_HEIGHT, TypeRole, TAB_HEIGHT, SIDEBAR_FOOTER_HEIGHT, ROW_HEIGHT, SUB_ROW_HEIGHT,
+    MENU_ITEM_HEIGHT, LIST_ROW_HEIGHT, INPUT_HEIGHT, INPUT_LARGE_HEIGHT, COMPACT_HEIGHT, CONTROL_HEIGHT,
+    DIALOG_BUTTON_HEIGHT, ICON_BUTTON, ICON_BUTTON_SM, RADIUS_POPOVER, RADIUS_TAB, UiScale,
     blend_rgb, clamp_mono_font_size, contrast, env_color, luminance, ui_rem_factor,
 };
 use manta_core::connection::EnvTag;
@@ -133,21 +135,27 @@ fn hover_differs_from_the_surfaces_it_lights() {
 
 #[test]
 fn layout_dimension_tokens_match_spec() {
-    assert_eq!((RADIUS_SM, RADIUS_MD, RADIUS_LG), (4.0, 7.0, 11.0));
-    assert_eq!(TAB_STRIP_HEIGHT, 36.0);
+    assert_eq!((RADIUS_SM, RADIUS_MD, RADIUS_POPOVER, RADIUS_TAB, RADIUS_LG), (4.0, 7.0, 8.0, 9.0, 11.0));
     assert_eq!(SUB_STRIP_HEIGHT, 34.0);
     assert_eq!(MODAL_HEADER_HEIGHT, 44.0);
     assert_eq!(MODAL_FOOTER_HEIGHT, 46.0);
     assert_eq!(MODAL_SM_WIDTH, 420.0);
     assert_eq!(MODAL_MD_WIDTH, 560.0);
     assert_eq!(MODAL_LG_WIDTH, 760.0);
-    assert_eq!(EXPLORER_DEFAULT_WIDTH, 250.0);
-    assert_eq!(EXPLORER_MIN_WIDTH, 180.0);
-    assert_eq!(EXPLORER_MAX_WIDTH, 400.0);
+    assert_eq!((EXPLORER_DEFAULT_WIDTH, EXPLORER_MIN_WIDTH, EXPLORER_MAX_WIDTH), (268.0, 180.0, 480.0));
     assert_eq!(RIGHT_DOCK_DEFAULT_WIDTH, 320.0);
     assert_eq!(
-        (TAB_ROW_HEIGHT, PANE_HEADER_HEIGHT, PANE_FOOTER_HEIGHT, STATUS_BAR_HEIGHT, SIDEBAR_HEADER_HEIGHT, CARD_GAP),
-        (42.0, 32.0, 26.0, 28.0, 42.0, 8.0)
+        (TAB_ROW_HEIGHT, TAB_HEIGHT, PANE_HEADER_HEIGHT, PANE_FOOTER_HEIGHT, STATUS_BAR_HEIGHT,
+         SIDEBAR_HEADER_HEIGHT, SIDEBAR_FOOTER_HEIGHT, CARD_GAP),
+        (46.0, 35.0, 32.0, 26.0, 28.0, 46.0, 32.0, 8.0)
+    );
+    assert_eq!(
+        (ROW_HEIGHT, SUB_ROW_HEIGHT, MENU_ITEM_HEIGHT, LIST_ROW_HEIGHT, INPUT_HEIGHT, INPUT_LARGE_HEIGHT),
+        (30.0, 26.0, 31.0, 32.0, 32.0, 36.0)
+    );
+    assert_eq!(
+        (COMPACT_HEIGHT, CONTROL_HEIGHT, DIALOG_BUTTON_HEIGHT, ICON_BUTTON, ICON_BUTTON_SM),
+        (22.0, 28.0, 32.0, 26.0, 20.0)
     );
     assert_eq!(RIGHT_DOCK_MIN_WIDTH, 280.0);
     assert_eq!(RIGHT_DOCK_MAX_WIDTH, 560.0);
@@ -194,7 +202,7 @@ fn grid_density_metrics_and_toggle() {
             GridDensity::Standard.mono_size(),
             GridDensity::Standard.cell_px(),
         ),
-        (32.0, 13.0, 10.0)
+        (32.0, 14.0, 10.0)
     );
     assert_eq!(
         (
@@ -202,7 +210,7 @@ fn grid_density_metrics_and_toggle() {
             GridDensity::Compact.mono_size(),
             GridDensity::Compact.cell_px(),
         ),
-        (26.0, 12.0, 8.0)
+        (26.0, 13.0, 8.0)
     );
     assert_eq!(GridDensity::Standard.toggled(), GridDensity::Compact);
     assert_eq!(GridDensity::Compact.toggled(), GridDensity::Standard);
@@ -217,13 +225,32 @@ fn type_role_scale_floor_and_ordering() {
         assert!((role.rem_factor() * BASE_REM_PX - role.px_at_100()).abs() < 1e-4);
     }
     assert!(TypeRole::PageTitle.px_at_100() > TypeRole::ModalTitle.px_at_100());
+    assert_eq!(TypeRole::ModalTitle.px_at_100(), 15.0);
     assert!(TypeRole::ModalTitle.px_at_100() > TypeRole::SectionTitle.px_at_100());
     assert!(TypeRole::SectionTitle.px_at_100() > TypeRole::Body.px_at_100());
-    assert!(TypeRole::Body.px_at_100() > TypeRole::ColHeader.px_at_100());
-    assert!(TypeRole::ColHeader.px_at_100() > TypeRole::Secondary.px_at_100());
+    assert_eq!(TypeRole::Menu.px_at_100(), 12.8);
+    assert_eq!(TypeRole::Control.px_at_100(), 12.5);
+    assert!(TypeRole::Body.px_at_100() > TypeRole::Menu.px_at_100());
+    assert!(TypeRole::Menu.px_at_100() > TypeRole::Control.px_at_100());
+    assert!(TypeRole::Control.px_at_100() > TypeRole::Secondary.px_at_100());
     assert!(TypeRole::Secondary.px_at_100() > TypeRole::GroupLabel.px_at_100());
-    assert_eq!(TypeRole::GroupLabel.px_at_100(), 11.0);
+    assert_eq!(TypeRole::GroupLabel.px_at_100(), 11.5);
     assert_eq!(TypeRole::Micro.px_at_100(), 11.0);
+    assert_eq!(TypeRole::ALL.len(), 10);
+}
+
+#[test]
+fn type_role_weights_follow_herdr() {
+    use TypeRole::*;
+    for r in [Body, Secondary, Menu, Control] {
+        assert_eq!(r.weight(), 400, "{r:?}");
+    }
+    for r in [GroupLabel, Micro] {
+        assert_eq!(r.weight(), 500, "{r:?}");
+    }
+    for r in [PageTitle, ModalTitle, SectionTitle, ColHeader] {
+        assert_eq!(r.weight(), 600, "{r:?}");
+    }
 }
 
 #[test]
@@ -246,11 +273,11 @@ fn ui_scale_stepping_and_factors() {
 
 #[test]
 fn mono_font_size_clamping() {
-    assert_eq!(DEFAULT_MONO_FONT_SIZE, 13.0);
+    assert_eq!(DEFAULT_MONO_FONT_SIZE, 14.0);
     assert_eq!(MIN_MONO_FONT_SIZE, 12.0);
     assert_eq!(MAX_MONO_FONT_SIZE, 18.0);
-    assert_eq!(clamp_mono_font_size(f32::NAN), 13.0);
-    assert_eq!(clamp_mono_font_size(f32::INFINITY), 13.0);
+    assert_eq!(clamp_mono_font_size(f32::NAN), 14.0);
+    assert_eq!(clamp_mono_font_size(f32::INFINITY), 14.0);
     assert_eq!(clamp_mono_font_size(8.0), 12.0);
     assert_eq!(clamp_mono_font_size(24.0), 18.0);
     assert_eq!(clamp_mono_font_size(14.3), 14.5);

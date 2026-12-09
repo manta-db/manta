@@ -1080,7 +1080,7 @@ mod tests {
         assert_eq!(legacy.dark_theme_id, "manta-dark");
         assert_eq!(legacy.light_theme_id, "manta-light");
         assert_eq!(legacy.ui_scale, UiScale::S100);
-        assert_eq!(legacy.mono_font_size, 13.0);
+        assert_eq!(legacy.mono_font_size, 14.0);
 
         let corrupt = load_text(
             r#"{"ui_scale": 500, "mono_font_size": "bogus", "dark_theme_id": "   ", "light_theme_id": 123, "vim_mode": true}"#,
@@ -1088,7 +1088,7 @@ mod tests {
         assert_eq!(corrupt.dark_theme_id, "manta-dark");
         assert_eq!(corrupt.light_theme_id, "manta-light");
         assert_eq!(corrupt.ui_scale, UiScale::S100);
-        assert_eq!(corrupt.mono_font_size, 13.0);
+        assert_eq!(corrupt.mono_font_size, 14.0);
         assert!(corrupt.vim_mode);
 
         assert_eq!(load_text(r#"{"mono_font_size": 99.0}"#).mono_font_size, 18.0);

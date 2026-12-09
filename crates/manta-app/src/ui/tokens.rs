@@ -115,7 +115,7 @@ pub fn env_color(tag: EnvTag) -> u32 {
 }
 
 pub const BASE_REM_PX: f32 = 13.0;
-pub const DEFAULT_MONO_FONT_SIZE: f32 = 13.0;
+pub const DEFAULT_MONO_FONT_SIZE: f32 = 14.0;
 pub const MIN_MONO_FONT_SIZE: f32 = 12.0;
 pub const MAX_MONO_FONT_SIZE: f32 = 18.0;
 
@@ -140,6 +140,8 @@ pub enum TypeRole {
     ModalTitle,
     SectionTitle,
     Body,
+    Menu,
+    Control,
     ColHeader,
     Secondary,
     GroupLabel,
@@ -147,11 +149,13 @@ pub enum TypeRole {
 }
 
 impl TypeRole {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::PageTitle,
         Self::ModalTitle,
         Self::SectionTitle,
         Self::Body,
+        Self::Menu,
+        Self::Control,
         Self::ColHeader,
         Self::Secondary,
         Self::GroupLabel,
@@ -161,13 +165,24 @@ impl TypeRole {
     pub const fn px_at_100(self) -> f32 {
         match self {
             Self::PageTitle => 20.0,
-            Self::ModalTitle => 16.0,
+            Self::ModalTitle => 15.0,
             Self::SectionTitle => 13.5,
             Self::Body => 13.0,
+            Self::Menu => 12.8,
+            Self::Control => 12.5,
             Self::ColHeader => 12.5,
             Self::Secondary => 12.0,
-            Self::GroupLabel => 11.0,
+            Self::GroupLabel => 11.5,
             Self::Micro => 11.0,
+        }
+    }
+
+    /// Font weight (CSS 100..900) herdr uses for the role.
+    pub const fn weight(self) -> u16 {
+        match self {
+            Self::Body | Self::Secondary | Self::Menu | Self::Control => 400,
+            Self::GroupLabel | Self::Micro => 500,
+            Self::PageTitle | Self::ModalTitle | Self::SectionTitle | Self::ColHeader => 600,
         }
     }
 
@@ -290,22 +305,36 @@ impl<'de> serde::Deserialize<'de> for UiScale {
 
 pub const RADIUS_SM: f32 = 4.0;
 pub const RADIUS_MD: f32 = 7.0;
+pub const RADIUS_POPOVER: f32 = 8.0;
+pub const RADIUS_TAB: f32 = 9.0;
 pub const RADIUS_LG: f32 = 11.0;
-pub const TAB_STRIP_HEIGHT: f32 = 36.0;
 pub const SUB_STRIP_HEIGHT: f32 = 34.0;
 pub const MODAL_HEADER_HEIGHT: f32 = 44.0;
 pub const MODAL_FOOTER_HEIGHT: f32 = 46.0;
 pub const MODAL_SM_WIDTH: f32 = 420.0;
 pub const MODAL_MD_WIDTH: f32 = 560.0;
 pub const MODAL_LG_WIDTH: f32 = 760.0;
-pub const EXPLORER_DEFAULT_WIDTH: f32 = 250.0;
+pub const EXPLORER_DEFAULT_WIDTH: f32 = 268.0;
 pub const EXPLORER_MIN_WIDTH: f32 = 180.0;
-pub const EXPLORER_MAX_WIDTH: f32 = 400.0;
-pub const TAB_ROW_HEIGHT: f32 = 42.0;
+pub const EXPLORER_MAX_WIDTH: f32 = 480.0;
+pub const TAB_ROW_HEIGHT: f32 = 46.0;
+pub const TAB_HEIGHT: f32 = 35.0;
 pub const PANE_HEADER_HEIGHT: f32 = 32.0;
 pub const PANE_FOOTER_HEIGHT: f32 = 26.0;
 pub const STATUS_BAR_HEIGHT: f32 = 28.0;
-pub const SIDEBAR_HEADER_HEIGHT: f32 = 42.0;
+pub const SIDEBAR_HEADER_HEIGHT: f32 = 46.0;
+pub const SIDEBAR_FOOTER_HEIGHT: f32 = 32.0;
+pub const ROW_HEIGHT: f32 = 30.0;
+pub const SUB_ROW_HEIGHT: f32 = 26.0;
+pub const MENU_ITEM_HEIGHT: f32 = 31.0;
+pub const LIST_ROW_HEIGHT: f32 = 32.0;
+pub const INPUT_HEIGHT: f32 = 32.0;
+pub const INPUT_LARGE_HEIGHT: f32 = 36.0;
+pub const COMPACT_HEIGHT: f32 = 22.0;
+pub const CONTROL_HEIGHT: f32 = 28.0;
+pub const DIALOG_BUTTON_HEIGHT: f32 = 32.0;
+pub const ICON_BUTTON: f32 = 26.0;
+pub const ICON_BUTTON_SM: f32 = 20.0;
 pub const CARD_GAP: f32 = 8.0;
 pub const RIGHT_DOCK_DEFAULT_WIDTH: f32 = 320.0;
 pub const RIGHT_DOCK_MIN_WIDTH: f32 = 280.0;

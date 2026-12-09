@@ -30,7 +30,7 @@ use manta_app::ui::components::{
     outline_button, primary_button,
 };
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::{CARD_GAP, Palette, RADIUS_LG, TAB_ROW_HEIGHT, TypeRole};
+use manta_app::ui::tokens::{CARD_GAP, Palette, RADIUS_LG, TAB_HEIGHT, TAB_ROW_HEIGHT, TypeRole};
 use manta_app::ui::window_chrome::ChromeLayout;
 use manta_core::approval::ApprovalState;
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
@@ -826,7 +826,7 @@ fn layout_tab_item(
         // Browser-style: the tab reaches the row's bottom edge, where the content surface
         // starts, so the active one (filled with the surface colour) joins it.
         .self_end()
-        .h(ui_rem(TAB_ROW_HEIGHT - 6.))
+        .h(ui_rem(TAB_HEIGHT))
         .px_3()
         .rounded_tl(px(RADIUS_LG))
         .rounded_tr(px(RADIUS_LG))
