@@ -185,7 +185,7 @@ impl Default for AiUsagePrefs {
 }
 
 /// Connections sidebar View options (grouping, sorting, favorite filter).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionViewPrefs {
     #[serde(default)]
     pub group_by: GroupBy,
@@ -195,6 +195,29 @@ pub struct ConnectionViewPrefs {
     pub group_order: GroupOrder,
     #[serde(default)]
     pub favorites_only: bool,
+    /// Show the group chip on connection rows.
+    #[serde(default = "default_true")]
+    pub show_group: bool,
+    /// Show tag chips on connection rows.
+    #[serde(default = "default_true")]
+    pub show_tags: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for ConnectionViewPrefs {
+    fn default() -> Self {
+        Self {
+            group_by: GroupBy::default(),
+            sort_by: SortBy::default(),
+            group_order: GroupOrder::default(),
+            favorites_only: false,
+            show_group: true,
+            show_tags: true,
+        }
+    }
 }
 
 /// Persisted AI agent preferences (`default_agent`, per-builtin overrides, custom CLI profiles,
@@ -704,6 +727,12 @@ impl UiPrefs {
             if let Some(x) = cv.get("favorites_only").and_then(|v| v.as_bool()) {
                 d.favorites_only = x;
             }
+            if let Some(x) = cv.get("show_group").and_then(|v| v.as_bool()) {
+                d.show_group = x;
+            }
+            if let Some(x) = cv.get("show_tags").and_then(|v| v.as_bool()) {
+                d.show_tags = x;
+            }
         }
         prefs
     }
@@ -872,6 +901,8 @@ mod tests {
                 sort_by: SortBy::Name,
                 group_order: GroupOrder::Name,
                 favorites_only: true,
+                show_group: false,
+                show_tags: false,
             },
             ..UiPrefs::default()
         };
@@ -883,7 +914,37 @@ mod tests {
     fn connection_view_tolerates_bad_values() {
         let v = load_text(r#"{"connection_view":{"group_by":"bogus","show_tags":false}}"#)
             .connection_view;
-        assert_eq!(v.group_by, GroupBy::Group);
+        assert_eq!(v.group_by, GroupBy::None);
+        assert!(!v.show_tags);
+    }
+
+    #[test]
+    fn connection_view_new_fields_default_true() {
+        let v = load_text(r#"{"connection_view":{"sort_by":"name"}}"#).connection_view;
+        assert!(v.show_group && v.show_tags);
+        assert_eq!(v.group_by, GroupBy::None);
+        let v: ConnectionViewPrefs = serde_json::from_str("{}").unwrap();
+        assert!(v.show_group && v.show_tags);
+    }
+
+    #[test]
+    fn connection_view_env_group_by_loads_as_none() {
+        let v = load_text(r#"{"connection_view":{"group_by":"env","sort_by":"name"}}"#)
+            .connection_view;
+        assert_eq!(v.group_by, GroupBy::None);
+        assert_eq!(v.sort_by, SortBy::Name);
+    }
+
+    #[test]
+    fn connection_view_show_fields_round_trip() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("ui.json");
+        let mut prefs = UiPrefs::default();
+        prefs.connection_view.show_group = false;
+        prefs.connection_view.show_tags = false;
+        prefs.save(&p).unwrap();
+        let v = UiPrefs::load(&p).connection_view;
+        assert!(!v.show_group && !v.show_tags);
     }
 
     fn load_text(text: &str) -> UiPrefs {

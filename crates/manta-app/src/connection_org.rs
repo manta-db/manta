@@ -13,11 +13,18 @@ use crate::form::{default_port, engine_label, is_file_engine};
 pub const FAVORITES_SECTION_KEY: &str = "__favorites__";
 /// Reserved collapse key for the Ungrouped section.
 pub const UNGROUPED_SECTION_KEY: &str = "__ungrouped__";
+/// Reserved collapse key for the Untagged section.
+pub const UNTAGGED_SECTION_KEY: &str = "__untagged__";
 
 /// Namespaced collapse key for a user-named group so names like `"__favorites__"` never collide.
 /// `|` becomes `¦`: the key starts sidebar tree row ids, which `db_tree::default_open` splits on `|`.
 pub fn group_section_key(name: &str) -> String {
     format!("group:{}", name.replace('|', "¦"))
+}
+
+/// Namespaced collapse key for a tag section; `|` is sanitised like [`group_section_key`].
+pub fn tag_section_key(name: &str) -> String {
+    format!("tag:{}", name.replace('|', "¦"))
 }
 
 /// Sidebar filter state.
@@ -95,11 +102,11 @@ pub fn matches_filter(conn: &ConnectionConfig, filter: &ConnectionFilter) -> boo
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GroupBy {
-    None,
     #[default]
+    None,
     Group,
+    Tag,
     Engine,
-    Env,
 }
 
 /// Ordering of connections within a section.
@@ -139,7 +146,7 @@ pub enum SectionKind {
     Group(String),
     Ungrouped,
     Engine(EngineKind),
-    Env(EnvTag),
+    Tag(String),
 }
 
 /// One ordered section of the Connections sidebar.
@@ -231,21 +238,41 @@ pub fn build_sections<'a>(
                 });
             }
         }
-        GroupBy::Env => {
-            let mut by: BTreeMap<&'static str, (EnvTag, Vec<&ConnectionConfig>)> = BTreeMap::new();
+        GroupBy::Tag => {
+            let mut by: BTreeMap<String, (String, Vec<&ConnectionConfig>)> = BTreeMap::new();
+            let mut untagged: Vec<&ConnectionConfig> = Vec::new();
             for conn in matched {
-                by.entry(env_label(conn.env_tag))
-                    .or_insert_with(|| (conn.env_tag, Vec::new()))
-                    .1
-                    .push(conn);
+                let mut any = false;
+                for tag in conn.tags.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
+                    let entry = by
+                        .entry(tag.to_lowercase())
+                        .or_insert_with(|| (tag.to_string(), Vec::new()));
+                    // A connection repeating a tag in different case must not appear twice.
+                    if !entry.1.iter().any(|c| std::ptr::eq(*c, conn)) {
+                        entry.1.push(conn);
+                    }
+                    any = true;
+                }
+                if !any {
+                    untagged.push(conn);
+                }
             }
-            for (title, (tag, items)) in by {
+            for (name, items) in by.into_values() {
                 sections.push(ConnectionSection {
-                    key: format!("env:{title}"),
-                    title: title.to_string(),
-                    kind: SectionKind::Env(tag),
+                    key: tag_section_key(&name),
+                    title: format!("# {name}"),
+                    kind: SectionKind::Tag(name),
                     show_header: true,
                     items,
+                });
+            }
+            if !untagged.is_empty() {
+                sections.push(ConnectionSection {
+                    key: UNTAGGED_SECTION_KEY.to_string(),
+                    title: "Untagged".to_string(),
+                    kind: SectionKind::Ungrouped,
+                    show_header: true,
+                    items: untagged,
                 });
             }
         }
@@ -748,15 +775,64 @@ mod tests {
         assert_eq!(s[1].kind, SectionKind::Engine(EngineKind::MySql));
     }
 
+    fn tag_view(q: &str) -> (SectionView<'static>, ConnectionFilter) {
+        (
+            SectionView { group_by: GroupBy::Tag, ..view(&[]) },
+            ConnectionFilter { query: q.into(), favorites_only: false },
+        )
+    }
+
     #[test]
-    fn group_by_env_sections() {
-        let mut prod = pg("p", "h", None, &[], false);
-        prod.env_tag = EnvTag::Prod;
-        let list = vec![prod, pg("l", "h", None, &[], false)];
-        let v = SectionView { group_by: GroupBy::Env, ..view(&[]) };
-        let s = build_sections(&list, &v, &ConnectionFilter::default());
-        let keys: Vec<_> = s.iter().map(|s| s.key.as_str()).collect();
-        assert_eq!(keys, ["env:local", "env:prod"]);
+    fn tag_sections_list_each_tag_then_untagged() {
+        let list = vec![
+            pg("a", "h", None, &["prod", "eu"], false),
+            pg("b", "h", None, &["eu"], false),
+            pg("c", "h", None, &[], false),
+        ];
+        let (v, f) = tag_view("");
+        let s = build_sections(&list, &v, &f);
+        let titles: Vec<_> = s.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, ["# eu", "# prod", "Untagged"]);
+        let items = |i: usize| s[i].items.iter().map(|c| c.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(items(0), ["a", "b"]);
+        assert_eq!(items(1), ["a"]);
+        assert_eq!(items(2), ["c"]);
+        assert_eq!(s[0].kind, SectionKind::Tag("eu".into()));
+        assert_eq!(s[1].kind, SectionKind::Tag("prod".into()));
+        assert_eq!(s[2].kind, SectionKind::Ungrouped);
+        assert_eq!(s[2].key, UNTAGGED_SECTION_KEY);
+    }
+
+    #[test]
+    fn tag_sections_merge_case_and_keep_first_spelling() {
+        let list = vec![
+            pg("a", "h", None, &["Prod"], false),
+            pg("b", "h", None, &["prod"], false),
+        ];
+        let (v, f) = tag_view("");
+        let s = build_sections(&list, &v, &f);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].title, "# Prod");
+        assert_eq!(s[0].items.len(), 2);
+    }
+
+    #[test]
+    fn tag_sections_keep_favorites_first_and_respect_filter() {
+        let list = vec![
+            pg("a", "h", None, &["x"], true),
+            pg("b", "h", None, &["x"], false),
+        ];
+        let (v, f) = tag_view("b");
+        let s = build_sections(&list, &v, &f);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].title, "# x");
+        assert_eq!(s[0].items.len(), 1);
+        assert_eq!(s[0].items[0].name, "b");
+    }
+
+    #[test]
+    fn tag_section_key_sanitises_pipe() {
+        assert_eq!(tag_section_key("a|b"), "tag:a¦b");
     }
 
     #[test]

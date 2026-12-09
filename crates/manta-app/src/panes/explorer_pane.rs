@@ -372,7 +372,7 @@ pub(super) fn section_header(
         SectionKind::Favorites => "conn-sec-fav".into(),
         SectionKind::Ungrouped => "conn-sec-ungrouped".into(),
         SectionKind::Group(name) => SharedString::from(format!("conn-sec-group-{name}")),
-        SectionKind::Engine(_) | SectionKind::Env(_) => {
+        SectionKind::Engine(_) | SectionKind::Tag(_) => {
             SharedString::from(format!("conn-sec-{key}"))
         }
     };
@@ -388,7 +388,8 @@ pub(super) fn section_header(
             },
             p.muted,
         )),
-        SectionKind::Ungrouped | SectionKind::Engine(_) | SectionKind::Env(_) => None,
+        SectionKind::Tag(_) => Some((IconName::Tag, p.muted)),
+        SectionKind::Ungrouped | SectionKind::Engine(_) => None,
     };
 
     let group_name = match kind {
@@ -1118,7 +1119,7 @@ pub(super) fn connection_view_menu(
         ("None", GroupBy::None),
         ("Group", GroupBy::Group),
         ("Engine", GroupBy::Engine),
-        ("Environment", GroupBy::Env),
+        ("Tag", GroupBy::Tag),
     ] {
         menu = menu.item(item(label, cur.group_by == g, false, this, move |v| v.group_by = g));
     }
