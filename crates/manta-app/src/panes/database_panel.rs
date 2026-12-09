@@ -60,7 +60,7 @@ pub(crate) fn header_info(shell: &Shell) -> Option<(String, Option<WorktreeKey>)
 /// A failed connection's prompt (host-key trust, retry) draws here only while the center shows
 /// something else (an open database of that connection, or a data file); otherwise the center
 /// card carries it and this panel shows a one-line status.
-fn prompt_in_panel(data_file_open: bool, owns_active: bool) -> bool {
+pub(super) fn prompt_in_panel(data_file_open: bool, owns_active: bool) -> bool {
     data_file_open || owns_active
 }
 

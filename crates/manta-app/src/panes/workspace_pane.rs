@@ -35,7 +35,7 @@ use manta_app::ui::window_chrome::ChromeLayout;
 use manta_core::approval::ApprovalState;
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 
-use super::Shell;
+use super::{Shell, database_panel};
 use crate::views::connection_hub;
 use crate::views::import_status::{self, ImportToastActions};
 use crate::views::plus_menu::plus_menu;
@@ -130,14 +130,79 @@ fn render_agent_error_banner(shell: &Shell, cx: &mut Context<Shell>) -> Option<D
     )
 }
 
+/// The connect-prompt banner shows while the prompt lives in the Database panel (see
+/// `database_panel::prompt_in_panel`) and that panel is not showing; it never opens anything.
+fn connect_banner_shown(failed: bool, prompt_in_panel: bool, panel_on_database: bool) -> bool {
+    failed && prompt_in_panel && !panel_on_database
+}
+
+/// Points at a failed reconnect's prompt (host-key trust, retry) in the Database panel.
+fn render_connect_banner(shell: &Shell, cx: &mut Context<Shell>) -> Option<Div> {
+    let conn = shell
+        .state
+        .selected_connection()
+        .and_then(|id| shell.connection(id))?;
+    let err = match shell.databases.get(&conn.id) {
+        Some(Loadable::Failed(err)) => err,
+        _ => return None,
+    };
+    let owns_active = shell
+        .state
+        .active_worktree_key()
+        .is_some_and(|k| k.connection_id == conn.id);
+    let in_panel = database_panel::prompt_in_panel(shell.data_file_view.is_some(), owns_active);
+    let on_database = shell.right_dock.open && shell.right_dock.tab == RightDockTab::Database;
+    if !connect_banner_shown(true, in_panel, on_database) {
+        return None;
+    }
+    let text = match err {
+        LoadError::HostKeyUnknown { .. } | LoadError::HostKeyMismatch { .. } => {
+            "SSH host key needs review".to_string()
+        }
+        LoadError::Other(msg) => format!("Connection error: {msg}"),
+    };
+    let p = palette(cx);
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .bg(with_alpha(p.danger, 0.08))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .type_role(TypeRole::Body)
+                    .text_color(rgb(p.danger))
+                    .child(text),
+            )
+            .child(
+                div().flex_none().child(
+                    ghost_button("connect-banner-review", "Review", None)
+                        .xsmall()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.open_right_dock_tab(RightDockTab::Database, cx);
+                        })),
+                ),
+            ),
+    )
+}
+
 pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     let error_banner = render_agent_error_banner(shell, cx);
+    let connect_banner = render_connect_banner(shell, cx);
     if let Some((view, _)) = &shell.data_file_view {
         return div()
             .size_full()
             .flex()
             .flex_col()
             .children(error_banner)
+            .children(connect_banner)
             .child(div().flex_1().min_h_0().child(view.clone()));
     }
     let p = palette(cx);
@@ -146,7 +211,8 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
         .flex()
         .flex_col()
         .bg(rgb(p.panel))
-        .children(error_banner);
+        .children(error_banner)
+        .children(connect_banner);
     let Some(conn) = shell
         .state
         .selected_connection()
@@ -469,7 +535,7 @@ fn render_pending_connection(
             let listed = shell.right_dock.open && shell.right_dock.tab == RightDockTab::Database;
             empty_view(
                 IconName::Database,
-                "Select a database in the right panel's Database list to open its workspace",
+                "Select a database in the Database panel",
                 cx,
             )
             .when(!listed, |d| {
@@ -1485,4 +1551,29 @@ fn pane_card(
             .pb(px(CARD_CONTENT_INSET)),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connect_banner_shown;
+
+    #[test]
+    fn connect_banner_only_when_the_panel_prompt_is_not_showing() {
+        for failed in [false, true] {
+            for in_panel in [false, true] {
+                for on_database in [false, true] {
+                    assert_eq!(
+                        connect_banner_shown(failed, in_panel, on_database),
+                        failed && in_panel && !on_database,
+                        "failed={failed} in_panel={in_panel} on_database={on_database}"
+                    );
+                }
+            }
+        }
+        // The one case that would otherwise hide a prompt: failed, prompt in the panel, panel
+        // closed or on another tab.
+        assert!(connect_banner_shown(true, true, false));
+        assert!(!connect_banner_shown(true, true, true));
+        assert!(!connect_banner_shown(true, false, false));
+    }
 }
