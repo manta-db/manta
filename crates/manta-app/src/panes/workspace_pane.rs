@@ -32,7 +32,8 @@ use manta_app::ui::components::{
     card, empty_view, engine_badge, env_dot, focus_on_press, ghost_button, icon_button, tab_row_button,
     outline_button, primary_button,
 };
-use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
+use manta_app::ui::shortcuts::{effective_shortcut_label, shortcut_reference_entries};
+use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette, with_alpha};
 use manta_app::ui::tokens::{CARD_GAP, Palette, RADIUS_LG, TAB_FOOT, TAB_HEIGHT, TAB_PAD_X, TAB_ROW_HEIGHT, TypeRole};
 use manta_app::ui::assets::{TAB_FOOT_LEFT_ASSET, TAB_FOOT_RIGHT_ASSET};
 use manta_app::ui::window_chrome::ChromeLayout;
@@ -237,8 +238,9 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
         .into_any_element()
     } else {
         let layouts = worktree.layouts();
-        match layouts.active().and_then(|id| layouts.get(id)) {
-            Some(layout) => layout_tree(shell, key, worktree, layout.id, &layout.root, &[], cx),
+        let active = layouts.active();
+        match active.zip(active.and_then(|id| layouts.visible_root(id))) {
+            Some((id, root)) => layout_tree(shell, key, worktree, id, root, &[], cx),
             None => div().into_any_element(),
         }
     };
@@ -1501,6 +1503,29 @@ fn divider(path: &[usize], index: usize, horizontal: bool, cx: &mut Context<Shel
         .child(line)
 }
 
+/// Group name the header's hover buttons key on.
+const PANE_HEADER_GROUP: &str = "pane-header";
+
+/// One of the header's hover buttons; the tooltip appends the chord for `shortcut` from `labels`.
+fn hover_button(
+    name: &str,
+    icon: IconName,
+    action: &'static str,
+    shortcut: &str,
+    pane: TabId,
+    labels: &[(&'static str, String)],
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let tip = match labels.iter().find(|(id, _)| *id == shortcut) {
+        Some((_, keys)) => format!("{action} ({keys})"),
+        None => action.to_string(),
+    };
+    icon_button(SharedString::from(format!("{name}-pane-{}", pane.0)), icon, action)
+        .tooltip(tip)
+        .size(ButtonSize::IconSm)
+        .on_click(on_click)
+}
+
 /// A pane's one-line header: icon, bold title, a dirty dot for unsaved schema edits, `conn/db`
 /// for terminals, then the view's controls, an agent's status glyph and `✕`. Dragging it moves the pane;
 /// right-click opens Close / Close Others.
@@ -1580,8 +1605,21 @@ fn pane_header(
         .state
         .worktree(key)
         .is_some_and(|wt| !wt.other_tabs(id).is_empty());
+    let zoomed = shell
+        .state
+        .worktree(key)
+        .is_some_and(|wt| {
+            let l = wt.layouts();
+            l.layout_of(id).and_then(|lid| l.get(lid)).is_some_and(|l| l.zoomed == Some(id))
+        });
+    let overrides = current_ui_prefs(cx).shortcut_overrides;
+    let labels = shortcut_reference_entries()
+        .into_iter()
+        .map(|e| (e.id, effective_shortcut_label(&e, &overrides)))
+        .collect::<Vec<_>>();
     pane_header_frame()
         .id(SharedString::from(format!("pane-header-{}", id.0)))
+        .group(PANE_HEADER_GROUP)
         .child(
             div()
                 .flex_none()
@@ -1617,26 +1655,77 @@ fn pane_header(
             )
         })
         .child(div().flex_1())
-        .child(
-            div()
-                .min_w_0()
-                .flex()
-                .justify_end()
-                .overflow_hidden()
-                .children(controls),
-        )
+        .child(div().flex_none().flex().justify_end().children(controls))
         .children(agent_status_glyph(shell, key, tab, &p))
         .child(
-            icon_button(
-                SharedString::from(format!("close-pane-{}", id.0)),
-                IconName::Close,
-                "Close",
-            )
-            .size(ButtonSize::IconSm)
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                this.request_close_tab(&close_key, id, window, cx);
-            })),
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .hidden()
+                .group_hover(PANE_HEADER_GROUP, |s| s.flex())
+                .child(hover_button(
+                    "split-right",
+                    IconName::PanelRight,
+                    "Split Right",
+                    "split_right",
+                    id,
+                    &labels,
+                    cx.listener({
+                        let key = key.clone();
+                        move |this, _: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.activate_tab(&key, id, window, cx);
+                            this.split_with_plus_menu(Some(SplitSide::Right), window, cx);
+                        }
+                    }),
+                ))
+                .child(hover_button(
+                    "split-down",
+                    IconName::PanelBottom,
+                    "Split Down",
+                    "split_down",
+                    id,
+                    &labels,
+                    cx.listener({
+                        let key = key.clone();
+                        move |this, _: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.activate_tab(&key, id, window, cx);
+                            this.split_with_plus_menu(Some(SplitSide::Down), window, cx);
+                        }
+                    }),
+                ))
+                .child(hover_button(
+                    "zoom",
+                    if zoomed { IconName::Minimize } else { IconName::Maximize },
+                    if zoomed { "Unzoom" } else { "Zoom" },
+                    "zoom_pane",
+                    id,
+                    &labels,
+                    cx.listener({
+                        let key = key.clone();
+                        move |this, _: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.activate_tab(&key, id, window, cx);
+                            this.state.worktree_mut(&key).toggle_zoom(id);
+                            cx.notify();
+                        }
+                    }),
+                ))
+                .child(hover_button(
+                    "close",
+                    IconName::Close,
+                    "Close",
+                    "close_pane",
+                    id,
+                    &labels,
+                    cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.activate_tab(&close_key, id, window, cx);
+                        this.request_close_tab(&close_key, id, window, cx);
+                    }),
+                )),
         )
         .on_drag(payload, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
         .context_menu(pane_menu(cx.entity().downgrade(), key.clone(), id, has_others))
