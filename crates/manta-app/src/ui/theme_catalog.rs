@@ -77,7 +77,7 @@ impl CoreColorField {
     pub const fn label(&self) -> &'static str {
         match self {
             Self::Bg => "Background",
-            Self::Sidebar => "Sidebar",
+            Self::Sidebar => "Secondary Surface",
             Self::Panel => "Panel",
             Self::Border => "Border",
             Self::Text => "Text",

@@ -52,13 +52,13 @@ use manta_app::ui::theme_store::{export_theme_json, slugify_theme_id};
 use manta_app::ui::theme_vscode::import_theme_json;
 use manta_app::ui::tokens::{
     DEFAULT_MONO_FONT_SIZE, GridDensity, MAX_MONO_FONT_SIZE, MIN_MONO_FONT_SIZE, Palette,
-    TypeRole, UiScale, contrast,
+    TypeRole, UiScale, canvas_color, contrast,
 };
 use manta_app::usage_state::{
     UsageStore, format_snapshot_compact, headline_metric_badge, meter_tone,
     snapshot_reset_caption, visual_fill_fraction,
 };
-use manta_core::agent::{AgentId, BuiltInAgent, CustomAgentProfile};
+use manta_core::agent::{AgentId, BuiltInAgent, BuiltInAgentOverride, CustomAgentProfile};
 use manta_core::agent_account::{
     current_user_home, isolation_env_label, resolve_provider_accounts, supports_multi_account,
 };
@@ -366,6 +366,20 @@ impl SettingsPage {
             return;
         }
         cx.notify();
+    }
+
+    /// Input a scrim click would throw away: a dirty theme draft, an account being added, or
+    /// agent CLI edits not yet stored with "Save CLI Config".
+    fn has_unsaved(&self, cx: &App) -> bool {
+        self.theme_editor_draft.as_ref().is_some_and(|d| d.state.is_dirty())
+            || self.adding_account_for.is_some()
+            || self.route.agent_detail.is_some_and(|agent| {
+                cli_inputs_differ(
+                    &self.ai_agents.builtin_override(agent),
+                    &self.builtin_bin_input.read(cx).value(),
+                    &self.builtin_args_input.read(cx).value(),
+                )
+            })
     }
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3999,7 +4013,8 @@ impl SettingsPage {
                             .corner_md()
                             .border_1()
                             .border_color(rgb(preview_p.border))
-                            .bg(rgb(preview_p.sidebar))
+                            // The app paints its sidebar with the canvas, not `p.sidebar`.
+                            .bg(rgb(canvas_color(&preview_p)))
                             .p_2()
                             .flex()
                             .flex_col()
@@ -4650,11 +4665,12 @@ impl Render for SettingsPage {
             .flex()
             .items_center()
             .justify_center()
-            // A press on the scrim outside the dialog closes it; popovers mark theirs handled.
+            // A press on the scrim outside the dialog closes it unless input would be lost;
+            // popovers occlude the scrim, so presses on them never land here.
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                    if !window.default_prevented() {
+                    if !window.default_prevented() && !this.has_unsaved(cx) {
                         this.close_settings(window, cx);
                     }
                 }),
@@ -4699,8 +4715,17 @@ impl Render for SettingsPage {
     }
 }
 
+/// The CLI inputs hold text that differs from the saved override, as "Save CLI Config" would
+/// store it (trimmed).
+fn cli_inputs_differ(saved: &BuiltInAgentOverride, bin: &str, args: &str) -> bool {
+    let saved_bin = saved.binary_path.as_ref().map(|p| p.to_string_lossy()).unwrap_or_default();
+    bin.trim() != saved_bin.trim() || args.trim() != saved.extra_args.trim()
+}
+
 #[cfg(test)]
 mod tests {
+    use super::cli_inputs_differ;
+    use manta_core::agent::BuiltInAgentOverride;
     use manta_app::settings_state::{
         SettingsRoute, SettingsSection, ThemeEditorDraftState, escape_settings_route,
         navigate_settings_route,
@@ -4772,5 +4797,19 @@ mod tests {
         assert!(!route.theme_editor);
         assert_eq!(route.section, SettingsSection::Appearance);
         assert!(draft.is_none());
+    }
+
+    #[test]
+    fn cli_inputs_differ_ignores_whitespace_and_flags_real_edits() {
+        let saved = BuiltInAgentOverride {
+            binary_path: Some("/usr/bin/claude".into()),
+            extra_args: "--verbose".into(),
+            ..Default::default()
+        };
+        assert!(!cli_inputs_differ(&saved, " /usr/bin/claude ", "--verbose\n"));
+        assert!(cli_inputs_differ(&saved, "/opt/claude", "--verbose"));
+        assert!(cli_inputs_differ(&saved, "/usr/bin/claude", ""));
+        assert!(!cli_inputs_differ(&BuiltInAgentOverride::default(), "", "  "));
+        assert!(cli_inputs_differ(&BuiltInAgentOverride::default(), "claude", ""));
     }
 }
