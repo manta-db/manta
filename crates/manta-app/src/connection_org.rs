@@ -257,9 +257,9 @@ pub fn build_sections<'a>(
                     untagged.push(conn);
                 }
             }
-            for (name, items) in by.into_values() {
+            for (lower, (name, items)) in by {
                 sections.push(ConnectionSection {
-                    key: tag_section_key(&name),
+                    key: tag_section_key(&lower),
                     title: format!("# {name}"),
                     kind: SectionKind::Tag(name),
                     show_header: true,
@@ -813,6 +813,8 @@ mod tests {
         let s = build_sections(&list, &v, &f);
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].title, "# Prod");
+        assert_eq!(s[0].kind, SectionKind::Tag("Prod".into()));
+        assert_eq!(s[0].key, "tag:prod");
         assert_eq!(s[0].items.len(), 2);
     }
 
