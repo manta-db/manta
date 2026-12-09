@@ -1655,7 +1655,14 @@ fn pane_header(
             )
         })
         .child(div().flex_1())
-        .child(div().flex_none().flex().justify_end().children(controls))
+        .child(
+            div()
+                .min_w_0()
+                .flex()
+                .justify_end()
+                .overflow_hidden()
+                .children(controls),
+        )
         .children(agent_status_glyph(shell, key, tab, &p))
         .child(
             div()
