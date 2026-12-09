@@ -687,6 +687,65 @@ impl Builder<'_, '_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavKey {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NavOutcome {
+    Focus(String),
+    Toggle(String),
+    ToFilter,
+    Stay,
+}
+
+pub fn navigate(rows: &[TreeRow], cursor: Option<&str>, key: NavKey) -> NavOutcome {
+    fn focus(row: &TreeRow) -> NavOutcome {
+        NavOutcome::Focus(row.id.clone())
+    }
+    let Some(i) = cursor.and_then(|id| rows.iter().position(|r| r.id == id)) else {
+        return match key {
+            NavKey::Down => rows
+                .iter()
+                .find(|r| r.focusable)
+                .map_or(NavOutcome::Stay, focus),
+            _ => NavOutcome::Stay,
+        };
+    };
+    let row = &rows[i];
+    match key {
+        NavKey::Down => rows[i + 1..]
+            .iter()
+            .find(|r| r.focusable)
+            .map_or(NavOutcome::Stay, focus),
+        NavKey::Up => rows[..i]
+            .iter()
+            .rev()
+            .find(|r| r.focusable)
+            .map_or(NavOutcome::ToFilter, focus),
+        NavKey::Right => match row.open {
+            Some(false) => NavOutcome::Toggle(row.id.clone()),
+            Some(true) => match rows[i + 1..].iter().find(|r| r.focusable) {
+                Some(next) if next.depth > row.depth => focus(next),
+                _ => NavOutcome::Stay,
+            },
+            None => NavOutcome::Stay,
+        },
+        NavKey::Left => match row.open {
+            Some(true) => NavOutcome::Toggle(row.id.clone()),
+            _ => rows[..i]
+                .iter()
+                .rev()
+                .find(|r| r.focusable && r.depth < row.depth)
+                .map_or(NavOutcome::Stay, focus),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1400,5 +1459,110 @@ mod tests {
             .map(|r| &r.id)
             .collect();
         assert_ne!(o[0], o[1]);
+    }
+
+    fn nav_row(id: &str, depth: usize, open: Option<bool>, focusable: bool) -> TreeRow {
+        TreeRow {
+            id: id.into(),
+            depth,
+            kind: RowKind::Footnote,
+            open,
+            focusable,
+        }
+    }
+
+    fn focus(id: &str) -> NavOutcome {
+        NavOutcome::Focus(id.into())
+    }
+
+    #[test]
+    fn down_from_nothing_focuses_first_row() {
+        let rows = [
+            nav_row("note", 0, None, false),
+            nav_row("a", 0, None, true),
+            nav_row("b", 0, None, true),
+        ];
+        assert_eq!(navigate(&rows, None, NavKey::Down), focus("a"));
+        assert_eq!(navigate(&rows, Some("gone"), NavKey::Down), focus("a"));
+        assert_eq!(navigate(&rows, None, NavKey::Up), NavOutcome::Stay);
+        assert_eq!(navigate(&rows, None, NavKey::Left), NavOutcome::Stay);
+        assert_eq!(navigate(&rows, None, NavKey::Right), NavOutcome::Stay);
+    }
+
+    #[test]
+    fn down_skips_note_and_block_rows() {
+        let rows = [
+            nav_row("a", 0, None, true),
+            nav_row("note", 1, None, false),
+            nav_row("block", 1, None, false),
+            nav_row("b", 0, None, true),
+        ];
+        assert_eq!(navigate(&rows, Some("a"), NavKey::Down), focus("b"));
+        assert_eq!(navigate(&rows, Some("b"), NavKey::Down), NavOutcome::Stay);
+    }
+
+    #[test]
+    fn up_on_first_row_returns_to_filter() {
+        let rows = [
+            nav_row("note", 0, None, false),
+            nav_row("a", 0, None, true),
+            nav_row("b", 0, None, true),
+        ];
+        assert_eq!(navigate(&rows, Some("a"), NavKey::Up), NavOutcome::ToFilter);
+        assert_eq!(navigate(&rows, Some("b"), NavKey::Up), focus("a"));
+    }
+
+    #[test]
+    fn right_opens_then_enters() {
+        let closed = [
+            nav_row("a", 0, Some(false), true),
+            nav_row("c", 1, None, true),
+        ];
+        assert_eq!(
+            navigate(&closed, Some("a"), NavKey::Right),
+            NavOutcome::Toggle("a".into())
+        );
+
+        let open = [
+            nav_row("a", 0, Some(true), true),
+            nav_row("c", 1, None, true),
+        ];
+        assert_eq!(navigate(&open, Some("a"), NavKey::Right), focus("c"));
+
+        let empty = [
+            nav_row("a", 0, Some(true), true),
+            nav_row("d", 0, None, true),
+        ];
+        assert_eq!(navigate(&empty, Some("a"), NavKey::Right), NavOutcome::Stay);
+    }
+
+    #[test]
+    fn left_closes_then_climbs_to_parent() {
+        let rows = [
+            nav_row("p", 0, Some(true), true),
+            nav_row("a", 1, Some(true), true),
+            nav_row("c", 2, None, true),
+        ];
+        assert_eq!(
+            navigate(&rows, Some("a"), NavKey::Left),
+            NavOutcome::Toggle("a".into())
+        );
+        assert_eq!(navigate(&rows, Some("c"), NavKey::Left), focus("a"));
+
+        let closed = [
+            nav_row("p", 0, Some(true), true),
+            nav_row("a", 1, Some(false), true),
+        ];
+        assert_eq!(navigate(&closed, Some("a"), NavKey::Left), focus("p"));
+    }
+
+    #[test]
+    fn left_on_top_level_closed_row_stays() {
+        let rows = [
+            nav_row("a", 0, Some(false), true),
+            nav_row("b", 0, None, true),
+        ];
+        assert_eq!(navigate(&rows, Some("a"), NavKey::Left), NavOutcome::Stay);
+        assert_eq!(navigate(&rows, Some("b"), NavKey::Left), NavOutcome::Stay);
     }
 }
