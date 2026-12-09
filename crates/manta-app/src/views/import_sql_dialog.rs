@@ -3,9 +3,9 @@
 use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::export::dialog::size_label;
@@ -95,10 +95,12 @@ impl Render for ImportSqlDialog {
 
         let submit_btn = if is_prod {
             danger_button("import-sql-run", "Run SQL", None)
+                .size(ButtonSize::Dialog)
                 .disabled(!can_submit)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.confirm(cx)))
         } else {
             primary_button("import-sql-run", "Run SQL", None)
+                .size(ButtonSize::Dialog)
                 .disabled(!can_submit)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.confirm(cx)))
         };
@@ -348,9 +350,8 @@ impl Render for ImportSqlDialog {
                                         .border_color(rgb(p.border))
                                         .overflow_hidden()
                                         .child(
-                                            Button::new("import-sql-stop")
+                                            MantaButton::new("import-sql-stop")
                                                 .label("Stop immediately")
-                                                .small()
                                                 .ghost()
                                                 .selected(!cont)
                                                 .on_click(cx.listener(
@@ -361,9 +362,8 @@ impl Render for ImportSqlDialog {
                                                 )),
                                         )
                                         .child(
-                                            Button::new("import-sql-continue")
+                                            MantaButton::new("import-sql-continue")
                                                 .label("Continue on error")
-                                                .small()
                                                 .ghost()
                                                 .selected(cont)
                                                 .disabled(tx)
@@ -409,6 +409,7 @@ impl Render for ImportSqlDialog {
             .gap_2()
             .child(
                 ghost_button("import-sql-cancel", "Cancel", None)
+                    .size(ButtonSize::Dialog)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
             )
             .child(submit_btn);

@@ -22,14 +22,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::DropdownButton;
+// shortcut: DropdownButton takes the library button until Manta has its own split button.
+use gpui_kit::component::button::{Button as LibraryButton, ButtonVariants as _, DropdownButton};
 use gpui_kit::component::input::{
     CompletionProvider, Editor, EditorState, Escape, Input, InputEvent, InputState, Rope,
     RopeExt as _,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use lsp_types::{
@@ -57,6 +58,7 @@ use manta_app::ui::chrome::{
     TypeStyleExt, access_mode_label, empty_state, partition_toolbar_actions, section_tab_item, sub_strip_frame,
     ui_rem,
 };
+use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{
     access_pill, focus_on_press, ghost_button, icon_button, primary_button,
 };
@@ -1782,7 +1784,11 @@ impl QueryView {
         } else {
             DropdownButton::new("query-run-split")
                 .button(
-                    primary_button("query-run", "Run", Some(IconName::Play))
+                    LibraryButton::new("query-run")
+                        .label("Run")
+                        .icon(Icon::new(IconName::Play))
+                        .small()
+                        .primary()
                         .tooltip(format!(
                             "Run selection or statement at cursor ({RUN_SHORTCUT})"
                         ))
@@ -1806,7 +1812,11 @@ impl QueryView {
         let can_analyze = supports_analyze(self.engine);
         let explain = DropdownButton::new("query-explain")
             .button(
-                ghost_button("query-explain-main", "Explain", Some(IconName::ListTree))
+                LibraryButton::new("query-explain-main")
+                    .label("Explain")
+                    .icon(Icon::new(IconName::ListTree))
+                    .small()
+                    .ghost()
                     .tooltip("Show the plan (Explain ▾ for Explain Analyze)")
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.reclaim_focus(window, cx);
@@ -1841,7 +1851,11 @@ impl QueryView {
         };
         let save = DropdownButton::new("query-save-split")
             .button(
-                ghost_button("query-save", "Save", Some(IconName::Save))
+                LibraryButton::new("query-save")
+                    .label("Save")
+                    .icon(Icon::new(IconName::Save))
+                    .small()
+                    .ghost()
                     .tooltip(save_tooltip)
                     .on_click(
                         cx.listener(|this, _: &ClickEvent, window, cx| this.save(window, cx)),
@@ -1884,11 +1898,11 @@ impl QueryView {
         let right_spec = [
             (110.0, false),  // 0: Run / Cancel
             (100.0, false),  // 1: Explain
-            (70.0, false),   // 2: AI
+            (74.0, false),   // 2: AI
             (vim_px, false), // 3: vim badge
-            (78.0, false),   // 4: Format
+            (82.0, false),   // 4: Format
             (92.0, false),   // 5: Save ▾
-            (78.0, false),   // 6: Export
+            (82.0, false),   // 6: Export
             (122.0, false),  // 7: access pill
             (28.0, false),   // 8: Inspector
             (28.0, true),    // 9: Columns (pinned)
@@ -2288,7 +2302,7 @@ impl QueryView {
             )
             .child(
                 icon_button("query-results-maximize", max_icon, max_tip)
-                    .xsmall()
+                    .size(ButtonSize::IconSm)
                     .flex_none()
                     .selected(self.bottom.results_maximized)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {

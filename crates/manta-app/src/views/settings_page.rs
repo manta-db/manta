@@ -16,12 +16,12 @@ use std::path::PathBuf;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::base::actions::Cancel;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::mcp::{McpClientPreset, client_snippet};
@@ -65,7 +65,7 @@ use manta_core::agent_account::{
 use manta_core::connection::ConnectionConfig;
 
 use crate::views::usage_bar::{
-    agent_icon_tile, meter_color, progress_track, refresh_icon, render_stacked_progress_rows,
+    agent_icon_tile, meter_color, progress_track, render_stacked_progress_rows,
 };
 use crate::views::window_frame;
 
@@ -1861,9 +1861,8 @@ impl SettingsPage {
                             .items_center()
                             .gap_2()
                             .child(
-                                Button::new(("custom-def", idx))
+                                MantaButton::new(("custom-def", idx))
                                     .label(if is_def { "Default" } else { "Set default" })
-                                    .small()
                                     .ghost()
                                     .selected(is_def)
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1894,9 +1893,9 @@ impl SettingsPage {
                                     })),
                             )
                             .child(
-                                Button::new(("custom-del", idx))
+                                MantaButton::new(("custom-del", idx))
                                     .icon(IconName::Trash)
-                                    .small()
+                                    .size(ButtonSize::Icon)
                                     .ghost()
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         this.ai_agents
@@ -2329,13 +2328,13 @@ impl SettingsPage {
                                 )
                                 .when(!acct.is_system, |d| {
                                     d.child(
-                                        Button::new(SharedString::from(format!(
+                                        MantaButton::new(SharedString::from(format!(
                                             "acct-del-{}-{}",
                                             provider.slug(),
                                             acct.id
                                         )))
                                         .icon(IconName::Trash)
-                                        .small()
+                                        .size(ButtonSize::Icon)
                                         .ghost()
                                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                                             cx.emit(SettingsEvent::RemoveAccount {
@@ -2510,9 +2509,8 @@ impl SettingsPage {
             ]
             .into_iter()
             .map(|(mode, id, label)| {
-                Button::new(id)
+                MantaButton::new(id)
                     .label(label)
-                    .small()
                     .ghost()
                     .selected(self.ai_usage.display_mode == mode)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2538,9 +2536,8 @@ impl SettingsPage {
             ]
             .into_iter()
             .map(|(dens, id, label)| {
-                Button::new(id)
+                MantaButton::new(id)
                     .label(label)
-                    .small()
                     .ghost()
                     .selected(self.ai_usage.popover_density == dens)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2766,25 +2763,19 @@ impl SettingsPage {
                 "Usage & Limits",
                 "Track 5-hour and weekly rate limits, model groups, and local CLI activity across accounts.",
                 Some(
-                    Button::new("settings-usage-refresh")
+                    MantaButton::new("settings-usage-refresh")
+                        .label(if self.usage_store.refreshing {
+                            "Refreshing…"
+                        } else {
+                            "Refresh Now"
+                        })
+                        .icon(IconName::RefreshCw)
                         .ghost()
-                        .small()
+                        .loading(self.usage_store.refreshing)
                         .disabled(self.usage_store.refreshing)
                         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                             cx.emit(SettingsEvent::RefreshUsage);
                         }))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(refresh_icon(self.usage_store.refreshing, px(13.), p))
-                                .child(if self.usage_store.refreshing {
-                                    "Refreshing…"
-                                } else {
-                                    "Refresh Now"
-                                }),
-                        )
                         .into_any_element(),
                 ),
                 p,
@@ -2879,10 +2870,9 @@ impl SettingsPage {
                 .child(
                     div().flex().flex_wrap().items_center().gap_1().children(
                         McpClientPreset::ALL.into_iter().map(|preset| {
-                            Button::new(("settings-mcp-preset", preset as usize))
+                            MantaButton::new(("settings-mcp-preset", preset as usize))
                                 .label(preset.label())
                                 .ghost()
-                                .small()
                                 .selected(self.mcp_preset == preset)
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.mcp_preset = preset;
@@ -3126,9 +3116,8 @@ impl SettingsPage {
             ]
             .into_iter()
             .map(|(pref, id, label)| {
-                Button::new(id)
+                MantaButton::new(id)
                     .label(label)
-                    .small()
                     .ghost()
                     .selected(prefs.theme == pref)
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -3188,9 +3177,8 @@ impl SettingsPage {
                     ThemeGalleryFilter::Light => light_count,
                     ThemeGalleryFilter::Custom => custom_count,
                 };
-                Button::new(SharedString::from(format!("settings-theme-filter-{filter:?}")))
+                MantaButton::new(SharedString::from(format!("settings-theme-filter-{filter:?}")))
                     .label(format!("{} ({count})", filter.label()))
-                    .small()
                     .ghost()
                     .selected(self.theme_filter == filter)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -3448,9 +3436,8 @@ impl SettingsPage {
                                     })),
                                 )
                                 .child(
-                                    Button::new(SharedString::from(format!("theme-del-no-{idx}")))
+                                    MantaButton::new(SharedString::from(format!("theme-del-no-{idx}")))
                                         .label("Cancel")
-                                        .small()
                                         .ghost()
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.confirm_delete_theme = None;
@@ -3466,9 +3453,8 @@ impl SettingsPage {
                                 .justify_between()
                                 .gap_1()
                                 .child(
-                                    Button::new(SharedString::from(format!("theme-customize-{idx}")))
+                                    MantaButton::new(SharedString::from(format!("theme-customize-{idx}")))
                                         .label("Customize")
-                                        .small()
                                         .ghost()
                                         .on_click(cx.listener(
                                             move |this, _: &ClickEvent, window, cx| {
@@ -3478,9 +3464,9 @@ impl SettingsPage {
                                 )
                                 .when(!def.built_in, |d| {
                                     d.child(
-                                        Button::new(SharedString::from(format!("theme-delete-{idx}")))
+                                        MantaButton::new(SharedString::from(format!("theme-delete-{idx}")))
                                             .icon(IconName::Trash)
-                                            .small()
+                                            .size(ButtonSize::Icon)
                                             .ghost()
                                             .tooltip("Delete custom theme")
                                             .on_click(cx.listener(
@@ -3572,9 +3558,8 @@ impl SettingsPage {
         let scale_switch = segmented_switch(
             p,
             UiScale::ALL.into_iter().map(|scale| {
-                Button::new(SharedString::from(format!("settings-ui-scale-{}", scale.percent())))
+                MantaButton::new(SharedString::from(format!("settings-ui-scale-{}", scale.percent())))
                     .label(scale.label())
-                    .small()
                     .ghost()
                     .selected(current_scale == scale)
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -3614,9 +3599,8 @@ impl SettingsPage {
                     .border_1()
                     .border_color(rgb(p.border))
                     .child(
-                        Button::new("settings-mono-dec")
+                        MantaButton::new("settings-mono-dec")
                             .label("−")
-                            .small()
                             .ghost()
                             .disabled(current_mono <= MIN_MONO_FONT_SIZE + 0.01)
                             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -3637,9 +3621,8 @@ impl SettingsPage {
                             .child(mono_label),
                     )
                     .child(
-                        Button::new("settings-mono-inc")
+                        MantaButton::new("settings-mono-inc")
                             .label("+")
-                            .small()
                             .ghost()
                             .disabled(current_mono >= MAX_MONO_FONT_SIZE - 0.01)
                             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -3659,9 +3642,8 @@ impl SettingsPage {
             ]
             .into_iter()
             .map(|(density, id, label)| {
-                Button::new(id)
+                MantaButton::new(id)
                     .label(label)
-                    .small()
                     .ghost()
                     .selected(prefs.grid_density == density)
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -3734,9 +3716,9 @@ impl SettingsPage {
                                 })),
                         )
                         .child(
-                            Button::new("settings-dismiss-imported-banner")
+                            MantaButton::new("settings-dismiss-imported-banner")
                                 .icon(IconName::Close)
-                                .small()
+                                .size(ButtonSize::Icon)
                                 .ghost()
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.theme_imported_banner = None;
@@ -3765,9 +3747,9 @@ impl SettingsPage {
                         .child(err.clone()),
                 )
                 .child(
-                    Button::new("settings-dismiss-import-err")
+                    MantaButton::new("settings-dismiss-import-err")
                         .icon(IconName::Close)
-                        .small()
+                        .size(ButtonSize::Icon)
                         .ghost()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.theme_import_error = None;
@@ -3906,9 +3888,8 @@ impl SettingsPage {
             ]
             .into_iter()
             .map(|(kind, id, label)| {
-                Button::new(id)
+                MantaButton::new(id)
                     .label(label)
-                    .small()
                     .ghost()
                     .selected(draft.state.current.kind == kind)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -4280,9 +4261,8 @@ impl SettingsPage {
             PageSize::ALL.into_iter().map(|ps| {
                 let id = SharedString::from(format!("settings-pagesize-{}", ps.as_usize()));
                 let label = SharedString::from(ps.as_usize().to_string());
-                Button::new(id)
+                MantaButton::new(id)
                     .label(label)
-                    .small()
                     .ghost()
                     .selected(self.default_page_size == ps)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -4297,10 +4277,9 @@ impl SettingsPage {
             p,
             QueryRowLimit::ALL.into_iter().map(|limit| {
                 let id = SharedString::from(format!("settings-query-limit-{}", limit.as_usize()));
-                Button::new(id)
+                MantaButton::new(id)
                     .label(limit.label())
                     .ghost()
-                    .small()
                     .selected(self.query_row_limit == limit)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.query_row_limit = limit;
@@ -4362,9 +4341,8 @@ impl SettingsPage {
             HistoryRetentionDays::ALL.into_iter().map(|days| {
                 let id = SharedString::from(format!("settings-retention-{}", days.days()));
                 let label = SharedString::from(format!("{} days", days.days()));
-                Button::new(id)
+                MantaButton::new(id)
                     .label(label)
-                    .small()
                     .ghost()
                     .selected(self.history_retention_days == days)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {

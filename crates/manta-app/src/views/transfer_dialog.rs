@@ -24,6 +24,7 @@ use manta_app::transfer::{
     validate_transfer_target,
 };
 use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec, ui_rem};
+use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{danger_button, ghost_button, primary_button};
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
 use manta_app::ui::tokens::TypeRole;
@@ -759,7 +760,6 @@ impl TransferDialog {
             cur_conn_label,
             Some(IconName::ChevronDown),
         )
-        .small()
         .disabled(self.running)
         .dropdown_menu(move |mut m, _, _| {
             for (idx, c) in conns_for_menu.iter().enumerate() {
@@ -787,7 +787,6 @@ impl TransferDialog {
             self.target_db.clone(),
             Some(IconName::ChevronDown),
         )
-        .small()
         .loading(self.loading_dbs)
         .disabled(self.running || self.loading_dbs || dbs_for_menu.is_empty())
         .dropdown_menu(move |mut m, _, _| {
@@ -1177,14 +1176,14 @@ impl TransferDialog {
                 } else {
                     ghost_button("transfer-multi-close", "Close", None)
                 }
-                .small()
+                .size(ButtonSize::Dialog)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.cancel_or_close(cx);
                 })),
             )
             .child(
                 primary_button("transfer-multi-start", btn_label, None)
-                    .small()
+                    .size(ButtonSize::Dialog)
                     .disabled(!can_start)
                     .loading(self.running)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1282,7 +1281,6 @@ impl Render for TransferDialog {
             cur_conn_label,
             Some(IconName::ChevronDown),
         )
-        .small()
         .disabled(self.running)
         .dropdown_menu(move |mut m, _, _| {
             for (idx, c) in conns_for_menu.iter().enumerate() {
@@ -1310,7 +1308,6 @@ impl Render for TransferDialog {
             self.target_db.clone(),
             Some(IconName::ChevronDown),
         )
-        .small()
         .loading(self.loading_dbs)
         .disabled(self.running || self.loading_dbs || dbs_for_menu.is_empty())
         .dropdown_menu(move |mut m, _, _| {
@@ -1600,14 +1597,14 @@ impl Render for TransferDialog {
                 } else {
                     ghost_button("transfer-close", "Close", None)
                 }
-                .small()
+                .size(ButtonSize::Dialog)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.cancel_or_close(cx);
                 })),
             )
             .child(
                 primary_button("transfer-start", "Copy Table", None)
-                    .small()
+                    .size(ButtonSize::Dialog)
                     .disabled(!can_start)
                     .loading(self.running)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {

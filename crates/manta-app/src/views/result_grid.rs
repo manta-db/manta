@@ -15,7 +15,6 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::{Disableable as _, Selectable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::export::dialog::ExportOrigin;
@@ -2176,7 +2175,7 @@ impl ResultGrid {
         // Leaves room for the icon, the title and the pane's close button.
         let available_right = (toolbar_px - 220.0).max(0.0);
         let right_spec = [
-            (78.0, false), // 0: Export
+            (82.0, false), // 0: Export
             (92.0, false), // 1: Copy ▾
             (28.0, false), // 2: Inspector
             (28.0, true),  // 3: Columns (pinned: a popover needs its button)

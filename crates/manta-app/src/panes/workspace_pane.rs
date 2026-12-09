@@ -13,7 +13,7 @@
 use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
@@ -25,6 +25,7 @@ use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::{
     TypeStyleExt, card_frame, empty_state, pane_header_frame, ui_rem,
 };
+use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{
     card, empty_view, engine_badge, env_dot, focus_on_press, ghost_button, icon_button,
     outline_button, primary_button,
@@ -121,7 +122,7 @@ fn render_agent_error_banner(shell: &Shell, cx: &mut Context<Shell>) -> Option<D
             )
             .child(
                 icon_button("dismiss-agent-error", IconName::Close, "Dismiss")
-                    .xsmall()
+                    .size(ButtonSize::IconSm)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.agent_error = None;
                         cx.notify();
@@ -910,7 +911,7 @@ fn layout_tab_item(
                         IconName::Close,
                         "Close tab",
                     )
-                    .xsmall()
+                    .size(ButtonSize::IconSm)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         cx.stop_propagation();
                         this.request_close_layout(&close_key, id, window, cx);
@@ -1442,7 +1443,7 @@ fn pane_header(
                 IconName::Close,
                 "Close",
             )
-            .xsmall()
+            .size(ButtonSize::IconSm)
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 this.request_close_tab(&close_key, id, window, cx);

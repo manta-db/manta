@@ -11,7 +11,8 @@ use std::sync::Arc;
 
 use chrono::{Datelike as _, FixedOffset, NaiveDate};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
+// shortcut: DropdownButton takes the library button until Manta has its own split button.
+use gpui_kit::component::button::{Button as LibraryButton, ButtonVariants as _, DropdownButton};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{
     Escape, Input, InputEvent, InputState, Textarea, TextareaState,
@@ -19,7 +20,7 @@ use gpui_kit::component::input::{
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::fk_nav::{FkTarget, PeekState, fk_target};
@@ -33,6 +34,7 @@ use manta_app::rich_value::{
 };
 use manta_app::row_ops::parse_new_cell_input;
 use manta_app::ui::chrome::{TypeStyleExt, ui_rem};
+use manta_app::ui::button::{ButtonSize, MantaButton};
 use manta_app::ui::components::{danger_button, ghost_button, icon_button, primary_button};
 use manta_app::ui::shortcuts::{CELL_INSPECTOR, CloseOverlay, CommitStaged};
 use manta_app::ui::theme_runtime::{
@@ -1410,9 +1412,8 @@ impl CellInspector {
 
     fn render_header(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let seg_btn = |id: &'static str, label: &'static str, tab: InspectorTab| {
-            Button::new(id)
+            MantaButton::new(id)
                 .label(label)
-                .small()
                 .ghost()
                 .selected(self.active_tab == tab)
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -1531,7 +1532,7 @@ impl CellInspector {
                             })
                             .child(
                                 icon_button("inspector-close", IconName::X, "Close inspector (Esc)")
-                                    .xsmall()
+                                    .size(ButtonSize::IconSm)
                                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                                         cx.emit(CellInspectorEvent::Close);
                                     })),
@@ -1716,9 +1717,8 @@ impl CellInspector {
         cx: &mut Context<Self>,
     ) -> Div {
         let mode_btn = |id: &'static str, label: &'static str, mode: JsonViewMode| {
-            Button::new(id)
+            MantaButton::new(id)
                 .label(label)
-                .small()
                 .ghost()
                 .selected(self.json_view_mode == mode)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1970,14 +1970,14 @@ impl CellInspector {
                 )
                 .child(
                     icon_button(("insp-leaf-ok", idx), IconName::Check, "Stage value")
-                        .xsmall()
+                        .size(ButtonSize::IconSm)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.commit_json_leaf_edit(cx);
                         })),
                 )
                 .child(
                     icon_button(("insp-leaf-cancel", idx), IconName::X, "Cancel")
-                        .xsmall()
+                        .size(ButtonSize::IconSm)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.editing_json_path = None;
                             cx.notify();
@@ -2076,7 +2076,7 @@ impl CellInspector {
                         IconName::Plus,
                         if is_object { "Add field" } else { "Add item" },
                     )
-                    .xsmall()
+                    .size(ButtonSize::IconSm)
                     .flex_none()
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.start_json_add_child(add_path.clone(), is_object, window, cx);
@@ -2086,7 +2086,7 @@ impl CellInspector {
             .when(editable && !is_root, |d| {
                 d.child(
                     icon_button(("insp-json-del", idx), IconName::X, "Remove")
-                        .xsmall()
+                        .size(ButtonSize::IconSm)
                         .flex_none()
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.remove_json_node(&remove_path, cx);
@@ -2279,9 +2279,8 @@ impl CellInspector {
                                 })
                                 .when(editable, |row| {
                                     row.child(
-                                        Button::new(("insp-arr-null", idx))
+                                        MantaButton::new(("insp-arr-null", idx))
                                             .label("NULL")
-                                            .small()
                                             .ghost()
                                             .selected(is_null)
                                             .on_click(cx.listener(
@@ -2296,7 +2295,7 @@ impl CellInspector {
                                             IconName::X,
                                             "Remove item",
                                         )
-                                        .xsmall()
+                                        .size(ButtonSize::IconSm)
                                         .on_click(cx.listener(
                                             move |this, _: &ClickEvent, window, cx| {
                                                 this.remove_array_item(idx, window, cx);
@@ -2373,9 +2372,8 @@ impl CellInspector {
 
                 let mode_bar = image_eligible.then(|| {
                     let toggle = |id: &'static str, label: &'static str, mode: BinaryViewMode| {
-                        Button::new(id)
+                        MantaButton::new(id)
                             .label(label)
-                            .small()
                             .ghost()
                             .selected(self.binary_view_mode == mode)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2617,9 +2615,8 @@ impl CellInspector {
             let active = cur == Some(target);
             let c_info = col_info.clone();
             let c_val = current_val.clone();
-            let mut btn = Button::new(id)
+            let mut btn = MantaButton::new(id)
                 .label(label)
-                .small()
                 .outline()
                 .selected(active)
                 .disabled(!editable);
@@ -2912,7 +2909,7 @@ impl CellInspector {
                         .justify_between()
                         .child(
                             icon_button("insp-cal-prev", IconName::ChevronLeft, "Previous month")
-                                .xsmall()
+                                .size(ButtonSize::IconSm)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     let (y, m) =
                                         step_month(this.cal_view_year, this.cal_view_month, -1);
@@ -2930,7 +2927,7 @@ impl CellInspector {
                         )
                         .child(
                             icon_button("insp-cal-next", IconName::ChevronRight, "Next month")
-                                .xsmall()
+                                .size(ButtonSize::IconSm)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     let (y, m) =
                                         step_month(this.cal_view_year, this.cal_view_month, 1);
@@ -3417,7 +3414,7 @@ impl CellInspector {
                                             IconName::RotateCcw,
                                             "Revert cell",
                                         )
-                                        .xsmall()
+                                        .size(ButtonSize::IconSm)
                                         .on_click(cx.listener(
                                             move |_, _: &ClickEvent, _, cx| {
                                                 cx.emit(CellInspectorEvent::RevertCell {
@@ -3692,9 +3689,8 @@ impl CellInspector {
                 let btn = |id: (&'static str, usize), label: &'static str, target: bool| {
                     let info = c_info.clone();
                     let val = c_val.clone();
-                    Button::new(id)
+                    MantaButton::new(id)
                         .label(label)
-                        .small()
                         .outline()
                         .selected(cur == Some(target))
                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -3724,10 +3720,9 @@ impl CellInspector {
                 let col_name = col.name.clone();
                 let current_text = value_as_option_string(&current_val);
                 let weak = cx.entity().downgrade();
-                let trigger = Button::new(("insp-row-enum-btn", c))
+                let trigger = MantaButton::new(("insp-row-enum-btn", c))
                     .label(label)
                     .dropdown_caret(true)
-                    .small()
                     .outline()
                     .w_full();
                 Popover::new(("insp-row-enum-pop", c))
@@ -3808,10 +3803,9 @@ impl CellInspector {
                 let col_name = col.name.clone();
                 let current_set = parse_set_values(&current_val);
                 let weak = cx.entity().downgrade();
-                let trigger = Button::new(("insp-row-set-btn", c))
+                let trigger = MantaButton::new(("insp-row-set-btn", c))
                     .label(label)
                     .dropdown_caret(true)
-                    .small()
                     .outline()
                     .w_full();
                 Popover::new(("insp-row-set-pop", c))
@@ -3960,7 +3954,7 @@ impl CellInspector {
         let weak = cx.entity().downgrade();
         let copy_menu = DropdownButton::new("insp-row-copy-split")
             .button(
-                Button::new("insp-row-copy-btn")
+                LibraryButton::new("insp-row-copy-btn")
                     .label("Copy")
                     .icon(Icon::new(IconName::Copy))
                     .tooltip("Copy row as TSV")
@@ -4004,9 +3998,8 @@ impl CellInspector {
             .bg(rgb(p.tabbar))
             .when(!is_draft && can_duplicate, |d| {
                 d.child(
-                    Button::new("insp-row-duplicate")
+                    MantaButton::new("insp-row-duplicate")
                         .label("Duplicate")
-                        .small()
                         .outline()
                         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                             cx.emit(CellInspectorEvent::DuplicateRow);
@@ -4044,9 +4037,8 @@ impl CellInspector {
             .when(!is_draft && can_delete, |d| {
                 if snap.deleted {
                     d.child(
-                        Button::new("insp-row-restore")
+                        MantaButton::new("insp-row-restore")
                             .label("Restore")
-                            .small()
                             .outline()
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                                 cx.emit(CellInspectorEvent::ToggleDeleteRow);

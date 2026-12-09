@@ -5,7 +5,7 @@
 use manta_app::ui::chrome::CornerExt as _;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
@@ -766,7 +766,7 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
                                     "Add to Favorites"
                                 },
                             )
-                            .xsmall()
+                            .size(ButtonSize::IconSm)
                             .when(is_fav, |b| b.text_color(rgb(p.warning)))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 cx.stop_propagation();
@@ -786,7 +786,7 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
                                 IconName::Ellipsis,
                                 "Connection actions",
                             )
-                            .xsmall()
+                            .size(ButtonSize::IconSm)
                             .dropdown_menu(button_menu),
                         ),
                 ),
@@ -929,7 +929,7 @@ pub(super) fn connection_menu(
 pub(super) fn retry_button(
     id: String,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Button {
+) -> MantaButton {
     ghost_button(SharedString::from(id), "Retry", Some(IconName::RefreshCw)).on_click(on_click)
 }
 
@@ -990,16 +990,14 @@ pub(super) fn database_error(
                     .flex()
                     .gap_2()
                     .child(
-                        Button::new(SharedString::from(format!("{prefix}-trust-host-key-{id}")))
+                        MantaButton::new(SharedString::from(format!("{prefix}-trust-host-key-{id}")))
                             .label("Trust and connect")
-                            .small()
                             .primary()
                             .on_click(trust),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("{prefix}-cancel-host-key-{id}")))
+                        MantaButton::new(SharedString::from(format!("{prefix}-cancel-host-key-{id}")))
                             .label("Cancel")
-                            .small()
                             .ghost()
                             .on_click(cancel),
                     ),

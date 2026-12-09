@@ -2,7 +2,7 @@
 //! its object tree (Saved queries, linked SQL folder, table folders, Schemas -> Tables / Views,
 //! Routines) with an inline filter; or the connection-level state (connecting, error, empty).
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable as _};
@@ -161,7 +161,7 @@ fn active_database(
         .when(!tree_query.trim().is_empty(), |d| {
             d.child(
                 icon_button("clear-tree-filter", IconName::Close, "Clear object filter")
-                    .xsmall()
+                    .size(ButtonSize::IconSm)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.tree_filter
                             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -262,7 +262,7 @@ fn database_row(
                 IconName::Ellipsis,
                 "Database actions",
             )
-            .xsmall()
+            .size(ButtonSize::IconSm)
             .dropdown_menu(menu()),
         ),
     )
@@ -396,7 +396,7 @@ pub(super) fn section_count_heading(
     shown: usize,
     total: usize,
     query_active: bool,
-    action: Option<Button>,
+    action: Option<MantaButton>,
     cx: &Context<Shell>,
 ) -> Stateful<Div> {
     let p = palette(cx);
@@ -502,18 +502,16 @@ fn saved_queries(
                             .child("Delete?"),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("saved-delete-yes-{slug}")))
+                        MantaButton::new(SharedString::from(format!("saved-delete-yes-{slug}")))
                             .label("Yes")
-                            .small()
                             .danger()
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.delete_saved_query(&yes, &no, cx);
                             })),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("saved-delete-no-{slug}")))
+                        MantaButton::new(SharedString::from(format!("saved-delete-no-{slug}")))
                             .label("No")
-                            .small()
                             .ghost()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.ask_delete_saved(None, cx)
@@ -539,7 +537,7 @@ fn saved_queries(
                                 IconName::Trash,
                                 "Delete saved query",
                             )
-                            .xsmall()
+                            .size(ButtonSize::IconSm)
                             .on_click(cx.listener(
                                 move |this, _: &ClickEvent, _, cx| {
                                     cx.stop_propagation();
@@ -646,7 +644,7 @@ fn object_tree(
                         IconName::Plus,
                         "New table",
                     )
-                    .xsmall()
+                    .size(ButtonSize::IconSm)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.focus.focus(window, cx);
                         this.open_new_table(target.clone(), None, window, cx);
@@ -890,7 +888,7 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
                         IconName::Plus,
                         "New table",
                     )
-                    .xsmall()
+                    .size(ButtonSize::IconSm)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         cx.stop_propagation();
                         this.focus.focus(window, cx);
@@ -1472,7 +1470,7 @@ fn linked_sql_folder_section(
         )
         .child(
             icon_button("linked-sql-new", IconName::Plus, "New .sql file")
-                .xsmall()
+                .size(ButtonSize::IconSm)
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     cx.stop_propagation();
                     this.start_new_linked_sql_file(new_key.clone(), window, cx);
@@ -1484,7 +1482,7 @@ fn linked_sql_folder_section(
                 IconName::RefreshCw,
                 "Refresh linked SQL folder",
             )
-            .xsmall()
+            .size(ButtonSize::IconSm)
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 this.refresh_linked_sql_folder(&refresh_key, cx);
@@ -1492,7 +1490,7 @@ fn linked_sql_folder_section(
         )
         .child(
             icon_button("linked-sql-unlink", IconName::Close, "Unlink SQL folder")
-                .xsmall()
+                .size(ButtonSize::IconSm)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     this.unlink_sql_folder(&unlink_key, cx);
@@ -1519,14 +1517,14 @@ fn linked_sql_folder_section(
                 .child(div().flex_1().min_w_0().child(Input::new(input).small()))
                 .child(
                     icon_button("linked-sql-new-ok", IconName::Check, "Create")
-                        .xsmall()
+                        .size(ButtonSize::IconSm)
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.confirm_new_linked_sql_file(window, cx);
                         })),
                 )
                 .child(
                     icon_button("linked-sql-new-cancel", IconName::Close, "Cancel")
-                        .xsmall()
+                        .size(ButtonSize::IconSm)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.cancel_new_linked_sql_file(cx);
                         })),
@@ -1630,14 +1628,14 @@ fn table_folders_section(
                         .child(div().flex_1().min_w_0().child(Input::new(input).small()))
                         .child(
                             icon_button("new-folder-ok", IconName::Check, "Create")
-                                .xsmall()
+                                .size(ButtonSize::IconSm)
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.confirm_new_table_folder(window, cx);
                                 })),
                         )
                         .child(
                             icon_button("new-folder-cancel", IconName::Close, "Cancel")
-                                .xsmall()
+                                .size(ButtonSize::IconSm)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.cancel_new_table_folder(cx);
                                 })),
@@ -1732,7 +1730,7 @@ fn table_folders_section(
                         IconName::Close,
                         "Delete virtual folder",
                     )
-                    .xsmall()
+                    .size(ButtonSize::IconSm)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         if non_empty {
@@ -1800,7 +1798,7 @@ fn table_folders_section(
                                     IconName::Close,
                                     "Remove from folder",
                                 )
-                                .xsmall()
+                                .size(ButtonSize::IconSm)
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     cx.stop_propagation();
                                     this.remove_table_folder_object(&rm_key, rm_obj.clone(), cx);

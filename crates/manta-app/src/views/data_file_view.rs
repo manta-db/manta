@@ -9,7 +9,7 @@ use std::rc::Rc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::chart::format_compact_num;
@@ -21,6 +21,7 @@ use manta_app::ui::chrome::{
     TypeStyleExt, card_frame, empty_state, pane_footer_frame, pane_header_frame, sub_strip_frame,
     ui_rem,
 };
+use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{danger_button, ghost_button, icon_button, pill, primary_button};
 use manta_app::ui::theme_runtime::{
     current_ui_prefs, mono_font, mono_font_size, palette, save_ui_prefs, ui_scale_factor,
@@ -435,7 +436,7 @@ impl Render for DataFileView {
         let save_filtered = filter_active || self.sql_active;
         // Save stays in the header; every other control of the old toolbar lives in `⋯`.
         let more_menu = icon_button("df-more-actions", IconName::Ellipsis, "More actions")
-            .xsmall()
+            .size(ButtonSize::IconSm)
             .flex_none()
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, window, cx| {
                 if save_in_menu {
@@ -595,7 +596,7 @@ impl Render for DataFileView {
             .child(more_menu)
             .child(
                 icon_button("df-close", IconName::Close, "Close data file")
-                    .xsmall()
+                    .size(ButtonSize::IconSm)
                     .flex_none()
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.request_close(cx);

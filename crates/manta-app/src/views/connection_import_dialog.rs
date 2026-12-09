@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_import::{
@@ -626,9 +626,8 @@ impl Render for ImportConnectionsDialog {
                                 } else {
                                     kind.label().to_string()
                                 };
-                                Button::new(SharedString::from(format!("client-{kind:?}")))
+                                MantaButton::new(SharedString::from(format!("client-{kind:?}")))
                                     .label(label)
-                                    .small()
                                     .ghost()
                                     .selected(active)
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1001,11 +1000,13 @@ impl Render for ImportConnectionsDialog {
             .gap_2()
             .child(
                 ghost_button("cancel-import-connections", "Cancel", None)
+                    .size(ButtonSize::Dialog)
                     .disabled(self.saving)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
             )
             .child(
                 primary_button("confirm-import-connections", import_label, None)
+                    .size(ButtonSize::Dialog)
                     .loading(self.saving)
                     .disabled(selected == 0 || self.scanning || self.saving)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.import_selected(cx))),

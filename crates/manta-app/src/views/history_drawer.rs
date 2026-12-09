@@ -5,10 +5,10 @@
 use manta_app::ui::chrome::CornerExt as _;
 use chrono::Local;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::{Editor, EditorState, Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
+use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::history::format::{
@@ -944,7 +944,7 @@ impl HistoryDrawer {
                                         IconName::Copy,
                                         "Copy latest SQL",
                                     )
-                                    .xsmall()
+                                    .size(ButtonSize::IconSm)
                                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                                         cx.stop_propagation();
                                         cx.write_to_clipboard(ClipboardItem::new_string(
@@ -1195,17 +1195,15 @@ impl Render for HistoryDrawer {
         let mode_switch = segmented_switch(
             &p,
             [
-                Button::new("history-mode-runs")
+                MantaButton::new("history-mode-runs")
                     .label("Runs")
-                    .small()
                     .ghost()
                     .selected(self.tab == HistoryTab::Runs)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.set_tab(HistoryTab::Runs, cx)
                     })),
-                Button::new("history-mode-insights")
+                MantaButton::new("history-mode-insights")
                     .label("Insights")
-                    .small()
                     .ghost()
                     .selected(self.tab == HistoryTab::Insights)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {

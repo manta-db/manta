@@ -342,7 +342,7 @@ fn no_sub_11px_hardcoded_text_outside_zoomed_canvases() {
 
 /// gpui-component's XSmall renders text at 0.75rem (9.75px at the 13px base),
 /// under the 11px floor. `.xsmall()` stays legal only on chains that carry no
-/// text: `icon_button(..)` and bare `Icon::new(..)`.
+/// text: bare `Icon::new(..)`. Buttons take a `ButtonSize` instead.
 #[test]
 fn no_xsmall_on_text_bearing_widgets() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -357,7 +357,7 @@ fn no_xsmall_on_text_bearing_widgets() {
         let masked = mask_strings_and_comments(&text);
         for (at, _) in masked.match_indices(".xsmall()") {
             let head = chain_head(&masked, at);
-            if head.starts_with("icon_button(") || head.starts_with("Icon::new(") {
+            if head.starts_with("Icon::new(") {
                 allowed += 1;
             } else {
                 let line = text[..at].matches('\n').count() + 1;
@@ -365,10 +365,50 @@ fn no_xsmall_on_text_bearing_widgets() {
             }
         }
     }
-    assert!(allowed > 0, "chain_head no longer finds icon_button chains");
+    assert!(allowed > 0, "chain_head no longer finds Icon::new chains");
     assert!(
         offenders.is_empty(),
         ".xsmall() renders text under 11px; use .small():\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// Every button is a `MantaButton`. The library's buttons stay inside
+/// `ui/button.rs` and `ui/menu/`; the two split buttons keep the library's
+/// `DropdownButton` until Manta has its own.
+#[test]
+fn no_library_button_outside_ui() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let button_rs = src.join("ui/button.rs");
+    let menu_dir = src.join("ui/menu");
+    let dropdown_hosts = [
+        src.join("views/query_editor.rs"),
+        src.join("views/cell_inspector.rs"),
+    ];
+    let mut files = Vec::new();
+    collect_rs(&src, &mut files);
+    files.sort();
+
+    let mut offenders = Vec::new();
+    for file in files {
+        if file == button_rs || file.starts_with(&menu_dir) {
+            continue;
+        }
+        let dropdown_host = dropdown_hosts.iter().any(|p| p == &file);
+        let text = std::fs::read_to_string(&file).unwrap();
+        for (i, line) in text.lines().enumerate() {
+            if !line.contains("component::button::") {
+                continue;
+            }
+            if dropdown_host && line.contains("DropdownButton") {
+                continue;
+            }
+            offenders.push(format!("{}:{}: {}", file.display(), i + 1, line.trim()));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "use ui::button::MantaButton, not the library button:\n{}",
         offenders.join("\n")
     );
 }

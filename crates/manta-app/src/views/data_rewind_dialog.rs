@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
-use gpui_kit::component::{Disableable as _, Icon};
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
@@ -21,6 +21,7 @@ use manta_app::rewind::{
 };
 use manta_app::state::now_ms;
 use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, empty_state, modal_shell, modal_spec, ui_rem};
+use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{
     COUNT_CHIP_ALPHA, composite, error_state, ghost_button, pill, primary_button,
 };
@@ -729,11 +730,13 @@ impl Render for DataRewindDialog {
             .gap_2()
             .child(
                 ghost_button("rewind-cancel", "Cancel", None)
+                    .size(ButtonSize::Dialog)
                     .disabled(self.restoring)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx))),
             )
             .child(
                 primary_button("rewind-restore", restore_label, Some(IconName::Clock))
+                    .size(ButtonSize::Dialog)
                     .disabled(read_only || selected_count == 0 || self.restoring)
                     .loading(self.restoring)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {

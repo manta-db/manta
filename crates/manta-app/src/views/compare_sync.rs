@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -28,7 +28,7 @@ use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    Disableable as _, Icon, Selectable as _, Sizable as _,
+    Disableable as _, Icon, Sizable as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -1338,10 +1338,10 @@ impl CompareSyncView {
 
         let mode_seg = {
             let seg = |id: &'static str, label: &'static str, mode: CompareMode| {
-                Button::new(id)
+                MantaButton::new(id)
                     .label(label)
-                    .small()
                     .ghost()
+                    .size(ButtonSize::Compact)
                     .selected(self.session.mode == mode)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.switch_mode(mode, window, cx);
@@ -1398,7 +1398,7 @@ impl CompareSyncView {
             self.session.source.spec.is_some() && self.session.target.spec.is_some();
         let weak_more = cx.entity().downgrade();
         let more_menu = icon_button("compare-more-actions", IconName::Ellipsis, "More actions")
-            .xsmall()
+            .size(ButtonSize::IconSm)
             .flex_none()
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, window, cx| {
                 if fold_compare {
@@ -1528,7 +1528,7 @@ impl CompareSyncView {
                     IconName::ArrowLeftRight,
                     "Swap Source and Target endpoints",
                 )
-                .xsmall()
+                .size(ButtonSize::IconSm)
                 .flex_none()
                 .disabled(swap_disabled)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -2003,7 +2003,7 @@ impl CompareSyncView {
                 )
                 .child(
                     icon_button("compare-err-dismiss", IconName::Close, "Dismiss error")
-                        .xsmall()
+                        .size(ButtonSize::IconSm)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.session.compare_error = None;
                             cx.notify();
@@ -2057,7 +2057,6 @@ impl CompareSyncView {
                 .when(can_compare && !self.session.applying, |d| {
                     d.child(
                         primary_button("compare-empty-run", "Compare Schemas", Some(IconName::Play))
-                            .small()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.start_compare(cx);
                             })),
@@ -3320,7 +3319,6 @@ impl CompareSyncView {
                                     "Compare Rows",
                                     Some(IconName::Play),
                                 )
-                                .small()
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.start_compare(cx);
                                 })),
@@ -4024,7 +4022,6 @@ impl CompareSyncView {
             )
             .child(
                 danger_button("compare-loading-cancel", "Cancel", Some(IconName::Square))
-                    .small()
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.cancel_compare(cx);
                     })),
@@ -4100,7 +4097,7 @@ impl CompareSyncView {
                                 "Collapse Live SQL pane"
                             },
                         )
-                        .xsmall()
+                        .size(ButtonSize::IconSm)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.sql_pane_collapsed = !this.sql_pane_collapsed;
                             cx.notify();
@@ -4297,7 +4294,7 @@ impl CompareSyncView {
         let apply_blocked = block_reason.is_some();
         let weak_more = cx.entity().downgrade();
         let more_menu = icon_button("compare-footer-more", IconName::Ellipsis, "More actions")
-            .xsmall()
+            .size(ButtonSize::IconSm)
             .flex_none()
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 if apply_in_menu {
@@ -4326,7 +4323,7 @@ impl CompareSyncView {
         } else {
             primary_button("compare-apply-sync", apply_label, Some(IconName::Play))
         }
-        .small()
+        .size(ButtonSize::Compact)
         .disabled(block_reason.is_some())
         .when_some(block_reason, |b, reason| {
             b.tooltip(apply_block_message(reason))
@@ -4378,6 +4375,7 @@ impl CompareSyncView {
                     .when(!open_in_menu, |d| {
                         d.child(
                             ghost_button("compare-open-query", "Open in Query", Some(IconName::Code))
+                                .size(ButtonSize::Compact)
                                 .disabled(!open_enabled)
                                 .tooltip("Open generated SQL in a Query tab on Target")
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -4442,9 +4440,9 @@ impl CompareSyncView {
         let weak_apply = entity.downgrade();
 
         let confirm_btn = if is_prod || script.destructive_count > 0 {
-            danger_button("compare-confirm-apply", "Apply Sync", Some(IconName::Play))
+            danger_button("compare-confirm-apply", "Apply Sync", Some(IconName::Play)).size(ButtonSize::Dialog)
         } else {
-            primary_button("compare-confirm-apply", "Apply Sync", Some(IconName::Play))
+            primary_button("compare-confirm-apply", "Apply Sync", Some(IconName::Play)).size(ButtonSize::Dialog)
         }
         .disabled(!can_confirm)
         .on_click(move |_, window, cx| {
@@ -4610,6 +4608,7 @@ impl CompareSyncView {
             .gap_2()
             .child(
                 ghost_button("compare-confirm-cancel", "Cancel", None)
+                    .size(ButtonSize::Dialog)
                     .disabled(self.session.applying)
                     .track_focus(&self.confirm_cancel_focus)
                     .on_click(move |_, window, cx| {
@@ -4749,7 +4748,7 @@ impl CompareSyncView {
                 })
                 .child(
                     icon_button("compare-toast-close", IconName::Close, "Dismiss")
-                        .xsmall()
+                        .size(ButtonSize::IconSm)
                         .flex_none()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.dismiss_toast(cx);

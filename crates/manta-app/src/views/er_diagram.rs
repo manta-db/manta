@@ -12,11 +12,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _, Theme};
+use gpui_kit::component::{Icon, Sizable as _, Theme};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::er::export::{ErExportOptions, render_mermaid, render_png, render_svg};
@@ -1117,10 +1117,10 @@ impl ErDiagramView {
 
         let detail_seg = {
             let seg = |id: &'static str, label: &'static str, level: DetailLevel| {
-                Button::new(id)
+                MantaButton::new(id)
                     .label(label)
-                    .small()
                     .ghost()
+                    .size(ButtonSize::Compact)
                     .selected(self.detail_level == level)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.set_detail_level(level, cx);
@@ -1150,7 +1150,7 @@ impl ErDiagramView {
 
         let weak_more = cx.entity().downgrade();
         let more_menu = icon_button("er-more-actions", IconName::Ellipsis, "More actions")
-            .xsmall()
+            .size(ButtonSize::IconSm)
             .flex_none()
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, window, cx| {
                 let w_find = weak_more.clone();
@@ -1446,7 +1446,7 @@ impl ErDiagramView {
                             "Cluster tinting: Off"
                         },
                     )
-                    .xsmall()
+                    .size(ButtonSize::IconSm)
                     .flex_none()
                     .selected(self.cluster_colors)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1468,7 +1468,7 @@ impl ErDiagramView {
             .when(is_inline(ErHeaderControl::Refresh), |d| {
                 d.child(
                     icon_button("er-refresh", IconName::RefreshCw, REFRESH_TOOLTIP)
-                        .xsmall()
+                        .size(ButtonSize::IconSm)
                         .flex_none()
                         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                             cx.emit(ErDiagramEvent::RefreshRequested);
@@ -1478,7 +1478,7 @@ impl ErDiagramView {
             .when(is_inline(ErHeaderControl::Inspector), |d| {
                 d.child(
                     icon_button("er-toggle-inspector", IconName::PanelRight, "Toggle Inspector")
-                        .xsmall()
+                        .size(ButtonSize::IconSm)
                         .flex_none()
                         .selected(self.inspector_open)
                         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
@@ -1744,7 +1744,7 @@ impl ErDiagramView {
         &self,
         p: &Palette,
         message: &'static str,
-        action: Button,
+        action: MantaButton,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         div()
@@ -2242,16 +2242,16 @@ impl ErDiagramView {
             .type_role(TypeRole::Secondary)
             .child(
                 icon_button("er-zoom-out", IconName::ZoomOut, "Zoom out")
-                    .xsmall()
+                    .size(ButtonSize::IconSm)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.zoom_by(-ZOOM_STEP, None, cx);
                     })),
             )
             .child(
-                Button::new("er-zoom-reset")
+                MantaButton::new("er-zoom-reset")
                     .label(format!("{:.0}%", self.zoom * 100.0))
-                    .small()
                     .ghost()
+                    .size(ButtonSize::Compact)
                     .tooltip("Reset to 100%")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.zoom_by(0.0, None, cx);
@@ -2259,18 +2259,18 @@ impl ErDiagramView {
             )
             .child(
                 icon_button("er-zoom-in", IconName::ZoomIn, "Zoom in")
-                    .xsmall()
+                    .size(ButtonSize::IconSm)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.zoom_by(ZOOM_STEP, None, cx);
                     })),
             )
             .child(div().w(px(1.)).h(px(14.)).mx_0p5().bg(rgb(p.border)))
             .child(
-                Button::new("er-zoom-fit")
+                MantaButton::new("er-zoom-fit")
                     .icon(Icon::new(IconName::Maximize2))
                     .label("Fit")
-                    .small()
                     .ghost()
+                    .size(ButtonSize::Compact)
                     .tooltip("Fit diagram to view")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.fit(cx))),
             )
@@ -2377,7 +2377,7 @@ impl ErDiagramView {
                 .when(sticky, |d| {
                     d.child(
                         icon_button("er-toast-close", IconName::Close, "Dismiss")
-                            .xsmall()
+                            .size(ButtonSize::IconSm)
                             .flex_none()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.dismiss_toast(cx);
@@ -2446,7 +2446,7 @@ impl ErDiagramView {
             )
             .child(
                 icon_button("er-inspector-close", IconName::Close, "Clear selection (Esc)")
-                    .xsmall()
+                    .size(ButtonSize::IconSm)
                     .flex_none()
                     .on_click(move |_, window, cx| {
                         w_close
@@ -3052,7 +3052,7 @@ fn er_header_partition(
 ) -> (Vec<ErHeaderControl>, Vec<ErHeaderControl>) {
     use ErHeaderControl::*;
     let mut controls = vec![
-        (DetailLevel, (112.0, false)),
+        (DetailLevel, (120.0, false)),
         (Inspector, (28.0, false)),
         (Refresh, (28.0, false)),
         (Focus, (66.0, false)),
@@ -3062,8 +3062,8 @@ fn er_header_partition(
     }
     controls.extend([
         (ClusterColors, (28.0, false)),
-        (AutoLayout, (100.0, false)),
-        (Export, (86.0, false)),
+        (AutoLayout, (116.0, false)),
+        (Export, (96.0, false)),
         (Schema, (110.0, false)),
         (More, (28.0, true)),
     ]);
@@ -3655,10 +3655,10 @@ mod tests {
     #[test]
     fn er_header_folds_at_boundaries_and_keeps_more() {
         use super::ErHeaderControl::*;
-        // All controls: 586 wide + 8 gaps of 4 = 618, plus 220 reserved.
-        let (inline, overflow) = super::er_header_partition(838.0, false);
+        // All controls: 620 wide + 8 gaps of 4 = 652, plus 220 reserved.
+        let (inline, overflow) = super::er_header_partition(872.0, false);
         assert!(overflow.is_empty() && inline.contains(&Schema));
-        let (_, overflow) = super::er_header_partition(837.0, false);
+        let (_, overflow) = super::er_header_partition(871.0, false);
         assert_eq!(overflow, vec![Schema]);
         for w in [0.0, 140.0, 300.0, 600.0] {
             let (inline, overflow) = super::er_header_partition(w, true);

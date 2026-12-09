@@ -2,11 +2,11 @@
 //! `History`, `Usage`), switched by the toggles at the right of the workspace tab row.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::state::{APPROVALS_EMPTY_TEXT, HistoryEntry, RightDockTab, waiting_count};
 use manta_app::ui::chrome::{CornerExt as _, TypeStyleExt as _, pane_header_frame};
+use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{empty_view, icon_button};
 use manta_app::ui::shortcuts::CloseOverlay;
 use manta_app::ui::theme_runtime::palette;
@@ -127,7 +127,7 @@ pub fn render(
         .child(div().flex_1().min_w_0())
         .children(db_header.and_then(|(_, key)| key).map(|key| {
             icon_button("database-refresh", IconName::RefreshCw, "Refresh objects")
-                .xsmall()
+                .size(ButtonSize::IconSm)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.load_objects(key.clone(), cx);
                 }))
@@ -138,7 +138,7 @@ pub fn render(
                 IconName::Close,
                 "Close Right Panel (Ctrl+Shift+B)",
             )
-            .xsmall()
+            .size(ButtonSize::IconSm)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.close_right_dock(cx);
             })),

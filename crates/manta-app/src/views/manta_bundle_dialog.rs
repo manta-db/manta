@@ -10,7 +10,7 @@ use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::manta_bundle::{
@@ -18,6 +18,7 @@ use manta_app::manta_bundle::{
     import_manta_str, is_encrypted_manta, strip_secret_refs, sync_linked_connection_folder,
 };
 use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec, ui_rem};
+use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{
     danger_button, engine_badge, ghost_button, icon_button, pill, primary_button, section_label,
 };
@@ -737,7 +738,6 @@ impl Render for MantaBundleDialog {
                                     "Choose .manta File…",
                                     Some(IconName::Folder),
                                 )
-                                .small()
                                 .disabled(busy)
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.pick_import_file(window, cx);
@@ -775,7 +775,6 @@ impl Render for MantaBundleDialog {
                                             "Unlock & Preview",
                                             Some(IconName::Check),
                                         )
-                                        .small()
                                         .loading(self.busy_action == Some(BusyAction::Unlock))
                                         .disabled(busy)
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -878,7 +877,6 @@ impl Render for MantaBundleDialog {
                             "Add Linked Folder…",
                             Some(IconName::Folder),
                         )
-                        .small()
                         .loading(self.busy_action == Some(BusyAction::Sync))
                         .disabled(busy)
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -941,7 +939,7 @@ impl Render for MantaBundleDialog {
                                         IconName::RefreshCw,
                                         "Sync now",
                                     )
-                                    .xsmall()
+                                    .size(ButtonSize::IconSm)
                                     .disabled(busy)
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         this.sync_folder(sync_path.clone(), cx);
@@ -953,7 +951,7 @@ impl Render for MantaBundleDialog {
                                         IconName::Trash,
                                         "Unlink folder",
                                     )
-                                    .xsmall()
+                                    .size(ButtonSize::IconSm)
                                     .disabled(busy)
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         this.confirm_unlink = Some(rm_path.clone());
@@ -1051,6 +1049,7 @@ impl Render for MantaBundleDialog {
             });
 
         let footer_right = ghost_button("manta-bundle-close", "Close", None)
+            .size(ButtonSize::Dialog)
             .disabled(busy)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 if !this.is_busy() {

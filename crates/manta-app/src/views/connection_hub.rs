@@ -5,13 +5,14 @@
 use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::Loadable;
 use manta_app::form::{engine_label, is_file_engine};
 use manta_app::ui::assets::APP_LOGO_ASSET;
 use manta_app::ui::chrome::{TypeStyleExt, empty_state, ui_rem};
+use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, COUNT_CHIP_ALPHA, access_pill, card, composite, empty_view, engine_badge,
     env_dot, error_state, ghost_button, icon_button, outline_button, primary_button,
@@ -412,7 +413,7 @@ fn connection_card(
                                             "Add to Favorites"
                                         },
                                     )
-                                    .xsmall()
+                                    .size(ButtonSize::IconSm)
                                     .when(is_fav, |b| b.text_color(rgb(p.warning)))
                                     .on_click(cx.listener(
                                         move |this, _: &ClickEvent, _, cx| {
@@ -432,7 +433,7 @@ fn connection_card(
                                         IconName::Pencil,
                                         "Edit connection…",
                                     )
-                                    .xsmall()
+                                    .size(ButtonSize::IconSm)
                                     .on_click(cx.listener(
                                         move |this, _: &ClickEvent, window, cx| {
                                             cx.stop_propagation();

@@ -9,7 +9,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
-use gpui_kit::component::{Icon, Selectable as _, Sizable as _};
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_org::{GroupBy, SectionKind, build_sections};
@@ -21,6 +21,7 @@ use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::{
     CornerExt as _, TypeStyleExt, empty_state, pane_footer_frame, ui_rem,
 };
+use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{
     empty_view, error_state, ghost_button, icon_button, kbd,
     primary_button,
@@ -140,7 +141,7 @@ fn header(
                 IconName::PanelLeftClose,
                 "Hide Sidebar (Ctrl+B)",
             )
-            .xsmall()
+            .size(ButtonSize::IconSm)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_explorer(cx))),
         )
 }
@@ -326,7 +327,7 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                         IconName::Ellipsis,
                         "Connection options",
                     )
-                    .xsmall()
+                    .size(ButtonSize::IconSm)
                     .selected(view_prefs.favorites_only)
                     .dropdown_menu(move |menu, window, cx| {
                         let (group_this, import_this) = (view_this.clone(), view_this.clone());
@@ -363,7 +364,7 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                 )
                 .child(
                     icon_button("new-connection", IconName::Plus, "New connection")
-                        .xsmall()
+                        .size(ButtonSize::IconSm)
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.open_form(window, cx)
                         })),
@@ -403,7 +404,7 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                                         IconName::Close,
                                         "Clear search",
                                     )
-                                    .xsmall()
+                                    .size(ButtonSize::IconSm)
                                     .on_click(cx.listener(
                                         |this, _: &ClickEvent, window, cx| {
                                             this.conn_filter
@@ -577,7 +578,7 @@ fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                 IconName::CircleQuestionMark,
                 "Help & Shortcuts",
             )
-            .xsmall()
+            .size(ButtonSize::IconSm)
             .selected(shell.help_menu_open),
         )
         .p_1p5()
@@ -590,6 +591,7 @@ fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
             .flex_none()
             .child(
                 ghost_button("sidebar-mcp", "MCP", Some(IconName::Plug))
+                    .size(ButtonSize::Compact)
                     .tooltip(if mcp_active {
                         "MCP Server (Active)"
                     } else {
@@ -632,6 +634,7 @@ fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                                 "Settings",
                                 Some(IconName::Settings),
                             )
+                            .size(ButtonSize::Compact)
                             .tooltip(SETTINGS_TOOLTIP)
                             .on_click(cx.listener(
                                 |this, _: &ClickEvent, window, cx| {

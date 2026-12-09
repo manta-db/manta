@@ -9,9 +9,9 @@
 
 use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::Button;
+use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, Theme};
+use gpui_kit::component::{Icon, Sizable as _, Theme};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::state::{
@@ -248,7 +248,7 @@ impl ApprovalCard {
                 .child(expiry_text(r, now_ms()))
                 .into_any_element(),
             state if state.is_terminal() => icon_button("dismiss-card", IconName::Close, "Dismiss")
-                .xsmall()
+                .size(ButtonSize::IconSm)
                 .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(DismissCard)))
                 .into_any_element(),
             _ => div().into_any_element(),
@@ -382,7 +382,7 @@ impl ApprovalCard {
     }
 }
 
-fn cancel_button(disabled: bool, cx: &mut Context<ApprovalCard>) -> Button {
+fn cancel_button(disabled: bool, cx: &mut Context<ApprovalCard>) -> MantaButton {
     ghost_button("cancel-mode", "Cancel", None)
         .disabled(disabled)
         .on_click(

@@ -12,11 +12,11 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Checkbox, CheckboxState, FocusTrapElement as _, Radio};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    Disableable as _, Icon, Selectable as _, Sizable as _, ThemeStyled as _,
+    Icon, Sizable as _, ThemeStyled as _,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -166,9 +166,8 @@ impl ExportDialog {
             .children(FORMATS.iter().enumerate().map(|(i, &(value, label))| {
                 let handle = self.format_focus[i].clone();
                 let selected = value == current;
-                Button::new(("export-format", i))
+                MantaButton::new(("export-format", i))
                     .label(label)
-                    .small()
                     .outline()
                     .selected(selected)
                     .border_color(rgb(if selected { p.accent } else { p.border }))
@@ -201,9 +200,8 @@ impl ExportDialog {
             .overflow_hidden()
             .children(choices.iter().enumerate().map(|(i, &(value, label))| {
                 let handle = focus.and_then(|f| f.get(i)).cloned();
-                Button::new((id, i))
+                MantaButton::new((id, i))
                     .label(label)
-                    .small()
                     .ghost()
                     .selected(value == current)
                     .when_some(handle.clone(), |b, handle| b.track_focus(&handle))
@@ -611,11 +609,13 @@ impl Render for ExportDialog {
             .gap_2()
             .child(
                 ghost_button("export-dialog-cancel", "Cancel", None)
+                    .size(ButtonSize::Dialog)
                     .track_focus(&self.cancel_focus)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
             )
             .child(
                 primary_button("export-dialog-confirm", "Export…", None)
+                    .size(ButtonSize::Dialog)
                     .disabled(can_export.is_err())
                     .when_some(can_export.err(), |b, reason| b.tooltip(reason))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.confirm(cx))),

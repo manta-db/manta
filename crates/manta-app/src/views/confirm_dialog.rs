@@ -6,13 +6,14 @@
 use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_edit::{DeleteImpact, delete_message};
 use manta_app::state::TabId;
 use manta_app::table_ops::{TableOpKind, TableOpState};
 use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec};
+use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{composite, danger_button, env_dot, ghost_button, primary_button};
 use manta_app::ui::theme_runtime::{mono_font, mono_font_size, palette};
 use manta_app::ui::tokens::TypeRole;
@@ -55,13 +56,14 @@ pub fn render(
         .gap_2()
         .child(
             ghost_button("delete-connection-cancel", "Cancel", None)
+                .size(ButtonSize::Dialog)
                 .track_focus(&state.cancel_focus)
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.cancel_delete(window, cx)
                 })),
         )
         .child(
-            danger_button("delete-connection-confirm", "Delete", None).on_click(cx.listener(
+            danger_button("delete-connection-confirm", "Delete", None).size(ButtonSize::Dialog).on_click(cx.listener(
                 |this, _: &ClickEvent, window, cx| this.confirm_delete(window, cx),
             )),
         );
@@ -126,13 +128,14 @@ pub fn render_group_delete(
         .gap_2()
         .child(
             ghost_button("delete-group-cancel", "Cancel", None)
+                .size(ButtonSize::Dialog)
                 .track_focus(&state.cancel_focus)
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.cancel_group_delete(window, cx)
                 })),
         )
         .child(
-            danger_button("delete-group-confirm", "Delete group", None).on_click(cx.listener(
+            danger_button("delete-group-confirm", "Delete group", None).size(ButtonSize::Dialog).on_click(cx.listener(
                 |this, _: &ClickEvent, window, cx| this.confirm_group_delete(window, cx),
             )),
         );
@@ -255,13 +258,14 @@ pub fn render_close_export(
         .gap_2()
         .child(
             ghost_button("close-export-keep", keep, None)
+                .size(ButtonSize::Dialog)
                 .track_focus(&state.keep_focus)
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.keep_exporting(window, cx)
                 })),
         )
         .child(
-            danger_button("close-export-confirm", close, None).on_click(
+            danger_button("close-export-confirm", close, None).size(ButtonSize::Dialog).on_click(
                 cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.confirm_close_export(window, cx)
                 }),
@@ -354,9 +358,9 @@ pub fn render_table_op(
     };
 
     let confirm_btn = if is_danger {
-        danger_button("table-op-confirm", confirm_label, None)
+        danger_button("table-op-confirm", confirm_label, None).size(ButtonSize::Dialog)
     } else {
-        primary_button("table-op-confirm", confirm_label, None)
+        primary_button("table-op-confirm", confirm_label, None).size(ButtonSize::Dialog)
     }
     .disabled(!can_confirm || state.running)
     .when_some(validation.filter(|_| !state.running), |b, reason| {
@@ -470,6 +474,7 @@ pub fn render_table_op(
         .gap_2()
         .child(
             ghost_button("table-op-cancel", "Cancel", None)
+                .size(ButtonSize::Dialog)
                 .disabled(state.running)
                 .track_focus(&state.cancel_focus)
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {

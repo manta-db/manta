@@ -14,7 +14,7 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
+use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_dialog::{
@@ -27,6 +27,7 @@ use manta_app::form::{
     engine_label, form_kind,
 };
 use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec, ui_rem};
+use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, composite, danger_button, engine_badge, env_dot, ghost_button, icon_button,
     primary_button,
@@ -2124,6 +2125,7 @@ impl ConnectionFormView {
             .when_some(delete_id, |d, id| {
                 d.child(
                     danger_button("delete-connection", "Delete", None)
+                        .size(ButtonSize::Dialog)
                         .disabled(edit_saving)
                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                             cx.emit(FormEvent::DeleteRequested(id.clone()))
@@ -2132,6 +2134,7 @@ impl ConnectionFormView {
             })
             .child(
                 ghost_button("test-connection", "Test connection", None)
+                    .size(ButtonSize::Dialog)
                     .loading(self.test.running())
                     .disabled(self.saving || self.url_blocks())
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.test_connection(cx))),
@@ -2144,11 +2147,13 @@ impl ConnectionFormView {
             .gap_2()
             .child(
                 ghost_button("cancel-connection", "Cancel", None)
+                    .size(ButtonSize::Dialog)
                     .disabled(edit_saving)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
             )
             .child(
                 primary_button("save-connection", save_label, None)
+                    .size(ButtonSize::Dialog)
                     .loading(self.saving)
                     .disabled(self.url_blocks())
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx))),

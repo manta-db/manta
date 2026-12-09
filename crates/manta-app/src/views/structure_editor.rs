@@ -15,14 +15,14 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Popup;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::input::{
     Escape, IndentInline, Input, InputEvent, InputState, OutdentInline,
 };
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::form::engine_label;
@@ -1028,10 +1028,9 @@ impl StructureEditor {
             })
             .when(engine == EngineKind::Postgres, |d| {
                 let schemas = self.available_schemas.clone();
-                let trigger = Button::new("new-table-schema-btn")
+                let trigger = MantaButton::new("new-table-schema-btn")
                     .label(current_schema.clone())
                     .dropdown_caret(true)
-                    .small()
                     .outline()
                     .disabled(read_only);
                 let picker: AnyElement = if read_only {
@@ -1184,10 +1183,9 @@ impl StructureEditor {
                         _ => None,
                     }
                 };
-                let btn = Button::new(("structure-add-btn", active as usize))
+                let btn = MantaButton::new(("structure-add-btn", active as usize))
                     .label(label)
                     .icon(Icon::new(IconName::Plus).size_3())
-                    .small()
                     .outline()
                     .disabled(disabled_reason.is_some())
                     .when_some(disabled_reason, |b, reason| b.tooltip(reason))
@@ -1563,7 +1561,7 @@ impl StructureEditor {
                         };
                         d.child(
                             icon_button(("col-revert", id), IconName::RotateCcw, tip)
-                                .xsmall()
+                                .size(ButtonSize::IconSm)
                                 .disabled(self.committing)
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.commit_active_edit(cx);
@@ -1582,7 +1580,7 @@ impl StructureEditor {
                         };
                         d.child(
                             icon_button(("col-drop", id), icon, tip)
-                                .xsmall()
+                                .size(ButtonSize::IconSm)
                                 .disabled(self.committing)
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     if matches!(
@@ -2289,10 +2287,9 @@ impl StructureEditor {
                     .ok();
             })
             .trigger(
-                Button::new(("fk-ref-table-btn", fk_id))
+                MantaButton::new(("fk-ref-table-btn", fk_id))
                     .label(tbl_label)
                     .dropdown_caret(true)
-                    .small()
                     .ghost()
                     .min_w_0()
                     .flex_shrink(1.)
@@ -2354,10 +2351,9 @@ impl StructureEditor {
         } else {
             format!("({})", fk.referenced_columns.join(", "))
         };
-        let cols_btn = Button::new(("fk-ref-cols-btn", fk_id))
+        let cols_btn = MantaButton::new(("fk-ref-cols-btn", fk_id))
             .label(cols_label)
             .dropdown_caret(true)
-            .small()
             .ghost()
             .min_w_0()
             .flex_shrink(1.)
@@ -2581,13 +2577,12 @@ impl StructureEditor {
         };
         let open = self.active_popover == Some(pop_variant);
         let weak = cx.entity().downgrade();
-        let trigger = Button::new((
+        let trigger = MantaButton::new((
             if is_delete { "fk-del-btn" } else { "fk-upd-btn" },
             fk_id,
         ))
         .label(current.as_sql())
         .dropdown_caret(true)
-        .small()
         .ghost()
         .min_w_0()
         .flex_shrink(1.)
@@ -2959,7 +2954,7 @@ impl StructureEditor {
         let can_discard = !is_create && !summary.is_empty();
         let weak_more = cx.entity().downgrade();
         let more_menu = icon_button("structure-footer-more", IconName::Ellipsis, "More actions")
-            .xsmall()
+            .size(ButtonSize::IconSm)
             .flex_none()
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 if primary_in_menu {
@@ -3008,6 +3003,7 @@ impl StructureEditor {
 
         let primary_action: AnyElement = if self.committing {
             danger_button("structure-cancel", "Cancel", Some(IconName::X))
+                .size(ButtonSize::Compact)
                 .flex_none()
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.cancel_commit(cx);
@@ -3018,17 +3014,17 @@ impl StructureEditor {
             let btn = if is_create {
                 primary_button("structure-commit", "Create Table", None)
             } else if drops > 0 {
-                Button::new("structure-commit")
+                MantaButton::new("structure-commit")
                     .label(format!(
                         "Commit ({drops} {})",
                         if drops == 1 { "drop" } else { "drops" }
                     ))
-                    .small()
                     .danger()
             } else {
                 primary_button("structure-commit", "Commit", None)
             };
-            btn.flex_none()
+            btn.size(ButtonSize::Compact)
+                .flex_none()
                 .disabled(read_only || commit_disabled_reason.is_some())
                 .when_some(commit_disabled_reason, |b, reason| b.tooltip(reason))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -3108,14 +3104,14 @@ impl StructureEditor {
                                 .gap_1p5()
                                 .when(actions_in_menu, |d| d.child(more_menu))
                                 .when(!actions_in_menu, |d| d.child(
-                                    Button::new("structure-preview-toggle")
+                                    MantaButton::new("structure-preview-toggle")
                                         .label(if self.show_preview {
                                             "Hide SQL"
                                         } else {
                                             "Preview SQL"
                                         })
-                                        .small()
                                         .outline()
+                                        .size(ButtonSize::Compact)
                                         .selected(self.show_preview)
                                         .disabled(preview_disabled)
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -3127,6 +3123,7 @@ impl StructureEditor {
                                 .when(!actions_in_menu && can_discard, |d| {
                                     d.child(
                                         ghost_button("structure-discard", "Discard", None)
+                                            .size(ButtonSize::Compact)
                                             .disabled(self.committing)
                                             .on_click(cx.listener(
                                                 |this, _: &ClickEvent, window, cx| {
@@ -3431,7 +3428,7 @@ impl StructureEditor {
         kind: CopiedKind,
         p: &Palette,
         cx: &mut Context<Self>,
-    ) -> Button {
+    ) -> MantaButton {
         ghost_button(
             id,
             if copied { "Copied" } else { label },
@@ -3491,10 +3488,9 @@ impl StructureEditor {
         } else {
             cols_text
         };
-        let trigger = Button::new(btn_id)
+        let trigger = MantaButton::new(btn_id)
             .label(label)
             .dropdown_caret(true)
-            .small()
             .ghost()
             .min_w_0()
             .flex_shrink(1.)
@@ -3573,7 +3569,7 @@ fn render_drop_action_button(
         (IconName::Trash, tips.2)
     };
     icon_button(id, icon, tip)
-        .xsmall()
+        .size(ButtonSize::IconSm)
         .disabled(disabled)
         .on_click(on_click)
         .into_any_element()

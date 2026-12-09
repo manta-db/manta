@@ -1,16 +1,15 @@
-//! Shared view components. Colours come from the active palette; buttons build
-//! on the library `Button`, whose theme is already mapped to our tokens
-//! (hover one shade, press darker, accent focus ring).
+//! Shared view components. Colours come from the active palette; buttons are
+//! [`MantaButton`]s at herdr's sizes.
 
 use crate::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::Icon;
 use gpui_kit::*;
 use manta_core::classifier::StatementKind;
 use manta_core::connection::{AccessMode, EngineKind, EnvTag};
 
 use super::brand::{BrandIcon, resolve_engine_icon};
+use super::button::{ButtonSize, MantaButton};
 use super::chrome::{TypeStyleExt as _, access_mode_label, env_label};
 use super::theme_runtime::{mono_font, palette, with_alpha};
 use super::tokens::{Palette, TypeRole, env_color};
@@ -21,8 +20,8 @@ fn labelled(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     icon: Option<IconName>,
-) -> Button {
-    let b = Button::new(id).label(label).small();
+) -> MantaButton {
+    let b = MantaButton::new(id).label(label);
     match icon {
         Some(icon) => b.icon(Icon::new(icon)),
         None => b,
@@ -34,7 +33,7 @@ pub fn primary_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     icon: Option<IconName>,
-) -> Button {
+) -> MantaButton {
     labelled(id, label, icon).primary()
 }
 
@@ -43,16 +42,16 @@ pub fn ghost_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     icon: Option<IconName>,
-) -> Button {
+) -> MantaButton {
     labelled(id, label, icon).ghost()
 }
 
-/// Secondary outlined button (small).
+/// Secondary outlined button.
 pub fn outline_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     icon: Option<IconName>,
-) -> Button {
+) -> MantaButton {
     labelled(id, label, icon).outline()
 }
 
@@ -61,17 +60,17 @@ pub fn danger_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     icon: Option<IconName>,
-) -> Button {
+) -> MantaButton {
     labelled(id, label, icon).danger().outline()
 }
 
 /// Icon-only ghost button; the tooltip is mandatory and doubles as the
 /// accessible label.
-pub fn icon_button(id: impl Into<ElementId>, icon: IconName, tooltip: &'static str) -> Button {
-    Button::new(id)
+pub fn icon_button(id: impl Into<ElementId>, icon: IconName, tooltip: &'static str) -> MantaButton {
+    MantaButton::new(id)
         .icon(Icon::new(icon))
         .ghost()
-        .small()
+        .size(ButtonSize::Icon)
         .tooltip(tooltip)
         .accessibility_label(tooltip)
 }

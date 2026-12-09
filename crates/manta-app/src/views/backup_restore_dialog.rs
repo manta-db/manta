@@ -10,11 +10,11 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::backup::run::{BackupContext, run_backup, run_restore};
@@ -1083,9 +1083,8 @@ impl Render for BackupRestoreDialog {
                                 .child(div().flex().flex_wrap().gap_1p5().children(
                                     formats.iter().copied().map(|fmt| {
                                         let active = self.backup_opts.format == fmt;
-                                        Button::new(SharedString::from(format!("bk-fmt-{fmt:?}")))
+                                        MantaButton::new(SharedString::from(format!("bk-fmt-{fmt:?}")))
                                             .label(fmt.label())
-                                            .small()
                                             .ghost()
                                             .selected(active)
                                             .on_click(cx.listener(
@@ -1214,9 +1213,8 @@ impl Render for BackupRestoreDialog {
                                                     .child("Tables"),
                                             )
                                             .child(
-                                                Button::new("scope-all-tables")
+                                                MantaButton::new("scope-all-tables")
                                                     .label("All tables")
-                                                    .small()
                                                     .ghost()
                                                     .selected(scope == TableScope::All)
                                                     .on_click(cx.listener(
@@ -1227,7 +1225,7 @@ impl Render for BackupRestoreDialog {
                                                     )),
                                             )
                                             .child(
-                                                Button::new("scope-selected-tables")
+                                                MantaButton::new("scope-selected-tables")
                                                     .label(if total_tables > 0 {
                                                         format!(
                                                             "Selected ({selected_count}/{total_tables})"
@@ -1235,7 +1233,6 @@ impl Render for BackupRestoreDialog {
                                                     } else {
                                                         "Selected tables".to_string()
                                                     })
-                                                    .small()
                                                     .ghost()
                                                     .selected(scope == TableScope::Selected)
                                                     .on_click(cx.listener(
@@ -1772,6 +1769,7 @@ impl Render for BackupRestoreDialog {
             .when(self.running, |d| {
                 d.child(
                     danger_button("cancel-backup-op", "Cancel operation", None)
+                        .size(ButtonSize::Dialog)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.cancel_running(cx)
                         })),
@@ -1780,6 +1778,7 @@ impl Render for BackupRestoreDialog {
             .when(!self.running, |d| {
                 d.child(
                     ghost_button("close-backup-footer", "Close", None)
+                        .size(ButtonSize::Dialog)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx))),
                 )
                 .when(self.tab == BackupRestoreTab::Backup, |d| {
@@ -1789,6 +1788,7 @@ impl Render for BackupRestoreDialog {
                             "Start backup",
                             Some(IconName::HardDriveDownload),
                         )
+                        .size(ButtonSize::Dialog)
                         .disabled(!can_backup)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_backup(cx))),
                     )
@@ -1800,6 +1800,7 @@ impl Render for BackupRestoreDialog {
                             "Start restore",
                             Some(IconName::HardDriveUpload),
                         )
+                        .size(ButtonSize::Dialog)
                         .disabled(!can_restore)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_restore(cx))),
                     )

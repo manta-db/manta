@@ -6,12 +6,12 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::grid::check_filter;
@@ -1065,10 +1065,9 @@ impl FilterBar {
 
         let builder_open = self.active_popover == Some(ActivePopover::FilterBuilder);
         let weak = cx.entity().downgrade();
-        let filter_trigger = Button::new("filter-add-btn")
+        let filter_trigger = MantaButton::new("filter-add-btn")
             .icon(Icon::new(IconName::Plus))
             .label("Filter")
-            .small()
             .outline();
 
         let filter_popover = Popover::new("filter-builder-popover")
@@ -1151,10 +1150,9 @@ impl FilterBar {
             })
             .child(div().flex_none().child(filter_popover))
             .child(
-                Button::new("filter-mode-sql")
+                MantaButton::new("filter-mode-sql")
                     .icon(Icon::new(IconName::Code))
                     .label("SQL")
-                    .small()
                     .ghost()
                     .flex_none()
                     .tooltip("Switch to raw SQL WHERE editor (one-way)")
@@ -1187,9 +1185,8 @@ impl FilterBar {
                 ),
             )
             .child(
-                Button::new("filter-raw-apply")
+                MantaButton::new("filter-raw-apply")
                     .label("Apply")
-                    .small()
                     .outline()
                     .flex_none()
                     .disabled(self.busy)
@@ -1198,9 +1195,8 @@ impl FilterBar {
                     })),
             )
             .child(
-                Button::new("filter-raw-clear")
+                MantaButton::new("filter-raw-clear")
                     .label("Clear")
-                    .small()
                     .ghost()
                     .flex_none()
                     .disabled(self.busy || (!has_text && self.active_raw_sql.is_none()))
@@ -1209,10 +1205,9 @@ impl FilterBar {
                     })),
             )
             .child(
-                Button::new("filter-mode-visual")
+                MantaButton::new("filter-mode-visual")
                     .icon(Icon::new(IconName::ListFilter))
                     .label("Visual")
-                    .small()
                     .ghost()
                     .flex_none()
                     .tooltip("Return to Visual Filter mode")
@@ -1228,11 +1223,10 @@ impl FilterBar {
         let enabled_highlights = self.highlight_rules.iter().filter(|r| r.enabled).count();
 
         let weak_saved = cx.entity().downgrade();
-        let saved_btn = Button::new("filter-saved-btn")
+        let saved_btn = MantaButton::new("filter-saved-btn")
             .icon(Icon::new(IconName::Star))
             .label("Saved")
             .dropdown_caret(true)
-            .small()
             .ghost();
         let saved_popover = Popover::new("filter-saved-popover")
             .anchor(Anchor::TopRight)
@@ -1260,11 +1254,10 @@ impl FilterBar {
 
         let weak_hi = cx.entity().downgrade();
         let hi_label = format!("Highlights ({enabled_highlights})");
-        let hi_btn = Button::new("filter-highlights-btn")
+        let hi_btn = MantaButton::new("filter-highlights-btn")
             .icon(Icon::new(IconName::Palette))
             .label(hi_label)
             .dropdown_caret(true)
-            .small()
             .ghost()
             .when(enabled_highlights > 0, |b| b.text_color(rgb(p.accent)));
         let hi_popover = Popover::new("filter-highlights-popover")
@@ -1537,7 +1530,7 @@ impl FilterBar {
             .child(value_slot)
             .child(
                 icon_button(("fb-rule-del", id), IconName::X, "Remove rule")
-                    .xsmall()
+                    .size(ButtonSize::IconSm)
                     .flex_none()
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.remove_draft_rule(id, cx);
@@ -1556,10 +1549,9 @@ impl FilterBar {
             FilterCombinator::And => "AND",
             FilterCombinator::Or => "OR",
         };
-        let trigger = Button::new(("fb-comb-btn", rule_id))
+        let trigger = MantaButton::new(("fb-comb-btn", rule_id))
             .label(label)
             .dropdown_caret(true)
-            .small()
             .outline()
             .w(px(64.));
 
@@ -1695,7 +1687,7 @@ impl FilterBar {
                         )
                         .child(
                             icon_button(("saved-filter-del", i), IconName::Trash, "Delete saved filter")
-                                .xsmall()
+                                .size(ButtonSize::IconSm)
                                 .flex_none()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
@@ -1984,7 +1976,7 @@ impl FilterBar {
                     .child(value_slot)
                     .child(
                         icon_button(("hi-up", id), IconName::ChevronUp, "Move up")
-                            .xsmall()
+                            .size(ButtonSize::IconSm)
                             .flex_none()
                             .disabled(idx == 0)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1993,7 +1985,7 @@ impl FilterBar {
                     )
                     .child(
                         icon_button(("hi-down", id), IconName::ChevronDown, "Move down")
-                            .xsmall()
+                            .size(ButtonSize::IconSm)
                             .flex_none()
                             .disabled(idx + 1 >= total)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2002,7 +1994,7 @@ impl FilterBar {
                     )
                     .child(
                         icon_button(("hi-del", id), IconName::X, "Delete rule")
-                            .xsmall()
+                            .size(ButtonSize::IconSm)
                             .flex_none()
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.remove_highlight_rule(id, cx);
@@ -2030,7 +2022,7 @@ impl FilterBar {
         pop_id: (&'static str, u64),
         anchor: Anchor,
         nested_kind: NestedPopover,
-        trigger: Button,
+        trigger: MantaButton,
         cx: &mut Context<Self>,
         build_content: impl FnOnce(&Self, &mut Context<Self>) -> AnyElement,
     ) -> AnyElement {
@@ -2077,7 +2069,7 @@ impl FilterBar {
         } else {
             current
         };
-        let trigger = Button::new((
+        let trigger = MantaButton::new((
             match rule_kind {
                 RuleKind::Filter => "fb-col",
                 RuleKind::Highlight => "hi-col",
@@ -2086,7 +2078,6 @@ impl FilterBar {
         ))
         .label(label.to_string())
         .dropdown_caret(true)
-        .small()
         .outline()
         .w(width);
 
@@ -2224,7 +2215,7 @@ impl FilterBar {
             RuleKind::Filter => NestedPopover::FilterOp(rule_id),
             RuleKind::Highlight => NestedPopover::HighlightOp(rule_id),
         };
-        let trigger = Button::new((
+        let trigger = MantaButton::new((
             match rule_kind {
                 RuleKind::Filter => "fb-op-btn",
                 RuleKind::Highlight => "hi-op-btn",
@@ -2233,7 +2224,6 @@ impl FilterBar {
         ))
         .label(current.label())
         .dropdown_caret(true)
-        .small()
         .outline()
         .w(px(102.));
 
@@ -2354,7 +2344,7 @@ impl FilterBar {
                 RuleKind::Filter => NestedPopover::FilterSuggestions(rule_id),
                 RuleKind::Highlight => NestedPopover::HighlightSuggestions(rule_id),
             };
-            let trigger = Button::new((
+            let trigger = MantaButton::new((
                 match rule_kind {
                     RuleKind::Filter => "fb-sug-btn",
                     RuleKind::Highlight => "hi-sug-btn",
@@ -2362,7 +2352,7 @@ impl FilterBar {
                 rule_id,
             ))
             .icon(Icon::new(IconName::ChevronDown))
-            .small()
+            .size(ButtonSize::Icon)
             .outline()
             .tooltip("Pick suggested value");
 

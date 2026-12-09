@@ -10,10 +10,11 @@ use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec, ui_rem};
+use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{
     danger_button, ghost_button, icon_button, pill, primary_button, section_label,
 };
@@ -634,7 +635,6 @@ impl Render for ProfilesDialog {
                                                 "Browse…",
                                                 Some(IconName::FolderOpen),
                                             )
-                                            .small()
                                             .on_click(cx.listener(
                                                 move |this, _: &ClickEvent, window, cx| {
                                                     this.browse_path(
@@ -673,7 +673,6 @@ impl Render for ProfilesDialog {
                                     },
                                     Some(if editing { IconName::Check } else { IconName::Plus }),
                                 )
-                                .small()
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.save_credential_profile(window, cx);
                                 })),
@@ -681,7 +680,6 @@ impl Render for ProfilesDialog {
                             .when(editing, |d| {
                                 d.child(
                                     ghost_button("cancel-edit-cred", "Cancel Edit", None)
-                                        .small()
                                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                             this.clear_cred_form(window, cx);
                                             cx.notify();
@@ -793,7 +791,7 @@ impl Render for ProfilesDialog {
                                             IconName::Trash,
                                             "Delete profile",
                                         )
-                                        .xsmall()
+                                        .size(ButtonSize::IconSm)
                                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                             this.request_delete_credential(del_id.clone(), cx);
                                         })),
@@ -911,7 +909,6 @@ impl Render for ProfilesDialog {
                                             "Browse…",
                                             Some(IconName::FolderOpen),
                                         )
-                                        .small()
                                         .on_click(cx.listener(
                                             move |this, _: &ClickEvent, window, cx| {
                                                 this.browse_path(
@@ -948,7 +945,6 @@ impl Render for ProfilesDialog {
                                     },
                                     Some(if editing { IconName::Check } else { IconName::Plus }),
                                 )
-                                .small()
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.save_ssh_profile(window, cx);
                                 })),
@@ -956,7 +952,6 @@ impl Render for ProfilesDialog {
                             .when(editing, |d| {
                                 d.child(
                                     ghost_button("cancel-edit-ssh", "Cancel Edit", None)
-                                        .small()
                                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                             this.clear_ssh_form(window, cx);
                                             cx.notify();
@@ -1073,7 +1068,7 @@ impl Render for ProfilesDialog {
                                             IconName::Trash,
                                             "Delete SSH profile",
                                         )
-                                        .xsmall()
+                                        .size(ButtonSize::IconSm)
                                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                             this.request_delete_ssh(del_id.clone(), cx);
                                         })),
@@ -1153,6 +1148,7 @@ impl Render for ProfilesDialog {
             });
 
         let footer_right = ghost_button("profiles-close", "Close", None)
+            .size(ButtonSize::Dialog)
             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ProfilesDialogEvent::Closed)));
 
         let weak = cx.entity().downgrade();

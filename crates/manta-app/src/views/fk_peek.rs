@@ -1,7 +1,7 @@
 //! Shared body for inline row-detail FK peeks and the Ctrl/Cmd+Enter peek popover.
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Selectable, Sizable as _};
+use manta_app::ui::button::MantaButton;
+use gpui_kit::component::Selectable;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::fk_nav::{FkTarget, PeekState};
@@ -106,9 +106,8 @@ pub fn peek_popover_card(
                 .items_center()
                 .justify_between()
                 .child(
-                    Button::new("fk-peek-open-tab")
+                    MantaButton::new("fk-peek-open-tab")
                         .label("Open in new tab")
-                        .small()
                         .ghost()
                         .on_click(on_open_tab),
                 )

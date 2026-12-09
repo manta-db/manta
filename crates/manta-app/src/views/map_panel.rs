@@ -5,11 +5,11 @@ use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::geo_map::{MapDataset, MapGeometry, SpatialSource, project_uniform};
 use manta_app::ui::chrome::{TypeStyleExt, empty_state};
+use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{ghost_button, icon_button};
 use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette, save_ui_prefs, with_alpha};
 use manta_app::ui::tokens::TypeRole;
@@ -226,7 +226,7 @@ impl Render for MapPanel {
                         )
                         .child(
                             icon_button("map-dismiss-status", IconName::Close, "Dismiss")
-                                .xsmall()
+                                .size(ButtonSize::IconSm)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.status = None;
                                     cx.notify();

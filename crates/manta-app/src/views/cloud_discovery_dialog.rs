@@ -13,11 +13,12 @@ use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
+use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::manta_bundle::default_port_for_cloud_preset_engine;
 use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec, ui_rem};
+use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{engine_badge, ghost_button, pill, primary_button, section_label};
 use manta_app::ui::theme_runtime::{mono_font, mono_font_size, palette, with_alpha};
 use manta_app::ui::tokens::TypeRole;
@@ -615,7 +616,6 @@ impl Render for CloudDiscoveryDialog {
                                     "Discover RDS / Aurora",
                                     Some(IconName::Search),
                                 )
-                                .small()
                                 .loading(self.busy_action == Some(BusyAction::Discover))
                                 .disabled(busy)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -629,7 +629,6 @@ impl Render for CloudDiscoveryDialog {
                                         format!("Import Selected ({selected_count})"),
                                         Some(IconName::Import),
                                     )
-                                    .small()
                                     .loading(self.busy_action == Some(BusyAction::Import))
                                     .disabled(busy)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -977,7 +976,6 @@ impl Render for CloudDiscoveryDialog {
                                 "Create Connection",
                                 Some(IconName::Plus),
                             )
-                            .small()
                             .loading(self.busy_action == Some(BusyAction::Create))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -1015,6 +1013,7 @@ impl Render for CloudDiscoveryDialog {
             });
 
         let footer_right = ghost_button("cloud-discovery-close", "Close", None)
+            .size(ButtonSize::Dialog)
             .disabled(busy)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 if !this.is_busy() {

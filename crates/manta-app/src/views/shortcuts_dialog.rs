@@ -11,6 +11,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::ui::chrome::{ModalKind, TypeStyleExt as _, modal_shell, modal_spec, ui_rem};
+use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{ghost_button, icon_button, kbd, section_label};
 use manta_app::ui::shortcuts::{
     effective_shortcut_label, filter_shortcut_entries, find_shortcut_conflict,
@@ -188,7 +189,7 @@ impl Render for ShortcutsDialog {
             .when(!query.trim().is_empty(), |d| {
                 d.child(
                     icon_button("shortcuts-clear-filter", IconName::Close, "Clear filter")
-                        .xsmall()
+                        .size(ButtonSize::IconSm)
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.search.update(cx, |s, cx| s.set_value("", window, cx));
                             this.focus_initial(window, cx);
@@ -290,7 +291,7 @@ impl Render for ShortcutsDialog {
                                         IconName::RotateCcw,
                                         "Reset to default",
                                     )
-                                    .xsmall()
+                                    .size(ButtonSize::IconSm)
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         cx.stop_propagation();
                                         this.reset_one(id_for_reset, cx);
@@ -353,12 +354,13 @@ impl Render for ShortcutsDialog {
             .when(custom_count > 0, |d| {
                 d.child(
                     ghost_button("shortcuts-reset-all", "Reset defaults", None)
-                        .small()
+                        .size(ButtonSize::Dialog)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reset_all(cx))),
                 )
             })
             .child(
                 ghost_button("shortcuts-done", "Done", None)
+                    .size(ButtonSize::Dialog)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx))),
             );
 

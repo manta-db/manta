@@ -8,8 +8,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Icon, Selectable as _, Sizable as _, Theme};
+use manta_app::ui::button::{ButtonSize, MantaButton};
+use gpui_kit::component::{Icon, Sizable as _, Theme};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explain::compare::{
@@ -278,33 +278,33 @@ impl PlanPanel {
             .type_role(TypeRole::Secondary)
             .child(
                 icon_button("plan-zoom-out", IconName::ZoomOut, "Zoom out")
-                    .xsmall()
+                    .size(ButtonSize::IconSm)
                     .on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| this.zoom_by(-ZOOM_STEP, cx)),
                     ),
             )
             .child(
-                Button::new("plan-zoom-reset")
+                MantaButton::new("plan-zoom-reset")
                     .label(format!("{:.0}%", self.zoom * 100.))
-                    .small()
                     .ghost()
+                    .size(ButtonSize::Compact)
                     .tooltip("Reset to 100%")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.zoom_by(0., cx))),
             )
             .child(
                 icon_button("plan-zoom-in", IconName::ZoomIn, "Zoom in")
-                    .xsmall()
+                    .size(ButtonSize::IconSm)
                     .on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| this.zoom_by(ZOOM_STEP, cx)),
                     ),
             )
             .child(div().w(px(1.)).h(px(14.)).mx_0p5().bg(rgb(p.border)))
             .child(
-                Button::new("plan-zoom-fit")
+                MantaButton::new("plan-zoom-fit")
                     .icon(Icon::new(IconName::Maximize2))
                     .label("Fit")
-                    .small()
                     .ghost()
+                    .size(ButtonSize::Compact)
                     .tooltip("Show the whole plan")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.fit(cx))),
             )
@@ -327,10 +327,10 @@ impl PlanPanel {
     fn render_tabs(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let segment = |id: &'static str, label: String, tab: PlanTab| {
-            Button::new(id)
+            MantaButton::new(id)
                 .label(label)
-                .small()
                 .ghost()
+                .size(ButtonSize::Compact)
                 .selected(self.tab == tab)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_tab(tab, cx)))
         };
@@ -362,7 +362,7 @@ impl PlanPanel {
             .type_role(TypeRole::Secondary)
             .child(self.render_tabs(cx))
             .child(
-                Button::new("plan-pin-current")
+                MantaButton::new("plan-pin-current")
                     .icon(Icon::new(if current_pinned {
                         IconName::PinOff
                     } else {
@@ -373,7 +373,6 @@ impl PlanPanel {
                     } else {
                         "Pin baseline"
                     })
-                    .small()
                     .ghost()
                     .selected(current_pinned)
                     .tooltip(if current_pinned {
@@ -406,7 +405,7 @@ impl PlanPanel {
             .child(div().flex_1())
             .child(
                 icon_button("plan-copy", IconName::Copy, copy_tip)
-                    .xsmall()
+                    .size(ButtonSize::IconSm)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy(cx))),
             )
     }
@@ -754,7 +753,7 @@ impl PlanPanel {
                         )
                         .child(
                             icon_button("plan-detail-close", IconName::Close, "Close details")
-                                .xsmall()
+                                .size(ButtonSize::IconSm)
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.select(None, window, cx)
                                 })),
@@ -1167,14 +1166,13 @@ impl PlanPanel {
             )
             .child(div().flex_1())
             .child(
-                Button::new("plan-compare-pin-base")
+                MantaButton::new("plan-compare-pin-base")
                     .icon(Icon::new(if base.pinned {
                         IconName::PinOff
                     } else {
                         IconName::Pin
                     }))
                     .label(if base.pinned { "Unpin" } else { "Pin" })
-                    .small()
                     .ghost()
                     .selected(base.pinned)
                     .tooltip(if base.pinned {
@@ -1188,7 +1186,7 @@ impl PlanPanel {
             )
             .child(
                 icon_button("plan-compare-clear-base", IconName::X, "Clear baseline")
-                    .xsmall()
+                    .size(ButtonSize::IconSm)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.clear_baseline(cx)
                     })),

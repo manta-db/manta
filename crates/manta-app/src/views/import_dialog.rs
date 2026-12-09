@@ -3,11 +3,11 @@
 use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::export::Delimiter;
@@ -313,9 +313,8 @@ impl ImportDialog {
                     .iter()
                     .map(|t| object_ref(self.model.engine, t.schema.as_deref(), &t.name))
                     .collect();
-                let trigger = Button::new("import-existing-table-btn")
+                let trigger = MantaButton::new("import-existing-table-btn")
                     .label(current.clone())
-                    .small()
                     .outline()
                     .icon(IconName::ChevronDown);
 
@@ -375,9 +374,8 @@ impl ImportDialog {
                         .unwrap_or_else(|| "public".into());
                     let open = self.active_popover == Some(ActivePopover::NewSchema);
                     let schemas = self.model.available_schemas();
-                    let trigger = Button::new("import-new-schema-btn")
+                    let trigger = MantaButton::new("import-new-schema-btn")
                         .label(cur_schema.clone())
-                        .small()
                         .outline()
                         .icon(IconName::ChevronDown);
                     row = row
@@ -452,9 +450,8 @@ impl ImportDialog {
                     .border_color(rgb(p.border))
                     .overflow_hidden()
                     .child(
-                        Button::new("import-mode-existing")
+                        MantaButton::new("import-mode-existing")
                             .label("Existing table")
-                            .small()
                             .ghost()
                             .selected(mode == TargetMode::Existing)
                             .disabled(self.model.tables.is_empty())
@@ -467,9 +464,8 @@ impl ImportDialog {
                             })),
                     )
                     .child(
-                        Button::new("import-mode-new")
+                        MantaButton::new("import-mode-new")
                             .label("New table")
-                            .small()
                             .ghost()
                             .selected(mode == TargetMode::New)
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -513,9 +509,8 @@ impl ImportDialog {
                         .border_color(rgb(p.border))
                         .overflow_hidden()
                         .children(delims.into_iter().enumerate().map(|(i, (d, label))| {
-                            Button::new(("import-delim", i))
+                            MantaButton::new(("import-delim", i))
                                 .label(label)
-                                .small()
                                 .ghost()
                                 .selected(opts.delimiter == d)
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -578,9 +573,8 @@ impl ImportDialog {
                 .target_column
                 .clone()
                 .unwrap_or_else(|| "— Skip —".to_string());
-            let trigger = Button::new(("imp-map-btn", idx))
+            let trigger = MantaButton::new(("imp-map-btn", idx))
                 .label(label)
-                .small()
                 .outline()
                 .icon(IconName::ChevronDown);
             let opts = target_cols.clone();
@@ -1043,9 +1037,8 @@ impl ImportDialog {
                     .border_color(rgb(p.border))
                     .overflow_hidden()
                     .child(
-                        Button::new("import-err-rollback")
+                        MantaButton::new("import-err-rollback")
                             .label("Roll back all")
-                            .small()
                             .ghost()
                             .selected(err_pol == RowErrorPolicy::Rollback)
                             .disabled(!tx)
@@ -1055,9 +1048,8 @@ impl ImportDialog {
                             })),
                     )
                     .child(
-                        Button::new("import-err-stop")
+                        MantaButton::new("import-err-stop")
                             .label("Stop & keep")
-                            .small()
                             .ghost()
                             .selected(err_pol == RowErrorPolicy::StopKeep)
                             .disabled(tx)
@@ -1067,9 +1059,8 @@ impl ImportDialog {
                             })),
                     )
                     .child(
-                        Button::new("import-err-skip")
+                        MantaButton::new("import-err-skip")
                             .label("Skip failed rows")
-                            .small()
                             .ghost()
                             .selected(err_pol == RowErrorPolicy::Skip)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1119,10 +1110,12 @@ impl Render for ImportDialog {
 
         let submit_btn = if is_prod {
             danger_button("import-confirm", "Import", None)
+                .size(ButtonSize::Dialog)
                 .disabled(!can_submit)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.confirm(cx)))
         } else {
             primary_button("import-confirm", "Import", None)
+                .size(ButtonSize::Dialog)
                 .disabled(!can_submit)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.confirm(cx)))
         };
@@ -1209,6 +1202,7 @@ impl Render for ImportDialog {
             .gap_2()
             .child(
                 ghost_button("import-cancel-btn", "Cancel", None)
+                    .size(ButtonSize::Dialog)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx))),
             )
             .child(submit_btn);

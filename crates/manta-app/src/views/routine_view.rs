@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
 use manta_app::ui::chrome::{TypeStyleExt, empty_state, partition_toolbar_actions, sub_strip_frame};
+use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{
     COUNT_CHIP_ALPHA, composite, error_state, ghost_button, icon_button, pill, primary_button,
 };
@@ -135,7 +135,7 @@ impl RoutineView {
         let (open_ddl, copy_ddl) = (ddl.clone(), ddl.clone());
         let weak = cx.entity().downgrade();
         let more_menu = icon_button("routine-more-actions", IconName::Ellipsis, "More actions")
-            .xsmall()
+            .size(ButtonSize::IconSm)
             .flex_none()
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 if fold_open {
@@ -212,7 +212,7 @@ impl RoutineView {
             .when(is_inline(RoutineControl::Refresh), |d| {
                 d.child(
                     icon_button("routine-refresh", IconName::RefreshCw, "Refresh")
-                        .xsmall()
+                        .size(ButtonSize::IconSm)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh(cx))),
                 )
             })

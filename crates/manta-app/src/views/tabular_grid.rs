@@ -12,12 +12,12 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
+use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
@@ -3460,10 +3460,10 @@ impl TableView {
         let p = palette(cx);
         let density = current_ui_prefs(cx).grid_density;
         let toggle = |id: &'static str, label: &'static str, mode: Mode| {
-            Button::new(id)
+            MantaButton::new(id)
                 .label(label)
-                .small()
                 .ghost()
+                .size(ButtonSize::Compact)
                 .selected(self.mode == mode)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_mode(mode, cx)))
         };
@@ -5227,7 +5227,7 @@ impl TableView {
                     })
                     .child(
                         icon_button("sel-clear", IconName::Close, "Clear selection")
-                            .xsmall()
+                            .size(ButtonSize::IconSm)
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.selection.clear();
                                 this.selected_cell = None;
@@ -5330,6 +5330,7 @@ impl TableView {
             .gap_2()
             .child(
                 ghost_button("delete-commit-cancel", "Cancel", None)
+                    .size(ButtonSize::Dialog)
                     .disabled(self.committing)
                     .track_focus(&self.confirm_cancel_focus)
                     .on_click(move |_, window, cx| {
@@ -5340,6 +5341,7 @@ impl TableView {
             )
             .child(
                 danger_button("delete-commit-confirm", confirm_label, None)
+                    .size(ButtonSize::Dialog)
                     .disabled(self.committing)
                     .on_click(move |_, _, cx| {
                         weak_confirm
@@ -5521,6 +5523,7 @@ impl TableView {
             format!("{} / page", page_size_label(cur_page_size)),
             Some(IconName::ChevronDown),
         )
+        .size(ButtonSize::Compact)
         .flex_none()
         .disabled(self.loading || self.committing)
         .tooltip("Rows per page")
@@ -5573,7 +5576,7 @@ impl TableView {
                     .gap_1()
                     .child(
                         icon_button("page-prev", IconName::ChevronLeft, "Previous page")
-                            .xsmall()
+                            .size(ButtonSize::IconSm)
                             .flex_none()
                             .disabled(!has_prev || self.loading || self.committing)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -5606,7 +5609,7 @@ impl TableView {
                     })
                     .child(
                         icon_button("page-next", IconName::ChevronRight, "Next page")
-                            .xsmall()
+                            .size(ButtonSize::IconSm)
                             .flex_none()
                             .disabled(!has_next || self.loading || self.committing)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -5658,6 +5661,7 @@ impl TableView {
                 })
                 .child(
                     ghost_button("staged-preview-toggle", "Preview SQL", None)
+                        .size(ButtonSize::Compact)
                         .flex_none()
                         .selected(self.show_preview)
                         .disabled(self.committing)
@@ -5668,6 +5672,7 @@ impl TableView {
                 )
                 .child(
                     ghost_button("staged-discard", "Discard", None)
+                        .size(ButtonSize::Compact)
                         .flex_none()
                         .disabled(self.committing)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.discard(cx))),

@@ -3,9 +3,9 @@
 
 use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use manta_app::ui::button::MantaButton;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Icon, Selectable as _, Sizable as _};
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::settings_state::{SettingsRoute, SettingsSection};
@@ -357,9 +357,8 @@ fn render_left_overview_card(
                 ),
         )
         .child(
-            Button::new("pop-usage-mode-toggle")
+            MantaButton::new("pop-usage-mode-toggle")
                 .label(format!("{} ↑↓", mode.short_label()))
-                .small()
                 .ghost()
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.toggle_usage_display_mode(cx);
@@ -374,9 +373,8 @@ fn render_left_overview_card(
         ]
         .into_iter()
         .map(|(d, id, label)| {
-            Button::new(id)
+            MantaButton::new(id)
                 .label(label)
-                .small()
                 .ghost()
                 .flex_1()
                 .selected(usage_prefs.popover_density == d)
@@ -580,9 +578,8 @@ fn render_right_detail_card(
     let show_accounts_list =
         supports_multi_account(provider) && (accounts.len() > 1 || provider != BuiltInAgent::Antigravity);
 
-    let mode_toggle = Button::new("pop-right-mode-toggle")
+    let mode_toggle = MantaButton::new("pop-right-mode-toggle")
         .label(format!("{} ↑↓", mode.short_label()))
-        .small()
         .ghost()
         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
             this.toggle_usage_display_mode(cx);

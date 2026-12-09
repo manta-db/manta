@@ -4,11 +4,13 @@
 //! library's `Size` table is replaced by herdr's metrics ([`ButtonSize`]), and
 //! only the variants Manta uses are kept.
 
+use gpui_kit::assets::IconName;
 use gpui_kit::base::{Button as BaseButton, StyledExt as _};
+use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Colorize as _, GlobalState, Icon, Sizable as _, Size, h_flex,
+    ActiveTheme as _, Colorize as _, GlobalState, Icon, Selectable, Sizable as _, Size, h_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -27,6 +29,8 @@ const FOCUS_RING_OPACITY: f32 = 0.5;
 const FOCUS_LINE_GAP: f32 = 0.125;
 /// The loading spinner replaces the icon at this size (px at 100%).
 const SPINNER_PX: f32 = 12.0;
+/// The trailing dropdown caret (px at 100%).
+const CARET_PX: f32 = 12.0;
 
 /// Herdr's button sizes. Labeled: `Compact`, `Regular`, `Dialog`; icon-only:
 /// `Icon`, `IconSm`.
@@ -129,6 +133,7 @@ pub struct MantaButton {
     disabled: bool,
     loading: bool,
     expanded: Option<bool>,
+    dropdown_caret: bool,
     focus_handle: Option<FocusHandle>,
 }
 
@@ -149,6 +154,7 @@ impl MantaButton {
             disabled: false,
             loading: false,
             expanded: None,
+            dropdown_caret: false,
             focus_handle: None,
         }
     }
@@ -228,6 +234,12 @@ impl MantaButton {
         self
     }
 
+    /// Show a trailing caret: the button opens a menu.
+    pub fn dropdown_caret(mut self, dropdown_caret: bool) -> Self {
+        self.dropdown_caret = dropdown_caret;
+        self
+    }
+
     /// Runs on pointer click and on Enter/Space while focused.
     pub fn on_click(
         mut self,
@@ -253,6 +265,21 @@ impl MantaButton {
         self
     }
 }
+
+/// Popovers and dropdown menus mark their trigger open; open looks selected,
+/// as in the library.
+impl Selectable for MantaButton {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+}
+
+impl DropdownMenu for MantaButton {}
 
 impl Styled for MantaButton {
     fn style(&mut self) -> &mut StyleRefinement {
@@ -373,6 +400,13 @@ impl RenderOnce for MantaButton {
                         .whitespace_nowrap()
                         .text_ellipsis()
                         .child(label),
+                )
+            })
+            .when(self.dropdown_caret, |this| {
+                this.justify_between().child(
+                    Icon::new(IconName::ChevronDown)
+                        .size(ui_rem(CARET_PX))
+                        .text_color(normal.fg.opacity(0.75)),
                 )
             });
 

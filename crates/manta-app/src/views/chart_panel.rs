@@ -5,9 +5,8 @@
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::chart::{
@@ -157,10 +156,10 @@ impl Render for ChartPanel {
         let kind_switch = segmented_switch(
             &p,
             ChartKind::ALL.into_iter().enumerate().map(|(i, k)| {
-                Button::new(("chart-kind", i))
+                MantaButton::new(("chart-kind", i))
                     .label(k.label())
-                    .small()
                     .ghost()
+                    .size(ButtonSize::Compact)
                     .selected(spec.kind == k)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.update_spec(|s| s.kind = k, cx);

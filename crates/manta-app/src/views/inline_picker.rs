@@ -19,6 +19,7 @@ use manta_app::rich_value::{
     temporal_now,
 };
 use manta_app::ui::chrome::{TypeStyleExt as _, ui_rem};
+use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{ghost_button, icon_button, primary_button};
 use manta_app::ui::shortcuts::CloseOverlay;
 use manta_app::ui::theme_runtime::{mono_font, mono_font_size, palette, with_alpha};
@@ -747,7 +748,7 @@ impl InlinePicker {
                         .gap_1()
                         .child(
                             icon_button("inline-cal-prev", IconName::ChevronLeft, "Previous month")
-                                .xsmall()
+                                .size(ButtonSize::IconSm)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.step_calendar_month(-1, cx);
                                 })),
@@ -763,7 +764,7 @@ impl InlinePicker {
                         )
                         .child(
                             icon_button("inline-cal-next", IconName::ChevronRight, "Next month")
-                                .xsmall()
+                                .size(ButtonSize::IconSm)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.step_calendar_month(1, cx);
                                 })),

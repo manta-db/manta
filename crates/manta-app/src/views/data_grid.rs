@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
@@ -1943,10 +1943,9 @@ impl Render for ColumnsPopover {
                          tip: &'static str,
                          disabled: bool,
                          event: ColumnsPopoverEvent| {
-            Button::new(id)
+            MantaButton::new(id)
                 .label(label)
                 .ghost()
-                .small()
                 .disabled(disabled)
                 .tooltip(tip)
                 .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -2101,10 +2100,10 @@ impl Render for ColumnsPopover {
                             }),
                     )
                     .child(
-                        Button::new(("col-up-btn", col_idx))
+                        MantaButton::new(("col-up-btn", col_idx))
                             .icon(Icon::new(IconName::ArrowUp))
                             .ghost()
-                            .small()
+                            .size(ButtonSize::Icon)
                             .disabled(!can_up)
                             .tooltip(up_tip)
                             .accessibility_label(up_tip)
@@ -2115,10 +2114,10 @@ impl Render for ColumnsPopover {
                             })),
                     )
                     .child(
-                        Button::new(("col-down-btn", col_idx))
+                        MantaButton::new(("col-down-btn", col_idx))
                             .icon(Icon::new(IconName::ArrowDown))
                             .ghost()
-                            .small()
+                            .size(ButtonSize::Icon)
                             .disabled(!can_down)
                             .tooltip(down_tip)
                             .accessibility_label(down_tip)
@@ -2131,10 +2130,10 @@ impl Render for ColumnsPopover {
                             })),
                     )
                     .child(
-                        Button::new(("col-pin-btn", col_idx))
+                        MantaButton::new(("col-pin-btn", col_idx))
                             .icon(Icon::new(IconName::Pin))
                             .ghost()
-                            .small()
+                            .size(ButtonSize::Icon)
                             .tooltip(pin_tip)
                             .accessibility_label(pin_tip)
                             .text_color(rgb(if pinned { p.accent } else { p.muted }))

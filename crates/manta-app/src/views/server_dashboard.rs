@@ -13,11 +13,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
+use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
@@ -914,10 +914,10 @@ impl ServerDashboardView {
             )
             .collect();
         let seg = |id: &'static str, label: &'static str, tab: DashboardSubTab| {
-            Button::new(id)
+            MantaButton::new(id)
                 .label(label)
-                .small()
                 .ghost()
+                .size(ButtonSize::Compact)
                 .selected(sub_tab == tab)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.set_sub_tab(tab, cx);
@@ -962,7 +962,7 @@ impl ServerDashboardView {
         let tab_menu: Vec<(&'static str, DashboardSubTab)> =
             tabs.iter().map(|&(_, label, tab)| (label, tab)).collect();
         let more_menu = icon_button("sd-more-actions", IconName::Ellipsis, "More actions")
-            .xsmall()
+            .size(ButtonSize::IconSm)
             .flex_none()
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 if overflow_switch {
@@ -1115,7 +1115,7 @@ impl ServerDashboardView {
                 d.child(match sub_tab {
                     DashboardSubTab::UsersRoles => {
                         icon_button("sd-roles-refresh", IconName::RefreshCw, "Refresh roles")
-                            .xsmall()
+                            .size(ButtonSize::IconSm)
                             .flex_none()
                             .loading(loading_roles)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1123,7 +1123,7 @@ impl ServerDashboardView {
                             }))
                     }
                     _ => icon_button("sd-refresh", IconName::RefreshCw, "Refresh sessions")
-                        .xsmall()
+                        .size(ButtonSize::IconSm)
                         .flex_none()
                         .loading(is_loading)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1134,7 +1134,7 @@ impl ServerDashboardView {
             .when(is_inline(SdControl::Inspector), |d| {
                 d.child(
                     icon_button("sd-toggle-inspector", IconName::PanelRight, "Toggle Inspector")
-                        .xsmall()
+                        .size(ButtonSize::IconSm)
                         .flex_none()
                         .selected(self.inspector_open)
                         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
@@ -2067,9 +2067,8 @@ impl ServerDashboardView {
                             .child(segmented_switch(
                                 p,
                                 [
-                                    Button::new("sd-grant-act-grant")
+                                    MantaButton::new("sd-grant-act-grant")
                                         .label("GRANT")
-                                        .small()
                                         .ghost()
                                         .selected(self.grant_action == GrantAction::Grant)
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -2077,9 +2076,8 @@ impl ServerDashboardView {
                                             this.confirm_grant = false;
                                             cx.notify();
                                         })),
-                                    Button::new("sd-grant-act-revoke")
+                                    MantaButton::new("sd-grant-act-revoke")
                                         .label("REVOKE")
-                                        .small()
                                         .ghost()
                                         .selected(self.grant_action == GrantAction::Revoke)
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -2092,9 +2090,8 @@ impl ServerDashboardView {
                             .child(segmented_switch(
                                 p,
                                 GrantScopeKind::ALL.into_iter().enumerate().map(|(i, sc)| {
-                                    Button::new(("sd-grant-scope", i))
+                                    MantaButton::new(("sd-grant-scope", i))
                                         .label(sc.label())
-                                        .small()
                                         .ghost()
                                         .selected(self.grant_scope == sc)
                                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2116,7 +2113,7 @@ impl ServerDashboardView {
                                         IconName::RefreshCw,
                                         "Reload table list",
                                     )
-                                    .xsmall()
+                                    .size(ButtonSize::IconSm)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.load_tables(cx);
                                     })),
@@ -2138,9 +2135,8 @@ impl ServerDashboardView {
                             .gap_1()
                             .children(avail.iter().enumerate().map(|(i, &pr)| {
                                 let on = self.grant_privileges.contains(&pr);
-                                Button::new(("sd-priv", i))
+                                MantaButton::new(("sd-priv", i))
                                     .label(pr.label())
-                                    .small()
                                     .ghost()
                                     .selected(on)
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2251,7 +2247,7 @@ impl ServerDashboardView {
                                 )
                                 .child(
                                     icon_button("sd-dismiss-grant-status", IconName::Close, "Dismiss")
-                                        .xsmall()
+                                        .size(ButtonSize::IconSm)
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.grant_status = None;
                                             cx.notify();
