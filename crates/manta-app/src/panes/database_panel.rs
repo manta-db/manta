@@ -437,7 +437,7 @@ pub(super) fn section_count_heading(
             d.cursor_pointer()
                 .hover(|s| s.bg(rgb(p.hover)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.toggle_tree_node(toggle_key.clone(), cx);
+                    this.toggle_tree_row(toggle_key.clone(), cx);
                 }))
         })
         .child(
@@ -553,7 +553,7 @@ fn saved_queries(
         return div();
     }
     let collapse_key = format!("saved:{}", key.as_slug());
-    let collapsed = !filtered.query_active && shell.is_tree_node_collapsed(&collapse_key);
+    let collapsed = !filtered.query_active && !shell.tree_node_open(&collapse_key);
     div()
         .child(section_count_heading(
             collapse_key,
@@ -760,7 +760,7 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
     let (header, depth, schema_collapsed) = match &group.schema {
         Some(schema) if with_schema => {
             let collapse_key = format!("schema:{}:{schema}", key.as_slug());
-            let collapsed = !query_active && shell.is_tree_node_collapsed(&collapse_key);
+            let collapsed = !query_active && !shell.tree_node_open(&collapse_key);
             let toggle_key = collapse_key;
             let has_context_menu = !matches!(engine, EngineKind::Redis | EngineKind::MongoDb);
             let schema_row = row(0)
@@ -775,7 +775,7 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
                 .when(!query_active, |r| {
                     r.cursor_pointer()
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.toggle_tree_node(toggle_key.clone(), cx);
+                            this.toggle_tree_row(toggle_key.clone(), cx);
                         }))
                 })
                 .child(
@@ -897,7 +897,7 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
                     }))
                 });
                 let collapse_key = format!("kind:{}:{schema_key}:{}", key.as_slug(), kind.kind);
-                let collapsed = !query_active && shell.is_tree_node_collapsed(&collapse_key);
+                let collapsed = !query_active && !shell.tree_node_open(&collapse_key);
                 div()
                     .child(section_count_heading(
                         collapse_key,
@@ -976,7 +976,7 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
                     .unwrap_or(g.items.len());
                 let collapse_key =
                     format!("routine:{}:{schema_key}:{}", key.as_slug(), g.kind.as_str());
-                let collapsed = !query_active && shell.is_tree_node_collapsed(&collapse_key);
+                let collapsed = !query_active && !shell.tree_node_open(&collapse_key);
                 div()
                     .child(section_count_heading(
                         collapse_key,
@@ -1430,7 +1430,7 @@ fn linked_sql_folder_section(
         .is_some_and(|(k, _, _)| k == key);
     let force_expand = !q.is_empty() || has_new_sql_input;
     let collapse_key = format!("linked-sql:{}", key.as_slug());
-    let collapsed = !force_expand && shell.is_tree_node_collapsed(&collapse_key);
+    let collapsed = !force_expand && !shell.tree_node_open(&collapse_key);
     let toggle_key = collapse_key;
     let new_key = key.clone();
     let refresh_key = key.clone();
@@ -1450,7 +1450,7 @@ fn linked_sql_folder_section(
             d.cursor_pointer()
                 .hover(|s| s.bg(rgb(p.hover)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.toggle_tree_node(toggle_key.clone(), cx);
+                    this.toggle_tree_row(toggle_key.clone(), cx);
                 }))
         })
         .child(
@@ -1682,7 +1682,7 @@ fn table_folders_section(
             .is_some_and(|(k, f)| k == key && f == folder_name);
         let non_empty = !objects.is_empty();
         let folder_collapse_key = format!("folder:{}:{folder_name}", key.as_slug());
-        let folder_collapsed = q.is_empty() && shell.is_tree_node_collapsed(&folder_collapse_key);
+        let folder_collapsed = q.is_empty() && !shell.tree_node_open(&folder_collapse_key);
         let toggle_folder_key = folder_collapse_key;
         let header = row(0)
             .id(SharedString::from(format!("table-folder-{folder_name}")))
@@ -1691,7 +1691,7 @@ fn table_folders_section(
                 r.cursor_pointer()
                     .hover(|s| s.bg(rgb(p.hover)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.toggle_tree_node(toggle_folder_key.clone(), cx);
+                        this.toggle_tree_row(toggle_folder_key.clone(), cx);
                     }))
             })
             .child(
@@ -1832,7 +1832,7 @@ fn table_folders_section(
     let query_active = !q.is_empty();
     let collapse_key = format!("folders:{}", key.as_slug());
     let collapsed =
-        !query_active && new_folder_row.is_none() && shell.is_tree_node_collapsed(&collapse_key);
+        !query_active && new_folder_row.is_none() && !shell.tree_node_open(&collapse_key);
     div()
         .child(section_count_heading(
             collapse_key,

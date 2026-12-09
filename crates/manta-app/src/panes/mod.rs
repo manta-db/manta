@@ -246,8 +246,10 @@ pub struct Shell {
     pub(crate) new_folder_input: Option<(WorktreeKey, String, Entity<InputState>, Subscription)>,
     /// Pending inline confirmation before deleting a non-empty virtual table folder.
     pub(crate) confirm_delete_folder: Option<(WorktreeKey, String)>,
-    /// Collapsed schema/section/folder keys in the active database Explorer tree.
-    collapsed_tree_nodes: HashSet<String>,
+    /// Tree row ids whose open state differs from `db_tree::default_open`.
+    tree_toggled: HashSet<String>,
+    /// Connection whose first activated database should be expanded in the tree: (section, conn).
+    pending_tree_section: Option<(String, String)>,
     /// Whether the bottom-left Explorer Help popover is open.
     pub(crate) help_menu_open: bool,
     /// Brief "Copied" feedback shown on the Explorer footer version label after copying info.
@@ -562,7 +564,8 @@ impl Shell {
             new_sql_input: None,
             new_folder_input: None,
             confirm_delete_folder: None,
-            collapsed_tree_nodes: HashSet::new(),
+            tree_toggled: HashSet::new(),
+            pending_tree_section: None,
             help_menu_open: false,
             version_copied: false,
             version_copied_seq: 0,
@@ -1492,6 +1495,14 @@ impl Shell {
         self.data_file_view = None;
         if self.state.active_worktree_key() != Some(&key) {
             self.state.select_worktree(key.clone());
+        }
+        if let Some((section, conn)) = &self.pending_tree_section
+            && *conn == key.connection_id
+        {
+            let (section, conn) = (section.clone(), conn.clone());
+            self.set_tree_row_open(&format!("{section}|{conn}|{}", key.database), true);
+            self.set_tree_row_open(&format!("{section}|{conn}"), true);
+            self.pending_tree_section = None;
         }
         if !matches!(
             self.objects.get(&key),
@@ -5617,15 +5628,89 @@ impl Shell {
         cx.notify();
     }
 
-    pub(crate) fn is_tree_node_collapsed(&self, key: &str) -> bool {
-        self.collapsed_tree_nodes.contains(key)
+    pub(crate) fn tree_node_open(&self, id: &str) -> bool {
+        manta_app::db_tree::is_open(id, &self.tree_toggled)
     }
 
-    pub(crate) fn toggle_tree_node(&mut self, key: String, cx: &mut Context<Self>) {
-        if !self.collapsed_tree_nodes.remove(&key) {
-            self.collapsed_tree_nodes.insert(key);
+    pub(crate) fn toggle_tree_row(&mut self, id: String, cx: &mut Context<Self>) {
+        if !self.tree_toggled.remove(&id) {
+            self.tree_toggled.insert(id);
         }
         cx.notify();
+    }
+
+    /// Makes `is_open(id) == open` by inserting/removing the override. Does not notify.
+    pub(crate) fn set_tree_row_open(&mut self, id: &str, open: bool) {
+        if manta_app::db_tree::default_open(id) == open {
+            self.tree_toggled.remove(id);
+        } else {
+            self.tree_toggled.insert(id.to_string());
+        }
+    }
+
+    // Used by the sidebar tree (Task 5).
+    #[allow(dead_code)]
+    pub(crate) fn expand_connection(&mut self, section: &str, conn_id: String, cx: &mut Context<Self>) {
+        self.set_tree_row_open(&format!("{section}|{conn_id}"), true);
+        if matches!(self.databases.get(&conn_id), None | Some(Loadable::Failed(_))) {
+            self.load_databases(conn_id, cx);
+        }
+        cx.notify();
+    }
+
+    // Used by the sidebar tree (Task 5).
+    #[allow(dead_code)]
+    pub(crate) fn expand_database(&mut self, section: &str, key: WorktreeKey, cx: &mut Context<Self>) {
+        self.set_tree_row_open(&format!("{section}|{}|{}", key.connection_id, key.database), true);
+        if !matches!(
+            self.objects.get(&key),
+            Some(Loadable::Loading | Loadable::Ready(_))
+        ) {
+            self.load_objects(key.clone(), cx);
+        }
+        self.refresh_linked_sql_folder(&key, cx);
+        cx.notify();
+    }
+
+    // Used by the sidebar tree (Task 5).
+    #[allow(dead_code)]
+    pub(crate) fn click_connection(&mut self, section: &str, conn_id: String, cx: &mut Context<Self>) {
+        self.pending_tree_section = Some((section.to_string(), conn_id.clone()));
+        self.select_connection(conn_id.clone(), cx);
+        self.set_tree_row_open(&format!("{section}|{conn_id}"), true);
+        cx.notify();
+    }
+
+    // Used by the sidebar tree (Task 5).
+    #[allow(dead_code)]
+    pub(crate) fn click_database(&mut self, section: &str, key: WorktreeKey, cx: &mut Context<Self>) {
+        self.select_worktree(key.clone(), cx);
+        self.set_tree_row_open(&format!("{section}|{}|{}", key.connection_id, key.database), true);
+        cx.notify();
+    }
+
+    // Used by the sidebar tree (Task 5).
+    #[allow(dead_code)]
+    pub(crate) fn collapse_all_tree(&mut self, cx: &mut Context<Self>) {
+        self.tree_toggled.clear();
+        cx.notify();
+    }
+
+    // Used by the sidebar tree (Task 5).
+    #[allow(dead_code)]
+    pub(crate) fn refresh_database(&mut self, key: WorktreeKey, cx: &mut Context<Self>) {
+        self.load_objects(key.clone(), cx);
+        self.refresh_linked_sql_folder(&key, cx);
+    }
+
+    /// Selects `key` unless already active; false when the select was refused (modal, dirty file).
+    // Used by the sidebar tree (Task 5).
+    #[allow(dead_code)]
+    pub(crate) fn ensure_worktree_active(&mut self, key: &WorktreeKey, cx: &mut Context<Self>) -> bool {
+        if self.state.active_worktree_key() != Some(key) {
+            self.select_worktree(key.clone(), cx);
+        }
+        self.state.active_worktree_key() == Some(key)
     }
 
     /// Toggles the `favorite` flag on connection `id` without touching the OS keyring.

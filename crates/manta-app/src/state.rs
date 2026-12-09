@@ -977,6 +977,12 @@ impl WorkspaceState {
         self.active_worktree = Some(key);
     }
 
+    /// Activates `key`, then opens `object` there (tree clicks may target an inactive database).
+    pub fn select_and_open_object(&mut self, key: &WorktreeKey, object: String) -> TabId {
+        self.select_worktree(key.clone());
+        self.worktree_mut(key).open_object(object)
+    }
+
     /// Picks the initial database when `list_databases()` finishes for `connection_id`:
     /// 1. `last_database` used on `connection_id` (if in `dbs`),
     /// 2. `default_database` (if `Some(non_empty)` and in `dbs`),
@@ -1421,6 +1427,18 @@ fn sql_literal(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn select_and_open_object_activates_its_database() {
+        let mut ws = WorkspaceState::default();
+        let a = WorktreeKey::new("c1", "shop");
+        let b = WorktreeKey::new("c1", "crm");
+        ws.select_worktree(a.clone());
+        let tab = ws.select_and_open_object(&b, "public.orders".into());
+        assert_eq!(ws.active_worktree_key(), Some(&b));
+        assert_eq!(ws.worktree(&b).unwrap().active_tab(), Some(tab));
+        assert!(ws.worktree(&a).unwrap().tabs.is_empty());
+    }
 
     #[test]
     fn open_jump_always_opens_new_tab() {
