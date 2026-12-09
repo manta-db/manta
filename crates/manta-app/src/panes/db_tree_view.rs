@@ -321,8 +321,12 @@ impl Shell {
             .when(r.focusable, |d| {
                 d.on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                         this.tree_cursor = Some(cursor_id.clone());
+                        // An inline input or button under the pointer took focus already.
+                        if !window.default_prevented() {
+                            this.tree_focus.focus(window, cx);
+                        }
                         cx.notify();
                     }),
                 )
@@ -655,6 +659,7 @@ impl Shell {
                 routine_icon(routine.kind),
                 routine.clone(),
                 &query,
+                true,
                 cx,
             ),
             RowKind::Footnote => div()
@@ -720,7 +725,7 @@ impl Shell {
             .when(active, |d| d.bg(rgb(p.selected)))
             .when(!active, |d| d.hover(|s| s.bg(rgb(p.hover))))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.focus.focus(window, cx);
+                this.tree_focus.focus(window, cx);
                 this.click_database(&click_section, click_key.clone(), cx);
             }))
             .context_menu(menu())

@@ -475,6 +475,7 @@ impl Shell {
                 .clean_on_escape()
         });
         let focus = cx.focus_handle();
+        let tree_focus = cx.focus_handle();
         let queries_path = services.data_dir.join("queries.json");
         let mut queries = QueryLibrary::load(&queries_path, now_ms());
         let store = HistoryStore::open(&services.data_dir.join("history.db"), now_ms());
@@ -531,6 +532,9 @@ impl Shell {
                 InputEvent::PressEnter { .. } => shell.activate_filter_target(cx),
                 _ => {}
             }),
+            // The tree's cursor ring shows only while it has focus; the sidebar is a cached view.
+            cx.on_focus(&tree_focus, window, |_, _, cx| cx.notify()),
+            cx.on_blur(&tree_focus, window, |_, _, cx| cx.notify()),
             // A closed tab or another worktree's hidden terminal leaves nothing focused. An
             // open modal keeps keyboard focus before ever falling back to the shell.
             cx.on_focus_lost(window, |shell, window, cx| {
@@ -572,7 +576,7 @@ impl Shell {
             tree_rows: Vec::new(),
             tree_list: ListState::new(0, ListAlignment::Top, px(200.)),
             tree_enter: None,
-            tree_focus: cx.focus_handle(),
+            tree_focus,
             tree_cursor: None,
             tree_sections: HashMap::new(),
             help_menu_open: false,

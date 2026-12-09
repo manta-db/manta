@@ -963,7 +963,7 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
                         d.children(
                             g.items
                                 .into_iter()
-                                .map(|r| routine_row(row(depth), key, icon, r, "", cx)),
+                                .map(|r| routine_row(row(depth), key, icon, r, "", false, cx)),
                         )
                     })
             }))
@@ -977,6 +977,8 @@ pub(super) fn routine_row(
     icon: IconName,
     routine: RoutineInfo,
     query: &str,
+    // In the sidebar tree (a click focuses the tree) rather than the Database panel.
+    in_tree: bool,
     cx: &Context<Shell>,
 ) -> AnyElement {
     let p = palette(cx);
@@ -1016,7 +1018,11 @@ pub(super) fn routine_row(
                 }),
         )
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-            this.focus.focus(window, cx);
+            if in_tree {
+                this.tree_focus.focus(window, cx);
+            } else {
+                this.focus.focus(window, cx);
+            }
             if this.ensure_worktree_active(&target, cx) {
                 this.open_routine(&target, open.clone(), cx);
             }
@@ -1105,6 +1111,8 @@ pub(super) fn object_row(
 ) -> AnyElement {
     let p = palette(cx);
     let (icon, target, object) = (ctx.open_icon, ctx.key.clone(), ctx.object.clone());
+    // Only the Database panel's rows have no section; a tree row's click focuses the tree.
+    let in_tree = !ctx.section.is_empty();
     let payload = DraggedObject {
         key: ctx.key.clone(),
         object: ctx.object.clone(),
@@ -1135,7 +1143,11 @@ pub(super) fn object_row(
     )
     .children(trailing)
     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-        this.focus.focus(window, cx);
+        if in_tree {
+            this.tree_focus.focus(window, cx);
+        } else {
+            this.focus.focus(window, cx);
+        }
         if this.ensure_worktree_active(&target, cx) {
             this.open_object(&target, object.clone(), cx);
         }
