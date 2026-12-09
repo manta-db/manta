@@ -26,7 +26,7 @@ use manta_app::ui::components::{
 };
 use manta_app::ui::shortcuts::SHORTCUTS_SHORTCUT_LABEL;
 use manta_app::ui::theme_runtime::{palette, ui_scale_factor};
-use manta_app::ui::tokens::{Palette, SIDEBAR_HEADER_HEIGHT, TypeRole, canvas_color};
+use manta_app::ui::tokens::{Palette, SIDEBAR_HEADER_HEIGHT, TypeRole, canvas_color, field_fill, field_hover_fill};
 use manta_core::connection::{AccessMode, ConnectionConfig, WorktreeKey};
 
 use super::Shell;
@@ -48,11 +48,6 @@ const SETTINGS_TOOLTIP: &str = if cfg!(target_os = "macos") {
 };
 
 const SEARCH_HINT: &str = if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl K" };
-
-/// Fill for sidebar inputs: a touch lighter than the canvas the sidebar shares.
-fn field_fill(p: &Palette) -> u32 {
-    composite(p.text, 0.06, canvas_color(p))
-}
 
 const DOCS_URL: &str = "https://github.com/manta-db/manta#readme";
 const CHANGELOG_URL: &str = "https://github.com/manta-db/manta/releases";
@@ -127,7 +122,7 @@ fn header(
                 .corner_md()
                 .bg(rgb(field_fill(p)))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(composite(p.text, 0.10, canvas_color(p)))))
+                .hover(|s| s.bg(rgb(field_hover_fill(p))))
                 .type_role(TypeRole::Secondary)
                 .text_color(rgb(p.muted))
                 // A press here must not start a window move.

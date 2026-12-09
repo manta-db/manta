@@ -1,5 +1,5 @@
 use manta_app::ui::tokens::{
-    RADIUS_LG, RADIUS_MD, RADIUS_SM, canvas_color, TAB_ROW_HEIGHT, PANE_HEADER_HEIGHT,
+    RADIUS_LG, RADIUS_MD, RADIUS_SM, canvas_color, field_fill, field_hover_fill, TAB_ROW_HEIGHT, PANE_HEADER_HEIGHT,
     PANE_FOOTER_HEIGHT, STATUS_BAR_HEIGHT, SIDEBAR_HEADER_HEIGHT, CARD_GAP,
     BASE_REM_PX, DARK, DEFAULT_MONO_FONT_SIZE, EXPLORER_DEFAULT_WIDTH, EXPLORER_MAX_WIDTH,
     EXPLORER_MIN_WIDTH, GridDensity, LIGHT, MAX_MONO_FONT_SIZE, MIN_MONO_FONT_SIZE,
@@ -161,6 +161,17 @@ fn canvas_is_darker_than_bg_and_keeps_text_aa_on_every_builtin_theme() {
         assert_ne!(c, p.bg, "{}", def.name);
         assert!(luminance(c) < luminance(p.bg), "{}", def.name);
         assert!(contrast(p.text, c) >= 4.5 && contrast(p.muted, c) >= 4.5, "{}", def.name);
+    }
+}
+
+#[test]
+fn muted_text_keeps_aa_on_search_field_fills_on_every_builtin_theme() {
+    for def in manta_app::ui::theme_catalog::built_in_themes() {
+        let p = manta_app::ui::theme_catalog::derive_palette(&def);
+        for (name, fill) in [("fill", field_fill(&p)), ("hover", field_hover_fill(&p))] {
+            let c = contrast(p.muted, fill);
+            assert!(c >= 4.5, "{} {name}: muted/field contrast {c}", def.name);
+        }
     }
 }
 

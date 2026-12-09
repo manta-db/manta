@@ -430,6 +430,16 @@ pub fn canvas_color(p: &Palette) -> u32 {
     blend_rgb(0x000000, p.bg, if p.is_dark() { 0.30 } else { 0.05 })
 }
 
+/// Fill of sidebar inputs and the header search field: the card surface at 60% over the canvas (lighter than the canvas, so muted text keeps AA).
+pub fn field_fill(p: &Palette) -> u32 {
+    blend_rgb(p.bg, canvas_color(p), 0.6)
+}
+
+/// Hover fill of the header search field: the card surface at 90% over the canvas.
+pub fn field_hover_fill(p: &Palette) -> u32 {
+    blend_rgb(p.bg, canvas_color(p), 0.9)
+}
+
 /// Composite `fg` at `alpha` (`0.0..=1.0`) over opaque `bg` (`0xRRGGBB`).
 pub fn blend_rgb(fg: u32, bg: u32, alpha: f32) -> u32 {
     let alpha = alpha.clamp(0.0, 1.0);

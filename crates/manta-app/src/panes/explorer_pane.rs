@@ -24,7 +24,7 @@ use manta_app::ui::components::{
     ACCESS_PILL_ALPHA, composite, engine_badge, env_dot, ghost_button, icon_button,
 };
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::{Palette, TypeRole};
+use manta_app::ui::tokens::{Palette, TypeRole, canvas_color};
 use manta_core::connection::{ConnectionConfig, EngineKind, WorktreeKey};
 
 use super::Shell;
@@ -868,7 +868,7 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
                             .corner_sm()
                             .type_role(TypeRole::Micro)
                             .bg(rgb(if is_active {
-                                composite(p.accent, ACCESS_PILL_ALPHA, p.sidebar)
+                                composite(p.accent, ACCESS_PILL_ALPHA, canvas_color(p))
                             } else {
                                 p.hover
                             }))
