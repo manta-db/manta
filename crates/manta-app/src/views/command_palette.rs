@@ -139,6 +139,7 @@ fn item_icon(item: &PaletteItem) -> IconName {
             AppAction::LinkSqlFolder => IconName::Folder,
             AppAction::OpenSettings => IconName::Settings,
             AppAction::OpenShortcuts => IconName::Keyboard,
+            AppAction::ShowSettledTabs => IconName::Archive,
         },
         (PaletteKind::Connection, _) => IconName::Server,
         (PaletteKind::Database, _) => IconName::Database,

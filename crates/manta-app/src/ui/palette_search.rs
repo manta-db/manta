@@ -98,6 +98,8 @@ pub enum AppAction {
     OpenSettings,
     /// Opens the Keyboard Shortcuts reference dialog.
     OpenShortcuts,
+    /// Opens the tab row's menu of settled tabs.
+    ShowSettledTabs,
 }
 
 impl AppAction {

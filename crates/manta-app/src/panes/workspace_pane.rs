@@ -14,6 +14,7 @@ use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use manta_app::ui::menu::{ContextMenuExt as _, Menu, MenuItem};
 use gpui_kit::component::Icon;
+use gpui_kit::component::popover::Popover;
 use manta_app::agent_status::AgentState;
 use gpui_kit::component::input::Input;
 use manta_app::ui::components::{InputSize, MantaInputExt as _};
@@ -31,7 +32,7 @@ use manta_app::ui::chrome::{
 use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{
     card, empty_view, engine_badge, pill, env_dot, focus_on_press, ghost_button, icon_button, tab_row_button,
-    outline_button, primary_button,
+    outline_button, popover_frame, primary_button,
 };
 use manta_app::ui::shortcuts::{effective_shortcut_label, shortcut_reference_entries};
 use manta_app::ui::theme_runtime::{current_ui_prefs, mono_font, palette, with_alpha};
@@ -44,7 +45,7 @@ use manta_core::connection::{ConnectionConfig, WorktreeKey};
 use super::{Shell, database_panel};
 use crate::views::connection_hub;
 use crate::views::import_status::{self, ImportToastActions};
-use crate::views::plus_menu::plus_menu;
+use crate::views::plus_menu::{menu_item, plus_menu};
 use crate::views::right_dock;
 use crate::views::routine_view::routine_icon;
 use crate::views::window_frame;
@@ -226,7 +227,22 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
     let Some((key, worktree)) = shown_worktree(shell) else {
         return pane.child(render_pending_connection(shell, conn, cx));
     };
-    let body = if worktree.tabs.is_empty() {
+    let layouts = worktree.layouts();
+    let body = if !layouts.tabs().is_empty() && layouts.shown_tabs().is_empty() {
+        let n = layouts.settled_count();
+        empty_view(IconName::SquareCode, "No open tabs".to_string(), cx)
+            .child(
+                ghost_button(
+                    "empty-settled",
+                    format!("{n} settled tabs"),
+                    None,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.set_settled_menu_open(true, cx)
+                })),
+            )
+            .into_any_element()
+    } else if worktree.tabs.is_empty() {
         empty_view(
             IconName::SquareCode,
             format!("No open tabs in {} / {}", conn.name, key.database),
@@ -710,6 +726,71 @@ fn plus_slot(shell: &Shell, cx: &mut Context<Shell>) -> Div {
         .child(plus_menu(shell, &shell.plus_menu, cx))
 }
 
+/// The dashed "N settled" chip after the "+", and the menu it opens listing each settled tab
+/// (icon, title, status glyph). `None` while nothing is settled.
+fn settled_chip(
+    shell: &Shell,
+    key: &WorktreeKey,
+    worktree: &WorktreeState,
+    cx: &mut Context<Shell>,
+) -> Option<Popover> {
+    let layouts = worktree.layouts();
+    let n = layouts.settled_count();
+    if n == 0 {
+        return None;
+    }
+    let p = palette(cx);
+    let weak = cx.entity().downgrade();
+    let rows: Vec<AnyElement> = layouts
+        .tabs()
+        .iter()
+        .filter(|l| l.settled.is_some())
+        .map(|layout| {
+            let lead = worktree
+                .layout_lead(layout.id)
+                .and_then(|id| worktree.tabs.iter().find(|t| t.id == id));
+            let title = match (&layout.name, lead) {
+                (Some(name), _) => name.clone(),
+                (None, Some(tab)) => tab_label(shell, key, tab),
+                (None, None) => String::new(),
+            };
+            let icon = lead.map_or(IconName::Terminal, |t| tab_icon(shell, t));
+            let (open_key, id) = (key.clone(), layout.id);
+            menu_item(format!("settled-{}", id.0), icon, &title, cx)
+                .children(layout_status(shell, worktree, id).map(|s| status_glyph(s, &p)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.open_settled_layout(&open_key, id, window, cx)
+                }))
+                .into_any_element()
+        })
+        .collect();
+    let open = shell.settled_menu_open;
+    Some(
+        Popover::new("settled-menu")
+            .anchor(Anchor::TopLeft)
+            .open(open)
+            .on_open_change(move |open, _, cx| {
+                weak.update(cx, |shell, cx| shell.set_settled_menu_open(*open, cx))
+                    .ok();
+            })
+            .trigger(
+                ghost_button("settled-chip", format!("{n} settled"), None)
+                    .border_1()
+                    .border_dashed()
+                    .border_color(rgb(p.border))
+                    .selected(open),
+            )
+            .map(|pop| popover_frame(pop, cx))
+            .child(
+                div()
+                    .w(ui_rem(260.))
+                    .flex()
+                    .flex_col()
+                    .children(rows),
+            ),
+    )
+}
+
 /// The worktree whose layouts the center shows: none while a data file is open, on the hub, or
 /// while the selected connection has no active database.
 /// The first tab is active and sits on the content surface's left edge, so the surface's
@@ -831,6 +912,7 @@ pub fn tab_row(
         .children(items)
         .child(on_resize);
     let plus = shown.map(|_| plus_slot(shell, cx));
+    let settled_chip = shown.and_then(|(key, worktree)| settled_chip(shell, key, worktree, cx));
     let mut spacer = window_frame::drag_region("tab-row-drag", window, cx)
         .flex_1()
         // The window stays draggable from the row however many layouts are open.
@@ -884,6 +966,7 @@ pub fn tab_row(
         .children(leading)
         .child(tab_list)
         .children(plus)
+        .children(settled_chip)
         .child(spacer)
         .child(right_dock::panel_toggles(shell, cx))
         .when(chrome.show_controls, |d| {

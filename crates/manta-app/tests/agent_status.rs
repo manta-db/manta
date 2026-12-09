@@ -162,3 +162,13 @@ fn codex_word_title_restarts_working_after_idle_hook() {
     t.on_title("[ ! ] c", 30);
     assert_eq!(t.state(), AgentState::Working);
 }
+
+#[test]
+fn turned_needs_you_only_on_the_transition() {
+    use AgentState::*;
+    assert!(turned_needs_you(Working, NeedsYou));
+    assert!(turned_needs_you(Idle, NeedsYou));
+    assert!(!turned_needs_you(NeedsYou, NeedsYou));
+    assert!(!turned_needs_you(NeedsYou, Working));
+    assert!(!turned_needs_you(Working, Done));
+}

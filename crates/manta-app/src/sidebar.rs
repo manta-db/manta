@@ -26,6 +26,8 @@ pub struct AgentRow {
     pub changed_at_ms: u64,
     /// Pending Manta approvals, for the count badge.
     pub pending: usize,
+    /// Its tab is out of the tab row.
+    pub settled: bool,
 }
 
 /// The connection name, or its id while the connection list is not loaded or the connection is gone,

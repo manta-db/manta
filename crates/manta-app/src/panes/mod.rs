@@ -387,6 +387,8 @@ pub struct Shell {
     /// The session history in the drawer is unfolded.
     /// The tab strip's "+" menu.
     plus_menu: PlusMenuState,
+    /// The tab row's settled-tabs menu is open.
+    settled_menu_open: bool,
     /// The tab being dragged and where it would land (set by drag-move handlers).
     tab_drag: Option<TabDrag>,
     /// Where the table being dragged from the Database panel would land.
@@ -623,6 +625,7 @@ impl Shell {
             explorer_slot,
             database_slot,
             plus_menu,
+            settled_menu_open: false,
             tab_drag: None,
             object_drop: None,
             palette,
@@ -1012,6 +1015,12 @@ impl Shell {
                     state: agent.tracker.state(),
                     changed_at_ms: agent.tracker.changed_at(),
                     pending: self.pending_approvals(session_id),
+                    settled: self.state.worktree(&agent.worktree).is_some_and(|wt| {
+                        wt.layouts()
+                            .layout_of(agent.tab)
+                            .and_then(|l| wt.layouts().get(l))
+                            .is_some_and(|l| l.settled.is_some())
+                    }),
                 })
             })
             .collect()
@@ -1080,7 +1089,7 @@ impl Shell {
             }
             if agent.approval_pending != pending {
                 agent.approval_pending = pending;
-                agent.tracker.set_approval_pending(pending, now);
+                self.track_status(&id, |tracker| tracker.set_approval_pending(pending, now));
             }
         }
         self.ensure_status_timer(cx);
@@ -1105,15 +1114,30 @@ impl Shell {
         status: manta_core::ipc::ReportedStatus,
         cx: &mut Context<Self>,
     ) {
+        if self.agents.get(session_id).is_none_or(|a| &a.worktree != worktree) {
+            return;
+        }
+        self.track_status(session_id, |tracker| tracker.on_hook(status.into(), now_ms()));
+        self.ensure_status_timer(cx);
+        cx.notify();
+    }
+
+    /// Runs `change` on an agent's tracker. When that turns it NeedsYou, its layout leaves the
+    /// settled set (a pending approval is never hidden); nothing is activated or focused.
+    fn track_status(&mut self, session_id: &str, change: impl FnOnce(&mut StatusTracker)) {
         let Some(agent) = self.agents.get_mut(session_id) else {
             return;
         };
-        if &agent.worktree != worktree {
+        let before = agent.tracker.state();
+        change(&mut agent.tracker);
+        if !manta_app::agent_status::turned_needs_you(before, agent.tracker.state()) {
             return;
         }
-        agent.tracker.on_hook(status.into(), now_ms());
-        self.ensure_status_timer(cx);
-        cx.notify();
+        let (key, tab) = (agent.worktree.clone(), agent.tab);
+        let worktree = self.state.worktree_mut(&key);
+        if let Some(layout) = worktree.layouts().layout_of(tab) {
+            worktree.unsettle_layout(layout);
+        }
     }
 
     /// Starts the 500ms status tick unless it runs or nothing needs it; it stops once nothing
@@ -1635,6 +1659,25 @@ impl Shell {
         cx.notify();
     }
 
+    pub(crate) fn set_settled_menu_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.settled_menu_open = open;
+        cx.notify();
+    }
+
+    /// Settled tab picked from the menu: it returns to the row and becomes active, focused like
+    /// a tab click.
+    pub(crate) fn open_settled_layout(
+        &mut self,
+        key: &WorktreeKey,
+        id: LayoutId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settled_menu_open = false;
+        self.activate_layout(key, id, window, cx);
+        cx.notify();
+    }
+
     pub(crate) fn set_plus_custom_open(
         &mut self,
         open: bool,
@@ -1999,10 +2042,10 @@ impl Shell {
             let session_id = session_id.clone();
             cx.subscribe(&terminal, move |shell, terminal, _: &TerminalTitleChanged, cx| {
                 let title = terminal.read(cx).title();
+                if let Some(title) = &title {
+                    shell.track_status(&session_id, |tracker| tracker.on_title(title, now_ms()));
+                }
                 if let Some(agent) = shell.agents.get_mut(&session_id) {
-                    if let Some(title) = &title {
-                        agent.tracker.on_title(title, now_ms());
-                    }
                     agent.title = title;
                 }
                 shell.ensure_status_timer(cx);
@@ -4160,6 +4203,7 @@ impl Shell {
             }
             AppAction::OpenSettings => self.open_settings_dialog(window, cx),
             AppAction::OpenShortcuts => self.open_shortcuts_dialog(window, cx),
+            AppAction::ShowSettledTabs => self.settled_menu_open = true,
         }
         cx.notify();
     }
@@ -4278,6 +4322,18 @@ impl Shell {
             AppAction::OpenAiAgentSettings,
         ));
         items.push(action("Open Approvals", None, AppAction::OpenApprovals));
+        if let Some(n) = active
+            .as_ref()
+            .and_then(|k| self.state.worktree(k))
+            .map(|wt| wt.layouts().settled_count())
+            .filter(|n| *n > 0)
+        {
+            items.push(action(
+                "Show Settled Tabs",
+                Some(format!("{n} settled")),
+                AppAction::ShowSettledTabs,
+            ));
+        }
         items.push(action("MCP Server…", None, AppAction::OpenMcpServer));
         if self.active_export_slot(cx).is_some() {
             items.push(action(

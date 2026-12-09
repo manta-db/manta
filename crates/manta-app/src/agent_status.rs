@@ -35,6 +35,12 @@ impl AgentState {
     }
 }
 
+/// A change from `before` to `after` that puts the agent in front of the user: a settled tab
+/// must return to the row.
+pub fn turned_needs_you(before: AgentState, after: AgentState) -> bool {
+    before != AgentState::NeedsYou && after == AgentState::NeedsYou
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reported {
     Working,

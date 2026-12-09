@@ -369,6 +369,11 @@ impl Layouts {
             .collect()
     }
 
+    /// How many layouts are out of the tab row.
+    pub fn settled_count(&self) -> usize {
+        self.tabs.len() - self.shown_tabs().len()
+    }
+
     pub fn nth_shown(&self, n: usize) -> Option<LayoutId> {
         self.shown_tabs().get(n).copied()
     }

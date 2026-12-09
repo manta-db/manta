@@ -4,6 +4,7 @@ use manta_core::connection::WorktreeKey;
 
 fn row(id: &str, state: AgentState, pending: usize, changed: u64) -> AgentRow {
     AgentRow {
+        settled: false,
         session_id: id.into(),
         worktree: WorktreeKey::new("c", "db"),
         title: "t".into(),

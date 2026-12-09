@@ -340,3 +340,22 @@ fn palette_lists_settings_and_shortcuts_actions() {
         PaletteTarget::Action(AppAction::OpenShortcuts)
     );
 }
+
+#[test]
+fn show_settled_tabs_is_in_palette() {
+    let items = vec![
+        item("orders", PaletteKind::Table),
+        PaletteItem {
+            title: "Show Settled Tabs".into(),
+            subtitle: None,
+            kind: PaletteKind::Action,
+            target: PaletteTarget::Action(AppAction::ShowSettledTabs),
+        },
+    ];
+    let found = search(&items, "settled", Some(PaletteKind::Action));
+    assert_eq!(found, [1]);
+    assert_eq!(
+        items[found[0]].target,
+        PaletteTarget::Action(AppAction::ShowSettledTabs)
+    );
+}

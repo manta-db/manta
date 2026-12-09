@@ -541,6 +541,15 @@ fn agent_row(
                 .truncate()
                 .child(row.title),
         )
+        .when(row.settled, |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .type_role(TypeRole::Micro)
+                    .text_color(rgb(p.muted))
+                    .child("settled"),
+            )
+        })
         .child(
             div()
                 .flex_1()
