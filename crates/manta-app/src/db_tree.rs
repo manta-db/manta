@@ -683,8 +683,13 @@ impl Builder<'_, '_> {
                     continue;
                 }
                 for r in &g.items {
+                    // Triggers on different tables can share a name.
+                    let name = match &r.table {
+                        Some(t) => format!("{t}.{}", r.display_name()),
+                        None => r.display_name(),
+                    };
                     self.push(
-                        format!("{sid}|f:{}:{}", g.kind.as_str(), r.display_name()),
+                        format!("{sid}|f:{}:{name}", g.kind.as_str()),
                         kd + 1,
                         RowKind::Routine {
                             key: (*key).clone(),
@@ -1307,6 +1312,40 @@ mod tests {
             .collect();
         assert_eq!(routine_ids.len(), 2);
         assert_ne!(routine_ids[0], routine_ids[1]);
+    }
+
+    #[test]
+    fn same_named_triggers_on_two_tables_get_distinct_ids_and_navigate() {
+        let c = conn("c1", EngineKind::MySql);
+        let key = WorktreeKey::new("c1", "shop");
+        let mut m = mysql_shop();
+        let r = |kind, name: &str, table: Option<&str>| RoutineInfo {
+            kind,
+            schema: None,
+            name: name.into(),
+            signature: None,
+            table: table.map(str::to_string),
+        };
+        m.2.insert(
+            key,
+            Loadable::Ready(vec![
+                r(RoutineKind::Trigger, "audit", Some("orders")),
+                r(RoutineKind::Trigger, "audit", Some("users")),
+                r(RoutineKind::Trigger, "zz", None),
+            ]),
+        );
+        let toggled = set(&[uid("c1"), uid("c1|shop")]);
+        let rows = build_rows(&input(vec![ungrouped(&c)], &m), &toggled, "").rows;
+        let t: Vec<_> = rows
+            .iter()
+            .filter(|r| matches!(r.kind, RowKind::Routine { .. }))
+            .map(|r| r.id.clone())
+            .collect();
+        assert_eq!(t.len(), 3);
+        assert_ne!(t[0], t[1]);
+        assert!(t[2].ends_with("|f:trigger:zz"));
+        assert_eq!(navigate(&rows, Some(&t[0]), NavKey::Down), focus(&t[1]));
+        assert_eq!(navigate(&rows, Some(&t[1]), NavKey::Down), focus(&t[2]));
     }
 
     fn extras_for(m: &mut Maps, c: &str, db: &str, x: DbExtras) {
