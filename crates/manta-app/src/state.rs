@@ -132,6 +132,8 @@ pub struct WorktreeState {
     agent_companions: HashMap<String, Vec<TabId>>,
     /// Background layouts an agent open overflowed into, keyed to the agent's layout.
     overflow_from: HashMap<LayoutId, LayoutId>,
+    /// Anchor pane and side for the next pane the user opens (set by the split chords).
+    pub pending_placement: Option<(TabId, SplitSide)>,
 }
 
 /// A card whose approval reached a final state.
@@ -196,7 +198,16 @@ impl WorktreeState {
     pub fn open_tab(&mut self, kind: TabKind) -> TabId {
         let id = self.push_tab(kind);
         self.layouts.push(id, true);
+        self.place_opened(id);
         id
+    }
+
+    /// Moves the just-opened pane `new` beside the pending placement's anchor (if it is still
+    /// open) and clears the placement either way.
+    pub fn place_opened(&mut self, new: TabId) {
+        if let Some((anchor, side)) = self.pending_placement.take() {
+            self.layouts.move_beside(new, anchor, side);
+        }
     }
 
     /// Opens `kind` in a new pane on `side` of pane `target` and focuses it; like
@@ -214,6 +225,8 @@ impl WorktreeState {
     /// Focuses pane `id` and activates its layout; it never moves. False (no change) when `id`
     /// is not open.
     pub fn activate_tab(&mut self, id: TabId) -> bool {
+        // Focusing an existing pane (an open deduped to it) consumes the placement.
+        self.pending_placement = None;
         if let Some(l) = self.layouts.layout_of(id) {
             self.overflow_from.remove(&l);
         }

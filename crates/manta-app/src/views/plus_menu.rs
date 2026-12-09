@@ -13,6 +13,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Selectable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use manta_app::state::SplitSide;
 use manta_app::plus_menu::{PlusAction, PlusAgentItem, PlusEntry};
 use manta_app::ui::brand::agent_icon;
 use manta_app::ui::chrome::{TypeStyleExt as _, ui_rem};
@@ -159,6 +160,22 @@ pub fn plus_menu(shell: &Shell, menu: &PlusMenuState, cx: &mut Context<Shell>) -
         .filter(|e| e.enabled)
         .map(|_| menu.highlight)
         .or_else(|| entries.iter().position(|e| e.enabled));
+    let placement_header = shell
+        .state
+        .active_worktree()
+        .and_then(|wt| wt.pending_placement)
+        .map(|(_, side)| {
+            div()
+                .px_2()
+                .pb_1p5()
+                .type_role(TypeRole::GroupLabel)
+                .text_color(rgb(palette(cx).muted))
+                .child(match side {
+                    SplitSide::Right => "Open Right of Focused Pane",
+                    SplitSide::Down => "Open Below Focused Pane",
+                    _ => "Open Beside Focused Pane",
+                })
+        });
     let rows: Vec<AnyElement> = if entries.is_empty() {
         vec![
             div()
@@ -209,6 +226,7 @@ pub fn plus_menu(shell: &Shell, menu: &PlusMenuState, cx: &mut Context<Shell>) -
                 .w(ui_rem(MENU_WIDTH))
                 .flex()
                 .flex_col()
+                .children(placement_header)
                 .child(
                     div().pb_1p5().child(
                         Input::new(&menu.search)

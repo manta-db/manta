@@ -1353,3 +1353,38 @@ fn close_tab_of_focused_pane_uses_focus_history() {
     assert_eq!(wt.active_tab(), Some(c), "back to the pane focused before");
     assert_layout_valid(&wt);
 }
+
+#[test]
+fn placed_open_lands_beside_anchor() {
+    let mut wt = WorktreeState::default();
+    let a = wt.open_tab(table("a"));
+    wt.pending_placement = Some((a, SplitSide::Right));
+    let q = wt.open_tab(TabKind::Query { draft: String::new(), saved: None });
+    assert_eq!(wt.layouts().layout_of(q), wt.layouts().layout_of(a));
+    assert_eq!(wt.shown_tabs(), vec![a, q]);
+    assert_eq!(wt.active_tab(), Some(q));
+    assert_eq!(wt.pending_placement, None);
+    assert_layout_valid(&wt);
+}
+
+#[test]
+fn placement_survives_agent_open() {
+    let mut wt = WorktreeState::default();
+    let a = wt.open_tab(table("a"));
+    wt.pending_placement = Some((a, SplitSide::Right));
+    wt.open_tab_for_agent(table("b"), None);
+    assert_eq!(wt.pending_placement, Some((a, SplitSide::Right)));
+}
+
+#[test]
+fn stale_placement_is_dropped() {
+    let mut wt = WorktreeState::default();
+    let a = wt.open_tab(table("a"));
+    let keep = wt.open_tab(table("k"));
+    wt.pending_placement = Some((a, SplitSide::Down));
+    wt.close_tab(a);
+    let q = wt.open_tab(table("q"));
+    assert_ne!(wt.layouts().layout_of(q), wt.layouts().layout_of(keep));
+    assert_eq!(wt.pending_placement, None);
+    assert_layout_valid(&wt);
+}

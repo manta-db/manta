@@ -55,7 +55,7 @@ use manta_app::mcp::{
 use manta_app::sql_complete::CompletionSchema;
 use manta_app::query_library::QueryLibrary;
 use manta_app::state::{
-    DropAnchor, DropTarget, LayoutId, PaneDrop, RightDockState, RightDockTab, SplitSide, TabId, TabKind,
+    Direction, DropAnchor, DropTarget, LayoutId, PaneDrop, RightDockState, RightDockTab, SplitSide, TabId, TabKind,
     WorkspaceState, notification_body, now_ms, waiting_count,
 };
 use manta_app::table_ops::{TableOpKind, TableOpState};
@@ -76,6 +76,7 @@ use manta_app::ui::shortcuts::{
     self, CloseOverlay, ClosePane, ExportData, ImportFile, NewQuery, OpenApprovals, OpenCompareSync,
     OpenConnectionHub, OpenErDiagram, OpenPalette, OpenSettings, OpenShortcuts, OpenTable,
     ToggleCompactDensity, ToggleExplorer, ToggleRightDock, ZoomIn, ZoomOut, ZoomReset,
+    CloseTab, FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp, NewTab, NextAgent, NextTab, PrevAgent, PrevTab, RenameTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9, SplitDown, SplitRight, SwapPaneDown, SwapPaneLeft, SwapPaneRight, SwapPaneUp, ZoomPane,
 };
 use manta_app::ui::theme_runtime::{
     ActiveTheme, clear_preview_theme, current_ui_prefs, palette, save_ui_prefs,
@@ -1458,6 +1459,7 @@ impl Shell {
         }
         if !open {
             self.plus_menu.custom_open = false;
+            self.clear_placement();
         }
         self.plus_menu.open = open;
         cx.notify();
@@ -1489,13 +1491,17 @@ impl Shell {
             PlusAction::NewQuery => self.open_query(cx),
             PlusAction::OpenTable => self.open_palette(Some(PaletteKind::Table), window, cx),
             PlusAction::NewTable => self.open_new_table_in_active(window, cx),
-            PlusAction::Approvals => self.toggle_approvals(cx),
+            PlusAction::Approvals => {
+                self.clear_placement();
+                self.toggle_approvals(cx)
+            }
             PlusAction::OpenDbCli => self.launch_db_cli(window, cx),
             PlusAction::OpenErDiagram => self.open_er_diagram_in_active(window, cx),
             PlusAction::OpenCompareSync => self.open_compare_sync_in_active(window, cx),
             PlusAction::OpenServerDashboard => self.open_server_dashboard_in_active(window, cx),
             PlusAction::LaunchAgent { id } => self.launch_agent(id, window, cx),
             PlusAction::ConfigureAiAgents => {
+                self.clear_placement();
                 self.open_settings_route(SettingsRoute::section(SettingsSection::Agents), window, cx)
             }
             PlusAction::CustomCommand => self.launch_agent(AgentId::AdHocCustom, window, cx),
@@ -3639,6 +3645,121 @@ impl Shell {
         self.run_plus_action(action, window, cx);
     }
 
+    /// Drops the active worktree's pending placement (a menu closed without opening anything).
+    fn clear_placement(&mut self) {
+        if let Some(key) = self.state.active_worktree_key().cloned() {
+            self.state.worktree_mut(&key).pending_placement = None;
+        }
+    }
+
+    /// Session ids in the sidebar's Agents display order.
+    pub(crate) fn agent_order(&self) -> Vec<String> {
+        manta_app::sidebar::group_agents(self.agent_rows())
+            .into_iter()
+            .flat_map(|(_, rows)| rows.into_iter().map(|r| r.session_id))
+            .collect()
+    }
+
+    /// Alt+Up/Down: goes to the next (`by` = 1) or previous agent in sidebar order, wrapping,
+    /// as a click on its row would, and brings its tab back to the row if settled.
+    fn step_agent(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let order = self.agent_order();
+        if order.is_empty() || self.has_modal_open(cx) {
+            return;
+        }
+        let current = self
+            .state
+            .active_worktree()
+            .and_then(|wt| wt.tabs.iter().find(|t| Some(t.id) == wt.active_tab()))
+            .and_then(|t| match &t.kind {
+                TabKind::Agent { agent_session_id } => {
+                    order.iter().position(|s| s == agent_session_id)
+                }
+                _ => None,
+            });
+        let n = order.len() as isize;
+        let next = match current {
+            Some(i) => (i as isize + by).rem_euclid(n),
+            None if by > 0 => 0,
+            None => n - 1,
+        } as usize;
+        let session = order[next].clone();
+        if let Some(agent) = self.agents.get(&session) {
+            let (key, tab) = (agent.worktree.clone(), agent.tab);
+            let worktree = self.state.worktree_mut(&key);
+            if let Some(layout) = worktree.layouts().layout_of(tab) {
+                worktree.unsettle_layout(layout);
+            }
+        }
+        self.focus_agent(&session, window, cx);
+    }
+
+    /// Runs `change` on the active worktree's state, then re-focuses its focused pane the way
+    /// a click does. `change` returns whether anything changed.
+    fn change_active_layout(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut manta_app::state::WorktreeState) -> bool,
+    ) {
+        if self.has_modal_open(cx) {
+            return;
+        }
+        let Some(key) = self.state.active_worktree_key().cloned() else {
+            return;
+        };
+        let worktree = self.state.worktree_mut(&key);
+        if change(worktree)
+            && let Some(pane) = worktree.active_tab()
+        {
+            self.activate_tab(&key, pane, window, cx);
+        }
+    }
+
+    /// Ctrl+1..9: the `n`th (0-based) shown tab.
+    fn select_nth_tab(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_active_layout(window, cx, |wt| {
+            (wt.layouts().nth_shown(n)).is_some_and(|id| wt.activate_layout(id))
+        });
+    }
+
+    /// Opens the "+" menu; with `side`, the next pane opens on that side of the focused pane.
+    pub(crate) fn split_with_plus_menu(
+        &mut self,
+        side: Option<SplitSide>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_modal_open(cx) {
+            return;
+        }
+        if let Some(key) = self.state.active_worktree_key().cloned() {
+            let worktree = self.state.worktree_mut(&key);
+            worktree.pending_placement = worktree.active_tab().zip(side);
+        }
+        self.set_plus_menu_open(true, window, cx);
+    }
+
+    /// Ctrl+Shift+W: closes the active tab with the per-pane guards.
+    fn close_active_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.state.active_worktree_key().cloned() else {
+            return;
+        };
+        if let Some(id) = self.state.worktree(&key).and_then(|wt| wt.layouts().active()) {
+            self.request_close_layout(&key, id, window, cx);
+        }
+    }
+
+    /// F2: renames the active tab.
+    fn rename_active_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.state.active_worktree_key().cloned() else {
+            return;
+        };
+        if let Some(id) = self.state.worktree(&key).and_then(|wt| wt.layouts().active()) {
+            self.start_rename_layout(key, id, window, cx);
+        }
+    }
+
     /// Opens the command palette, filtered to `filter` (Ctrl+O: tables); the same shortcut
     /// again closes it. Focus returns where it was when the palette closes.
     pub(crate) fn open_palette(
@@ -3671,6 +3792,14 @@ impl Shell {
 
     /// Closes the palette and gives focus back.
     pub(crate) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.open {
+            self.clear_placement();
+        }
+        self.dismiss_palette(window, cx);
+    }
+
+    /// Closes the palette without dropping a pending placement (an item is about to open).
+    fn dismiss_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.palette.open {
             return;
         }
@@ -3704,7 +3833,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_palette(window, cx);
+        self.dismiss_palette(window, cx);
         match target {
             PaletteTarget::SelectConnection(id) => self.select_connection(id, cx),
             PaletteTarget::SelectWorktree(key) => self.show_worktree(key, cx),
@@ -8470,6 +8599,89 @@ impl Render for Shell {
             )
             .on_action(cx.listener(|this, _: &ToggleExplorer, _, cx| this.toggle_explorer(cx)))
             .on_action(cx.listener(|this, _: &ToggleRightDock, _, cx| this.toggle_right_dock(cx)))
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| {
+                this.change_active_layout(window, cx, |wt| wt.step_layout(1))
+            }))
+            .on_action(cx.listener(|this, _: &PrevTab, window, cx| {
+                this.change_active_layout(window, cx, |wt| wt.step_layout(-1))
+            }))
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| {
+                this.split_with_plus_menu(None, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
+                this.split_with_plus_menu(Some(SplitSide::Right), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SplitDown, window, cx| {
+                this.split_with_plus_menu(Some(SplitSide::Down), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                this.close_active_layout(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &RenameTab, window, cx| {
+                this.rename_active_layout(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ZoomPane, window, cx| {
+                this.change_active_layout(window, cx, |wt| {
+                    wt.active_tab().is_some_and(|p| wt.toggle_zoom(p))
+                })
+            }))
+            .on_action(cx.listener(|this, _: &NextAgent, window, cx| {
+                this.step_agent(1, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PrevAgent, window, cx| {
+                this.step_agent(-1, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &FocusPaneLeft, window, cx| {
+                this.change_active_layout(window, cx, |wt| wt.focus_neighbour(Direction::Left))
+            }))
+            .on_action(cx.listener(|this, _: &SwapPaneLeft, window, cx| {
+                this.change_active_layout(window, cx, |wt| wt.swap_neighbour(Direction::Left))
+            }))
+            .on_action(cx.listener(|this, _: &FocusPaneRight, window, cx| {
+                this.change_active_layout(window, cx, |wt| wt.focus_neighbour(Direction::Right))
+            }))
+            .on_action(cx.listener(|this, _: &SwapPaneRight, window, cx| {
+                this.change_active_layout(window, cx, |wt| wt.swap_neighbour(Direction::Right))
+            }))
+            .on_action(cx.listener(|this, _: &FocusPaneUp, window, cx| {
+                this.change_active_layout(window, cx, |wt| wt.focus_neighbour(Direction::Up))
+            }))
+            .on_action(cx.listener(|this, _: &SwapPaneUp, window, cx| {
+                this.change_active_layout(window, cx, |wt| wt.swap_neighbour(Direction::Up))
+            }))
+            .on_action(cx.listener(|this, _: &FocusPaneDown, window, cx| {
+                this.change_active_layout(window, cx, |wt| wt.focus_neighbour(Direction::Down))
+            }))
+            .on_action(cx.listener(|this, _: &SwapPaneDown, window, cx| {
+                this.change_active_layout(window, cx, |wt| wt.swap_neighbour(Direction::Down))
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab1, window, cx| {
+                this.select_nth_tab(0, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab2, window, cx| {
+                this.select_nth_tab(1, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab3, window, cx| {
+                this.select_nth_tab(2, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab4, window, cx| {
+                this.select_nth_tab(3, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab5, window, cx| {
+                this.select_nth_tab(4, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab6, window, cx| {
+                this.select_nth_tab(5, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab7, window, cx| {
+                this.select_nth_tab(6, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab8, window, cx| {
+                this.select_nth_tab(7, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab9, window, cx| {
+                this.select_nth_tab(8, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &ClosePane, window, cx| {
                 this.close_active_pane_from_key(window, cx)
             }))
