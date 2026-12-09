@@ -8,7 +8,7 @@
 //! cancels.
 
 use manta_app::ui::chrome::CornerExt as _;
-use manta_app::ui::components::{InputSize, MantaInputExt as _};
+use manta_app::ui::components::{InputSize, MantaInputExt as _, tooltip_sized};
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
@@ -568,7 +568,9 @@ impl Render for ExportDialog {
             .text_color(rgb(p.muted))
             .truncate()
             .child(subtitle.clone())
-            .tooltip(move |window, cx| Tooltip::new(subtitle.clone()).build(window, cx))
+            .tooltip(move |window, cx| {
+                tooltip_sized(Tooltip::new(subtitle.clone())).build(window, cx)
+            })
             .into_any_element();
 
         let body = div()

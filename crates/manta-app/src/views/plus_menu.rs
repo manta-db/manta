@@ -5,7 +5,7 @@
 //! Entries and filtering come from [`manta_app::plus_menu`].
 
 use manta_app::ui::chrome::CornerExt as _;
-use manta_app::ui::components::{InputSize, MantaInputExt as _, popover_frame};
+use manta_app::ui::components::{InputSize, MantaInputExt as _, popover_frame, tooltip_sized};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::popover::Popover;
@@ -247,7 +247,7 @@ fn entry_row(
                 })
                 .children(entry.shortcut.map(|s| kbd(s, cx)))
                 .when_some(hint, |d, hint| {
-                    d.tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
+                    d.tooltip(move |window, cx| tooltip_sized(Tooltip::new(hint)).build(window, cx))
                 })
                 .when(entry.enabled, |d| {
                     d.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {

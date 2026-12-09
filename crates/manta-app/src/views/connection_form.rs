@@ -3,7 +3,7 @@
 //! [`ConnectionStore`] off the UI thread.
 
 use manta_app::ui::chrome::CornerExt as _;
-use manta_app::ui::components::{InputSize, MantaInputExt as _};
+use manta_app::ui::components::{InputSize, MantaInputExt as _, tooltip_sized};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -2001,7 +2001,9 @@ impl ConnectionFormView {
                         .truncate()
                         .text_color(rgb(color))
                         .child(text.lines().next().unwrap_or_default().to_string())
-                        .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx)),
+                        .tooltip(move |window, cx| {
+                            tooltip_sized(Tooltip::new(text.clone())).build(window, cx)
+                        }),
                 )
             }
             Some(TestResult::HostKey {

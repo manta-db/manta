@@ -3,7 +3,7 @@
 //! A Schema tab hosts [`StructureEditor`] alone. All driver calls run on the tokio runtime.
 
 use manta_app::ui::chrome::CornerExt as _;
-use manta_app::ui::components::{InputSize, MantaInputExt as _, popover_frame};
+use manta_app::ui::components::{InputSize, MantaInputExt as _, popover_frame, tooltip_sized};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -5474,7 +5474,8 @@ impl TableView {
                     .truncate()
                     .text_color(rgb(p.warning))
                     .tooltip(move |window, cx| {
-                        Tooltip::new(format!("Editing disabled: {reason}")).build(window, cx)
+                        tooltip_sized(Tooltip::new(format!("Editing disabled: {reason}")))
+                            .build(window, cx)
                     })
                     .child(format!("Editing disabled: {reason}"))
                     .into_any_element(),
@@ -5488,7 +5489,9 @@ impl TableView {
                 .id("table-keyless-identity-notice")
                 .min_w_0()
                 .truncate()
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .tooltip(move |window, cx| {
+                    tooltip_sized(Tooltip::new(tip.clone())).build(window, cx)
+                })
                 .child(notice)
                 .into_any_element(),
         )

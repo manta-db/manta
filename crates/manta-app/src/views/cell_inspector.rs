@@ -5,7 +5,9 @@
 //! vertical `Row` editing, draft row `DEFAULT`/`NULL` controls, FK peeks, and `Referenced by`.
 
 use manta_app::ui::chrome::CornerExt as _;
-use manta_app::ui::components::{InputSize, MantaInputExt as _, checkbox_sized, popover_frame};
+use manta_app::ui::components::{
+    InputSize, MantaInputExt as _, checkbox_sized, popover_frame, tooltip_sized,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -1571,7 +1573,7 @@ impl CellInspector {
                                 .type_role(TypeRole::Micro)
                                 .text_color(rgb(p.warning))
                                 .tooltip(move |window, cx| {
-                                    Tooltip::new(reason).build(window, cx)
+                                    tooltip_sized(Tooltip::new(reason)).build(window, cx)
                                 })
                                 .child("read-only"),
                         )
@@ -2006,7 +2008,7 @@ impl CellInspector {
                 })
                 .when(!editable && block_reason.is_some(), |d| {
                     let tip = block_reason.unwrap_or_default();
-                    d.tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                    d.tooltip(move |window, cx| tooltip_sized(Tooltip::new(tip)).build(window, cx))
                 })
                 .child(text)
                 .into_any_element()
@@ -2716,7 +2718,9 @@ impl CellInspector {
                             })
                             .when(!editable && block_reason.is_some(), |d| {
                                 let tip = block_reason.unwrap_or_default();
-                                d.tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                                d.tooltip(move |window, cx| {
+                                    tooltip_sized(Tooltip::new(tip)).build(window, cx)
+                                })
                             })
                             .child(
                                 div()
@@ -3679,7 +3683,7 @@ impl CellInspector {
                 .when(state.is_default() || state.is_null(), |d| {
                     d.italic().text_color(rgb(p.muted))
                 })
-                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                .tooltip(move |window, cx| tooltip_sized(Tooltip::new(tip)).build(window, cx))
                 .child(preview)
                 .into_any_element();
         }

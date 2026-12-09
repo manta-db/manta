@@ -10,7 +10,7 @@
 //!   Server, Appearance, Data Grid, Query History, and Storage & Layouts.
 
 use manta_app::ui::chrome::CornerExt as _;
-use manta_app::ui::components::{InputSize, MantaInputExt as _};
+use manta_app::ui::components::{InputSize, MantaInputExt as _, tooltip_sized};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -1128,7 +1128,7 @@ impl SettingsPage {
                 .text_color(rgb(p.on_accent))
                 .type_role(TypeRole::Micro)
                 .cursor_pointer()
-                .tooltip(|w, cx| Tooltip::new("Open Approvals").build(w, cx))
+                .tooltip(|w, cx| tooltip_sized(Tooltip::new("Open Approvals")).build(w, cx))
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     // Emitted before `Closed` so the shell still holds the subscription.
                     cx.emit(SettingsEvent::OpenApprovals);

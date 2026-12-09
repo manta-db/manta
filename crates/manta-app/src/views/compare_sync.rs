@@ -11,7 +11,9 @@
 //!    and bottom-left tab-local Toast.
 
 use manta_app::ui::chrome::CornerExt as _;
-use manta_app::ui::components::{InputSize, MantaInputExt as _, checkbox_sized, popover_frame};
+use manta_app::ui::components::{
+    InputSize, MantaInputExt as _, checkbox_sized, popover_frame, tooltip_sized,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
@@ -58,7 +60,7 @@ use manta_app::ui::theme_runtime::{
     current_ui_prefs, mono_font, mono_font_size, palette, ui_scale_factor,
 };
 use manta_app::ui::tokens::{
-    GridMetrics, PANE_FOOTER_HEIGHT, Palette, TypeRole, env_color,
+    GridMetrics, PANE_FOOTER_HEIGHT, Palette, SUB_STRIP_HEIGHT, TypeRole, env_color,
 };
 use manta_core::connection::{AccessMode, ConnectionConfig, EngineKind, EnvTag, WorktreeKey};
 use manta_core::driver::{
@@ -74,7 +76,6 @@ use crate::views::compare_sync::helpers::*;
 use crate::views::data_grid::width_probe;
 use crate::views::schema_inspector::highlighted_sql;
 
-const ROWS_SUB_BAR_H: f32 = 32.0;
 const SQL_HEADER_H: f32 = 28.0;
 const SQL_PANE_MIN_H: f32 = 96.0;
 const SQL_PANE_MAX_H: f32 = 380.0;
@@ -2263,7 +2264,7 @@ impl CompareSyncView {
                                                         .flex_none()
                                                         .text_color(rgb(p_copy.warning))
                                                         .tooltip(move |window, cx| {
-                                                            Tooltip::new(tip.clone())
+                                                            tooltip_sized(Tooltip::new(tip.clone()))
                                                                 .build(window, cx)
                                                         })
                                                         .child(
@@ -2391,7 +2392,7 @@ impl CompareSyncView {
                                                         .flex_none()
                                                         .text_color(rgb(p_copy.warning))
                                                         .tooltip(move |window, cx| {
-                                                            Tooltip::new(tip.clone())
+                                                            tooltip_sized(Tooltip::new(tip.clone()))
                                                                 .build(window, cx)
                                                         })
                                                         .child(
@@ -3007,7 +3008,9 @@ impl CompareSyncView {
                             .type_role(TypeRole::Micro)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(wfg))
-                            .tooltip(move |window, cx| Tooltip::new(reason.clone()).build(window, cx))
+                            .tooltip(move |window, cx| {
+                                tooltip_sized(Tooltip::new(reason.clone())).build(window, cx)
+                            })
                             .child(Icon::new(IconName::Lock).size(px(10.)))
                             .child("Locked")
                             .into_any_element()
@@ -3586,6 +3589,7 @@ impl CompareSyncView {
 
         let has_where = !self.where_input.read(cx).value().trim().is_empty();
         let where_err = self.where_error.clone();
+        let where_invalid = where_err.is_some();
         let mono = mono_font(cx);
         let row_stats = self.session.row_diff.as_ref().map(|d| {
             format!(
@@ -3596,7 +3600,7 @@ impl CompareSyncView {
 
         div()
             .w_full()
-            .h(px(ROWS_SUB_BAR_H))
+            .h(ui_rem(SUB_STRIP_HEIGHT))
             .flex()
             .flex_none()
             .items_center()
@@ -3627,16 +3631,16 @@ impl CompareSyncView {
                     .id("compare-where-wrap")
                     .flex_1()
                     .min_w(px(140.))
-                    .corner_md()
-                    .when(where_err.is_some(), |d| {
-                        d.border_1().border_color(rgb(p.danger))
-                    })
                     .when_some(where_err, |d, err| {
-                        d.tooltip(move |window, cx| Tooltip::new(err.clone()).build(window, cx))
+                        d.tooltip(move |window, cx| {
+                            tooltip_sized(Tooltip::new(err.clone())).build(window, cx)
+                        })
                     })
                     .child(
                         Input::new(&self.where_input)
                             .manta_input(InputSize::Regular)
+                            // The input's own border turns danger, so the error adds no height.
+                            .when(where_invalid, |i| i.border_color(rgb(p.danger)))
                             .disabled(disabled)
                             .prefix(
                                 div()
@@ -3856,7 +3860,7 @@ impl CompareSyncView {
                                 .when(is_changed, |d| d.bg(rgb(changed_cell_bg(&p_copy))))
                                 .when_some(tip, |d, tip| {
                                     d.tooltip(move |window, cx| {
-                                        Tooltip::new(tip.clone()).build(window, cx)
+                                        tooltip_sized(Tooltip::new(tip.clone())).build(window, cx)
                                     })
                                 })
                                 .child(

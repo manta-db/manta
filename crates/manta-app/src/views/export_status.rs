@@ -3,6 +3,7 @@
 //! after 6 s, Failed stays until dismissed or retried).
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::tooltip_sized;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -117,7 +118,7 @@ pub fn render_strip(
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(file_name.clone())
                             .tooltip(move |window, cx| {
-                                Tooltip::new(name.clone()).build(window, cx)
+                                tooltip_sized(Tooltip::new(name.clone())).build(window, cx)
                             }),
                     ),
             )
@@ -183,7 +184,9 @@ pub fn render_toast(state: &ExportState, actions: ToastActions, cx: &App) -> Opt
                             .whitespace_nowrap()
                             .text_ellipsis_start()
                             .child(path)
-                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
+                            .tooltip(move |window, cx| {
+                                tooltip_sized(Tooltip::new(tip.clone())).build(window, cx)
+                            }),
                     )
                     .child(format!(
                         "{} · {:.1} s",

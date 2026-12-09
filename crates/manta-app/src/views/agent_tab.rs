@@ -2,6 +2,7 @@
 //! controls (working directory, access mode, environment) shown in its pane header.
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::tooltip_sized;
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
@@ -120,7 +121,7 @@ impl AgentTab {
             .corner_md()
             .border_1()
             .border_color(rgb(p.border))
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .tooltip(move |window, cx| tooltip_sized(Tooltip::new(tip.clone())).build(window, cx))
             .child(
                 Icon::new(if s.in_repo {
                     IconName::FolderGit2

@@ -3,7 +3,7 @@
 //! options menu, the active database's actions menu, and the connect error / SSH host-key prompt.
 
 use manta_app::ui::chrome::CornerExt as _;
-use manta_app::ui::components::{InputSize, MantaInputExt as _};
+use manta_app::ui::components::{InputSize, MantaInputExt as _, tooltip_sized};
 
 use gpui_kit::assets::IconName;
 use manta_app::ui::button::{ButtonSize, MantaButton};
@@ -739,7 +739,9 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
                         div()
                             .id(SharedString::from(format!("{prefix}-status-{}", conn.id)))
                             .flex_none()
-                            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                            .tooltip(move |window, cx| {
+                                tooltip_sized(Tooltip::new(tip)).build(window, cx)
+                            })
                             .child(Icon::new(icon).size(px(12.)).text_color(rgb(color))),
                     )
                 })

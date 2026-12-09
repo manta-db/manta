@@ -2,6 +2,7 @@
 //! `export_status.rs`).
 
 use manta_app::ui::chrome::CornerExt as _;
+use manta_app::ui::components::tooltip_sized;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -154,7 +155,9 @@ pub fn render_strip(
                             .text_ellipsis_middle()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(file_name.clone())
-                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
+                            .tooltip(move |window, cx| {
+                                tooltip_sized(Tooltip::new(tip.clone())).build(window, cx)
+                            }),
                     ),
             )
             .child(

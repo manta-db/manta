@@ -10,6 +10,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::ui::theme_runtime::palette;
+use manta_app::ui::components::tooltip_sized;
 use manta_app::ui::tokens::contrast;
 use manta_app::ui::window_chrome::{ChromeLayout, ChromeOs, chrome_layout};
 
@@ -117,7 +118,7 @@ pub fn window_controls(chrome: ChromeLayout, window: &Window, cx: &App) -> Div {
             .text_color(rgb(p.muted))
             .when(close, |d| d.rounded_tr(px(chrome.corners.top_right)))
             .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(hover_fg)))
-            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+            .tooltip(move |window, cx| tooltip_sized(Tooltip::new(tip)).build(window, cx))
             .when(IS_WINDOWS, |d| d.window_control_area(area))
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                 window.prevent_default();

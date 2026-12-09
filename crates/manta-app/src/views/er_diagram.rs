@@ -3,7 +3,7 @@
 //! pinned Focus mode, 260px collapsible Right Inspector, and atomic SVG/PNG/Mermaid export.
 
 use manta_app::ui::chrome::CornerExt as _;
-use manta_app::ui::components::{InputSize, MantaInputExt as _};
+use manta_app::ui::components::{InputSize, MantaInputExt as _, tooltip_sized};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
@@ -1430,7 +1430,7 @@ impl ErDiagramView {
                             } else {
                                 "Select a table to focus its 1-hop neighborhood"
                             };
-                            Tooltip::new(msg).build(window, cx)
+                            tooltip_sized(Tooltip::new(msg)).build(window, cx)
                         })
                         .child(Icon::new(IconName::Focus).size(px(12.)))
                         .child("Focus"),
@@ -2295,7 +2295,9 @@ impl ErDiagramView {
                     .whitespace_nowrap()
                     .text_ellipsis_start()
                     .child(display)
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .tooltip(move |window, cx| {
+                        tooltip_sized(Tooltip::new(tip.clone())).build(window, cx)
+                    })
                     .into_any_element();
                 (
                     IconName::CircleCheck,

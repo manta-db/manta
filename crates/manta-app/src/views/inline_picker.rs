@@ -3,7 +3,7 @@
 //! host (`TableView`).
 
 use manta_app::ui::chrome::CornerExt as _;
-use manta_app::ui::components::{InputSize, MantaInputExt as _, checkbox_sized};
+use manta_app::ui::components::{InputSize, MantaInputExt as _, checkbox_sized, tooltip_sized};
 use std::collections::HashSet;
 
 use chrono::{Datelike as _, Duration, FixedOffset, Local, NaiveDate, NaiveTime, Utc};
@@ -713,8 +713,10 @@ impl InlinePicker {
                                 .type_role(TypeRole::Micro)
                                 .text_color(rgb(p.muted))
                                 .tooltip(|window, cx| {
-                                    Tooltip::new("Timezone offset preserved on Apply")
-                                        .build(window, cx)
+                                    tooltip_sized(Tooltip::new(
+                                        "Timezone offset preserved on Apply",
+                                    ))
+                                    .build(window, cx)
                                 })
                                 .child(off_label),
                         )

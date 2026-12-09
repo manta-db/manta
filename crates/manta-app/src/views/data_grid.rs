@@ -7,7 +7,7 @@
 //! staged cells get the accent tint with an inset border; the selected row is `selected`.
 
 use manta_app::ui::chrome::CornerExt as _;
-use manta_app::ui::components::{InputSize, MantaInputExt as _, checkbox_sized};
+use manta_app::ui::components::{InputSize, MantaInputExt as _, checkbox_sized, tooltip_sized};
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
@@ -688,7 +688,7 @@ pub fn fk_arrow(p: &Palette, id: usize, tooltip: String) -> Stateful<Div> {
         .opacity(0.45)
         .group_hover("grid-row", |s| s.opacity(1.0))
         .hover(move |s| s.text_color(rgb(accent)).bg(with_alpha(accent, 0.14)))
-        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .tooltip(move |window, cx| tooltip_sized(Tooltip::new(tooltip.clone())).build(window, cx))
         .child("→")
 }
 
@@ -926,7 +926,7 @@ pub fn cell_trigger_button(
         .opacity(if selected_cell { 0.85 } else { 0.0 })
         .group_hover("grid-cell", |s| s.opacity(1.0))
         .hover(move |s| s.text_color(rgb(accent)).border_color(rgb(accent)))
-        .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+        .tooltip(move |window, cx| tooltip_sized(Tooltip::new(tooltip)).build(window, cx))
         .child(Icon::new(icon).size(px(10.5)))
 }
 
@@ -1681,7 +1681,7 @@ pub fn quick_stats_pill(
         .text_color(rgb(p.text))
         .cursor_pointer()
         .hover(|s| s.bg(with_alpha(p.accent, 0.20)))
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .tooltip(move |window, cx| tooltip_sized(Tooltip::new(tip.clone())).build(window, cx))
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
             cx.write_to_clipboard(ClipboardItem::new_string(clipboard_text.clone()));

@@ -7,7 +7,7 @@
 //! - `TabKind::NewTable` (`EditorMode::Create`)
 
 use manta_app::ui::chrome::CornerExt as _;
-use manta_app::ui::components::{InputSize, MantaInputExt as _, popover_frame};
+use manta_app::ui::components::{InputSize, MantaInputExt as _, popover_frame, tooltip_sized};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -1778,7 +1778,7 @@ impl StructureEditor {
                 }))
         })
         .when_some(locked_reason, |d, reason| {
-            d.tooltip(move |window, cx| Tooltip::new(reason).build(window, cx))
+            d.tooltip(move |window, cx| tooltip_sized(Tooltip::new(reason)).build(window, cx))
         })
         .when_some(prefix, |d, (sym, color)| {
             d.child(
@@ -3226,7 +3226,7 @@ fn header_cell_with_lock(
         .border_color(rgb(p.grid_line))
         .child(div().min_w_0().truncate().child(label))
         .when(locked, |d| {
-            d.tooltip(move |window, cx| Tooltip::new(tooltip_text).build(window, cx))
+            d.tooltip(move |window, cx| tooltip_sized(Tooltip::new(tooltip_text)).build(window, cx))
                 .child(
                     Icon::new(IconName::Lock)
                         .size(px(10.))
@@ -3417,7 +3417,7 @@ fn render_checkbox(
                 .on_click(on_click)
         })
         .when_some(locked_reason, |d, reason| {
-            d.tooltip(move |window, cx| Tooltip::new(reason).build(window, cx))
+            d.tooltip(move |window, cx| tooltip_sized(Tooltip::new(reason)).build(window, cx))
         })
         .child(checkbox_mark(checked, locked, p))
 }
@@ -3553,7 +3553,7 @@ fn render_row_error_icon(
             .id(id)
             .flex_none()
             .text_color(rgb(p.danger))
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .tooltip(move |window, cx| tooltip_sized(Tooltip::new(tip.clone())).build(window, cx))
             .child(Icon::new(IconName::TriangleAlert).size_3()),
     )
 }
@@ -3590,7 +3590,7 @@ fn render_locked_icon(
         .flex_none()
         .opacity(0.6)
         .text_color(rgb(p.muted))
-        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .tooltip(move |window, cx| tooltip_sized(Tooltip::new(tip)).build(window, cx))
         .child(Icon::new(IconName::Lock).size_3())
         .into_any_element()
 }
@@ -3624,7 +3624,7 @@ fn render_pk_badge(id: (&'static str, u64), tooltip_text: &'static str, p: &Pale
         .type_role(TypeRole::Micro)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(p.warning))
-        .tooltip(move |window, cx| Tooltip::new(tooltip_text).build(window, cx))
+        .tooltip(move |window, cx| tooltip_sized(Tooltip::new(tooltip_text)).build(window, cx))
         .child("PK")
 }
 

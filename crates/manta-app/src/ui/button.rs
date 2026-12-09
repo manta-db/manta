@@ -17,6 +17,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::chrome::{CornerExt as _, TypeStyleExt as _, ui_rem};
+use super::components::tooltip_sized;
 use super::menu::{DropdownMenuExt, Menu};
 use super::theme_runtime::palette;
 use super::tokens::{
@@ -528,7 +529,9 @@ impl MantaButton {
                 this.on_click(|_, _, cx| cx.stop_propagation())
             })
             .when_some(self.tooltip, |this, tooltip| {
-                this.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                this.tooltip(move |window, cx| {
+                    tooltip_sized(Tooltip::new(tooltip.clone())).build(window, cx)
+                })
             })
             .when(is_focused, |this| focus_style(this, focus_line, window, cx))
     }

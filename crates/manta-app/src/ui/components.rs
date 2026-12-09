@@ -5,6 +5,7 @@ use crate::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Input;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, Size};
 use gpui_kit::*;
 use manta_core::classifier::StatementKind;
@@ -143,6 +144,16 @@ pub fn popover_frame<E: Styled>(e: E, cx: &App) -> E {
 /// 100%) is the nearest to herdr's 16px.
 pub fn checkbox_sized(c: Checkbox) -> Checkbox {
     c.large().text_role(TypeRole::Body)
+}
+
+/// Herdr's tooltip look on a library `Tooltip`, which refines its own
+/// padding, radius and text size with the caller's style (gpui-component
+/// 0.11.0 `src/tooltip.rs:118-132`): `Secondary` text, px 8, py 4, `RADIUS_SM`.
+pub fn tooltip_sized(t: Tooltip) -> Tooltip {
+    t.text_role(TypeRole::Secondary)
+        .px(ui_rem(8.))
+        .py(ui_rem(4.))
+        .corner_sm()
 }
 
 /// Side of the artwork inside a badge of `size` px (square chip, ~12% padding).

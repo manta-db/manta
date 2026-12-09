@@ -2,7 +2,9 @@
 //! conditional row/cell highlight rules for the Data Grid (`TableView`).
 
 use manta_app::ui::chrome::CornerExt as _;
-use manta_app::ui::components::{InputSize, MantaInputExt as _, checkbox_sized, popover_frame};
+use manta_app::ui::components::{
+    InputSize, MantaInputExt as _, checkbox_sized, popover_frame, tooltip_sized,
+};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -1346,7 +1348,9 @@ impl FilterBar {
                     .type_role(TypeRole::Secondary)
                     .text_color(rgb(p.muted))
                     .truncate()
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .tooltip(move |window, cx| {
+                        tooltip_sized(Tooltip::new(tip.clone())).build(window, cx)
+                    })
                     .child(format!("WHERE {sql}"))
                     .into_any_element()
             }
@@ -1928,7 +1932,9 @@ impl FilterBar {
                             .border_color(with_alpha(p.text, 0.2))
                             .hover(|s| s.border_color(rgb(p.text)))
                     })
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .tooltip(move |window, cx| {
+                        tooltip_sized(Tooltip::new(tip.clone())).build(window, cx)
+                    })
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if let Some(r) = this.highlight_rules.iter_mut().find(|r| r.id == id)
                             && r.color != color_val
@@ -2557,7 +2563,7 @@ fn render_filter_chip(
         .text_color(rgb(p.text))
         .cursor_pointer()
         .hover(move |s| s.bg(with_alpha(tint_color, 0.22)))
-        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .tooltip(move |window, cx| tooltip_sized(Tooltip::new(tooltip.clone())).build(window, cx))
         .on_click(on_open)
         .child(label)
         .child(
