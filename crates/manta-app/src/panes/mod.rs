@@ -8273,6 +8273,7 @@ impl Render for Shell {
             .then(|| pane_slot(&self.database_slot, px(0.), cx));
         let hoisted_modals = self.hoisted_view_modals(window, cx);
         let center = workspace_pane::render(self, cx);
+        let first_tab_joins = workspace_pane::first_tab_joins_surface(self);
         div()
             .id("shell")
             .key_context(shortcuts::WORKSPACE)
@@ -8360,27 +8361,30 @@ impl Render for Shell {
                         strip.w_auto().ml(main_tl).mr(px(corners.top_right))
                     }))
                     .child(tab_row)
-                    .when_some(bridge_error, |d, err| {
-                        d.child(
-                            div()
-                                .px_3()
-                                .py_1()
-                                .type_role(TypeRole::Secondary)
-                                .text_color(rgb(p.danger))
-                                .child(format!("Agent bridge unavailable: {err}")),
-                        )
-                    })
                     // One rounded surface under the tab row holds the panes and the right
                     // panel; the panel's divider is the only line inside it.
                     .child(
                         div()
                             .flex_1()
                             .min_h_0()
+                            .flex()
+                            .flex_col()
                             .mr(px(CARD_GAP))
                             .bg(rgb(p.bg))
                             .corner_lg()
+                            .when(first_tab_joins, |d| d.rounded_tl(px(0.)))
                             .overflow_hidden()
-                            .child(
+                            .when_some(bridge_error, |d, err| {
+                                d.child(
+                                    div()
+                                        .px_3()
+                                        .py_1()
+                                        .type_role(TypeRole::Secondary)
+                                        .text_color(rgb(p.danger))
+                                        .child(format!("Agent bridge unavailable: {err}")),
+                                )
+                            })
+                            .child(div().flex_1().min_h_0().child(
                                 h_resizable("manta-panes")
                                     .child(resizable_panel().child(center))
                                     .child(
@@ -8403,7 +8407,7 @@ impl Render for Shell {
                                                     ))
                                             })),
                                     ),
-                            ),
+                            )),
                     )
                     .child(status_bar::render(self, main_corners, cx));
                 // A collapsed column renders nothing; the group keeps its width for when it

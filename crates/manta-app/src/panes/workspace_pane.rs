@@ -658,6 +658,17 @@ fn plus_slot(shell: &Shell, cx: &mut Context<Shell>) -> Div {
 
 /// The worktree whose layouts the center shows: none while a data file is open, on the hub, or
 /// while the selected connection has no active database.
+/// The first tab is active and sits on the content surface's left edge, so the surface's
+/// top-left corner stays square to join it.
+pub fn first_tab_joins_surface(shell: &Shell) -> bool {
+    !shell.ui_prefs.explorer_collapsed
+        && shown_worktree(shell).is_some_and(|(_, worktree)| {
+            let layouts = worktree.layouts();
+            layouts.tabs().first().map(|l| l.id) == layouts.active()
+                && layouts.active().is_some()
+        })
+}
+
 fn shown_worktree(shell: &Shell) -> Option<(&WorktreeKey, &WorktreeState)> {
     if shell.data_file_view.is_some() {
         return None;
@@ -755,7 +766,10 @@ pub fn tab_row(
         .gap_1()
         .map(|d| {
             // The macOS traffic lights sit at the row's left while the sidebar is hidden.
-            if cfg!(target_os = "macos") && sidebar_hidden {
+            if !sidebar_hidden {
+                // The first tab lines up with the content surface's left edge.
+                d
+            } else if cfg!(target_os = "macos") {
                 d.pl(px(window_frame::TRAFFIC_LIGHTS_WIDTH))
             } else {
                 d.pl_2()
@@ -809,9 +823,13 @@ fn layout_tab_item(
         .min_w_0()
         .items_center()
         .gap_1p5()
-        .h(ui_rem(28.))
-        .px_2()
-        .corner_md()
+        // Browser-style: the tab reaches the row's bottom edge, where the content surface
+        // starts, so the active one (filled with the surface colour) joins it.
+        .self_end()
+        .h(ui_rem(TAB_ROW_HEIGHT - 6.))
+        .px_3()
+        .rounded_tl(px(RADIUS_LG))
+        .rounded_tr(px(RADIUS_LG))
         .cursor_pointer()
         .type_role(TypeRole::Body)
         // The active tab wears the content surface's colour, like herdr.
