@@ -1,6 +1,7 @@
 //! GPUI-free model of the sidebar tree: connection -> database -> objects, flattened to rows.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 use manta_core::driver::{RoutineInfo, RoutineKind};
@@ -755,6 +756,27 @@ pub fn navigate(rows: &[TreeRow], cursor: Option<&str>, key: NavKey) -> NavOutco
                 .map_or(NavOutcome::Stay, focus),
         },
     }
+}
+
+/// Byte range of the first case-insensitive occurrence of `query` (trimmed) in `label`; `None`
+/// for a blank query or no match.
+pub fn match_range(label: &str, query: &str) -> Option<Range<usize>> {
+    let needle: Vec<char> = query.trim().chars().flat_map(char::to_lowercase).collect();
+    if needle.is_empty() {
+        return None;
+    }
+    label.char_indices().find_map(|(start, _)| {
+        let mut rest = needle.as_slice();
+        for (i, c) in label[start..].char_indices() {
+            for l in c.to_lowercase() {
+                rest = rest.strip_prefix(&[l])?;
+            }
+            if rest.is_empty() {
+                return Some(start..start + i + c.len_utf8());
+            }
+        }
+        None
+    })
 }
 
 #[cfg(test)]
@@ -1605,5 +1627,18 @@ mod tests {
         ];
         assert_eq!(navigate(&rows, Some("a"), NavKey::Left), NavOutcome::Stay);
         assert_eq!(navigate(&rows, Some("b"), NavKey::Left), NavOutcome::Stay);
+    }
+
+    #[test]
+    fn match_range_finds_the_first_case_insensitive_match() {
+        assert_eq!(match_range("Orders", "ord"), Some(0..3));
+        assert_eq!(match_range("customer_orders", " ORD "), Some(9..12));
+        assert_eq!(match_range("order_orders", "ord"), Some(0..3));
+        // Byte offsets past a multi-byte char.
+        assert_eq!(match_range("Ärger_ärger", "är"), Some(0..3));
+        assert_eq!(match_range("xÄr", "är"), Some(1..4));
+        assert_eq!(match_range("orders", "x"), None);
+        assert_eq!(match_range("orders", "  "), None);
+        assert_eq!(match_range("or", "ord"), None);
     }
 }

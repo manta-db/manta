@@ -392,6 +392,18 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                                     .h(ui_rem(28.))
                                     .corner_md()
                                     .bg(rgb(field_fill(p)))
+                                    // `↓` enters the tree (the single-line input has no use
+                                    // for it, so it reaches this listener).
+                                    .on_key_down(cx.listener(
+                                        |this, ev: &KeyDownEvent, window, cx| {
+                                            if ev.keystroke.key == "down"
+                                                && !ev.keystroke.modifiers.modified()
+                                            {
+                                                this.focus_tree_from_filter(window, cx);
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
                                     .child(
                                         Input::new(&shell.conn_filter)
                                             .manta_input(InputSize::Regular)

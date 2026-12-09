@@ -11,7 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::ui::chrome::{CornerExt as _, TypeStyleExt, ui_rem};
 use manta_app::ui::theme_runtime::{palette, with_alpha};
-use manta_app::ui::tokens::{Palette, ROW_HEIGHT, SUB_STRIP_HEIGHT, TypeRole};
+use manta_app::ui::tokens::{Palette, ROW_HEIGHT, TypeRole};
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 use manta_core::driver::RoutineInfo;
 
@@ -29,6 +29,7 @@ use manta_core::connection::{AccessMode, EngineKind};
 use manta_drivers::sql_util::quote_qualified;
 
 use super::Shell;
+use super::db_tree_view::match_label;
 use super::explorer_pane::{approval_badge, database_error, render_header_menu, retry_button};
 use crate::views::routine_view::routine_icon;
 use manta_app::ui::components::{COUNT_CHIP_ALPHA, empty_view, ghost_button, icon_button, section_label};
@@ -151,46 +152,18 @@ pub(super) fn render(shell: &Shell, _: &mut Window, cx: &mut Context<Shell>) -> 
     )
 }
 
-/// The active database's filter and object tree, under its row.
+/// The active database's object tree, under its row.
 fn active_database(
     shell: &Shell,
     conn: &ConnectionConfig,
     key: &WorktreeKey,
     cx: &Context<Shell>,
 ) -> Div {
-    let p = palette(cx);
-    let tree_query = shell.tree_filter.read(cx).value().to_string();
-    let filter = div()
-        .h(ui_rem(SUB_STRIP_HEIGHT))
-        .flex_none()
-        .px_2()
-        .flex()
-        .items_center()
-        .gap_1()
-        .border_b_1()
-        .border_color(rgb(p.border))
-        .child(
-            div().flex_1().min_w_0().child(
-                Input::new(&shell.tree_filter)
-                    .manta_input(InputSize::Regular)
-                    .prefix(Icon::new(IconName::Search).size(ui_rem(14.))),
-            ),
-        )
-        .when(!tree_query.trim().is_empty(), |d| {
-            d.child(
-                icon_button("clear-tree-filter", IconName::Close, "Clear object filter")
-                    .size(ButtonSize::IconSm)
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.tree_filter
-                            .update(cx, |s, cx| s.set_value("", window, cx));
-                        cx.notify();
-                    })),
-            )
-        });
+    // shortcut: the sidebar tree's filter drives this panel too until the panel is removed.
+    let tree_query = shell.conn_filter.read(cx).value().to_string();
     div()
         .flex()
         .flex_col()
-        .child(filter)
         .child(render_active_database_tree(shell, conn, key, &tree_query, cx))
 }
 
@@ -368,7 +341,7 @@ fn render_active_database_tree(
             .child(
                 ghost_button("clear-explorer-tree-filter", "Clear filter", None)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.tree_filter
+                        this.conn_filter
                             .update(cx, |s, cx| s.set_value("", window, cx));
                         cx.notify();
                     })),
@@ -947,6 +920,7 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
                             object_row(
                                 row(depth),
                                 name,
+                                "",
                                 is_active,
                                 None,
                                 ObjectMenuCtx {
@@ -989,7 +963,7 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
                         d.children(
                             g.items
                                 .into_iter()
-                                .map(|r| routine_row(row(depth), key, icon, r, cx)),
+                                .map(|r| routine_row(row(depth), key, icon, r, "", cx)),
                         )
                     })
             }))
@@ -1002,6 +976,7 @@ pub(super) fn routine_row(
     key: &WorktreeKey,
     icon: IconName,
     routine: RoutineInfo,
+    query: &str,
     cx: &Context<Shell>,
 ) -> AnyElement {
     let p = palette(cx);
@@ -1024,7 +999,12 @@ pub(super) fn routine_row(
                 .flex()
                 .flex_1()
                 .min_w_0()
-                .child(div().min_w_0().truncate().child(routine.name.clone()))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(match_label(&routine.name, query, &p)),
+                )
                 .when_some(suffix, |d, suffix| {
                     d.child(
                         div()
@@ -1117,6 +1097,7 @@ pub(super) fn routine_context_menu(
 pub(super) fn object_row(
     base: Div,
     name: &str,
+    query: &str,
     is_active: bool,
     trailing: Option<Div>,
     ctx: ObjectMenuCtx,
@@ -1150,7 +1131,7 @@ pub(super) fn object_row(
             .when(is_active, |d| {
                 d.font_weight(FontWeight::SEMIBOLD).text_color(rgb(p.text))
             })
-            .child(name.to_string()),
+            .child(match_label(name, query, &p)),
     )
     .children(trailing)
     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {

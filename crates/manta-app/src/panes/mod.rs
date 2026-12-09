@@ -237,10 +237,8 @@ pub struct Shell {
     pub(crate) state: WorkspaceState,
     /// Saved connections, read from the store off the UI thread.
     pub(crate) connections: Loadable<Vec<ConnectionConfig>>,
-    /// Sidebar search input for filtering saved connections.
+    /// The sidebar tree's filter: connections, databases and the objects of loaded databases.
     pub(crate) conn_filter: Entity<InputState>,
-    /// Inline Explorer filter across saved queries, tables, views, routines, and agents.
-    pub(crate) tree_filter: Entity<InputState>,
     /// Inline filename input for creating a new `.sql` file in a linked SQL folder, with the
     /// sidebar section it draws in.
     pub(crate) new_sql_input: Option<(WorktreeKey, String, Entity<InputState>, Subscription)>,
@@ -257,6 +255,11 @@ pub struct Shell {
     /// The sidebar tree's rows as of its last render, and the virtual list over them.
     tree_rows: Vec<manta_app::db_tree::TreeRow>,
     tree_list: ListState,
+    /// The row filter `Enter` acts on, as of the tree's last render.
+    tree_enter: Option<usize>,
+    /// The tree's keyboard focus target and the id of its cursor row.
+    pub(crate) tree_focus: FocusHandle,
+    pub(crate) tree_cursor: Option<String>,
     /// The sidebar sections of the tree's last render by key: kind and connection count.
     tree_sections: HashMap<String, (manta_app::connection_org::SectionKind, usize)>,
     /// Whether the bottom-left Explorer Help popover is open.
@@ -468,12 +471,7 @@ impl Shell {
         let palette = PaletteState::new(window, cx);
         let conn_filter = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Filter…")
-                .clean_on_escape()
-        });
-        let tree_filter = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Filter tables, views, queries…")
+                .placeholder("Filter connections, databases, tables…")
                 .clean_on_escape()
         });
         let focus = cx.focus_handle();
@@ -528,15 +526,10 @@ impl Shell {
                     cx.notify();
                 }
             }),
-            cx.subscribe(&conn_filter, |_, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            }),
-            cx.subscribe(&tree_filter, |_, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
+            cx.subscribe(&conn_filter, |shell, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => shell.activate_filter_target(cx),
+                _ => {}
             }),
             // A closed tab or another worktree's hidden terminal leaves nothing focused. An
             // open modal keeps keyboard focus before ever falling back to the shell.
@@ -571,7 +564,6 @@ impl Shell {
             state: WorkspaceState::default(),
             connections: Loadable::Loading,
             conn_filter,
-            tree_filter,
             new_sql_input: None,
             new_folder_input: None,
             confirm_delete_folder: None,
@@ -579,6 +571,9 @@ impl Shell {
             pending_tree_section: None,
             tree_rows: Vec::new(),
             tree_list: ListState::new(0, ListAlignment::Top, px(200.)),
+            tree_enter: None,
+            tree_focus: cx.focus_handle(),
+            tree_cursor: None,
             tree_sections: HashMap::new(),
             help_menu_open: false,
             version_copied: false,
@@ -5659,6 +5654,24 @@ impl Shell {
             self.tree_toggled.remove(id);
         } else {
             self.tree_toggled.insert(id.to_string());
+        }
+    }
+
+    /// A chevron press on tree row `id`, also `←` / `→`: opening a connection or database loads it.
+    pub(crate) fn press_tree_chevron(&mut self, id: &str, cx: &mut Context<Self>) {
+        use manta_app::db_tree::RowKind;
+        let Some(r) = self.tree_rows.iter().find(|r| r.id == id) else {
+            return;
+        };
+        match (r.kind.clone(), r.open) {
+            (RowKind::Section { key, .. }, _) => self.toggle_connection_group(key, cx),
+            (RowKind::Connection { section, conn_id }, Some(false)) => {
+                self.expand_connection(&section, conn_id, cx)
+            }
+            (RowKind::Database { section, key }, Some(false)) => {
+                self.expand_database(&section, key, cx)
+            }
+            _ => self.toggle_tree_row(id.to_string(), cx),
         }
     }
 

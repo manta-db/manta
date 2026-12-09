@@ -9,14 +9,17 @@ use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_org::{ConnectionFilter, SectionKind, build_sections};
-use manta_app::db_tree::{DbExtras, RowKind, SectionInput, TreeInput, TreeRow, build_rows};
+use manta_app::db_tree::{
+    DbExtras, NavKey, NavOutcome, RowKind, SectionInput, TreeInput, TreeRow, build_rows,
+    match_range, navigate,
+};
 use manta_app::explorer::{Loadable, filter_explorer_tree, kind_heading};
 use manta_app::state::TabKind;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use manta_app::ui::chrome::{CornerExt as _, TypeStyleExt, ui_rem};
 use manta_app::ui::components::icon_button;
 use manta_app::ui::menu::{ContextMenuExt as _, DropdownMenuExt as _};
-use manta_app::ui::theme_runtime::palette;
+use manta_app::ui::theme_runtime::{palette, with_alpha};
 use manta_app::ui::tokens::{Palette, TypeRole};
 use manta_app::workspace_folders::worktree_folder_key;
 use manta_core::connection::{AccessMode, EngineKind, WorktreeKey};
@@ -53,14 +56,40 @@ pub(super) fn tree_chevron(open: Option<bool>, color: u32) -> Div {
         }))
 }
 
-/// The tree as a virtual list; `Shell::sync_tree_rows` must have run this frame.
+/// `label` with its first match of `query` in `p.text` on a warning tint; plain without one.
+pub(super) fn match_label(label: &str, query: &str, p: &Palette) -> StyledText {
+    let text = StyledText::new(label.to_string());
+    match match_range(label, query) {
+        Some(range) => text.with_highlights([(
+            range,
+            HighlightStyle {
+                color: Some(rgb(p.text).into()),
+                background_color: Some(with_alpha(p.warning, 0.25).into()),
+                ..Default::default()
+            },
+        )]),
+        None => text,
+    }
+}
+
+/// The tree as a virtual list and keyboard focus target; `Shell::sync_tree_rows` must have run
+/// this frame.
 pub(super) fn render_tree(shell: &Shell, cx: &mut Context<Shell>) -> AnyElement {
-    list(
-        shell.tree_list.clone(),
-        cx.processor(|this, ix: usize, _window, cx| this.render_tree_row(ix, cx)),
-    )
-    .size_full()
-    .into_any_element()
+    div()
+        .size_full()
+        .track_focus(&shell.tree_focus)
+        // Only the filter's `↓` focuses the tree; a press keeps focus where it is (rows take it
+        // themselves, inline inputs keep theirs).
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        .on_key_down(cx.listener(Shell::on_tree_key))
+        .child(
+            list(
+                shell.tree_list.clone(),
+                cx.processor(|this, ix: usize, window, cx| this.render_tree_row(ix, window, cx)),
+            )
+            .size_full(),
+        )
+        .into_any_element()
 }
 
 /// The rows of `old` replaced in `new` (compared by id) and how many replace them; `None` when
@@ -207,11 +236,12 @@ impl Shell {
             routines: &self.routines,
             extras: &extras,
         };
-        let rows = build_rows(&input, &self.tree_toggled, &query).rows;
-        if let Some((range, count)) = changed_span(&self.tree_rows, &rows) {
+        let built = build_rows(&input, &self.tree_toggled, &query);
+        if let Some((range, count)) = changed_span(&self.tree_rows, &built.rows) {
             self.tree_list.splice(range, count);
         }
-        self.tree_rows = rows;
+        self.tree_rows = built.rows;
+        self.tree_enter = built.enter_target;
         self.tree_sections = meta;
     }
 
@@ -269,19 +299,144 @@ impl Shell {
         out
     }
 
-    /// Row `ix` of the tree with the guide lines of its ancestors.
-    pub(super) fn render_tree_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+    /// Row `ix` of the tree with the guide lines of its ancestors and, while the tree has
+    /// focus, the cursor ring.
+    pub(super) fn render_tree_row(
+        &mut self,
+        ix: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(r) = self.tree_rows.get(ix).cloned() else {
             return div().into_any_element();
         };
         let p = palette(cx);
         let body = self.tree_row_body(&r, &p, cx);
+        let ring = self.tree_cursor.as_deref() == Some(r.id.as_str())
+            && self.tree_focus.is_focused(window);
+        let cursor_id = r.id.clone();
         div()
             .id(SharedString::from(r.id))
             .relative()
+            .when(r.focusable, |d| {
+                d.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        this.tree_cursor = Some(cursor_id.clone());
+                        cx.notify();
+                    }),
+                )
+            })
             .child(body)
             .children((1..r.depth).map(|depth| guide(depth, &p)))
+            .when(ring, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(ui_rem(6.))
+                        .right(ui_rem(6.))
+                        .border_1()
+                        .border_color(rgb(p.accent))
+                        .corner_md(),
+                )
+            })
             .into_any_element()
+    }
+
+    /// Keys of the focused tree: `↑↓←→` move the cursor or open / close its row, `Enter` acts
+    /// on it. Inline inputs inside the tree get their own keys (the tree is then not focused).
+    fn on_tree_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tree_focus.is_focused(window) || ev.keystroke.modifiers.modified() {
+            return;
+        }
+        let nav = match ev.keystroke.key.as_str() {
+            "up" => NavKey::Up,
+            "down" => NavKey::Down,
+            "left" => NavKey::Left,
+            "right" => NavKey::Right,
+            "enter" => {
+                let cursor = self.tree_cursor.as_deref();
+                let row = self.tree_rows.iter().find(|r| Some(r.id.as_str()) == cursor);
+                if let Some(r) = row.cloned() {
+                    self.activate_tree_row(&r, cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+            _ => return,
+        };
+        cx.stop_propagation();
+        match navigate(&self.tree_rows, self.tree_cursor.as_deref(), nav) {
+            NavOutcome::Focus(id) => self.move_tree_cursor(id, cx),
+            NavOutcome::Toggle(id) => {
+                // A query shows every match's ancestors open; closing one would only change
+                // the stored expansion behind it.
+                let filtering = !self.conn_filter.read(cx).value().trim().is_empty();
+                let open = self.tree_rows.iter().find(|r| r.id == id).and_then(|r| r.open);
+                if !(filtering && open == Some(true)) {
+                    self.press_tree_chevron(&id, cx);
+                }
+            }
+            NavOutcome::ToFilter => self
+                .conn_filter
+                .update(cx, |s, cx| s.focus(window, cx)),
+            NavOutcome::Stay => {}
+        }
+    }
+
+    /// Puts the cursor on row `id` and scrolls it into view.
+    fn move_tree_cursor(&mut self, id: String, cx: &mut Context<Self>) {
+        if let Some(ix) = self.tree_rows.iter().position(|r| r.id == id) {
+            self.tree_list.scroll_to_reveal_item(ix);
+        }
+        self.tree_cursor = Some(id);
+        cx.notify();
+    }
+
+    /// The filter's `↓`: focuses the tree with the cursor on its first row.
+    pub(super) fn focus_tree_from_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let NavOutcome::Focus(id) = navigate(&self.tree_rows, None, NavKey::Down) {
+            self.move_tree_cursor(id, cx);
+            self.tree_focus.focus(window, cx);
+        }
+    }
+
+    /// The filter's `Enter`: acts on the first matching object, else database, else connection.
+    pub(super) fn activate_filter_target(&mut self, cx: &mut Context<Self>) {
+        if let Some(r) = self.tree_enter.and_then(|ix| self.tree_rows.get(ix)).cloned() {
+            self.activate_tree_row(&r, cx);
+        }
+    }
+
+    /// What a click on row `r` does; an object or routine selects its database first.
+    fn activate_tree_row(&mut self, r: &TreeRow, cx: &mut Context<Self>) {
+        let filtering = !self.conn_filter.read(cx).value().trim().is_empty();
+        match &r.kind {
+            RowKind::Section { key, .. } => self.toggle_connection_group(key.clone(), cx),
+            RowKind::Connection { section, conn_id } => {
+                self.click_connection(section, conn_id.clone(), cx)
+            }
+            RowKind::Database { section, key } => self.click_database(section, key.clone(), cx),
+            RowKind::Object { key, object, .. } => {
+                if self.ensure_worktree_active(key, cx) {
+                    self.open_object(key, object.clone(), cx);
+                }
+            }
+            RowKind::Routine { key, routine } => {
+                if self.ensure_worktree_active(key, cx) {
+                    self.open_routine(key, routine.clone(), cx);
+                }
+            }
+            // Headings do not toggle while a query holds them open.
+            RowKind::Schema { .. } | RowKind::Kind { .. } | RowKind::RoutineKind { .. }
+                if !filtering =>
+            {
+                self.toggle_tree_row(r.id.clone(), cx)
+            }
+            _ => {}
+        }
     }
 
     fn tree_row_body(&self, r: &TreeRow, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -428,7 +583,13 @@ impl Shell {
                             .size(ui_rem(14.))
                             .text_color(rgb(p.muted)),
                     )
-                    .child(div().flex_1().min_w_0().truncate().child(schema.clone()));
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(match_label(schema, &query, p)),
+                    );
                 let has_menu = self
                     .connection(&key.connection_id)
                     .is_some_and(|c| !matches!(c.engine, EngineKind::Redis | EngineKind::MongoDb));
@@ -493,6 +654,7 @@ impl Shell {
                 key,
                 routine_icon(routine.kind),
                 routine.clone(),
+                &query,
                 cx,
             ),
             RowKind::Footnote => div()
@@ -518,6 +680,7 @@ impl Shell {
         let Some(conn) = self.connection(&key.connection_id) else {
             return div().into_any_element();
         };
+        let query = self.conn_filter.read(cx).value().to_string();
         let active = self.state.active_worktree_key() == Some(key);
         let tabs = self
             .state
@@ -535,16 +698,12 @@ impl Shell {
                 import_disabled,
             )
         };
-        let (open, row_id, chev_section, chev_key) =
-            (r.open, r.id.clone(), section.to_string(), key.clone());
+        let row_id = r.id.clone();
         let chevron = tree_chevron(r.open, p.muted)
             .id("chevron")
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
-                match open {
-                    Some(true) => this.toggle_tree_row(row_id.clone(), cx),
-                    _ => this.expand_database(&chev_section, chev_key.clone(), cx),
-                }
+                this.press_tree_chevron(&row_id, cx);
             }));
         let (click_section, click_key, new_key) = (section.to_string(), key.clone(), key.clone());
         let tabs_label = match tabs {
@@ -592,7 +751,7 @@ impl Shell {
                     .when(active, |d| {
                         d.font_weight(FontWeight::MEDIUM).text_color(rgb(p.text))
                     })
-                    .child(key.database.clone()),
+                    .child(match_label(&key.database, &query, p)),
             )
             .when(badge > 0, |d| d.child(approval_badge(p, badge)))
             .child(
@@ -662,6 +821,7 @@ impl Shell {
         let Some(conn) = self.connection(&key.connection_id) else {
             return div().into_any_element();
         };
+        let query = self.conn_filter.read(cx).value().to_string();
         let is_table = kind == "table";
         let hover = (is_table || kind.contains("view")).then(|| {
             let (data_key, data_obj) = (key.clone(), object.to_string());
@@ -713,6 +873,7 @@ impl Shell {
                 .gap_1p5()
                 .child(tree_chevron(None, p.muted)),
             name,
+            &query,
             active_object(self, key) == Some(object.as_str()),
             hover,
             ObjectMenuCtx {

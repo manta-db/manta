@@ -30,7 +30,7 @@ use manta_core::connection::{ConnectionConfig, EngineKind, WorktreeKey};
 
 use super::Shell;
 use super::database_panel::{INDENT, in_db};
-use super::db_tree_view::tree_chevron;
+use super::db_tree_view::{match_label, tree_chevron};
 use crate::views::backup_restore_dialog::BackupRestoreTab;
 
 
@@ -186,6 +186,8 @@ pub(super) fn render_header_menu(
 pub(super) struct ConnRowProps<'a> {
     prefix: &'static str,
     conn: &'a ConnectionConfig,
+    /// The tree filter; its match in the name is highlighted.
+    query: &'a str,
     /// Sidebar section the row is listed in; its tree row id is `{section}|{conn id}`.
     section: String,
     /// Tree depth (indent).
@@ -600,6 +602,7 @@ pub(super) fn section_connection_row(
     let dragged = shell.conn_dragging.as_deref().filter(|_| cx.has_active_drag());
     let selected = shell.state.selected_connection() == Some(conn.id.as_str());
     let badge = shell.state.connection_badge_count(&conn.id);
+    let query = shell.conn_filter.read(cx).value().to_string();
     let bar = match conn_drop {
         Some(ConnDropTarget::Row(DropPos::Before(t))) if reorder && *t == conn.id => Some(true),
         Some(ConnDropTarget::Row(DropPos::After(t))) if reorder && *t == conn.id => Some(false),
@@ -610,6 +613,7 @@ pub(super) fn section_connection_row(
         ConnRowProps {
             prefix,
             conn,
+            query: &query,
             section: section_key.to_string(),
             depth,
             open,
@@ -663,6 +667,7 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
     let ConnRowProps {
         prefix,
         conn,
+        query,
         section,
         depth,
         open,
@@ -687,12 +692,7 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
         .id(SharedString::from(format!("{prefix}-chevron-{}", conn.id)))
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             cx.stop_propagation();
-            match open {
-                Some(true) => {
-                    this.toggle_tree_row(format!("{chevron_section}|{chevron_conn}"), cx)
-                }
-                _ => this.expand_connection(&chevron_section, chevron_conn.clone(), cx),
-            }
+            this.press_tree_chevron(&format!("{chevron_section}|{chevron_conn}"), cx);
         }));
 
     div()
@@ -774,7 +774,7 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
                         .min_w_0()
                         .truncate()
                         .text_color(rgb(if selected { p.text } else { p.muted }))
-                        .child(conn.name.clone()),
+                        .child(match_label(&conn.name, query, p)),
                 )
                 .child(env_dot(conn.env_tag, cx).flex_none())
                 .when_some(status, |d, (icon, color, tip)| {
