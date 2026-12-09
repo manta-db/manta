@@ -511,6 +511,7 @@ fn agent_row(
 ) -> Stateful<Div> {
     let agent = shell.agents.get(&row.session_id);
     let session_id = row.session_id.clone();
+    let settled = row.settled;
     div()
         .id(format!("agent-{}", row.session_id))
         .h(ui_rem(ROW_HEIGHT))
@@ -525,8 +526,12 @@ fn agent_row(
         .cursor_pointer()
         .when(selected, |d| d.bg(rgb(p.selected)))
         .when(!selected, |d| d.hover(|s| s.bg(rgb(p.hover))))
-        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-            this.focus_agent(&session_id, window, cx)
+        .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+            if this.click_peeks(&session_id, ev.modifiers().secondary(cx), settled) {
+                this.peek_agent(&session_id, window, cx)
+            } else {
+                this.focus_agent(&session_id, window, cx)
+            }
         }))
         .children(agent.map(|a| {
             Icon::new(agent_icon(&a.id))

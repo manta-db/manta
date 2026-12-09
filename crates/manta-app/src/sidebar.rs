@@ -68,3 +68,33 @@ pub fn elapsed_label(now_ms: u64, started_at_ms: u64) -> String {
         _ => format!("{}d", m / 1440),
     }
 }
+
+/// Spec Call 7: a sidebar agent row click peeks (rather than going to the agent) when the agent
+/// is in the shown worktree with its pane not drawn, and it was a Ctrl/Cmd-click or its tab is
+/// settled.
+pub fn should_peek(secondary: bool, settled: bool, pane_drawn: bool, same_worktree: bool) -> bool {
+    same_worktree && !pane_drawn && (secondary || settled)
+}
+
+#[cfg(test)]
+mod peek_tests {
+    use super::should_peek;
+
+    #[test]
+    fn peek_rules() {
+        assert!(should_peek(true, false, false, true));
+        assert!(should_peek(false, true, false, true));
+        assert!(
+            !should_peek(false, false, false, true),
+            "plain click goes there"
+        );
+        assert!(
+            !should_peek(true, true, true, true),
+            "drawn pane is never peeked"
+        );
+        assert!(
+            !should_peek(true, true, false, false),
+            "other worktree switches"
+        );
+    }
+}

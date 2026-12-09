@@ -225,6 +225,13 @@ pub(crate) struct GroupEdit {
     _sub: Subscription,
 }
 
+/// The agent card over the stage and what it was opened over (see `Shell::drop_stale_peek`).
+pub(crate) struct Peek {
+    pub(crate) session: String,
+    key: WorktreeKey,
+    layout: Option<LayoutId>,
+}
+
 pub struct Shell {
     pub(crate) state: WorkspaceState,
     /// Saved connections, read from the store off the UI thread.
@@ -424,6 +431,8 @@ pub struct Shell {
     frame_timer: Option<Rc<Cell<Option<Instant>>>>,
     /// The window is the active one, for "looked at" (spec Call 4); updated on each render.
     window_active: bool,
+    /// The agent shown in the peek card over the stage (spec Call 7). Per shell, not persisted.
+    pub(crate) peek: Option<Peek>,
     /// The 500ms agent status tick is running (see [`Self::ensure_status_timer`]).
     status_timer: bool,
     /// Set while the status tick notifies, so panes that show no agent status skip it.
@@ -644,6 +653,7 @@ impl Shell {
             frame_timer: (std::env::var("MANTA_GRID_TIMING").as_deref() == Ok("1"))
                 .then(|| Rc::new(Cell::new(None))),
             window_active: window.is_window_active(),
+            peek: None,
             status_timer: false,
             status_tick: false,
             age_ticks: 0,
@@ -1044,25 +1054,107 @@ impl Shell {
         Some(self.agents.get(session_id)?.tracker.state())
     }
 
-    /// Spec Call 4: the window is active and the agent's pane is drawn (its tab active in the
-    /// shown worktree, not hidden by another pane's zoom, no settings page over it).
-    pub(crate) fn agent_is_looked(&self, session_id: &str) -> bool {
-        // Task 14: a peeked agent is looked at too.
+    /// Whether the agent's pane is drawn in the shown worktree: its tab active and not hidden
+    /// by another pane's zoom.
+    pub(crate) fn agent_pane_drawn(&self, session_id: &str) -> bool {
         let Some(agent) = self.agents.get(session_id) else {
             return false;
         };
+        workspace_pane::shown_worktree(self).is_some_and(|(key, wt)| {
+            let layouts = wt.layouts();
+            key == &agent.worktree
+                && !layouts.shown_tabs().is_empty()
+                && layouts.active().is_some_and(|id| {
+                    layouts.layout_of(agent.tab) == Some(id)
+                        && layouts
+                            .get(id)
+                            .is_some_and(|l| l.zoomed.is_none_or(|z| z == agent.tab))
+                })
+        })
+    }
+
+    /// Spec Call 4: the window is active and the agent's pane is drawn or peeked (no settings
+    /// page over it).
+    pub(crate) fn agent_is_looked(&self, session_id: &str) -> bool {
         self.window_active
             && self.settings_page.is_none()
-            && workspace_pane::shown_worktree(self).is_some_and(|(key, wt)| {
-                let layouts = wt.layouts();
-                key == &agent.worktree
-                    && layouts.active().is_some_and(|id| {
-                        layouts.layout_of(agent.tab) == Some(id)
-                            && layouts
-                                .get(id)
-                                .is_some_and(|l| l.zoomed.is_none_or(|z| z == agent.tab))
-                    })
-            })
+            && (self.agent_pane_drawn(session_id)
+                || self.peek.as_ref().is_some_and(|p| p.session == session_id))
+    }
+
+    /// A sidebar row click: whether it opens a peek (spec Call 7) rather than going to the agent.
+    pub(crate) fn click_peeks(&self, session_id: &str, secondary: bool, settled: bool) -> bool {
+        let same_worktree = self.agents.get(session_id).is_some_and(|a| {
+            workspace_pane::shown_worktree(self).is_some_and(|(key, _)| key == &a.worktree)
+        });
+        manta_app::sidebar::should_peek(
+            secondary,
+            settled,
+            self.agent_pane_drawn(session_id),
+            same_worktree,
+        )
+    }
+
+    pub(crate) fn peek_agent(
+        &mut self,
+        session_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(agent) = self.agents.get(session_id) else {
+            return;
+        };
+        let Some((key, wt)) = workspace_pane::shown_worktree(self) else {
+            return;
+        };
+        self.peek = Some(Peek {
+            session: session_id.to_string(),
+            key: key.clone(),
+            layout: wt.layouts().active(),
+        });
+        agent.terminal.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// Closes the peek and gives the keyboard back to the active layout's focused pane.
+    pub(crate) fn close_peek(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(peek) = self.peek.take() else {
+            return;
+        };
+        if let Some(pane) = self.state.worktree(&peek.key).and_then(|wt| wt.active_tab()) {
+            self.activate_tab(&peek.key, pane, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The peek's `↗ Go To`: its tab returns to the row, is shown and focused.
+    pub(crate) fn peek_go_to(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(peek) = self.peek.take() else {
+            return;
+        };
+        if let Some(agent) = self.agents.get(&peek.session) {
+            let (key, tab) = (agent.worktree.clone(), agent.tab);
+            let worktree = self.state.worktree_mut(&key);
+            if let Some(layout) = worktree.layouts().layout_of(tab) {
+                worktree.unsettle_layout(layout);
+            }
+        }
+        self.focus_agent(&peek.session, window, cx);
+    }
+
+    /// Drops a peek whose agent is gone, whose tab or worktree was switched, or whose pane is
+    /// now drawn (its terminal is drawn in one place only).
+    fn drop_stale_peek(&mut self) {
+        let Some(peek) = &self.peek else {
+            return;
+        };
+        let stale = !self.agents.contains_key(&peek.session)
+            || workspace_pane::shown_worktree(self)
+                .is_none_or(|(k, wt)| k != &peek.key || wt.layouts().active() != peek.layout)
+            || self.agent_pane_drawn(&peek.session);
+        if stale {
+            self.peek = None;
+        }
     }
 
     /// Hands each agent's tracker its pending approval and whether it is looked at, when they
@@ -1070,6 +1162,7 @@ impl Shell {
     /// changes all reach it.
     fn sync_agent_status(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.window_active = window.is_window_active();
+        self.drop_stale_peek();
         let now = now_ms();
         let inputs: Vec<(String, bool, bool)> = self
             .agents
@@ -3588,6 +3681,7 @@ impl Shell {
         let Some(agent) = self.agents.get(session_id) else {
             return;
         };
+        self.peek = None;
         let (key, tab) = (agent.worktree.clone(), agent.tab);
         self.show_worktree(key.clone(), cx);
         self.activate_tab(&key, tab, window, cx);
@@ -4764,7 +4858,9 @@ impl Shell {
     }
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.rename_layout.is_some() {
+        if self.peek.is_some() {
+            self.close_peek(window, cx);
+        } else if self.rename_layout.is_some() {
             self.cancel_rename_layout(cx);
             self.focus.focus(window, cx);
         } else if self.group_edit.is_some() {

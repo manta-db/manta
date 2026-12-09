@@ -300,9 +300,99 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
             .min_h_0()
             .flex()
             .child(div().flex_1().min_w_0().h_full().child(body))
+            .children(peek_overlay(shell, worktree, cx))
             .children(import_toast),
     )
     .children(import_strip)
+}
+
+/// Spec Call 7: the peeked agent's terminal in a card over the stage. Not drawn while the
+/// agent's own pane is, so its terminal entity is painted once.
+fn peek_overlay(shell: &Shell, worktree: &WorktreeState, cx: &mut Context<Shell>) -> Option<Div> {
+    let session = &shell.peek.as_ref()?.session;
+    if shell.agent_pane_drawn(session) {
+        return None;
+    }
+    let agent = shell.agents.get(session)?;
+    let state = shell.agent_state(session)?;
+    let p = palette(cx);
+    let word = match state {
+        AgentState::Working => "working",
+        AgentState::NeedsYou => "needs you",
+        AgentState::Done => "finished",
+        AgentState::Idle => "idle",
+        AgentState::Exited => "exited",
+    };
+    let body = match approval_strip(worktree, session, cx) {
+        None => agent.render(cx).into_any_element(),
+        Some(strip) => div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(div().flex_1().min_h_0().child(agent.render(cx)))
+            .child(strip.flex_none().bg(rgb(p.terminal_bg)))
+            .into_any_element(),
+    };
+    let header = div()
+        .flex_none()
+        .h(ui_rem(34.))
+        .px_3()
+        .flex()
+        .items_center()
+        .gap_2()
+        .border_b_1()
+        .border_color(rgb(p.popover_border))
+        .child(status_glyph(state, &p))
+        .child(
+            Icon::new(agent_icon(&agent.id))
+                .size(ui_rem(15.))
+                .text_color(rgb(p.muted)),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .type_role(TypeRole::Body)
+                .text_color(rgb(p.text))
+                .child(shell.agent_title(session).unwrap_or_default()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .type_role(TypeRole::Secondary)
+                .text_color(rgb(p.muted))
+                .child(word),
+        )
+        .child(div().flex_1())
+        .child(
+            ghost_button("peek-go-to", "↗ Go To", None).on_click(cx.listener(
+                |this, _: &ClickEvent, window, cx| this.peek_go_to(window, cx),
+            )),
+        )
+        .child(
+            icon_button("peek-close", IconName::Close, "Close").on_click(cx.listener(
+                |this, _: &ClickEvent, window, cx| this.close_peek(window, cx),
+            )),
+        );
+    Some(
+        div()
+            .absolute()
+            .top(px(26.))
+            .bottom(px(26.))
+            .left(px(34.))
+            .right(px(34.))
+            .occlude()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(rgb(p.terminal_bg))
+            .border_1()
+            .border_color(rgb(p.popover_border))
+            .corner_lg()
+            .shadow_lg()
+            .child(header.bg(rgb(p.popover)))
+            .child(div().flex_1().min_h_0().child(body)),
+    )
 }
 
 fn render_pending_connection(
