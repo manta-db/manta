@@ -41,6 +41,14 @@ pub const FONTS: &[(&str, &[u8])] = &[
         include_bytes!("../../assets/fonts/Geist-SemiBold.ttf"),
     ),
     (
+        "Geist-Italic.ttf",
+        include_bytes!("../../assets/fonts/Geist-Italic.ttf"),
+    ),
+    (
+        "Geist-MediumItalic.ttf",
+        include_bytes!("../../assets/fonts/Geist-MediumItalic.ttf"),
+    ),
+    (
         "JetBrainsMono-Regular.ttf",
         include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf"),
     ),

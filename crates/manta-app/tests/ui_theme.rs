@@ -164,6 +164,8 @@ fn fonts_register_or_fallback() {
             "Geist-Regular.ttf",
             "Geist-Medium.ttf",
             "Geist-SemiBold.ttf",
+            "Geist-Italic.ttf",
+            "Geist-MediumItalic.ttf",
             "JetBrainsMono-Regular.ttf",
             "JetBrainsMono-Italic.ttf",
             "JetBrainsMono-Medium.ttf",
