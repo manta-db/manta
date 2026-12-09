@@ -272,6 +272,8 @@ pub fn render(state: &PaletteState, cx: &mut Context<Shell>) -> Stateful<Div> {
                 .flex()
                 .items_center()
                 .gap_3()
+                .px(ui_rem(10.))
+                .pt(ui_rem(10.))
                 .border_t_1()
                 .border_color(rgb(p.border))
                 .type_role(TypeRole::Secondary)

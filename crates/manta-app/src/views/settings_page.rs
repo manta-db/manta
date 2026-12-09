@@ -1141,13 +1141,13 @@ impl SettingsPage {
         // The chip sits on its own line: beside the title it would not fit 190px.
         let header = div()
             .flex_none()
-            .pl(ui_rem(20.))
-            .pr(ui_rem(10.))
+            .px(ui_rem(10.))
             .flex()
             .flex_col()
             .child(
                 div()
-                    .h(ui_rem(HEADER_HEIGHT))
+                    .pt(ui_rem(6.))
+                    .pb(ui_rem(12.))
                     .flex()
                     .items_center()
                     .gap_2()
@@ -1155,6 +1155,7 @@ impl SettingsPage {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .px(ui_rem(10.))
                             .truncate()
                             .type_role(TypeRole::ModalTitle)
                             .text_color(rgb(p.text))
@@ -1168,7 +1169,7 @@ impl SettingsPage {
                             })),
                     ),
             )
-            .when_some(approvals_chip, |d, chip| d.child(div().flex().pb_2().child(chip)));
+            .when_some(approvals_chip, |d, chip| d.child(div().flex().px(ui_rem(10.)).pb_2().child(chip)));
 
         let search_box = div()
             .px(ui_rem(10.))
