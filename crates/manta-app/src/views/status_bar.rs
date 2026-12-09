@@ -3,12 +3,16 @@
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_app::state::{RightDockTab, waiting_count};
+use std::collections::HashSet;
+
+use manta_app::agent_status::AgentState;
+use manta_app::state::RightDockTab;
 use manta_app::ui::chrome::{TypeStyleExt, ui_rem};
 use manta_app::ui::components::{access_pill, env_dot, kbd};
 use manta_app::ui::theme_runtime::palette;
 use manta_app::ui::tokens::{STATUS_BAR_HEIGHT, TypeRole, canvas_color};
 use manta_app::ui::window_chrome::CornerRadii;
+use manta_core::approval::ApprovalState;
 
 use super::usage_bar::render_status_meters;
 use crate::panes::Shell;
@@ -29,7 +33,24 @@ pub fn render(shell: &Shell, corners: CornerRadii, cx: &mut Context<Shell>) -> D
         (None, _) => "No connection".to_string(),
     };
     let agents = shell.agents.values().filter(|a| a.exit.is_none()).count();
-    let pending = waiting_count(shell.state.ordered_cards());
+    // Manta approvals reach agents through their trackers; approvals of sessions with no agent
+    // tab (an external MCP client) count too, so a pending approval is never hidden.
+    let outside: HashSet<&str> = shell
+        .state
+        .ordered_cards()
+        .into_iter()
+        .filter(|r| {
+            r.state == ApprovalState::Pending
+                && !shell.agents.contains_key(&r.request.agent_session_id)
+        })
+        .map(|r| r.request.agent_session_id.as_str())
+        .collect();
+    let needs_you = outside.len()
+        + shell
+            .agents
+            .values()
+            .filter(|a| a.tracker.state() == AgentState::NeedsYou)
+            .count();
 
     div()
         .h(ui_rem(STATUS_BAR_HEIGHT))
@@ -58,7 +79,7 @@ pub fn render(shell: &Shell, corners: CornerRadii, cx: &mut Context<Shell>) -> D
         )
         .children(conn.map(|c| access_pill(c.access_mode, cx)))
         .child(div().flex_none().child(agents_label(agents)))
-        .when(pending > 0, |d| {
+        .when(needs_you > 0, |d| {
             d.child(
                 div()
                     .id("status-approvals")
@@ -69,7 +90,7 @@ pub fn render(shell: &Shell, corners: CornerRadii, cx: &mut Context<Shell>) -> D
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.open_right_dock_tab(RightDockTab::Approvals, cx);
                     }))
-                    .child(format!("{pending} needs approval")),
+                    .child(format!("{needs_you} needs you")),
             )
         })
         .child(div().flex_1())

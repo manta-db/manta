@@ -23,6 +23,7 @@ impl ShellSlot {
     pub fn new(
         shell: &Entity<Shell>,
         render: fn(&Shell, &mut Window, &mut Context<Shell>) -> Div,
+        shows_status: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
@@ -31,7 +32,12 @@ impl ShellSlot {
             rounded_bl: px(0.),
             // shortcut: the panes refresh only when `Shell` notifies, so any change to state they
             // read must call `cx.notify()`; observe finer-grained state if a stale sidebar shows up.
-            _observe: cx.observe(shell, |_, _, cx| cx.notify()),
+            // The agent status tick re-renders only the panes that show status.
+            _observe: cx.observe(shell, move |_, shell, cx| {
+                if shows_status || !shell.read(cx).status_tick {
+                    cx.notify()
+                }
+            }),
         }
     }
 }

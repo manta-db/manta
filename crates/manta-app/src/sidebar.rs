@@ -2,22 +2,18 @@
 
 use manta_core::connection::WorktreeKey;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AgentGroup {
-    NeedsApproval,
-    Running,
-    Exited,
-}
+use crate::agent_status::AgentState;
 
-impl AgentGroup {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::NeedsApproval => "Needs approval",
-            Self::Running => "Running",
-            Self::Exited => "Exited",
-        }
-    }
-}
+/// Agents list groups are the agent states, in this order, labelled by [`AgentState::label`].
+pub type AgentGroup = AgentState;
+
+const GROUP_ORDER: [AgentGroup; 5] = [
+    AgentState::NeedsYou,
+    AgentState::Done,
+    AgentState::Working,
+    AgentState::Idle,
+    AgentState::Exited,
+];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgentRow {
@@ -25,9 +21,11 @@ pub struct AgentRow {
     pub worktree: WorktreeKey,
     pub title: String,
     pub connection_name: String,
-    pub exited: bool,
+    pub state: AgentState,
+    /// When `state` last changed (ms since epoch), for ordering and the age label.
+    pub changed_at_ms: u64,
+    /// Pending Manta approvals, for the count badge.
     pub pending: usize,
-    pub started_at_ms: u64,
 }
 
 /// The connection name, or its id while the connection list is not loaded or the connection is gone,
@@ -36,29 +34,21 @@ pub fn connection_label(name: Option<&str>, id: &str) -> String {
     name.unwrap_or(id).to_string()
 }
 
-/// Buckets rows (pending approval, else exited, else running), newest first, empty groups omitted.
+/// Buckets rows by state (Needs you, Done, Working, Idle, Exited), most recent change first,
+/// empty groups omitted.
 pub fn group_agents(rows: Vec<AgentRow>) -> Vec<(AgentGroup, Vec<AgentRow>)> {
-    let mut out: Vec<(AgentGroup, Vec<AgentRow>)> = [
-        AgentGroup::NeedsApproval,
-        AgentGroup::Running,
-        AgentGroup::Exited,
-    ]
-    .map(|g| (g, Vec::new()))
-    .into();
+    let mut out: Vec<(AgentGroup, Vec<AgentRow>)> = GROUP_ORDER.map(|g| (g, Vec::new())).into();
     for r in rows {
-        let i = if r.pending > 0 {
-            0
-        } else if r.exited {
-            2
-        } else {
-            1
-        };
+        let i = GROUP_ORDER
+            .iter()
+            .position(|g| *g == r.state)
+            .unwrap_or_default();
         out[i].1.push(r);
     }
     out.retain_mut(|(_, rows)| {
         rows.sort_by(|a, b| {
-            b.started_at_ms
-                .cmp(&a.started_at_ms)
+            b.changed_at_ms
+                .cmp(&a.changed_at_ms)
                 .then_with(|| a.session_id.cmp(&b.session_id))
         });
         !rows.is_empty()

@@ -22,6 +22,7 @@ use manta_app::agent::{
     AgentBinaryCache, AgentLaunchRequest, LaunchedAgent, launch_agent, manta_cli_present,
     numbered_agent_labels,
 };
+use manta_app::agent_status::{AgentState, StatusTracker};
 use manta_app::compare::EndpointSpec;
 use manta_app::connection_edit::{
     ApplyStep, ConnectionChange, DELETED_NOTE, DeleteImpact, DeleteOutcome, apply_steps,
@@ -111,7 +112,9 @@ use crate::Services;
 use crate::library::Library;
 use crate::run_history::RunHistory;
 use crate::views::HoistedModalChanged;
-use crate::views::agent_tab::{AgentStatus, AgentTab, CliStatus, CliTab, style_terminal};
+use crate::views::agent_tab::{
+    AgentStatus, AgentTab, CliStatus, CliTab, hook_coverage, style_terminal,
+};
 use crate::views::approval_drawer::{ApprovalCard, CardMeta, DismissCard};
 use crate::views::backup_restore_dialog::{
     BackupDialogServices, BackupRestoreDialog, BackupRestoreEvent, BackupRestoreTab,
@@ -417,6 +420,12 @@ pub struct Shell {
     /// `MANTA_GRID_TIMING=1`: when this frame's render began, taken by a paint-time canvas
     /// that prints `frame_ms` to stderr.
     frame_timer: Option<Rc<Cell<Option<Instant>>>>,
+    /// The window is the active one, for "looked at" (spec Call 4); updated on each render.
+    window_active: bool,
+    /// The 500ms agent status tick is running (see [`Self::ensure_status_timer`]).
+    status_timer: bool,
+    /// Set while the status tick notifies, so panes that show no agent status skip it.
+    pub(crate) status_tick: bool,
     /// Bridge event forwarding and the once-a-second card refresh.
     _tasks: Vec<Task<()>>,
     /// Search-field watches of the "+" menu and the palette, and the focus fallback.
@@ -458,6 +467,8 @@ impl Shell {
         let watches = vec![
             // Saved queries are listed in the worktree column.
             cx.observe(&library, |_, _, cx| cx.notify()),
+            // Window activation changes which agents are looked at (synced on render).
+            cx.observe_window_activation(window, |_, _, cx| cx.notify()),
             // Agent terminals follow the theme, including OS-driven changes under System.
             cx.observe_global::<ActiveTheme>(|shell, cx| {
                 for agent in shell.agents.values() {
@@ -520,8 +531,8 @@ impl Shell {
             (None, None)
         };
         let this = cx.entity();
-        let explorer_slot = cx.new(|cx| ShellSlot::new(&this, sidebar::render, cx));
-        let database_slot = cx.new(|cx| ShellSlot::new(&this, database_panel::render, cx));
+        let explorer_slot = cx.new(|cx| ShellSlot::new(&this, sidebar::render, true, cx));
+        let database_slot = cx.new(|cx| ShellSlot::new(&this, database_panel::render, false, cx));
         let right_dock = RightDockState {
             open: ui_prefs.right_panel_open,
             tab: ui_prefs.right_panel_tab,
@@ -623,6 +634,9 @@ impl Shell {
             services,
             frame_timer: (std::env::var("MANTA_GRID_TIMING").as_deref() == Ok("1"))
                 .then(|| Rc::new(Cell::new(None))),
+            window_active: window.is_window_active(),
+            status_timer: false,
+            status_tick: false,
             _tasks: Vec::new(),
             _watches: watches,
         };
@@ -898,7 +912,10 @@ impl Shell {
     pub(crate) fn agent_title(&self, session_id: &str) -> Option<String> {
         let name = self.agent_name(session_id)?;
         let osc = self.agents.get(session_id)?.title.as_deref();
-        Some(manta_app::agent::display_title(osc, &name))
+        Some(manta_app::agent::display_title(
+            osc.map(manta_app::agent_status::strip_status_mark),
+            &name,
+        ))
     }
 
     /// The agent's label, numbered among the same-kind agents of its worktree
@@ -958,14 +975,6 @@ impl Shell {
         self.agents
             .iter()
             .filter_map(|(session_id, agent)| {
-                let pending = self.state.worktree(&agent.worktree).map_or(0, |wt| {
-                    wt.cards()
-                        .filter(|r| {
-                            &r.request.agent_session_id == session_id
-                                && r.state == ApprovalState::Pending
-                        })
-                        .count()
-                });
                 Some(manta_app::sidebar::AgentRow {
                     session_id: session_id.clone(),
                     worktree: agent.worktree.clone(),
@@ -975,12 +984,128 @@ impl Shell {
                             .map(|c| c.name.as_str()),
                         &agent.worktree.connection_id,
                     ),
-                    exited: agent.exit.is_some(),
-                    pending,
-                    started_at_ms: agent.started_at_ms,
+                    state: agent.tracker.state(),
+                    changed_at_ms: agent.tracker.changed_at(),
+                    pending: self.pending_approvals(session_id),
                 })
             })
             .collect()
+    }
+
+    /// Pending Manta approvals of agent `session_id`.
+    fn pending_approvals(&self, session_id: &str) -> usize {
+        let Some(agent) = self.agents.get(session_id) else {
+            return 0;
+        };
+        self.state.worktree(&agent.worktree).map_or(0, |wt| {
+            wt.cards()
+                .filter(|r| {
+                    r.request.agent_session_id == session_id && r.state == ApprovalState::Pending
+                })
+                .count()
+        })
+    }
+
+    pub(crate) fn agent_state(&self, session_id: &str) -> Option<AgentState> {
+        Some(self.agents.get(session_id)?.tracker.state())
+    }
+
+    /// Spec Call 4: the window is active and the agent's pane is drawn (its tab active in the
+    /// shown worktree, not hidden by another pane's zoom, no settings page over it).
+    pub(crate) fn agent_is_looked(&self, session_id: &str) -> bool {
+        // Task 14: a peeked agent is looked at too.
+        let Some(agent) = self.agents.get(session_id) else {
+            return false;
+        };
+        self.window_active
+            && self.settings_page.is_none()
+            && workspace_pane::shown_worktree(self).is_some_and(|(key, wt)| {
+                let layouts = wt.layouts();
+                key == &agent.worktree
+                    && layouts.active().is_some_and(|id| {
+                        layouts.layout_of(agent.tab) == Some(id)
+                            && layouts
+                                .get(id)
+                                .is_some_and(|l| l.zoomed.is_none_or(|z| z == agent.tab))
+                    })
+            })
+    }
+
+    /// Hands each agent's tracker its pending approval and whether it is looked at, when they
+    /// changed. Runs on every render, so tab, zoom, worktree, approval and window activation
+    /// changes all reach it.
+    fn sync_agent_status(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.window_active = window.is_window_active();
+        let now = now_ms();
+        let inputs: Vec<(String, bool, bool)> = self
+            .agents
+            .keys()
+            .map(|id| {
+                let pending = self.pending_approvals(id) > 0;
+                (id.clone(), self.agent_is_looked(id), pending)
+            })
+            .collect();
+        for (id, looked, pending) in inputs {
+            let Some(agent) = self.agents.get_mut(&id) else {
+                continue;
+            };
+            if agent.looked != looked {
+                agent.looked = looked;
+                agent.tracker.set_looked(looked, now);
+            }
+            if agent.approval_pending != pending {
+                agent.approval_pending = pending;
+                agent.tracker.set_approval_pending(pending, now);
+            }
+        }
+        self.ensure_status_timer(cx);
+    }
+
+    /// Some agent's status can still change with time alone: Working (its title stops
+    /// spinning) or a looked-at Done (it turns Idle).
+    fn status_needs_time(&self) -> bool {
+        self.agents.values().any(|a| match a.tracker.state() {
+            AgentState::Working => true,
+            AgentState::Done => a.looked,
+            _ => false,
+        })
+    }
+
+    /// Starts the 500ms status tick unless it runs or nothing needs it; it stops once nothing
+    /// does. Its notify skips the panes that show no agent status (see `status_tick`).
+    fn ensure_status_timer(&mut self, cx: &mut Context<Self>) {
+        if self.status_timer || !self.status_needs_time() {
+            return;
+        }
+        self.status_timer = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let Ok(more) = this.update(cx, |shell, cx| {
+                    let now = now_ms();
+                    let mut changed = false;
+                    for agent in shell.agents.values_mut() {
+                        changed |= agent.tracker.tick(now);
+                    }
+                    if changed {
+                        shell.status_tick = true;
+                        cx.notify();
+                    }
+                    shell.status_timer = shell.status_needs_time();
+                    shell.status_timer
+                }) else {
+                    break;
+                };
+                // Observers ran when the update above returned.
+                this.update(cx, |shell, _| shell.status_tick = false).ok();
+                if !more {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn connection(&self, id: &str) -> Option<&ConnectionConfig> {
@@ -1830,8 +1955,12 @@ impl Shell {
             cx.subscribe(&terminal, move |shell, terminal, _: &TerminalTitleChanged, cx| {
                 let title = terminal.read(cx).title();
                 if let Some(agent) = shell.agents.get_mut(&session_id) {
+                    if let Some(title) = &title {
+                        agent.tracker.on_title(title, now_ms());
+                    }
                     agent.title = title;
                 }
+                shell.ensure_status_timer(cx);
                 cx.notify();
             })
         };
@@ -1861,6 +1990,7 @@ impl Shell {
             cli_missing: !manta_cli_present(&request.cli_bin_dir),
             account_label,
         };
+        let tracker = StatusTracker::new(hook_coverage(&request.id), now_ms());
         self.agents.insert(
             session_id,
             AgentTab {
@@ -1873,8 +2003,10 @@ impl Shell {
                 terminal,
                 status,
                 exit: None,
-                started_at_ms: now_ms(),
                 title: None,
+                tracker,
+                looked: false,
+                approval_pending: false,
                 _exit_watch: exit_watch,
                 _title_sub: title_sub,
             },
@@ -1898,6 +2030,7 @@ impl Shell {
             return;
         }
         agent.exit = exit;
+        agent.tracker.on_exit(now_ms());
         let token = agent.token.clone();
         let session_dir = agent.session_dir.clone();
         self.revoke(token);
@@ -8529,6 +8662,9 @@ impl Render for Shell {
         self.ensure_query_views(window, cx);
         self.ensure_result_views(window, cx);
         self.ensure_cards(window, cx);
+        // Every input change notified first, so the cached sidebar, which renders after this,
+        // is dirty too and reads the synced status.
+        self.sync_agent_status(window, cx);
         let synced_inspectors = self.sync_inspector_flags(cx);
         if !synced_inspectors.is_empty() {
             window.on_next_frame(move |_, cx| {

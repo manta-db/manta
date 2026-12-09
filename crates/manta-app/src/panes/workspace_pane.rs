@@ -13,7 +13,9 @@
 use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use manta_app::ui::menu::{ContextMenuExt as _, Menu, MenuItem};
-use gpui_kit::component::Icon;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{Icon, Sizable as _};
+use manta_app::agent_status::AgentState;
 use gpui_kit::component::input::Input;
 use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -29,7 +31,7 @@ use manta_app::ui::chrome::{
 };
 use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{
-    card, empty_view, engine_badge, env_dot, focus_on_press, ghost_button, icon_button, tab_row_button,
+    card, empty_view, engine_badge, pill, env_dot, focus_on_press, ghost_button, icon_button, tab_row_button,
     outline_button, primary_button,
 };
 use manta_app::ui::shortcuts::{effective_shortcut_label, shortcut_reference_entries};
@@ -610,31 +612,73 @@ fn agent_running(shell: &Shell, key: &WorktreeKey, tab: &TabState) -> bool {
     }
 }
 
-/// An agent's status glyph: a 10px ring (`warning` while a request awaits approval, else
-/// `accent`) while it runs, a hollow 9px `muted` ring once it exited. `None` for other tabs.
-pub(super) fn agent_status_glyph(shell: &Shell, key: &WorktreeKey, tab: &TabState, p: &Palette) -> Option<Div> {
-    let TabKind::Agent { agent_session_id } = &tab.kind else {
-        return None;
-    };
-    let agent = shell.agents.get(agent_session_id)?;
-    let ring = |size: f32, width: f32, colour: u32| {
+/// An agent status glyph: a 12px `accent` spinner while Working, a `!` badge when it needs you,
+/// a 7px `success` dot when Done, an 8px `muted` ring when Idle and the hollow 9px `muted` ring
+/// once it exited.
+pub(super) fn status_glyph(state: AgentState, p: &Palette) -> Div {
+    let ring = |size: f32, width: f32| {
         div()
             .flex_none()
             .size(px(size))
             .rounded_full()
             .border(px(width))
-            .border_color(rgb(colour))
+            .border_color(rgb(p.muted))
     };
-    Some(if agent.exit.is_some() {
-        ring(9., 1., p.muted)
-    } else {
-        let pending = shell.state.worktree(key).is_some_and(|wt| {
-            wt.pending_approvals.iter().any(|r| {
-                r.state == ApprovalState::Pending && &r.request.agent_session_id == agent_session_id
-            })
-        });
-        ring(10., 2., if pending { p.warning } else { p.accent })
+    match state {
+        // shortcut: gpui-component's spinner turns every 800ms (herdr: 900ms), no speed setter.
+        AgentState::Working => div().flex_none().child(
+            Spinner::new()
+                .with_size(px(12.))
+                .ease(|t| t)
+                .color(rgb(p.accent).into()),
+        ),
+        AgentState::NeedsYou => div()
+            .flex_none()
+            .size(ui_rem(14.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(with_alpha(p.warning, 0.15))
+            .type_role(TypeRole::Micro)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(p.warning))
+            .child("!"),
+        AgentState::Done => div()
+            .flex_none()
+            .size(px(7.))
+            .rounded_full()
+            .bg(rgb(p.success)),
+        AgentState::Idle => ring(8., 1.5),
+        AgentState::Exited => ring(9., 1.),
+    }
+}
+
+/// An agent pane header's status: the glyph, or a `Needs you` pill. `None` for other panes.
+fn pane_status(shell: &Shell, tab: &TabState, p: &Palette) -> Option<Div> {
+    let TabKind::Agent { agent_session_id } = &tab.kind else {
+        return None;
+    };
+    Some(match shell.agent_state(agent_session_id)? {
+        AgentState::NeedsYou => {
+            pill("Needs you", None, p.warning, with_alpha(p.warning, 0.15)).flex_none()
+        }
+        state => status_glyph(state, p),
     })
+}
+
+/// Spec Call 5: a tab's status is its most urgent agent's.
+fn layout_status(shell: &Shell, worktree: &WorktreeState, id: LayoutId) -> Option<AgentState> {
+    worktree
+        .layouts()
+        .panes(id)
+        .into_iter()
+        .filter_map(|pane| worktree.tabs.iter().find(|t| t.id == pane))
+        .filter_map(|t| match &t.kind {
+            TabKind::Agent { agent_session_id } => shell.agent_state(agent_session_id),
+            _ => None,
+        })
+        .max_by_key(|s| s.rank())
 }
 
 /// Table, Schema, and New Table tabs with uncommitted schema edits get an `accent` dirty dot.
@@ -675,7 +719,7 @@ pub fn first_tab_joins_surface(shell: &Shell) -> bool {
         })
 }
 
-fn shown_worktree(shell: &Shell) -> Option<(&WorktreeKey, &WorktreeState)> {
+pub(super) fn shown_worktree(shell: &Shell) -> Option<(&WorktreeKey, &WorktreeState)> {
     if shell.data_file_view.is_some() {
         return None;
     }
@@ -979,7 +1023,12 @@ fn layout_tab_item(
                         )
                     },
                 )
-                .children(agent_status_glyph(shell, key, tab, &p))
+                // Idle is the quiet default: tabs leave it out.
+                .children(
+                    layout_status(shell, worktree, id)
+                        .filter(|s| *s != AgentState::Idle)
+                        .map(|s| status_glyph(s, &p)),
+                )
         })
         .when(worktree.agent_overflow_count(id) > 0, |d| {
             d.child(
@@ -1663,7 +1712,7 @@ fn pane_header(
                 .overflow_hidden()
                 .children(controls),
         )
-        .children(agent_status_glyph(shell, key, tab, &p))
+        .children(pane_status(shell, tab, &p))
         .child(
             div()
                 .flex_none()

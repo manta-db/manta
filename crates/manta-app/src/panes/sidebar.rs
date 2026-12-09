@@ -32,7 +32,7 @@ use manta_app::ui::theme_runtime::{palette, ui_scale_factor};
 use manta_app::ui::tokens::{Palette, CONTROL_HEIGHT, ROW_HEIGHT, SIDEBAR_FOOTER_HEIGHT, SIDEBAR_HEADER_HEIGHT, SUB_ROW_HEIGHT, TypeRole, canvas_color, field_fill, field_hover_fill};
 
 use super::Shell;
-use super::workspace_pane::agent_status_glyph;
+use super::workspace_pane::status_glyph;
 use super::explorer_pane::{
     DraggedConnection, DraggedGroup, approval_badge, connection_view_menu, group_edit_row,
     list_drop_tail, render_section,
@@ -437,7 +437,8 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
         .child(div().flex_1().min_h_0().flex().flex_col().child(body))
 }
 
-/// The Agents section: a count header, then agents grouped Needs approval / Running / Exited.
+/// The Agents section: a count header, then agents grouped Needs you / Done / Working / Idle /
+/// Exited.
 fn agents(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
     let rows = shell.agent_rows();
     let total = rows.len();
@@ -449,9 +450,10 @@ fn agents(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
     let mut list = div().flex().flex_col().pb_2();
     for (group, rows) in group_agents(rows) {
         let colour = match group {
-            AgentGroup::NeedsApproval => p.danger,
-            AgentGroup::Running => p.warning,
-            AgentGroup::Exited => p.muted,
+            AgentGroup::NeedsYou => p.warning,
+            AgentGroup::Done => p.success,
+            AgentGroup::Working => p.accent,
+            AgentGroup::Idle | AgentGroup::Exited => p.muted,
         };
         list = list.child(
             div()
@@ -467,7 +469,7 @@ fn agents(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
             let selected = shell.agents.get(&row.session_id).is_some_and(|a| {
                 active.is_some_and(|(key, tab)| key == &a.worktree && tab == a.tab)
             });
-            list = list.child(agent_row(shell, p, row, group, selected, now, cx));
+            list = list.child(agent_row(shell, p, row, selected, now, cx));
         }
     }
     div()
@@ -503,21 +505,11 @@ fn agent_row(
     shell: &Shell,
     p: &Palette,
     row: AgentRow,
-    group: AgentGroup,
     selected: bool,
     now: u64,
     cx: &mut Context<Shell>,
 ) -> Stateful<Div> {
     let agent = shell.agents.get(&row.session_id);
-    let glyph = agent.and_then(|a| {
-        let tab = shell
-            .state
-            .worktree(&a.worktree)?
-            .tabs
-            .iter()
-            .find(|t| t.id == a.tab)?;
-        agent_status_glyph(shell, &a.worktree, tab, p)
-    });
     let session_id = row.session_id.clone();
     div()
         .id(format!("agent-{}", row.session_id))
@@ -558,23 +550,23 @@ fn agent_row(
                 .text_color(rgb(p.muted))
                 .child(row.connection_name),
         )
-        .child(if group == AgentGroup::NeedsApproval {
+        .child(if row.pending > 0 {
             approval_badge(p, row.pending)
         } else {
             div()
                 .flex_none()
                 .text_role(TypeRole::GroupLabel)
                 .text_color(rgb(p.muted))
-                .child(elapsed_label(now, row.started_at_ms))
+                .child(elapsed_label(now, row.changed_at_ms))
         })
-                .children(glyph.map(|g| {
+        .child(
             div()
                 .w(ui_rem(14.))
                 .flex_none()
                 .flex()
                 .justify_center()
-                .child(g)
-        }))
+                .child(status_glyph(row.state, p)),
+        )
 }
 
 fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {

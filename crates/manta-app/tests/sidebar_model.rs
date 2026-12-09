@@ -1,15 +1,16 @@
+use manta_app::agent_status::AgentState;
 use manta_app::sidebar::{AgentGroup, AgentRow, elapsed_label, group_agents};
 use manta_core::connection::WorktreeKey;
 
-fn row(id: &str, exited: bool, pending: usize, started: u64) -> AgentRow {
+fn row(id: &str, state: AgentState, pending: usize, changed: u64) -> AgentRow {
     AgentRow {
         session_id: id.into(),
         worktree: WorktreeKey::new("c", "db"),
         title: "t".into(),
         connection_name: "conn".into(),
-        exited,
+        state,
+        changed_at_ms: changed,
         pending,
-        started_at_ms: started,
     }
 }
 
@@ -19,29 +20,54 @@ fn ids(rows: &[AgentRow]) -> Vec<&str> {
 
 #[test]
 fn groups_in_fixed_order_and_omits_empty() {
-    let g = group_agents(vec![row("e", true, 0, 1), row("a", false, 2, 1)]);
-    let kinds: Vec<_> = g.iter().map(|(k, _)| *k).collect();
-    assert_eq!(kinds, vec![AgentGroup::NeedsApproval, AgentGroup::Exited]);
-    assert_eq!(AgentGroup::NeedsApproval.label(), "Needs approval");
-    assert_eq!(AgentGroup::Running.label(), "Running");
-    assert_eq!(AgentGroup::Exited.label(), "Exited");
-}
-
-#[test]
-fn pending_wins_over_exited() {
-    let g = group_agents(vec![row("x", true, 1, 1)]);
-    assert_eq!(g[0].0, AgentGroup::NeedsApproval);
-}
-
-#[test]
-fn newest_first_within_a_group() {
     let g = group_agents(vec![
-        row("old", false, 0, 1),
-        row("b", false, 0, 5),
-        row("a", false, 0, 5),
+        row("e", AgentState::Exited, 0, 1),
+        row("a", AgentState::NeedsYou, 2, 1),
     ]);
-    assert_eq!(g[0].0, AgentGroup::Running);
-    assert_eq!(ids(&g[0].1), vec!["a", "b", "old"]);
+    let kinds: Vec<_> = g.iter().map(|(k, _)| *k).collect();
+    assert_eq!(kinds, vec![AgentGroup::NeedsYou, AgentGroup::Exited]);
+}
+
+#[test]
+fn groups_follow_status_order() {
+    let g = group_agents(vec![
+        row("x", AgentState::Exited, 0, 1),
+        row("i", AgentState::Idle, 0, 1),
+        row("w", AgentState::Working, 0, 1),
+        row("d", AgentState::Done, 0, 1),
+        row("n", AgentState::NeedsYou, 1, 1),
+    ]);
+    let kinds: Vec<_> = g.iter().map(|(k, _)| *k).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            AgentGroup::NeedsYou,
+            AgentGroup::Done,
+            AgentGroup::Working,
+            AgentGroup::Idle,
+            AgentGroup::Exited,
+        ]
+    );
+    let labels: Vec<_> = kinds.iter().map(|k| k.label()).collect();
+    assert_eq!(
+        labels,
+        vec!["Needs you", "Done", "Working", "Idle", "Exited"]
+    );
+    for (kind, rows) in &g {
+        assert!(rows.iter().all(|r| r.state == *kind));
+    }
+}
+
+#[test]
+fn newest_change_first_within_group() {
+    let g = group_agents(vec![
+        row("old", AgentState::Working, 0, 1),
+        row("b", AgentState::Working, 0, 5),
+        row("a", AgentState::Working, 0, 5),
+        row("new", AgentState::Working, 0, 9),
+    ]);
+    assert_eq!(g[0].0, AgentGroup::Working);
+    assert_eq!(ids(&g[0].1), vec!["new", "a", "b", "old"]);
 }
 
 #[test]

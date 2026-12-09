@@ -10,6 +10,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use manta_app::agent_status::{HookCoverage, StatusTracker};
 use manta_app::backup::temp_secrets::TempSecretDir;
 use manta_app::state::TabId;
 use manta_app::ui::chrome::TypeStyleExt as _;
@@ -18,7 +19,7 @@ use manta_app::ui::theme_runtime::{
     mono_font, mono_font_size, palette, terminal_font, terminal_palette, with_alpha,
 };
 use manta_app::ui::tokens::{Palette, TypeRole};
-use manta_core::agent::AgentId;
+use manta_core::agent::{AgentId, BuiltInAgent};
 use manta_core::connection::{AccessMode, ConnectionConfig, EnvTag, WorktreeKey};
 use manta_drivers::ssh::ActiveTunnel;
 use manta_terminal::view::TerminalView;
@@ -53,11 +54,15 @@ pub struct AgentTab {
     pub status: AgentStatus,
     /// `Some` once the agent process exited (see [`TerminalView::exit_status`]).
     pub exit: Option<Option<i32>>,
-    /// Launch time (ms since epoch), for the sidebar agent list.
-    pub started_at_ms: u64,
     /// The terminal's last OSC title, copied on [`manta_terminal::view::TerminalTitleChanged`] so readers (the cached
     /// sidebar) never read the per-frame-notifying terminal.
     pub title: Option<String>,
+    /// Working / Needs you / Done / Idle / Exited, folded from titles, hooks, approvals and
+    /// whether the user is looking at the agent.
+    pub tracker: StatusTracker,
+    /// The last "looked at" and "approval pending" inputs handed to `tracker`.
+    pub looked: bool,
+    pub approval_pending: bool,
     /// Watches the terminal for the agent's exit.
     pub _exit_watch: Subscription,
     /// Re-renders the shell when the terminal's OSC title changes.
@@ -75,6 +80,15 @@ pub fn style_terminal(terminal: &Entity<TerminalView>, cx: &mut App) {
         view.set_font_family(font, cx);
         view.set_font_size(font_size, cx);
     });
+}
+
+/// Which states the agent kind's hooks report (the rest come from its terminal title).
+pub fn hook_coverage(id: &AgentId) -> HookCoverage {
+    match id {
+        AgentId::BuiltIn(BuiltInAgent::ClaudeCode) => HookCoverage::CLAUDE,
+        AgentId::BuiltIn(BuiltInAgent::Codex) => HookCoverage::CODEX,
+        _ => HookCoverage::NONE,
+    }
 }
 
 impl AgentTab {
