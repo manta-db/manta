@@ -1026,6 +1026,13 @@ impl WorkspaceState {
         self.worktrees.entry(key.clone()).or_default()
     }
 
+    /// Drops every worktree's pending placement.
+    pub fn clear_placements(&mut self) {
+        for wt in self.worktrees.values_mut() {
+            wt.pending_placement = None;
+        }
+    }
+
     /// Drops every worktree of a deleted connection, and the selection when it pointed there.
     pub fn forget_connection(&mut self, connection_id: &str) {
         self.worktrees

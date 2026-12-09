@@ -1506,6 +1506,11 @@ impl Shell {
             }
             PlusAction::CustomCommand => self.launch_agent(AgentId::AdHocCustom, window, cx),
         }
+        // Whatever the action did not consume (or hand to its launch) ends here; the palette
+        // that "Open Table" shows keeps it until it closes.
+        if !self.palette.open {
+            self.clear_placement();
+        }
         cx.notify();
     }
 
@@ -1513,6 +1518,8 @@ impl Shell {
     /// in a PTY tab, routing automatically over the connection's SSH tunnel and TLS/credentials.
     fn launch_db_cli(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.plus_menu.open = false;
+        // Applied only if the tab opens; every failure path below drops it.
+        let placement = self.take_placement();
         self.agent_error = None;
         cx.notify();
         let Some(key) = self.state.active_worktree_key().cloned() else {
@@ -1592,7 +1599,7 @@ impl Shell {
             };
             let _ = handle.update(cx, |_, window, cx| {
                 this.update(cx, |shell, cx| {
-                    shell.finish_db_cli_launch(key, conn, prepared, window, cx);
+                    shell.finish_db_cli_launch(key, conn, prepared, placement, window, cx);
                 })
                 .ok();
             });
@@ -1613,6 +1620,7 @@ impl Shell {
             ),
             String,
         >,
+        placement: Option<(TabId, SplitSide)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1654,7 +1662,9 @@ impl Shell {
         let kind = TabKind::Cli {
             label: label.clone(),
         };
-        let tab = self.state.worktree_mut(&key).open_tab(kind);
+        let worktree = self.state.worktree_mut(&key);
+        worktree.pending_placement = placement;
+        let tab = worktree.open_tab(kind);
         let slot = (key.clone(), tab);
         let exit_watch = {
             let slot = slot.clone();
@@ -1702,6 +1712,8 @@ impl Shell {
     /// asked.
     fn launch_agent(&mut self, id: AgentId, window: &mut Window, cx: &mut Context<Self>) {
         self.plus_menu.open = false;
+        // Applied only if the tab opens; every failure path below drops it.
+        let placement = self.take_placement();
         self.agent_error = None;
         cx.notify();
         let Some(key) = self.state.active_worktree_key().cloned() else {
@@ -1764,7 +1776,7 @@ impl Shell {
                 return;
             };
             this.update_in(cx, |shell, window, cx| {
-                shell.open_agent_tab(key, request, launched, window, cx);
+                shell.open_agent_tab(key, request, launched, placement, window, cx);
             })
             .ok();
         })
@@ -1776,6 +1788,7 @@ impl Shell {
         key: WorktreeKey,
         request: AgentLaunchRequest,
         launched: manta_core::Result<LaunchedAgent>,
+        placement: Option<(TabId, SplitSide)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1825,7 +1838,9 @@ impl Shell {
         let kind = TabKind::Agent {
             agent_session_id: session_id.clone(),
         };
-        let tab = self.state.worktree_mut(&key).open_tab(kind);
+        let worktree = self.state.worktree_mut(&key);
+        worktree.pending_placement = placement;
+        let tab = worktree.open_tab(kind);
         // A terminal never takes keys from under an open modal dialog.
         if self.state.active_worktree_key() == Some(&key) && !self.has_modal_open(cx) {
             terminal.focus_handle(cx).focus(window, cx);
@@ -3645,11 +3660,15 @@ impl Shell {
         self.run_plus_action(action, window, cx);
     }
 
-    /// Drops the active worktree's pending placement (a menu closed without opening anything).
+    /// Drops every worktree's pending placement: it must not outlive the menu that set it.
     fn clear_placement(&mut self) {
-        if let Some(key) = self.state.active_worktree_key().cloned() {
-            self.state.worktree_mut(&key).pending_placement = None;
-        }
+        self.state.clear_placements();
+    }
+
+    /// Takes the active worktree's pending placement for a launch that opens its pane later.
+    fn take_placement(&mut self) -> Option<(TabId, SplitSide)> {
+        let key = self.state.active_worktree_key().cloned()?;
+        self.state.worktree_mut(&key).pending_placement.take()
     }
 
     /// Session ids in the sidebar's Agents display order.
@@ -3859,6 +3878,9 @@ impl Shell {
                 self.open_linked_sql_file(&key, path, cx);
             }
             PaletteTarget::Action(action) => self.run_app_action(action, window, cx),
+        }
+        if !self.palette.open {
+            self.clear_placement();
         }
         cx.notify();
     }

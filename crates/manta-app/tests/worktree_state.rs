@@ -1388,3 +1388,17 @@ fn stale_placement_is_dropped() {
     assert_eq!(wt.pending_placement, None);
     assert_layout_valid(&wt);
 }
+
+#[test]
+fn clear_placements_drops_every_worktree() {
+    let mut ws = WorkspaceState::default();
+    let (ka, kb) = (WorktreeKey::new("c", "a"), WorktreeKey::new("c", "b"));
+    for k in [&ka, &kb] {
+        let wt = ws.worktree_mut(k);
+        let t = wt.open_tab(table("t"));
+        wt.pending_placement = Some((t, SplitSide::Right));
+    }
+    ws.clear_placements();
+    assert_eq!(ws.worktree(&ka).unwrap().pending_placement, None);
+    assert_eq!(ws.worktree(&kb).unwrap().pending_placement, None);
+}
