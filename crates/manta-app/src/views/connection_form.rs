@@ -10,7 +10,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::Icon;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use manta_app::ui::menu::{DropdownMenuExt as _, MenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
@@ -856,19 +856,19 @@ impl ConnectionFormView {
                                 }
                             };
                             m = m.item(
-                                PopupMenuItem::new("None")
+                                MenuItem::new("None")
                                     .checked(current.is_empty())
                                     .on_click(pick(this.clone(), None)),
                             );
                             for name in &names {
                                 m = m.item(
-                                    PopupMenuItem::new(name.clone())
+                                    MenuItem::new(name.clone())
                                         .checked(name.to_lowercase() == current.to_lowercase())
                                         .on_click(pick(this.clone(), Some(name.clone()))),
                                 );
                             }
                             let this = this.clone();
-                            m.item(PopupMenuItem::new("New group…").on_click(
+                            m.item(MenuItem::new("New group…").on_click(
                                 move |_, window, cx| {
                                     this.update(cx, |f, cx| {
                                         f.new_group = true;

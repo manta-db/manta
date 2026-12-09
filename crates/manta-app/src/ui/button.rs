@@ -6,7 +6,6 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Button as BaseButton, StyledExt as _};
-use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
@@ -305,8 +304,6 @@ impl Selectable for MantaButton {
     }
 }
 
-impl DropdownMenu for MantaButton {}
-
 impl Styled for MantaButton {
     fn style(&mut self) -> &mut StyleRefinement {
         self.base.style()
@@ -350,7 +347,6 @@ impl MantaButton {
             this
         })
         .rounded_l(px(0.));
-        // Qualified: the library's `DropdownMenu` stays implemented until every menu moves.
         let chevron =
             DropdownMenuExt::dropdown_menu_with_anchor(chevron, anchor, move |m, window, cx| {
                 menu(m, window, cx)

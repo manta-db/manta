@@ -4,7 +4,7 @@
 
 use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use manta_app::ui::menu::{DropdownMenuExt as _, MenuItem};
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -100,7 +100,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                                 let weak_prof = weak_prof.clone();
                                 let weak_bundle = weak_bundle.clone();
                                 menu.item(
-                                    PopupMenuItem::new("Cloud / RDS Discovery…")
+                                    MenuItem::new("Cloud / RDS Discovery…")
                                         .icon(IconName::Globe)
                                         .on_click(move |_, window, cx| {
                                             weak_cloud
@@ -111,7 +111,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                                         }),
                                 )
                                 .item(
-                                    PopupMenuItem::new("Credential & SSH Profiles…")
+                                    MenuItem::new("Credential & SSH Profiles…")
                                         .icon(IconName::KeyRound)
                                         .on_click(move |_, window, cx| {
                                             weak_prof
@@ -122,7 +122,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
                                         }),
                                 )
                                 .item(
-                                    PopupMenuItem::new("Team Sync & .manta Bundles…")
+                                    MenuItem::new("Team Sync & .manta Bundles…")
                                         .icon(IconName::Folder)
                                         .on_click(move |_, window, cx| {
                                             weak_bundle

@@ -14,7 +14,7 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use manta_app::ui::menu::{DropdownMenuExt as _, Menu, MenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, Theme};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -1155,7 +1155,7 @@ impl ErDiagramView {
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, window, cx| {
                 let w_find = weak_more.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("Find Table…")
+                    MenuItem::new("Find Table…")
                         .icon(IconName::Search)
                         .on_click(move |_, window, cx| {
                             w_find
@@ -1178,7 +1178,7 @@ impl ErDiagramView {
                             let s = schema.clone();
                             let w = w_schema.clone();
                             sub = sub.item(
-                                PopupMenuItem::new(schema.clone())
+                                MenuItem::new(schema.clone())
                                     .checked(*schema == current)
                                     .on_click(move |_, _, cx| {
                                         w.update(cx, |this, cx| this.switch_schema(s.clone(), cx))
@@ -1190,13 +1190,13 @@ impl ErDiagramView {
                     });
                 } else {
                     menu = menu.item(
-                        PopupMenuItem::new(schema_label.clone())
+                        MenuItem::new(schema_label.clone())
                             .icon(IconName::Database)
                             .disabled(true),
                     );
                 }
                 if has_no_fks {
-                    menu = menu.item(PopupMenuItem::new("No foreign keys defined").disabled(true));
+                    menu = menu.item(MenuItem::new("No foreign keys defined").disabled(true));
                 }
                 menu = menu.separator();
                 let mut added_group = false;
@@ -1205,7 +1205,7 @@ impl ErDiagramView {
                     let w_keys = weak_more.clone();
                     menu = menu
                         .item(
-                            PopupMenuItem::new("Detail: All columns")
+                            MenuItem::new("Detail: All columns")
                                 .checked(detail_level == DetailLevel::AllColumns)
                                 .on_click(move |_, _, cx| {
                                     w_all
@@ -1216,7 +1216,7 @@ impl ErDiagramView {
                                 }),
                         )
                         .item(
-                            PopupMenuItem::new("Detail: Keys only")
+                            MenuItem::new("Detail: Keys only")
                                 .checked(detail_level == DetailLevel::KeysOnly)
                                 .on_click(move |_, _, cx| {
                                     w_keys
@@ -1240,7 +1240,7 @@ impl ErDiagramView {
                         "Focus Neighborhood"
                     };
                     menu = menu.item(
-                        PopupMenuItem::new(focus_label)
+                        MenuItem::new(focus_label)
                             .icon(IconName::Focus)
                             .checked(focus_active)
                             .disabled(!can_focus)
@@ -1255,7 +1255,7 @@ impl ErDiagramView {
                 if overflow_isolated {
                     let w_iso = weak_more.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(format!("Show Isolated ({isolated_count})"))
+                        MenuItem::new(format!("Show Isolated ({isolated_count})"))
                             .checked(show_isolated)
                             .on_click(move |_, _, cx| {
                                 w_iso.update(cx, |this, cx| this.toggle_isolated(cx)).ok();
@@ -1266,7 +1266,7 @@ impl ErDiagramView {
                 if overflow_cluster {
                     let w_cluster = weak_more.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("Cluster Tinting")
+                        MenuItem::new("Cluster Tinting")
                             .icon(IconName::Palette)
                             .checked(cluster_colors)
                             .on_click(move |_, _, cx| {
@@ -1284,7 +1284,7 @@ impl ErDiagramView {
                     if overflow_refresh {
                         let w = weak_more.clone();
                         menu = menu.item(
-                            PopupMenuItem::new("Refresh")
+                            MenuItem::new("Refresh")
                                 .icon(IconName::RefreshCw)
                                 .on_click(move |_, _, cx| {
                                     w.update(cx, |_, cx| {
@@ -1297,7 +1297,7 @@ impl ErDiagramView {
                     if overflow_inspector {
                         let w = weak_more.clone();
                         menu = menu.item(
-                            PopupMenuItem::new("Inspector")
+                            MenuItem::new("Inspector")
                                 .icon(IconName::PanelRight)
                                 .checked(inspector_open)
                                 .on_click(move |_, _, cx| {
@@ -1317,7 +1317,7 @@ impl ErDiagramView {
                 if overflow_auto_layout {
                     let w_layout = weak_more.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("Auto-layout")
+                        MenuItem::new("Auto-layout")
                             .icon(IconName::LayoutGrid)
                             .disabled(cards_empty)
                             .on_click(move |_, _, cx| {
@@ -1330,7 +1330,7 @@ impl ErDiagramView {
                 if overflow_export {
                     if cards_empty {
                         menu = menu.item(
-                            PopupMenuItem::new("Export")
+                            MenuItem::new("Export")
                                 .icon(IconName::Download)
                                 .disabled(true),
                         );
@@ -3116,12 +3116,12 @@ impl Render for ErDiagramView {
     }
 }
 
-fn build_er_export_menu(menu: PopupMenu, weak: &WeakEntity<ErDiagramView>) -> PopupMenu {
+fn build_er_export_menu(menu: Menu, weak: &WeakEntity<ErDiagramView>) -> Menu {
     let w_png = weak.clone();
     let w_svg = weak.clone();
     let w_mmd = weak.clone();
     menu.item(
-        PopupMenuItem::new("Export PNG (2×)…").on_click(move |_, window, cx| {
+        MenuItem::new("Export PNG (2×)…").on_click(move |_, window, cx| {
             w_png
                 .update(cx, |this, cx| {
                     this.start_export(ExportFormatKind::Png, window, cx)
@@ -3130,7 +3130,7 @@ fn build_er_export_menu(menu: PopupMenu, weak: &WeakEntity<ErDiagramView>) -> Po
         }),
     )
     .item(
-        PopupMenuItem::new("Export SVG…").on_click(move |_, window, cx| {
+        MenuItem::new("Export SVG…").on_click(move |_, window, cx| {
             w_svg
                 .update(cx, |this, cx| {
                     this.start_export(ExportFormatKind::Svg, window, cx)
@@ -3139,7 +3139,7 @@ fn build_er_export_menu(menu: PopupMenu, weak: &WeakEntity<ErDiagramView>) -> Po
         }),
     )
     .separator()
-    .item(PopupMenuItem::new("Copy Mermaid").on_click(move |_, _, cx| {
+    .item(MenuItem::new("Copy Mermaid").on_click(move |_, _, cx| {
         w_mmd.update(cx, |this, cx| this.copy_mermaid(cx)).ok();
     }))
 }

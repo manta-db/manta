@@ -12,7 +12,7 @@
 
 use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use manta_app::ui::menu::{ContextMenuExt as _, Menu, MenuItem};
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -1060,13 +1060,13 @@ fn pane_menu(
     key: WorktreeKey,
     pane: TabId,
     has_others: bool,
-) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+) -> impl Fn(Menu, &mut Window, &mut Context<Menu>) -> Menu + 'static {
     move |menu, _, _| {
         let (move_shell, move_key) = (shell.clone(), key.clone());
         let (close_shell, close_key) = (shell.clone(), key.clone());
         let (others_shell, others_key) = (shell.clone(), key.clone());
         menu.item(
-            PopupMenuItem::new("Move to New Tab")
+            MenuItem::new("Move to New Tab")
                 .disabled(!has_others)
                 .on_click(move |_, window, cx| {
                     move_shell
@@ -1077,7 +1077,7 @@ fn pane_menu(
                 }),
         )
         .separator()
-        .item(PopupMenuItem::new("Close").icon(IconName::Close).on_click(
+        .item(MenuItem::new("Close").icon(IconName::Close).on_click(
             move |_, window, cx| {
                 close_shell
                     .update(cx, |shell, cx| {
@@ -1087,7 +1087,7 @@ fn pane_menu(
             },
         ))
         .item(
-            PopupMenuItem::new("Close Others")
+            MenuItem::new("Close Others")
                 .disabled(!has_others)
                 .on_click(move |_, _, cx| {
                     others_shell

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use manta_app::ui::menu::{DropdownMenuExt as _, MenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -969,7 +969,7 @@ impl ServerDashboardView {
                     for &(label, tab) in &tab_menu {
                         let w = weak_more.clone();
                         menu = menu.item(
-                            PopupMenuItem::new(label)
+                            MenuItem::new(label)
                                 .checked(sub_tab == tab)
                                 .on_click(move |_, _, cx| {
                                     w.update(cx, |this, cx| this.set_sub_tab(tab, cx)).ok();
@@ -981,7 +981,7 @@ impl ServerDashboardView {
                 if sub_tab != DashboardSubTab::Maintenance {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(if sub_tab == DashboardSubTab::Sessions {
+                        MenuItem::new(if sub_tab == DashboardSubTab::Sessions {
                             "Find Sessions"
                         } else {
                             "Find Roles"
@@ -1009,7 +1009,7 @@ impl ServerDashboardView {
                 if overflow_refresh {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(if sub_tab == DashboardSubTab::Sessions {
+                        MenuItem::new(if sub_tab == DashboardSubTab::Sessions {
                             "Refresh Sessions"
                         } else {
                             "Refresh Roles"
@@ -1031,7 +1031,7 @@ impl ServerDashboardView {
                 if overflow_inspector {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("Inspector")
+                        MenuItem::new("Inspector")
                             .icon(IconName::PanelRight)
                             .checked(inspector_open)
                             .on_click(move |_, _, cx| {
@@ -1045,7 +1045,7 @@ impl ServerDashboardView {
                 if overflow_active_only {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("Active only")
+                        MenuItem::new("Active only")
                             .checked(active_only)
                             .on_click(move |_, _, cx| {
                                 w.update(cx, |this, cx| {
@@ -1059,7 +1059,7 @@ impl ServerDashboardView {
                 if overflow_auto_refresh {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("Auto-refresh (5s)")
+                        MenuItem::new("Auto-refresh (5s)")
                             .checked(auto_refresh)
                             .on_click(move |_, _, cx| {
                                 w.update(cx, |this, cx| {
@@ -1070,9 +1070,9 @@ impl ServerDashboardView {
                     );
                 }
                 if overflow_read_only {
-                    menu = menu.item(PopupMenuItem::new("Read-only connection").disabled(true));
+                    menu = menu.item(MenuItem::new("Read-only connection").disabled(true));
                 }
-                menu.separator().item(PopupMenuItem::new(place.clone()).disabled(true))
+                menu.separator().item(MenuItem::new(place.clone()).disabled(true))
             });
 
         // Not shrinkable: the header's controls box is right-aligned, so any overflow spills off
@@ -1985,7 +1985,7 @@ impl ServerDashboardView {
                 for tbl in &tables_for_menu {
                     let w = weak.clone();
                     let pick = tbl.clone();
-                    m = m.item(PopupMenuItem::new(tbl.clone()).on_click(move |_, _, cx| {
+                    m = m.item(MenuItem::new(tbl.clone()).on_click(move |_, _, cx| {
                         w.update(cx, |this, cx| {
                             this.grant_table = Some(pick.clone());
                             this.confirm_grant = false;

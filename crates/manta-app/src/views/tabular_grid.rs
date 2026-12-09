@@ -14,7 +14,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use manta_app::ui::menu::{DropdownMenuExt as _, Menu, MenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Sizable as _;
@@ -3606,7 +3606,7 @@ impl TableView {
                     let w = weak_more.clone();
                     menu = menu
                         .item(
-                            PopupMenuItem::new(match deletes_now {
+                            MenuItem::new(match deletes_now {
                                 0 => "Commit".to_string(),
                                 1 => "Commit (1 delete)".to_string(),
                                 n => format!("Commit ({n} deletes)"),
@@ -3622,7 +3622,7 @@ impl TableView {
                     for (label, mode) in [("Data", Mode::Data), ("Structure", Mode::Structure)] {
                         let w = weak_more.clone();
                         menu = menu.item(
-                            PopupMenuItem::new(label)
+                            MenuItem::new(label)
                                 .checked(mode_now == mode)
                                 .on_click(move |_, _, cx| {
                                     w.update(cx, |this, cx| this.set_mode(mode, cx)).ok();
@@ -3633,7 +3633,7 @@ impl TableView {
                 }
                 if pill_folded {
                     menu = menu.item(
-                        PopupMenuItem::new(format!("Access: {}", access_mode_label(access)))
+                        MenuItem::new(format!("Access: {}", access_mode_label(access)))
                             .icon(IconName::Shield)
                             .disabled(true),
                     );
@@ -3645,7 +3645,7 @@ impl TableView {
                 if filter_folded {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("Filter Rows")
+                        MenuItem::new("Filter Rows")
                             .icon(IconName::Funnel)
                             .checked(filter_on)
                             .on_click(move |_, _, cx| {
@@ -3660,7 +3660,7 @@ impl TableView {
                 if add_folded {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("Add Row")
+                        MenuItem::new("Add Row")
                             .disabled(add_disabled)
                             .on_click(move |_, window, cx| {
                                 w.update(cx, |this, cx| this.add_empty_row(window, cx)).ok();
@@ -3670,7 +3670,7 @@ impl TableView {
                 if has_staged {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("Discard Staged Edits")
+                        MenuItem::new("Discard Staged Edits")
                             .disabled(committing)
                             .on_click(move |_, _, cx| {
                                 w.update(cx, |this, cx| this.discard(cx)).ok();
@@ -3679,7 +3679,7 @@ impl TableView {
                 }
                 let w = weak_more.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("Refresh")
+                    MenuItem::new("Refresh")
                         .icon(IconName::RefreshCw)
                         .disabled(committing)
                         .on_click(move |_, _, cx| {
@@ -3688,7 +3688,7 @@ impl TableView {
                 );
                 let w = weak_more.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("Find")
+                    MenuItem::new("Find")
                         .icon(IconName::Search)
                         .checked(find_open)
                         .disabled(!has_page)
@@ -3705,7 +3705,7 @@ impl TableView {
                 );
                 let w = weak_more.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("Inspector")
+                    MenuItem::new("Inspector")
                         .icon(IconName::PanelRight)
                         .checked(inspector_open)
                         .on_click(move |_, window, cx| {
@@ -3724,7 +3724,7 @@ impl TableView {
                             .fold(sub, |sub, (label, fmt)| {
                                 let w = w_sub.clone();
                                 let rows = rows_sub.clone();
-                                sub.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                                sub.item(MenuItem::new(label).on_click(move |_, _, cx| {
                                     w.update(cx, |this, cx| {
                                         if let Some(draft_id) = copy_draft {
                                             this.copy_draft_row(draft_id, fmt, focused_col, cx);
@@ -3738,14 +3738,14 @@ impl TableView {
                     });
                 } else {
                     menu = menu.item(
-                        PopupMenuItem::new("Copy Selected")
+                        MenuItem::new("Copy Selected")
                             .icon(IconName::Copy)
                             .disabled(true),
                     );
                 }
                 let w = weak_more.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("Import…")
+                    MenuItem::new("Import…")
                         .icon(IconName::Upload)
                         .disabled(!can_import)
                         .on_click(move |_, _, cx| {
@@ -3757,7 +3757,7 @@ impl TableView {
                 );
                 let w = weak_more.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("Export…")
+                    MenuItem::new("Export…")
                         .icon(IconName::Download)
                         .disabled(!can_export)
                         .on_click(move |_, window, cx| {
@@ -3766,7 +3766,7 @@ impl TableView {
                 );
                 let w = weak_more.clone();
                 menu = menu.item(
-                    PopupMenuItem::new(rewind_label.clone())
+                    MenuItem::new(rewind_label.clone())
                         .icon(IconName::Clock)
                         .disabled(!can_rewind)
                         .on_click(move |_, _, cx| {
@@ -3779,7 +3779,7 @@ impl TableView {
                 menu = menu.separator();
                 let w_density = weak_more.clone();
                 menu.item(
-                    PopupMenuItem::new("Compact Rows")
+                    MenuItem::new("Compact Rows")
                         .checked(density == GridDensity::Compact)
                         .on_click(move |_, _, cx| {
                             w_density
@@ -3844,10 +3844,10 @@ impl TableView {
     fn build_header_menu(
         view: &Entity<Self>,
         col_idx: usize,
-        mut menu: PopupMenu,
+        mut menu: Menu,
         _window: &mut Window,
-        cx: &mut Context<PopupMenu>,
-    ) -> PopupMenu {
+        cx: &mut Context<Menu>,
+    ) -> Menu {
         let this = view.read(cx);
         let Some(page) = &this.page else {
             return menu;
@@ -3870,7 +3870,7 @@ impl TableView {
         let w_asc = weak.clone();
         let n_asc = col_name.clone();
         menu = menu.item(
-            PopupMenuItem::new("Sort Ascending")
+            MenuItem::new("Sort Ascending")
                 .icon(IconName::ArrowUp)
                 .disabled(committing)
                 .on_click(move |_, _, cx| {
@@ -3884,7 +3884,7 @@ impl TableView {
         let w_desc = weak.clone();
         let n_desc = col_name.clone();
         menu = menu.item(
-            PopupMenuItem::new("Sort Descending")
+            MenuItem::new("Sort Descending")
                 .icon(IconName::ArrowDown)
                 .disabled(committing)
                 .on_click(move |_, _, cx| {
@@ -3898,7 +3898,7 @@ impl TableView {
         let w_clear = weak.clone();
         let n_clear = col_name.clone();
         menu = menu.item(
-            PopupMenuItem::new("Clear Sort")
+            MenuItem::new("Clear Sort")
                 .disabled(!is_sorted || committing)
                 .on_click(move |_, _, cx| {
                     w_clear
@@ -3911,7 +3911,7 @@ impl TableView {
         let w_pin = weak.clone();
         let n_pin = col_name.clone();
         menu = menu.item(
-            PopupMenuItem::new(if is_pinned { "Unpin" } else { "Pin Left" })
+            MenuItem::new(if is_pinned { "Unpin" } else { "Pin Left" })
                 .icon(if is_pinned {
                     IconName::PinOff
                 } else {
@@ -3926,7 +3926,7 @@ impl TableView {
         let w_hide = weak.clone();
         let n_hide = col_name.clone();
         menu = menu.item(
-            PopupMenuItem::new("Hide Column")
+            MenuItem::new("Hide Column")
                 .disabled(visible_count <= 1)
                 .on_click(move |_, _, cx| {
                     w_hide
@@ -3937,7 +3937,7 @@ impl TableView {
         let w_reset_w = weak.clone();
         let n_reset_w = col_name.clone();
         menu = menu.item(
-            PopupMenuItem::new("Reset Column Width")
+            MenuItem::new("Reset Column Width")
                 .disabled(!has_custom_width)
                 .on_click(move |_, _, cx| {
                     w_reset_w
@@ -3950,7 +3950,7 @@ impl TableView {
         let w_filter = weak.clone();
         let n_filter = col_name.clone();
         menu = menu.item(
-            PopupMenuItem::new("Filter by Column…")
+            MenuItem::new("Filter by Column…")
                 .icon(IconName::Funnel)
                 .on_click(move |_, window, cx| {
                     w_filter
@@ -3966,7 +3966,7 @@ impl TableView {
         let w_copy = weak;
         let n_copy = col_name;
         menu.item(
-            PopupMenuItem::new("Copy Column Name")
+            MenuItem::new("Copy Column Name")
                 .icon(IconName::Copy)
                 .on_click(move |_, _, cx| {
                     w_copy
@@ -4377,10 +4377,10 @@ impl TableView {
     /// would have given it without a menu.
     fn dismiss_empty_menu(
         view: &Entity<Self>,
-        menu: PopupMenu,
+        menu: Menu,
         window: &mut Window,
-        cx: &mut Context<PopupMenu>,
-    ) -> PopupMenu {
+        cx: &mut Context<Menu>,
+    ) -> Menu {
         let grid_focus = view.read(cx).grid_focus.clone();
         cx.defer_in(window, move |_, window, cx| {
             cx.emit(DismissEvent);
@@ -4394,10 +4394,10 @@ impl TableView {
         view: &Entity<Self>,
         r: usize,
         c: usize,
-        mut menu: PopupMenu,
+        mut menu: Menu,
         window: &mut Window,
-        cx: &mut Context<PopupMenu>,
-    ) -> PopupMenu {
+        cx: &mut Context<Menu>,
+    ) -> Menu {
         let this = view.read(cx);
         let Some(page) = &this.page else {
             return Self::dismiss_empty_menu(view, menu, window, cx);
@@ -4471,7 +4471,7 @@ impl TableView {
             let preview_target = target.clone();
             let w_preview = weak_menu.clone();
             menu = menu.item(
-                PopupMenuItem::new(format!(
+                MenuItem::new(format!(
                     "Preview {} row  {PEEK_SHORTCUT_LABEL}",
                     target.table
                 ))
@@ -4493,7 +4493,7 @@ impl TableView {
             let open_target = target.clone();
             let w_open = weak_menu.clone();
             menu = menu.item(
-                PopupMenuItem::new(format!("Open {} in new tab", target.table))
+                MenuItem::new(format!("Open {} in new tab", target.table))
                     .on_click(move |_, _, cx| {
                         w_open
                             .update(cx, |_, cx| {
@@ -4518,7 +4518,7 @@ impl TableView {
                         let t = target.clone();
                         let w = w_sub.clone();
                         sub = sub.item(
-                            PopupMenuItem::new(label.clone()).on_click(
+                            MenuItem::new(label.clone()).on_click(
                                 move |_, _, cx| {
                                     w.update(cx, |_, cx| {
                                         cx.emit(OpenJump(t.clone()))
@@ -4538,7 +4538,7 @@ impl TableView {
         let w_inspect = weak_menu.clone();
         let w_detail = weak_menu.clone();
         menu = menu
-            .item(PopupMenuItem::new("Inspect cell  Space").on_click(
+            .item(MenuItem::new("Inspect cell  Space").on_click(
                 move |_, window, cx| {
                     w_inspect
                         .update(cx, |this, cx| {
@@ -4547,7 +4547,7 @@ impl TableView {
                         .ok();
                 },
             ))
-            .item(PopupMenuItem::new("Row detail").on_click(
+            .item(MenuItem::new("Row detail").on_click(
                 move |_, window, cx| {
                     w_detail
                         .update(cx, |this, cx| {
@@ -4559,7 +4559,7 @@ impl TableView {
             .separator();
         let w_cell = weak_menu.clone();
         menu = menu.item(
-            PopupMenuItem::new(format!("Copy cell  {COPY_SHORTCUT_LABEL}"))
+            MenuItem::new(format!("Copy cell  {COPY_SHORTCUT_LABEL}"))
                 .on_click(move |_, _, cx| {
                     w_cell
                         .update(cx, |this, cx| {
@@ -4582,7 +4582,7 @@ impl TableView {
                 .fold(sub, |sub, (label, fmt)| {
                     let w = w_copy_rows.clone();
                     let rows_vec = rows_for_copy.clone();
-                    sub.item(PopupMenuItem::new(label).on_click(
+                    sub.item(MenuItem::new(label).on_click(
                         move |_, _, cx| {
                             w.update(cx, |this, cx| {
                                 this.copy_loaded_rows(
@@ -4602,7 +4602,7 @@ impl TableView {
         }
         if can_duplicate {
             let w_dup = weak_menu.clone();
-            menu = menu.item(PopupMenuItem::new("Duplicate row").on_click(
+            menu = menu.item(MenuItem::new("Duplicate row").on_click(
                 move |_, window, cx| {
                     w_dup
                         .update(cx, |this, cx| {
@@ -4623,7 +4623,7 @@ impl TableView {
             };
             let w_del = weak_menu.clone();
             let rows_for_del = menu_rows.clone();
-            menu = menu.item(PopupMenuItem::new(delete_label).on_click(
+            menu = menu.item(MenuItem::new(delete_label).on_click(
                 move |_, _, cx| {
                     w_del
                         .update(cx, |this, cx| {
@@ -4641,10 +4641,10 @@ impl TableView {
         view: &Entity<Self>,
         draft_id: u64,
         c: usize,
-        menu: PopupMenu,
+        menu: Menu,
         window: &mut Window,
-        cx: &mut Context<PopupMenu>,
-    ) -> PopupMenu {
+        cx: &mut Context<Menu>,
+    ) -> Menu {
         let Some(column) = view
             .read(cx)
             .page
@@ -4662,7 +4662,7 @@ impl TableView {
         let w_sub = weak_menu.clone();
         let w_rem = weak_menu.clone();
         let col_for_in = col_name.clone();
-        menu.item(PopupMenuItem::new("Inspect cell  Space").on_click(
+        menu.item(MenuItem::new("Inspect cell  Space").on_click(
             move |_, window, cx| {
                 w_inspect
                     .update(cx, |this, cx| {
@@ -4671,7 +4671,7 @@ impl TableView {
                     .ok();
             },
         ))
-        .item(PopupMenuItem::new("Row detail").on_click(
+        .item(MenuItem::new("Row detail").on_click(
             move |_, window, cx| {
                 w_detail
                     .update(cx, |this, cx| {
@@ -4682,7 +4682,7 @@ impl TableView {
         ))
         .separator()
         .item(
-            PopupMenuItem::new(format!("Copy cell  {COPY_SHORTCUT_LABEL}"))
+            MenuItem::new(format!("Copy cell  {COPY_SHORTCUT_LABEL}"))
                 .on_click(move |_, _, cx| {
                     w_cell
                         .update(cx, |this, cx| {
@@ -4696,7 +4696,7 @@ impl TableView {
                 .into_iter()
                 .fold(sub, |sub, (label, fmt)| {
                     let w = w_sub.clone();
-                    sub.item(PopupMenuItem::new(label).on_click(
+                    sub.item(MenuItem::new(label).on_click(
                         move |_, _, cx| {
                             w.update(cx, |this, cx| {
                                 this.copy_draft_row(
@@ -4713,7 +4713,7 @@ impl TableView {
         })
         .separator()
         .item(
-            PopupMenuItem::new(format!(
+            MenuItem::new(format!(
                 "Remove draft  {DELETE_SHORTCUT_LABEL}"
             ))
             .on_click(move |_, _, cx| {
@@ -5197,7 +5197,7 @@ impl TableView {
                                 .fold(menu, |menu, (label, fmt)| {
                                     let w = weak_more.clone();
                                     let rows_vec = rows_more.clone();
-                                    menu.item(PopupMenuItem::new(label).on_click(
+                                    menu.item(MenuItem::new(label).on_click(
                                         move |_, _, cx| {
                                             w.update(cx, |this, cx| {
                                                 this.copy_loaded_rows(
@@ -5531,7 +5531,7 @@ impl TableView {
             PageSize::ALL.into_iter().fold(menu, |menu, ps| {
                 let w = weak_page_size.clone();
                 menu.item(
-                    PopupMenuItem::new(format!("{} rows", page_size_label(ps)))
+                    MenuItem::new(format!("{} rows", page_size_label(ps)))
                         .checked(ps == cur_page_size)
                         .on_click(move |_, _, cx| {
                             w.update(cx, |this, cx| this.set_page_size(ps, cx)).ok();

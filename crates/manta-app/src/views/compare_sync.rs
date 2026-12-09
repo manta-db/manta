@@ -23,7 +23,7 @@ use gpui_kit::base::FocusTrapElement as _;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use manta_app::ui::menu::{DropdownMenuExt as _, MenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tooltip::Tooltip;
@@ -1404,7 +1404,7 @@ impl CompareSyncView {
                 if fold_compare {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(if comparing { "Cancel" } else { "Compare" })
+                        MenuItem::new(if comparing { "Cancel" } else { "Compare" })
                             .icon(if comparing { IconName::Square } else { IconName::Play })
                             .disabled(!comparing && compare_disabled)
                             .on_click(move |_, _, cx| {
@@ -1423,7 +1423,7 @@ impl CompareSyncView {
                     for (label, m) in [("Schema", CompareMode::Schema), ("Rows", CompareMode::Rows)] {
                         let w = weak_more.clone();
                         menu = menu.item(
-                            PopupMenuItem::new(label)
+                            MenuItem::new(label)
                                 .checked(mode == m)
                                 .on_click(move |_, window, cx| {
                                     w.update(cx, |this, cx| this.switch_mode(m, window, cx)).ok();
@@ -1436,7 +1436,7 @@ impl CompareSyncView {
                 }
                 let w_swap = weak_more.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("Swap Source and Target")
+                    MenuItem::new("Swap Source and Target")
                         .icon(IconName::ArrowLeftRight)
                         .disabled(swap_disabled)
                         .on_click(move |_, _, cx| {
@@ -1449,10 +1449,10 @@ impl CompareSyncView {
                 menu.submenu(preset_label.clone(), window, cx, move |mut menu, _, _| {
                     menu = menu.scrollable(true).max_h(px(280.)).min_w(px(210.));
                     if applying {
-                        return menu.item(PopupMenuItem::label("Unavailable while applying"));
+                        return menu.label("Unavailable while applying");
                     }
                     if presets_list.is_empty() {
-                        menu = menu.item(PopupMenuItem::label("No saved presets"));
+                        menu = menu.label("No saved presets");
                     } else {
                         for preset in &presets_list {
                             let pid = preset.id.clone();
@@ -1463,7 +1463,7 @@ impl CompareSyncView {
                             };
                             let w = weak_preset.clone();
                             menu = menu.item(
-                                PopupMenuItem::new(format!("{} ({mode_tag})", preset.name))
+                                MenuItem::new(format!("{} ({mode_tag})", preset.name))
                                     .checked(checked)
                                     .on_click(move |_, _, cx| {
                                         w.update(cx, |this, cx| this.load_preset(&pid, cx)).ok();
@@ -1474,7 +1474,7 @@ impl CompareSyncView {
                     }
                     let w_save = weak_preset.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("Save current as preset…")
+                        MenuItem::new("Save current as preset…")
                             .icon(IconName::Save)
                             .disabled(!can_save_preset)
                             .on_click(move |_, window, cx| {
@@ -1486,7 +1486,7 @@ impl CompareSyncView {
                     if let Some(del_id) = active_preset_id.clone() {
                         let w_del = weak_preset.clone();
                         menu = menu.item(
-                            PopupMenuItem::new("Delete active preset")
+                            MenuItem::new("Delete active preset")
                                 .icon(IconName::Trash)
                                 .on_click(move |_, _, cx| {
                                     w_del
@@ -1581,7 +1581,7 @@ impl CompareSyncView {
                     );
                     let w = weak.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(label)
+                        MenuItem::new(label)
                             .checked(checked)
                             .on_click(move |_, _, cx| {
                                 w.update(cx, |this, cx| this.pick_connection(side, &cid, cx))
@@ -1614,13 +1614,13 @@ impl CompareSyncView {
                 menu = menu.scrollable(true).max_h(px(280.)).min_w(px(160.));
                 if dbs.is_empty() {
                     if let Some(err) = &meta_err {
-                        menu = menu.item(PopupMenuItem::label(format!("Error: {err}")));
+                        menu = menu.label(format!("Error: {err}"));
                     } else {
-                        menu = menu.item(PopupMenuItem::label("No databases loaded"));
+                        menu = menu.label("No databases loaded");
                     }
                     let w = weak_db.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("Retry")
+                        MenuItem::new("Retry")
                             .icon(IconName::RefreshCw)
                             .on_click(move |_, _, cx| {
                                 w.update(cx, |this, cx| {
@@ -1636,7 +1636,7 @@ impl CompareSyncView {
                         let checked = d == current_db;
                         let w = weak_db.clone();
                         menu = menu.item(
-                            PopupMenuItem::new(d.clone())
+                            MenuItem::new(d.clone())
                                 .checked(checked)
                                 .on_click(move |_, _, cx| {
                                     w.update(cx, |this, cx| {
@@ -1677,7 +1677,7 @@ impl CompareSyncView {
                     let checked = s == current_schema;
                     let w = weak_sch.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(s.clone())
+                        MenuItem::new(s.clone())
                             .checked(checked)
                             .on_click(move |_, _, cx| {
                                 w.update(cx, |this, cx| this.pick_pg_schema(side, s.clone(), cx))
@@ -3439,7 +3439,7 @@ impl CompareSyncView {
                     let checked = selected_table.as_deref() == Some(name.as_str());
                     let w = weak_tbl.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(name.clone())
+                        MenuItem::new(name.clone())
                             .checked(checked)
                             .on_click(move |_, _, cx| {
                                 w.update(cx, |this, cx| {
@@ -4300,7 +4300,7 @@ impl CompareSyncView {
                 if apply_in_menu {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(apply_label_menu)
+                        MenuItem::new(apply_label_menu)
                             .disabled(apply_blocked)
                             .on_click(move |_, window, cx| {
                                 w.update(cx, |this, cx| this.open_confirm_overlay(window, cx))
@@ -4310,7 +4310,7 @@ impl CompareSyncView {
                 }
                 let w = weak_more.clone();
                 menu.item(
-                    PopupMenuItem::new("Open in Query")
+                    MenuItem::new("Open in Query")
                         .icon(IconName::Code)
                         .disabled(!open_enabled)
                         .on_click(move |_, _, cx| {

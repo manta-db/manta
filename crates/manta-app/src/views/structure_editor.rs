@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Popup;
 use manta_app::ui::button::{ButtonSize, MantaButton};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use manta_app::ui::menu::{DropdownMenuExt as _, MenuItem};
 use gpui_kit::component::input::{
     Escape, IndentInline, Input, InputEvent, InputState, OutdentInline,
 };
@@ -2960,7 +2960,7 @@ impl StructureEditor {
                 if primary_in_menu {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(primary_label.clone())
+                        MenuItem::new(primary_label.clone())
                             .disabled(!committing && commit_blocked)
                             .on_click(move |_, _, cx| {
                                 w.update(cx, |this, cx| {
@@ -2976,7 +2976,7 @@ impl StructureEditor {
                 }
                 let w = weak_more.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("Preview SQL")
+                    MenuItem::new("Preview SQL")
                         .checked(show_preview)
                         .disabled(preview_disabled)
                         .on_click(move |_, _, cx| {
@@ -2991,7 +2991,7 @@ impl StructureEditor {
                 if can_discard {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("Discard")
+                        MenuItem::new("Discard")
                             .disabled(committing)
                             .on_click(move |_, window, cx| {
                                 w.update(cx, |this, cx| this.discard(window, cx)).ok();

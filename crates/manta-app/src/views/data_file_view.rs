@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use manta_app::ui::menu::{DropdownMenuExt as _, MenuItem};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -442,7 +442,7 @@ impl Render for DataFileView {
                 if save_in_menu {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("Save")
+                        MenuItem::new("Save")
                             .icon(IconName::Save)
                             .disabled(save_label_disabled)
                             .on_click(move |_, _, cx| {
@@ -452,7 +452,7 @@ impl Render for DataFileView {
                 }
                 let w = weak_more.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("Find & Replace")
+                    MenuItem::new("Find & Replace")
                         .icon(IconName::Search)
                         .checked(show_replace)
                         .disabled(read_only)
@@ -469,7 +469,7 @@ impl Render for DataFileView {
                 );
                 let w = weak_more.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("Deduplicate")
+                    MenuItem::new("Deduplicate")
                         .icon(IconName::BroomSparkles)
                         .disabled(read_only)
                         .on_click(move |_, _, cx| {
@@ -478,7 +478,7 @@ impl Render for DataFileView {
                 );
                 let w = weak_more.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("Column Stats")
+                    MenuItem::new("Column Stats")
                         .icon(IconName::Columns3)
                         .checked(show_stats)
                         .on_click(move |_, _, cx| {
@@ -491,7 +491,7 @@ impl Render for DataFileView {
                 );
                 let w = weak_more.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("SQL Query")
+                    MenuItem::new("SQL Query")
                         .icon(IconName::Terminal)
                         .checked(show_sql)
                         .on_click(move |_, window, cx| {
@@ -515,7 +515,7 @@ impl Render for DataFileView {
                             let id = cid.clone();
                             let w = w_sub.clone();
                             sub = sub.item(
-                                PopupMenuItem::new(format!("{cname} ({})", engine.short_badge()))
+                                MenuItem::new(format!("{cname} ({})", engine.short_badge()))
                                     .on_click(move |_, _, cx| {
                                         w.update(cx, |this, cx| {
                                             this.import_to_connection(id.clone(), cx);
@@ -530,7 +530,7 @@ impl Render for DataFileView {
                 if save_filtered {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("Save Filtered…")
+                        MenuItem::new("Save Filtered…")
                             .icon(IconName::Download)
                             .disabled(saving)
                             .on_click(move |_, window, cx| {
@@ -541,7 +541,7 @@ impl Render for DataFileView {
                 }
                 let w = weak_more.clone();
                 menu.item(
-                    PopupMenuItem::new("Save As…")
+                    MenuItem::new("Save As…")
                         .icon(IconName::Download)
                         .disabled(saving)
                         .on_click(move |_, window, cx| {
@@ -702,7 +702,7 @@ impl Render for DataFileView {
                 .dropdown_menu(move |mut m, _, _| {
                     let w0 = weak_rc.clone();
                     m = m.item(
-                        PopupMenuItem::new("All columns")
+                        MenuItem::new("All columns")
                             .checked(selected_col.is_none())
                             .on_click(move |_, _, cx| {
                                 w0.update(cx, |this, cx| {
@@ -715,7 +715,7 @@ impl Render for DataFileView {
                     for (idx, name) in col_names.iter().enumerate() {
                         let w = weak_rc.clone();
                         m = m.item(
-                            PopupMenuItem::new(name.clone())
+                            MenuItem::new(name.clone())
                                 .checked(selected_col == Some(idx))
                                 .on_click(move |_, _, cx| {
                                     w.update(cx, |this, cx| {
@@ -803,7 +803,7 @@ impl Render for DataFileView {
                 .dropdown_menu(move |mut m, _, _| {
                     for (idx, name) in col_names.iter().enumerate() {
                         let w = weak.clone();
-                        m = m.item(PopupMenuItem::new(name.clone()).on_click(move |_, _, cx| {
+                        m = m.item(MenuItem::new(name.clone()).on_click(move |_, _, cx| {
                             w.update(cx, |this, cx| {
                                 this.stats_col = idx;
                                 cx.notify();

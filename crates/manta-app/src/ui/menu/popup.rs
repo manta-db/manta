@@ -85,6 +85,8 @@ pub struct Menu {
     pub(super) trigger_focus_handle: Option<FocusHandle>,
     selected_index: Option<usize>,
     max_height: Option<Pixels>,
+    /// Design-px minimum width; scaled by `ui_rem` at render.
+    min_width: Option<f32>,
     /// Where this menu was last drawn; its size places the menu and its submenus.
     pub(super) bounds: Bounds<Pixels>,
     /// Which submenu item was last drawn highlighted, and where.
@@ -118,6 +120,7 @@ impl Menu {
             trigger_focus_handle: None,
             selected_index: None,
             max_height: None,
+            min_width: None,
             bounds: Bounds::default(),
             submenu_item_bounds: None,
             submenu_origin: None,
@@ -194,6 +197,12 @@ impl Menu {
     /// Max height of a scrollable menu; default is half the window height, at most 450px.
     pub fn max_h(mut self, height: impl Into<Pixels>) -> Self {
         self.max_height = Some(height.into());
+        self
+    }
+
+    /// Minimum width in design px (default 200); scaled with the UI size.
+    pub fn min_w(mut self, width: impl Into<Pixels>) -> Self {
+        self.min_width = Some(f32::from(width.into()));
         self
     }
 
@@ -763,7 +772,7 @@ impl Render for Menu {
                 v_flex()
                     .id("items")
                     .p(ui_rem(MENU_PADDING))
-                    .min_w(ui_rem(MIN_WIDTH_PX))
+                    .min_w(ui_rem(self.min_width.unwrap_or(MIN_WIDTH_PX)))
                     .max_w(rems(31.25))
                     .when(self.scrollable, |this| {
                         this.max_h(max_height)

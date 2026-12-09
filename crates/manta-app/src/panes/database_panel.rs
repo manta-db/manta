@@ -4,7 +4,7 @@
 use gpui_kit::assets::IconName;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use manta_app::ui::menu::{ContextMenuExt as _, DropdownMenuExt as _, Menu, MenuItem};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -808,7 +808,7 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
                         let wk_dup = wk_er.clone();
                         let sc_dup = sc_er.clone();
                         menu.item(
-                            PopupMenuItem::new("View ER Diagram")
+                            MenuItem::new("View ER Diagram")
                                 .icon(IconName::Network)
                                 .on_click(move |_, window, cx| {
                                     weak_er
@@ -825,7 +825,7 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
                                 }),
                         )
                         .item(
-                            PopupMenuItem::new("Compare & Sync…")
+                            MenuItem::new("Compare & Sync…")
                                 .icon(IconName::GitCompare)
                                 .on_click(move |_, window, cx| {
                                     weak_compare
@@ -842,7 +842,7 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
                                 }),
                         )
                         .item(
-                            PopupMenuItem::new("Duplicate / Transfer Tables…")
+                            MenuItem::new("Duplicate / Transfer Tables…")
                                 .icon(IconName::Copy)
                                 .on_click(move |_, window, cx| {
                                     weak_dup
@@ -1057,14 +1057,14 @@ fn routine_context_menu(
     key: WorktreeKey,
     routine: RoutineInfo,
     open_icon: IconName,
-) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+) -> impl Fn(Menu, &mut Window, &mut Context<Menu>) -> Menu + 'static {
     move |menu, _, _| {
         let (shell_open, key_open, r_open) = (shell.clone(), key.clone(), routine.clone());
         let (shell_query, key_query, r_query) = (shell.clone(), key.clone(), routine.clone());
         let (shell_ddl, key_ddl, r_ddl) = (shell.clone(), key.clone(), routine.clone());
         let name = routine.display_name();
         menu.item(
-            PopupMenuItem::new("Open")
+            MenuItem::new("Open")
                 .icon(open_icon)
                 .on_click(move |_, window, cx| {
                     shell_open
@@ -1076,7 +1076,7 @@ fn routine_context_menu(
                 }),
         )
         .item(
-            PopupMenuItem::new("Open in Query")
+            MenuItem::new("Open in Query")
                 .icon(IconName::SquareCode)
                 .on_click(move |_, _, cx| {
                     shell_query
@@ -1096,14 +1096,14 @@ fn routine_context_menu(
         )
         .separator()
         .item(
-            PopupMenuItem::new("Copy name")
+            MenuItem::new("Copy name")
                 .icon(IconName::Copy)
                 .on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
                 }),
         )
         .item(
-            PopupMenuItem::new("Copy DDL")
+            MenuItem::new("Copy DDL")
                 .icon(IconName::Copy)
                 .on_click(move |_, _, cx| {
                     shell_ddl
@@ -1135,7 +1135,7 @@ struct ObjectMenuCtx {
 fn object_context_menu(
     shell: WeakEntity<Shell>,
     ctx: ObjectMenuCtx,
-) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+) -> impl Fn(Menu, &mut Window, &mut Context<Menu>) -> Menu + 'static {
     move |menu, _, cx| {
         let ObjectMenuCtx {
             key,
@@ -1154,7 +1154,7 @@ fn object_context_menu(
 
         let mut menu = menu
             .item(
-                PopupMenuItem::new("Open Data")
+                MenuItem::new("Open Data")
                     .icon(*open_icon)
                     .on_click(move |_, window, cx| {
                         shell_open
@@ -1166,7 +1166,7 @@ fn object_context_menu(
                     }),
             )
             .item(
-                PopupMenuItem::new("Open Beside Focused Pane")
+                MenuItem::new("Open Beside Focused Pane")
                     .icon(IconName::Columns2)
                     .disabled(!*has_focus)
                     .on_click(move |_, window, cx| {
@@ -1193,7 +1193,7 @@ fn object_context_menu(
                     }),
             )
             .item(
-                PopupMenuItem::new("Open Structure")
+                MenuItem::new("Open Structure")
                     .icon(IconName::TableProperties)
                     .on_click(move |_, window, cx| {
                         shell_struct
@@ -1210,7 +1210,7 @@ fn object_context_menu(
                     }),
             )
             .item(
-                PopupMenuItem::new("New Query")
+                MenuItem::new("New Query")
                     .icon(IconName::SquareCode)
                     .on_click(move |_, _, cx| {
                         shell_query
@@ -1229,7 +1229,7 @@ fn object_context_menu(
             menu = menu
                 .separator()
                 .item(
-                    PopupMenuItem::new("Export Table…")
+                    MenuItem::new("Export Table…")
                         .icon(IconName::Download)
                         .on_click(move |_, window, cx| {
                             shell_exp
@@ -1245,7 +1245,7 @@ fn object_context_menu(
                         }),
                 )
                 .item(
-                    PopupMenuItem::new("Import data…")
+                    MenuItem::new("Import data…")
                         .icon(IconName::Upload)
                         .disabled(*read_only)
                         .on_click(move |_, window, cx| {
@@ -1264,7 +1264,7 @@ fn object_context_menu(
                 )
                 .item({
                     let (shell_cp, key_cp, obj_cp) = (shell.clone(), key.clone(), object.clone());
-                    PopupMenuItem::new("Copy table to…")
+                    MenuItem::new("Copy table to…")
                         .icon(IconName::ArrowLeftRight)
                         .on_click(move |_, window, cx| {
                             shell_cp
@@ -1303,7 +1303,7 @@ fn object_context_menu(
                 let (shell_f, key_f, obj_f) = (shell.clone(), key.clone(), object.clone());
                 let label = format!("Folder: {folder}");
                 menu = menu.item(
-                    PopupMenuItem::new(label)
+                    MenuItem::new(label)
                         .icon(IconName::Folder)
                         .on_click(move |_, _, cx| {
                             shell_f
@@ -1322,7 +1322,7 @@ fn object_context_menu(
             {
                 let (shell_nf, key_nf, obj_nf) = (shell.clone(), key.clone(), object.clone());
                 menu = menu.item(
-                    PopupMenuItem::new("New folder…")
+                    MenuItem::new("New folder…")
                         .icon(IconName::Plus)
                         .on_click(move |_, window, cx| {
                             shell_nf
@@ -1341,7 +1341,7 @@ fn object_context_menu(
             if in_any_folder {
                 let (shell_rm, key_rm, obj_rm) = (shell.clone(), key.clone(), object.clone());
                 menu = menu.item(
-                    PopupMenuItem::new("Remove from folder")
+                    MenuItem::new("Remove from folder")
                         .icon(IconName::FolderOpen)
                         .on_click(move |_, _, cx| {
                             shell_rm
@@ -1360,7 +1360,7 @@ fn object_context_menu(
             ] {
                 let (shell_op, key_op, obj_op) = (shell.clone(), key.clone(), object.clone());
                 menu = menu.item(
-                    PopupMenuItem::new(label)
+                    MenuItem::new(label)
                         .icon(icon)
                         .disabled(*read_only)
                         .on_click(move |_, window, cx| {
@@ -1771,7 +1771,7 @@ fn table_folders_section(
                         let ck = ctx_key.clone();
                         let co = ctx_obj.clone();
                         menu.item(
-                            PopupMenuItem::new("Remove from folder")
+                            MenuItem::new("Remove from folder")
                                 .icon(IconName::FolderOpen)
                                 .on_click(move |_, _, cx| {
                                     sw.update(cx, |this, cx| {

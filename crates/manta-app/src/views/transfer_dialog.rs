@@ -10,7 +10,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use manta_app::ui::menu::{DropdownMenuExt as _, MenuItem};
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -770,7 +770,7 @@ impl TransferDialog {
                 } else {
                     format!("{} ({})", c.name, engine_label(c.engine))
                 };
-                m = m.item(PopupMenuItem::new(label).disabled(ro).on_click(
+                m = m.item(MenuItem::new(label).disabled(ro).on_click(
                     move |_, window, cx| {
                         w.update(cx, |this, cx| this.select_target_conn(idx, window, cx))
                             .ok();
@@ -793,7 +793,7 @@ impl TransferDialog {
             for db in &dbs_for_menu {
                 let w = weak_db.clone();
                 let pick = db.clone();
-                m = m.item(PopupMenuItem::new(db.clone()).on_click(move |_, window, cx| {
+                m = m.item(MenuItem::new(db.clone()).on_click(move |_, window, cx| {
                     w.update(cx, |this, cx| {
                         if this.target_db != pick {
                             this.target_db = pick.clone();
@@ -1291,7 +1291,7 @@ impl Render for TransferDialog {
                 } else {
                     format!("{} ({})", c.name, engine_label(c.engine))
                 };
-                m = m.item(PopupMenuItem::new(label).disabled(ro).on_click(
+                m = m.item(MenuItem::new(label).disabled(ro).on_click(
                     move |_, window, cx| {
                         w.update(cx, |this, cx| this.select_target_conn(idx, window, cx))
                             .ok();
@@ -1314,7 +1314,7 @@ impl Render for TransferDialog {
             for db in &dbs_for_menu {
                 let w = weak_db.clone();
                 let pick = db.clone();
-                m = m.item(PopupMenuItem::new(db.clone()).on_click(move |_, window, cx| {
+                m = m.item(MenuItem::new(db.clone()).on_click(move |_, window, cx| {
                     w.update(cx, |this, cx| {
                         if this.target_db != pick {
                             this.target_db = pick.clone();

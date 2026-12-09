@@ -406,6 +406,33 @@ fn no_library_button_outside_ui() {
 }
 
 #[test]
+fn no_library_menu_outside_ui() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let menu_dir = src.join("ui/menu");
+    let mut files = Vec::new();
+    collect_rs(&src, &mut files);
+    files.sort();
+
+    let mut offenders = Vec::new();
+    for file in files {
+        if file.starts_with(&menu_dir) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        for (i, line) in text.lines().enumerate() {
+            if line.contains("component::menu::") {
+                offenders.push(format!("{}:{}: {}", file.display(), i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "use ui::menu::Menu, not the library menu:\n{}",
+        offenders.join("\n")
+    );
+}
+
+#[test]
 fn chain_head_finds_the_receiver_of_a_call() {
     let m = |s: &str| chain_head(s, s.find(".xsmall()").unwrap()).to_string();
     assert!(m("x.child(icon_button(\"a\", I, \"b\")\n  .xsmall())").starts_with("icon_button("));

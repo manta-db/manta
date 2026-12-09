@@ -7,7 +7,7 @@ use chrono::Local;
 use gpui_kit::assets::IconName;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::{Editor, EditorState, Escape, Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use manta_app::ui::menu::{DropdownMenuExt as _, MenuItem};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -579,7 +579,7 @@ impl HistoryDrawer {
                 for choice in ScopeKind::ALL {
                     let this = this.clone();
                     m = m.item(
-                        PopupMenuItem::new(choice.label())
+                        MenuItem::new(choice.label())
                             .checked(choice == current)
                             .on_click(move |_, _, cx| {
                                 this.update(cx, |d, cx| {
@@ -604,7 +604,7 @@ impl HistoryDrawer {
                 for choice in OutcomeFilter::ALL {
                     let this = this.clone();
                     m = m.item(
-                        PopupMenuItem::new(choice.label())
+                        MenuItem::new(choice.label())
                             .checked(choice == current)
                             .on_click(move |_, _, cx| {
                                 this.update(cx, |d, cx| {
@@ -629,7 +629,7 @@ impl HistoryDrawer {
                 for choice in TimeRange::ALL {
                     let this = this.clone();
                     m = m.item(
-                        PopupMenuItem::new(choice.label())
+                        MenuItem::new(choice.label())
                             .checked(choice == current)
                             .on_click(move |_, _, cx| {
                                 this.update(cx, |d, cx| {
@@ -681,7 +681,7 @@ impl HistoryDrawer {
                 for choice in ScopeKind::ALL {
                     let this = this.clone();
                     m = m.item(
-                        PopupMenuItem::new(choice.label())
+                        MenuItem::new(choice.label())
                             .checked(choice == current)
                             .on_click(move |_, _, cx| {
                                 this.update(cx, |d, cx| {
@@ -709,7 +709,7 @@ impl HistoryDrawer {
                 for choice in InsightsWindow::ALL {
                     let this = this.clone();
                     m = m.item(
-                        PopupMenuItem::new(choice.label())
+                        MenuItem::new(choice.label())
                             .checked(choice == current)
                             .on_click(move |_, _, cx| {
                                 this.update(cx, |d, cx| {
@@ -735,7 +735,7 @@ impl HistoryDrawer {
                 for choice in InsightsSort::ALL {
                     let this = this.clone();
                     m = m.item(
-                        PopupMenuItem::new(choice.label())
+                        MenuItem::new(choice.label())
                             .checked(choice == current)
                             .on_click(move |_, _, cx| {
                                 this.update(cx, |d, cx| {

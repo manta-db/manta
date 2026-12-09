@@ -7,7 +7,7 @@ use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use manta_app::ui::menu::{ContextMenuExt as _, DropdownMenuExt as _, Menu, MenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -50,14 +50,14 @@ pub(super) fn render_header_menu(
     key: WorktreeKey,
     read_only: bool,
     import_disabled: bool,
-) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+) -> impl Fn(Menu, &mut Window, &mut Context<Menu>) -> Menu + 'static {
     move |menu, _, _| {
         // One item that runs `act` on the shell.
         let item = |label: &'static str,
                     icon: IconName,
                     act: ShellAction| {
             let shell = shell.clone();
-            PopupMenuItem::new(label)
+            MenuItem::new(label)
                 .icon(icon)
                 .on_click(move |_, window, cx| {
                     shell.update(cx, |this, cx| act(this, window, cx)).ok();
@@ -479,7 +479,7 @@ pub(super) fn render_section(
                     let (rename_name, add_name, delete_name) =
                         (name.clone(), name.clone(), name.clone());
                     menu.item(
-                        PopupMenuItem::new("Rename…")
+                        MenuItem::new("Rename…")
                             .icon(IconName::Pencil)
                             .on_click(move |_, window, cx| {
                                 let name = rename_name.clone();
@@ -491,7 +491,7 @@ pub(super) fn render_section(
                             }),
                     )
                     .item(
-                        PopupMenuItem::new("New connection in group")
+                        MenuItem::new("New connection in group")
                             .icon(IconName::Plus)
                             .on_click(move |_, window, cx| {
                                 let name = add_name.clone();
@@ -503,7 +503,7 @@ pub(super) fn render_section(
                     )
                     .separator()
                     .item(
-                        PopupMenuItem::new("Delete group")
+                        MenuItem::new("Delete group")
                             .icon(IconName::Trash)
                             .on_click(move |_, window, cx| {
                                 let name = delete_name.clone();
@@ -798,7 +798,7 @@ pub(super) fn connection_menu(
     shell: WeakEntity<Shell>,
     conn: &ConnectionConfig,
     groups: Vec<String>,
-) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+) -> impl Fn(Menu, &mut Window, &mut Context<Menu>) -> Menu + 'static {
     let id = conn.id.clone();
     let is_fav = conn.favorite;
     let current_group = conn.group.as_deref().and_then(manta_core::connection::normalize_group);
@@ -823,7 +823,7 @@ pub(super) fn connection_menu(
         let (move_shell, move_id) = (shell.clone(), id.clone());
         let (groups, current_group) = (groups.clone(), current_group.clone());
         menu.item(
-            PopupMenuItem::new("Connect")
+            MenuItem::new("Connect")
                 .icon(IconName::Play)
                 .on_click(move |_, _, cx| {
                     let id = connect_id.clone();
@@ -831,7 +831,7 @@ pub(super) fn connection_menu(
                 }),
         )
         .item(
-            PopupMenuItem::new("Copy URL")
+            MenuItem::new("Copy URL")
                 .icon(IconName::Copy)
                 .disabled(!can_copy)
                 .on_click(move |_, _, cx| {
@@ -840,7 +840,7 @@ pub(super) fn connection_menu(
                 }),
         )
         .item(
-            PopupMenuItem::new("Duplicate")
+            MenuItem::new("Duplicate")
                 .icon(IconName::SquarePlus)
                 .on_click(move |_, window, cx| {
                     let id = duplicate_id.clone();
@@ -851,7 +851,7 @@ pub(super) fn connection_menu(
         )
         .separator()
         .item(
-            PopupMenuItem::new(if is_fav {
+            MenuItem::new(if is_fav {
                 "Remove from Favorites"
             } else {
                 "Add to Favorites"
@@ -884,7 +884,7 @@ pub(super) fn connection_menu(
                     };
                     let (shell, id) = (move_shell.clone(), move_id.clone());
                     sub.item(
-                        PopupMenuItem::new(label)
+                        MenuItem::new(label)
                             .checked(is_current)
                             .on_click(move |_, _, cx| {
                                 let (id, target) = (id.clone(), target.clone());
@@ -904,7 +904,7 @@ pub(super) fn connection_menu(
             },
         )
         .item(
-            PopupMenuItem::new("Edit…")
+            MenuItem::new("Edit…")
                 .icon(IconName::Pencil)
                 .on_click(move |_, window, cx| {
                     let id = edit_id.clone();
@@ -914,7 +914,7 @@ pub(super) fn connection_menu(
         )
         .separator()
         .item(
-            PopupMenuItem::new("Delete…")
+            MenuItem::new("Delete…")
                 .icon(IconName::Trash)
                 .on_click(move |_, window, cx| {
                     let id = delete_id.clone();
@@ -1030,12 +1030,12 @@ pub(super) fn database_error(
 
 /// Sidebar View options menu: group by, sort, group order, tags and favorites filter.
 pub(super) fn connection_view_menu(
-    menu: PopupMenu,
+    menu: Menu,
     this: &WeakEntity<Shell>,
     cur: ConnectionViewPrefs,
     window: &mut Window,
-    cx: &mut Context<PopupMenu>,
-) -> PopupMenu {
+    cx: &mut Context<Menu>,
+) -> Menu {
     // One checked item that applies `change` to the shared prefs.
     fn item(
         label: &'static str,
@@ -1043,9 +1043,9 @@ pub(super) fn connection_view_menu(
         disabled: bool,
         this: &WeakEntity<Shell>,
         change: impl Fn(&mut ConnectionViewPrefs) + 'static,
-    ) -> PopupMenuItem {
+    ) -> MenuItem {
         let this = this.clone();
-        PopupMenuItem::new(label)
+        MenuItem::new(label)
             .checked(checked)
             .disabled(disabled)
             .on_click(move |_, _, cx| {

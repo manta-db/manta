@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use manta_app::ui::menu::{DropdownMenuExt as _, Menu, MenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -1226,10 +1226,10 @@ pub(crate) fn render_columns_popover_button<V: ResultGridHost>(
 fn build_header_menu<V: ResultGridHost>(
     view: &Entity<V>,
     col_idx: usize,
-    mut menu: PopupMenu,
+    mut menu: Menu,
     _window: &mut Window,
-    cx: &mut Context<PopupMenu>,
-) -> PopupMenu {
+    cx: &mut Context<Menu>,
+) -> Menu {
     let host = view.read(cx);
     let Some(result) = host.result_data() else {
         return menu;
@@ -1248,7 +1248,7 @@ fn build_header_menu<V: ResultGridHost>(
     let w_pin = weak.clone();
     let n_pin = col_name.clone();
     menu = menu.item(
-        PopupMenuItem::new(if is_pinned { "Unpin" } else { "Pin Left" })
+        MenuItem::new(if is_pinned { "Unpin" } else { "Pin Left" })
             .icon(if is_pinned {
                 IconName::PinOff
             } else {
@@ -1264,7 +1264,7 @@ fn build_header_menu<V: ResultGridHost>(
     let w_hide = weak.clone();
     let n_hide = col_name.clone();
     menu = menu.item(
-        PopupMenuItem::new("Hide Column")
+        MenuItem::new("Hide Column")
             .disabled(visible_count <= 1)
             .on_click(move |_, _, cx| {
                 w_hide
@@ -1276,7 +1276,7 @@ fn build_header_menu<V: ResultGridHost>(
     let w_reset_w = weak.clone();
     let n_reset_w = col_name.clone();
     menu = menu.item(
-        PopupMenuItem::new("Reset Column Width")
+        MenuItem::new("Reset Column Width")
             .disabled(!has_custom_width)
             .on_click(move |_, _, cx| {
                 w_reset_w
@@ -1289,7 +1289,7 @@ fn build_header_menu<V: ResultGridHost>(
     let w_copy = weak;
     let n_copy = col_name;
     menu.item(
-        PopupMenuItem::new("Copy Column Name")
+        MenuItem::new("Copy Column Name")
             .icon(IconName::Copy)
             .on_click(move |_, _, cx| {
                 w_copy
@@ -1306,10 +1306,10 @@ fn build_cell_context_menu<V: ResultGridHost>(
     view: &Entity<V>,
     r: usize,
     c: usize,
-    mut menu: PopupMenu,
+    mut menu: Menu,
     window: &mut Window,
-    cx: &mut Context<PopupMenu>,
-) -> PopupMenu {
+    cx: &mut Context<Menu>,
+) -> Menu {
     let weak = view.downgrade();
     let fk_target = view.read(cx).cell_fk_target(r, c);
     if let Some(ref t) = fk_target {
@@ -1319,7 +1319,7 @@ fn build_cell_context_menu<V: ResultGridHost>(
         let w_open = weak.clone();
         menu = menu
             .item(
-                PopupMenuItem::new(format!("Preview {} row", pt.table)).on_click(
+                MenuItem::new(format!("Preview {} row", pt.table)).on_click(
                     move |_, _, cx| {
                         w_preview
                             .update(cx, |this, cx| {
@@ -1330,7 +1330,7 @@ fn build_cell_context_menu<V: ResultGridHost>(
                 ),
             )
             .item(
-                PopupMenuItem::new(format!("Open {} in new tab", ot.table)).on_click(
+                MenuItem::new(format!("Open {} in new tab", ot.table)).on_click(
                     move |_, _, cx| {
                         w_open
                             .update(cx, |this, cx| {
@@ -1346,7 +1346,7 @@ fn build_cell_context_menu<V: ResultGridHost>(
     let w_insp = weak.clone();
     menu = menu
         .item(
-            PopupMenuItem::new("Inspect Cell").on_click(move |_, window, cx| {
+            MenuItem::new("Inspect Cell").on_click(move |_, window, cx| {
                 w_insp
                     .update(cx, |this, cx| open_inspector_cell(this, r, c, window, cx))
                     .ok();
@@ -1371,7 +1371,7 @@ fn build_cell_context_menu<V: ResultGridHost>(
     let w_cell = weak.clone();
     let w_row = weak.clone();
     let w_col_in = weak;
-    menu.item(PopupMenuItem::new("Copy cell").on_click(move |_, _, cx| {
+    menu.item(MenuItem::new("Copy cell").on_click(move |_, _, cx| {
         w_cell
             .update(cx, |this, cx| copy_result_cell(this, r, c, cx))
             .ok();
@@ -1389,14 +1389,14 @@ fn build_cell_context_menu<V: ResultGridHost>(
         .fold(sub, |sub, (label, fmt)| {
             let w = w_row.clone();
             let rows_vec = target_rows.clone();
-            sub.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+            sub.item(MenuItem::new(label).on_click(move |_, _, cx| {
                 w.update(cx, |this, cx| copy_result_rows(this, &rows_vec, fmt, Some(c), cx))
                     .ok();
             }))
         })
     })
     .item(
-        PopupMenuItem::new("Copy column as IN (…)")
+        MenuItem::new("Copy column as IN (…)")
             .on_click(move |_, _, cx| {
                 w_col_in
                     .update(cx, |this, cx| copy_result_column_in_list(this, c, cx))
@@ -1407,10 +1407,10 @@ fn build_cell_context_menu<V: ResultGridHost>(
 
 fn dismiss_empty_menu<V: ResultGridHost>(
     view: &Entity<V>,
-    menu: PopupMenu,
+    menu: Menu,
     window: &mut Window,
-    cx: &mut Context<PopupMenu>,
-) -> PopupMenu {
+    cx: &mut Context<Menu>,
+) -> Menu {
     let grid_focus = view.read(cx).grid_state().grid_focus.clone();
     cx.defer_in(window, move |_, window, cx| {
         cx.emit(DismissEvent);
@@ -2233,7 +2233,7 @@ impl ResultGrid {
                 if overflow_export {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("Export…")
+                        MenuItem::new("Export…")
                             .icon(IconName::Download)
                             .disabled(!can_export)
                             .on_click(move |_, window, cx| {
@@ -2260,7 +2260,7 @@ impl ResultGrid {
                         });
                     } else {
                         menu = menu.item(
-                            PopupMenuItem::new("Copy")
+                            MenuItem::new("Copy")
                                 .icon(IconName::Copy)
                                 .disabled(true),
                         );
@@ -2269,7 +2269,7 @@ impl ResultGrid {
                 if overflow_inspector {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("Inspector")
+                        MenuItem::new("Inspector")
                             .icon(IconName::PanelRight)
                             .checked(inspector_open)
                             .on_click(move |_, window, cx| {
@@ -2283,7 +2283,7 @@ impl ResultGrid {
                 }
                 let w_density = weak_more.clone();
                 menu.item(
-                    PopupMenuItem::new("Compact Rows")
+                    MenuItem::new("Compact Rows")
                         .checked(density == GridDensity::Compact)
                         .on_click(move |_, _, cx| {
                             w_density
@@ -2432,18 +2432,18 @@ pub(crate) fn render_result_status_footer<V: ResultGridHost>(
 
 #[allow(clippy::too_many_arguments)]
 fn build_copy_dropdown(
-    mut menu: PopupMenu,
+    mut menu: Menu,
     weak: &WeakEntity<ResultGrid>,
     row_idx: usize,
     col_idx: usize,
     copy_rows: &[usize],
     col_name: Option<&str>,
     _window: &mut Window,
-    _cx: &mut Context<PopupMenu>,
-) -> PopupMenu {
+    _cx: &mut Context<Menu>,
+) -> Menu {
     let w_cell = weak.clone();
     menu = menu
-        .item(PopupMenuItem::new("Copy cell").on_click(move |_, _, cx| {
+        .item(MenuItem::new("Copy cell").on_click(move |_, _, cx| {
             w_cell
                 .update(cx, |this, cx| copy_result_cell(this, row_idx, col_idx, cx))
                 .ok();
@@ -2465,7 +2465,7 @@ fn build_copy_dropdown(
         let w = weak.clone();
         let rows = copy_rows.to_vec();
         let label = format!("{row_prefix} {suffix}");
-        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+        menu = menu.item(MenuItem::new(label).on_click(move |_, _, cx| {
             w.update(cx, |this, cx| {
                 copy_result_rows(this, &rows, fmt, Some(col_idx), cx);
             })
@@ -2477,7 +2477,7 @@ fn build_copy_dropdown(
         None => "Copy column as IN (…)".to_string(),
     };
     let w_in = weak.clone();
-    menu.separator().item(PopupMenuItem::new(in_label).on_click(move |_, _, cx| {
+    menu.separator().item(MenuItem::new(in_label).on_click(move |_, _, cx| {
         w_in.update(cx, |this, cx| copy_result_column_in_list(this, col_idx, cx))
             .ok();
     }))

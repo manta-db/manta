@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use manta_app::ui::menu::{DropdownMenuExt as _, MenuItem};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
@@ -141,7 +141,7 @@ impl RoutineView {
                 if fold_open {
                     let (w, ddl) = (weak.clone(), open_ddl.clone());
                     menu = menu.item(
-                        PopupMenuItem::new("Open in Query")
+                        MenuItem::new("Open in Query")
                             .disabled(ddl.is_none())
                             .on_click(move |_, _, cx| {
                                 if let Some(ddl) = &ddl {
@@ -156,7 +156,7 @@ impl RoutineView {
                 if fold_copy {
                     let ddl = copy_ddl.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("Copy")
+                        MenuItem::new("Copy")
                             .icon(IconName::Copy)
                             .disabled(ddl.is_none())
                             .on_click(move |_, _, cx| {
@@ -169,7 +169,7 @@ impl RoutineView {
                 if fold_refresh {
                     let w = weak.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("Refresh")
+                        MenuItem::new("Refresh")
                             .icon(IconName::RefreshCw)
                             .on_click(move |_, _, cx| {
                                 w.update(cx, |this, cx| this.refresh(cx)).ok();

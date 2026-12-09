@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use manta_app::ui::button::{ButtonSize, MantaButton};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use manta_app::ui::menu::{DropdownMenuExt as _, MenuItem};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::chart::{
@@ -190,7 +190,7 @@ impl Render for ChartPanel {
             for (i, (name, _)) in cols_x.iter().enumerate() {
                 let w = weak_x.clone();
                 m = m.item(
-                    PopupMenuItem::new(name.clone())
+                    MenuItem::new(name.clone())
                         .checked(i == spec.x_col)
                         .on_click(move |_, _, cx| {
                             w.update(cx, |this, cx| this.update_spec(|s| s.x_col = i, cx))
@@ -213,7 +213,7 @@ impl Render for ChartPanel {
                 for (i, (name, is_num)) in cols_y.iter().enumerate() {
                     let w = weak_y.clone();
                     m = m.item(
-                        PopupMenuItem::new(name.clone())
+                        MenuItem::new(name.clone())
                             .checked(i == spec.y_col)
                             .disabled(!*is_num)
                             .on_click(move |_, _, cx| {

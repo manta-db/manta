@@ -26,7 +26,7 @@ use gpui_kit::component::input::{
     CompletionProvider, Editor, EditorState, Escape, Input, InputEvent, InputState, Rope,
     RopeExt as _,
 };
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use manta_app::ui::menu::{DropdownMenuExt as _, Menu, MenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -1916,7 +1916,7 @@ impl QueryView {
                 if overflow_run {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(if is_running { "Cancel" } else { "Run" })
+                        MenuItem::new(if is_running { "Cancel" } else { "Run" })
                             .icon(if is_running { IconName::Square } else { IconName::Play })
                             .on_click(move |_, window, cx| {
                                 w.update(cx, |this, cx| {
@@ -1936,7 +1936,7 @@ impl QueryView {
                     menu = menu.submenu("Explain", window, cx, move |sub, _, _| {
                         let w_plain = w_sub.clone();
                         let w_analyze = w_sub.clone();
-                        sub.item(PopupMenuItem::new("Explain").on_click(move |_, window, cx| {
+                        sub.item(MenuItem::new("Explain").on_click(move |_, window, cx| {
                             w_plain
                                 .update(cx, |this, cx| {
                                     this.reclaim_focus(window, cx);
@@ -1945,7 +1945,7 @@ impl QueryView {
                                 .ok();
                         }))
                         .item(
-                            PopupMenuItem::new("Explain Analyze")
+                            MenuItem::new("Explain Analyze")
                                 .disabled(!can_analyze)
                                 .on_click(move |_, window, cx| {
                                     w_analyze
@@ -1967,7 +1967,7 @@ impl QueryView {
                 if overflow_format {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("Format SQL")
+                        MenuItem::new("Format SQL")
                             .icon(IconName::BroomSparkles)
                             .disabled(is_running)
                             .on_click(move |_, window, cx| {
@@ -1982,20 +1982,20 @@ impl QueryView {
                     let w_open_file = weak_more.clone();
                     menu = menu
                         .item(
-                            PopupMenuItem::new("Save")
+                            MenuItem::new("Save")
                                 .icon(IconName::Save)
                                 .on_click(move |_, window, cx| {
                                     w_save.update(cx, |this, cx| this.save(window, cx)).ok();
                                 }),
                         )
-                        .item(PopupMenuItem::new("Save to File…").on_click(
+                        .item(MenuItem::new("Save to File…").on_click(
                             move |_, window, cx| {
                                 w_save_file
                                     .update(cx, |this, cx| this.save_to_file(window, cx))
                                     .ok();
                             },
                         ))
-                        .item(PopupMenuItem::new("Open SQL File…").on_click(
+                        .item(MenuItem::new("Open SQL File…").on_click(
                             move |_, window, cx| {
                                 w_open_file
                                     .update(cx, |this, cx| this.open_file(window, cx))
@@ -2006,7 +2006,7 @@ impl QueryView {
                 if overflow_export {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("Export…")
+                        MenuItem::new("Export…")
                             .icon(IconName::Download)
                             .disabled(!can_export)
                             .on_click(move |_, window, cx| {
@@ -2017,7 +2017,7 @@ impl QueryView {
                 if overflow_inspector {
                     let w = weak_more.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("Inspector")
+                        MenuItem::new("Inspector")
                             .icon(IconName::PanelRight)
                             .checked(inspector_open)
                             .on_click(move |_, window, cx| {
@@ -2030,7 +2030,7 @@ impl QueryView {
                 }
                 if overflow_pill {
                     menu = menu.item(
-                        PopupMenuItem::new(format!("Access: {}", access_mode_label(access)))
+                        MenuItem::new(format!("Access: {}", access_mode_label(access)))
                             .icon(IconName::Shield)
                             .disabled(true),
                     );
@@ -2041,7 +2041,7 @@ impl QueryView {
                 let w_density = weak_more.clone();
                 let w_vim = weak_more.clone();
                 menu.item(
-                    PopupMenuItem::new("Vim Mode")
+                    MenuItem::new("Vim Mode")
                         .checked(vim_on)
                         .on_click(move |_, window, cx| {
                             w_vim
@@ -2050,7 +2050,7 @@ impl QueryView {
                         }),
                 )
                 .item(
-                    PopupMenuItem::new("Compact Rows")
+                    MenuItem::new("Compact Rows")
                         .checked(density == GridDensity::Compact)
                         .on_click(move |_, _, cx| {
                             w_density
@@ -2842,7 +2842,7 @@ impl Render for QueryView {
                     for preset in manta_app::ui::prefs::QueryRowLimit::ALL {
                         let w = weak_lim.clone();
                         m = m.item(
-                            PopupMenuItem::new(format!("{} rows", preset.label()))
+                            MenuItem::new(format!("{} rows", preset.label()))
                                 .checked(preset == limit_pref)
                                 .on_click(move |_, _, cx| {
                                     save_ui_prefs(cx, move |p| p.query_row_limit = preset);
@@ -2978,12 +2978,12 @@ impl Render for QueryView {
 }
 
 /// The AI menu's three prompts, shared by the inline `AI ▾` button and the folded `⋯` submenu.
-fn ai_prompt_items(menu: PopupMenu, weak_ai: &WeakEntity<QueryView>, has_error: bool) -> PopupMenu {
+fn ai_prompt_items(menu: Menu, weak_ai: &WeakEntity<QueryView>, has_error: bool) -> Menu {
     let w_exp = weak_ai.clone();
     let w_opt = weak_ai.clone();
     let w_fix = weak_ai.clone();
     menu.item(
-        PopupMenuItem::new("Explain SQL")
+        MenuItem::new("Explain SQL")
             .icon(IconName::Bot)
             .on_click(move |_, _, cx| {
                 w_exp
@@ -2994,7 +2994,7 @@ fn ai_prompt_items(menu: PopupMenu, weak_ai: &WeakEntity<QueryView>, has_error: 
             }),
     )
     .item(
-        PopupMenuItem::new("Optimize SQL")
+        MenuItem::new("Optimize SQL")
             .icon(IconName::BroomSparkles)
             .on_click(move |_, _, cx| {
                 w_opt
@@ -3008,7 +3008,7 @@ fn ai_prompt_items(menu: PopupMenu, weak_ai: &WeakEntity<QueryView>, has_error: 
             }),
     )
     .item(
-        PopupMenuItem::new("Fix Error")
+        MenuItem::new("Fix Error")
             .icon(IconName::TriangleAlert)
             .disabled(!has_error)
             .on_click(move |_, _, cx| {

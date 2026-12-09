@@ -16,7 +16,7 @@ use gpui_kit::assets::IconName;
 use manta_app::ui::button::{ButtonSize, MantaButton};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
+use manta_app::ui::menu::{ContextMenuExt as _, Menu};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
@@ -53,7 +53,7 @@ const COLUMNS_POPOVER_WIDTH: f32 = 300.0;
 const COLUMNS_POPOVER_LIST_MAX_HEIGHT: f32 = 320.0;
 
 /// Builds the context menu of the grid body when it opens.
-pub type BodyMenu = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+pub type BodyMenu = Rc<dyn Fn(Menu, &mut Window, &mut Context<Menu>) -> Menu>;
 
 /// Live or final column resize callback `(col_idx, width_px, finished_mouseup, window, cx)`.
 pub type HeaderResizeFn = Rc<dyn Fn(usize, f32, bool, &mut Window, &mut App)>;
@@ -61,7 +61,7 @@ pub type HeaderResizeFn = Rc<dyn Fn(usize, f32, bool, &mut Window, &mut App)>;
 pub type HeaderAutoFitFn = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 /// Right-click context menu builder for column `col_idx`.
 pub type HeaderMenuFn =
-    Rc<dyn Fn(usize, PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+    Rc<dyn Fn(usize, Menu, &mut Window, &mut Context<Menu>) -> Menu>;
 /// Drag-reorder callback `(dragged_col, target_col, insert_after, target_in_pinned, window, cx)`.
 pub type HeaderReorderFn = Rc<dyn Fn(usize, usize, bool, bool, &mut Window, &mut App)>;
 /// Header click callback `(col_idx, event, window, cx)`.

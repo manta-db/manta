@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use manta_app::ui::menu::{DropdownMenuExt as _, MenuItem};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::geo_map::{MapDataset, MapGeometry, SpatialSource, project_uniform};
@@ -174,7 +174,7 @@ impl Render for MapPanel {
                                 let idx = *idx;
                                 let w = weak_col.clone();
                                 m = m.item(
-                                    PopupMenuItem::new(name.clone())
+                                    MenuItem::new(name.clone())
                                         .checked(selected_col == Some(idx))
                                         .on_click(move |_, _, cx| {
                                             w.update(cx, |this, cx| this.select_column(idx, cx))

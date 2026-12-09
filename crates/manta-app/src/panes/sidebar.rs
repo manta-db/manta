@@ -6,7 +6,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use manta_app::ui::menu::{DropdownMenuExt as _, MenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::{Icon, Sizable as _};
@@ -334,7 +334,7 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                         connection_view_menu(menu, &view_this, view_prefs, window, cx)
                             .separator()
                             .item(
-                                PopupMenuItem::new("New group")
+                                MenuItem::new("New group")
                                     .icon(IconName::Folder)
                                     .disabled(!can_new_group)
                                     .on_click(move |_, window, cx| {
@@ -346,7 +346,7 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                                     }),
                             )
                             .item(
-                                PopupMenuItem::new("Import / Detect…")
+                                MenuItem::new("Import / Detect…")
                                     .icon(IconName::Import)
                                     .on_click(move |_, window, cx| {
                                         import_this
