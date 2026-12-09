@@ -768,10 +768,9 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
                 .child(div().flex_none().mr(ui_rem(-3.)).child(chevron))
                 .child(engine_badge(conn.engine, px(15. * ui_scale_factor(cx)), cx))
                 .child(
-                    // Shrink weight far above the chips': the name truncates to 48px first.
+                    // Short names stay short (chips sit right after); chips are capped below.
                     div()
-                        .flex_shrink(1000.)
-                        .min_w(ui_rem(48.))
+                        .min_w_0()
                         .truncate()
                         .text_color(rgb(if selected { p.text } else { p.muted }))
                         .child(match_label(&conn.name, query, p)),
@@ -857,6 +856,7 @@ fn row_chip_list(p: &Palette, chips: RowChips, more_id: SharedString) -> Div {
         .flex()
         .flex_shrink(1.)
         .min_w_0()
+        .max_w(relative(0.55))
         .overflow_hidden()
         .gap(px(3.))
         .when_some(chips.group, |d, g| {
