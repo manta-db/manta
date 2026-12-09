@@ -21,7 +21,7 @@ use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::db_tree::{RowKind, TreeRow};
-use manta_app::explorer::{LoadError, Loadable};
+use manta_app::explorer::{LoadError, Loadable, conn_status};
 use manta_app::state::{
     DropAnchor, DropTarget, LayoutId, LayoutTab, PaneDrop, SplitAxis, SplitNode,
     SplitSide, TabId, TabKind, TabState, WorktreeState, approval_strip_text, pane_drop_zone,
@@ -32,7 +32,7 @@ use manta_app::ui::chrome::{
 };
 use manta_app::ui::button::ButtonSize;
 use manta_app::ui::components::{
-    card, empty_view, engine_badge, pill, env_dot, focus_on_press, ghost_button, icon_button, tab_row_button,
+    card, empty_view, engine_badge, pill, focus_on_press, ghost_button, icon_button, tab_row_button,
     outline_button, popover_frame, primary_button,
 };
 use manta_app::ui::shortcuts::{effective_shortcut_label, shortcut_reference_entries};
@@ -44,6 +44,7 @@ use manta_core::approval::ApprovalState;
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 
 use super::{Shell, database_panel};
+use super::explorer_pane::status_mark;
 use crate::views::connection_hub;
 use crate::views::import_status::{self, ImportToastActions};
 use crate::views::plus_menu::{menu_item, plus_menu};
@@ -427,7 +428,11 @@ fn render_pending_connection(
                 .truncate()
                 .child(conn.name.clone()),
         )
-        .child(env_dot(conn.env_tag, cx).flex_none());
+        .child(status_mark(
+            &p,
+            conn_status(shell.databases.get(&conn.id)),
+            SharedString::from(format!("center-status-{}", conn.id)),
+        ));
 
     let hub_btn = |id: &'static str| {
         ghost_button(id, "Connection Hub", Some(IconName::Server))

@@ -14,15 +14,15 @@ use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_org::{
-    DropPos, FAVORITES_SECTION_KEY, GroupBy, GroupOrder, SectionKind, SortBy,
-    set_connection_group,
+    DropPos, FAVORITES_SECTION_KEY, GroupBy, GroupOrder, RowChips, SectionKind, SortBy,
+    row_chips, set_connection_group,
 };
 use manta_app::connection_url::copy_text;
 use manta_app::ui::prefs::ConnectionViewPrefs;
-use manta_app::explorer::{LoadError, Loadable};
+use manta_app::explorer::{ConnStatus, LoadError, conn_status};
 use manta_app::ui::chrome::{TypeStyleExt, ui_rem};
 use manta_app::ui::components::{
-    engine_badge, env_dot, ghost_button, icon_button,
+    engine_badge, ghost_button, icon_button,
 };
 use manta_app::ui::theme_runtime::{mono_font, palette, ui_scale_factor, with_alpha};
 use manta_app::ui::tokens::{Palette, ROW_HEIGHT, SUB_ROW_HEIGHT, TypeRole};
@@ -205,8 +205,10 @@ pub(super) struct ConnRowProps<'a> {
     dimmed: bool,
     /// Insertion bar on the row's top (`true`) or bottom (`false`) edge.
     bar: Option<bool>,
-    /// Connecting / failed glyph with its colour and tooltip.
-    status: Option<(IconName, u32, &'static str)>,
+    /// Connection state shown by the trailing status mark.
+    status: ConnStatus,
+    /// Group / tag chips after the name.
+    chips: RowChips,
 }
 
 /// A connection row being dragged in the sidebar: what the drop needs, plus the ghost's look.
@@ -592,6 +594,11 @@ pub(super) fn section_connection_row(
     cx: &Context<Shell>,
 ) -> AnyElement {
     let in_favorites = section_key == FAVORITES_SECTION_KEY;
+    let section_kind = shell
+        .tree_sections
+        .get(section_key)
+        .map_or(SectionKind::Ungrouped, |(kind, _)| kind.clone());
+    let view = shell.ui_prefs.connection_view;
     let conn_drop = if cx.has_active_drag() {
         shell.conn_drop.as_ref()
     } else {
@@ -625,16 +632,8 @@ pub(super) fn section_connection_row(
             reorder,
             dimmed: draggable && dragged == Some(conn.id.as_str()),
             bar,
-            status: match shell.databases.get(&conn.id) {
-                Some(Loadable::Loading) => Some((IconName::RefreshCw, p.muted, "Connecting…")),
-                Some(Loadable::Failed(LoadError::HostKeyUnknown { .. })) => {
-                    Some((IconName::KeyRound, p.danger, "SSH host key"))
-                }
-                Some(Loadable::Failed(_)) => {
-                    Some((IconName::CircleAlert, p.danger, "Connection error"))
-                }
-                _ => None,
-            },
+            status: conn_status(shell.databases.get(&conn.id)),
+            chips: row_chips(conn, &section_kind, view.show_group, view.show_tags),
         },
         cx,
     )
@@ -680,6 +679,7 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
         dimmed,
         bar,
         status,
+        chips,
     } = props;
     let id = conn.id.clone();
     let star_id = conn.id.clone();
@@ -771,24 +771,17 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
                 .child(engine_badge(conn.engine, px(15. * ui_scale_factor(cx)), cx))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
+                        .flex_shrink(1.)
+                        .min_w(ui_rem(48.))
                         .truncate()
                         .text_color(rgb(if selected { p.text } else { p.muted }))
                         .child(match_label(&conn.name, query, p)),
                 )
-                .child(env_dot(conn.env_tag, cx).flex_none())
-                .when_some(status, |d, (icon, color, tip)| {
-                    d.child(
-                        div()
-                            .id(SharedString::from(format!("{prefix}-status-{}", conn.id)))
-                            .flex_none()
-                            .tooltip(move |window, cx| {
-                                tooltip_sized(Tooltip::new(tip)).build(window, cx)
-                            })
-                            .child(Icon::new(icon).size(px(12.)).text_color(rgb(color))),
-                    )
+                .when(chips != RowChips::default(), |d| {
+                    let more_id = SharedString::from(format!("{prefix}-more-{}", conn.id));
+                    d.child(row_chip_list(p, chips, more_id))
                 })
+                .child(div().flex_1())
                 .when(pending_approvals > 0, |d| {
                     d.child(approval_badge(p, pending_approvals))
                 })
@@ -836,8 +829,85 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
                             .size(ButtonSize::IconSm)
                             .dropdown_menu(button_menu),
                         ),
-                ),
+                )
+                .child(status_mark(
+                    p,
+                    status,
+                    SharedString::from(format!("{prefix}-status-{}", conn.id)),
+                )),
         )
+}
+
+/// Group chip (folder icon), up to two tag chips, then `+N` with the rest in its tooltip.
+fn row_chip_list(p: &Palette, chips: RowChips, more_id: SharedString) -> Div {
+    let label = |text: String| div().min_w_0().truncate().child(text);
+    let chip = || {
+        div()
+            .flex_none()
+            .max_w(ui_rem(84.))
+            .h(ui_rem(16.))
+            .px(ui_rem(5.))
+            .flex()
+            .items_center()
+            .corner_sm()
+            .type_role(TypeRole::Micro)
+            .text_color(rgb(p.muted))
+    };
+    div()
+        .flex()
+        .flex_shrink(1.)
+        .min_w_0()
+        .overflow_hidden()
+        .gap(px(3.))
+        .when_some(chips.group, |d, g| {
+            d.child(
+                chip()
+                    .gap(px(3.))
+                    .bg(with_alpha(p.accent, 0.14))
+                    .child(Icon::new(IconName::Folder).size(px(10.)).flex_none())
+                    .child(label(g)),
+            )
+        })
+        .children(
+            chips
+                .tags
+                .into_iter()
+                .map(|t| chip().bg(with_alpha(p.muted, 0.14)).child(label(t))),
+        )
+        .when(!chips.more.is_empty(), |d| {
+            let tip = SharedString::from(chips.more.join(", "));
+            d.child(
+                chip()
+                    .px(ui_rem(2.))
+                    .child(format!("+{}", chips.more.len()))
+                    .id(more_id)
+                    .tooltip(move |window, cx| {
+                        tooltip_sized(Tooltip::new(tip.clone())).build(window, cx)
+                    }),
+            )
+        })
+}
+
+/// Trailing connection-state mark: hollow / filled dot, or a connecting / error glyph.
+pub(super) fn status_mark(p: &Palette, status: ConnStatus, id: SharedString) -> Stateful<Div> {
+    let dot = || div().size(ui_rem(7.)).rounded_full();
+    let icon = |name: IconName, color: u32| Icon::new(name).size(px(12.)).text_color(rgb(color));
+    let tip = status.tooltip();
+    div()
+        .id(id)
+        .flex_none()
+        .w(ui_rem(14.))
+        .flex()
+        .justify_center()
+        .items_center()
+        .tooltip(move |window, cx| tooltip_sized(Tooltip::new(tip)).build(window, cx))
+        .map(|d| match status {
+            ConnStatus::NotConnected => d.child(dot().border(px(1.3)).border_color(rgb(p.muted))),
+            ConnStatus::Connecting => d.child(icon(IconName::RefreshCw, p.accent)),
+            ConnStatus::Connected => d.child(dot().bg(rgb(p.success))),
+            ConnStatus::HostKey => d.child(icon(IconName::KeyRound, p.danger)),
+            ConnStatus::Error => d.child(icon(IconName::CircleAlert, p.danger)),
+        })
 }
 
 /// The connection actions menu (right-click on a row, or its `⋯` button).
