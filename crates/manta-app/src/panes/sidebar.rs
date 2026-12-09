@@ -59,7 +59,6 @@ const ISSUES_URL: &str = "https://github.com/manta-db/manta/issues";
 const GITHUB_URL: &str = "https://github.com/manta-db/manta";
 
 pub(super) fn render(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) -> Div {
-    shell.sync_tree_rows(cx);
     let shell = &*shell;
     let p = palette(cx);
     let scale = ui_scale_factor(cx);

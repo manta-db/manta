@@ -9112,6 +9112,10 @@ impl Render for Shell {
             .then(|| self.active_inspector_element(cx))
             .flatten();
         let hoisted_modals = self.hoisted_view_modals(window, cx);
+        // Before the center: its connect banner reads the rows (the sidebar slot renders after).
+        if explorer_visible {
+            self.sync_tree_rows(cx);
+        }
         let center = workspace_pane::render(self, cx);
         let first_tab_joins = workspace_pane::first_tab_joins_surface(self);
         div()

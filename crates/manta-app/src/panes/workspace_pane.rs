@@ -20,6 +20,7 @@ use gpui_kit::component::input::Input;
 use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use manta_app::db_tree::{RowKind, TreeRow};
 use manta_app::explorer::{LoadError, Loadable};
 use manta_app::state::{
     DropAnchor, DropTarget, LayoutId, LayoutTab, PaneDrop, SplitAxis, SplitNode,
@@ -138,9 +139,19 @@ fn render_agent_error_banner(shell: &Shell, cx: &mut Context<Shell>) -> Option<D
 }
 
 /// The connect-prompt banner shows while the prompt lives in the sidebar tree (see
-/// `database_panel::prompt_in_panel`) and the sidebar is collapsed; it never opens anything.
-fn connect_banner_shown(failed: bool, prompt_in_panel: bool, sidebar_collapsed: bool) -> bool {
-    failed && prompt_in_panel && sidebar_collapsed
+/// `database_panel::prompt_in_panel`) but the tree cannot show it (`prompt_hidden_in_tree`);
+/// it never opens anything.
+fn connect_banner_shown(failed: bool, prompt_in_panel: bool, prompt_hidden: bool) -> bool {
+    failed && prompt_in_panel && prompt_hidden
+}
+
+/// The sidebar is collapsed, or no row draws `conn_id`'s prompt (its connection row or
+/// section is closed, or the filter dropped it).
+fn prompt_hidden_in_tree(sidebar_collapsed: bool, rows: &[TreeRow], conn_id: &str) -> bool {
+    sidebar_collapsed
+        || !rows
+            .iter()
+            .any(|r| matches!(&r.kind, RowKind::ConnError { conn_id: c } if c == conn_id))
 }
 
 /// Points at a failed reconnect's prompt (host-key trust, retry) in the sidebar tree.
@@ -158,7 +169,8 @@ fn render_connect_banner(shell: &Shell, cx: &mut Context<Shell>) -> Option<Div> 
         .active_worktree_key()
         .is_some_and(|k| k.connection_id == conn.id);
     let in_panel = database_panel::prompt_in_panel(shell.data_file_view.is_some(), owns_active);
-    if !connect_banner_shown(true, in_panel, shell.ui_prefs.explorer_collapsed) {
+    let hidden = prompt_hidden_in_tree(shell.ui_prefs.explorer_collapsed, &shell.tree_rows, &conn.id);
+    if !connect_banner_shown(true, in_panel, hidden) {
         return None;
     }
     let text = match err {
@@ -2101,7 +2113,7 @@ fn pane_card(
 
 #[cfg(test)]
 mod tests {
-    use super::connect_banner_shown;
+    use super::{RowKind, TreeRow, connect_banner_shown, prompt_hidden_in_tree};
 
     #[test]
     fn connect_banner_shows_only_when_the_tree_prompt_is_hidden() {
@@ -2109,5 +2121,20 @@ mod tests {
         assert!(!connect_banner_shown(true, true, false));
         assert!(!connect_banner_shown(true, false, true));
         assert!(!connect_banner_shown(false, true, true));
+    }
+
+    #[test]
+    fn tree_prompt_is_hidden_when_collapsed_or_without_its_error_row() {
+        let err = |id: &str| TreeRow {
+            id: format!("x|{id}|note"),
+            depth: 1,
+            kind: RowKind::ConnError { conn_id: id.into() },
+            open: None,
+            focusable: false,
+        };
+        assert!(prompt_hidden_in_tree(true, &[err("c1")], "c1"));
+        assert!(!prompt_hidden_in_tree(false, &[err("c1")], "c1"));
+        assert!(prompt_hidden_in_tree(false, &[], "c1"));
+        assert!(prompt_hidden_in_tree(false, &[err("c2")], "c1"));
     }
 }
