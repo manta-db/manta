@@ -809,9 +809,12 @@ pub(crate) fn schema_dirty(shell: &Shell, key: &WorktreeKey, tab: &TabState, cx:
 
 /// The tab row's "+" menu.
 fn plus_slot(shell: &Shell, cx: &mut Context<Shell>) -> Div {
+    // Centred on the tabs' band (bottom TAB_HEIGHT of the row), not the whole row.
     div()
         .flex()
         .flex_none()
+        .self_end()
+        .h(ui_rem(TAB_HEIGHT))
         .items_center()
         .child(plus_menu(shell, &shell.plus_menu, cx))
 }
@@ -1003,7 +1006,17 @@ pub fn tab_row(
         .children(items)
         .child(on_resize);
     let plus = shown.map(|_| plus_slot(shell, cx));
-    let settled_chip = shown.and_then(|(key, worktree)| settled_chip(shell, key, worktree, cx));
+    let settled_chip = shown
+        .and_then(|(key, worktree)| settled_chip(shell, key, worktree, cx))
+        .map(|chip| {
+            div()
+                .flex()
+                .flex_none()
+                .self_end()
+                .h(ui_rem(TAB_HEIGHT))
+                .items_center()
+                .child(chip)
+        });
     let mut spacer = window_frame::drag_region("tab-row-drag", window, cx)
         .flex_1()
         // The window stays draggable from the row however many layouts are open.
@@ -1127,7 +1140,7 @@ fn layout_tab_item(
         .type_role(TypeRole::Control)
         // The active tab wears the content surface's colour, like herdr.
         .when(active, |d| {
-            d.bg(rgb(p.bg))
+            d.bg(rgb(p.panel))
                 .text_color(rgb(p.text))
                 .font_weight(FontWeight::MEDIUM)
         })
@@ -1252,7 +1265,7 @@ fn layout_tab_item(
             .absolute()
             .bottom_0()
             .size(ui_rem(TAB_FOOT))
-            .text_color(rgb(p.bg))
+            .text_color(rgb(p.panel))
     };
     div()
         .relative()

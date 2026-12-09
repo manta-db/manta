@@ -9156,7 +9156,9 @@ impl Render for Shell {
                             .flex()
                             .flex_col()
                             .mr(px(CARD_GAP))
-                            .bg(rgb(p.bg))
+                            // The sheet wears the content colour so the active tab stands out
+                            // from the tab row and joins it (herdr's program-coloured sheet).
+                            .bg(rgb(p.panel))
                             .corner_lg()
                             .when(first_tab_joins, |d| d.rounded_tl(px(0.)))
                             .overflow_hidden()

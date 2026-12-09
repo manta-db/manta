@@ -291,7 +291,7 @@ pub fn sub_strip_frame(p: &Palette) -> Div {
         .border_color(rgb(p.border))
 }
 
-/// Floating card: `bg` surface lighter than the canvas, no outline, large corners, clipped
+/// Floating card: `panel` (content) surface, no outline, large corners, clipped
 /// column. Focus shows in the header title (see `pane_header`), not on the frame.
 pub fn card_frame(p: &Palette) -> Div {
     div()
@@ -300,7 +300,7 @@ pub fn card_frame(p: &Palette) -> Div {
         .min_w_0()
         .min_h_0()
         .overflow_hidden()
-        .bg(rgb(p.bg))
+        .bg(rgb(p.panel))
         .corner_lg()
 }
 
