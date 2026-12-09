@@ -946,7 +946,7 @@ fn layout_tab_item(
     div()
         .relative()
         .flex()
-        .flex_none()
+        // Shrinks like the bare tab did: the slot yields width to the tab, whose label truncates.
         .min_w_0()
         .self_end()
         .h(ui_rem(TAB_HEIGHT))
