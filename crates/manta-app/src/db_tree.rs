@@ -126,14 +126,15 @@ pub struct TreeRows {
     pub enter_target: Option<usize>,
 }
 
-/// Connections, databases, sequence headings and saved queries start closed.
+/// Connections, databases, sequence headings and saved queries start closed; ids with no `|`
+/// (not tree rows, e.g. the old panel's keys) start open.
 // shortcut: counts `|` to tell connection/database ids from deeper ones, so a group name
 // containing `|` misclassifies; upgrade by passing the row kind instead of the id.
 pub fn default_open(id: &str) -> bool {
     if id.starts_with("sec:") {
         return true;
     }
-    if id.matches('|').count() <= 2 {
+    if (1..=2).contains(&id.matches('|').count()) {
         return false;
     }
     if id.ends_with("|saved") {
@@ -748,6 +749,14 @@ pub fn navigate(rows: &[TreeRow], cursor: Option<&str>, key: NavKey) -> NavOutco
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn non_tree_ids_default_open() {
+        assert!(default_open("schema:c1~shop:public"));
+        assert!(default_open("kind:x:y:table"));
+        assert!(!default_open("__ungrouped__|c1"));
+        assert!(!default_open("__ungrouped__|c1|shop"));
+    }
+
     use super::*;
     use crate::connection_org::{FAVORITES_SECTION_KEY, UNGROUPED_SECTION_KEY, group_section_key};
     use crate::explorer::KindGroup;
