@@ -31,6 +31,15 @@ impl SplitSide {
     }
 }
 
+/// A direction to look for a neighbouring pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
 /// Where a tab dragged over a pane's content would land.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneDrop {
@@ -95,6 +104,45 @@ impl SplitNode {
         match self {
             Self::Leaf(p) => *p == pane,
             Self::Split { children, .. } => children.iter().any(|c| c.contains(pane)),
+        }
+    }
+
+    /// Pane rects `[x0, y0, x1, y1]` inside `rect`, in layout order.
+    fn rects(&self, rect: [f32; 4], out: &mut Vec<(TabId, [f32; 4])>) {
+        match self {
+            Self::Leaf(p) => out.push((*p, rect)),
+            Self::Split {
+                axis,
+                sizes,
+                children,
+            } => {
+                let horizontal = *axis == SplitAxis::Horizontal;
+                let (lo, hi) = if horizontal { (0, 2) } else { (1, 3) };
+                let mut at = rect[lo];
+                for (child, size) in children.iter().zip(sizes) {
+                    let mut r = rect;
+                    r[lo] = at;
+                    at += (rect[hi] - rect[lo]) * size;
+                    r[hi] = at;
+                    child.rects(r, out);
+                }
+            }
+        }
+    }
+
+    fn leaf(&self, pane: TabId) -> Option<&SplitNode> {
+        match self {
+            Self::Leaf(p) => (*p == pane).then_some(self),
+            Self::Split { children, .. } => children.iter().find_map(|c| c.leaf(pane)),
+        }
+    }
+
+    fn swap_leaves(&mut self, a: TabId, b: TabId) {
+        match self {
+            Self::Leaf(p) if *p == a => *p = b,
+            Self::Leaf(p) if *p == b => *p = a,
+            Self::Leaf(_) => {}
+            Self::Split { children, .. } => children.iter_mut().for_each(|c| c.swap_leaves(a, b)),
         }
     }
 
@@ -195,6 +243,13 @@ pub struct LayoutTab {
     pub id: LayoutId,
     pub root: SplitNode,
     pub focused: TabId,
+    pub name: Option<String>,
+    /// The pane shown alone (a leaf of `root`) while zoomed.
+    pub zoomed: Option<TabId>,
+    /// Focus history, most recent last: no duplicates, never `focused`.
+    pub before: Vec<TabId>,
+    /// When the tab was settled (ms); settled tabs leave the tab row.
+    pub settled: Option<u64>,
 }
 
 /// What a drag anchors its drop overlay to.
@@ -283,7 +338,160 @@ impl Layouts {
             id: LayoutId(self.next_id),
             root: SplitNode::Leaf(pane),
             focused: pane,
+            name: None,
+            zoomed: None,
+            before: Vec::new(),
+            settled: None,
         }
+    }
+
+    fn unzoom(&mut self, id: LayoutId) {
+        if let Some(l) = self.tabs.iter_mut().find(|l| l.id == id) {
+            l.zoomed = None;
+        }
+    }
+
+    /// Sets (trimmed; empty clears) the name of layout `id`.
+    pub fn rename(&mut self, id: LayoutId, name: Option<String>) -> bool {
+        let Some(l) = self.tabs.iter_mut().find(|l| l.id == id) else {
+            return false;
+        };
+        l.name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+        true
+    }
+
+    /// Unsettled layouts in tab-row order.
+    pub fn shown_tabs(&self) -> Vec<LayoutId> {
+        self.tabs
+            .iter()
+            .filter(|l| l.settled.is_none())
+            .map(|l| l.id)
+            .collect()
+    }
+
+    pub fn nth_shown(&self, n: usize) -> Option<LayoutId> {
+        self.shown_tabs().get(n).copied()
+    }
+
+    /// Activates the shown tab `by` places from the active one, wrapping. False with no shown tab.
+    pub fn step(&mut self, by: isize) -> bool {
+        let shown = self.shown_tabs();
+        if shown.is_empty() {
+            return false;
+        }
+        let len = shown.len() as isize;
+        let target = match shown.iter().position(|id| Some(*id) == self.active) {
+            Some(p) => (p as isize + by).rem_euclid(len),
+            None if by >= 0 => 0,
+            None => len - 1,
+        };
+        self.activate(shown[target as usize])
+    }
+
+    /// Zooms `pane` to fill its layout, or ends the zoom when it already is. Returns whether
+    /// `pane` is now zoomed; a one-pane layout never zooms.
+    pub fn toggle_zoom(&mut self, pane: TabId) -> bool {
+        let Some(id) = self.layout_of(pane) else {
+            return false;
+        };
+        let zoom = self.get(id).is_some_and(|l| l.zoomed != Some(pane)) && self.panes(id).len() > 1;
+        if zoom {
+            self.focus(pane);
+        }
+        let l = self
+            .tabs
+            .iter_mut()
+            .find(|l| l.id == id)
+            .expect("layout exists");
+        l.zoomed = zoom.then_some(pane);
+        zoom
+    }
+
+    /// What layout `id` draws: the zoomed leaf when zoomed, else its root.
+    pub fn visible_root(&self, id: LayoutId) -> Option<&SplitNode> {
+        let l = self.get(id)?;
+        match l.zoomed {
+            Some(z) => l.root.leaf(z),
+            None => Some(&l.root),
+        }
+    }
+
+    /// Takes layout `id` out of the tab row. The active one hands over to the next unsettled
+    /// tab (wrapping), else nothing is active. False when gone or already settled.
+    pub fn settle(&mut self, id: LayoutId, now_ms: u64) -> bool {
+        let Some(idx) = self.index_of(id) else {
+            return false;
+        };
+        if self.tabs[idx].settled.is_some() {
+            return false;
+        }
+        self.tabs[idx].settled = Some(now_ms);
+        if self.active == Some(id) {
+            let n = self.tabs.len();
+            self.active = (1..n)
+                .map(|k| &self.tabs[(idx + k) % n])
+                .find(|l| l.settled.is_none())
+                .map(|l| l.id);
+        }
+        true
+    }
+
+    /// Returns layout `id` to the tab row. False when it was not settled.
+    pub fn unsettle(&mut self, id: LayoutId) -> bool {
+        match self.tabs.iter_mut().find(|l| l.id == id) {
+            Some(l) if l.settled.is_some() => {
+                l.settled = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The adjacent pane on side `dir` of `pane` with the most overlap (ties: layout order).
+    pub fn neighbour(&self, pane: TabId, dir: Direction) -> Option<TabId> {
+        let mut rects = Vec::new();
+        self.get(self.layout_of(pane)?)?
+            .root
+            .rects([0.0, 0.0, 1.0, 1.0], &mut rects);
+        let me = rects.iter().find(|(p, _)| *p == pane)?.1;
+        let (axis, far) = match dir {
+            Direction::Left => (0, false),
+            Direction::Right => (0, true),
+            Direction::Up => (1, false),
+            Direction::Down => (1, true),
+        };
+        let other = 1 - axis;
+        let edge = me[axis + if far { 2 } else { 0 }];
+        let mut best: Option<(TabId, f32)> = None;
+        for (p, r) in &rects {
+            let theirs = r[axis + if far { 0 } else { 2 }];
+            let overlap = r[other + 2].min(me[other + 2]) - r[other].max(me[other]);
+            if *p != pane
+                && (theirs - edge).abs() < 1e-4
+                && overlap > 1e-4
+                && best.is_none_or(|b| overlap > b.1 + 1e-4)
+            {
+                best = Some((*p, overlap));
+            }
+        }
+        best.map(|b| b.0)
+    }
+
+    /// Swaps the positions of panes `a` and `b` of one layout; focus follows `a`.
+    pub fn swap(&mut self, a: TabId, b: TabId) -> bool {
+        let Some(id) = self.layout_of(a) else {
+            return false;
+        };
+        if a == b || self.layout_of(b) != Some(id) {
+            return false;
+        }
+        let l = self
+            .tabs
+            .iter_mut()
+            .find(|l| l.id == id)
+            .expect("layout exists");
+        l.root.swap_leaves(a, b);
+        self.focus(a)
     }
 
     /// Adds `pane` as a new single-pane layout at the end; activates it when `activate` or when
@@ -307,15 +515,17 @@ impl Layouts {
         let Some(layout) = self.tabs.iter_mut().find(|l| l.root.contains(target)) else {
             return false;
         };
+        layout.zoomed = None;
         layout
             .root
             .insert_beside(target, side.axis(), side.before(), pane)
     }
 
     pub fn activate(&mut self, id: LayoutId) -> bool {
-        if self.get(id).is_none() {
+        let Some(l) = self.tabs.iter_mut().find(|l| l.id == id) else {
             return false;
-        }
+        };
+        l.settled = None;
         self.active = Some(id);
         true
     }
@@ -327,7 +537,15 @@ impl Layouts {
         };
         self.active = Some(id);
         if let Some(l) = self.tabs.iter_mut().find(|l| l.id == id) {
-            l.focused = pane;
+            l.settled = None;
+            if l.focused != pane {
+                l.before.retain(|p| *p != pane && *p != l.focused);
+                l.before.push(l.focused);
+                l.focused = pane;
+            }
+            if l.zoomed.is_some() {
+                l.zoomed = Some(pane);
+            }
         }
         true
     }
@@ -355,8 +573,16 @@ impl Layouts {
             }
         } else {
             layout.root.remove_leaf(pane);
+            layout.before.retain(|p| *p != pane);
+            if layout.zoomed == Some(pane) || matches!(layout.root, SplitNode::Leaf(_)) {
+                layout.zoomed = None;
+            }
             if layout.focused == pane {
-                layout.focused = heir.expect("layout has another pane");
+                let back = layout.before.iter().rposition(|p| layout.root.contains(*p));
+                layout.focused = match back {
+                    Some(i) => layout.before.remove(i),
+                    None => heir.expect("layout has another pane"),
+                };
             }
         }
         true
@@ -367,7 +593,9 @@ impl Layouts {
         if pane == target || self.layout_of(pane).is_none() || self.layout_of(target).is_none() {
             return false;
         }
+        let source = self.layout_of(pane).expect("checked above");
         self.remove(pane);
+        self.unzoom(source);
         let placed = self.insert_beside(target, pane, side);
         debug_assert!(placed);
         self.focus(pane)
@@ -395,6 +623,7 @@ impl Layouts {
             self.reorder(id, index);
         } else {
             self.remove(pane);
+            self.unzoom(id);
             let layout = self.new_layout(pane);
             self.tabs.insert(index.min(self.tabs.len()), layout);
         }

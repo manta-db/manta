@@ -43,7 +43,10 @@ fn assert_layout_valid(wt: &WorktreeState) {
     for layout in layouts.tabs() {
         let panes = layouts.panes(layout.id);
         assert!(!panes.is_empty(), "empty layout {:?}", layout.id);
-        assert!(panes.contains(&layout.focused), "layout focuses a foreign pane");
+        assert!(
+            panes.contains(&layout.focused),
+            "layout focuses a foreign pane"
+        );
         seen.extend(panes.iter().map(|t| t.0));
         walk(&layout.root, true);
     }
@@ -78,7 +81,6 @@ fn layout_panes(wt: &WorktreeState) -> Vec<Vec<TabId>> {
 fn root(wt: &WorktreeState, layout: LayoutId) -> &SplitNode {
     &wt.layouts().get(layout).unwrap().root
 }
-
 
 /// Review Focus #5: each database keeps its own tabs, drafts, splits and live agents.
 #[test]
@@ -192,7 +194,11 @@ fn close_focused_pane_moves_focus_within_its_layout() {
     wt.activate_tab(b);
     wt.close_tab(b);
     assert_eq!(wt.layouts().active(), Some(layout), "stays in its layout");
-    assert_eq!(wt.active_tab(), Some(a), "the previous pane takes focus");
+    assert_eq!(
+        wt.active_tab(),
+        Some(c),
+        "the pane focused before takes focus"
+    );
     assert_eq!(wt.shown_tabs(), vec![a, c]);
     wt.close_tab(a);
     assert_eq!(wt.active_tab(), Some(c), "no previous pane: the next one");
@@ -297,7 +303,11 @@ fn open_object_activates_the_existing_pane_in_another_layout() {
     assert_eq!(wt.open_object("users".into()), users);
     assert_eq!(wt.layouts().active(), Some(users_layout));
     assert_eq!(wt.active_tab(), Some(users));
-    assert_eq!(layout_panes(&wt), vec![vec![users], vec![term]], "nothing moved");
+    assert_eq!(
+        layout_panes(&wt),
+        vec![vec![users], vec![term]],
+        "nothing moved"
+    );
     assert_eq!(wt.tabs.len(), 2);
     assert_layout_valid(&wt);
 }
@@ -642,7 +652,11 @@ fn reorder_layout_moves_a_tab_of_the_tab_row_and_clamps() {
     assert_eq!(layout_panes(&wt), vec![vec![c], vec![a], vec![b]]);
     assert!(wt.reorder_layout(lc, 99), "index clamps to the end");
     assert_eq!(layout_panes(&wt), vec![vec![a], vec![b], vec![c]]);
-    assert_eq!(wt.active_tab(), Some(a), "reordering keeps the active layout");
+    assert_eq!(
+        wt.active_tab(),
+        Some(a),
+        "reordering keeps the active layout"
+    );
     assert_layout_valid(&wt);
 }
 
@@ -768,7 +782,11 @@ fn layout_lead_prefers_the_first_agent_pane() {
     let mut wt = WorktreeState::default();
     let users = wt.open_tab(table("users"));
     let layout = wt.layouts().layout_of(users).unwrap();
-    assert_eq!(wt.layout_lead(layout), Some(users), "no agent: the first pane");
+    assert_eq!(
+        wt.layout_lead(layout),
+        Some(users),
+        "no agent: the first pane"
+    );
     let s1 = wt.open_tab_beside(users, agent("s1"), SplitSide::Right);
     wt.open_tab_beside(users, agent("s2"), SplitSide::Down);
     // Layout order: users, s2 (under users), then s1.
@@ -1321,4 +1339,17 @@ fn target_worktree_selection_before_select_connection_skips_default_db() {
         ),
         Some(db2_other)
     );
+}
+
+#[test]
+fn close_tab_of_focused_pane_uses_focus_history() {
+    let mut wt = WorktreeState::default();
+    let (tabs, _) = side_by_side(&mut wt, &["a", "b", "c"]);
+    let (a, b, c) = (tabs[0], tabs[1], tabs[2]);
+    wt.activate_tab(a);
+    wt.activate_tab(c);
+    wt.activate_tab(b);
+    assert_eq!(wt.close_tab(b), None);
+    assert_eq!(wt.active_tab(), Some(c), "back to the pane focused before");
+    assert_layout_valid(&wt);
 }

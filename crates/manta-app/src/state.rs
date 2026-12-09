@@ -105,8 +105,8 @@ pub struct TabState {
 }
 
 pub use crate::layout::{
-    DropAnchor, DropTarget, LayoutId, LayoutTab, Layouts, MIN_PANE_RATIO, PaneDrop, SplitAxis,
-    SplitNode, SplitSide, pane_drop_zone,
+    Direction, DropAnchor, DropTarget, LayoutId, LayoutTab, Layouts, MIN_PANE_RATIO, PaneDrop,
+    SplitAxis, SplitNode, SplitSide, pane_drop_zone,
 };
 
 /// Everything open for one database of one connection.
@@ -311,6 +311,45 @@ impl WorktreeState {
         }
     }
 
+    pub fn rename_layout(&mut self, id: LayoutId, name: Option<String>) -> bool {
+        self.layouts.rename(id, name)
+    }
+
+    pub fn settle_layout(&mut self, id: LayoutId, now_ms: u64) -> bool {
+        self.layouts.settle(id, now_ms)
+    }
+
+    pub fn unsettle_layout(&mut self, id: LayoutId) -> bool {
+        self.layouts.unsettle(id)
+    }
+
+    pub fn step_layout(&mut self, by: isize) -> bool {
+        self.layouts.step(by)
+    }
+
+    pub fn toggle_zoom(&mut self, pane: TabId) -> bool {
+        self.layouts.toggle_zoom(pane)
+    }
+
+    /// Focuses the pane next to the focused one on side `dir`. False when there is none.
+    pub fn focus_neighbour(&mut self, dir: Direction) -> bool {
+        let next = self
+            .layouts
+            .focused()
+            .and_then(|p| self.layouts.neighbour(p, dir));
+        next.is_some_and(|p| self.layouts.focus(p))
+    }
+
+    /// Swaps the focused pane with its neighbour on side `dir`; focus stays on it.
+    pub fn swap_neighbour(&mut self, dir: Direction) -> bool {
+        let Some(cur) = self.layouts.focused() else {
+            return false;
+        };
+        self.layouts
+            .neighbour(cur, dir)
+            .is_some_and(|n| self.layouts.swap(cur, n))
+    }
+
     /// Closes every pane of layout `id` in layout order; returns the agent sessions to revoke.
     pub fn close_layout(&mut self, id: LayoutId) -> Vec<String> {
         self.layouts
@@ -460,12 +499,16 @@ impl WorktreeState {
     /// `manta open` of `object`: an open plain Table pane in the agent's own layout is returned
     /// unchanged (nothing moves or takes focus); otherwise opens like
     /// [`Self::open_tab_for_agent`]. Without a live agent pane any open plain Table tab counts.
-    pub fn open_object_for_agent(&mut self, object: String, agent_session_id: Option<&str>) -> TabId {
+    pub fn open_object_for_agent(
+        &mut self,
+        object: String,
+        agent_session_id: Option<&str>,
+    ) -> TabId {
         let agent_layout = agent_session_id
             .and_then(|s| {
-                self.tabs.iter().find(|t| {
-                    matches!(&t.kind, TabKind::Agent { agent_session_id: a } if a == s)
-                })
+                self.tabs
+                    .iter()
+                    .find(|t| matches!(&t.kind, TabKind::Agent { agent_session_id: a } if a == s))
             })
             .and_then(|t| self.layouts.layout_of(t.id));
         let existing = match agent_layout {
@@ -479,7 +522,9 @@ impl WorktreeState {
         };
         match existing {
             Some(id) => id,
-            None => self.open_tab_for_agent(TabKind::Table { object, jump: None }, agent_session_id),
+            None => {
+                self.open_tab_for_agent(TabKind::Table { object, jump: None }, agent_session_id)
+            }
         }
     }
 
@@ -1005,7 +1050,8 @@ impl WorkspaceState {
                 agent_session_id,
             } => {
                 let wt = self.worktree_mut(&worktree);
-                let id = wt.open_tab_for_agent(TabKind::Result { title }, agent_session_id.as_deref());
+                let id =
+                    wt.open_tab_for_agent(TabKind::Result { title }, agent_session_id.as_deref());
                 wt.results.insert(id, result);
             }
             UiEvent::AuditLogged {

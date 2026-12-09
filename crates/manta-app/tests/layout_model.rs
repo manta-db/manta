@@ -1,6 +1,6 @@
 use manta_app::layout::{
-    DropAnchor, DropTarget, LayoutId, Layouts, MIN_PANE_RATIO, PaneDrop, SplitAxis, SplitNode,
-    SplitSide, pane_drop_zone,
+    Direction, DropAnchor, DropTarget, LayoutId, Layouts, MIN_PANE_RATIO, PaneDrop, SplitAxis,
+    SplitNode, SplitSide, pane_drop_zone,
 };
 use manta_app::state::TabId;
 
@@ -360,4 +360,131 @@ fn drop_target_anchor_maps_panes_and_tab_row() {
     );
     assert_eq!(DropTarget::Layout(LayoutId(1)).anchor(), DropAnchor::TabRow);
     assert_eq!(DropTarget::NewLayout(2).anchor(), DropAnchor::TabRow);
+}
+
+/// Layouts of one pane each (ids 1..=n), the first active.
+fn tabs(n: u64) -> (Layouts, Vec<LayoutId>) {
+    let mut l = Layouts::default();
+    let ids = (1..=n).map(|i| l.push(t(i), false)).collect();
+    (l, ids)
+}
+
+#[test]
+fn rename_trims_and_empty_unnames() {
+    let (mut l, ids) = tabs(1);
+    assert!(l.rename(ids[0], Some("  x ".into())));
+    assert_eq!(l.get(ids[0]).unwrap().name.as_deref(), Some("x"));
+    l.rename(ids[0], Some("".into()));
+    assert_eq!(l.get(ids[0]).unwrap().name, None);
+}
+
+#[test]
+fn close_focused_returns_to_previous_focus() {
+    let (mut l, id) = row(3);
+    l.focus(t(1));
+    l.focus(t(3));
+    l.focus(t(2));
+    l.remove(t(2));
+    assert_eq!(l.get(id).unwrap().focused, t(3));
+    assert_valid(&l);
+}
+
+#[test]
+fn closing_zoomed_pane_ends_zoom() {
+    let (mut l, id) = row(2);
+    assert!(l.toggle_zoom(t(2)));
+    l.remove(t(2));
+    let tab = l.get(id).unwrap();
+    assert_eq!(tab.zoomed, None);
+    assert_eq!(tab.focused, t(1));
+}
+
+#[test]
+fn one_pane_layout_does_not_zoom() {
+    let (mut l, ids) = tabs(1);
+    assert!(!l.toggle_zoom(t(1)));
+    assert_eq!(l.get(ids[0]).unwrap().zoomed, None);
+}
+
+#[test]
+fn focus_while_zoomed_moves_zoom() {
+    let (mut l, id) = row(2);
+    l.toggle_zoom(t(1));
+    assert_eq!(l.visible_root(id), Some(&SplitNode::Leaf(t(1))));
+    l.focus(t(2));
+    assert_eq!(l.get(id).unwrap().zoomed, Some(t(2)));
+}
+
+#[test]
+fn split_ends_zoom() {
+    let (mut l, id) = row(2);
+    l.toggle_zoom(t(1));
+    assert!(l.insert_beside(t(1), t(3), SplitSide::Right));
+    assert_eq!(l.get(id).unwrap().zoomed, None);
+}
+
+#[test]
+fn settle_active_hands_over_to_next_shown() {
+    let (mut l, ids) = tabs(3);
+    l.activate(ids[1]);
+    assert!(l.settle(ids[1], 5));
+    assert_eq!(l.active(), Some(ids[2]));
+    assert_eq!(l.shown_tabs(), vec![ids[0], ids[2]]);
+}
+
+#[test]
+fn settle_all_leaves_no_active() {
+    let (mut l, ids) = tabs(2);
+    ids.iter().for_each(|id| {
+        l.settle(*id, 1);
+    });
+    assert_eq!(l.active(), None);
+    assert!(l.shown_tabs().is_empty());
+}
+
+#[test]
+fn activate_unsettles() {
+    let (mut l, ids) = tabs(2);
+    l.settle(ids[0], 1);
+    assert!(l.activate(ids[0]));
+    assert_eq!(l.get(ids[0]).unwrap().settled, None);
+    assert_eq!(l.active(), Some(ids[0]));
+}
+
+#[test]
+fn step_skips_settled_and_wraps() {
+    let (mut l, ids) = tabs(3);
+    l.settle(ids[1], 1);
+    l.activate(ids[2]);
+    assert!(l.step(1));
+    assert_eq!(l.active(), Some(ids[0]));
+    assert!(l.step(-1));
+    assert_eq!(l.active(), Some(ids[2]));
+}
+
+#[test]
+fn nth_shown_ignores_settled() {
+    let (mut l, ids) = tabs(2);
+    l.settle(ids[0], 1);
+    assert_eq!(l.nth_shown(0), Some(ids[1]));
+}
+
+#[test]
+fn neighbour_picks_adjacent_with_most_overlap() {
+    // row[a, col[b, c]]
+    let (mut l, _) = row(1);
+    l.insert_beside(t(1), t(2), SplitSide::Right);
+    l.insert_beside(t(2), t(3), SplitSide::Down);
+    assert_eq!(l.neighbour(t(1), Direction::Right), Some(t(2)));
+    assert_eq!(l.neighbour(t(3), Direction::Left), Some(t(1)));
+    assert_eq!(l.neighbour(t(2), Direction::Down), Some(t(3)));
+    assert_eq!(l.neighbour(t(1), Direction::Left), None);
+}
+
+#[test]
+fn swap_exchanges_leaves_and_keeps_focus_on_moved_pane() {
+    let (mut l, id) = row(2);
+    assert!(l.swap(t(1), t(2)));
+    assert_eq!(l.panes(id), vec![t(2), t(1)]);
+    assert_eq!(l.get(id).unwrap().focused, t(1));
 }
