@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
 use manta_core::driver::{RoutineInfo, RoutineKind};
 
-use crate::explorer::{Loadable, SchemaGroup, group_routines, shows_schema_level, tree_schemas};
+use crate::explorer::{
+    Loadable, SchemaGroup, filter_explorer_tree, group_routines, shows_schema_level, tree_schemas,
+};
 use crate::grid::object_ref;
 
 pub struct SectionInput<'a> {
@@ -37,22 +39,74 @@ pub struct TreeInput<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowKind {
-    Section { key: String, title: String },
-    Connection { section: String, conn_id: String },
-    Connecting { conn_id: String },
-    ConnError { conn_id: String },
-    Database { section: String, key: WorktreeKey },
-    LoadingObjects { key: WorktreeKey },
-    ObjectsError { key: WorktreeKey },
-    NoObjects { key: WorktreeKey },
-    SavedQueries { section: String, key: WorktreeKey },
-    LinkedSql { section: String, key: WorktreeKey },
-    TableFolders { section: String, key: WorktreeKey },
-    Schema { key: WorktreeKey, schema: String },
-    Kind { key: WorktreeKey, schema: Option<String>, kind: String, shown: usize, total: usize },
-    Object { key: WorktreeKey, schema: Option<String>, name: String, object: String, kind: String },
-    RoutineKind { key: WorktreeKey, schema: Option<String>, kind: RoutineKind, shown: usize, total: usize },
-    Routine { key: WorktreeKey, routine: RoutineInfo },
+    Section {
+        key: String,
+        title: String,
+    },
+    Connection {
+        section: String,
+        conn_id: String,
+    },
+    Connecting {
+        conn_id: String,
+    },
+    ConnError {
+        conn_id: String,
+    },
+    Database {
+        section: String,
+        key: WorktreeKey,
+    },
+    LoadingObjects {
+        key: WorktreeKey,
+    },
+    ObjectsError {
+        key: WorktreeKey,
+    },
+    NoObjects {
+        key: WorktreeKey,
+    },
+    SavedQueries {
+        section: String,
+        key: WorktreeKey,
+    },
+    LinkedSql {
+        section: String,
+        key: WorktreeKey,
+    },
+    TableFolders {
+        section: String,
+        key: WorktreeKey,
+    },
+    Schema {
+        key: WorktreeKey,
+        schema: String,
+    },
+    Kind {
+        key: WorktreeKey,
+        schema: Option<String>,
+        kind: String,
+        shown: usize,
+        total: usize,
+    },
+    Object {
+        key: WorktreeKey,
+        schema: Option<String>,
+        name: String,
+        object: String,
+        kind: String,
+    },
+    RoutineKind {
+        key: WorktreeKey,
+        schema: Option<String>,
+        kind: RoutineKind,
+        shown: usize,
+        total: usize,
+    },
+    Routine {
+        key: WorktreeKey,
+        routine: RoutineInfo,
+    },
     Footnote,
 }
 
@@ -85,59 +139,307 @@ pub fn default_open(id: &str) -> bool {
     if id.ends_with("|saved") {
         return false;
     }
-    !id.rsplit_once("|r:").is_some_and(|(_, tail)| tail.ends_with(":sequence"))
+    !id.rsplit_once("|r:")
+        .is_some_and(|(_, tail)| tail.ends_with(":sequence"))
 }
 
 pub fn is_open(id: &str, toggled: &HashSet<String>) -> bool {
     default_open(id) ^ toggled.contains(id)
 }
 
-pub fn build_rows(input: &TreeInput<'_>, toggled: &HashSet<String>, _query: &str) -> TreeRows {
-    let mut b = Builder { input, toggled, rows: Vec::new() };
+pub fn build_rows(input: &TreeInput<'_>, toggled: &HashSet<String>, query: &str) -> TreeRows {
+    let needle = query.trim().to_lowercase();
+    let mut b = Builder {
+        input,
+        toggled,
+        needle,
+        rows: Vec::new(),
+    };
     for section in &input.sections {
         b.section(section);
     }
-    TreeRows { rows: b.rows, enter_target: None }
+    let filtering = !b.needle.is_empty();
+    let mut rows = b.rows;
+    let mut enter_target = None;
+    if filtering && !rows.is_empty() {
+        let first = |f: fn(&RowKind) -> bool| rows.iter().position(|r| f(&r.kind));
+        enter_target = first(|k| matches!(k, RowKind::Object { .. }))
+            .or_else(|| first(|k| matches!(k, RowKind::Database { .. })))
+            .or_else(|| first(|k| matches!(k, RowKind::Connection { .. })));
+        rows.push(TreeRow {
+            id: "footnote".into(),
+            depth: 0,
+            kind: RowKind::Footnote,
+            open: None,
+            focusable: false,
+        });
+    }
+    TreeRows { rows, enter_target }
 }
 
 struct Builder<'a, 'i> {
     input: &'a TreeInput<'i>,
     toggled: &'a HashSet<String>,
+    /// Trimmed, lowercased; empty = not filtering.
+    needle: String,
     rows: Vec<TreeRow>,
 }
 
+/// What of one database matches the query (objects already narrowed by `filter_explorer_tree`).
+#[derive(Default)]
+struct DbMatch {
+    groups: Vec<SchemaGroup>,
+    routines: Vec<RoutineInfo>,
+    saved: bool,
+    linked: bool,
+    folders: bool,
+}
+
+impl DbMatch {
+    fn any(&self) -> bool {
+        !self.groups.is_empty()
+            || !self.routines.is_empty()
+            || self.saved
+            || self.linked
+            || self.folders
+    }
+}
+
+/// One database's inputs for `schemas`; `groups`/`routines` are what to show, `all_*` give the totals.
+struct DbCtx<'a> {
+    conn: &'a ConnectionConfig,
+    db: &'a str,
+    key: &'a WorktreeKey,
+    db_id: &'a str,
+    groups: &'a [SchemaGroup],
+    routines: &'a [RoutineInfo],
+    all_groups: &'a [SchemaGroup],
+    all_routines: &'a [RoutineInfo],
+    filtering: bool,
+}
+
 impl Builder<'_, '_> {
-    fn push(&mut self, id: String, depth: usize, kind: RowKind, open: Option<bool>, focusable: bool) {
-        self.rows.push(TreeRow { id, depth, kind, open, focusable });
+    fn push(
+        &mut self,
+        id: String,
+        depth: usize,
+        kind: RowKind,
+        open: Option<bool>,
+        focusable: bool,
+    ) {
+        self.rows.push(TreeRow {
+            id,
+            depth,
+            kind,
+            open,
+            focusable,
+        });
     }
 
     fn note(&mut self, parent: &str, depth: usize, kind: RowKind) {
         self.push(format!("{parent}|note"), depth, kind, None, false);
     }
 
+    fn filtering(&self) -> bool {
+        !self.needle.is_empty()
+    }
+
+    fn contains(&self, s: &str) -> bool {
+        s.to_lowercase().contains(&self.needle)
+    }
+
     fn section(&mut self, s: &SectionInput<'_>) {
+        let filtering = self.filtering();
+        let plans: Vec<_> = s.conns.iter().map(|c| (*c, self.plan(c))).collect();
+        if filtering && plans.iter().all(|(_, p)| p.is_none()) {
+            return;
+        }
         if s.show_header {
+            let open = filtering || !s.collapsed;
             self.push(
                 format!("sec:{}", s.key),
                 0,
-                RowKind::Section { key: s.key.clone(), title: s.title.clone() },
-                Some(!s.collapsed),
+                RowKind::Section {
+                    key: s.key.clone(),
+                    title: s.title.clone(),
+                },
+                Some(open),
                 true,
             );
-            if s.collapsed {
+            if !open {
                 return;
             }
         }
         let depth = usize::from(s.show_header);
-        for conn in &s.conns {
-            self.connection(&s.key, conn, depth);
+        for (conn, plan) in plans {
+            match (filtering, plan) {
+                (false, _) => self.connection(&s.key, conn, depth),
+                (true, Some(plan)) => self.filtered_connection(&s.key, conn, plan, depth),
+                (true, None) => {}
+            }
         }
+    }
+
+    /// `None` = connection not kept by the query.
+    fn plan(&self, conn: &ConnectionConfig) -> Option<Vec<(String, DbMatch)>> {
+        if !self.filtering() {
+            return None;
+        }
+        let mut dbs = Vec::new();
+        if let Some(Loadable::Ready(names)) = self.input.databases.get(&conn.id) {
+            for db in names {
+                let m = self.db_match(conn, db);
+                if m.any() || self.contains(db) {
+                    dbs.push((db.clone(), m));
+                }
+            }
+        }
+        (!dbs.is_empty() || self.contains(&conn.name)).then_some(dbs)
+    }
+
+    fn db_match(&self, conn: &ConnectionConfig, db: &str) -> DbMatch {
+        let key = WorktreeKey::new(conn.id.clone(), db);
+        let Some(Loadable::Ready(groups)) = self.input.objects.get(&key) else {
+            return DbMatch::default();
+        };
+        let routines: &[RoutineInfo] = match self.input.routines.get(&key) {
+            Some(Loadable::Ready(r)) => r,
+            _ => &[],
+        };
+        let x = self.input.extras.get(&key);
+        let saved = x.map(|x| x.saved.as_slice()).unwrap_or_default();
+        let f = filter_explorer_tree(&self.needle, saved, groups, routines, &[]);
+        let linked = x.is_some_and(|x| x.linked_files.iter().any(|p| self.contains(p)));
+        let folders = x.is_some_and(|x| {
+            x.folders
+                .iter()
+                .any(|(name, objs)| self.contains(name) || objs.iter().any(|o| self.contains(o)))
+        });
+        DbMatch {
+            groups: f.schemas,
+            routines: f.routines,
+            saved: !f.saved_query_ids.is_empty(),
+            linked,
+            folders,
+        }
+    }
+
+    fn filtered_connection(
+        &mut self,
+        section: &str,
+        conn: &ConnectionConfig,
+        dbs: Vec<(String, DbMatch)>,
+        depth: usize,
+    ) {
+        let id = format!("{section}|{}", conn.id);
+        let open = if dbs.is_empty() {
+            self.open_flag(&id)
+        } else {
+            true
+        };
+        let kind = RowKind::Connection {
+            section: section.into(),
+            conn_id: conn.id.clone(),
+        };
+        self.push(id.clone(), depth, kind, Some(open), true);
+        for (db, m) in dbs {
+            self.filtered_database(section, conn, &db, m, &id, depth + 1);
+        }
+    }
+
+    fn filtered_database(
+        &mut self,
+        section: &str,
+        conn: &ConnectionConfig,
+        db: &str,
+        m: DbMatch,
+        conn_row: &str,
+        depth: usize,
+    ) {
+        let id = format!("{conn_row}|{db}");
+        let key = WorktreeKey::new(conn.id.clone(), db);
+        let open = if m.any() { true } else { self.open_flag(&id) };
+        self.push(
+            id.clone(),
+            depth,
+            RowKind::Database {
+                section: section.into(),
+                key: key.clone(),
+            },
+            Some(open),
+            true,
+        );
+        if !m.any() {
+            return;
+        }
+        let d = depth + 1;
+        let sec = || section.to_string();
+        if m.saved {
+            self.push(
+                format!("{id}|saved"),
+                d,
+                RowKind::SavedQueries {
+                    section: sec(),
+                    key: key.clone(),
+                },
+                None,
+                false,
+            );
+        }
+        if m.linked {
+            self.push(
+                format!("{id}|linked"),
+                d,
+                RowKind::LinkedSql {
+                    section: sec(),
+                    key: key.clone(),
+                },
+                None,
+                false,
+            );
+        }
+        if m.folders {
+            self.push(
+                format!("{id}|folders"),
+                d,
+                RowKind::TableFolders {
+                    section: sec(),
+                    key: key.clone(),
+                },
+                None,
+                false,
+            );
+        }
+        // Both are Ready here: `m.any()` is only true after a Ready objects lookup.
+        let all_groups: &[SchemaGroup] = match self.input.objects.get(&key) {
+            Some(Loadable::Ready(g)) => g,
+            _ => &[],
+        };
+        let all_routines: &[RoutineInfo] = match self.input.routines.get(&key) {
+            Some(Loadable::Ready(r)) => r,
+            _ => &[],
+        };
+        let cx = DbCtx {
+            conn,
+            db,
+            key: &key,
+            db_id: &id,
+            groups: &m.groups,
+            routines: &m.routines,
+            all_groups,
+            all_routines,
+            filtering: true,
+        };
+        self.schemas(&cx, d);
     }
 
     fn connection(&mut self, section: &str, conn: &ConnectionConfig, depth: usize) {
         let id = format!("{section}|{}", conn.id);
         let open = self.open_flag(&id);
-        let kind = RowKind::Connection { section: section.into(), conn_id: conn.id.clone() };
+        let kind = RowKind::Connection {
+            section: section.into(),
+            conn_id: conn.id.clone(),
+        };
         let dbs = self.input.databases.get(&conn.id);
         self.push(id.clone(), depth, kind, Some(open), true);
         if !open {
@@ -145,12 +447,20 @@ impl Builder<'_, '_> {
         }
         match dbs {
             None => {}
-            Some(Loadable::Loading) => {
-                self.note(&id, depth + 1, RowKind::Connecting { conn_id: conn.id.clone() })
-            }
-            Some(Loadable::Failed(_)) => {
-                self.note(&id, depth + 1, RowKind::ConnError { conn_id: conn.id.clone() })
-            }
+            Some(Loadable::Loading) => self.note(
+                &id,
+                depth + 1,
+                RowKind::Connecting {
+                    conn_id: conn.id.clone(),
+                },
+            ),
+            Some(Loadable::Failed(_)) => self.note(
+                &id,
+                depth + 1,
+                RowKind::ConnError {
+                    conn_id: conn.id.clone(),
+                },
+            ),
             Some(Loadable::Ready(dbs)) => {
                 for db in dbs {
                     self.database(section, conn, db, &id, depth + 1);
@@ -163,14 +473,24 @@ impl Builder<'_, '_> {
         is_open(id, self.toggled)
     }
 
-    fn database(&mut self, section: &str, conn: &ConnectionConfig, db: &str, conn_row: &str, depth: usize) {
+    fn database(
+        &mut self,
+        section: &str,
+        conn: &ConnectionConfig,
+        db: &str,
+        conn_row: &str,
+        depth: usize,
+    ) {
         let id = format!("{conn_row}|{db}");
         let key = WorktreeKey::new(conn.id.clone(), db);
         let open = self.open_flag(&id);
         self.push(
             id.clone(),
             depth,
-            RowKind::Database { section: section.into(), key: key.clone() },
+            RowKind::Database {
+                section: section.into(),
+                key: key.clone(),
+            },
             Some(open),
             true,
         );
@@ -182,13 +502,40 @@ impl Builder<'_, '_> {
             if !x.saved.is_empty() {
                 let sid = format!("{id}|saved");
                 let o = self.open_flag(&sid);
-                self.push(sid, d, RowKind::SavedQueries { section: section.into(), key: key.clone() }, Some(o), false);
+                self.push(
+                    sid,
+                    d,
+                    RowKind::SavedQueries {
+                        section: section.into(),
+                        key: key.clone(),
+                    },
+                    Some(o),
+                    false,
+                );
             }
             if !x.linked_files.is_empty() {
-                self.push(format!("{id}|linked"), d, RowKind::LinkedSql { section: section.into(), key: key.clone() }, None, false);
+                self.push(
+                    format!("{id}|linked"),
+                    d,
+                    RowKind::LinkedSql {
+                        section: section.into(),
+                        key: key.clone(),
+                    },
+                    None,
+                    false,
+                );
             }
             if !x.folders.is_empty() {
-                self.push(format!("{id}|folders"), d, RowKind::TableFolders { section: section.into(), key: key.clone() }, None, false);
+                self.push(
+                    format!("{id}|folders"),
+                    d,
+                    RowKind::TableFolders {
+                        section: section.into(),
+                        key: key.clone(),
+                    },
+                    None,
+                    false,
+                );
             }
         }
         let routines: &[RoutineInfo] = match self.input.routines.get(&key) {
@@ -201,32 +548,42 @@ impl Builder<'_, '_> {
             Some(Loadable::Ready(groups)) if groups.is_empty() && routines.is_empty() => {
                 self.note(&id, d, RowKind::NoObjects { key })
             }
-            Some(Loadable::Ready(groups)) => self.schemas(conn, db, &key, &id, groups, routines, d),
+            Some(Loadable::Ready(groups)) => {
+                let cx = DbCtx {
+                    conn,
+                    db,
+                    key: &key,
+                    db_id: &id,
+                    groups,
+                    routines,
+                    all_groups: groups,
+                    all_routines: routines,
+                    filtering: false,
+                };
+                self.schemas(&cx, d)
+            }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn schemas(
-        &mut self,
-        conn: &ConnectionConfig,
-        db: &str,
-        key: &WorktreeKey,
-        db_id: &str,
-        groups: &[SchemaGroup],
-        routines: &[RoutineInfo],
-        depth: usize,
-    ) {
-        let show_level = shows_schema_level(db, groups);
-        let by_schema = group_routines(routines);
-        for schema in tree_schemas(groups, routines) {
+    fn schemas(&mut self, cx: &DbCtx<'_>, depth: usize) {
+        let DbCtx {
+            conn, key, db_id, ..
+        } = cx;
+        let show_level = shows_schema_level(cx.db, cx.all_groups);
+        let by_schema = group_routines(cx.routines);
+        let all_by_schema = group_routines(cx.all_routines);
+        for schema in tree_schemas(cx.groups, cx.routines) {
             let (sid, kd) = match (&schema, show_level) {
                 (Some(name), true) => {
                     let sid = format!("{db_id}|s:{name}");
-                    let open = self.open_flag(&sid);
+                    let open = cx.filtering || self.open_flag(&sid);
                     self.push(
                         sid.clone(),
                         depth,
-                        RowKind::Schema { key: key.clone(), schema: name.clone() },
+                        RowKind::Schema {
+                            key: (*key).clone(),
+                            schema: name.clone(),
+                        },
                         Some(open),
                         true,
                     );
@@ -238,15 +595,32 @@ impl Builder<'_, '_> {
                 _ => (db_id.to_string(), depth),
             };
             let sname = schema.clone().unwrap_or_default();
-            let kinds = groups.iter().filter(|g| g.schema == schema).flat_map(|g| &g.kinds);
+            let kinds = cx
+                .groups
+                .iter()
+                .filter(|g| g.schema == schema)
+                .flat_map(|g| &g.kinds);
             for k in kinds {
                 let kid = format!("{sid}|k:{sname}:{}", k.kind);
-                let open = self.open_flag(&kid);
-                let n = k.objects.len();
+                let open = cx.filtering || self.open_flag(&kid);
+                let total = cx
+                    .all_groups
+                    .iter()
+                    .filter(|g| g.schema == schema)
+                    .flat_map(|g| &g.kinds)
+                    .filter(|a| a.kind == k.kind)
+                    .map(|a| a.objects.len())
+                    .sum();
                 self.push(
                     kid,
                     kd,
-                    RowKind::Kind { key: key.clone(), schema: schema.clone(), kind: k.kind.clone(), shown: n, total: n },
+                    RowKind::Kind {
+                        key: (*key).clone(),
+                        schema: schema.clone(),
+                        kind: k.kind.clone(),
+                        shown: k.objects.len(),
+                        total,
+                    },
                     Some(open),
                     true,
                 );
@@ -259,7 +633,7 @@ impl Builder<'_, '_> {
                         format!("{sid}|o:{object}"),
                         kd + 1,
                         RowKind::Object {
-                            key: key.clone(),
+                            key: (*key).clone(),
                             schema: schema.clone(),
                             name: name.clone(),
                             object,
@@ -272,12 +646,24 @@ impl Builder<'_, '_> {
             }
             for g in by_schema.get(&schema).into_iter().flatten() {
                 let rid = format!("{sid}|r:{sname}:{}", g.kind.as_str());
-                let open = self.open_flag(&rid);
-                let n = g.items.len();
+                let open = cx.filtering || self.open_flag(&rid);
+                let total = all_by_schema
+                    .get(&schema)
+                    .into_iter()
+                    .flatten()
+                    .filter(|a| a.kind == g.kind)
+                    .map(|a| a.items.len())
+                    .sum();
                 self.push(
                     rid,
                     kd,
-                    RowKind::RoutineKind { key: key.clone(), schema: schema.clone(), kind: g.kind, shown: n, total: n },
+                    RowKind::RoutineKind {
+                        key: (*key).clone(),
+                        schema: schema.clone(),
+                        kind: g.kind,
+                        shown: g.items.len(),
+                        total,
+                    },
                     Some(open),
                     true,
                 );
@@ -286,9 +672,12 @@ impl Builder<'_, '_> {
                 }
                 for r in &g.items {
                     self.push(
-                        format!("{sid}|f:{}", r.display_name()),
+                        format!("{sid}|f:{}:{}", g.kind.as_str(), r.display_name()),
                         kd + 1,
-                        RowKind::Routine { key: key.clone(), routine: r.clone() },
+                        RowKind::Routine {
+                            key: (*key).clone(),
+                            routine: r.clone(),
+                        },
                         None,
                         true,
                     );
@@ -341,11 +730,20 @@ mod tests {
     }
 
     fn input<'a>(sections: Vec<SectionInput<'a>>, m: &'a Maps) -> TreeInput<'a> {
-        TreeInput { sections, databases: &m.0, objects: &m.1, routines: &m.2, extras: &m.3 }
+        TreeInput {
+            sections,
+            databases: &m.0,
+            objects: &m.1,
+            routines: &m.2,
+            extras: &m.3,
+        }
     }
 
     fn kind(kind: &str, objs: &[&str]) -> KindGroup {
-        KindGroup { kind: kind.into(), objects: objs.iter().map(|s| s.to_string()).collect() }
+        KindGroup {
+            kind: kind.into(),
+            objects: objs.iter().map(|s| s.to_string()).collect(),
+        }
     }
 
     fn seq(name: &str, schema: Option<&str>) -> RoutineInfo {
@@ -377,7 +775,10 @@ mod tests {
         m.0.insert("c1".into(), Loadable::Ready(vec!["shop".into()]));
         m.1.insert(
             key.clone(),
-            Loadable::Ready(vec![SchemaGroup { schema: None, kinds: vec![kind("table", &["orders", "users"])] }]),
+            Loadable::Ready(vec![SchemaGroup {
+                schema: None,
+                kinds: vec![kind("table", &["orders", "users"])],
+            }]),
         );
         m.2.insert(key, Loadable::Ready(vec![seq("orders_id_seq", None)]));
         m
@@ -457,10 +858,16 @@ mod tests {
         let c = conn("c1", EngineKind::Postgres);
         let m = maps();
         let mut s = ungrouped(&c);
-        assert_eq!(build_rows(&input(vec![s], &m), &HashSet::new(), "").rows[0].depth, 0);
+        assert_eq!(
+            build_rows(&input(vec![s], &m), &HashSet::new(), "").rows[0].depth,
+            0
+        );
         s = ungrouped(&c);
         s.show_header = true;
-        assert_eq!(build_rows(&input(vec![s], &m), &HashSet::new(), "").rows[1].depth, 1);
+        assert_eq!(
+            build_rows(&input(vec![s], &m), &HashSet::new(), "").rows[1].depth,
+            1
+        );
     }
 
     #[test]
@@ -469,14 +876,27 @@ mod tests {
         let mut m = maps();
         m.0.insert("c1".into(), Loadable::Loading);
         let rows = build_rows(&input(vec![ungrouped(&c)], &m), &set(&[uid("c1")]), "").rows;
-        assert_eq!(rows[1].kind, RowKind::Connecting { conn_id: "c1".into() });
+        assert_eq!(
+            rows[1].kind,
+            RowKind::Connecting {
+                conn_id: "c1".into()
+            }
+        );
         assert!(!rows[1].focusable);
 
         let key = WorktreeKey::new("c1", "shop");
         let mut m = maps();
         m.0.insert("c1".into(), Loadable::Ready(vec!["shop".into()]));
-        m.1.insert(key.clone(), Loadable::Failed(crate::explorer::LoadError::Other("x".into())));
-        let rows = build_rows(&input(vec![ungrouped(&c)], &m), &set(&[uid("c1"), uid("c1|shop")]), "").rows;
+        m.1.insert(
+            key.clone(),
+            Loadable::Failed(crate::explorer::LoadError::Other("x".into())),
+        );
+        let rows = build_rows(
+            &input(vec![ungrouped(&c)], &m),
+            &set(&[uid("c1"), uid("c1|shop")]),
+            "",
+        )
+        .rows;
         assert_eq!(rows[2].kind, RowKind::ObjectsError { key });
         assert!(!rows[2].focusable);
     }
@@ -504,7 +924,11 @@ mod tests {
         let rows = build_rows(&input(vec![ungrouped(&c)], &m), &toggled, "").rows;
         assert_eq!(
             ids(&rows)[2..5],
-            [uid("c1|shop|saved"), uid("c1|shop|linked"), uid("c1|shop|folders")]
+            [
+                uid("c1|shop|saved"),
+                uid("c1|shop|linked"),
+                uid("c1|shop|folders")
+            ]
         );
         assert!(rows[2..5].iter().all(|r| !r.focusable));
         assert!(matches!(rows[5].kind, RowKind::Kind { .. }));
@@ -519,12 +943,23 @@ mod tests {
         m.1.insert(
             key.clone(),
             Loadable::Ready(vec![
-                SchemaGroup { schema: Some("public".into()), kinds: vec![kind("table", &["a"])] },
-                SchemaGroup { schema: Some("reporting".into()), kinds: vec![kind("view", &["v"])] },
+                SchemaGroup {
+                    schema: Some("public".into()),
+                    kinds: vec![kind("table", &["a"])],
+                },
+                SchemaGroup {
+                    schema: Some("reporting".into()),
+                    kinds: vec![kind("view", &["v"])],
+                },
             ]),
         );
         m.2.insert(key, Loadable::Ready(vec![seq("s", Some("public"))]));
-        let rows = build_rows(&input(vec![ungrouped(&c)], &m), &set(&[uid("c1"), uid("c1|app")]), "").rows;
+        let rows = build_rows(
+            &input(vec![ungrouped(&c)], &m),
+            &set(&[uid("c1"), uid("c1|app")]),
+            "",
+        )
+        .rows;
         assert_eq!(
             ids(&rows)[2..],
             [
@@ -543,10 +978,192 @@ mod tests {
     #[test]
     fn toggling_a_default_open_node_closes_it() {
         assert!(is_open("a|b|c|k::table", &HashSet::new()));
-        assert!(!is_open("a|b|c|k::table", &HashSet::from(["a|b|c|k::table".to_string()])));
+        assert!(!is_open(
+            "a|b|c|k::table",
+            &HashSet::from(["a|b|c|k::table".to_string()])
+        ));
         assert!(!is_open("a|b|c|r::sequence", &HashSet::new()));
         assert!(!is_open("a|b|c|saved", &HashSet::new()));
         assert!(!is_open("a|b", &HashSet::new()));
         assert!(!is_open("a|b|saved", &HashSet::new()));
+    }
+
+    fn ready(m: &mut Maps, c: &str, db: &str, kinds: Vec<KindGroup>) {
+        let key = WorktreeKey::new(c, db);
+        m.0.insert(c.into(), Loadable::Ready(vec![db.into()]));
+        m.1.insert(
+            key,
+            Loadable::Ready(vec![SchemaGroup {
+                schema: None,
+                kinds,
+            }]),
+        );
+    }
+
+    fn object_names(rows: &[TreeRow]) -> Vec<&str> {
+        rows.iter()
+            .filter_map(|r| match &r.kind {
+                RowKind::Object { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn filter_reaches_objects_in_any_loaded_database() {
+        let c1 = conn("c1", EngineKind::Postgres);
+        let c2 = conn("c2", EngineKind::MySql);
+        let mut m = maps();
+        ready(
+            &mut m,
+            "c1",
+            "shop",
+            vec![kind("table", &["orders", "users"])],
+        );
+        ready(&mut m, "c2", "crm", vec![kind("table", &["orders_old"])]);
+        let t = build_rows(
+            &input(vec![ungrouped(&c1), ungrouped(&c2)], &m),
+            &HashSet::new(),
+            "ORD",
+        );
+        assert_eq!(object_names(&t.rows), ["orders", "orders_old"]);
+        assert!(
+            t.rows
+                .iter()
+                .filter(|r| matches!(
+                    r.kind,
+                    RowKind::Connection { .. } | RowKind::Database { .. }
+                ))
+                .all(|r| r.open == Some(true))
+        );
+        assert_eq!(t.rows.last().unwrap().kind, RowKind::Footnote);
+        assert!(!t.rows.last().unwrap().focusable);
+        assert!(
+            matches!(t.rows[t.enter_target.unwrap()].kind, RowKind::Object { ref name, .. } if name == "orders")
+        );
+    }
+
+    #[test]
+    fn loading_database_matches_by_name_only() {
+        let c = conn("c1", EngineKind::MySql);
+        let mut m = maps();
+        m.0.insert(
+            "c1".into(),
+            Loadable::Ready(vec!["orders_db".into(), "shop".into()]),
+        );
+        m.1.insert(WorktreeKey::new("c1", "orders_db"), Loadable::Loading);
+        m.1.insert(WorktreeKey::new("c1", "shop"), Loadable::Loading);
+        let rows = build_rows(&input(vec![ungrouped(&c)], &m), &HashSet::new(), "orders").rows;
+        assert_eq!(
+            ids(&rows),
+            [uid("c1"), uid("c1|orders_db"), "footnote".to_string()]
+        );
+        assert_eq!(rows[0].open, Some(true));
+        assert_eq!(rows[1].open, Some(false));
+    }
+
+    #[test]
+    fn failed_connection_shows_only_when_its_name_matches() {
+        let c = conn("c1", EngineKind::MySql);
+        let mut m = maps();
+        m.0.insert(
+            "c1".into(),
+            Loadable::Failed(crate::explorer::LoadError::Other("x".into())),
+        );
+        let rows = build_rows(&input(vec![ungrouped(&c)], &m), &HashSet::new(), "c1").rows;
+        assert_eq!(ids(&rows), [uid("c1"), "footnote".to_string()]);
+        assert_eq!(rows[0].open, Some(false));
+        let t = build_rows(&input(vec![ungrouped(&c)], &m), &HashSet::new(), "zzz");
+        assert!(t.rows.is_empty() && t.enter_target.is_none());
+    }
+
+    #[test]
+    fn connection_name_match_without_descendants_stays_closed() {
+        let c = conn("demo", EngineKind::Postgres);
+        let mut m = maps();
+        ready(&mut m, "demo", "shop", vec![kind("table", &["a"])]);
+        let t = build_rows(&input(vec![ungrouped(&c)], &m), &HashSet::new(), "demo");
+        assert_eq!(ids(&t.rows), [uid("demo"), "footnote".to_string()]);
+        assert_eq!(t.rows[0].open, Some(false));
+        assert_eq!(t.enter_target, Some(0));
+    }
+
+    #[test]
+    fn heading_counts_show_shown_over_total() {
+        let c = conn("c1", EngineKind::MySql);
+        let mut m = maps();
+        ready(
+            &mut m,
+            "c1",
+            "shop",
+            vec![kind("table", &["a", "b", "needle", "d"])],
+        );
+        let rows = build_rows(&input(vec![ungrouped(&c)], &m), &HashSet::new(), "needle").rows;
+        let h = rows
+            .iter()
+            .find(|r| matches!(r.kind, RowKind::Kind { .. }))
+            .unwrap();
+        assert!(matches!(
+            h.kind,
+            RowKind::Kind {
+                shown: 1,
+                total: 4,
+                ..
+            }
+        ));
+        assert_eq!(h.open, Some(true));
+    }
+
+    #[test]
+    fn enter_target_prefers_object_then_database_then_connection() {
+        let c = conn("c1", EngineKind::MySql);
+        let mut m = maps();
+        ready(&mut m, "c1", "shop", vec![kind("table", &["orders"])]);
+        let t = |q: &str| {
+            let t = build_rows(&input(vec![ungrouped(&c)], &m), &HashSet::new(), q);
+            t.enter_target.map(|i| t.rows[i].kind.clone())
+        };
+        assert!(matches!(t("orders"), Some(RowKind::Object { .. })));
+        assert!(matches!(t("shop"), Some(RowKind::Database { .. })));
+        assert!(matches!(t("c1"), Some(RowKind::Connection { .. })));
+        assert_eq!(t("nothing"), None);
+    }
+
+    #[test]
+    fn empty_query_has_no_footnote_and_no_enter_target() {
+        let c = conn("c1", EngineKind::MySql);
+        let m = mysql_shop();
+        for q in ["", "   "] {
+            let t = build_rows(&input(vec![ungrouped(&c)], &m), &HashSet::new(), q);
+            assert!(t.enter_target.is_none());
+            assert!(!t.rows.iter().any(|r| r.kind == RowKind::Footnote));
+        }
+    }
+
+    #[test]
+    fn routine_ids_differ_across_kinds() {
+        let c = conn("c1", EngineKind::MySql);
+        let key = WorktreeKey::new("c1", "shop");
+        let mut m = mysql_shop();
+        let f = |kind| RoutineInfo {
+            kind,
+            schema: None,
+            name: "x".into(),
+            signature: None,
+            table: None,
+        };
+        m.2.insert(
+            key,
+            Loadable::Ready(vec![f(RoutineKind::Function), f(RoutineKind::Procedure)]),
+        );
+        let toggled = set(&[uid("c1"), uid("c1|shop")]);
+        let rows = build_rows(&input(vec![ungrouped(&c)], &m), &toggled, "").rows;
+        let routine_ids: Vec<_> = rows
+            .iter()
+            .filter(|r| matches!(r.kind, RowKind::Routine { .. }))
+            .map(|r| &r.id)
+            .collect();
+        assert_eq!(routine_ids.len(), 2);
+        assert_ne!(routine_ids[0], routine_ids[1]);
     }
 }
