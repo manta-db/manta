@@ -255,7 +255,6 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
         .size_full()
         .flex()
         .flex_col()
-        .bg(rgb(p.panel))
         .child(
             div()
                 .id("connection-hub")
@@ -479,7 +478,7 @@ fn connection_card(
                         .py(px(0.5))
                         .corner_sm()
                         .type_role(TypeRole::Micro)
-                        .bg(rgb(composite(p.accent, ACCESS_PILL_ALPHA, p.panel)))
+                        .bg(rgb(composite(p.accent, ACCESS_PILL_ALPHA, p.bg)))
                         .text_color(rgb(p.accent))
                         .child(tag.clone())
                 }))

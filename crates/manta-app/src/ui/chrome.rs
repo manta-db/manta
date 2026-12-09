@@ -35,6 +35,38 @@ pub trait CornerExt: Styled {
 
 impl<T: Styled> CornerExt for T {}
 
+/// A resize handle with no resting line: an edge between two surfaces of different colour
+/// needs no hairline. A muted pill shows while the pointer is on it.
+pub fn quiet_resize_handle() -> gpui_kit::base::ResizeHandleRenderer {
+    use gpui_kit::base::ResizeHandleState as S;
+    Rc::new(|handle, _, cx| {
+        let length = match handle.state() {
+            S::Idle => return Some(div().into_any_element()),
+            S::Hovered => px(20.),
+            S::Pressed => px(28.),
+            _ => px(44.),
+        };
+        let p = palette(cx);
+        let pill = div().flex_none().rounded_full().bg(rgb(p.muted));
+        let pill = if handle.axis() == Axis::Horizontal {
+            pill.w(px(3.)).h(length).ml(px(-1.))
+        } else {
+            pill.h(px(3.)).w(length).mt(px(-1.))
+        };
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(handle.axis() == Axis::Horizontal, |d| d.w(px(1.)).h_full())
+                .when(handle.axis() != Axis::Horizontal, |d| d.h(px(1.)).w_full())
+                .child(pill)
+                .into_any_element(),
+        )
+    })
+}
+
 /// Converts a pixel size at 100% UI scale to a `rem` length against [`super::tokens::BASE_REM_PX`].
 pub const fn ui_rem(px_at_100: f32) -> Rems {
     rems(ui_rem_factor(px_at_100))

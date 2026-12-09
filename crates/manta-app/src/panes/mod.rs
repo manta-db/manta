@@ -61,7 +61,9 @@ use manta_app::state::{
 use manta_app::table_ops::{TableOpKind, TableOpState};
 use manta_app::table_prefs::default_table_prefs_path;
 use manta_app::ui::brand::agent_icon;
-use manta_app::ui::chrome::{TypeStyleExt as _, card_frame, env_label, prod_safety_strip};
+use manta_app::ui::chrome::{
+    CornerExt as _, TypeStyleExt as _, env_label, prod_safety_strip, quiet_resize_handle,
+};
 use manta_app::ui::palette_search::{AppAction, PaletteItem, PaletteKind, PaletteTarget};
 use manta_app::settings_state::{SettingsRoute, SettingsSection};
 use manta_app::ui::window_chrome::CornerRadii;
@@ -8363,47 +8365,51 @@ impl Render for Shell {
                             div()
                                 .px_3()
                                 .py_1()
-                                .border_b_1()
-                                .border_color(rgb(p.border))
                                 .type_role(TypeRole::Secondary)
                                 .text_color(rgb(p.danger))
                                 .child(format!("Agent bridge unavailable: {err}")),
                         )
                     })
+                    // One rounded surface under the tab row holds the panes and the right
+                    // panel; the panel's divider is the only line inside it.
                     .child(
-                        div().flex_1().min_h_0().child(
-                            h_resizable("manta-panes")
-                                .child(resizable_panel().child(center))
-                                .child(
-                                    resizable_panel()
-                                        .size(px(RIGHT_DOCK_DEFAULT_WIDTH * scale))
-                                        .size_range(
-                                            px(RIGHT_DOCK_MIN_WIDTH * scale)
-                                                ..px(RIGHT_DOCK_MAX_WIDTH * scale),
-                                        )
-                                        .fixed()
-                                        .visible(right_dock_visible)
-                                        .children(right_dock_visible.then(|| {
-                                            div()
-                                                .size_full()
-                                                // Ctrl+W typed in a right-panel field never
-                                                // closes the pane.
-                                                .on_action(|_: &ClosePane, _, _| {})
-                                                .mr(px(CARD_GAP))
-                                                .mb(px(CARD_GAP))
-                                                .child(card_frame(&p).size_full().child(
-                                                    right_dock::render(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .mr(px(CARD_GAP))
+                            .bg(rgb(p.bg))
+                            .corner_lg()
+                            .overflow_hidden()
+                            .child(
+                                h_resizable("manta-panes")
+                                    .child(resizable_panel().child(center))
+                                    .child(
+                                        resizable_panel()
+                                            .size(px(RIGHT_DOCK_DEFAULT_WIDTH * scale))
+                                            .size_range(
+                                                px(RIGHT_DOCK_MIN_WIDTH * scale)
+                                                    ..px(RIGHT_DOCK_MAX_WIDTH * scale),
+                                            )
+                                            .fixed()
+                                            .visible(right_dock_visible)
+                                            .children(right_dock_visible.then(|| {
+                                                div()
+                                                    .size_full()
+                                                    // Ctrl+W typed in a right-panel field never
+                                                    // closes the pane.
+                                                    .on_action(|_: &ClosePane, _, _| {})
+                                                    .child(right_dock::render(
                                                         self, inspector, database, cx,
-                                                    ),
-                                                ))
-                                        })),
-                                ),
-                        ),
+                                                    ))
+                                            })),
+                                    ),
+                            ),
                     )
                     .child(status_bar::render(self, main_corners, cx));
                 // A collapsed column renders nothing; the group keeps its width for when it
                 // reopens. `fixed` hands the freed space to the other column only.
                 h_resizable("manta-shell")
+                    .with_handle_appearance(quiet_resize_handle())
                     .child(
                         resizable_panel()
                             .size(px(EXPLORER_DEFAULT_WIDTH * scale))

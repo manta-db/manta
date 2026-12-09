@@ -26,7 +26,7 @@ use manta_app::ui::theme_runtime::{
     current_ui_prefs, mono_font, mono_font_size, palette, save_ui_prefs, ui_scale_factor,
     with_alpha,
 };
-use manta_app::ui::tokens::{CARD_GAP, GridMetrics, RADIUS_LG, TypeRole, canvas_color};
+use manta_app::ui::tokens::{GridMetrics, RADIUS_LG, TypeRole};
 use manta_core::connection::EngineKind;
 use manta_core::driver::QueryResult;
 
@@ -942,8 +942,6 @@ impl Render for DataFileView {
             .flex()
             .flex_col()
             .relative()
-            .bg(rgb(canvas_color(&p)))
-            .p(px(CARD_GAP))
             .child(data_grid::width_probe(self.view_width.clone(), cx.entity().downgrade()))
             .text_color(rgb(p.text))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {

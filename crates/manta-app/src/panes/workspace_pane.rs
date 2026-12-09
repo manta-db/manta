@@ -30,7 +30,7 @@ use manta_app::ui::components::{
     outline_button, primary_button,
 };
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::{CARD_GAP, Palette, RADIUS_LG, TAB_ROW_HEIGHT, TypeRole, canvas_color};
+use manta_app::ui::tokens::{CARD_GAP, Palette, RADIUS_LG, TAB_ROW_HEIGHT, TypeRole};
 use manta_app::ui::window_chrome::ChromeLayout;
 use manta_core::approval::ApprovalState;
 use manta_core::connection::{ConnectionConfig, WorktreeKey};
@@ -204,12 +204,10 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
             .children(connect_banner)
             .child(div().flex_1().min_h_0().child(view.clone()));
     }
-    let p = palette(cx);
     let pane = div()
         .size_full()
         .flex()
         .flex_col()
-        .bg(rgb(p.panel))
         .children(error_banner)
         .children(connect_banner);
     let Some(conn) = shell
@@ -278,10 +276,6 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
             .flex_1()
             .min_h_0()
             .flex()
-            .bg(rgb(canvas_color(&p)))
-            .pt_0()
-            .px(px(CARD_GAP))
-            .pb(px(CARD_GAP))
             .child(div().flex_1().min_w_0().h_full().child(body))
             .children(import_toast),
     )
@@ -820,7 +814,8 @@ fn layout_tab_item(
         .corner_md()
         .cursor_pointer()
         .type_role(TypeRole::Body)
-        .when(active, |d| d.bg(rgb(p.selected)).text_color(rgb(p.text)))
+        // The active tab wears the content surface's colour, like herdr.
+        .when(active, |d| d.bg(rgb(p.bg)).text_color(rgb(p.text)))
         .when(!active, |d| {
             d.text_color(rgb(p.muted)).hover(|s| s.bg(rgb(p.hover)))
         })
@@ -1260,8 +1255,8 @@ impl Render for DividerDrag {
     }
 }
 
-/// The `CARD_GAP` between two cards: a transparent hit area showing a 2px `accent` line while
-/// hovered; dragging it resizes the panes on both sides.
+/// The `CARD_GAP` between two panes: a hit area around a hairline that turns into a 2px
+/// `accent` line while hovered; dragging it resizes the panes on both sides.
 fn divider(path: &[usize], index: usize, horizontal: bool, cx: &mut Context<Shell>) -> Stateful<Div> {
     let p = palette(cx);
     let id = SharedString::from(format!(
@@ -1276,9 +1271,13 @@ fn divider(path: &[usize], index: usize, horizontal: bool, cx: &mut Context<Shel
         index,
     };
     let line = div()
-        .when(horizontal, |d| d.w(px(2.)).h_full())
-        .when(!horizontal, |d| d.h(px(2.)).w_full())
-        .group_hover(id.clone(), |s| s.bg(rgb(p.accent)));
+        .bg(rgb(p.border))
+        .when(horizontal, |d| {
+            d.w(px(1.)).h_full().group_hover(id.clone(), |s| s.w(px(2.)).bg(rgb(p.accent)))
+        })
+        .when(!horizontal, |d| {
+            d.h(px(1.)).w_full().group_hover(id.clone(), |s| s.h(px(2.)).bg(rgb(p.accent)))
+        });
     div()
         .id(id.clone())
         .group(id)
