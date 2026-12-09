@@ -10,7 +10,7 @@ use gpui_kit::*;
 use manta_app::connection_org::{ConnectionFilter, SectionKind, build_sections};
 use manta_app::db_tree::{
     DbExtras, NavKey, NavOutcome, RowKind, SectionInput, TreeInput, TreeRow, build_rows,
-    changed_span, match_range, navigate,
+    changed_span, match_range, navigate, selection_fill,
 };
 use manta_app::explorer::{LoadError, Loadable, filter_explorer_tree, kind_heading};
 use manta_app::state::TabKind;
@@ -220,6 +220,14 @@ impl Shell {
             self.tree_list.splice(range, count);
         }
         self.tree_rows = built.rows;
+        let (selected, active) = (self.state.selected_connection(), self.state.active_worktree_key());
+        let fill = selection_fill(&self.tree_rows, |kind| match kind {
+            RowKind::Connection { conn_id, .. } => selected == Some(conn_id.as_str()),
+            RowKind::Database { key, .. } => active == Some(key),
+            RowKind::Object { key, object, .. } => active_object(self, key) == Some(object.as_str()),
+            _ => false,
+        });
+        self.tree_fill = fill;
         self.tree_enter = built.enter_target;
         self.tree_sections = meta;
     }
@@ -681,7 +689,8 @@ impl Shell {
     }
 
     /// A database: chevron, icon, name, approvals, `N tabs` that gives way on hover to New query
-    /// and `⋯`; the active one has an accent bar, tint and medium weight.
+    /// and `⋯`; the active one has an accent icon and medium weight, and the fill while nothing
+    /// below it on the selection path shows (`selection_fill`).
     fn tree_database_row(
         &self,
         r: &TreeRow,
@@ -695,6 +704,7 @@ impl Shell {
         };
         let query = self.conn_filter.read(cx).value().to_string();
         let active = self.state.active_worktree_key() == Some(key);
+        let filled = self.tree_fill.contains(&r.id);
         let tabs = self
             .state
             .worktree(key)
@@ -730,25 +740,13 @@ impl Shell {
             .relative()
             .gap_1p5()
             .cursor_pointer()
-            .when(active, |d| d.bg(rgb(p.selected)))
-            .when(!active, |d| d.hover(|s| s.bg(rgb(p.hover))))
+            .when(filled, |d| d.bg(rgb(p.selected)))
+            .when(!filled, |d| d.hover(|s| s.bg(rgb(p.hover))))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.tree_focus.focus(window, cx);
                 this.press_database(&click_section, click_key.clone(), cx);
             }))
             .context_menu(menu())
-            .when(active, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left(ui_rem(-6.))
-                        .top(px(6.))
-                        .bottom(px(6.))
-                        .w(px(2.))
-                        .corner_sm()
-                        .bg(rgb(p.accent)),
-                )
-            })
             .child(chevron)
             .child(
                 Icon::new(IconName::Database)

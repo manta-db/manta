@@ -193,7 +193,10 @@ pub(super) struct ConnRowProps<'a> {
     /// Chevron state; `None` draws an empty chevron column.
     open: Option<bool>,
     groups: &'a [String],
+    /// On the selection path: full-strength name.
     selected: bool,
+    /// The deepest visible row of the selection path: the fill (`selection_fill`).
+    filled: bool,
     pending_approvals: usize,
     /// The row starts a drag.
     draggable: bool,
@@ -607,6 +610,7 @@ pub(super) fn section_connection_row(
     let reorder = draggable && shell.can_drag_connections(cx);
     let dragged = shell.conn_dragging.as_deref().filter(|_| cx.has_active_drag());
     let selected = shell.state.selected_connection() == Some(conn.id.as_str());
+    let filled = shell.tree_fill.contains(&format!("{section_key}|{}", conn.id));
     let badge = shell.state.connection_badge_count(&conn.id);
     let query = shell.conn_filter.read(cx).value().to_string();
     let bar = match conn_drop {
@@ -624,6 +628,7 @@ pub(super) fn section_connection_row(
             depth,
             open,
             selected,
+            filled,
             pending_approvals: badge,
             groups: &shell.connection_groups,
             draggable,
@@ -671,6 +676,7 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
         open,
         groups,
         selected,
+        filled,
         pending_approvals,
         draggable,
         reorder,
@@ -707,8 +713,8 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
         .corner_md()
         .type_role(TypeRole::Body)
         .cursor_pointer()
-        .when(selected, |d| d.bg(rgb(p.selected)))
-        .when(!selected, |d| d.hover(|s| s.bg(rgb(p.hover))))
+        .when(filled, |d| d.bg(rgb(p.selected)))
+        .when(!filled, |d| d.hover(|s| s.bg(rgb(p.hover))))
         .when(dimmed, |d| d.opacity(0.35))
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             this.tree_focus.focus(window, cx);

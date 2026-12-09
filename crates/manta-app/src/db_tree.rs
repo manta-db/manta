@@ -785,6 +785,24 @@ pub fn match_range(label: &str, query: &str) -> Option<Range<usize>> {
     })
 }
 
+/// Ids of the rows that carry the selection fill: each row `on_path` (selected connection,
+/// active database, active object) with no row below it on the path, so only the deepest
+/// visible step is filled and collapsing an ancestor moves the fill up to it.
+pub fn selection_fill(rows: &[TreeRow], on_path: impl Fn(&RowKind) -> bool) -> HashSet<String> {
+    let path: Vec<&str> = rows
+        .iter()
+        .filter(|r| on_path(&r.kind))
+        .map(|r| r.id.as_str())
+        .collect();
+    path.iter()
+        .filter(|id| {
+            let below = format!("{id}|");
+            !path.iter().any(|other| other.starts_with(&below))
+        })
+        .map(|id| id.to_string())
+        .collect()
+}
+
 /// The rows of `old` replaced in `new` (compared by id) and how many replace them; `None` when
 /// the id sequence is unchanged.
 pub fn changed_span(old: &[TreeRow], new: &[TreeRow]) -> Option<(Range<usize>, usize)> {
@@ -811,6 +829,38 @@ mod tests {
     use crate::connection_org::{FAVORITES_SECTION_KEY, UNGROUPED_SECTION_KEY, group_section_key, tag_section_key};
     use crate::explorer::KindGroup;
     use manta_core::connection::{EngineKind, EnvTag};
+
+    #[test]
+    fn selection_fill_sits_on_the_deepest_visible_path_row() {
+        let row = |id: &str, on: bool| TreeRow {
+            id: id.into(),
+            depth: 0,
+            kind: if on { RowKind::Footnote } else { RowKind::Section { key: String::new(), title: String::new() } },
+            open: None,
+            focusable: true,
+        };
+        let on = |k: &RowKind| matches!(k, RowKind::Footnote);
+        let fill = |rows: &[TreeRow]| {
+            let mut ids: Vec<String> = selection_fill(rows, on).into_iter().collect();
+            ids.sort();
+            ids
+        };
+        let conn = row("s|c1", true);
+        let db = row("s|c1|shop", true);
+        let table = row("s|c1|shop|o:t", true);
+        let other = row("s|c1|shop|o:u", false);
+        // Everything open: only the table.
+        assert_eq!(fill(&[conn.clone(), db.clone(), table.clone(), other]), ["s|c1|shop|o:t"]);
+        // Table's heading collapsed: the database.
+        assert_eq!(fill(&[conn.clone(), db.clone()]), ["s|c1|shop"]);
+        // Connection collapsed: the connection.
+        assert_eq!(fill(std::slice::from_ref(&conn)), ["s|c1"]);
+        // `s|c1x` is not under `s|c1`; the same connection in another section fills there too.
+        assert_eq!(
+            fill(&[conn.clone(), row("s|c1x", true), row("fav|c1", true), db]),
+            ["fav|c1", "s|c1x", "s|c1|shop"]
+        );
+    }
 
     #[test]
     fn non_tree_ids_default_open() {

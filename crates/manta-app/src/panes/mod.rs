@@ -260,6 +260,8 @@ pub struct Shell {
     /// The tree's keyboard focus target and the id of its cursor row.
     pub(crate) tree_focus: FocusHandle,
     pub(crate) tree_cursor: Option<String>,
+    /// Ids of the rows with the selection fill, as of the tree's last sync (`selection_fill`).
+    pub(crate) tree_fill: HashSet<String>,
     /// The sidebar sections of the tree's last render by key: kind and connection count.
     tree_sections: HashMap<String, (manta_app::connection_org::SectionKind, usize)>,
     /// Whether the bottom-left Explorer Help popover is open.
@@ -576,6 +578,7 @@ impl Shell {
             tree_enter: None,
             tree_focus,
             tree_cursor: None,
+            tree_fill: HashSet::new(),
             tree_sections: HashMap::new(),
             help_menu_open: false,
             display_menu_open: false,
