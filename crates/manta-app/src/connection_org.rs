@@ -15,8 +15,9 @@ pub const FAVORITES_SECTION_KEY: &str = "__favorites__";
 pub const UNGROUPED_SECTION_KEY: &str = "__ungrouped__";
 
 /// Namespaced collapse key for a user-named group so names like `"__favorites__"` never collide.
+/// `|` becomes `¦`: the key starts sidebar tree row ids, which `db_tree::default_open` splits on `|`.
 pub fn group_section_key(name: &str) -> String {
-    format!("group:{name}")
+    format!("group:{}", name.replace('|', "¦"))
 }
 
 /// Sidebar filter state.

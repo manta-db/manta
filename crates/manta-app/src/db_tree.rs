@@ -133,8 +133,9 @@ pub struct TreeRows {
 
 /// Connections, databases, sequence headings and saved queries start closed; ids with no `|`
 /// (not tree rows, e.g. the old panel's keys) start open.
-// shortcut: counts `|` to tell connection/database ids from deeper ones, so a group name
-// containing `|` misclassifies; upgrade by passing the row kind instead of the id.
+// shortcut: counts `|` to tell connection/database ids from deeper ones (group section keys
+// carry no `|`), so a database name containing `|` misclassifies; upgrade by passing the row
+// kind instead of the id.
 pub fn default_open(id: &str) -> bool {
     if id.starts_with("sec:") {
         return true;
@@ -964,6 +965,27 @@ mod tests {
         assert_eq!(row(&fav), Some(true));
         assert_eq!(row(&grp), Some(false));
         assert!(rows.iter().all(|r| !r.id.starts_with(&format!("{grp}|"))));
+    }
+
+    #[test]
+    fn group_name_with_a_pipe_keeps_connection_and_database_closed_by_default() {
+        let c = conn("c1", EngineKind::Postgres);
+        let g = group_section_key("Prod | EU");
+        let s = SectionInput {
+            key: g.clone(),
+            title: "Prod | EU".into(),
+            show_header: true,
+            collapsed: false,
+            conns: vec![&c],
+        };
+        let mut m = maps();
+        m.0.insert("c1".into(), Loadable::Ready(vec!["db".into()]));
+        let conn_row = format!("{g}|c1");
+        assert!(!default_open(&conn_row));
+        let rows = build_rows(&input(vec![s], &m), &set(&[conn_row.clone()]), "").rows;
+        let row = |id: &str| rows.iter().find(|r| r.id == id).unwrap().open;
+        assert_eq!(row(&conn_row), Some(true));
+        assert_eq!(row(&format!("{conn_row}|db")), Some(false));
     }
 
     #[test]
