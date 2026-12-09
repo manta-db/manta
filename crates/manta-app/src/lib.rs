@@ -43,6 +43,7 @@ pub mod sql_complete;
 pub mod sql_format;
 pub mod sql_spans;
 pub mod state;
+pub mod tab_wheel;
 pub mod table_ops;
 pub mod table_prefs;
 pub mod transfer;

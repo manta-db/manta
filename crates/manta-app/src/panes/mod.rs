@@ -199,6 +199,16 @@ pub(crate) enum WeakInspectorHost {
     ServerDashboard(WeakEntity<ServerDashboardView>),
 }
 
+/// The inline input renaming a tab in the tab row.
+pub(crate) struct RenameLayout {
+    pub key: WorktreeKey,
+    pub id: LayoutId,
+    pub input: Entity<InputState>,
+    /// Set once the input has had focus; a Blur before that is a menu handing focus back.
+    focused_once: bool,
+    _sub: Subscription,
+}
+
 /// The inline input for a new or renamed sidebar group.
 pub(crate) struct GroupEdit {
     /// The group being renamed; `None` for a new group.
@@ -278,6 +288,12 @@ pub struct Shell {
     /// The approval the user sent here with Review; cleared once it is decided.
     pub(crate) highlighted_approval: Option<String>,
     pub(crate) approvals_scroll: ScrollHandle,
+    /// The tab row's scrolling tab list, kept scrolled to the active tab.
+    pub(crate) tab_scroll: ScrollHandle,
+    /// Accumulates wheel deltas over the tab row into tab steps.
+    tab_wheel: manta_app::tab_wheel::TabWheel,
+    /// The tab being renamed inline in the tab row.
+    pub(crate) rename_layout: Option<RenameLayout>,
     /// Standalone Data Files viewer (CSV/TSV/JSON/JSONL/XLSX without a DB connection).
     pub(crate) data_file_view: Option<(Entity<DataFileView>, Subscription)>,
     /// Deferred deep-link or CLI file launch target processed once connections load.
@@ -542,6 +558,9 @@ impl Shell {
             right_dock_focus: cx.focus_handle(),
             highlighted_approval: None,
             approvals_scroll: ScrollHandle::new(),
+            tab_scroll: ScrollHandle::new(),
+            tab_wheel: Default::default(),
+            rename_layout: None,
             data_file_view: None,
             pending_launch: initial_launch,
             linked_sql_cache: HashMap::new(),
@@ -3034,6 +3053,47 @@ impl Shell {
         }
     }
 
+    /// "Close Other Tabs": closes every layout of `key` but `keep`.
+    pub(crate) fn close_other_layouts(
+        &mut self,
+        key: &WorktreeKey,
+        keep: LayoutId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let others: Vec<LayoutId> = self
+            .state
+            .worktree(key)
+            .map(|wt| {
+                (wt.layouts().tabs().iter())
+                    .map(|l| l.id)
+                    .filter(|id| *id != keep)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in others {
+            self.request_close_layout(key, id, window, cx);
+        }
+    }
+
+    /// "Settle": hides the tab from the row; the layout moves on if it was the active one.
+    pub(crate) fn settle_layout(
+        &mut self,
+        key: &WorktreeKey,
+        id: LayoutId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let worktree = self.state.worktree_mut(key);
+        if !worktree.settle_layout(id, manta_app::state::now_ms()) {
+            return;
+        }
+        if let Some(pane) = worktree.active_tab() {
+            self.activate_tab(key, pane, window, cx);
+        }
+        cx.notify();
+    }
+
     /// Records where the dragged `tab` of `key` would land; a target it cannot use (splitting
     /// beside itself, a pane's center, its own layout) shows nothing.
     pub(crate) fn set_drop_target(
@@ -4311,7 +4371,10 @@ impl Shell {
     }
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.group_edit.is_some() {
+        if self.rename_layout.is_some() {
+            self.cancel_rename_layout(cx);
+            self.focus.focus(window, cx);
+        } else if self.group_edit.is_some() {
             self.cancel_group_edit(window, cx);
         } else if let Some((dialog, _)) = &self.rewind_dialog {
             if !dialog.read(cx).is_restoring() {
@@ -4868,6 +4931,101 @@ impl Shell {
         if self.group_edit.take().is_some() {
             self.focus.focus(window, cx);
             cx.notify();
+        }
+    }
+
+    /// Starts renaming tab `id` in place, seeded with its current name.
+    pub(crate) fn start_rename_layout(
+        &mut self,
+        key: WorktreeKey,
+        id: LayoutId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self
+            .state
+            .worktree(&key)
+            .and_then(|wt| wt.layouts().get(id))
+            .map(|l| l.name.clone())
+            .unwrap_or_default();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Tab name")
+                .default_value(name.unwrap_or_default())
+        });
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |shell, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    shell.commit_rename_layout(cx);
+                    shell.focus.focus(window, cx);
+                }
+                InputEvent::Focus => {
+                    if let Some(r) = shell.rename_layout.as_mut() {
+                        r.focused_once = true;
+                    }
+                }
+                InputEvent::Blur => {
+                    if shell.rename_layout.as_ref().is_some_and(|r| r.focused_once) {
+                        shell.commit_rename_layout(cx);
+                    }
+                }
+                InputEvent::Change => {}
+            },
+        );
+        // Deferred: a context menu that started this restores its own focus as it closes.
+        let handle = input.focus_handle(cx);
+        window.defer(cx, move |window, cx| handle.focus(window, cx));
+        self.rename_layout = Some(RenameLayout {
+            key,
+            id,
+            input,
+            focused_once: false,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    /// Applies the typed name; an empty one restores the automatic title.
+    pub(crate) fn commit_rename_layout(&mut self, cx: &mut Context<Self>) {
+        let Some(r) = self.rename_layout.take() else {
+            return;
+        };
+        let name = r.input.read(cx).value().trim().to_string();
+        self.state
+            .worktree_mut(&r.key)
+            .rename_layout(r.id, (!name.is_empty()).then_some(name));
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_rename_layout(&mut self, cx: &mut Context<Self>) {
+        if self.rename_layout.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// A wheel over the tab row: one tab per notch (see [`manta_app::tab_wheel::TabWheel`]).
+    pub(crate) fn wheel_tabs(
+        &mut self,
+        e: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let by = match e.delta {
+            ScrollDelta::Lines(d) => self.tab_wheel.lines(d.y),
+            ScrollDelta::Pixels(d) => self
+                .tab_wheel
+                .pixels(f32::from(d.y), manta_app::state::now_ms()),
+        };
+        let Some(key) = self.state.active_worktree_key().cloned() else {
+            return;
+        };
+        if by == 0 || !self.state.worktree_mut(&key).step_layout(by) {
+            return;
+        }
+        if let Some(pane) = self.state.worktree_mut(&key).active_tab() {
+            self.activate_tab(&key, pane, window, cx);
         }
     }
 

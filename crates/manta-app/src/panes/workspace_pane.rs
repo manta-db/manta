@@ -14,6 +14,8 @@ use manta_app::ui::chrome::CornerExt as _;
 use gpui_kit::assets::IconName;
 use manta_app::ui::menu::{ContextMenuExt as _, Menu, MenuItem};
 use gpui_kit::component::Icon;
+use gpui_kit::component::input::Input;
+use manta_app::ui::components::{InputSize, MantaInputExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
@@ -720,16 +722,30 @@ pub fn tab_row(
                 ),
             )
     });
-    // Direct children of the row: each pill is `min_w_0`, so many layouts shrink and truncate
-    // instead of pushing the toggles and window controls past the right edge.
+    // The slots scroll horizontally inside their own container, so many layouts never push the
+    // "+", the toggles and the window controls past the right edge; the active one stays in view.
     let items = shown.map_or_else(Vec::new, |(key, worktree)| {
-        worktree
-            .layouts()
-            .tabs()
+        let layouts = worktree.layouts();
+        let shown_ids = layouts.shown_tabs();
+        if let Some(ix) = shown_ids.iter().position(|id| Some(*id) == layouts.active()) {
+            shell.tab_scroll.scroll_to_item(ix);
+        }
+        shown_ids
             .iter()
+            .filter_map(|id| layouts.get(*id))
             .map(|layout| layout_tab_item(shell, key, worktree, layout, cx))
             .collect()
     });
+    let tab_list = div()
+        .id("tab-row-scroll")
+        .flex()
+        .items_end()
+        .gap_1()
+        .h_full()
+        .min_w_0()
+        .overflow_x_scroll()
+        .track_scroll(&shell.tab_scroll)
+        .children(items);
     let plus = shown.map(|_| plus_slot(shell, cx));
     let mut spacer = window_frame::drag_region("tab-row-drag", window, cx)
         .flex_1()
@@ -778,8 +794,11 @@ pub fn tab_row(
             }
         })
         .when(!chrome.show_controls, |d| d.pr(ui_rem(12.)))
+        .on_scroll(cx.listener(|this, e: &ScrollEvent, window, cx| {
+            this.wheel_tabs(e, window, cx);
+        }))
         .children(leading)
-        .children(items)
+        .child(tab_list)
         .children(plus)
         .child(spacer)
         .child(right_dock::panel_toggles(shell, cx))
@@ -820,11 +839,27 @@ fn layout_tab_item(
         layout: id,
         title: lead.map_or_else(SharedString::default, |t| tab_label(shell, key, t).into()),
     };
+    let rename_input = shell
+        .rename_layout
+        .as_ref()
+        .filter(|r| r.id == id && r.key == *key)
+        .map(|r| r.input.clone());
+    let label = match (&layout.name, lead) {
+        (Some(name), _) => name.clone(),
+        (None, Some(tab)) => tab_label(shell, key, tab),
+        (None, None) => String::new(),
+    };
+    let label = if layout.zoomed.is_some() {
+        format!("{label} Z")
+    } else {
+        label
+    };
+    let has_others = worktree.layouts().tabs().len() > 1;
+    let menu = layout_tab_menu(cx.entity().downgrade(), key.clone(), id, has_others);
     let tab = div()
         .id(name.clone())
         .group(name.clone())
         .flex()
-        .min_w_0()
         .items_center()
         .gap(ui_rem(7.))
         .h(ui_rem(TAB_HEIGHT))
@@ -842,10 +877,16 @@ fn layout_tab_item(
             d.text_color(rgb(p.muted)).hover(|s| s.bg(rgb(p.hover)))
         })
         .when(hovered, |d| d.border_2().border_color(rgb(p.accent)))
-        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+        .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
             this.activate_layout(&activate_key, id, window, cx);
+            if e.click_count() >= 2 {
+                this.start_rename_layout(activate_key.clone(), id, window, cx);
+            }
         }))
-        .on_drag(payload, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+        // Dragging would fight text selection in the rename input.
+        .when(rename_input.is_none(), |d| {
+            d.on_drag(payload, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+        })
         .on_drag_move(
             cx.listener(move |this, e: &DragMoveEvent<DraggedTab>, _, cx| {
                 if !e.bounds.contains(&e.event.position) {
@@ -878,13 +919,18 @@ fn layout_tab_item(
                     .when(!active, |d| d.opacity(0.6))
                     .child(Icon::new(tab_icon(shell, tab)).size(ui_rem(14.))),
             )
-                .child(
-                    div()
+                .child(match &rename_input {
+                    Some(input) => div()
+                        .w(ui_rem(140.))
+                        .child(Input::new(input).manta_input(InputSize::Regular))
+                        .into_any_element(),
+                    None => div()
                         .min_w_0()
                         .max_w(ui_rem(170.))
                         .truncate()
-                        .child(tab_label(shell, key, tab)),
-                )
+                        .child(label)
+                        .into_any_element(),
+                })
                 .when(
                     matches!(tab.kind, TabKind::Cli { .. }) && agent_running(shell, key, tab),
                     |d| {
@@ -946,8 +992,7 @@ fn layout_tab_item(
     div()
         .relative()
         .flex()
-        // Shrinks like the bare tab did: the slot yields width to the tab, whose label truncates.
-        .min_w_0()
+        .flex_none()
         .self_end()
         .h(ui_rem(TAB_HEIGHT))
         .when(active, |d| {
@@ -956,7 +1001,72 @@ fn layout_tab_item(
                 .when(left_foot, |d| d.child(foot(TAB_FOOT_LEFT_ASSET).left_0()))
                 .child(foot(TAB_FOOT_RIGHT_ASSET).right_0())
         })
-        .child(tab)
+        .child(tab.context_menu(menu))
+}
+
+/// The tab's right-click menu.
+fn layout_tab_menu(
+    shell: WeakEntity<Shell>,
+    key: WorktreeKey,
+    id: LayoutId,
+    has_others: bool,
+) -> impl Fn(Menu, &mut Window, &mut Context<Menu>) -> Menu + 'static {
+    move |menu, _, _| {
+        let (rename, new, settle, others, close) = (
+            shell.clone(),
+            shell.clone(),
+            shell.clone(),
+            shell.clone(),
+            shell.clone(),
+        );
+        let (rename_key, settle_key, others_key, close_key) =
+            (key.clone(), key.clone(), key.clone(), key.clone());
+        menu.item(
+            MenuItem::new("Rename")
+                .icon(IconName::Pencil)
+                .on_click(move |_, window, cx| {
+                    rename
+                        .update(cx, |this, cx| {
+                            this.start_rename_layout(rename_key.clone(), id, window, cx)
+                        })
+                        .ok();
+                }),
+        )
+        .item(
+            MenuItem::new("New Tab")
+                .icon(IconName::Plus)
+                .on_click(move |_, window, cx| {
+                    new.update(cx, |this, cx| this.set_plus_menu_open(true, window, cx))
+                        .ok();
+                }),
+        )
+        .item(MenuItem::new("Settle").on_click(move |_, window, cx| {
+            settle
+                .update(cx, |this, cx| this.settle_layout(&settle_key, id, window, cx))
+                .ok();
+        }))
+        .separator()
+        .item(
+            MenuItem::new("Close Other Tabs")
+                .disabled(!has_others)
+                .on_click(move |_, window, cx| {
+                    others
+                        .update(cx, |this, cx| {
+                            this.close_other_layouts(&others_key, id, window, cx)
+                        })
+                        .ok();
+                }),
+        )
+        .item(MenuItem::new("Close").icon(IconName::Close).on_click(
+            move |_, window, cx| {
+                close
+                    .update(cx, |this, cx| {
+                        this.request_close_layout(&close_key, id, window, cx)
+                    })
+                    .ok();
+            },
+        ))
+    }
 }
 
 /// A pane being dragged: what the drop needs, plus the ghost's icon and title.
