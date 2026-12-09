@@ -446,6 +446,8 @@ impl Layouts {
         match self.tabs.iter_mut().find(|l| l.id == id) {
             Some(l) if l.settled.is_some() => {
                 l.settled = None;
+                // Settling the last shown tab left nothing active; the returning tab is it.
+                self.active.get_or_insert(id);
                 true
             }
             _ => false,

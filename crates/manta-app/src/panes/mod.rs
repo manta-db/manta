@@ -3336,6 +3336,8 @@ impl Shell {
         if !worktree.settle_layout(id, manta_app::state::now_ms()) {
             return;
         }
+        // A menu left open when the last settled tab returned must not pop up again.
+        self.settled_menu_open = false;
         if let Some(pane) = worktree.active_tab() {
             self.activate_tab(key, pane, window, cx);
         }

@@ -501,3 +501,21 @@ fn removing_active_layout_skips_settled_tabs() {
     assert_eq!(l.active(), None);
     assert!(l.get(ids[0]).unwrap().settled.is_some());
 }
+
+#[test]
+fn unsettle_restores_active_when_none() {
+    let (mut l, ids) = tabs(1);
+    l.settle(ids[0], 1);
+    assert_eq!(l.active(), None);
+    assert!(l.unsettle(ids[0]));
+    assert_eq!(l.active(), Some(ids[0]));
+}
+
+#[test]
+fn unsettle_keeps_existing_active() {
+    let (mut l, ids) = tabs(2);
+    l.activate(ids[0]);
+    l.settle(ids[1], 1);
+    assert!(l.unsettle(ids[1]));
+    assert_eq!(l.active(), Some(ids[0]));
+}

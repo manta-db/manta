@@ -234,7 +234,7 @@ pub fn render(shell: &Shell, cx: &mut Context<Shell>) -> Div {
             .child(
                 ghost_button(
                     "empty-settled",
-                    format!("{n} settled tabs"),
+                    format!("{n} settled tab{}", if n == 1 { "" } else { "s" }),
                     None,
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
