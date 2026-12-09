@@ -260,7 +260,7 @@ pub fn sub_strip_frame(p: &Palette) -> Div {
 
 /// Floating card: `bg` surface lighter than the canvas, no outline, large corners, clipped
 /// column. Focus shows in the header title (see `pane_header`), not on the frame.
-pub fn card_frame(p: &Palette, _focused: bool) -> Div {
+pub fn card_frame(p: &Palette) -> Div {
     div()
         .flex()
         .flex_col()
@@ -272,7 +272,7 @@ pub fn card_frame(p: &Palette, _focused: bool) -> Div {
 }
 
 /// Card header row (`PANE_HEADER_HEIGHT` scaled via `rem`, no rule, secondary text, no background).
-pub fn pane_header_frame(_p: &Palette) -> Div {
+pub fn pane_header_frame() -> Div {
     div()
         .h(ui_rem(PANE_HEADER_HEIGHT))
         .flex()

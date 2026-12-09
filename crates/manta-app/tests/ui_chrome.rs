@@ -97,9 +97,8 @@ fn prod_safety_strip_only_renders_for_prod() {
 fn chrome_builders_construct_for_dark_and_light() {
     for p in [&DARK, &LIGHT] {
         let _ = div().corner_sm().corner_md().corner_lg();
-        let _ = card_frame(p, true);
-        let _ = card_frame(p, false);
-        let _ = pane_header_frame(p);
+        let _ = card_frame(p);
+        let _ = pane_header_frame();
         let _ = pane_footer_frame(p);
         let _ = sub_strip_frame(p);
         let _ = segmented_switch(p, [div().child("A").into_any_element(), div().child("B").into_any_element()]);

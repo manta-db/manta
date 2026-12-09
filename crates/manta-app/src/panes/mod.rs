@@ -8409,7 +8409,7 @@ impl Render for Shell {
                                                 .on_action(|_: &ClosePane, _, _| {})
                                                 .mr(px(CARD_GAP))
                                                 .mb(px(CARD_GAP))
-                                                .child(card_frame(&p, false).size_full().child(
+                                                .child(card_frame(&p).size_full().child(
                                                     right_dock::render(
                                                         self, inspector, database, cx,
                                                     ),

@@ -115,7 +115,7 @@ pub fn render(
         },
     };
 
-    let header = pane_header_frame(&p)
+    let header = pane_header_frame()
         .child(
             div()
                 .type_role(TypeRole::Body)

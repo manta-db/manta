@@ -1379,7 +1379,7 @@ fn pane_header(
         .state
         .worktree(key)
         .is_some_and(|wt| !wt.other_tabs(id).is_empty());
-    pane_header_frame(&p)
+    pane_header_frame()
         .id(SharedString::from(format!("pane-header-{}", id.0)))
         .child(Icon::new(tab_icon(shell, tab)).size_3p5().flex_none())
         .child(
@@ -1522,7 +1522,7 @@ fn pane_card(
             .map(|cli| cli.terminal.focus_handle(cx)),
         _ => None,
     };
-    card_frame(&p, worktree.active_tab() == Some(id))
+    card_frame(&p)
         .size_full()
         .on_mouse_down(
             MouseButton::Left,

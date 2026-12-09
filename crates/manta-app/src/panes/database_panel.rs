@@ -1840,7 +1840,6 @@ fn table_folders_section(
         .when(!collapsed, |d| d.children(blocks))
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::prompt_in_panel;

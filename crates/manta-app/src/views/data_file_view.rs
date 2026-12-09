@@ -551,7 +551,7 @@ impl Render for DataFileView {
             });
 
         let card_content_inset = RADIUS_LG * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
-        let toolbar = pane_header_frame(&p)
+        let toolbar = pane_header_frame()
             .w_full()
             .min_w_0()
             .child(
@@ -984,7 +984,7 @@ impl Render for DataFileView {
                 }
             }))
             .child(
-                card_frame(&p, true)
+                card_frame(&p)
                     .size_full()
                     .child(toolbar)
                     .child(
