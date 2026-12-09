@@ -488,3 +488,16 @@ fn swap_exchanges_leaves_and_keeps_focus_on_moved_pane() {
     assert_eq!(l.panes(id), vec![t(2), t(1)]);
     assert_eq!(l.get(id).unwrap().focused, t(1));
 }
+
+#[test]
+fn removing_active_layout_skips_settled_tabs() {
+    let (mut l, ids) = tabs(3);
+    l.settle(ids[0], 1);
+    l.activate(ids[2]);
+    l.remove(t(3));
+    assert_eq!(l.active(), Some(ids[1]));
+    l.settle(ids[1], 2);
+    l.remove(t(2));
+    assert_eq!(l.active(), None);
+    assert!(l.get(ids[0]).unwrap().settled.is_some());
+}

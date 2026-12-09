@@ -568,8 +568,13 @@ impl Layouts {
         if matches!(layout.root, SplitNode::Leaf(_)) {
             self.tabs.remove(idx);
             if self.active == Some(id) {
-                let next = idx.saturating_sub(1);
-                self.active = self.tabs.get(next).map(|l| l.id);
+                let (left, right) = self.tabs.split_at(idx);
+                self.active = left
+                    .iter()
+                    .rev()
+                    .chain(right)
+                    .find(|l| l.settled.is_none())
+                    .map(|l| l.id);
             }
         } else {
             layout.root.remove_leaf(pane);
