@@ -12,7 +12,7 @@ use crate::panes::Shell;
 
 pub struct ShellSlot {
     shell: WeakEntity<Shell>,
-    render: fn(&Shell, &mut Window, &mut Context<Shell>) -> Div,
+    render: fn(&mut Shell, &mut Window, &mut Context<Shell>) -> Div,
     /// The pane's bottom-left rounding (it follows the window corner when it is the first
     /// column).
     pub rounded_bl: Pixels,
@@ -22,7 +22,7 @@ pub struct ShellSlot {
 impl ShellSlot {
     pub fn new(
         shell: &Entity<Shell>,
-        render: fn(&Shell, &mut Window, &mut Context<Shell>) -> Div,
+        render: fn(&mut Shell, &mut Window, &mut Context<Shell>) -> Div,
         shows_status: bool,
         cx: &mut Context<Self>,
     ) -> Self {

@@ -14,11 +14,10 @@ use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::connection_org::{
-    ConnectionSection, DropPos, GroupBy, GroupOrder, SectionKind, SortBy,
+    DropPos, FAVORITES_SECTION_KEY, GroupBy, GroupOrder, SectionKind, SortBy,
     set_connection_group,
 };
 use manta_app::connection_url::copy_text;
-use manta_app::state::RightDockTab;
 use manta_app::ui::prefs::ConnectionViewPrefs;
 use manta_app::explorer::{LoadError, Loadable};
 use manta_app::ui::chrome::{TypeStyleExt, ui_rem};
@@ -30,6 +29,8 @@ use manta_app::ui::tokens::{Palette, ROW_HEIGHT, SUB_ROW_HEIGHT, TypeRole};
 use manta_core::connection::{ConnectionConfig, EngineKind, WorktreeKey};
 
 use super::Shell;
+use super::database_panel::{INDENT, in_db};
+use super::db_tree_view::tree_chevron;
 use crate::views::backup_restore_dialog::BackupRestoreTab;
 
 
@@ -44,7 +45,8 @@ pub(crate) fn approval_badge(p: &Palette, count: usize) -> Div {
 
 type ShellAction = Box<dyn Fn(&mut Shell, &mut Window, &mut Context<Shell>)>;
 
-/// The active database's actions menu (its Database panel row's `⋯` or right-click).
+/// A database's actions menu (its row's `⋯` or right-click); every action but Refresh selects
+/// the database first.
 pub(super) fn render_header_menu(
     shell: WeakEntity<Shell>,
     conn_id: String,
@@ -53,20 +55,21 @@ pub(super) fn render_header_menu(
     import_disabled: bool,
 ) -> impl Fn(Menu, &mut Window, &mut Context<Menu>) -> Menu + 'static {
     move |menu, _, _| {
-        // One item that runs `act` on the shell.
+        // One item that runs `act` on the shell once `key` is the active database.
         let item = |label: &'static str,
                     icon: IconName,
                     act: ShellAction| {
-            let shell = shell.clone();
+            let (shell, key) = (shell.clone(), key.clone());
             MenuItem::new(label)
                 .icon(icon)
                 .on_click(move |_, window, cx| {
-                    shell.update(cx, |this, cx| act(this, window, cx)).ok();
+                    in_db(&shell, &key, cx, |this, cx| act(this, window, cx));
                 })
         };
         let k = || key.clone();
-        let (k_nt, k_er, k_cmp, k_dup, k_srv, k_imp, k_bak, k_rst) =
-            (k(), k(), k(), k(), k(), k(), k(), k());
+        let (k_nt, k_er, k_cmp, k_dup, k_srv, k_imp, k_bak, k_rst, k_link) =
+            (k(), k(), k(), k(), k(), k(), k(), k(), k());
+        let (refresh_shell, k_refresh) = (shell.clone(), k());
         let (reconnect_id, edit_id) = (conn_id.clone(), conn_id.clone());
         let mut menu = menu.item(item(
             "New Query",
@@ -141,6 +144,24 @@ pub(super) fn render_header_menu(
         }
         menu.separator()
             .item(item(
+                "Link SQL folder…",
+                IconName::Folder,
+                Box::new(move |this, window, cx| {
+                    this.link_sql_folder_picker(k_link.clone(), window, cx)
+                }),
+            ))
+            .item(
+                MenuItem::new("Refresh")
+                    .icon(IconName::RefreshCw)
+                    .on_click(move |_, _, cx| {
+                        let key = k_refresh.clone();
+                        refresh_shell
+                            .update(cx, |this, cx| this.refresh_database(key, cx))
+                            .ok();
+                    }),
+            )
+            .separator()
+            .item(item(
                 "Reconnect",
                 IconName::PlugZap,
                 Box::new(move |this, _, cx| this.reconnect(reconnect_id.clone(), cx)),
@@ -165,6 +186,12 @@ pub(super) fn render_header_menu(
 pub(super) struct ConnRowProps<'a> {
     prefix: &'static str,
     conn: &'a ConnectionConfig,
+    /// Sidebar section the row is listed in; its tree row id is `{section}|{conn id}`.
+    section: String,
+    /// Tree depth (indent).
+    depth: usize,
+    /// Chevron state; `None` draws an empty chevron column.
+    open: Option<bool>,
     groups: &'a [String],
     selected: bool,
     pending_approvals: usize,
@@ -326,29 +353,30 @@ pub(super) fn list_drop_tail(shell: &Shell, p: &Palette, ungrouped_header: bool,
         })
 }
 
-pub(super) fn render_section(
+/// A section's header (or its group-rename input) and, under an open empty group, the drop
+/// hint.
+pub(super) fn section_header(
     shell: &Shell,
     p: &Palette,
-    id_scope: &'static str,
-    interactive: bool,
-    section: ConnectionSection<'_>,
+    kind: &SectionKind,
+    key: &str,
+    title: &str,
+    count: usize,
     cx: &Context<Shell>,
 ) -> Div {
-    let in_favorites = matches!(section.kind, SectionKind::Favorites);
-    let collapsed = section.show_header && shell.is_connection_group_collapsed(&section.key);
+    let collapsed = shell.is_connection_group_collapsed(key);
 
-    let header_id: SharedString = match &section.kind {
-        SectionKind::Favorites => format!("{id_scope}-sec-fav").into(),
-        SectionKind::Ungrouped => format!("{id_scope}-sec-ungrouped").into(),
-        SectionKind::Group(name) => SharedString::from(format!("{id_scope}-sec-group-{name}")),
+    let header_id: SharedString = match kind {
+        SectionKind::Favorites => "conn-sec-fav".into(),
+        SectionKind::Ungrouped => "conn-sec-ungrouped".into(),
+        SectionKind::Group(name) => SharedString::from(format!("conn-sec-group-{name}")),
         SectionKind::Engine(_) | SectionKind::Env(_) => {
-            SharedString::from(format!("{id_scope}-sec-{}", section.key))
+            SharedString::from(format!("conn-sec-{key}"))
         }
     };
-    let toggle_key = section.key.clone();
-    let count = section.items.len();
+    let toggle_key = key.to_string();
 
-    let header_icon = match &section.kind {
+    let header_icon = match kind {
         SectionKind::Favorites => Some((IconName::StarFill, p.warning)),
         SectionKind::Group(_) => Some((
             if collapsed {
@@ -361,8 +389,8 @@ pub(super) fn render_section(
         SectionKind::Ungrouped | SectionKind::Engine(_) | SectionKind::Env(_) => None,
     };
 
-    let group_name = match &section.kind {
-        SectionKind::Group(name) if interactive && section.show_header => Some(name.clone()),
+    let group_name = match kind {
+        SectionKind::Group(name) => Some(name.clone()),
         _ => None,
     };
     let renaming = group_name.is_some()
@@ -378,19 +406,19 @@ pub(super) fn render_section(
     } else {
         None
     };
-    let into_target = match &section.kind {
+    let into_target = match kind {
         SectionKind::Group(name) => Some(Some(name.clone())),
         SectionKind::Ungrouped => Some(None),
         _ => None,
     }
-    .filter(|_| interactive && section.show_header && shell.can_drop_into_groups(cx))
+    .filter(|_| shell.can_drop_into_groups(cx))
     .map(|group| ConnDropTarget::Row(DropPos::IntoGroup(group)));
-    let group_target = match &section.kind {
+    let group_target = match kind {
         SectionKind::Group(name) => Some(ConnDropTarget::GroupHeader(name.clone())),
         SectionKind::Ungrouped => Some(ConnDropTarget::GroupEnd),
         _ => None,
     }
-    .filter(|_| interactive && section.show_header && shell.can_drag_groups(cx));
+    .filter(|_| shell.can_drag_groups(cx));
     let header_lit = into_target.is_some() && conn_drop == into_target.as_ref();
     let header_bar = group_target.is_some() && conn_drop == group_target.as_ref();
     let drag_group = group_name.clone().filter(|_| shell.can_drag_groups(cx));
@@ -460,7 +488,7 @@ pub(super) fn render_section(
                 .truncate()
                 .type_role(TypeRole::GroupLabel)
                 .text_color(rgb(p.muted))
-                .child(section.title.clone()),
+                .child(title.to_string()),
         )
         .child(
             div()
@@ -523,10 +551,10 @@ pub(super) fn render_section(
     div()
         .flex()
         .flex_col()
-        .when(section.show_header && !renaming, |d| d.child(header))
+        .when(!renaming, |d| d.child(header))
         .when(renaming, |d| d.child(group_edit_row(shell, p)))
         .when(
-            interactive && !collapsed && group_name.is_some() && count == 0,
+            !collapsed && group_name.is_some() && count == 0,
             |d| {
                 d.child(
                     div()
@@ -548,57 +576,64 @@ pub(super) fn render_section(
                 )
             },
         )
-        .when(!collapsed, |d| {
-            let prefix = match (id_scope, in_favorites) {
-                ("pin", true) => "pin-fav",
-                ("pin", false) => "pin-row",
-                (_, true) => "fav",
-                (_, false) => "row",
-            };
-            let draggable = interactive && !in_favorites && shell.can_drop_into_groups(cx);
-            let reorder = draggable && shell.can_drag_connections(cx);
-            let dragged = shell.conn_dragging.as_deref().filter(|_| cx.has_active_drag());
-            d.children(section.items.into_iter().map(|conn| {
-                let selected = shell.state.selected_connection() == Some(conn.id.as_str());
-                let badge = shell.state.connection_badge_count(&conn.id);
-                let bar = match conn_drop {
-                    Some(ConnDropTarget::Row(DropPos::Before(t))) if reorder && *t == conn.id => {
-                        Some(true)
-                    }
-                    Some(ConnDropTarget::Row(DropPos::After(t))) if reorder && *t == conn.id => {
-                        Some(false)
-                    }
-                    _ => None,
-                };
-                connection_row(
-                    p,
-                    ConnRowProps {
-                        prefix,
-                        conn,
-                        selected,
-                        pending_approvals: badge,
-                        groups: &shell.connection_groups,
-                        draggable,
-                        reorder,
-                        dimmed: draggable && dragged == Some(conn.id.as_str()),
-                        bar,
-                        status: match shell.databases.get(&conn.id) {
-                            Some(Loadable::Loading) => {
-                                Some((IconName::RefreshCw, p.muted, "Connecting…"))
-                            }
-                            Some(Loadable::Failed(LoadError::HostKeyUnknown { .. })) => {
-                                Some((IconName::KeyRound, p.danger, "SSH host key"))
-                            }
-                            Some(Loadable::Failed(_)) => {
-                                Some((IconName::CircleAlert, p.danger, "Connection error"))
-                            }
-                            _ => None,
-                        },
-                    },
-                    cx,
-                )
-            }))
-        })
+}
+
+/// One connection row of section `section_key` at tree `depth`, with its drag and drop.
+pub(super) fn section_connection_row(
+    shell: &Shell,
+    p: &Palette,
+    section_key: &str,
+    conn: &ConnectionConfig,
+    depth: usize,
+    open: Option<bool>,
+    cx: &Context<Shell>,
+) -> AnyElement {
+    let in_favorites = section_key == FAVORITES_SECTION_KEY;
+    let conn_drop = if cx.has_active_drag() {
+        shell.conn_drop.as_ref()
+    } else {
+        None
+    };
+    let prefix = if in_favorites { "fav" } else { "row" };
+    let draggable = !in_favorites && shell.can_drop_into_groups(cx);
+    let reorder = draggable && shell.can_drag_connections(cx);
+    let dragged = shell.conn_dragging.as_deref().filter(|_| cx.has_active_drag());
+    let selected = shell.state.selected_connection() == Some(conn.id.as_str());
+    let badge = shell.state.connection_badge_count(&conn.id);
+    let bar = match conn_drop {
+        Some(ConnDropTarget::Row(DropPos::Before(t))) if reorder && *t == conn.id => Some(true),
+        Some(ConnDropTarget::Row(DropPos::After(t))) if reorder && *t == conn.id => Some(false),
+        _ => None,
+    };
+    connection_row(
+        p,
+        ConnRowProps {
+            prefix,
+            conn,
+            section: section_key.to_string(),
+            depth,
+            open,
+            selected,
+            pending_approvals: badge,
+            groups: &shell.connection_groups,
+            draggable,
+            reorder,
+            dimmed: draggable && dragged == Some(conn.id.as_str()),
+            bar,
+            status: match shell.databases.get(&conn.id) {
+                Some(Loadable::Loading) => Some((IconName::RefreshCw, p.muted, "Connecting…")),
+                Some(Loadable::Failed(LoadError::HostKeyUnknown { .. })) => {
+                    Some((IconName::KeyRound, p.danger, "SSH host key"))
+                }
+                Some(Loadable::Failed(_)) => {
+                    Some((IconName::CircleAlert, p.danger, "Connection error"))
+                }
+                _ => None,
+            },
+        },
+        cx,
+    )
+    .into_any_element()
 }
 
 /// The inline group-name input (new group or rename) with its error under it.
@@ -628,6 +663,9 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
     let ConnRowProps {
         prefix,
         conn,
+        section,
+        depth,
+        open,
         groups,
         selected,
         pending_approvals,
@@ -644,6 +682,18 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
     let button_menu = connection_menu(row_weak, conn, groups.to_vec());
     let group = SharedString::from(format!("{prefix}-conn-{}", conn.id));
     let is_fav = conn.favorite;
+    let (chevron_section, chevron_conn) = (section.clone(), conn.id.clone());
+    let chevron = tree_chevron(open, palette(cx).muted)
+        .id(SharedString::from(format!("{prefix}-chevron-{}", conn.id)))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            match open {
+                Some(true) => {
+                    this.toggle_tree_row(format!("{chevron_section}|{chevron_conn}"), cx)
+                }
+                _ => this.expand_connection(&chevron_section, chevron_conn.clone(), cx),
+            }
+        }));
 
     div()
         .id(group.clone())
@@ -652,8 +702,9 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
         .flex()
         .items_center()
         .h(ui_rem(ROW_HEIGHT))
-        .mx(px(6.))
-        .px_2()
+        .mx(ui_rem(6.))
+        .pl(ui_rem(8. + INDENT * depth as f32))
+        .pr(ui_rem(8.))
         .corner_md()
         .type_role(TypeRole::Body)
         .cursor_pointer()
@@ -662,11 +713,7 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
         .when(dimmed, |d| d.opacity(0.35))
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             this.focus.focus(window, cx);
-            this.select_connection(id.clone(), cx);
-            // select_connection refuses while a modal is open or a data file is dirty.
-            if this.state.selected_connection() == Some(id.as_str()) {
-                this.open_right_dock_tab(RightDockTab::Database, cx);
-            }
+            this.click_connection(&section, id.clone(), cx);
         }))
         .when(draggable, |d| {
             let weak = cx.entity().downgrade();
@@ -719,6 +766,7 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
                 .flex()
                 .items_center()
                 .gap(ui_rem(9.))
+                .child(div().flex_none().mr(ui_rem(-3.)).child(chevron))
                 .child(engine_badge(conn.engine, px(15. * ui_scale_factor(cx)), cx))
                 .child(
                     div()

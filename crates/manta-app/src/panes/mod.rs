@@ -1,6 +1,7 @@
 //! Root view: Explorer | Workspace (or ConnectionHub) | RightDock, in resizable panes.
 
 pub(crate) mod database_panel;
+mod db_tree_view;
 mod explorer_pane;
 mod sidebar;
 pub(crate) mod workspace_pane;
@@ -240,16 +241,24 @@ pub struct Shell {
     pub(crate) conn_filter: Entity<InputState>,
     /// Inline Explorer filter across saved queries, tables, views, routines, and agents.
     pub(crate) tree_filter: Entity<InputState>,
-    /// Inline filename input for creating a new `.sql` file in a linked SQL folder.
-    pub(crate) new_sql_input: Option<(WorktreeKey, Entity<InputState>, Subscription)>,
-    /// Inline folder name input for creating a custom virtual table folder for an object.
-    pub(crate) new_folder_input: Option<(WorktreeKey, String, Entity<InputState>, Subscription)>,
+    /// Inline filename input for creating a new `.sql` file in a linked SQL folder, with the
+    /// sidebar section it draws in.
+    pub(crate) new_sql_input: Option<(WorktreeKey, String, Entity<InputState>, Subscription)>,
+    /// Inline folder name input for creating a custom virtual table folder for an object
+    /// (key, object, sidebar section it draws in, input).
+    pub(crate) new_folder_input:
+        Option<(WorktreeKey, String, String, Entity<InputState>, Subscription)>,
     /// Pending inline confirmation before deleting a non-empty virtual table folder.
     pub(crate) confirm_delete_folder: Option<(WorktreeKey, String)>,
     /// Tree row ids whose open state differs from `db_tree::default_open`.
     tree_toggled: HashSet<String>,
     /// Connection whose first activated database should be expanded in the tree: (section, conn).
     pending_tree_section: Option<(String, String)>,
+    /// The sidebar tree's rows as of its last render, and the virtual list over them.
+    tree_rows: Vec<manta_app::db_tree::TreeRow>,
+    tree_list: ListState,
+    /// The sidebar sections of the tree's last render by key: kind and connection count.
+    tree_sections: HashMap<String, (manta_app::connection_org::SectionKind, usize)>,
     /// Whether the bottom-left Explorer Help popover is open.
     pub(crate) help_menu_open: bool,
     /// Brief "Copied" feedback shown on the Explorer footer version label after copying info.
@@ -551,7 +560,9 @@ impl Shell {
         };
         let this = cx.entity();
         let explorer_slot = cx.new(|cx| ShellSlot::new(&this, sidebar::render, true, cx));
-        let database_slot = cx.new(|cx| ShellSlot::new(&this, database_panel::render, false, cx));
+        let database_slot = cx.new(|cx| {
+            ShellSlot::new(&this, |s, w, cx| database_panel::render(s, w, cx), false, cx)
+        });
         let right_dock = RightDockState {
             open: ui_prefs.right_panel_open,
             tab: ui_prefs.right_panel_tab,
@@ -566,6 +577,9 @@ impl Shell {
             confirm_delete_folder: None,
             tree_toggled: HashSet::new(),
             pending_tree_section: None,
+            tree_rows: Vec::new(),
+            tree_list: ListState::new(0, ListAlignment::Top, px(200.)),
+            tree_sections: HashMap::new(),
             help_menu_open: false,
             version_copied: false,
             version_copied_seq: 0,
@@ -5648,8 +5662,6 @@ impl Shell {
         }
     }
 
-    // Used by the sidebar tree (Task 5).
-    #[allow(dead_code)]
     pub(crate) fn expand_connection(&mut self, section: &str, conn_id: String, cx: &mut Context<Self>) {
         self.set_tree_row_open(&format!("{section}|{conn_id}"), true);
         if matches!(self.databases.get(&conn_id), None | Some(Loadable::Failed(_))) {
@@ -5658,8 +5670,6 @@ impl Shell {
         cx.notify();
     }
 
-    // Used by the sidebar tree (Task 5).
-    #[allow(dead_code)]
     pub(crate) fn expand_database(&mut self, section: &str, key: WorktreeKey, cx: &mut Context<Self>) {
         self.set_tree_row_open(&format!("{section}|{}|{}", key.connection_id, key.database), true);
         if !matches!(
@@ -5672,8 +5682,6 @@ impl Shell {
         cx.notify();
     }
 
-    // Used by the sidebar tree (Task 5).
-    #[allow(dead_code)]
     pub(crate) fn click_connection(&mut self, section: &str, conn_id: String, cx: &mut Context<Self>) {
         self.pending_tree_section = Some((section.to_string(), conn_id.clone()));
         self.select_connection(conn_id.clone(), cx);
@@ -5681,31 +5689,23 @@ impl Shell {
         cx.notify();
     }
 
-    // Used by the sidebar tree (Task 5).
-    #[allow(dead_code)]
     pub(crate) fn click_database(&mut self, section: &str, key: WorktreeKey, cx: &mut Context<Self>) {
         self.select_worktree(key.clone(), cx);
         self.set_tree_row_open(&format!("{section}|{}|{}", key.connection_id, key.database), true);
         cx.notify();
     }
 
-    // Used by the sidebar tree (Task 5).
-    #[allow(dead_code)]
     pub(crate) fn collapse_all_tree(&mut self, cx: &mut Context<Self>) {
         self.tree_toggled.clear();
         cx.notify();
     }
 
-    // Used by the sidebar tree (Task 5).
-    #[allow(dead_code)]
     pub(crate) fn refresh_database(&mut self, key: WorktreeKey, cx: &mut Context<Self>) {
         self.load_objects(key.clone(), cx);
         self.refresh_linked_sql_folder(&key, cx);
     }
 
     /// Selects `key` unless already active; false when the select was refused (modal, dirty file).
-    // Used by the sidebar tree (Task 5).
-    #[allow(dead_code)]
     pub(crate) fn ensure_worktree_active(&mut self, key: &WorktreeKey, cx: &mut Context<Self>) -> bool {
         if self.state.active_worktree_key() != Some(key) {
             self.select_worktree(key.clone(), cx);
@@ -6227,6 +6227,7 @@ impl Shell {
     pub(crate) fn start_new_linked_sql_file(
         &mut self,
         key: WorktreeKey,
+        section: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -6237,7 +6238,7 @@ impl Shell {
                 this.confirm_new_linked_sql_file(window, cx);
             }
         });
-        self.new_sql_input = Some((key, input, sub));
+        self.new_sql_input = Some((key, section, input, sub));
         cx.notify();
     }
 
@@ -6251,7 +6252,7 @@ impl Shell {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((key, input, _)) = self.new_sql_input.take() else {
+        let Some((key, _, input, _)) = self.new_sql_input.take() else {
             return;
         };
         let raw_name = input.read(cx).value().trim().to_string();
@@ -6283,6 +6284,7 @@ impl Shell {
         &mut self,
         key: WorktreeKey,
         object: String,
+        section: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -6293,7 +6295,7 @@ impl Shell {
                 this.confirm_new_table_folder(window, cx);
             }
         });
-        self.new_folder_input = Some((key, object, input, sub));
+        self.new_folder_input = Some((key, object, section, input, sub));
         cx.notify();
     }
 
@@ -6307,7 +6309,7 @@ impl Shell {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((key, object, input, _)) = self.new_folder_input.take() else {
+        let Some((key, object, _, input, _)) = self.new_folder_input.take() else {
             return;
         };
         let folder = input.read(cx).value().trim().to_string();

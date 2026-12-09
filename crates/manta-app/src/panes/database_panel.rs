@@ -33,9 +33,26 @@ use super::explorer_pane::{approval_badge, database_error, render_header_menu, r
 use crate::views::routine_view::routine_icon;
 use manta_app::ui::components::{COUNT_CHIP_ALPHA, empty_view, ghost_button, icon_button, section_label};
 
-const INDENT: f32 = 12.;
+pub(super) const INDENT: f32 = 12.;
 
 const PREFIX: &str = "dbpanel";
+
+/// Runs `act` on the shell once `key` is the active database (a tree action in another database
+/// selects it first); skips it when the select is refused (modal, dirty data file).
+pub(super) fn in_db(
+    shell: &WeakEntity<Shell>,
+    key: &WorktreeKey,
+    cx: &mut App,
+    act: impl FnOnce(&mut Shell, &mut Context<Shell>),
+) {
+    shell
+        .update(cx, |this, cx| {
+            if this.ensure_worktree_active(key, cx) {
+                act(this, cx);
+            }
+        })
+        .ok();
+}
 
 fn selected(shell: &Shell) -> Option<&ConnectionConfig> {
     shell
@@ -361,9 +378,15 @@ fn render_active_database_tree(
 
     div()
         .pb_2()
-        .child(saved_queries(shell, key, &filtered, cx))
-        .child(linked_sql_folder_section(shell, key, tree_query, cx))
-        .child(table_folders_section(shell, key, tree_query, cx))
+        .child(saved_queries(
+            shell,
+            key,
+            &filtered,
+            format!("saved:{}", key.as_slug()),
+            cx,
+        ))
+        .child(linked_sql_folder_section(shell, key, tree_query, "", cx))
+        .child(table_folders_section(shell, key, tree_query, "", cx))
         .child(object_tree(
             shell,
             conn,
@@ -401,26 +424,7 @@ pub(super) fn section_count_heading(
     cx: &Context<Shell>,
 ) -> Stateful<Div> {
     let p = palette(cx);
-    let label = if query_active && shown != total {
-        div()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .type_role(TypeRole::GroupLabel)
-            .text_color(rgb(p.muted))
-            .child(text.to_string())
-            .child(
-                div()
-                    .type_role(TypeRole::Micro)
-                    .text_color(rgb(p.text))
-                    .bg(with_alpha(p.muted, COUNT_CHIP_ALPHA))
-                    .corner_md()
-                    .px_1()
-                    .child(format!("{shown}/{total}")),
-            )
-    } else {
-        section_label(text, Some(total), cx)
-    };
+    let label = count_label(text, shown, total, query_active, cx);
     let toggle_key = collapse_key.clone();
     div()
         .id(SharedString::from(format!("tree-sec-{collapse_key}")))
@@ -454,10 +458,42 @@ pub(super) fn section_count_heading(
         .children(action)
 }
 
-fn saved_queries(
+/// A heading's `GroupLabel` text with its count chip: `shown/total` while a filter hides some.
+pub(super) fn count_label(
+    text: &str,
+    shown: usize,
+    total: usize,
+    query_active: bool,
+    cx: &App,
+) -> Div {
+    if !(query_active && shown != total) {
+        return section_label(text, Some(total), cx);
+    }
+    let p = palette(cx);
+    div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .type_role(TypeRole::GroupLabel)
+        .text_color(rgb(p.muted))
+        .child(text.to_string())
+        .child(
+            div()
+                .type_role(TypeRole::Micro)
+                .text_color(rgb(p.text))
+                .bg(with_alpha(p.muted, COUNT_CHIP_ALPHA))
+                .corner_md()
+                .px_1()
+                .child(format!("{shown}/{total}")),
+        )
+}
+
+/// The Saved queries heading (opening on `collapse_key`) and its rows.
+pub(super) fn saved_queries(
     shell: &Shell,
     key: &WorktreeKey,
     filtered: &FilteredExplorer,
+    collapse_key: String,
     cx: &Context<Shell>,
 ) -> Div {
     let p = palette(cx);
@@ -525,7 +561,9 @@ fn saved_queries(
                 .hover(|s| s.bg(rgb(p.hover)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.focus.focus(window, cx);
-                    this.open_saved_query(&open_key, &open_id, cx);
+                    if this.ensure_worktree_active(&open_key, cx) {
+                        this.open_saved_query(&open_key, &open_id, cx);
+                    }
                 }))
                 .child(
                     div()
@@ -552,7 +590,6 @@ fn saved_queries(
     if rows.is_empty() {
         return div();
     }
-    let collapse_key = format!("saved:{}", key.as_slug());
     let collapsed = !filtered.query_active && !shell.tree_node_open(&collapse_key);
     div()
         .child(section_count_heading(
@@ -718,7 +755,7 @@ fn object_tree(
     }
 }
 
-fn kind_icon(kind: &str) -> IconName {
+pub(super) fn kind_icon(kind: &str) -> IconName {
     if kind.contains("view") {
         IconName::Eye
     } else {
@@ -738,6 +775,59 @@ struct SchemaGroupCtx<'a> {
     active_object: Option<&'a str>,
     object_totals: &'a HashMap<(Option<String>, String), usize>,
     routine_totals: &'a HashMap<(Option<String>, manta_core::driver::RoutineKind), usize>,
+}
+
+/// A schema row's right-click menu (not on Redis / MongoDB); each action selects `key` first.
+pub(super) fn schema_context_menu(
+    shell: WeakEntity<Shell>,
+    key: WorktreeKey,
+    schema: String,
+) -> impl Fn(Menu, &mut Window, &mut Context<Menu>) -> Menu + 'static {
+    move |menu, _, _| {
+        let (weak_er, wk_er, sc_er) = (shell.clone(), key.clone(), schema.clone());
+        let (weak_compare, wk_compare, sc_compare) = (shell.clone(), key.clone(), schema.clone());
+        let (weak_dup, wk_dup, sc_dup) = (shell.clone(), key.clone(), schema.clone());
+        menu.item(
+            MenuItem::new("View ER Diagram")
+                .icon(IconName::Network)
+                .on_click(move |_, window, cx| {
+                    in_db(&weak_er, &wk_er, cx, |this, cx| {
+                        this.focus.focus(window, cx);
+                        this.open_er_diagram(wk_er.clone(), Some(sc_er.clone()), window, cx);
+                    });
+                }),
+        )
+        .item(
+            MenuItem::new("Compare & Sync…")
+                .icon(IconName::GitCompare)
+                .on_click(move |_, window, cx| {
+                    in_db(&weak_compare, &wk_compare, cx, |this, cx| {
+                        this.focus.focus(window, cx);
+                        this.open_compare_sync(
+                            wk_compare.clone(),
+                            Some(sc_compare.clone()),
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+        )
+        .item(
+            MenuItem::new("Duplicate / Transfer Tables…")
+                .icon(IconName::Copy)
+                .on_click(move |_, window, cx| {
+                    in_db(&weak_dup, &wk_dup, cx, |this, cx| {
+                        this.focus.focus(window, cx);
+                        this.open_database_transfer_dialog(
+                            wk_dup.clone(),
+                            Some(sc_dup.clone()),
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+        )
+    }
 }
 
 fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
@@ -794,72 +884,12 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
                 )
                 .child(div().flex_1().min_w_0().truncate().child(schema.clone()));
             let header = if has_context_menu {
-                let weak_er = weak_shell.clone();
-                let wk_er = key.clone();
-                let sc_er = schema.clone();
                 schema_row
-                    .context_menu(move |menu, _, _| {
-                        let weak_er = weak_er.clone();
-                        let wk_er = wk_er.clone();
-                        let sc_er = sc_er.clone();
-                        let weak_compare = weak_er.clone();
-                        let wk_compare = wk_er.clone();
-                        let sc_compare = sc_er.clone();
-                        let weak_dup = weak_er.clone();
-                        let wk_dup = wk_er.clone();
-                        let sc_dup = sc_er.clone();
-                        menu.item(
-                            MenuItem::new("View ER Diagram")
-                                .icon(IconName::Network)
-                                .on_click(move |_, window, cx| {
-                                    weak_er
-                                        .update(cx, |this, cx| {
-                                            this.focus.focus(window, cx);
-                                            this.open_er_diagram(
-                                                wk_er.clone(),
-                                                Some(sc_er.clone()),
-                                                window,
-                                                cx,
-                                            );
-                                        })
-                                        .ok();
-                                }),
-                        )
-                        .item(
-                            MenuItem::new("Compare & Sync…")
-                                .icon(IconName::GitCompare)
-                                .on_click(move |_, window, cx| {
-                                    weak_compare
-                                        .update(cx, |this, cx| {
-                                            this.focus.focus(window, cx);
-                                            this.open_compare_sync(
-                                                wk_compare.clone(),
-                                                Some(sc_compare.clone()),
-                                                window,
-                                                cx,
-                                            );
-                                        })
-                                        .ok();
-                                }),
-                        )
-                        .item(
-                            MenuItem::new("Duplicate / Transfer Tables…")
-                                .icon(IconName::Copy)
-                                .on_click(move |_, window, cx| {
-                                    weak_dup
-                                        .update(cx, |this, cx| {
-                                            this.focus.focus(window, cx);
-                                            this.open_database_transfer_dialog(
-                                                wk_dup.clone(),
-                                                Some(sc_dup.clone()),
-                                                window,
-                                                cx,
-                                            );
-                                        })
-                                        .ok();
-                                }),
-                        )
-                    })
+                    .context_menu(schema_context_menu(
+                        weak_shell.clone(),
+                        key.clone(),
+                        schema.clone(),
+                    ))
                     .into_any_element()
             } else {
                 schema_row.into_any_element()
@@ -913,58 +943,24 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
                     .when(!collapsed, |d| {
                         d.children(kind.objects.iter().map(|name| {
                             let object = object_ref(engine, group.schema.as_deref(), name);
-                            let menu_object = object.clone();
-                            let target = key.clone();
-                            let payload = DraggedObject {
-                                key: key.clone(),
-                                object: object.clone(),
-                                icon,
-                            };
                             let is_active = active_object == Some(object.as_str());
-                            row(depth)
-                                .id(SharedString::from(format!(
-                                    "object-{}-{object}",
-                                    key.as_slug()
-                                )))
-                                .cursor_pointer()
-                                .when(is_active, |r| r.bg(rgb(p.selected)))
-                                .when(!is_active, |r| r.hover(|s| s.bg(rgb(p.hover))))
-                                .child(
-                                    Icon::new(icon).size(ui_rem(14.)).text_color(rgb(if is_active {
-                                        p.accent
-                                    } else {
-                                        p.muted
-                                    })),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .when(is_active, |d| {
-                                            d.font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(p.text))
-                                        })
-                                        .child(name.clone()),
-                                )
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                    this.focus.focus(window, cx);
-                                    this.open_object(&target, object.clone(), cx);
-                                }))
-                                .on_drag(payload, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
-                                .context_menu(object_context_menu(
-                                    weak_shell.clone(),
-                                    ObjectMenuCtx {
-                                        key: key.clone(),
-                                        engine,
-                                        object: menu_object,
-                                        open_icon: icon,
-                                        is_table,
-                                        read_only,
-                                        has_focus,
-                                    },
-                                ))
-                                .into_any_element()
+                            object_row(
+                                row(depth),
+                                name,
+                                is_active,
+                                None,
+                                ObjectMenuCtx {
+                                    key: key.clone(),
+                                    section: String::new(),
+                                    engine,
+                                    object,
+                                    open_icon: icon,
+                                    is_table,
+                                    read_only,
+                                    has_focus,
+                                },
+                                cx,
+                            )
                         }))
                     })
             }))
@@ -993,17 +989,17 @@ fn schema_group(ctx: SchemaGroupCtx<'_>, cx: &Context<Shell>) -> Div {
                         d.children(
                             g.items
                                 .into_iter()
-                                .map(|r| routine_row(&weak_shell, key, depth, icon, r, cx)),
+                                .map(|r| routine_row(row(depth), key, icon, r, cx)),
                         )
                     })
             }))
         })
 }
 
-fn routine_row(
-    shell: &WeakEntity<Shell>,
+/// A routine row on `base`: icon, name with signature / table, click to open, routine menu.
+pub(super) fn routine_row(
+    base: Div,
     key: &WorktreeKey,
-    depth: usize,
     icon: IconName,
     routine: RoutineInfo,
     cx: &Context<Shell>,
@@ -1016,8 +1012,7 @@ fn routine_row(
     };
     let target = key.clone();
     let open = routine.clone();
-    row(depth)
-        .id(SharedString::from(format!(
+    base.id(SharedString::from(format!(
             "routine-{}-{routine:?}",
             key.as_slug()
         )))
@@ -1042,10 +1037,12 @@ fn routine_row(
         )
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             this.focus.focus(window, cx);
-            this.open_routine(&target, open.clone(), cx);
+            if this.ensure_worktree_active(&target, cx) {
+                this.open_routine(&target, open.clone(), cx);
+            }
         }))
         .context_menu(routine_context_menu(
-            shell.clone(),
+            cx.entity().downgrade(),
             key.clone(),
             routine,
             icon,
@@ -1053,7 +1050,7 @@ fn routine_row(
         .into_any_element()
 }
 
-fn routine_context_menu(
+pub(super) fn routine_context_menu(
     shell: WeakEntity<Shell>,
     key: WorktreeKey,
     routine: RoutineInfo,
@@ -1068,31 +1065,25 @@ fn routine_context_menu(
             MenuItem::new("Open")
                 .icon(open_icon)
                 .on_click(move |_, window, cx| {
-                    shell_open
-                        .update(cx, |this, cx| {
-                            this.focus.focus(window, cx);
-                            this.open_routine(&key_open, r_open.clone(), cx);
-                        })
-                        .ok();
+                    in_db(&shell_open, &key_open, cx, |this, cx| {
+                        this.focus.focus(window, cx);
+                        this.open_routine(&key_open, r_open.clone(), cx);
+                    });
                 }),
         )
         .item(
             MenuItem::new("Open in Query")
                 .icon(IconName::SquareCode)
                 .on_click(move |_, _, cx| {
-                    shell_query
-                        .update(cx, |this, cx| {
-                            let key = key_query.clone();
-                            this.with_routine_ddl(
-                                &key_query,
-                                r_query.clone(),
-                                move |this, ddl, cx| {
-                                    this.open_query_with(&key, ddl, None, None, cx)
-                                },
-                                cx,
-                            );
-                        })
-                        .ok();
+                    in_db(&shell_query, &key_query, cx, |this, cx| {
+                        let key = key_query.clone();
+                        this.with_routine_ddl(
+                            &key_query,
+                            r_query.clone(),
+                            move |this, ddl, cx| this.open_query_with(&key, ddl, None, None, cx),
+                            cx,
+                        );
+                    });
                 }),
         )
         .separator()
@@ -1107,39 +1098,93 @@ fn routine_context_menu(
             MenuItem::new("Copy DDL")
                 .icon(IconName::Copy)
                 .on_click(move |_, _, cx| {
-                    shell_ddl
-                        .update(cx, |this, cx| {
-                            this.with_routine_ddl(
-                                &key_ddl,
-                                r_ddl.clone(),
-                                |_, ddl, cx| cx.write_to_clipboard(ClipboardItem::new_string(ddl)),
-                                cx,
-                            );
-                        })
-                        .ok();
+                    in_db(&shell_ddl, &key_ddl, cx, |this, cx| {
+                        this.with_routine_ddl(
+                            &key_ddl,
+                            r_ddl.clone(),
+                            |_, ddl, cx| cx.write_to_clipboard(ClipboardItem::new_string(ddl)),
+                            cx,
+                        );
+                    });
                 }),
         )
     }
 }
 
-struct ObjectMenuCtx {
-    key: WorktreeKey,
-    engine: EngineKind,
-    object: String,
-    open_icon: IconName,
-    is_table: bool,
-    read_only: bool,
-    /// Whether a pane is focused, so a table can open beside it.
-    has_focus: bool,
+/// An object row on `base`: icon, name (highlighted when it is the active tab's object), drag
+/// payload, click to open its data and the object menu; acting selects its database first.
+/// `trailing` goes after the name.
+pub(super) fn object_row(
+    base: Div,
+    name: &str,
+    is_active: bool,
+    trailing: Option<Div>,
+    ctx: ObjectMenuCtx,
+    cx: &Context<Shell>,
+) -> AnyElement {
+    let p = palette(cx);
+    let (icon, target, object) = (ctx.open_icon, ctx.key.clone(), ctx.object.clone());
+    let payload = DraggedObject {
+        key: ctx.key.clone(),
+        object: ctx.object.clone(),
+        icon,
+    };
+    base.id(SharedString::from(format!(
+        "object-{}-{}",
+        ctx.key.as_slug(),
+        ctx.object
+    )))
+    .cursor_pointer()
+    .when(is_active, |r| r.bg(rgb(p.selected)))
+    .when(!is_active, |r| r.hover(|s| s.bg(rgb(p.hover))))
+    .child(
+        Icon::new(icon)
+            .size(ui_rem(14.))
+            .text_color(rgb(if is_active { p.accent } else { p.muted })),
+    )
+    .child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .when(is_active, |d| {
+                d.font_weight(FontWeight::SEMIBOLD).text_color(rgb(p.text))
+            })
+            .child(name.to_string()),
+    )
+    .children(trailing)
+    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+        this.focus.focus(window, cx);
+        if this.ensure_worktree_active(&target, cx) {
+            this.open_object(&target, object.clone(), cx);
+        }
+    }))
+    .on_drag(payload, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+    .context_menu(object_context_menu(cx.entity().downgrade(), ctx))
+    .into_any_element()
 }
 
-fn object_context_menu(
+pub(super) struct ObjectMenuCtx {
+    pub key: WorktreeKey,
+    /// Sidebar section of the row (`""` in the Database panel): inline editors draw only there.
+    pub section: String,
+    pub engine: EngineKind,
+    pub object: String,
+    pub open_icon: IconName,
+    pub is_table: bool,
+    pub read_only: bool,
+    /// Whether a pane is focused, so a table can open beside it.
+    pub has_focus: bool,
+}
+
+pub(super) fn object_context_menu(
     shell: WeakEntity<Shell>,
     ctx: ObjectMenuCtx,
 ) -> impl Fn(Menu, &mut Window, &mut Context<Menu>) -> Menu + 'static {
     move |menu, _, cx| {
         let ObjectMenuCtx {
             key,
+            section,
             engine,
             object,
             open_icon,
@@ -1158,12 +1203,10 @@ fn object_context_menu(
                 MenuItem::new("Open Data")
                     .icon(*open_icon)
                     .on_click(move |_, window, cx| {
-                        shell_open
-                            .update(cx, |this, cx| {
-                                this.focus.focus(window, cx);
-                                this.open_object(&key_open, obj_open.clone(), cx);
-                            })
-                            .ok();
+                        in_db(&shell_open, &key_open, cx, |this, cx| {
+                            this.focus.focus(window, cx);
+                            this.open_object(&key_open, obj_open.clone(), cx);
+                        });
                     }),
             )
             .item(
@@ -1171,57 +1214,51 @@ fn object_context_menu(
                     .icon(IconName::Columns2)
                     .disabled(!*has_focus)
                     .on_click(move |_, window, cx| {
-                        shell_beside
-                            .update(cx, |this, cx| {
-                                this.focus.focus(window, cx);
-                                let Some(target) = this
-                                    .state
-                                    .worktree(&key_beside)
-                                    .and_then(|wt| wt.active_tab())
-                                else {
-                                    return;
-                                };
-                                this.open_object_beside(
-                                    &key_beside,
-                                    obj_beside.clone(),
-                                    target,
-                                    SplitSide::Right,
-                                    window,
-                                    cx,
-                                );
-                            })
-                            .ok();
+                        in_db(&shell_beside, &key_beside, cx, |this, cx| {
+                            this.focus.focus(window, cx);
+                            let Some(target) = this
+                                .state
+                                .worktree(&key_beside)
+                                .and_then(|wt| wt.active_tab())
+                            else {
+                                return;
+                            };
+                            this.open_object_beside(
+                                &key_beside,
+                                obj_beside.clone(),
+                                target,
+                                SplitSide::Right,
+                                window,
+                                cx,
+                            );
+                        });
                     }),
             )
             .item(
                 MenuItem::new("Open Structure")
                     .icon(IconName::TableProperties)
                     .on_click(move |_, window, cx| {
-                        shell_struct
-                            .update(cx, |this, cx| {
-                                this.focus.focus(window, cx);
-                                this.open_object_structure(
-                                    key_struct.clone(),
-                                    obj_struct.clone(),
-                                    window,
-                                    cx,
-                                );
-                            })
-                            .ok();
+                        in_db(&shell_struct, &key_struct, cx, |this, cx| {
+                            this.focus.focus(window, cx);
+                            this.open_object_structure(
+                                key_struct.clone(),
+                                obj_struct.clone(),
+                                window,
+                                cx,
+                            );
+                        });
                     }),
             )
             .item(
                 MenuItem::new("New Query")
                     .icon(IconName::SquareCode)
                     .on_click(move |_, _, cx| {
-                        shell_query
-                            .update(cx, |this, cx| {
-                                let (schema, name) = split_object_ref(engine, &obj_query);
-                                let qualified = quote_qualified(engine, schema, name);
-                                let sql = format!("SELECT * FROM {qualified} LIMIT 100;\n");
-                                this.open_query_with(&key_query, sql, None, None, cx);
-                            })
-                            .ok();
+                        in_db(&shell_query, &key_query, cx, |this, cx| {
+                            let (schema, name) = split_object_ref(engine, &obj_query);
+                            let qualified = quote_qualified(engine, schema, name);
+                            let sql = format!("SELECT * FROM {qualified} LIMIT 100;\n");
+                            this.open_query_with(&key_query, sql, None, None, cx);
+                        });
                     }),
             );
         if *is_table {
@@ -1233,16 +1270,14 @@ fn object_context_menu(
                     MenuItem::new("Export Table…")
                         .icon(IconName::Download)
                         .on_click(move |_, window, cx| {
-                            shell_exp
-                                .update(cx, |this, cx| {
-                                    this.export_table(
-                                        key_exp.clone(),
-                                        obj_exp.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                })
-                                .ok();
+                            in_db(&shell_exp, &key_exp, cx, |this, cx| {
+                                this.export_table(
+                                    key_exp.clone(),
+                                    obj_exp.clone(),
+                                    window,
+                                    cx,
+                                );
+                            });
                         }),
                 )
                 .item(
@@ -1250,17 +1285,15 @@ fn object_context_menu(
                         .icon(IconName::Upload)
                         .disabled(*read_only)
                         .on_click(move |_, window, cx| {
-                            shell_imp
-                                .update(cx, |this, cx| {
-                                    this.start_import_picker(
-                                        key_imp.clone(),
-                                        Some(obj_imp.clone()),
-                                        false,
-                                        window,
-                                        cx,
-                                    );
-                                })
-                                .ok();
+                            in_db(&shell_imp, &key_imp, cx, |this, cx| {
+                                this.start_import_picker(
+                                    key_imp.clone(),
+                                    Some(obj_imp.clone()),
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            });
                         }),
                 )
                 .item({
@@ -1268,16 +1301,14 @@ fn object_context_menu(
                     MenuItem::new("Copy table to…")
                         .icon(IconName::ArrowLeftRight)
                         .on_click(move |_, window, cx| {
-                            shell_cp
-                                .update(cx, |this, cx| {
-                                    this.open_transfer_dialog(
-                                        key_cp.clone(),
-                                        obj_cp.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                })
-                                .ok();
+                            in_db(&shell_cp, &key_cp, cx, |this, cx| {
+                                this.open_transfer_dialog(
+                                    key_cp.clone(),
+                                    obj_cp.clone(),
+                                    window,
+                                    cx,
+                                );
+                            });
                         })
                 })
                 .separator();
@@ -1307,35 +1338,33 @@ fn object_context_menu(
                     MenuItem::new(label)
                         .icon(IconName::Folder)
                         .on_click(move |_, _, cx| {
-                            shell_f
-                                .update(cx, |this, cx| {
-                                    this.assign_table_folder(
-                                        &key_f,
-                                        folder.clone(),
-                                        obj_f.clone(),
-                                        cx,
-                                    );
-                                })
-                                .ok();
+                            in_db(&shell_f, &key_f, cx, |this, cx| {
+                                this.assign_table_folder(
+                                    &key_f,
+                                    folder.clone(),
+                                    obj_f.clone(),
+                                    cx,
+                                );
+                            });
                         }),
                 );
             }
             {
                 let (shell_nf, key_nf, obj_nf) = (shell.clone(), key.clone(), object.clone());
+                let section_nf = section.clone();
                 menu = menu.item(
                     MenuItem::new("New folder…")
                         .icon(IconName::Plus)
                         .on_click(move |_, window, cx| {
-                            shell_nf
-                                .update(cx, |this, cx| {
-                                    this.start_new_table_folder(
-                                        key_nf.clone(),
-                                        obj_nf.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                })
-                                .ok();
+                            in_db(&shell_nf, &key_nf, cx, |this, cx| {
+                                this.start_new_table_folder(
+                                    key_nf.clone(),
+                                    obj_nf.clone(),
+                                    section_nf.clone(),
+                                    window,
+                                    cx,
+                                );
+                            });
                         }),
                 );
             }
@@ -1345,11 +1374,9 @@ fn object_context_menu(
                     MenuItem::new("Remove from folder")
                         .icon(IconName::FolderOpen)
                         .on_click(move |_, _, cx| {
-                            shell_rm
-                                .update(cx, |this, cx| {
-                                    this.remove_table_folder_object(&key_rm, obj_rm.clone(), cx);
-                                })
-                                .ok();
+                            in_db(&shell_rm, &key_rm, cx, |this, cx| {
+                                this.remove_table_folder_object(&key_rm, obj_rm.clone(), cx);
+                            });
                         }),
                 );
             }
@@ -1365,17 +1392,15 @@ fn object_context_menu(
                         .icon(icon)
                         .disabled(*read_only)
                         .on_click(move |_, window, cx| {
-                            shell_op
-                                .update(cx, |this, cx| {
-                                    this.open_table_op(
-                                        kind,
-                                        key_op.clone(),
-                                        obj_op.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                })
-                                .ok();
+                            in_db(&shell_op, &key_op, cx, |this, cx| {
+                                this.open_table_op(
+                                    kind,
+                                    key_op.clone(),
+                                    obj_op.clone(),
+                                    window,
+                                    cx,
+                                );
+                            });
                         }),
                 );
             }
@@ -1384,10 +1409,13 @@ fn object_context_menu(
     }
 }
 
-fn linked_sql_folder_section(
+/// The linked SQL folder of `key` (or the Link button when none); its new-file input draws
+/// only in `section`.
+pub(super) fn linked_sql_folder_section(
     shell: &Shell,
     key: &WorktreeKey,
     tree_query: &str,
+    section: &str,
     cx: &Context<Shell>,
 ) -> Div {
     let p = palette(cx);
@@ -1427,12 +1455,12 @@ fn linked_sql_folder_section(
     let has_new_sql_input = shell
         .new_sql_input
         .as_ref()
-        .is_some_and(|(k, _, _)| k == key);
+        .is_some_and(|(k, sec, _, _)| k == key && sec == section);
     let force_expand = !q.is_empty() || has_new_sql_input;
     let collapse_key = format!("linked-sql:{}", key.as_slug());
     let collapsed = !force_expand && !shell.tree_node_open(&collapse_key);
     let toggle_key = collapse_key;
-    let new_key = key.clone();
+    let (new_key, new_section) = (key.clone(), section.to_string());
     let refresh_key = key.clone();
     let unlink_key = key.clone();
     let header = div()
@@ -1474,7 +1502,12 @@ fn linked_sql_folder_section(
                 .size(ButtonSize::IconSm)
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     cx.stop_propagation();
-                    this.start_new_linked_sql_file(new_key.clone(), window, cx);
+                    this.start_new_linked_sql_file(
+                        new_key.clone(),
+                        new_section.clone(),
+                        window,
+                        cx,
+                    );
                 })),
         )
         .child(
@@ -1501,8 +1534,8 @@ fn linked_sql_folder_section(
     let new_sql_row = shell
         .new_sql_input
         .as_ref()
-        .filter(|(k, _, _)| k == key)
-        .map(|(_, input, _)| {
+        .filter(|(k, sec, _, _)| k == key && sec == section)
+        .map(|(_, _, input, _)| {
             div()
                 .px_3()
                 .py_1()
@@ -1557,7 +1590,9 @@ fn linked_sql_folder_section(
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(p.hover)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.open_linked_sql_file(&open_key, open_path.clone(), cx);
+                    if this.ensure_worktree_active(&open_key, cx) {
+                        this.open_linked_sql_file(&open_key, open_path.clone(), cx);
+                    }
                 }))
                 .child(
                     Icon::new(IconName::SquareCode)
@@ -1593,10 +1628,12 @@ fn linked_sql_folder_section(
         })
 }
 
-fn table_folders_section(
+/// The virtual table folders of `key`; the new-folder input draws only in `section`.
+pub(super) fn table_folders_section(
     shell: &Shell,
     key: &WorktreeKey,
     tree_query: &str,
+    section: &str,
     cx: &Context<Shell>,
 ) -> Div {
     let p = palette(cx);
@@ -1605,8 +1642,8 @@ fn table_folders_section(
     let new_folder_row = shell
         .new_folder_input
         .as_ref()
-        .filter(|(k, _, _, _)| k == key)
-        .map(|(_, obj, input, _)| {
+        .filter(|(k, _, sec, _, _)| k == key && sec == section)
+        .map(|(_, obj, _, input, _)| {
             div()
                 .px_3()
                 .py_1()
@@ -1775,7 +1812,9 @@ fn table_folders_section(
                     .hover(|s| s.bg(rgb(p.hover)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.focus.focus(window, cx);
-                        this.open_object(&open_key, open_obj.clone(), cx);
+                        if this.ensure_worktree_active(&open_key, cx) {
+                            this.open_object(&open_key, open_obj.clone(), cx);
+                        }
                     }))
                     .context_menu(move |menu, _, _| {
                         let sw = shell_weak.clone();
@@ -1785,10 +1824,9 @@ fn table_folders_section(
                             MenuItem::new("Remove from folder")
                                 .icon(IconName::FolderOpen)
                                 .on_click(move |_, _, cx| {
-                                    sw.update(cx, |this, cx| {
+                                    in_db(&sw, &ck, cx, |this, cx| {
                                         this.remove_table_folder_object(&ck, co.clone(), cx);
-                                    })
-                                    .ok();
+                                    });
                                 }),
                         )
                     })

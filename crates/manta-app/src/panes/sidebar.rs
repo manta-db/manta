@@ -1,5 +1,5 @@
-//! Left sidebar: a `42px` header (logo, search, toggle), the Connections list (one row per
-//! connection; its databases list in the right panel's Database panel), the Agents list (all
+//! Left sidebar: a `42px` header (logo, search, toggle), the Connections tree (sections,
+//! connections, their databases and objects; `db_tree_view`), the Agents list (all
 //! connections, grouped by status, split from Connections by a draggable divider), and a footer
 //! with Settings, Help, the MCP button and `+ New Connection`. Connect progress, host-key prompts
 //! and errors render in the center or the Database panel.
@@ -13,7 +13,8 @@ use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use manta_app::connection_org::{GroupBy, SectionKind, build_sections};
+use manta_app::connection_org::{GroupBy, UNGROUPED_SECTION_KEY};
+use manta_app::db_tree::RowKind;
 use manta_app::explorer::Loadable;
 use manta_app::sidebar::{AgentGroup, AgentRow, elapsed_label, group_agents};
 use manta_app::state::now_ms;
@@ -33,9 +34,10 @@ use manta_app::ui::tokens::{Palette, CONTROL_HEIGHT, ROW_HEIGHT, SIDEBAR_FOOTER_
 
 use super::Shell;
 use super::workspace_pane::status_glyph;
+use super::db_tree_view::render_tree;
 use super::explorer_pane::{
     DraggedConnection, DraggedGroup, approval_badge, connection_view_menu, group_edit_row,
-    list_drop_tail, render_section,
+    list_drop_tail,
 };
 use crate::views::connection_import_dialog::ImportTab;
 use crate::views::plus_menu::menu_item;
@@ -56,7 +58,9 @@ const CHANGELOG_URL: &str = "https://github.com/manta-db/manta/releases";
 const ISSUES_URL: &str = "https://github.com/manta-db/manta/issues";
 const GITHUB_URL: &str = "https://github.com/manta-db/manta";
 
-pub(super) fn render(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) -> Div {
+pub(super) fn render(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) -> Div {
+    shell.sync_tree_rows(cx);
+    let shell = &*shell;
     let p = palette(cx);
     let scale = ui_scale_factor(cx);
     let top_left = px(window_frame::chrome(window).corners.top_left);
@@ -74,13 +78,12 @@ pub(super) fn render(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>
                 v_resizable("sidebar-split")
                     .child(
                         resizable_panel()
-                            .size(px(300. * scale))
                             .size_range(px(120. * scale)..px(1200. * scale))
                             .child(connections(shell, &p, cx)),
                     )
                     .child(
                         resizable_panel()
-                            .size(px(200. * scale))
+                            .size(px(120. * scale))
                             .size_range(px(90. * scale)..px(1200. * scale))
                             .child(agents(shell, &p, cx)),
                     ),
@@ -233,9 +236,8 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                 )
                 .into_any_element()
         }
-        Loadable::Ready(list) => {
-            let sections = build_sections(list, &shell.section_view(true), &filter);
-            if sections.is_empty() {
+        Loadable::Ready(_) => {
+            if shell.tree_rows.iter().all(|r| r.kind == RowKind::Footnote) {
                 div()
                     .flex_1()
                     .flex()
@@ -258,43 +260,30 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                     )
                     .into_any_element()
             } else {
-                let ungrouped_header = sections
-                    .iter()
-                    .any(|s| s.kind == SectionKind::Ungrouped && s.show_header);
+                let ungrouped_header = shell.tree_rows.iter().any(|r| {
+                    matches!(&r.kind, RowKind::Section { key, .. } if key == UNGROUPED_SECTION_KEY)
+                });
                 let drop_tail = cx.has_active_drag() && shell.can_drop_into_groups(cx);
+                // shortcut: the new-group input sits above the tree instead of after the last
+                // group (the tree has no row for it); give it a row kind if that reads wrong.
+                let new_group = shell
+                    .group_edit
+                    .as_ref()
+                    .is_some_and(|e| e.target.is_none());
                 div()
                     .id("connection-list")
                     .flex_1()
-                    .overflow_y_scroll()
-                    .pb_2()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
                     .on_drop(cx.listener(|this, dragged: &DraggedConnection, _, cx| {
                         this.drop_connection(dragged, cx);
                     }))
                     .on_drop(cx.listener(|this, dragged: &DraggedGroup, _, cx| {
                         this.drop_group(dragged, cx);
                     }))
-                    .children({
-                        // The new-group row goes after the last group section.
-                        let new_row_at = sections
-                            .iter()
-                            .rposition(|s| matches!(s.kind, SectionKind::Group(_)))
-                            .map_or(sections.len(), |i| i + 1);
-                        let mut rows: Vec<AnyElement> = sections
-                            .into_iter()
-                            .map(|sec| {
-                                render_section(shell, p, "conn", true, sec, cx)
-                                    .into_any_element()
-                            })
-                            .collect();
-                        if shell
-                            .group_edit
-                            .as_ref()
-                            .is_some_and(|e| e.target.is_none())
-                        {
-                            rows.insert(new_row_at, group_edit_row(shell, p).into_any_element());
-                        }
-                        rows
-                    })
+                    .when(new_group, |d| d.child(group_edit_row(shell, p)))
+                    .child(div().flex_1().min_h_0().child(render_tree(shell, cx)))
                     .when(drop_tail, |d| {
                         d.child(list_drop_tail(shell, p, ungrouped_header, cx))
                     })
@@ -367,6 +356,13 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                                     }),
                             )
                     }),
+                )
+                .child(
+                    icon_button("collapse-tree", IconName::ChevronsDownUp, "Collapse all")
+                        .size(ButtonSize::IconSm)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.collapse_all_tree(cx)
+                        })),
                 )
                 .child(
                     icon_button("new-connection", IconName::Plus, "New connection")
