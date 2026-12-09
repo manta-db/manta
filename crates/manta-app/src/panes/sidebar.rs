@@ -26,7 +26,7 @@ use manta_app::ui::components::{
 };
 use manta_app::ui::shortcuts::SHORTCUTS_SHORTCUT_LABEL;
 use manta_app::ui::theme_runtime::{palette, ui_scale_factor};
-use manta_app::ui::tokens::{Palette, SIDEBAR_HEADER_HEIGHT, TypeRole};
+use manta_app::ui::tokens::{Palette, SIDEBAR_HEADER_HEIGHT, TypeRole, canvas_color};
 use manta_core::connection::{AccessMode, ConnectionConfig, WorktreeKey};
 
 use super::Shell;
@@ -47,6 +47,13 @@ const SETTINGS_TOOLTIP: &str = if cfg!(target_os = "macos") {
     "Settings (Ctrl+,)"
 };
 
+const SEARCH_HINT: &str = if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl K" };
+
+/// Fill for sidebar inputs: a touch lighter than the canvas the sidebar shares.
+fn field_fill(p: &Palette) -> u32 {
+    composite(p.text, 0.06, canvas_color(p))
+}
+
 const DOCS_URL: &str = "https://github.com/manta-db/manta#readme";
 const CHANGELOG_URL: &str = "https://github.com/manta-db/manta/releases";
 const ISSUES_URL: &str = "https://github.com/manta-db/manta/issues";
@@ -61,11 +68,9 @@ pub(super) fn render(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(rgb(p.sidebar))
+        .bg(rgb(canvas_color(&p)))
         // The sidebar touches the window's top-left corner, so it rounds its own corner.
         .rounded_tl(top_left)
-        .border_r_1()
-        .border_color(rgb(p.border))
         .child(header(&p, top_left, window, cx))
         .child(
             div().flex_1().min_h_0().child(
@@ -109,20 +114,30 @@ fn header(
         .flex()
         .items_center()
         .gap_2()
-        .child(img(APP_LOGO_ASSET).size(px(18.)).flex_none())
         .child(
             div()
-                .type_role(TypeRole::SectionTitle)
-                .text_color(rgb(p.text))
-                .child("Manta"),
-        )
-        .child(div().flex_1())
-        .child(
-            icon_button("sidebar-search", IconName::Search, "Search (Ctrl+K)")
-                .xsmall()
+                .id("sidebar-search")
+                .flex_1()
+                .min_w_0()
+                .h(ui_rem(28.))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .corner_md()
+                .bg(rgb(field_fill(p)))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(composite(p.text, 0.10, canvas_color(p)))))
+                .type_role(TypeRole::Secondary)
+                .text_color(rgb(p.muted))
+                // A press here must not start a window move.
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.open_palette(None, window, cx)
-                })),
+                }))
+                .child(img(APP_LOGO_ASSET).size(px(14.)).flex_none())
+                .child(div().flex_1().min_w_0().truncate().child("Search or run"))
+                .child(div().flex_none().child(SEARCH_HINT)),
         )
         .child(
             icon_button(
@@ -378,7 +393,14 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Input::new(&shell.conn_filter).xsmall()),
+                                    .h(ui_rem(28.))
+                                    .corner_md()
+                                    .bg(rgb(field_fill(p)))
+                                    .child(
+                                        Input::new(&shell.conn_filter)
+                                            .xsmall()
+                                            .appearance(false),
+                                    ),
                             )
                             .when(query_non_empty, |d| {
                                 d.child(
@@ -409,7 +431,7 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                                     .px_1p5()
                                     .py(px(1.))
                                     .corner_sm()
-                                    .bg(rgb(composite(p.accent, ACCESS_PILL_ALPHA, p.sidebar)))
+                                    .bg(rgb(composite(p.accent, ACCESS_PILL_ALPHA, canvas_color(p))))
                                     .text_color(rgb(p.accent))
                                     .type_role(TypeRole::Micro)
                                     .cursor_pointer()
@@ -788,7 +810,7 @@ fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                         .rounded_full()
                         .bg(rgb(p.success))
                         .border_1()
-                        .border_color(rgb(p.sidebar)),
+                        .border_color(rgb(canvas_color(p))),
                 )
             });
 

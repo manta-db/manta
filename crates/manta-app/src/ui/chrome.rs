@@ -258,9 +258,9 @@ pub fn sub_strip_frame(p: &Palette) -> Div {
         .border_color(rgb(p.border))
 }
 
-/// Floating card: `bg` surface, 1px border (accent when focused), large corners, clipped column.
-pub fn card_frame(p: &Palette, focused: bool) -> Div {
-    let border = if focused { with_alpha(p.accent, 0.6) } else { rgb(p.border) };
+/// Floating card: `bg` surface lighter than the canvas, no outline, large corners, clipped
+/// column. Focus shows in the header title (see `pane_header`), not on the frame.
+pub fn card_frame(p: &Palette, _focused: bool) -> Div {
     div()
         .flex()
         .flex_col()
@@ -268,13 +268,11 @@ pub fn card_frame(p: &Palette, focused: bool) -> Div {
         .min_h_0()
         .overflow_hidden()
         .bg(rgb(p.bg))
-        .border_1()
-        .border_color(border)
         .corner_lg()
 }
 
-/// Card header row (`PANE_HEADER_HEIGHT` scaled via `rem`, bottom border, secondary text, no background).
-pub fn pane_header_frame(p: &Palette) -> Div {
+/// Card header row (`PANE_HEADER_HEIGHT` scaled via `rem`, no rule, secondary text, no background).
+pub fn pane_header_frame(_p: &Palette) -> Div {
     div()
         .h(ui_rem(PANE_HEADER_HEIGHT))
         .flex()
@@ -283,12 +281,10 @@ pub fn pane_header_frame(p: &Palette) -> Div {
         .gap_2()
         .pl_3()
         .pr_2()
-        .border_b_1()
-        .border_color(rgb(p.border))
         .type_role(TypeRole::Secondary)
 }
 
-/// Card footer row (`PANE_FOOTER_HEIGHT` scaled via `rem`, top border, muted secondary text).
+/// Card footer row (`PANE_FOOTER_HEIGHT` scaled via `rem`, no rule, muted secondary text).
 pub fn pane_footer_frame(p: &Palette) -> Div {
     div()
         .h(ui_rem(PANE_FOOTER_HEIGHT))
@@ -297,8 +293,6 @@ pub fn pane_footer_frame(p: &Palette) -> Div {
         .items_center()
         .gap_3()
         .px_3()
-        .border_t_1()
-        .border_color(rgb(p.border))
         .type_role(TypeRole::Secondary)
         .text_color(rgb(p.muted))
 }

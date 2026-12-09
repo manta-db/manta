@@ -1231,6 +1231,10 @@ fn pane_header(
 ) -> impl IntoElement {
     let p = palette(cx);
     let id = tab.id;
+    let focused = shell
+        .state
+        .worktree(key)
+        .is_some_and(|wt| wt.active_tab() == Some(id));
     // A table, query, result or new-table header carries its toolbar controls; its view entity builds them so the
     // handlers target it. The view is an uncached child of `Shell`, so its notifies dirty `Shell` too.
     let table = matches!(tab.kind, TabKind::Table { .. } | TabKind::Schema { .. })
@@ -1303,8 +1307,8 @@ fn pane_header(
                 .min_w_0()
                 .truncate()
                 .type_role(TypeRole::Body)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(p.text))
+                .when(focused, |d| d.font_weight(FontWeight::SEMIBOLD).text_color(rgb(p.text)))
+                .when(!focused, |d| d.text_color(rgb(p.muted)))
                 .child(tab_label(shell, key, tab)),
         )
         .when(schema_dirty(shell, key, tab, cx), |d| {
