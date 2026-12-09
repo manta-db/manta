@@ -808,7 +808,7 @@ pub fn changed_span(old: &[TreeRow], new: &[TreeRow]) -> Option<(Range<usize>, u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connection_org::{FAVORITES_SECTION_KEY, UNGROUPED_SECTION_KEY, group_section_key};
+    use crate::connection_org::{FAVORITES_SECTION_KEY, UNGROUPED_SECTION_KEY, group_section_key, tag_section_key};
     use crate::explorer::KindGroup;
     use manta_core::connection::{EngineKind, EnvTag};
 
@@ -971,6 +971,27 @@ mod tests {
     fn group_name_with_a_pipe_keeps_connection_and_database_closed_by_default() {
         let c = conn("c1", EngineKind::Postgres);
         let g = group_section_key("Prod | EU");
+        let s = SectionInput {
+            key: g.clone(),
+            title: "Prod | EU".into(),
+            show_header: true,
+            collapsed: false,
+            conns: vec![&c],
+        };
+        let mut m = maps();
+        m.0.insert("c1".into(), Loadable::Ready(vec!["db".into()]));
+        let conn_row = format!("{g}|c1");
+        assert!(!default_open(&conn_row));
+        let rows = build_rows(&input(vec![s], &m), &set(std::slice::from_ref(&conn_row)), "").rows;
+        let row = |id: &str| rows.iter().find(|r| r.id == id).unwrap().open;
+        assert_eq!(row(&conn_row), Some(true));
+        assert_eq!(row(&format!("{conn_row}|db")), Some(false));
+    }
+
+    #[test]
+    fn tag_name_with_a_pipe_keeps_connection_and_database_closed_by_default() {
+        let c = conn("c1", EngineKind::Postgres);
+        let g = tag_section_key("Prod | EU");
         let s = SectionInput {
             key: g.clone(),
             title: "Prod | EU".into(),
