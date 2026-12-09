@@ -371,6 +371,24 @@ impl Shell {
                     })
                     .into_any_element()
             }
+            RowKind::RoutinesError { key } => {
+                let err = match self.routines.get(key) {
+                    Some(Loadable::Failed(err)) => err.to_string(),
+                    _ => String::new(),
+                };
+                row(depth)
+                    .gap_1p5()
+                    .text_color(rgb(p.muted))
+                    .child(tree_chevron(None, p.muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("Couldn't load routines: {err}")),
+                    )
+                    .into_any_element()
+            }
             RowKind::SavedQueries { key, .. } => {
                 let saved: Vec<(String, String)> = self
                     .library

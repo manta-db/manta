@@ -66,6 +66,10 @@ pub enum RowKind {
     NoObjects {
         key: WorktreeKey,
     },
+    /// Objects loaded but routines failed; after the database's object rows.
+    RoutinesError {
+        key: WorktreeKey,
+    },
     SavedQueries {
         section: String,
         key: WorktreeKey,
@@ -543,6 +547,9 @@ impl Builder<'_, '_> {
             Some(Loadable::Ready(r)) => r,
             _ => &[],
         };
+        let routines_failed = matches!(self.input.objects.get(&key), Some(Loadable::Ready(_)))
+            && matches!(self.input.routines.get(&key), Some(Loadable::Failed(_)));
+        let routines_error = routines_failed.then(|| RowKind::RoutinesError { key: key.clone() });
         match self.input.objects.get(&key) {
             None | Some(Loadable::Loading) => self.note(&id, d, RowKind::LoadingObjects { key }),
             Some(Loadable::Failed(_)) => self.note(&id, d, RowKind::ObjectsError { key }),
@@ -563,6 +570,9 @@ impl Builder<'_, '_> {
                 };
                 self.schemas(&cx, d)
             }
+        }
+        if let Some(kind) = routines_error {
+            self.push(format!("{id}|routines-error"), d, kind, None, false);
         }
     }
 
@@ -967,6 +977,28 @@ mod tests {
         .rows;
         assert_eq!(rows[2].kind, RowKind::ObjectsError { key });
         assert!(!rows[2].focusable);
+    }
+
+    #[test]
+    fn failed_routines_add_a_note_after_the_object_rows() {
+        let c = conn("c1", EngineKind::MySql);
+        let key = WorktreeKey::new("c1", "shop");
+        let mut m = mysql_shop();
+        m.2.insert(
+            key.clone(),
+            Loadable::Failed(crate::explorer::LoadError::Other("x".into())),
+        );
+        let rows = build_rows(
+            &input(vec![ungrouped(&c)], &m),
+            &set(&[uid("c1"), uid("c1|shop")]),
+            "",
+        )
+        .rows;
+        let last = rows.last().unwrap();
+        assert_eq!(last.id, uid("c1|shop|routines-error"));
+        assert_eq!(last.kind, RowKind::RoutinesError { key });
+        assert_eq!((last.open, last.focusable), (None, false));
+        assert!(matches!(rows[rows.len() - 2].kind, RowKind::Object { .. }));
     }
 
     #[test]

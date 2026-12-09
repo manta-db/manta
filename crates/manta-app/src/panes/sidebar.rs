@@ -2,7 +2,7 @@
 //! connections, their databases and objects; `db_tree_view`), the Agents list (all
 //! connections, grouped by status, split from Connections by a draggable divider), and a footer
 //! with Settings, Help, the MCP button and `+ New Connection`. Connect progress, host-key prompts
-//! and errors render in the center or the Database panel.
+//! and errors render in the center or under the connection's tree row.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;

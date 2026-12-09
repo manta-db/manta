@@ -6271,7 +6271,10 @@ impl Shell {
         match manta_app::workspace_folders::create_linked_sql_file(&root, &raw_name) {
             Ok(abs_path) => {
                 self.refresh_linked_sql_folder(&key, cx);
-                self.open_linked_sql_file(&key, abs_path, cx);
+                // The input may outlive a switch to another database.
+                if self.ensure_worktree_active(&key, cx) {
+                    self.open_linked_sql_file(&key, abs_path, cx);
+                }
             }
             Err(err) => {
                 self.agent_error = Some(format!("Could not create SQL file: {err}"));

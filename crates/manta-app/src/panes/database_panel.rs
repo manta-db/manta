@@ -1502,6 +1502,9 @@ pub(super) fn linked_sql_folder_section(
                 .size(ButtonSize::IconSm)
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     cx.stop_propagation();
+                    if !this.ensure_worktree_active(&new_key, cx) {
+                        return;
+                    }
                     this.start_new_linked_sql_file(
                         new_key.clone(),
                         new_section.clone(),
