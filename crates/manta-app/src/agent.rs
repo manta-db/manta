@@ -249,6 +249,14 @@ pub async fn launch_agent(
     }
 }
 
+/// Tab/row text: the program's trimmed OSC title, or `fallback` when it is absent or blank.
+pub fn display_title(osc: Option<&str>, fallback: &str) -> String {
+    osc.map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
 /// Labels for a worktree's agents given their names in launch order: the first agent of a
 /// kind keeps its name, later ones are numbered (`Claude Code`, `Claude Code 2`, …).
 pub fn numbered_agent_labels(names: &[&str]) -> Vec<String> {

@@ -99,7 +99,7 @@ use manta_core::driver::{
 };
 use manta_core::ipc::UiEvent;
 use manta_terminal::pty::PtySession;
-use manta_terminal::view::TerminalView;
+use manta_terminal::view::{TerminalTitleChanged, TerminalView};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::{AbortHandle, JoinHandle};
@@ -871,10 +871,17 @@ impl Shell {
         [insp_sub, density_sub]
     }
 
+    /// The agent terminal's OSC title when non-blank, else the numbered agent name.
+    pub(crate) fn agent_title(&self, session_id: &str, cx: &App) -> Option<String> {
+        let name = self.agent_name(session_id)?;
+        let osc = self.agents.get(session_id)?.terminal.read(cx).title();
+        Some(manta_app::agent::display_title(osc.as_deref(), &name))
+    }
+
     /// The agent's label, numbered among the same-kind agents of its worktree
     /// (`Claude Code 2`), with its exit status once it exited.
-    fn agent_label(&self, session_id: &str) -> Option<String> {
-        let name = self.agent_name(session_id)?;
+    fn agent_label(&self, session_id: &str, cx: &App) -> Option<String> {
+        let name = self.agent_title(session_id, cx)?;
         Some(self.agents.get(session_id)?.label(&name))
     }
 
@@ -924,7 +931,7 @@ impl Shell {
     }
 
     /// Every agent across connections, for the sidebar's Agents section.
-    pub(crate) fn agent_rows(&self) -> Vec<manta_app::sidebar::AgentRow> {
+    pub(crate) fn agent_rows(&self, cx: &App) -> Vec<manta_app::sidebar::AgentRow> {
         self.agents
             .iter()
             .filter_map(|(session_id, agent)| {
@@ -939,7 +946,7 @@ impl Shell {
                 Some(manta_app::sidebar::AgentRow {
                     session_id: session_id.clone(),
                     worktree: agent.worktree.clone(),
-                    title: self.agent_name(session_id)?,
+                    title: self.agent_title(session_id, cx)?,
                     connection_name: manta_app::sidebar::connection_label(
                         self.connection(&agent.worktree.connection_id)
                             .map(|c| c.name.as_str()),
@@ -1785,6 +1792,7 @@ impl Shell {
                 shell.agent_exited(&session_id, exit, cx);
             })
         };
+        let title_sub = cx.subscribe(&terminal, |_, _, _: &TerminalTitleChanged, cx| cx.notify());
         let kind = TabKind::Agent {
             agent_session_id: session_id.clone(),
         };
@@ -1823,6 +1831,7 @@ impl Shell {
                 exit: None,
                 started_at_ms: now_ms(),
                 _exit_watch: exit_watch,
+                _title_sub: title_sub,
             },
         );
         self.sync_inspector_flags(cx);

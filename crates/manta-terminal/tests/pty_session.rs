@@ -153,3 +153,20 @@ fn drop_escalates_to_sigkill_when_sighup_is_ignored() {
     );
     assert!(started.elapsed() < Duration::from_secs(2));
 }
+
+#[tokio::test]
+async fn osc_title_is_captured() {
+    let session = PtySession::spawn(
+        &spec("sh", &["-c", "printf '\\033]0;dedupe emails\\007'; sleep 1"]),
+        80,
+        24,
+    )
+    .unwrap();
+    let mut rx = session.events();
+    let _ = timeout(Duration::from_secs(5), rx.recv()).await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while session.title().as_deref() != Some("dedupe emails") {
+        assert!(Instant::now() < deadline, "title: {:?}", session.title());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

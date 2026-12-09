@@ -108,10 +108,22 @@ pub struct TerminalView {
     /// Sub-line remainder of pixel-precise (touchpad) scrolling.
     scroll_remainder: Pixels,
     exit: Option<Option<i32>>,
+    /// Last OSC title announced through [`TerminalTitleChanged`].
+    last_title: Option<String>,
     _events: Task<()>,
 }
 
+/// Emitted only when the program's OSC title changes (not on every frame).
+pub struct TerminalTitleChanged;
+
+impl EventEmitter<TerminalTitleChanged> for TerminalView {}
+
 impl TerminalView {
+    /// The program's OSC title as of the last `Dirty` event.
+    pub fn title(&self) -> Option<String> {
+        self.last_title.clone()
+    }
+
     pub fn new(session: PtySession, cx: &mut Context<Self>) -> Self {
         let mut events = session.events();
         let task = cx.spawn(async move |this, cx| {
@@ -119,6 +131,11 @@ impl TerminalView {
                 let updated = this.update(cx, |view, cx| {
                     if let PtyEvent::Exited(code) = event {
                         view.exit = Some(code);
+                    }
+                    let title = view.session.title();
+                    if title != view.last_title {
+                        view.last_title = title;
+                        cx.emit(TerminalTitleChanged);
                     }
                     cx.notify();
                 });
@@ -142,6 +159,7 @@ impl TerminalView {
             selecting: false,
             scroll_remainder: px(0.),
             exit: None,
+            last_title: None,
             _events: task,
         }
     }

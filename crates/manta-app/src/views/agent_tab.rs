@@ -56,6 +56,8 @@ pub struct AgentTab {
     pub started_at_ms: u64,
     /// Watches the terminal for the agent's exit.
     pub _exit_watch: Subscription,
+    /// Re-renders the shell when the terminal's OSC title changes.
+    pub _title_sub: Subscription,
 }
 
 /// Gives `terminal` the palette, font family and font size of the active theme. Call when the

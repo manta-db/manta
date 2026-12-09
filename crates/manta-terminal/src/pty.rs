@@ -95,11 +95,23 @@ impl Dimensions for GridSize {
 
 /// Collects replies the terminal must send back to the program (cursor position reports,
 /// device attributes, color queries); the reader thread writes them once the lock is released.
-struct Replies(mpsc::Sender<String>, Arc<Mutex<TerminalPalette>>);
+struct Replies(
+    mpsc::Sender<String>,
+    Arc<Mutex<TerminalPalette>>,
+    Arc<Mutex<Option<String>>>,
+);
 
 impl EventListener for Replies {
     fn send_event(&self, event: Event) {
         let reply = match event {
+            Event::Title(t) => {
+                *lock(&self.2) = Some(t);
+                return;
+            }
+            Event::ResetTitle => {
+                *lock(&self.2) = None;
+                return;
+            }
             Event::PtyWrite(text) => text,
             Event::ColorRequest(index, format) => {
                 format(colors::query_default(index, &lock(&self.1)))
@@ -133,6 +145,7 @@ fn pty_err(e: impl std::fmt::Display) -> MantaError {
 pub struct PtySession {
     palette: Arc<Mutex<TerminalPalette>>,
     term: Arc<Mutex<Term<Replies>>>,
+    title: Arc<Mutex<Option<String>>>,
     writer: SharedWriter,
     master: Mutex<Box<dyn MasterPty + Send>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
@@ -208,10 +221,11 @@ impl PtySession {
             rows: rows as usize,
         };
         let palette = Arc::new(Mutex::new(TERMINAL_DARK));
+        let title = Arc::new(Mutex::new(None));
         let term = Arc::new(Mutex::new(Term::new(
             Config::default(),
             &size,
-            Replies(reply_tx, palette.clone()),
+            Replies(reply_tx, palette.clone(), title.clone()),
         )));
 
         let (signal_tx, signal_rx) = mpsc::channel();
@@ -250,6 +264,7 @@ impl PtySession {
         Ok(Self {
             palette,
             term,
+            title,
             writer,
             master: Mutex::new(pair.master),
             killer: Mutex::new(killer),
@@ -414,6 +429,11 @@ impl PtySession {
 
     /// The event stream. It can be taken once; later calls return an already-closed receiver
     /// (`recv()` yields `None` immediately).
+    /// The program's OSC window title, if it set one.
+    pub fn title(&self) -> Option<String> {
+        lock(&self.title).clone()
+    }
+
     pub fn events(&self) -> UnboundedReceiver<PtyEvent> {
         lock(&self.events)
             .take()
