@@ -18,6 +18,7 @@ use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use manta_app::ui::menu::{DropdownMenuExt as _, Menu, MenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::explorer::{LoadError, Loadable};
@@ -4830,10 +4831,7 @@ impl TableView {
                                     .on_action(
                                         cx.listener(|this, _: &Escape, _, cx| this.cancel_edit(cx)),
                                     )
-                                    .child(
-                                        Input::new(&self.edit_input)
-                                            .manta_input(InputSize::Regular),
-                                    ),
+                                    .child(Input::new(&self.edit_input).small()),
                             )
                         } else {
                             let content = match &val_opt {
@@ -5019,9 +5017,7 @@ impl TableView {
                                 .on_action(
                                     cx.listener(|this, _: &Escape, _, cx| this.cancel_edit(cx)),
                                 )
-                                .child(
-                                    Input::new(&self.edit_input).manta_input(InputSize::Regular),
-                                ),
+                                .child(Input::new(&self.edit_input).small()),
                         )
                     } else {
                         cell.child(data_grid::rich_cell_value(&p, kind, value, staged.is_some()))
@@ -5611,7 +5607,7 @@ impl TableView {
                                 this.grid_focus.focus(window, cx);
                                 cx.notify();
                             }))
-                            .child(Input::new(&self.page_input).manta_input(InputSize::Regular)),
+                            .child(Input::new(&self.page_input).small()),
                     )
                     .when_some(pages_total, |d, total_p| {
                         d.child(

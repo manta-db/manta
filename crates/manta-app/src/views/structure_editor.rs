@@ -23,7 +23,7 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::Icon;
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use manta_app::form::engine_label;
@@ -1664,7 +1664,7 @@ impl StructureEditor {
                 .on_action(cx.listener(|this, _: &OutdentInline, window, cx| {
                     this.step_edit(true, window, cx);
                 }))
-                .child(Input::new(&self.edit_input).manta_input(InputSize::Regular));
+                .child(Input::new(&self.edit_input).small());
 
             let inner: AnyElement = if with_type_presets {
                 let query = self.edit_input.read(cx).value().to_string();
