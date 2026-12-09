@@ -128,6 +128,10 @@ pub struct WorktreeState {
     /// Rows shown by each Result tab.
     pub results: HashMap<TabId, QueryResult>,
     next_tab_id: u64,
+    /// Panes opened beside each agent session's pane, oldest first.
+    agent_companions: HashMap<String, Vec<TabId>>,
+    /// Background layouts an agent open overflowed into, keyed to the agent's layout.
+    overflow_from: HashMap<LayoutId, LayoutId>,
 }
 
 /// A card whose approval reached a final state.
@@ -210,11 +214,15 @@ impl WorktreeState {
     /// Focuses pane `id` and activates its layout; it never moves. False (no change) when `id`
     /// is not open.
     pub fn activate_tab(&mut self, id: TabId) -> bool {
+        if let Some(l) = self.layouts.layout_of(id) {
+            self.overflow_from.remove(&l);
+        }
         self.layouts.focus(id)
     }
 
     /// Activates layout `id` (its focused pane takes focus). False when it is gone.
     pub fn activate_layout(&mut self, id: LayoutId) -> bool {
+        self.overflow_from.remove(&id);
         self.layouts.activate(id)
     }
 
@@ -288,6 +296,12 @@ impl WorktreeState {
         let tab = self.tabs.remove(idx);
         self.results.remove(&id);
         self.layouts.remove(id);
+        for c in self.agent_companions.values_mut() {
+            c.retain(|p| *p != id);
+        }
+        let layouts = &self.layouts;
+        self.overflow_from
+            .retain(|from, to| layouts.get(*from).is_some() && layouts.get(*to).is_some());
         match tab.kind {
             TabKind::Agent { agent_session_id } if !self.uses_session(&agent_session_id) => {
                 self.live_agents.retain(|s| *s != agent_session_id);
@@ -389,22 +403,79 @@ impl WorktreeState {
         }
     }
 
-    /// Opens `kind` for an agent (`manta open`, `manta query --open-tab`) as a new layout at
-    /// the end of the tab row. It never changes the active layout or the focus, unless it is the
-    /// worktree's first layout.
-    pub fn open_tab_for_agent(&mut self, kind: TabKind) -> TabId {
+    /// Opens `kind` for an agent (`manta open`, `manta query --open-tab`). With a live agent
+    /// pane for `agent_session_id` it lands beside it: right of the agent, then stacked below
+    /// the previous companion, up to [`Self::MAX_AGENT_COMPANIONS`]; further opens overflow into
+    /// a background tab (see [`Self::agent_overflow_count`]). Otherwise (no session, or its
+    /// pane is closed) it is a new background layout. It never changes the active layout or
+    /// the focus, unless it is the worktree's first layout.
+    pub fn open_tab_for_agent(&mut self, kind: TabKind, agent_session_id: Option<&str>) -> TabId {
+        let agent = agent_session_id.and_then(|s| {
+            self.tabs
+                .iter()
+                .find(|t| matches!(&t.kind, TabKind::Agent { agent_session_id: a } if a == s))
+                .map(|t| (s, t.id))
+        });
+        let Some((session, agent)) = agent.filter(|(_, a)| self.layouts.layout_of(*a).is_some())
+        else {
+            let id = self.push_tab(kind);
+            // The first layout becomes active regardless (see `Layouts::push`).
+            self.layouts.push(id, false);
+            return id;
+        };
+        let layout = self.layouts.layout_of(agent).expect("filtered above");
+        let panes = self.layouts.panes(layout);
+        let mut companions = self.agent_companions.remove(session).unwrap_or_default();
+        companions.retain(|p| panes.contains(p));
         let id = self.push_tab(kind);
-        // The first layout becomes active regardless (see `Layouts::push`).
-        self.layouts.push(id, false);
+        match companions.last().copied() {
+            None => {
+                self.layouts.insert_beside(agent, id, SplitSide::Right);
+            }
+            Some(last) if companions.len() < Self::MAX_AGENT_COMPANIONS => {
+                self.layouts.insert_beside(last, id, SplitSide::Down);
+            }
+            Some(_) => {
+                let new = self.layouts.push(id, false);
+                self.overflow_from.insert(new, layout);
+                self.agent_companions.insert(session.into(), companions);
+                return id;
+            }
+        }
+        companions.push(id);
+        self.agent_companions.insert(session.into(), companions);
         id
     }
 
-    /// `manta open` of `object`: an open plain Table tab is returned unchanged (nothing moves
-    /// or takes focus); otherwise opens like [`Self::open_tab_for_agent`].
-    pub fn open_object_for_agent(&mut self, object: String) -> TabId {
-        match self.plain_table_tab(&object) {
+    pub const MAX_AGENT_COMPANIONS: usize = 3;
+
+    /// How many agent opens overflowed into background tabs from `layout` (the "+N" hint).
+    pub fn agent_overflow_count(&self, layout: LayoutId) -> usize {
+        self.overflow_from.values().filter(|l| **l == layout).count()
+    }
+
+    /// `manta open` of `object`: an open plain Table pane in the agent's own layout is returned
+    /// unchanged (nothing moves or takes focus); otherwise opens like
+    /// [`Self::open_tab_for_agent`]. Without a live agent pane any open plain Table tab counts.
+    pub fn open_object_for_agent(&mut self, object: String, agent_session_id: Option<&str>) -> TabId {
+        let agent_layout = agent_session_id
+            .and_then(|s| {
+                self.tabs.iter().find(|t| {
+                    matches!(&t.kind, TabKind::Agent { agent_session_id: a } if a == s)
+                })
+            })
+            .and_then(|t| self.layouts.layout_of(t.id));
+        let existing = match agent_layout {
+            Some(l) => self
+                .layouts
+                .panes(l)
+                .into_iter()
+                .find(|p| self.plain_table_tab(&object) == Some(*p)),
+            None => self.plain_table_tab(&object),
+        };
+        match existing {
             Some(id) => id,
-            None => self.open_tab_for_agent(TabKind::Table { object, jump: None }),
+            None => self.open_tab_for_agent(TabKind::Table { object, jump: None }, agent_session_id),
         }
     }
 
@@ -918,18 +989,19 @@ impl WorkspaceState {
             UiEvent::OpenObjectTab {
                 worktree,
                 object,
-                agent_session_id: _,
+                agent_session_id,
             } => {
-                self.worktree_mut(&worktree).open_object_for_agent(object);
+                self.worktree_mut(&worktree)
+                    .open_object_for_agent(object, agent_session_id.as_deref());
             }
             UiEvent::OpenQueryResultTab {
                 worktree,
                 title,
                 result,
-                agent_session_id: _,
+                agent_session_id,
             } => {
                 let wt = self.worktree_mut(&worktree);
-                let id = wt.open_tab_for_agent(TabKind::Result { title });
+                let id = wt.open_tab_for_agent(TabKind::Result { title }, agent_session_id.as_deref());
                 wt.results.insert(id, result);
             }
             UiEvent::AuditLogged {

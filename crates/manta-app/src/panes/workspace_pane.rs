@@ -797,6 +797,14 @@ fn layout_tab_item(
                 )
                 .children(agent_status_glyph(shell, key, tab, &p))
         })
+        .when(worktree.agent_overflow_count(id) > 0, |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(p.muted))
+                    .child(format!("+{}", worktree.agent_overflow_count(id))),
+            )
+        })
         .child(
             div()
                 .flex_none()

@@ -596,3 +596,160 @@ fn review_target_index_is_none_once_decided() {
     ws.apply_approval_event(changed(&record("apr-a", &a, "s", executed(1))), NOW + 1);
     assert_eq!(ws.review_target_index("apr-a"), None);
 }
+
+fn agent_open(key: &WorktreeKey, object: &str, session: &str) -> UiEvent {
+    UiEvent::OpenObjectTab {
+        worktree: key.clone(),
+        object: object.into(),
+        agent_session_id: Some(session.into()),
+    }
+}
+
+fn layout_panes(ws: &WorkspaceState, key: &WorktreeKey, pane: manta_app::state::TabId) -> Vec<manta_app::state::TabId> {
+    let l = ws.worktree(key).unwrap().layouts();
+    l.panes(l.layout_of(pane).unwrap())
+}
+
+/// A worktree with a focused `[agent]` layout (session s1) and a second `[other]` layout.
+fn agent_setup(key: &WorktreeKey) -> (WorkspaceState, manta_app::state::TabId, manta_app::state::TabId) {
+    let mut ws = WorkspaceState::default();
+    let wt = ws.worktree_mut(key);
+    let agent = wt.open_tab(agent_tab("s1"));
+    let other = wt.open_tab(TabKind::Query {
+        draft: String::new(),
+        saved: None,
+    });
+    wt.activate_tab(agent);
+    (ws, agent, other)
+}
+
+fn tab_of(ws: &WorkspaceState, key: &WorktreeKey, object: &str) -> manta_app::state::TabId {
+    ws.worktree(key)
+        .unwrap()
+        .tabs
+        .iter()
+        .find(|t| matches!(&t.kind, TabKind::Table { object: o, .. } if o == object))
+        .unwrap()
+        .id
+}
+
+#[test]
+fn agent_open_splits_right_of_its_agent_without_focus() {
+    let a = db("a");
+    let (mut ws, agent, _) = agent_setup(&a);
+    let active = ws.worktree(&a).unwrap().layouts().active();
+    ws.apply_ui_event(agent_open(&a, "orders", "s1"));
+    let orders = tab_of(&ws, &a, "orders");
+    let wt = ws.worktree(&a).unwrap();
+    assert_eq!(layout_panes(&ws, &a, agent), vec![agent, orders]);
+    assert_eq!(wt.layouts().active(), active);
+    assert_eq!(wt.active_tab(), Some(agent));
+}
+
+#[test]
+fn further_agent_opens_stack_in_the_right_column_up_to_three() {
+    let a = db("a");
+    let (mut ws, agent, _) = agent_setup(&a);
+    for o in ["t1", "t2", "t3"] {
+        ws.apply_ui_event(agent_open(&a, o, "s1"));
+    }
+    let ids: Vec<_> = ["t1", "t2", "t3"].iter().map(|o| tab_of(&ws, &a, o)).collect();
+    assert_eq!(layout_panes(&ws, &a, agent), vec![agent, ids[0], ids[1], ids[2]]);
+}
+
+#[test]
+fn fourth_agent_open_goes_to_a_background_tab_with_overflow_hint() {
+    let a = db("a");
+    let (mut ws, agent, _) = agent_setup(&a);
+    for o in ["t1", "t2", "t3"] {
+        ws.apply_ui_event(agent_open(&a, o, "s1"));
+    }
+    let wt = ws.worktree(&a).unwrap();
+    let (l, active) = (wt.layouts().layout_of(agent).unwrap(), wt.layouts().active());
+    let before = wt.layouts().tabs().len();
+    ws.apply_ui_event(agent_open(&a, "t4", "s1"));
+    let wt = ws.worktree(&a).unwrap();
+    assert_eq!(wt.agent_overflow_count(l), 1);
+    assert_eq!(wt.layouts().active(), active);
+    assert_eq!(wt.layouts().tabs().len(), before + 1);
+    assert_eq!(wt.active_tab(), Some(agent));
+}
+
+#[test]
+fn activating_the_overflow_tab_clears_the_hint() {
+    let a = db("a");
+    let (mut ws, agent, _) = agent_setup(&a);
+    for o in ["t1", "t2", "t3", "t4"] {
+        ws.apply_ui_event(agent_open(&a, o, "s1"));
+    }
+    let t4 = tab_of(&ws, &a, "t4");
+    let wt = ws.worktree_mut(&a);
+    let l = wt.layouts().layout_of(agent).unwrap();
+    assert_eq!(wt.agent_overflow_count(l), 1);
+    wt.activate_tab(t4);
+    assert_eq!(wt.agent_overflow_count(l), 0);
+}
+
+#[test]
+fn agent_open_of_a_table_already_beside_it_changes_nothing() {
+    let a = db("a");
+    let (mut ws, _, _) = agent_setup(&a);
+    ws.apply_ui_event(agent_open(&a, "orders", "s1"));
+    let before = ws.worktree(&a).unwrap().clone();
+    ws.apply_ui_event(agent_open(&a, "orders", "s1"));
+    assert_eq!(ws.worktree(&a).unwrap(), &before);
+}
+
+#[test]
+fn agent_open_of_a_table_open_in_another_tab_adds_a_pane_beside_the_agent() {
+    let a = db("a");
+    let (mut ws, agent, _) = agent_setup(&a);
+    let orders = ws.worktree_mut(&a).open_object("orders".into());
+    ws.worktree_mut(&a).activate_tab(agent);
+    ws.apply_ui_event(agent_open(&a, "orders", "s1"));
+    let wt = ws.worktree(&a).unwrap();
+    let new = wt.tabs.last().unwrap().id;
+    assert_ne!(new, orders);
+    assert_eq!(layout_panes(&ws, &a, agent), vec![agent, new]);
+}
+
+#[test]
+fn agent_open_in_an_inactive_tab_keeps_the_active_tab() {
+    let a = db("a");
+    let (mut ws, agent, other) = agent_setup(&a);
+    ws.worktree_mut(&a).activate_tab(other);
+    ws.apply_ui_event(agent_open(&a, "orders", "s1"));
+    let orders = tab_of(&ws, &a, "orders");
+    let wt = ws.worktree(&a).unwrap();
+    assert_eq!(wt.active_tab(), Some(other));
+    assert_eq!(layout_panes(&ws, &a, agent), vec![agent, orders]);
+}
+
+#[test]
+fn agent_open_without_a_live_agent_pane_falls_back_to_a_background_tab() {
+    let a = db("a");
+    let (mut ws, agent, _) = agent_setup(&a);
+    ws.apply_ui_event(open_object_event(&a, "orders"));
+    ws.apply_ui_event(agent_open(&a, "users", "ghost"));
+    let (orders, users) = (tab_of(&ws, &a, "orders"), tab_of(&ws, &a, "users"));
+    let wt = ws.worktree(&a).unwrap();
+    assert_eq!(layout_panes(&ws, &a, orders), vec![orders]);
+    assert_eq!(layout_panes(&ws, &a, users), vec![users]);
+    assert_eq!(wt.active_tab(), Some(agent));
+}
+
+#[test]
+fn closing_a_companion_frees_its_slot() {
+    let a = db("a");
+    let (mut ws, agent, _) = agent_setup(&a);
+    for o in ["t1", "t2", "t3"] {
+        ws.apply_ui_event(agent_open(&a, o, "s1"));
+    }
+    let t2 = tab_of(&ws, &a, "t2");
+    ws.worktree_mut(&a).close_tab(t2);
+    ws.apply_ui_event(agent_open(&a, "t4", "s1"));
+    let t4 = tab_of(&ws, &a, "t4");
+    assert!(layout_panes(&ws, &a, agent).contains(&t4));
+    let l = ws.worktree(&a).unwrap().layouts().layout_of(agent).unwrap();
+    assert_eq!(ws.worktree(&a).unwrap().agent_overflow_count(l), 0);
+}
