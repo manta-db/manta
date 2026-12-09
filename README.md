@@ -137,5 +137,6 @@ the name "Manta" and the Manta logo are covered separately by [`TRADEMARKS.md`](
 - bundled PostgreSQL and MariaDB logos (`crates/manta-app/assets/brand`) are used unmodified only to identify database engines; see [`NOTICE.md`](crates/manta-app/assets/brand/NOTICE.md).
 - embedded fonts Geist and JetBrains Mono are licensed under the SIL Open Font License 1.1 (license texts live in `crates/manta-app/assets/fonts`).
 - `vendor/xim-ctext` is MIT-licensed, matching the upstream crate.
+- `crates/manta-app/src/ui/button.rs` is ported from [gpui-component](https://github.com/longbridge/gpui-component) 0.11.0, licensed under Apache-2.0.
 
 </details>

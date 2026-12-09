@@ -89,3 +89,56 @@ fn outline_button_constructs_with_and_without_icon() {
     let _ = outline_button("outline-plain", "Cancel", None);
     let _ = outline_button("outline-icon", "Export", Some(IconName::Download));
 }
+
+use manta_app::ui::button::{ButtonSize, button_activates};
+
+#[test]
+fn button_metrics_match_herdr() {
+    let m = |s: ButtonSize| {
+        let m = s.metrics();
+        (m.height, m.px, m.gap, m.text_px, m.icon_px, m.radius)
+    };
+    assert_eq!(m(ButtonSize::Compact), (22.0, 8.0, 5.0, 12.0, 13.0, 4.0));
+    assert_eq!(m(ButtonSize::Regular), (28.0, 10.0, 6.0, 12.5, 14.0, 7.0));
+    assert_eq!(m(ButtonSize::Dialog), (32.0, 14.0, 6.0, 12.0, 14.0, 8.0));
+    assert_eq!(m(ButtonSize::Icon), (26.0, 0.0, 0.0, 0.0, 15.0, 7.0));
+    assert_eq!(m(ButtonSize::IconSm), (20.0, 0.0, 0.0, 0.0, 14.0, 4.0));
+}
+
+#[test]
+fn button_activation_keys() {
+    assert!(button_activates("enter"));
+    assert!(button_activates("space"));
+    assert!(!button_activates("tab"));
+    assert!(!button_activates("a"));
+}
+
+#[test]
+fn manta_button_builder_chains() {
+    use manta_app::ui::button::MantaButton;
+    let _ = MantaButton::new("b-label")
+        .label("Run")
+        .icon(IconName::Play)
+        .primary()
+        .size(ButtonSize::Dialog)
+        .selected(true)
+        .loading(false)
+        .tooltip("Run query")
+        .on_click(|_, _, _| {});
+    let _ = MantaButton::new("b-icon")
+        .icon(IconName::X)
+        .ghost()
+        .size(ButtonSize::IconSm)
+        .accessibility_label("Close")
+        .tab_index(1)
+        .tab_stop(false);
+    let _ = MantaButton::new("b-outline")
+        .label("Drop")
+        .danger()
+        .outline()
+        .disabled(true);
+    let _ = MantaButton::new("b-ok")
+        .label("Saved")
+        .success()
+        .size(ButtonSize::Compact);
+}
