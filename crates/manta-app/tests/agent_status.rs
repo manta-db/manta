@@ -1,0 +1,140 @@
+use manta_app::agent_status::*;
+
+fn claude() -> StatusTracker {
+    StatusTracker::new(HookCoverage::CLAUDE, 0)
+}
+
+#[test]
+fn strip_status_mark_drops_claude_star_and_braille() {
+    assert_eq!(strip_status_mark("✳ fix search"), "fix search");
+    assert_eq!(strip_status_mark("⠋ Thinking"), "Thinking");
+    assert_eq!(strip_status_mark("[web] login"), "[web] login");
+    assert_eq!(strip_status_mark("✓ build"), "✓ build");
+}
+
+#[test]
+fn static_star_is_not_working() {
+    let mut t = StatusTracker::new(HookCoverage::NONE, 0);
+    t.on_title("✳ x", 0);
+    t.tick(2000);
+    assert_eq!(t.state(), AgentState::Idle);
+}
+
+#[test]
+fn spinning_title_is_working() {
+    let mut t = StatusTracker::new(HookCoverage::NONE, 0);
+    t.on_title("✢ x", 0);
+    t.on_title("✳ x", 100);
+    t.tick(200);
+    assert_eq!(t.state(), AgentState::Working);
+    t.tick(1599);
+    assert_eq!(t.state(), AgentState::Working);
+    t.tick(1800);
+    assert_eq!(t.state(), AgentState::Done);
+}
+
+#[test]
+fn gemini_and_codex_words_count_as_working() {
+    assert!(title_says_working_word("✦ Working on it"));
+    assert!(title_says_working_word("[ ! ] task"));
+    assert!(title_says_working_word("[ . ] task"));
+    assert!(!title_says_working_word("✦ Ready"));
+    let mut t = StatusTracker::new(HookCoverage::NONE, 0);
+    t.on_title("[ ! ] task", 0);
+    assert_eq!(t.state(), AgentState::Working);
+}
+
+#[test]
+fn hook_wins_for_covered_states() {
+    let mut t = claude();
+    t.on_title("✳ x", 0);
+    t.on_hook(Reported::Working, 10);
+    assert_eq!(t.state(), AgentState::Working);
+}
+
+#[test]
+fn codex_working_comes_from_title_idle_from_hook() {
+    let mut t = StatusTracker::new(HookCoverage::CODEX, 0);
+    t.on_title("⠋ x", 0);
+    t.on_title("⠙ x", 100);
+    assert_eq!(t.state(), AgentState::Working);
+    t.on_hook(Reported::Idle, 200);
+    assert_eq!(t.state(), AgentState::Done);
+}
+
+#[test]
+fn finish_while_looked_goes_idle() {
+    let mut t = claude();
+    t.set_looked(true, 0);
+    t.on_hook(Reported::Working, 10);
+    t.on_hook(Reported::Idle, 20);
+    assert_eq!(t.state(), AgentState::Idle);
+}
+
+#[test]
+fn done_turns_idle_after_looking_1500ms() {
+    let mut t = claude();
+    t.on_hook(Reported::Working, 0);
+    t.on_hook(Reported::Idle, 10);
+    assert_eq!(t.state(), AgentState::Done);
+    t.set_looked(true, 100);
+    assert!(!t.tick(1599));
+    assert_eq!(t.state(), AgentState::Done);
+    assert!(t.tick(1600));
+    assert_eq!(t.state(), AgentState::Idle);
+}
+
+#[test]
+fn approval_pending_overrides_everything() {
+    let mut t = claude();
+    t.on_hook(Reported::Working, 0);
+    t.set_approval_pending(true);
+    assert_eq!(t.state(), AgentState::NeedsYou);
+    t.set_approval_pending(false);
+    assert_eq!(t.state(), AgentState::Working);
+}
+
+#[test]
+fn post_tool_use_clears_needs_you() {
+    let mut t = claude();
+    t.on_hook(Reported::NeedsYou, 0);
+    assert_eq!(t.state(), AgentState::NeedsYou);
+    t.on_hook(Reported::Working, 1);
+    assert_eq!(t.state(), AgentState::Working);
+}
+
+#[test]
+fn hook_working_goes_idle_when_title_stops_spinning() {
+    let mut t = claude();
+    t.on_title("✢ x", 0);
+    t.on_title("✳ x", 1000);
+    t.on_hook(Reported::Working, 1000);
+    t.tick(5999);
+    assert_eq!(t.state(), AgentState::Working);
+    t.tick(6000);
+    assert_eq!(t.state(), AgentState::Done);
+}
+
+#[test]
+fn stale_guard_needs_a_spinner_seen() {
+    let mut t = claude();
+    t.on_title("✳ x", 0);
+    t.on_hook(Reported::Working, 0);
+    t.tick(60_000);
+    assert_eq!(t.state(), AgentState::Working);
+}
+
+#[test]
+fn exited_is_final() {
+    let mut t = claude();
+    t.on_exit(0);
+    t.on_hook(Reported::Working, 1);
+    assert_eq!(t.state(), AgentState::Exited);
+}
+
+#[test]
+fn ranks_and_labels() {
+    assert_eq!(AgentState::NeedsYou.rank(), 5);
+    assert_eq!(AgentState::Exited.rank(), 1);
+    assert_eq!(AgentState::NeedsYou.label(), "Needs you");
+}
