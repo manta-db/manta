@@ -578,13 +578,12 @@ impl Render for DataFileView {
                     div()
                         .w(px(200.))
                         .min_w(px(80.))
-                        .child(Input::new(&self.filter_input).xsmall()),
+                        .child(Input::new(&self.filter_input).small()),
                 )
             })
             .when(!save_in_menu, |d| {
                 d.child(
                     primary_button("df-save", "Save", Some(IconName::Save))
-                        .xsmall()
                         .flex_none()
                         .disabled(save_disabled)
                         .tooltip(save_tooltip)
@@ -607,7 +606,7 @@ impl Render for DataFileView {
             sub_strip_frame(&p)
                 .w_full()
                 .min_w_0()
-                .child(div().flex_1().min_w_0().child(Input::new(&self.filter_input).xsmall()))
+                .child(div().flex_1().min_w_0().child(Input::new(&self.filter_input).small()))
         });
 
         let discard_banner = self.confirm_discard.then(|| {
@@ -623,7 +622,6 @@ impl Render for DataFileView {
                 .when(!save_disabled, |d| {
                     d.child(
                         primary_button("df-discard-save", "Save", None)
-                            .xsmall()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.save_doc(cx);
                                 if !this.doc.dirty {
@@ -634,7 +632,6 @@ impl Render for DataFileView {
                 })
                 .child(
                     danger_button("df-discard-yes", "Discard & Close", None)
-                        .xsmall()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.doc.dirty = false;
                             this.confirm_discard = false;
@@ -643,7 +640,6 @@ impl Render for DataFileView {
                 )
                 .child(
                     ghost_button("df-discard-cancel", "Cancel", None)
-                        .xsmall()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.confirm_discard = false;
                             cx.notify();
@@ -666,11 +662,10 @@ impl Render for DataFileView {
                     div()
                         .flex_1()
                         .min_w(px(200.))
-                        .child(Input::new(&self.sql_input).xsmall()),
+                        .child(Input::new(&self.sql_input).small()),
                 )
                 .child(
                     primary_button("df-sql-run", "Run SQL", Some(IconName::Play))
-                        .xsmall()
                         .loading(self.sql_running)
                         .disabled(self.sql_running)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -680,7 +675,6 @@ impl Render for DataFileView {
                 .when(self.sql_active, |d| {
                     d.child(
                         ghost_button("df-sql-reset", "Reset to File", None)
-                            .xsmall()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.reset_sql_view(cx);
                             })),
@@ -704,7 +698,6 @@ impl Render for DataFileView {
             let selected_col = self.replace_col;
             let weak_rc = cx.entity().downgrade();
             let col_picker = ghost_button("df-replace-col", scope_label, Some(IconName::ChevronDown))
-                .xsmall()
                 .dropdown_menu(move |mut m, _, _| {
                     let w0 = weak_rc.clone();
                     m = m.item(
@@ -738,11 +731,10 @@ impl Render for DataFileView {
             sub_strip_frame(&p)
                 .type_role(TypeRole::Secondary)
                 .child(col_picker)
-                .child(div().w(px(170.)).child(Input::new(&self.find_input).xsmall()))
-                .child(div().w(px(170.)).child(Input::new(&self.replace_input).xsmall()))
+                .child(div().w(px(170.)).child(Input::new(&self.find_input).small()))
+                .child(div().w(px(170.)).child(Input::new(&self.replace_input).small()))
                 .child(
                     primary_button("df-replace-all", "Replace All", None)
-                        .xsmall()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.run_replace(cx);
                         })),
@@ -807,7 +799,6 @@ impl Render for DataFileView {
                 .unwrap_or_else(|| "—".into());
             let weak = cx.entity().downgrade();
             let col_picker = ghost_button("df-stats-col", cur_name, Some(IconName::ChevronDown))
-                .xsmall()
                 .dropdown_menu(move |mut m, _, _| {
                     for (idx, name) in col_names.iter().enumerate() {
                         let w = weak.clone();

@@ -602,7 +602,6 @@ impl Render for MantaBundleDialog {
                                         .gap_1()
                                         .child(
                                             ghost_button("bundle-exp-all", "Select All", None)
-                                                .xsmall()
                                                 .disabled(busy)
                                                 .on_click(cx.listener(
                                                     |this, _: &ClickEvent, _, cx| {
@@ -613,7 +612,6 @@ impl Render for MantaBundleDialog {
                                         )
                                         .child(
                                             ghost_button("bundle-exp-none", "None", None)
-                                                .xsmall()
                                                 .disabled(busy)
                                                 .on_click(cx.listener(
                                                     |this, _: &ClickEvent, _, cx| {
@@ -985,7 +983,6 @@ impl Render for MantaBundleDialog {
                                             "Cancel",
                                             None,
                                         )
-                                        .xsmall()
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.confirm_unlink = None;
                                             cx.notify();
@@ -997,7 +994,6 @@ impl Render for MantaBundleDialog {
                                             "Unlink",
                                             None,
                                         )
-                                        .xsmall()
                                         .on_click(cx.listener(
                                             move |this, _: &ClickEvent, _, cx| {
                                                 this.remove_linked_folder(confirm_path.clone(), cx);

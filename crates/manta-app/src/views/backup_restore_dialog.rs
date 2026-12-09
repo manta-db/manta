@@ -910,7 +910,6 @@ impl Render for BackupRestoreDialog {
                     )
                     .child(
                         ghost_button("toggle-custom-tool", "Custom path…", None)
-                            .xsmall()
                             .disabled(self.running)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.show_custom_tool = !this.show_custom_tool;
@@ -948,7 +947,6 @@ impl Render for BackupRestoreDialog {
                         )
                         .child(
                             ghost_button("set-custom-tool-missing", "Set path…", None)
-                                .xsmall()
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.show_custom_tool = true;
                                     cx.notify();
@@ -1087,7 +1085,7 @@ impl Render for BackupRestoreDialog {
                                         let active = self.backup_opts.format == fmt;
                                         Button::new(SharedString::from(format!("bk-fmt-{fmt:?}")))
                                             .label(fmt.label())
-                                            .xsmall()
+                                            .small()
                                             .ghost()
                                             .selected(active)
                                             .on_click(cx.listener(
@@ -1218,7 +1216,7 @@ impl Render for BackupRestoreDialog {
                                             .child(
                                                 Button::new("scope-all-tables")
                                                     .label("All tables")
-                                                    .xsmall()
+                                                    .small()
                                                     .ghost()
                                                     .selected(scope == TableScope::All)
                                                     .on_click(cx.listener(
@@ -1237,7 +1235,7 @@ impl Render for BackupRestoreDialog {
                                                     } else {
                                                         "Selected tables".to_string()
                                                     })
-                                                    .xsmall()
+                                                    .small()
                                                     .ghost()
                                                     .selected(scope == TableScope::Selected)
                                                     .on_click(cx.listener(
@@ -1294,7 +1292,6 @@ impl Render for BackupRestoreDialog {
                                                                         "Load tables",
                                                                         Some(IconName::RefreshCw),
                                                                     )
-                                                                    .xsmall()
                                                                     .on_click(cx.listener(
                                                                         |this, _: &ClickEvent, _, cx| {
                                                                             this.load_tables_on_demand(cx)

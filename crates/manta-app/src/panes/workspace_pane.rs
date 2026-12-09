@@ -184,7 +184,6 @@ fn render_connect_banner(shell: &Shell, cx: &mut Context<Shell>) -> Option<Div> 
             .child(
                 div().flex_none().child(
                     ghost_button("connect-banner-review", "Review", None)
-                        .xsmall()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.open_right_dock_tab(RightDockTab::Database, cx);
                         })),

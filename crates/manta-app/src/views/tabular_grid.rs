@@ -2290,7 +2290,7 @@ impl TableView {
                 .border_b_1()
                 .border_color(rgb(p.border))
                 .type_role(TypeRole::Secondary)
-                .child(div().w(px(200.)).child(Input::new(&find.query).xsmall()))
+                .child(div().w(px(200.)).child(Input::new(&find.query).small()))
                 .child(div().min_w(px(64.)).text_color(rgb(p.muted)).child(count))
                 .child(
                     icon_button(
@@ -2309,10 +2309,9 @@ impl TableView {
                         }),
                     ),
                 )
-                .child(div().w(px(200.)).child(Input::new(&find.replace).xsmall()))
+                .child(div().w(px(200.)).child(Input::new(&find.replace).small()))
                 .child(
                     ghost_button("find-replace", "Replace", None)
-                        .xsmall()
                         .disabled(!can_replace)
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.replace_found(false, window, cx)
@@ -2320,7 +2319,6 @@ impl TableView {
                 )
                 .child(
                     ghost_button("find-replace-all", "Replace All", None)
-                        .xsmall()
                         .disabled(!can_replace)
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.replace_found(true, window, cx)
@@ -3464,7 +3462,7 @@ impl TableView {
         let toggle = |id: &'static str, label: &'static str, mode: Mode| {
             Button::new(id)
                 .label(label)
-                .xsmall()
+                .small()
                 .ghost()
                 .selected(self.mode == mode)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_mode(mode, cx)))
@@ -4823,7 +4821,7 @@ impl TableView {
                                     .on_action(
                                         cx.listener(|this, _: &Escape, _, cx| this.cancel_edit(cx)),
                                     )
-                                    .child(Input::new(&self.edit_input).xsmall()),
+                                    .child(Input::new(&self.edit_input).small()),
                             )
                         } else {
                             let content = match &val_opt {
@@ -5009,7 +5007,7 @@ impl TableView {
                                 .on_action(
                                     cx.listener(|this, _: &Escape, _, cx| this.cancel_edit(cx)),
                                 )
-                                .child(Input::new(&self.edit_input).xsmall()),
+                                .child(Input::new(&self.edit_input).small()),
                         )
                     } else {
                         cell.child(data_grid::rich_cell_value(&p, kind, value, staged.is_some()))
@@ -5155,7 +5153,6 @@ impl TableView {
                     .child(v_sep(&p))
                     .child(
                         ghost_button("sel-copy-md", "Copy Markdown", None)
-                            .xsmall()
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.copy_loaded_rows(
                                     &rows_md,
@@ -5167,7 +5164,6 @@ impl TableView {
                     )
                     .child(
                         ghost_button("sel-copy-in", format!("Copy IN({in_col})"), None)
-                            .xsmall()
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.copy_loaded_rows(
                                     &rows_in,
@@ -5179,7 +5175,6 @@ impl TableView {
                     )
                     .child(
                         ghost_button("sel-copy-update", "Copy UPDATE", None)
-                            .xsmall()
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.copy_loaded_rows(
                                     &rows_upd,
@@ -5191,7 +5186,6 @@ impl TableView {
                     )
                     .child(
                         ghost_button("sel-copy-more", "More", Some(IconName::ChevronDown))
-                            .xsmall()
                             .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
                                 [
                                     ("Copy TSV", CopyFormat::Tsv),
@@ -5221,10 +5215,9 @@ impl TableView {
                     )
                     .when(can_delete, |d| {
                         let btn = if all_deleted {
-                            ghost_button("sel-restore-rows", "Restore", None).xsmall()
+                            ghost_button("sel-restore-rows", "Restore", None)
                         } else {
                             danger_button("sel-delete-rows", "Delete", Some(IconName::Trash))
-                                .xsmall()
                         };
                         d.child(v_sep(&p)).child(btn.on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| {
@@ -5528,7 +5521,6 @@ impl TableView {
             format!("{} / page", page_size_label(cur_page_size)),
             Some(IconName::ChevronDown),
         )
-        .xsmall()
         .flex_none()
         .disabled(self.loading || self.committing)
         .tooltip("Rows per page")
@@ -5602,7 +5594,7 @@ impl TableView {
                                 this.grid_focus.focus(window, cx);
                                 cx.notify();
                             }))
-                            .child(Input::new(&self.page_input).xsmall()),
+                            .child(Input::new(&self.page_input).small()),
                     )
                     .when_some(pages_total, |d, total_p| {
                         d.child(

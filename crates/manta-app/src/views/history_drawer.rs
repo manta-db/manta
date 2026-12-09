@@ -575,7 +575,6 @@ impl HistoryDrawer {
                 current.label(),
                 Some(IconName::ChevronDown),
             )
-            .xsmall()
             .dropdown_menu(move |mut m, _, _| {
                 for choice in ScopeKind::ALL {
                     let this = this.clone();
@@ -601,7 +600,6 @@ impl HistoryDrawer {
                 current.label(),
                 Some(IconName::ChevronDown),
             )
-            .xsmall()
             .dropdown_menu(move |mut m, _, _| {
                 for choice in OutcomeFilter::ALL {
                     let this = this.clone();
@@ -627,7 +625,6 @@ impl HistoryDrawer {
                 current.label(),
                 Some(IconName::ChevronDown),
             )
-            .xsmall()
             .dropdown_menu(move |mut m, _, _| {
                 for choice in TimeRange::ALL {
                     let this = this.clone();
@@ -660,7 +657,7 @@ impl HistoryDrawer {
                 div()
                     .flex_1()
                     .min_w(px(120.))
-                    .child(Input::new(&self.search).xsmall()),
+                    .child(Input::new(&self.search).small()),
             )
             .child(scope_menu)
             .child(outcome_menu)
@@ -680,7 +677,6 @@ impl HistoryDrawer {
                 current.label(),
                 Some(IconName::ChevronDown),
             )
-            .xsmall()
             .dropdown_menu(move |mut m, _, _| {
                 for choice in ScopeKind::ALL {
                     let this = this.clone();
@@ -709,7 +705,6 @@ impl HistoryDrawer {
                 current.label(),
                 Some(IconName::ChevronDown),
             )
-            .xsmall()
             .dropdown_menu(move |mut m, _, _| {
                 for choice in InsightsWindow::ALL {
                     let this = this.clone();
@@ -736,7 +731,6 @@ impl HistoryDrawer {
                 current.label(),
                 Some(IconName::ChevronDown),
             )
-            .xsmall()
             .dropdown_menu(move |mut m, _, _| {
                 for choice in InsightsSort::ALL {
                     let this = this.clone();
@@ -939,7 +933,6 @@ impl HistoryDrawer {
                                 )
                                 .child(
                                     ghost_button(("insight-load", i), "Load", None)
-                                        .xsmall()
                                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                                             cx.stop_propagation();
                                             cx.emit(DrawerEvent::Load(sample_for_load.clone()));
@@ -1204,7 +1197,7 @@ impl Render for HistoryDrawer {
             [
                 Button::new("history-mode-runs")
                     .label("Runs")
-                    .xsmall()
+                    .small()
                     .ghost()
                     .selected(self.tab == HistoryTab::Runs)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1212,7 +1205,7 @@ impl Render for HistoryDrawer {
                     })),
                 Button::new("history-mode-insights")
                     .label("Insights")
-                    .xsmall()
+                    .small()
                     .ghost()
                     .selected(self.tab == HistoryTab::Insights)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {

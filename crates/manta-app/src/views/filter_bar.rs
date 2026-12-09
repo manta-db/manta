@@ -1429,14 +1429,12 @@ impl FilterBar {
                             .gap_1()
                             .child(
                                 ghost_button("fb-add-rule", "Add rule", Some(IconName::Plus))
-                                    .xsmall()
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         this.add_filter_rule(window, cx);
                                     })),
                             )
                             .child(
                                 ghost_button("fb-save-btn", "Save…", Some(IconName::Save))
-                                    .xsmall()
                                     .disabled(!can_save)
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         this.begin_save(SaveTarget::FilterBuilder, window, cx);
@@ -1450,7 +1448,6 @@ impl FilterBar {
                             .gap_1p5()
                             .child(
                                 ghost_button("fb-clear-btn", "Clear", None)
-                                    .xsmall()
                                     .disabled(self.busy)
                                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         this.clear_visual_rules(window, cx);
@@ -1458,7 +1455,6 @@ impl FilterBar {
                             )
                             .child(
                                 primary_button("fb-apply-btn", "Apply", None)
-                                    .xsmall()
                                     .disabled(self.busy)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.apply_visual_rules(cx);
@@ -1525,7 +1521,7 @@ impl FilterBar {
             .opacity(if rule.enabled { 1.0 } else { 0.55 })
             .child(
                 Checkbox::new(("fb-rule-en", id))
-                    .xsmall()
+                    .small()
                     .checked(rule.enabled)
                     .on_change(cx.listener(move |this, checked: &bool, _, cx| {
                         if let Some(r) = this.draft_rules.iter_mut().find(|r| r.id == id) {
@@ -1563,7 +1559,7 @@ impl FilterBar {
         let trigger = Button::new(("fb-comb-btn", rule_id))
             .label(label)
             .dropdown_caret(true)
-            .xsmall()
+            .small()
             .outline()
             .w(px(64.));
 
@@ -1752,7 +1748,6 @@ impl FilterBar {
                                 "Save current filter…",
                                 Some(IconName::Plus),
                             )
-                            .xsmall()
                             .w_full()
                             .disabled(!can_save)
                             .when(!can_save, |b| {
@@ -1832,7 +1827,6 @@ impl FilterBar {
                     .justify_between()
                     .child(
                         ghost_button("hi-add-rule", "Add Rule", Some(IconName::Plus))
-                            .xsmall()
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.add_highlight_rule(window, cx);
                             })),
@@ -1974,7 +1968,7 @@ impl FilterBar {
                     .gap_1p5()
                     .child(
                         Checkbox::new(("hi-rule-en", id))
-                            .xsmall()
+                            .small()
                             .checked(rule.enabled)
                             .on_change(cx.listener(move |this, checked: &bool, _, cx| {
                                 if let Some(r) =
@@ -2092,7 +2086,7 @@ impl FilterBar {
         ))
         .label(label.to_string())
         .dropdown_caret(true)
-        .xsmall()
+        .small()
         .outline()
         .w(width);
 
@@ -2239,7 +2233,7 @@ impl FilterBar {
         ))
         .label(current.label())
         .dropdown_caret(true)
-        .xsmall()
+        .small()
         .outline()
         .w(px(102.));
 
@@ -2330,7 +2324,7 @@ impl FilterBar {
                         .flex_1()
                         .min_w_0()
                         .font_family(mono.clone())
-                        .child(Input::new(&inputs.value).xsmall()),
+                        .child(Input::new(&inputs.value).small()),
                 )
                 .child(
                     div()
@@ -2343,7 +2337,7 @@ impl FilterBar {
                         .flex_1()
                         .min_w_0()
                         .font_family(mono)
-                        .child(Input::new(&inputs.value_end).xsmall()),
+                        .child(Input::new(&inputs.value_end).small()),
                 );
         }
 
@@ -2353,7 +2347,7 @@ impl FilterBar {
                 .flex_1()
                 .min_w_0()
                 .font_family(mono.clone())
-                .child(Input::new(&inputs.value).xsmall()),
+                .child(Input::new(&inputs.value).small()),
         )
         .when(!suggestions.is_empty(), |d| {
             let nested_kind = match rule_kind {
@@ -2368,7 +2362,7 @@ impl FilterBar {
                 rule_id,
             ))
             .icon(Icon::new(IconName::ChevronDown))
-            .xsmall()
+            .small()
             .outline()
             .tooltip("Pick suggested value");
 
@@ -2476,11 +2470,10 @@ impl FilterBar {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.save_name_input).xsmall()),
+                            .child(Input::new(&self.save_name_input).small()),
                     )
                     .child(
                         primary_button((id_prefix, 1usize), "Save", None)
-                            .xsmall()
                             .flex_none()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.commit_save(cx);
@@ -2488,7 +2481,6 @@ impl FilterBar {
                     )
                     .child(
                         ghost_button((id_prefix, 2usize), "Cancel", None)
-                            .xsmall()
                             .flex_none()
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.cancel_save(window, cx);

@@ -628,7 +628,7 @@ impl Render for ImportConnectionsDialog {
                                 };
                                 Button::new(SharedString::from(format!("client-{kind:?}")))
                                     .label(label)
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .selected(active)
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -920,14 +920,12 @@ impl Render for ImportConnectionsDialog {
                                 .child(div().flex_1())
                                 .child(
                                     ghost_button("import-select-all", "Select all", None)
-                                        .xsmall()
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.set_all_selected(true, cx)
                                         })),
                                 )
                                 .child(
                                     ghost_button("import-select-none", "Select none", None)
-                                        .xsmall()
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.set_all_selected(false, cx)
                                         })),

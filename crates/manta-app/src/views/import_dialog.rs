@@ -288,7 +288,6 @@ impl ImportDialog {
                     .child(div().flex_1())
                     .child(
                         ghost_button("import-change-file", "Change file…", None)
-                            .xsmall()
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                                 cx.emit(ImportDialogEvent::ChangeFile);
                             })),
@@ -581,7 +580,7 @@ impl ImportDialog {
                 .unwrap_or_else(|| "— Skip —".to_string());
             let trigger = Button::new(("imp-map-btn", idx))
                 .label(label)
-                .xsmall()
+                .small()
                 .outline()
                 .icon(IconName::ChevronDown);
             let opts = target_cols.clone();
@@ -740,7 +739,6 @@ impl ImportDialog {
                                         )
                                         .child(
                                             ghost_button("import-reset-mapping", "Auto-match", None)
-                                                .xsmall()
                                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                                     this.model.reset_mappings_to_auto();
                                                     this.restored_saved_mapping = false;
@@ -858,7 +856,6 @@ impl ImportDialog {
                     ))
                     .child(
                         ghost_button("import-toggle-ddl", ddl_toggle_label, None)
-                            .xsmall()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.show_ddl = !this.show_ddl;
                                 cx.notify();

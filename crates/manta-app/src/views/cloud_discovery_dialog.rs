@@ -668,7 +668,6 @@ impl Render for CloudDiscoveryDialog {
                                         .gap_1()
                                         .child(
                                             ghost_button("rds-select-all", "Select All", None)
-                                                .xsmall()
                                                 .disabled(busy)
                                                 .on_click(cx.listener(
                                                     |this, _: &ClickEvent, _, cx| {
@@ -681,7 +680,6 @@ impl Render for CloudDiscoveryDialog {
                                         )
                                         .child(
                                             ghost_button("rds-select-none", "None", None)
-                                                .xsmall()
                                                 .disabled(busy)
                                                 .on_click(cx.listener(
                                                     |this, _: &ClickEvent, _, cx| {
@@ -777,7 +775,6 @@ impl Render for CloudDiscoveryDialog {
                                     preset.label(),
                                     None,
                                 )
-                                .xsmall()
                                 .selected(self.preset == preset)
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     this.preset = preset;
@@ -823,7 +820,6 @@ impl Render for CloudDiscoveryDialog {
                                             eng.short_badge(),
                                             None,
                                         )
-                                        .xsmall()
                                         .selected(self.preset_engine == eng)
                                         .on_click(cx.listener(
                                             move |this, _: &ClickEvent, window, cx| {
@@ -863,7 +859,6 @@ impl Render for CloudDiscoveryDialog {
                                             label,
                                             None,
                                         )
-                                        .xsmall()
                                         .selected(self.preset_env == tag)
                                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                             this.preset_env = tag;

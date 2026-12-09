@@ -620,7 +620,7 @@ pub(super) fn group_edit_row(shell: &Shell, p: &Palette) -> Div {
         .gap_0p5()
         .mx(px(6.))
         .mt_1()
-        .child(Input::new(&edit.input).xsmall())
+        .child(Input::new(&edit.input).small())
         .when_some(edit.error.clone(), |d, err| {
             d.child(
                 div()

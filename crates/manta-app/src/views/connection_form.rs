@@ -847,7 +847,6 @@ impl ConnectionFormView {
             .child(
                 div().child(
                     ghost_button("form-group", label, Some(IconName::ChevronDown))
-                        .xsmall()
                         .dropdown_menu(move |mut m, _, _| {
                             let pick = |this: WeakEntity<Self>, group: Option<String>| {
                                 move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
@@ -1424,7 +1423,6 @@ impl ConnectionFormView {
                                 .gap_1()
                                 .child(
                                     ghost_button("form-cred-none", "None", None)
-                                        .xsmall()
                                         .selected(selected_cred.is_none())
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.model.credential_profile_id = None;
@@ -1441,7 +1439,6 @@ impl ConnectionFormView {
                                             prof.name.clone(),
                                             None,
                                         )
-                                        .xsmall()
                                         .selected(active)
                                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                             this.model.credential_profile_id = Some(id.clone());
@@ -1538,7 +1535,6 @@ impl ConnectionFormView {
                                     .gap_1()
                                     .child(
                                         ghost_button("form-ssh-prof-none", "None", None)
-                                            .xsmall()
                                             .selected(selected_ssh.is_none())
                                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                                 this.model.ssh_profile_id = None;
@@ -1555,7 +1551,6 @@ impl ConnectionFormView {
                                                 prof.name.clone(),
                                                 None,
                                             )
-                                            .xsmall()
                                             .selected(active)
                                             .on_click(cx.listener(
                                                 move |this, _: &ClickEvent, _, cx| {

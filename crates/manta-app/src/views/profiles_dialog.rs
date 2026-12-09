@@ -597,7 +597,6 @@ impl Render for ProfilesDialog {
                                     kind.label(),
                                     None,
                                 )
-                                .xsmall()
                                 .selected(active)
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     this.cred_kind = kind;
@@ -770,7 +769,6 @@ impl Render for ProfilesDialog {
                                             "Test",
                                             None,
                                         )
-                                        .xsmall()
                                         .loading(is_testing)
                                         .disabled(self.testing_id.is_some())
                                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -783,7 +781,6 @@ impl Render for ProfilesDialog {
                                             "Edit",
                                             None,
                                         )
-                                        .xsmall()
                                         .on_click(cx.listener(
                                             move |this, _: &ClickEvent, window, cx| {
                                                 this.start_edit_credential(i, window, cx);
@@ -826,7 +823,6 @@ impl Render for ProfilesDialog {
                                                 "Cancel",
                                                 None,
                                             )
-                                            .xsmall()
                                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                                 this.confirm_delete_cred = None;
                                                 cx.notify();
@@ -838,7 +834,6 @@ impl Render for ProfilesDialog {
                                                 "Delete",
                                                 None,
                                             )
-                                            .xsmall()
                                             .on_click(cx.listener(
                                                 move |this, _: &ClickEvent, _, cx| {
                                                     this.delete_credential(&confirm_id, cx);
@@ -1066,7 +1061,6 @@ impl Render for ProfilesDialog {
                                             "Edit",
                                             None,
                                         )
-                                        .xsmall()
                                         .on_click(cx.listener(
                                             move |this, _: &ClickEvent, window, cx| {
                                                 this.start_edit_ssh(i, window, cx);
@@ -1109,7 +1103,6 @@ impl Render for ProfilesDialog {
                                                 "Cancel",
                                                 None,
                                             )
-                                            .xsmall()
                                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                                 this.confirm_delete_ssh = None;
                                                 cx.notify();
@@ -1121,7 +1114,6 @@ impl Render for ProfilesDialog {
                                                 "Delete",
                                                 None,
                                             )
-                                            .xsmall()
                                             .on_click(cx.listener(
                                                 move |this, _: &ClickEvent, _, cx| {
                                                     this.delete_ssh(&confirm_id, cx);

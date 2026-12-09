@@ -243,7 +243,6 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                     )
                     .child(
                         ghost_button("clear-conn-filters", "Clear filters", None)
-                            .xsmall()
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.clear_connection_filters(window, cx)
                             })),
@@ -393,7 +392,8 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                                     .bg(rgb(field_fill(p)))
                                     .child(
                                         Input::new(&shell.conn_filter)
-                                            .xsmall()
+                                            .small()
+                                            .h_full()
                                             .appearance(false),
                                     ),
                             )
@@ -616,7 +616,6 @@ fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
             .flex_none()
             .child(
                 ghost_button("sidebar-mcp", "MCP", Some(IconName::Plug))
-                    .xsmall()
                     .tooltip(if mcp_active {
                         "MCP Server (Active)"
                     } else {
@@ -659,7 +658,6 @@ fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                                 "Settings",
                                 Some(IconName::Settings),
                             )
-                            .xsmall()
                             .tooltip(SETTINGS_TOOLTIP)
                             .on_click(cx.listener(
                                 |this, _: &ClickEvent, window, cx| {
@@ -688,7 +686,6 @@ fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                     "New Connection",
                     Some(IconName::Plus),
                 )
-                .xsmall()
                 .w_full()
                 .on_click(
                     cx.listener(|this, _: &ClickEvent, window, cx| this.open_form(window, cx)),

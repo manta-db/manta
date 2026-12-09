@@ -286,7 +286,7 @@ impl PlanPanel {
             .child(
                 Button::new("plan-zoom-reset")
                     .label(format!("{:.0}%", self.zoom * 100.))
-                    .xsmall()
+                    .small()
                     .ghost()
                     .tooltip("Reset to 100%")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.zoom_by(0., cx))),
@@ -303,7 +303,7 @@ impl PlanPanel {
                 Button::new("plan-zoom-fit")
                     .icon(Icon::new(IconName::Maximize2))
                     .label("Fit")
-                    .xsmall()
+                    .small()
                     .ghost()
                     .tooltip("Show the whole plan")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.fit(cx))),
@@ -329,7 +329,7 @@ impl PlanPanel {
         let segment = |id: &'static str, label: String, tab: PlanTab| {
             Button::new(id)
                 .label(label)
-                .xsmall()
+                .small()
                 .ghost()
                 .selected(self.tab == tab)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_tab(tab, cx)))
@@ -373,7 +373,7 @@ impl PlanPanel {
                     } else {
                         "Pin baseline"
                     })
-                    .xsmall()
+                    .small()
                     .ghost()
                     .selected(current_pinned)
                     .tooltip(if current_pinned {
@@ -1174,7 +1174,7 @@ impl PlanPanel {
                         IconName::Pin
                     }))
                     .label(if base.pinned { "Unpin" } else { "Pin" })
-                    .xsmall()
+                    .small()
                     .ghost()
                     .selected(base.pinned)
                     .tooltip(if base.pinned {

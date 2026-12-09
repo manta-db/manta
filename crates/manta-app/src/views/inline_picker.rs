@@ -520,7 +520,7 @@ impl InlinePicker {
             .when_some(self.search_input.as_ref(), |d, search| {
                 d.child(
                     Input::new(search)
-                        .xsmall()
+                        .small()
                         .cleanable(true)
                         .prefix(Icon::new(IconName::Search).size_3p5()),
                 )
@@ -559,7 +559,7 @@ impl InlinePicker {
                         .hover(|s| s.bg(rgb(p.hover)))
                         .child(
                             Checkbox::new(("inline-set-cb", i))
-                                .xsmall()
+                                .small()
                                 .w_full()
                                 .font_family(mono.clone())
                                 .checked(is_checked)
@@ -603,7 +603,6 @@ impl InlinePicker {
                             .when(self.nullable, |d| {
                                 d.child(
                                     ghost_button("inline-set-null", "Set NULL", None)
-                                        .xsmall()
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.commit_null(cx);
                                         })),
@@ -617,14 +616,12 @@ impl InlinePicker {
                             .gap_1()
                             .child(
                                 ghost_button("inline-set-cancel", "Cancel", None)
-                                    .xsmall()
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.cancel(cx);
                                     })),
                             )
                             .child(
                                 primary_button("inline-set-apply", "Apply", None)
-                                    .xsmall()
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.apply_set(cx);
                                     })),
@@ -857,7 +854,7 @@ impl InlinePicker {
                                 .flex_1()
                                 .min_w_0()
                                 .font_family(mono.clone())
-                                .child(Input::new(input_entity).xsmall()),
+                                .child(Input::new(input_entity).small()),
                         ),
                 )
                 .when_some(self.time_error.clone(), |d, err| {
@@ -883,7 +880,6 @@ impl InlinePicker {
                     .when(show_calendar, |d| {
                         d.child(
                             ghost_button("inline-temporal-today", "Today", None)
-                                .xsmall()
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.set_today(cx);
                                 })),
@@ -892,7 +888,6 @@ impl InlinePicker {
                     .when(show_time, |d| {
                         d.child(
                             ghost_button("inline-temporal-now", "Now", None)
-                                .xsmall()
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.set_now(window, cx);
                                 })),
@@ -902,7 +897,6 @@ impl InlinePicker {
             .when(self.nullable, |d| {
                 d.child(
                     ghost_button("inline-temporal-null", "Set NULL", None)
-                        .xsmall()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.commit_null(cx);
                         })),
@@ -919,14 +913,12 @@ impl InlinePicker {
             .gap_1()
             .child(
                 ghost_button("inline-temporal-cancel", "Cancel", None)
-                    .xsmall()
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.cancel(cx);
                     })),
             )
             .child(
                 primary_button("inline-temporal-apply", "Apply", None)
-                    .xsmall()
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.apply_temporal(cx);
                     })),

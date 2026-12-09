@@ -216,7 +216,6 @@ impl Render for ImportSqlDialog {
                                                 "Change file…",
                                                 None,
                                             )
-                                            .xsmall()
                                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                                                 cx.emit(ImportSqlDialogEvent::ChangeFile);
                                             })),

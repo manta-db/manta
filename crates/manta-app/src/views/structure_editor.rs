@@ -1031,7 +1031,7 @@ impl StructureEditor {
                 let trigger = Button::new("new-table-schema-btn")
                     .label(current_schema.clone())
                     .dropdown_caret(true)
-                    .xsmall()
+                    .small()
                     .outline()
                     .disabled(read_only);
                 let picker: AnyElement = if read_only {
@@ -1113,7 +1113,7 @@ impl StructureEditor {
                     .when(show_err_ring, |d| {
                         d.border_1().border_color(with_alpha(p.danger, 0.7))
                     })
-                    .child(Input::new(&self.table_name_input).xsmall().disabled(read_only)),
+                    .child(Input::new(&self.table_name_input).small().disabled(read_only)),
             )
             .when_some(header_err.filter(|_| show_err_ring), |d, msg| {
                 d.child(
@@ -1187,7 +1187,7 @@ impl StructureEditor {
                 let btn = Button::new(("structure-add-btn", active as usize))
                     .label(label)
                     .icon(Icon::new(IconName::Plus).size_3())
-                    .xsmall()
+                    .small()
                     .outline()
                     .disabled(disabled_reason.is_some())
                     .when_some(disabled_reason, |b, reason| b.tooltip(reason))
@@ -1269,7 +1269,6 @@ impl StructureEditor {
                 )
                 .child(
                     ghost_button("sqlite-open-query", "Open Query", Some(IconName::Code))
-                        .xsmall()
                         .flex_none()
                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                             cx.emit(StructureEvent::OpenQueryRequested {
@@ -1662,7 +1661,7 @@ impl StructureEditor {
                 .on_action(cx.listener(|this, _: &OutdentInline, window, cx| {
                     this.step_edit(true, window, cx);
                 }))
-                .child(Input::new(&self.edit_input).xsmall());
+                .child(Input::new(&self.edit_input).small());
 
             let inner: AnyElement = if with_type_presets {
                 let query = self.edit_input.read(cx).value().to_string();
@@ -2293,7 +2292,7 @@ impl StructureEditor {
                 Button::new(("fk-ref-table-btn", fk_id))
                     .label(tbl_label)
                     .dropdown_caret(true)
-                    .xsmall()
+                    .small()
                     .ghost()
                     .min_w_0()
                     .flex_shrink(1.)
@@ -2358,7 +2357,7 @@ impl StructureEditor {
         let cols_btn = Button::new(("fk-ref-cols-btn", fk_id))
             .label(cols_label)
             .dropdown_caret(true)
-            .xsmall()
+            .small()
             .ghost()
             .min_w_0()
             .flex_shrink(1.)
@@ -2407,7 +2406,6 @@ impl StructureEditor {
                         )
                         .child(
                             ghost_button(("fk-target-retry", fk_id), "Retry", Some(IconName::RefreshCw))
-                                .xsmall()
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.fetch_target_columns(
                                         retry_tbl.clone(),
@@ -2589,7 +2587,7 @@ impl StructureEditor {
         ))
         .label(current.as_sql())
         .dropdown_caret(true)
-        .xsmall()
+        .small()
         .ghost()
         .min_w_0()
         .flex_shrink(1.)
@@ -3010,7 +3008,6 @@ impl StructureEditor {
 
         let primary_action: AnyElement = if self.committing {
             danger_button("structure-cancel", "Cancel", Some(IconName::X))
-                .xsmall()
                 .flex_none()
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.cancel_commit(cx);
@@ -3019,17 +3016,17 @@ impl StructureEditor {
         } else {
             let drops = summary.dropped();
             let btn = if is_create {
-                primary_button("structure-commit", "Create Table", None).xsmall()
+                primary_button("structure-commit", "Create Table", None)
             } else if drops > 0 {
                 Button::new("structure-commit")
                     .label(format!(
                         "Commit ({drops} {})",
                         if drops == 1 { "drop" } else { "drops" }
                     ))
-                    .xsmall()
+                    .small()
                     .danger()
             } else {
-                primary_button("structure-commit", "Commit", None).xsmall()
+                primary_button("structure-commit", "Commit", None)
             };
             btn.flex_none()
                 .disabled(read_only || commit_disabled_reason.is_some())
@@ -3117,7 +3114,7 @@ impl StructureEditor {
                                         } else {
                                             "Preview SQL"
                                         })
-                                        .xsmall()
+                                        .small()
                                         .outline()
                                         .selected(self.show_preview)
                                         .disabled(preview_disabled)
@@ -3130,7 +3127,6 @@ impl StructureEditor {
                                 .when(!actions_in_menu && can_discard, |d| {
                                     d.child(
                                         ghost_button("structure-discard", "Discard", None)
-                                            .xsmall()
                                             .disabled(self.committing)
                                             .on_click(cx.listener(
                                                 |this, _: &ClickEvent, window, cx| {
@@ -3445,7 +3441,6 @@ impl StructureEditor {
                 IconName::Copy
             }),
         )
-        .xsmall()
         .when(copied, |b| b.text_color(rgb(p.success)))
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.copy_with_feedback(text.clone(), kind, cx);
@@ -3499,7 +3494,7 @@ impl StructureEditor {
         let trigger = Button::new(btn_id)
             .label(label)
             .dropdown_caret(true)
-            .xsmall()
+            .small()
             .ghost()
             .min_w_0()
             .flex_shrink(1.)

@@ -1340,7 +1340,7 @@ impl CompareSyncView {
             let seg = |id: &'static str, label: &'static str, mode: CompareMode| {
                 Button::new(id)
                     .label(label)
-                    .xsmall()
+                    .small()
                     .ghost()
                     .selected(self.session.mode == mode)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -1366,7 +1366,6 @@ impl CompareSyncView {
         let compare_tip = self.compare_button_tooltip(cx);
         let action_btn: AnyElement = if self.session.comparing {
             danger_button("compare-cancel-btn", "Cancel", Some(IconName::Square))
-                .xsmall()
                 .flex_none()
                 .tooltip("Cancel active comparison")
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1375,7 +1374,6 @@ impl CompareSyncView {
                 .into_any_element()
         } else {
             primary_button("compare-run-btn", "Compare", Some(IconName::Play))
-                .xsmall()
                 .flex_none()
                 .disabled(compare_disabled)
                 .when_some(compare_tip, |b, tip| b.tooltip(tip))
@@ -1566,7 +1564,6 @@ impl CompareSyncView {
         let conns = self.connections.clone();
         let weak = cx.entity().downgrade();
         let conn_btn = ghost_button(format!("{prefix_id}-conn"), conn_label, Some(IconName::ChevronDown))
-            .xsmall()
             .max_w_full()
             .flex_shrink(1.)
             .disabled(disabled || conns.is_empty())
@@ -1609,7 +1606,6 @@ impl CompareSyncView {
             .clone()
             .unwrap_or_else(|| format!("{role_label} database: {db_label}"));
         let db_btn = ghost_button(format!("{prefix_id}-db"), db_label, Some(IconName::ChevronDown))
-            .xsmall()
             .max_w_full()
             .flex_shrink(1.)
             .disabled(disabled || spec.is_none())
@@ -1670,7 +1666,6 @@ impl CompareSyncView {
                 current_schema.clone(),
                 Some(IconName::ChevronDown),
             )
-            .xsmall()
             .max_w_full()
             .flex_shrink(1.)
             .tooltip(format!("PostgreSQL schema: {current_schema}"))
@@ -1917,7 +1912,7 @@ impl CompareSyncView {
                     .items_center()
                     .child(
                         Input::new(&self.search_input)
-                            .xsmall()
+                            .small()
                             .prefix(Icon::new(IconName::Search).size(px(12.)).text_color(rgb(p.muted)))
                             .when(has_search, |inp| {
                                 inp.suffix(
@@ -1946,7 +1941,6 @@ impl CompareSyncView {
                     .gap_1()
                     .child(
                         ghost_button("compare-bulk-safe", "Safe", None)
-                            .xsmall()
                             .disabled(bulk_disabled)
                             .tooltip("Select all non-destructive supported changes")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1955,7 +1949,6 @@ impl CompareSyncView {
                     )
                     .child(
                         ghost_button("compare-bulk-all", "All", None)
-                            .xsmall()
                             .disabled(bulk_disabled)
                             .tooltip("Select all supported changes (includes drops/deletes)")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1964,7 +1957,6 @@ impl CompareSyncView {
                     )
                     .child(
                         ghost_button("compare-bulk-none", "None", None)
-                            .xsmall()
                             .disabled(bulk_disabled)
                             .tooltip("Clear all selections")
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -2231,7 +2223,7 @@ impl CompareSyncView {
                                                     )
                                                     .child(
                                                         Checkbox::new(("cmp-tbl-cb", orig_idx))
-                                                            .xsmall()
+                                                            .small()
                                                             .checked(checked)
                                                             .indeterminate(indeterminate)
                                                             .disabled(disabled)
@@ -2358,7 +2350,7 @@ impl CompareSyncView {
                                                     )
                                                     .child(
                                                         Checkbox::new(("cmp-obj-cb", orig_idx))
-                                                            .xsmall()
+                                                            .small()
                                                             .checked(obj.checked)
                                                             .disabled(disabled)
                                                             .accessibility_label(format!(
@@ -2800,7 +2792,7 @@ impl CompareSyncView {
                     .when(table.status != DiffStatus::Identical, |d| {
                         d.child(
                             Checkbox::new(("cmp-detail-tbl-cb", table_idx))
-                                .xsmall()
+                                .small()
                                 .checked(checked)
                                 .indeterminate(indeterminate)
                                 .disabled(cb_disabled)
@@ -2941,7 +2933,7 @@ impl CompareSyncView {
                 .child(
                     div().w(px(22.)).flex_none().child(
                         Checkbox::new(("cmp-item-cb", table_idx * 4096 + item_idx))
-                            .xsmall()
+                            .small()
                             .checked(item.checked)
                             .disabled(item_disabled)
                             .accessibility_label(format!("Select {}", item.name))
@@ -3438,7 +3430,6 @@ impl CompareSyncView {
         };
         let weak_tbl = cx.entity().downgrade();
         let table_dropdown = ghost_button("compare-rows-table", table_label, Some(IconName::ChevronDown))
-            .xsmall()
             .max_w_full()
             .flex_shrink(1.)
             .disabled(disabled || common_tables.is_empty())
@@ -3478,7 +3469,6 @@ impl CompareSyncView {
             .map(|t| t.common_columns.clone())
             .unwrap_or_default();
         let keys_trigger = ghost_button("compare-rows-keys", keys_label, Some(IconName::ChevronDown))
-            .xsmall()
             .max_w_full()
             .flex_shrink(1.)
             .disabled(disabled || common_cols.is_empty())
@@ -3549,7 +3539,7 @@ impl CompareSyncView {
                                                 })
                                                 .child(
                                                     Checkbox::new(("cmp-key-cb", i))
-                                                        .xsmall()
+                                                        .small()
                                                         .checked(is_checked)
                                                         .accessibility_label(format!(
                                                             "Use key column {}",
@@ -3650,7 +3640,7 @@ impl CompareSyncView {
                     })
                     .child(
                         Input::new(&self.where_input)
-                            .xsmall()
+                            .small()
                             .disabled(disabled)
                             .prefix(
                                 div()
@@ -3905,7 +3895,7 @@ impl CompareSyncView {
                                         .border_color(rgb(p_copy.grid_line))
                                         .child(
                                             Checkbox::new(("cmp-row-cb", orig_idx))
-                                                .xsmall()
+                                                .small()
                                                 .checked(entry.checked)
                                                 .disabled(cb_disabled)
                                                 .accessibility_label(format!(
@@ -4161,7 +4151,6 @@ impl CompareSyncView {
                         IconName::Copy
                     }),
                 )
-                .xsmall()
                 .flex_none()
                 .disabled(stmt_count == 0)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -4337,7 +4326,7 @@ impl CompareSyncView {
         } else {
             primary_button("compare-apply-sync", apply_label, Some(IconName::Play))
         }
-        .xsmall()
+        .small()
         .disabled(block_reason.is_some())
         .when_some(block_reason, |b, reason| {
             b.tooltip(apply_block_message(reason))
@@ -4389,7 +4378,6 @@ impl CompareSyncView {
                     .when(!open_in_menu, |d| {
                         d.child(
                             ghost_button("compare-open-query", "Open in Query", Some(IconName::Code))
-                                .xsmall()
                                 .disabled(!open_enabled)
                                 .tooltip("Open generated SQL in a Query tab on Target")
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -4752,7 +4740,6 @@ impl CompareSyncView {
                 .when(show_recompare, |d| {
                     d.child(
                         ghost_button("compare-toast-recompare", "Re-compare", Some(IconName::RefreshCw))
-                            .xsmall()
                             .flex_none()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.dismiss_toast(cx);
@@ -4847,11 +4834,10 @@ impl Render for CompareSyncView {
                         .child(
                             div()
                                 .w(px(260.))
-                                .child(Input::new(&self.preset_name_input).xsmall()),
+                                .child(Input::new(&self.preset_name_input).small()),
                         )
                         .child(
                             primary_button("cmp-preset-save-ok", "Save", Some(IconName::Check))
-                                .xsmall()
                                 .disabled(name_empty)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.commit_save_preset(cx);
@@ -4859,7 +4845,6 @@ impl Render for CompareSyncView {
                         )
                         .child(
                             ghost_button("cmp-preset-save-cancel", "Cancel", None)
-                                .xsmall()
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.saving_preset = false;
                                     this.focus.focus(window, cx);

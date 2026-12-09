@@ -154,7 +154,7 @@ fn active_database(
         .child(
             div().flex_1().min_w_0().child(
                 Input::new(&shell.tree_filter)
-                    .xsmall()
+                    .small()
                     .prefix(Icon::new(IconName::Search).size(px(12.))),
             ),
         )
@@ -349,7 +349,6 @@ fn render_active_database_tree(
             )
             .child(
                 ghost_button("clear-explorer-tree-filter", "Clear filter", None)
-                    .xsmall()
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.tree_filter
                             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -505,7 +504,7 @@ fn saved_queries(
                     .child(
                         Button::new(SharedString::from(format!("saved-delete-yes-{slug}")))
                             .label("Yes")
-                            .xsmall()
+                            .small()
                             .danger()
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.delete_saved_query(&yes, &no, cx);
@@ -514,7 +513,7 @@ fn saved_queries(
                     .child(
                         Button::new(SharedString::from(format!("saved-delete-no-{slug}")))
                             .label("No")
-                            .xsmall()
+                            .small()
                             .ghost()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.ask_delete_saved(None, cx)
@@ -1402,7 +1401,6 @@ fn linked_sql_folder_section(
         let link_key = key.clone();
         return div().px_3().pt_1().child(
             ghost_button("explorer-link-sql-folder", "Link SQL folder…", Some(IconName::Folder))
-                .xsmall()
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.link_sql_folder_picker(link_key.clone(), window, cx);
                 })),
@@ -1718,7 +1716,6 @@ fn table_folders_section(
                         "Delete?",
                         None,
                     )
-                    .xsmall()
                     .text_color(rgb(p.danger))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();

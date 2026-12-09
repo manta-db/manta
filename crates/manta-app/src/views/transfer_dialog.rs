@@ -872,7 +872,6 @@ impl TransferDialog {
                                         .gap_1()
                                         .child(
                                             ghost_button("transfer-multi-sel-all", "All", None)
-                                                .xsmall()
                                                 .disabled(self.running)
                                                 .on_click(cx.listener(
                                                     |this, _: &ClickEvent, _, cx| {
@@ -884,7 +883,6 @@ impl TransferDialog {
                                         )
                                         .child(
                                             ghost_button("transfer-multi-sel-none", "None", None)
-                                                .xsmall()
                                                 .disabled(self.running)
                                                 .on_click(cx.listener(
                                                     |this, _: &ClickEvent, _, cx| {

@@ -1119,7 +1119,7 @@ impl ErDiagramView {
             let seg = |id: &'static str, label: &'static str, level: DetailLevel| {
                 Button::new(id)
                     .label(label)
-                    .xsmall()
+                    .small()
                     .ghost()
                     .selected(self.detail_level == level)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1142,7 +1142,6 @@ impl ErDiagramView {
 
         let weak_export = cx.entity().downgrade();
         let export_menu = ghost_button("er-export-menu", "Export ▾", Some(IconName::Download))
-            .xsmall()
             .flex_none()
             .disabled(cards_empty)
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
@@ -1458,7 +1457,6 @@ impl ErDiagramView {
             .when(is_inline(ErHeaderControl::AutoLayout), |d| {
                 d.child(
                     ghost_button("er-auto-layout", "Auto-layout", Some(IconName::LayoutGrid))
-                        .xsmall()
                         .flex_none()
                         .disabled(cards_empty)
                         .tooltip("Reset custom positions and recompute layout")
@@ -1534,7 +1532,7 @@ impl ErDiagramView {
             sub_strip_frame(p).child(
                 div().w(px(220.)).min_w(px(96.)).child(
                     Input::new(&self.search_input)
-                        .xsmall()
+                        .small()
                         .prefix(
                             Icon::new(IconName::Search)
                                 .size(px(12.))
@@ -2252,7 +2250,7 @@ impl ErDiagramView {
             .child(
                 Button::new("er-zoom-reset")
                     .label(format!("{:.0}%", self.zoom * 100.0))
-                    .xsmall()
+                    .small()
                     .ghost()
                     .tooltip("Reset to 100%")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -2271,7 +2269,7 @@ impl ErDiagramView {
                 Button::new("er-zoom-fit")
                     .icon(Icon::new(IconName::Maximize2))
                     .label("Fit")
-                    .xsmall()
+                    .small()
                     .ghost()
                     .tooltip("Fit diagram to view")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.fit(cx))),
@@ -2372,7 +2370,6 @@ impl ErDiagramView {
                 .when_some(reveal_path, |d, path| {
                     d.child(
                         ghost_button("er-toast-reveal", "Show in folder", None)
-                            .xsmall()
                             .flex_none()
                             .on_click(move |_, _, cx| cx.reveal_path(&path)),
                     )
@@ -2789,7 +2786,6 @@ impl ErDiagramView {
                     .gap_1p5()
                     .child(
                         primary_button("er-ins-open-data", "Open Data", Some(IconName::Table))
-                            .xsmall()
                             .flex_1()
                             .on_click(move |_, _, cx| {
                                 let id = table_id_data.clone();
@@ -2806,7 +2802,6 @@ impl ErDiagramView {
                             "Open Structure",
                             Some(IconName::TableProperties),
                         )
-                        .xsmall()
                         .outline()
                         .flex_1()
                         .on_click(move |_, _, cx| {
@@ -2829,7 +2824,6 @@ impl ErDiagramView {
                     },
                     Some(IconName::Focus),
                 )
-                .xsmall()
                 .outline()
                 .w_full()
                 .selected(is_focus_anchor)
@@ -2981,7 +2975,6 @@ impl ErDiagramView {
                             format!("Child: {child_name}"),
                             Some(IconName::ArrowRight),
                         )
-                        .xsmall()
                         .outline()
                         .w_full()
                         .disabled(!child_in_view)
@@ -3000,7 +2993,6 @@ impl ErDiagramView {
                             format!("Parent: {parent_name}"),
                             Some(IconName::ArrowRight),
                         )
-                        .xsmall()
                         .outline()
                         .w_full()
                         .disabled(!parent_in_view)

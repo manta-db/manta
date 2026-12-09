@@ -410,7 +410,6 @@ impl ServerDashboardView {
             .gap_1p5()
             .child(
                 ghost_button("sd-ins-copy-sql", "Copy SQL", Some(IconName::Copy))
-                    .xsmall()
                     .flex_1()
                     .disabled(!has_sql)
                     .on_click(move |_, _, cx| {
@@ -419,7 +418,6 @@ impl ServerDashboardView {
             )
             .child(
                 primary_button("sd-ins-open-query", "Open in Query", Some(IconName::SquareCode))
-                    .xsmall()
                     .flex_1()
                     .disabled(!has_sql)
                     .on_click(move |_, _, cx| {
@@ -918,7 +916,7 @@ impl ServerDashboardView {
         let seg = |id: &'static str, label: &'static str, tab: DashboardSubTab| {
             Button::new(id)
                 .label(label)
-                .xsmall()
+                .small()
                 .ghost()
                 .selected(sub_tab == tab)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1168,7 +1166,7 @@ impl ServerDashboardView {
         };
         let typed = !input.read(cx).value().is_empty();
         (self.search_open || typed)
-            .then(|| sub_strip_frame(p).child(div().w(px(260.)).min_w(px(96.)).child(Input::new(input).xsmall())))
+            .then(|| sub_strip_frame(p).child(div().w(px(260.)).min_w(px(96.)).child(Input::new(input).small())))
     }
 
     fn render_sessions(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -1489,7 +1487,6 @@ impl ServerDashboardView {
                                                 "Cancel",
                                                 None,
                                             )
-                                            .xsmall()
                                             .disabled(disable_actions)
                                             .on_click(cx.listener(
                                                 move |this, _: &ClickEvent, _, cx| {
@@ -1509,7 +1506,6 @@ impl ServerDashboardView {
                                                 "Kill",
                                                 None,
                                             )
-                                            .xsmall()
                                             .disabled(disable_actions)
                                             .on_click(cx.listener(
                                                 move |this, _: &ClickEvent, _, cx| {
@@ -1985,7 +1981,6 @@ impl ServerDashboardView {
         let weak = cx.entity().downgrade();
         let tables_for_menu = self.tables.clone();
         let table_picker = ghost_button("sd-grant-table", active_table, Some(IconName::ChevronDown))
-            .xsmall()
             .dropdown_menu(move |mut m, _, _| {
                 for tbl in &tables_for_menu {
                     let w = weak.clone();
@@ -2074,7 +2069,7 @@ impl ServerDashboardView {
                                 [
                                     Button::new("sd-grant-act-grant")
                                         .label("GRANT")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .selected(self.grant_action == GrantAction::Grant)
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -2084,7 +2079,7 @@ impl ServerDashboardView {
                                         })),
                                     Button::new("sd-grant-act-revoke")
                                         .label("REVOKE")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .selected(self.grant_action == GrantAction::Revoke)
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -2099,7 +2094,7 @@ impl ServerDashboardView {
                                 GrantScopeKind::ALL.into_iter().enumerate().map(|(i, sc)| {
                                     Button::new(("sd-grant-scope", i))
                                         .label(sc.label())
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .selected(self.grant_scope == sc)
                                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2132,7 +2127,7 @@ impl ServerDashboardView {
                         d.child(
                             div()
                                 .max_w(px(360.))
-                                .child(Input::new(&self.grant_columns_input).xsmall()),
+                                .child(Input::new(&self.grant_columns_input).small()),
                         )
                     })
                     .child(
@@ -2145,7 +2140,7 @@ impl ServerDashboardView {
                                 let on = self.grant_privileges.contains(&pr);
                                 Button::new(("sd-priv", i))
                                     .label(pr.label())
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .selected(on)
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2188,7 +2183,6 @@ impl ServerDashboardView {
                                         "Open in Query",
                                         Some(IconName::SquareCode),
                                     )
-                                    .xsmall()
                                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                                         cx.emit(ServerDashboardEvent::OpenInQuery(sql.clone()));
                                     })),
@@ -2210,7 +2204,6 @@ impl ServerDashboardView {
                                         self.grant_action.label(),
                                         None,
                                     )
-                                    .xsmall()
                                     .disabled(!can_run)
                                     .loading(self.grant_busy)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -2228,14 +2221,12 @@ impl ServerDashboardView {
                                 )
                                 .child(
                                     danger_button("sd-grant-confirm-yes", "Execute", None)
-                                        .xsmall()
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.run_grant_sql(cx);
                                         })),
                                 )
                                 .child(
                                     ghost_button("sd-grant-confirm-no", "Cancel", None)
-                                        .xsmall()
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.confirm_grant = false;
                                             cx.notify();

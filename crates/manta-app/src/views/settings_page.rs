@@ -1178,7 +1178,7 @@ impl SettingsPage {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.search_input).appearance(false).xsmall()),
+                            .child(Input::new(&self.search_input).appearance(false).small()),
                     )
                     .child(
                         div()
@@ -1849,7 +1849,7 @@ impl SettingsPage {
                             .child(
                                 Button::new(("custom-def", idx))
                                     .label(if is_def { "Default" } else { "Set default" })
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .selected(is_def)
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1882,7 +1882,7 @@ impl SettingsPage {
                             .child(
                                 Button::new(("custom-del", idx))
                                     .icon(IconName::Trash)
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         this.ai_agents
@@ -1909,8 +1909,8 @@ impl SettingsPage {
             .flex()
             .items_center()
             .gap_2()
-            .child(div().w(px(150.)).child(Input::new(&self.new_profile_name).xsmall()))
-            .child(div().flex_1().min_w_0().child(Input::new(&self.new_profile_cmd).xsmall()))
+            .child(div().w(px(150.)).child(Input::new(&self.new_profile_name).small()))
+            .child(div().flex_1().min_w_0().child(Input::new(&self.new_profile_cmd).small()))
             .child(
                 primary_button("settings-add-custom", "Add", Some(IconName::Plus)).on_click(
                     cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -2321,7 +2321,7 @@ impl SettingsPage {
                                             acct.id
                                         )))
                                         .icon(IconName::Trash)
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                                             cx.emit(SettingsEvent::RemoveAccount {
@@ -2369,7 +2369,7 @@ impl SettingsPage {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&self.new_account_label).xsmall()),
+                        .child(Input::new(&self.new_account_label).small()),
                 )
                 .child(
                     ghost_button("acct-add-cancel", "Cancel", None).on_click(cx.listener(
@@ -2498,7 +2498,7 @@ impl SettingsPage {
             .map(|(mode, id, label)| {
                 Button::new(id)
                     .label(label)
-                    .xsmall()
+                    .small()
                     .ghost()
                     .selected(self.ai_usage.display_mode == mode)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2526,7 +2526,7 @@ impl SettingsPage {
             .map(|(dens, id, label)| {
                 Button::new(id)
                     .label(label)
-                    .xsmall()
+                    .small()
                     .ghost()
                     .selected(self.ai_usage.popover_density == dens)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2754,7 +2754,7 @@ impl SettingsPage {
                 Some(
                     Button::new("settings-usage-refresh")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .disabled(self.usage_store.refreshing)
                         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                             cx.emit(SettingsEvent::RefreshUsage);
@@ -2868,7 +2868,7 @@ impl SettingsPage {
                             Button::new(("settings-mcp-preset", preset as usize))
                                 .label(preset.label())
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .selected(self.mcp_preset == preset)
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.mcp_preset = preset;
@@ -3114,7 +3114,7 @@ impl SettingsPage {
             .map(|(pref, id, label)| {
                 Button::new(id)
                     .label(label)
-                    .xsmall()
+                    .small()
                     .ghost()
                     .selected(prefs.theme == pref)
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -3176,7 +3176,7 @@ impl SettingsPage {
                 };
                 Button::new(SharedString::from(format!("settings-theme-filter-{filter:?}")))
                     .label(format!("{} ({count})", filter.label()))
-                    .xsmall()
+                    .small()
                     .ghost()
                     .selected(self.theme_filter == filter)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -3411,7 +3411,6 @@ impl SettingsPage {
                                         "Delete",
                                         None,
                                     )
-                                    .xsmall()
                                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                         if let Err(err) = delete_custom_theme_and_fallback(
                                             &del_confirm_id,
@@ -3437,7 +3436,7 @@ impl SettingsPage {
                                 .child(
                                     Button::new(SharedString::from(format!("theme-del-no-{idx}")))
                                         .label("Cancel")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.confirm_delete_theme = None;
@@ -3455,7 +3454,7 @@ impl SettingsPage {
                                 .child(
                                     Button::new(SharedString::from(format!("theme-customize-{idx}")))
                                         .label("Customize")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .on_click(cx.listener(
                                             move |this, _: &ClickEvent, window, cx| {
@@ -3467,7 +3466,7 @@ impl SettingsPage {
                                     d.child(
                                         Button::new(SharedString::from(format!("theme-delete-{idx}")))
                                             .icon(IconName::Trash)
-                                            .xsmall()
+                                            .small()
                                             .ghost()
                                             .tooltip("Delete custom theme")
                                             .on_click(cx.listener(
@@ -3561,7 +3560,7 @@ impl SettingsPage {
             UiScale::ALL.into_iter().map(|scale| {
                 Button::new(SharedString::from(format!("settings-ui-scale-{}", scale.percent())))
                     .label(scale.label())
-                    .xsmall()
+                    .small()
                     .ghost()
                     .selected(current_scale == scale)
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -3603,7 +3602,7 @@ impl SettingsPage {
                     .child(
                         Button::new("settings-mono-dec")
                             .label("−")
-                            .xsmall()
+                            .small()
                             .ghost()
                             .disabled(current_mono <= MIN_MONO_FONT_SIZE + 0.01)
                             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -3626,7 +3625,7 @@ impl SettingsPage {
                     .child(
                         Button::new("settings-mono-inc")
                             .label("+")
-                            .xsmall()
+                            .small()
                             .ghost()
                             .disabled(current_mono >= MAX_MONO_FONT_SIZE - 0.01)
                             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -3648,7 +3647,7 @@ impl SettingsPage {
             .map(|(density, id, label)| {
                 Button::new(id)
                     .label(label)
-                    .xsmall()
+                    .small()
                     .ghost()
                     .selected(prefs.grid_density == density)
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -3723,7 +3722,7 @@ impl SettingsPage {
                         .child(
                             Button::new("settings-dismiss-imported-banner")
                                 .icon(IconName::Close)
-                                .xsmall()
+                                .small()
                                 .ghost()
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.theme_imported_banner = None;
@@ -3754,7 +3753,7 @@ impl SettingsPage {
                 .child(
                     Button::new("settings-dismiss-import-err")
                         .icon(IconName::Close)
-                        .xsmall()
+                        .small()
                         .ghost()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.theme_import_error = None;
@@ -3895,7 +3894,7 @@ impl SettingsPage {
             .map(|(kind, id, label)| {
                 Button::new(id)
                     .label(label)
-                    .xsmall()
+                    .small()
                     .ghost()
                     .selected(draft.state.current.kind == kind)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -4268,7 +4267,7 @@ impl SettingsPage {
                 let label = SharedString::from(ps.as_usize().to_string());
                 Button::new(id)
                     .label(label)
-                    .xsmall()
+                    .small()
                     .ghost()
                     .selected(self.default_page_size == ps)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -4286,7 +4285,7 @@ impl SettingsPage {
                 Button::new(id)
                     .label(limit.label())
                     .ghost()
-                    .xsmall()
+                    .small()
                     .selected(self.query_row_limit == limit)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.query_row_limit = limit;
@@ -4350,7 +4349,7 @@ impl SettingsPage {
                 let label = SharedString::from(format!("{} days", days.days()));
                 Button::new(id)
                     .label(label)
-                    .xsmall()
+                    .small()
                     .ghost()
                     .selected(self.history_retention_days == days)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {

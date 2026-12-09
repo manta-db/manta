@@ -159,7 +159,7 @@ impl Render for ChartPanel {
             ChartKind::ALL.into_iter().enumerate().map(|(i, k)| {
                 Button::new(("chart-kind", i))
                     .label(k.label())
-                    .xsmall()
+                    .small()
                     .ghost()
                     .selected(spec.kind == k)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -186,7 +186,6 @@ impl Render for ChartPanel {
             format!("X: {}", truncate_label(&x_name, 16)),
             Some(IconName::ChevronDown),
         )
-        .xsmall()
         .max_w(px(150.))
         .dropdown_menu(move |mut m, _, _| {
             for (i, (name, _)) in cols_x.iter().enumerate() {
@@ -210,7 +209,6 @@ impl Render for ChartPanel {
             format!("Y: {}", truncate_label(&y_name, 16)),
             Some(IconName::ChevronDown),
         )
-        .xsmall()
         .max_w(px(150.))
         .dropdown_menu(move |mut m, _, _| {
                 for (i, (name, is_num)) in cols_y.iter().enumerate() {
@@ -249,7 +247,6 @@ impl Render for ChartPanel {
             .child(div().flex_1())
             .child(
                 ghost_button("chart-export-png", "Export PNG…", Some(IconName::Download))
-                    .xsmall()
                     .flex_none()
                     .loading(self.export_prompt.is_some())
                     .disabled(self.data.is_err() || self.export_prompt.is_some())

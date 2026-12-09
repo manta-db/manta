@@ -169,7 +169,6 @@ impl Render for MapPanel {
             .when(has_multi_cols, |d| {
                 d.child(
                     ghost_button("map-col-picker", source_desc.clone(), Some(IconName::ChevronDown))
-                        .xsmall()
                         .dropdown_menu(move |mut m, _, _| {
                             for (idx, name) in &spatial_cols {
                                 let idx = *idx;
@@ -237,7 +236,6 @@ impl Render for MapPanel {
             })
             .child(
                 ghost_button("map-export-geojson", "Export GeoJSON…", Some(IconName::Download))
-                    .xsmall()
                     .flex_none()
                     .loading(self.exporting)
                     .disabled(self.exporting)

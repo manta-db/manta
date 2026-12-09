@@ -190,7 +190,6 @@ impl RoutineView {
                 let copy = ddl.clone();
                 d.child(
                     ghost_button("routine-copy", "Copy", Some(IconName::Copy))
-                        .xsmall()
                         .disabled(copy.is_none())
                         .on_click(move |_, _, cx| {
                             if let Some(ddl) = &copy {
@@ -202,7 +201,6 @@ impl RoutineView {
             .when(is_inline(RoutineControl::OpenInQuery), |d| {
                 d.child(
                     primary_button("routine-open-query", "Open in Query", None)
-                        .xsmall()
                         .disabled(ddl.is_none())
                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                             if let Some(ddl) = &ddl {

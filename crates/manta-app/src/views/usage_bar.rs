@@ -359,7 +359,7 @@ fn render_left_overview_card(
         .child(
             Button::new("pop-usage-mode-toggle")
                 .label(format!("{} ↑↓", mode.short_label()))
-                .xsmall()
+                .small()
                 .ghost()
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.toggle_usage_display_mode(cx);
@@ -376,7 +376,7 @@ fn render_left_overview_card(
         .map(|(d, id, label)| {
             Button::new(id)
                 .label(label)
-                .xsmall()
+                .small()
                 .ghost()
                 .flex_1()
                 .selected(usage_prefs.popover_density == d)
@@ -582,7 +582,7 @@ fn render_right_detail_card(
 
     let mode_toggle = Button::new("pop-right-mode-toggle")
         .label(format!("{} ↑↓", mode.short_label()))
-        .xsmall()
+        .small()
         .ghost()
         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
             this.toggle_usage_display_mode(cx);

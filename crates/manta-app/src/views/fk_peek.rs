@@ -108,7 +108,7 @@ pub fn peek_popover_card(
                 .child(
                     Button::new("fk-peek-open-tab")
                         .label("Open in new tab")
-                        .xsmall()
+                        .small()
                         .ghost()
                         .on_click(on_open_tab),
                 )

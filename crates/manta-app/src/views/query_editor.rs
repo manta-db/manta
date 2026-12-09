@@ -1761,7 +1761,7 @@ impl QueryView {
                             .items_center()
                             .gap_1()
                             .child(div().font_family(mono.clone()).child(format!(":{name}")))
-                            .child(div().w(ui_rem(140.)).child(Input::new(input).xsmall())),
+                            .child(div().w(ui_rem(140.)).child(Input::new(input).small())),
                     )
                 })),
         )
@@ -2064,7 +2064,6 @@ impl QueryView {
 
         let weak_ai = cx.entity().downgrade();
         let ai_menu = ghost_button("query-ai-menu", "AI", Some(IconName::Bot))
-            .xsmall()
             .flex_none()
             .dropdown_caret(true)
             .tooltip("Ask AI Agent to explain, optimize, or fix SQL")
@@ -2080,7 +2079,6 @@ impl QueryView {
                 .unwrap_or_default();
             let vim_label = format!("VIM · {}{op_suffix}", self.vim.mode.badge());
             ghost_button("query-vim-toggle", vim_label, None)
-                .xsmall()
                 .flex_none()
                 .selected(true)
                 .tooltip("Vim keybindings active (click or use … menu to disable)")
@@ -2124,7 +2122,7 @@ impl QueryView {
                 .on_action(
                     cx.listener(|this, _: &CloseOverlay, window, cx| this.close_naming(window, cx)),
                 )
-                .child(div().w(px(200.)).child(Input::new(input).xsmall()))
+                .child(div().w(px(200.)).child(Input::new(input).small()))
                 .child(primary_button("query-save-confirm", "Save", None).on_click(
                     cx.listener(|this, _: &ClickEvent, window, cx| this.confirm_name(window, cx)),
                 ))
@@ -2839,7 +2837,6 @@ impl Render for QueryView {
                     format!("Limit: {}", limit_pref.label()),
                     None,
                 )
-                .xsmall()
                 .flex_none()
                 .dropdown_caret(true)
                 .tooltip("Maximum rows fetched per query")

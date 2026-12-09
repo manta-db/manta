@@ -1412,7 +1412,7 @@ impl CellInspector {
         let seg_btn = |id: &'static str, label: &'static str, tab: InspectorTab| {
             Button::new(id)
                 .label(label)
-                .xsmall()
+                .small()
                 .ghost()
                 .selected(self.active_tab == tab)
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -1636,7 +1636,6 @@ impl CellInspector {
                     .when(is_draft && !state.is_default(), |d| {
                         let col_name = col.name.clone();
                         let mut btn = ghost_button("cell-use-default", "Use DEFAULT", None)
-                            .xsmall()
                             .disabled(!editable);
                         if let Some(reason) = block_reason {
                             btn = btn.tooltip(reason);
@@ -1650,7 +1649,6 @@ impl CellInspector {
                     .when(nullable && !state.is_null(), |d| {
                         let col_name = col.name.clone();
                         let mut btn = ghost_button("cell-set-null", "Set NULL", Some(IconName::Ban))
-                            .xsmall()
                             .disabled(!editable);
                         if let Some(reason) = block_reason {
                             btn = btn.tooltip(reason);
@@ -1666,7 +1664,6 @@ impl CellInspector {
                         let col_name = col.name.clone();
                         let mut btn =
                             ghost_button("cell-revert", "Revert cell", Some(IconName::RotateCcw))
-                                .xsmall()
                                 .disabled(!editable);
                         if let Some(reason) = block_reason {
                             btn = btn.tooltip(reason);
@@ -1721,7 +1718,7 @@ impl CellInspector {
         let mode_btn = |id: &'static str, label: &'static str, mode: JsonViewMode| {
             Button::new(id)
                 .label(label)
-                .xsmall()
+                .small()
                 .ghost()
                 .selected(self.json_view_mode == mode)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1762,7 +1759,6 @@ impl CellInspector {
                     .when_some(copy_text, |d, text| {
                         d.child(
                             ghost_button("insp-json-copy", "Copy", Some(IconName::Copy))
-                                .xsmall()
                                 .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                                 })),
@@ -1802,7 +1798,6 @@ impl CellInspector {
                 .child(inline_error_banner(p, err))
                 .child(
                     ghost_button("insp-json-to-raw", "Open in Raw editor", Some(IconName::Code))
-                        .xsmall()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.json_view_mode = JsonViewMode::Raw;
                             cx.notify();
@@ -1833,14 +1828,12 @@ impl CellInspector {
                             .gap_1p5()
                             .child(
                                 ghost_button("insp-json-init-obj", "Initialize {}", None)
-                                    .xsmall()
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.stage_json_value(serde_json::json!({}), cx);
                                     })),
                             )
                             .child(
                                 ghost_button("insp-json-init-arr", "Initialize []", None)
-                                    .xsmall()
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.stage_json_value(serde_json::json!([]), cx);
                                     })),
@@ -1877,13 +1870,13 @@ impl CellInspector {
                             d.child(
                                 div()
                                     .font_family(mono.clone())
-                                    .child(Input::new(&self.json_add_key_input).xsmall()),
+                                    .child(Input::new(&self.json_add_key_input).small()),
                             )
                         })
                         .child(
                             div()
                                 .font_family(mono.clone())
-                                .child(Input::new(&self.json_add_val_input).xsmall()),
+                                .child(Input::new(&self.json_add_val_input).small()),
                         )
                         .child(
                             div()
@@ -1893,7 +1886,6 @@ impl CellInspector {
                                 .gap_1()
                                 .child(
                                     ghost_button("insp-json-add-cancel", "Cancel", None)
-                                        .xsmall()
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.adding_json_at = None;
                                             cx.notify();
@@ -1901,7 +1893,6 @@ impl CellInspector {
                                 )
                                 .child(
                                     primary_button("insp-json-add-ok", "Add", None)
-                                        .xsmall()
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.commit_json_add_child(cx);
                                         })),
@@ -1975,7 +1966,7 @@ impl CellInspector {
                         .flex_1()
                         .min_w_0()
                         .font_family(mono.clone())
-                        .child(Input::new(&self.json_leaf_input).xsmall()),
+                        .child(Input::new(&self.json_leaf_input).small()),
                 )
                 .child(
                     icon_button(("insp-leaf-ok", idx), IconName::Check, "Stage value")
@@ -2116,7 +2107,6 @@ impl CellInspector {
         let raw_empty = raw.trim().is_empty();
         let can_stage = can_stage_json_raw(editable, &raw, self.json_raw_error.as_deref());
         let mut stage_btn = primary_button("insp-json-stage", "Stage JSON Edit", None)
-            .xsmall()
             .disabled(!can_stage);
         if let Some(reason) = block_reason {
             stage_btn = stage_btn.tooltip(reason);
@@ -2129,7 +2119,7 @@ impl CellInspector {
             .child(
                 div().font_family(mono).child(
                     Textarea::new(&self.json_raw_input)
-                        .xsmall()
+                        .small()
                         .h(px(260.))
                         .readonly(!editable),
                 ),
@@ -2158,7 +2148,6 @@ impl CellInspector {
                     .gap_2()
                     .child(
                         ghost_button("insp-json-format", "Format", Some(IconName::Braces))
-                            .xsmall()
                             .disabled(!editable || raw_empty)
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.format_json_raw(window, cx);
@@ -2201,7 +2190,7 @@ impl CellInspector {
                 .child(
                     div().font_family(mono).child(
                         Textarea::new(&self.array_fallback_input)
-                            .xsmall()
+                            .small()
                             .h(px(180.))
                             .readonly(!editable),
                     ),
@@ -2209,7 +2198,6 @@ impl CellInspector {
         };
 
         let mut add_btn = ghost_button("insp-arr-add", "Add item", Some(IconName::Plus))
-            .xsmall()
             .disabled(!editable);
         if let Some(reason) = block_reason {
             add_btn = add_btn.tooltip(reason);
@@ -2284,7 +2272,7 @@ impl CellInspector {
                                         .flex_1()
                                         .min_w_0()
                                         .font_family(mono.clone())
-                                        .child(Input::new(inp).xsmall().disabled(!editable))
+                                        .child(Input::new(inp).small().disabled(!editable))
                                         .into_any_element()
                                 } else {
                                     div().flex_1().into_any_element()
@@ -2293,7 +2281,7 @@ impl CellInspector {
                                     row.child(
                                         Button::new(("insp-arr-null", idx))
                                             .label("NULL")
-                                            .xsmall()
+                                            .small()
                                             .ghost()
                                             .selected(is_null)
                                             .on_click(cx.listener(
@@ -2348,7 +2336,6 @@ impl CellInspector {
         cx: &mut Context<Self>,
     ) -> Div {
         let mut load_btn = ghost_button("insp-bin-load", "Load from file…", Some(IconName::FileUp))
-            .xsmall()
             .disabled(!editable);
         if let Some(reason) = block_reason {
             load_btn = load_btn.tooltip(reason);
@@ -2356,10 +2343,8 @@ impl CellInspector {
 
         let has_bytes = self.cached_binary.is_some();
         let save_btn = ghost_button("insp-bin-save", "Save to file…", Some(IconName::FileDown))
-            .xsmall()
             .disabled(!has_bytes);
         let copy_hex_btn = ghost_button("insp-bin-copy", "Copy Hex", Some(IconName::Copy))
-            .xsmall()
             .disabled(!has_bytes);
 
         let mono_px = mono_font_size(cx);
@@ -2390,7 +2375,7 @@ impl CellInspector {
                     let toggle = |id: &'static str, label: &'static str, mode: BinaryViewMode| {
                         Button::new(id)
                             .label(label)
-                            .xsmall()
+                            .small()
                             .ghost()
                             .selected(self.binary_view_mode == mode)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2559,7 +2544,6 @@ impl CellInspector {
                                 .when(remaining > 0, |d| {
                                     d.child(
                                         ghost_button("insp-hex-more", "Load more", None)
-                                            .xsmall()
                                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                                 this.load_more_hex(cx);
                                             })),
@@ -2683,7 +2667,7 @@ impl CellInspector {
             .when(col.enum_values.len() > ENUM_SEARCH_THRESHOLD, |d| {
                 d.child(
                     Input::new(&self.enum_search_input)
-                        .xsmall()
+                        .small()
                         .cleanable(true)
                         .prefix(Icon::new(IconName::Search).size_3p5()),
                 )
@@ -2768,7 +2752,6 @@ impl CellInspector {
         let members = col.enum_values.clone();
         let col_name = col.name.clone();
         let mut apply_btn = primary_button("insp-set-apply", "Apply SET", None)
-            .xsmall()
             .disabled(!editable);
         if let Some(reason) = block_reason {
             apply_btn = apply_btn.tooltip(reason);
@@ -2792,7 +2775,7 @@ impl CellInspector {
                         let checked = self.set_selected.contains(val.as_str());
                         let owned = val.clone();
                         Checkbox::new(("insp-set-cb", i))
-                            .xsmall()
+                            .small()
                             .w_full()
                             .disabled(!editable)
                             .font_family(mono.clone())
@@ -3035,7 +3018,7 @@ impl CellInspector {
                                 .flex_1()
                                 .min_w_0()
                                 .font_family(mono)
-                                .child(Input::new(&self.cal_time_input).xsmall().disabled(!editable)),
+                                .child(Input::new(&self.cal_time_input).small().disabled(!editable)),
                         ),
                 )
                 .when_some(self.cal_time_error.clone(), |d, err| {
@@ -3044,7 +3027,6 @@ impl CellInspector {
         });
 
         let mut apply_btn = primary_button("insp-temp-apply", "Stage", None)
-            .xsmall()
             .disabled(!editable);
         if let Some(reason) = block_reason {
             apply_btn = apply_btn.tooltip(reason);
@@ -3071,7 +3053,6 @@ impl CellInspector {
                             .when(show_calendar, |d| {
                                 d.child(
                                     ghost_button("insp-temp-today", "Today", None)
-                                        .xsmall()
                                         .disabled(!editable)
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.set_cal_today(cx);
@@ -3081,7 +3062,6 @@ impl CellInspector {
                             .when(show_time, |d| {
                                 d.child(
                                     ghost_button("insp-temp-now", "Now", None)
-                                        .xsmall()
                                         .disabled(!editable)
                                         .on_click(cx.listener(
                                             |this, _: &ClickEvent, window, cx| {
@@ -3135,7 +3115,7 @@ impl CellInspector {
             .child(
                 div().font_family(mono).child(
                     Textarea::new(&self.text_input)
-                        .xsmall()
+                        .small()
                         .h(px(240.))
                         .readonly(!editable),
                 ),
@@ -3160,7 +3140,6 @@ impl CellInspector {
                             .when(editable && (state.is_null() || state.is_default()), |d| {
                                 d.child(
                                     ghost_button("insp-text-empty", "Set \"\"", None)
-                                        .xsmall()
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.emit_active_stage(Value::Text(String::new()), cx);
                                         })),
@@ -3168,7 +3147,6 @@ impl CellInspector {
                             })
                             .child(
                                 ghost_button("insp-text-copy", "Copy", Some(IconName::Copy))
-                                    .xsmall()
                                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             text.clone(),
@@ -3258,7 +3236,7 @@ impl CellInspector {
             .child(
                 div().flex_1().min_w(px(64.)).child(
                     Input::new(&self.row_filter_input)
-                        .xsmall()
+                        .small()
                         .cleanable(true)
                         .prefix(Icon::new(IconName::Search).size_3()),
                 ),
@@ -3400,7 +3378,6 @@ impl CellInspector {
                                 .when(is_rich_complex, |d| {
                                     d.child(
                                         ghost_button(("insp-row-inspect", c), "Inspect →", None)
-                                            .xsmall()
                                             .on_click(cx.listener(
                                                 move |this, _: &ClickEvent, window, cx| {
                                                     this.set_tab(InspectorTab::Cell, window, cx);
@@ -3413,7 +3390,6 @@ impl CellInspector {
                                     let col_name = col.name.clone();
                                     d.child(
                                         ghost_button(("insp-row-def", c), "Use DEFAULT", None)
-                                            .xsmall()
                                             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                                                 cx.emit(CellInspectorEvent::ClearDraftField {
                                                     col: col_name.clone(),
@@ -3425,7 +3401,6 @@ impl CellInspector {
                                     let col_name = col.name.clone();
                                     d.child(
                                         ghost_button(("insp-row-null", c), "Set NULL", None)
-                                            .xsmall()
                                             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                                                 cx.emit(CellInspectorEvent::StageValue {
                                                     col: col_name.clone(),
@@ -3646,7 +3621,6 @@ impl CellInspector {
                                 .when(filter_active, |d| {
                                     d.child(
                                         ghost_button("insp-row-filter-reset", "Reset filter", None)
-                                            .xsmall()
                                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                                 this.row_field_filter = RowFieldFilter::All;
                                                 this.row_filter_input.update(cx, |s, cx| {
@@ -3720,7 +3694,7 @@ impl CellInspector {
                     let val = c_val.clone();
                     Button::new(id)
                         .label(label)
-                        .xsmall()
+                        .small()
                         .outline()
                         .selected(cur == Some(target))
                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -3753,7 +3727,7 @@ impl CellInspector {
                 let trigger = Button::new(("insp-row-enum-btn", c))
                     .label(label)
                     .dropdown_caret(true)
-                    .xsmall()
+                    .small()
                     .outline()
                     .w_full();
                 Popover::new(("insp-row-enum-pop", c))
@@ -3837,7 +3811,7 @@ impl CellInspector {
                 let trigger = Button::new(("insp-row-set-btn", c))
                     .label(label)
                     .dropdown_caret(true)
-                    .xsmall()
+                    .small()
                     .outline()
                     .w_full();
                 Popover::new(("insp-row-set-pop", c))
@@ -3877,7 +3851,7 @@ impl CellInspector {
                                                 self.row_set_selected.contains(val.as_str());
                                             let owned = val.clone();
                                             Checkbox::new(("insp-row-set-cb", c * 1024 + si))
-                                                .xsmall()
+                                                .small()
                                                 .font_family(mono.clone())
                                                 .checked(checked)
                                                 .label(val)
@@ -3897,7 +3871,6 @@ impl CellInspector {
                                 .child(
                                     div().flex().justify_end().child(
                                         primary_button(("insp-row-set-apply", c), "Apply", None)
-                                            .xsmall()
                                             .on_click(cx.listener(
                                                 move |this, _: &ClickEvent, _, cx| {
                                                     let joined = format_set_values(
@@ -3926,7 +3899,7 @@ impl CellInspector {
                             d.corner_sm()
                                 .bg(with_alpha(p.staged, p.staged_bg_alpha))
                         })
-                        .child(Input::new(input).xsmall())
+                        .child(Input::new(input).small())
                         .into_any_element()
                 } else {
                     let summary = match state {
@@ -4016,7 +3989,7 @@ impl CellInspector {
                     }))
                 })
             })
-            .xsmall()
+            .small()
             .ghost();
 
         div()
@@ -4033,7 +4006,7 @@ impl CellInspector {
                 d.child(
                     Button::new("insp-row-duplicate")
                         .label("Duplicate")
-                        .xsmall()
+                        .small()
                         .outline()
                         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                             cx.emit(CellInspectorEvent::DuplicateRow);
@@ -4073,7 +4046,7 @@ impl CellInspector {
                     d.child(
                         Button::new("insp-row-restore")
                             .label("Restore")
-                            .xsmall()
+                            .small()
                             .outline()
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                                 cx.emit(CellInspectorEvent::ToggleDeleteRow);
@@ -4082,7 +4055,6 @@ impl CellInspector {
                 } else {
                     d.child(
                         danger_button("insp-row-delete", "Delete", None)
-                            .xsmall()
                             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                                 cx.emit(CellInspectorEvent::ToggleDeleteRow);
                             })),

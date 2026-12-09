@@ -313,6 +313,99 @@ fn no_sub_11px_hardcoded_text_outside_zoomed_canvases() {
     );
 }
 
+/// gpui-component's XSmall renders text at 0.75rem (9.75px at the 13px base),
+/// under the 11px floor. `.xsmall()` stays legal only on chains that carry no
+/// text: `icon_button(..)` and bare `Icon::new(..)`.
+#[test]
+fn no_xsmall_on_text_bearing_widgets() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs(&src, &mut files);
+    files.sort();
+
+    let mut offenders = Vec::new();
+    let mut allowed = 0;
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        let masked = mask_strings_and_comments(&text);
+        for (at, _) in masked.match_indices(".xsmall()") {
+            let head = chain_head(&masked, at);
+            if head.starts_with("icon_button(") || head.starts_with("Icon::new(") {
+                allowed += 1;
+            } else {
+                let line = text[..at].matches('\n').count() + 1;
+                offenders.push(format!("{}:{line}", file.display()));
+            }
+        }
+    }
+    assert!(allowed > 0, "chain_head no longer finds icon_button chains");
+    assert!(
+        offenders.is_empty(),
+        ".xsmall() renders text under 11px; use .small():\n{}",
+        offenders.join("\n")
+    );
+}
+
+#[test]
+fn chain_head_finds_the_receiver_of_a_call() {
+    let m = |s: &str| chain_head(s, s.find(".xsmall()").unwrap()).to_string();
+    assert!(m("x.child(icon_button(\"a\", I, \"b\")\n  .xsmall())").starts_with("icon_button("));
+    assert!(m("Button::new(\"a\").child(Icon::new(I)).xsmall()").starts_with("Button::new("));
+    assert!(m("_ => icon_button(a).xsmall()").starts_with("icon_button("));
+    let masked = mask_strings_and_comments("Button::new(\"(\").xsmall() // )");
+    assert!(m(&masked).starts_with("Button::new("));
+}
+
+/// Blanks string literal contents and `//` comments so brackets inside them
+/// don't unbalance `chain_head`. Byte offsets are preserved.
+fn mask_strings_and_comments(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = b.to_vec();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i..].starts_with(b"//") {
+            while i < b.len() && b[i] != b'\n' {
+                out[i] = b' ';
+                i += 1;
+            }
+        } else if b[i] == b'"' {
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                let step = if b[i] == b'\\' { 2 } else { 1 };
+                for k in i..(i + step).min(b.len()) {
+                    if b[k] != b'\n' {
+                        out[k] = b' ';
+                    }
+                }
+                i += step;
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    // Every byte of a blanked char becomes a space, so this stays valid UTF-8.
+    String::from_utf8(out).unwrap()
+}
+
+/// Start of the method chain whose call sits at byte `at`: walks back over
+/// balanced brackets to the enclosing `(`, `,`, `;`, `=` or `=>`.
+fn chain_head(s: &str, at: usize) -> &str {
+    let b = s.as_bytes();
+    let (mut depth, mut i) = (0, at);
+    while i > 0 {
+        match b[i - 1] {
+            b')' | b']' | b'}' => depth += 1,
+            b'(' | b'[' | b'{' if depth == 0 => break,
+            b'(' | b'[' | b'{' => depth -= 1,
+            b',' | b';' | b'=' if depth == 0 => break,
+            _ => {}
+        }
+        i -= 1;
+    }
+    s[i..at].trim_start().trim_start_matches('>').trim_start()
+}
+
 #[test]
 fn no_literal_corner_radii_outside_zoomed_canvases() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
