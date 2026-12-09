@@ -207,6 +207,18 @@ fn default_true() -> bool {
     true
 }
 
+impl ConnectionViewPrefs {
+    /// `group_order` only matters when grouping by group, so it is ignored otherwise.
+    pub fn is_default_view(&self) -> bool {
+        let group_order = if self.group_by == GroupBy::Group {
+            self.group_order
+        } else {
+            GroupOrder::default()
+        };
+        Self { group_order, ..*self } == Self::default()
+    }
+}
+
 impl Default for ConnectionViewPrefs {
     fn default() -> Self {
         Self {
@@ -882,6 +894,17 @@ impl PrefsWriter {
 mod tests {
     use super::*;
     use crate::export::{Delimiter, ExportFormat, ExportSettings};
+
+    #[test]
+    fn is_default_view_ignores_hidden_group_order() {
+        let d = ConnectionViewPrefs::default();
+        assert!(d.is_default_view());
+        let hidden = ConnectionViewPrefs { group_order: GroupOrder::Name, ..d };
+        assert!(hidden.is_default_view());
+        let shown = ConnectionViewPrefs { group_by: GroupBy::Group, ..hidden };
+        assert!(!shown.is_default_view());
+        assert!(!ConnectionViewPrefs { show_tags: false, ..d }.is_default_view());
+    }
 
     #[test]
     fn connection_view_defaults_when_missing() {

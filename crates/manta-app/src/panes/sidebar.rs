@@ -732,7 +732,7 @@ fn display_popover(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> impl 
         .trigger(
             icon_button("conn-display", IconName::SlidersHorizontal, "Display")
                 .size(ButtonSize::IconSm)
-                .selected(open || view != ConnectionViewPrefs::default()),
+                .selected(open || !view.is_default_view()),
         )
         .map(|pop| popover_frame(pop, cx))
         .when(open, |pop| {
