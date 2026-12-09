@@ -357,6 +357,19 @@ async fn dispatch(
             });
             Ok(Value::Null)
         }
+        BridgeMethod::AgentStatus { status } => match auth {
+            AuthContext::Worktree(scope) => {
+                let _ = shared.events.send(UiEvent::AgentStatus {
+                    worktree: worktree(scope),
+                    agent_session_id: scope.agent_session_id.clone(),
+                    status,
+                });
+                Ok(Value::Null)
+            }
+            AuthContext::Workspace { .. } => Err(MantaError::Auth(
+                "agent-status needs an agent session token".into(),
+            )),
+        },
         BridgeMethod::Mutate {
             statement,
             reason,

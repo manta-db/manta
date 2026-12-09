@@ -14,8 +14,8 @@ use manta_core::driver::{
     QueryResult, RoutineDefinition, RoutineInfo, RoutineKind, SchemaSummary,
 };
 use manta_core::ipc::{
-    BridgeCapabilities, BridgeMethod, BridgeRequest, BridgeResponse, MutateOutcome, UiEvent,
-    WorkspaceConnectionInfo,
+    BridgeCapabilities, BridgeMethod, BridgeRequest, BridgeResponse, MutateOutcome, ReportedStatus,
+    UiEvent, WorkspaceConnectionInfo,
 };
 use manta_core::{MantaError, Result};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
@@ -580,6 +580,59 @@ async fn query_read_returns_rows_and_emits_open_tab() {
         }
         other => panic!("unexpected {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn agent_status_emits_ui_event_for_agent_token() {
+    let mut h = harness().await;
+    let t = h.handle.issue_token(scope("s1", AccessMode::ReadOnly));
+    let r = call(
+        &h,
+        &t,
+        BridgeMethod::AgentStatus {
+            status: ReportedStatus::Working,
+        },
+    )
+    .await;
+    assert!(r.ok, "{r:?}");
+    assert!(r.data.is_none());
+    match h.events.recv().await.unwrap() {
+        UiEvent::AgentStatus {
+            worktree,
+            agent_session_id,
+            status,
+        } => {
+            assert_eq!(worktree, WorktreeKey::new("c1", "db"));
+            assert_eq!(agent_session_id, "s1");
+            assert_eq!(status, ReportedStatus::Working);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn agent_status_rejects_workspace_token() {
+    let mut h = harness().await;
+    let ws_token = generate_token();
+    h.handle
+        .set_mcp_config(true, Some(ws_token.clone()), Default::default());
+    let r = call(
+        &h,
+        &ws_token,
+        BridgeMethod::AgentStatus {
+            status: ReportedStatus::Idle,
+        },
+    )
+    .await;
+    assert!(!r.ok);
+    assert_eq!(code(&r), "auth");
+    assert!(
+        r.error
+            .unwrap()
+            .message
+            .ends_with("agent-status needs an agent session token")
+    );
+    assert!(h.events.try_recv().is_err());
 }
 
 #[tokio::test]

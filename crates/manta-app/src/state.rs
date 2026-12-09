@@ -1082,6 +1082,8 @@ impl WorkspaceState {
             } => self
                 .worktree_mut(&worktree)
                 .apply_audit(agent_session_id, statement, outcome),
+            // Task 12 feeds this to the status tracker.
+            UiEvent::AgentStatus { .. } => {}
         }
     }
 

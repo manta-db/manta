@@ -105,6 +105,18 @@ pub enum BridgeMethod {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         database: Option<String>,
     },
+    AgentStatus {
+        status: ReportedStatus,
+    },
+}
+
+/// Status an agent hook reports about itself.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReportedStatus {
+    Working,
+    NeedsYou,
+    Idle,
 }
 
 /// Error body. Codes: `auth`, `query_rejected`, `session_switch_blocked`, `read_only_blocked`,
@@ -212,11 +224,33 @@ pub enum UiEvent {
         statement: String,
         outcome: String,
     },
+    AgentStatus {
+        worktree: WorktreeKey,
+        agent_session_id: String,
+        status: ReportedStatus,
+    },
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_status_round_trips() {
+        let json = r#"{"method":"agent_status","params":{"status":"needs-you"}}"#;
+        let m: BridgeMethod = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            m,
+            BridgeMethod::AgentStatus {
+                status: ReportedStatus::NeedsYou
+            }
+        );
+        let back: serde_json::Value = serde_json::to_value(&m).unwrap();
+        assert_eq!(
+            back,
+            serde_json::from_str::<serde_json::Value>(json).unwrap()
+        );
+    }
 
     #[test]
     fn legacy_bridge_request_deserializes_without_new_optional_fields() {
