@@ -24,6 +24,38 @@ impl<T> From<Result<T, LoadError>> for Loadable<T> {
     }
 }
 
+/// Connection state of a sidebar row, derived from its database-list load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnStatus {
+    NotConnected,
+    Connecting,
+    Connected,
+    HostKey,
+    Error,
+}
+
+impl ConnStatus {
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Self::NotConnected => "Not connected",
+            Self::Connecting => "Connecting…",
+            Self::Connected => "Connected",
+            Self::HostKey => "SSH host key",
+            Self::Error => "Connection error",
+        }
+    }
+}
+
+pub fn conn_status<T>(state: Option<&Loadable<T>>) -> ConnStatus {
+    match state {
+        None => ConnStatus::NotConnected,
+        Some(Loadable::Loading) => ConnStatus::Connecting,
+        Some(Loadable::Ready(_)) => ConnStatus::Connected,
+        Some(Loadable::Failed(LoadError::HostKeyUnknown { .. })) => ConnStatus::HostKey,
+        Some(Loadable::Failed(_)) => ConnStatus::Error,
+    }
+}
+
 /// Why a load failed. Host-key problems are kept typed so the UI can offer to trust the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadError {
@@ -302,6 +334,29 @@ pub fn filter_explorer_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conn_status_maps_every_state() {
+        let host_key = LoadError::HostKeyUnknown {
+            host: "h".into(),
+            port: 22,
+            fingerprint: "f".into(),
+            public_key_openssh: "k".into(),
+        };
+        let mismatch = LoadError::HostKeyMismatch { host: "h".into(), port: 22, fingerprint: "f".into() };
+        let cases = [
+            (None, ConnStatus::NotConnected, "Not connected"),
+            (Some(Loadable::Loading), ConnStatus::Connecting, "Connecting…"),
+            (Some(Loadable::Ready(())), ConnStatus::Connected, "Connected"),
+            (Some(Loadable::Failed(host_key)), ConnStatus::HostKey, "SSH host key"),
+            (Some(Loadable::Failed(mismatch)), ConnStatus::Error, "Connection error"),
+        ];
+        for (state, want, tip) in cases {
+            let got = conn_status(state.as_ref());
+            assert_eq!(got, want);
+            assert_eq!(got.tooltip(), tip);
+        }
+    }
 
     fn routine(kind: RoutineKind, schema: &str, name: &str, sig: Option<&str>) -> RoutineInfo {
         RoutineInfo {

@@ -149,6 +149,42 @@ pub enum SectionKind {
     Tag(String),
 }
 
+/// Chips shown on a connection row; `more` holds the tags past the first two.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RowChips {
+    pub group: Option<String>,
+    pub tags: Vec<String>,
+    pub more: Vec<String>,
+}
+
+/// Group and tag chips for `conn` under `section`, skipping the one the section header already shows.
+pub fn row_chips(
+    conn: &ConnectionConfig,
+    section: &SectionKind,
+    show_group: bool,
+    show_tags: bool,
+) -> RowChips {
+    let group = conn
+        .group
+        .as_deref()
+        .and_then(normalize_group)
+        .filter(|_| show_group && !matches!(section, SectionKind::Group(_)));
+    let mut tags: Vec<String> = if show_tags {
+        conn.tags
+            .iter()
+            .filter(|t| match section {
+                SectionKind::Tag(s) => t.to_lowercase() != s.to_lowercase(),
+                _ => true,
+            })
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let more = tags.split_off(tags.len().min(2));
+    RowChips { group, tags, more }
+}
+
 /// One ordered section of the Connections sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionSection<'a> {
@@ -830,6 +866,45 @@ mod tests {
         assert_eq!(s[0].title, "# x");
         assert_eq!(s[0].items.len(), 1);
         assert_eq!(s[0].items[0].name, "b");
+    }
+
+    #[test]
+    fn row_chips_hides_section_group() {
+        let c = pg("a", "h", Some(" W "), &[], false);
+        let r = row_chips(&c, &SectionKind::Group("W".into()), true, true);
+        assert_eq!(r.group, None);
+        let r = row_chips(&c, &SectionKind::Ungrouped, true, true);
+        assert_eq!(r.group.as_deref(), Some("W"));
+    }
+
+    #[test]
+    fn row_chips_hides_section_tag_case_insensitive() {
+        let c = pg("a", "h", None, &["Prod", "eu"], false);
+        let r = row_chips(&c, &SectionKind::Tag("prod".into()), true, true);
+        assert_eq!(r.tags, ["eu"]);
+    }
+
+    #[test]
+    fn row_chips_caps_two_tags_then_more() {
+        let c = pg("a", "h", None, &["a", "b", "c", "d"], false);
+        let r = row_chips(&c, &SectionKind::Ungrouped, true, true);
+        assert_eq!(r.tags, ["a", "b"]);
+        assert_eq!(r.more, ["c", "d"]);
+    }
+
+    #[test]
+    fn row_chips_both_off_is_empty() {
+        let c = pg("a", "h", Some("W"), &["a"], false);
+        let r = row_chips(&c, &SectionKind::Ungrouped, false, false);
+        assert_eq!((r.group, r.tags, r.more), (None, vec![], vec![]));
+    }
+
+    #[test]
+    fn row_chips_favorites_shows_group_and_tags() {
+        let c = pg("a", "h", Some("W"), &["a"], true);
+        let r = row_chips(&c, &SectionKind::Favorites, true, true);
+        assert_eq!(r.group.as_deref(), Some("W"));
+        assert_eq!(r.tags, ["a"]);
     }
 
     #[test]
