@@ -11,7 +11,7 @@ use gpui_kit::*;
 use manta_app::connection_org::{ConnectionFilter, SectionKind, build_sections};
 use manta_app::db_tree::{
     DbExtras, NavKey, NavOutcome, RowKind, SectionInput, TreeInput, TreeRow, build_rows,
-    match_range, navigate,
+    changed_span, match_range, navigate,
 };
 use manta_app::explorer::{LoadError, Loadable, filter_explorer_tree, kind_heading};
 use manta_app::state::TabKind;
@@ -90,26 +90,6 @@ pub(super) fn render_tree(shell: &Shell, cx: &mut Context<Shell>) -> AnyElement 
             .size_full(),
         )
         .into_any_element()
-}
-
-/// The rows of `old` replaced in `new` (compared by id) and how many replace them; `None` when
-/// the id sequence is unchanged.
-fn changed_span(old: &[TreeRow], new: &[TreeRow]) -> Option<(Range<usize>, usize)> {
-    let head = old
-        .iter()
-        .zip(new)
-        .take_while(|(a, b)| a.id == b.id)
-        .count();
-    if head == old.len() && head == new.len() {
-        return None;
-    }
-    let tail = old[head..]
-        .iter()
-        .rev()
-        .zip(new[head..].iter().rev())
-        .take_while(|(a, b)| a.id == b.id)
-        .count();
-    Some((head..old.len() - tail, new.len() - head - tail))
 }
 
 /// The section key of a row under database `key` (its id starts `{section}|{conn}|{db}|`).

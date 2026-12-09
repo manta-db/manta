@@ -779,6 +779,26 @@ pub fn match_range(label: &str, query: &str) -> Option<Range<usize>> {
     })
 }
 
+/// The rows of `old` replaced in `new` (compared by id) and how many replace them; `None` when
+/// the id sequence is unchanged.
+pub fn changed_span(old: &[TreeRow], new: &[TreeRow]) -> Option<(Range<usize>, usize)> {
+    let head = old
+        .iter()
+        .zip(new)
+        .take_while(|(a, b)| a.id == b.id)
+        .count();
+    if head == old.len() && head == new.len() {
+        return None;
+    }
+    let tail = old[head..]
+        .iter()
+        .rev()
+        .zip(new[head..].iter().rev())
+        .take_while(|(a, b)| a.id == b.id)
+        .count();
+    Some((head..old.len() - tail, new.len() - head - tail))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1671,12 +1691,56 @@ mod tests {
         }
         for q in ["", "t_4"] {
             let n = 50;
+            let one = || build_rows(&input(vec![ungrouped(&c)], &m), &toggled, q).rows.len();
+            std::hint::black_box(one());
             let start = std::time::Instant::now();
             let mut rows = 0;
             for _ in 0..n {
-                rows = build_rows(&input(vec![ungrouped(&c)], &m), &toggled, q).rows.len();
+                rows = std::hint::black_box(one());
             }
-            println!("query {q:?}: {rows} rows, {:?}/call", start.elapsed() / n);
+            println!("build_rows query {q:?}: {rows} rows, {:?}/call", start.elapsed() / n);
         }
+        // changed_span over the full list: identical rows, and one database collapsed.
+        let old = build_rows(&input(vec![ungrouped(&c)], &m), &toggled, "").rows;
+        let same = build_rows(&input(vec![ungrouped(&c)], &m), &toggled, "").rows;
+        let mut collapsed = toggled.clone();
+        collapsed.remove(&uid("c1|db2"));
+        let less = build_rows(&input(vec![ungrouped(&c)], &m), &collapsed, "").rows;
+        for (name, new) in [("identical", &same), ("one db collapsed", &less)] {
+            let n = 1000;
+            std::hint::black_box(changed_span(&old, new));
+            let start = std::time::Instant::now();
+            for _ in 0..n {
+                std::hint::black_box(changed_span(std::hint::black_box(&old), new));
+            }
+            println!("changed_span {name}: {} -> {} rows, {:?}/call", old.len(), new.len(), start.elapsed() / n);
+        }
+        // Stand-in for Shell::db_extras' pure part (clones per listed database; the real one
+        // reads Shell fields so it needs GPUI): 10 saved, 20 linked files, 5 folders x 4 refs.
+        let src: Vec<(String, String)> = (0..10).map(|i| (format!("id{i}"), format!("saved {i}"))).collect();
+        let files: Vec<String> = (0..20).map(|i| format!("sql/file_{i}.sql")).collect();
+        let folders: std::collections::BTreeMap<String, Vec<String>> = (0..5)
+            .map(|i| (format!("f{i}"), (0..4).map(|j| format!("t_{j}")).collect()))
+            .collect();
+        let build = || {
+            let mut out = HashMap::new();
+            for db in &dbs {
+                out.insert(
+                    WorktreeKey::new("c1", db.as_str()),
+                    DbExtras {
+                        saved: src.iter().map(|(a, b)| (a.clone(), b.clone())).collect(),
+                        linked_files: files.iter().map(|f| f.clone()).collect(),
+                        folders: folders.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                    },
+                );
+            }
+            out
+        };
+        std::hint::black_box(build());
+        let start = std::time::Instant::now();
+        for _ in 0..1000 {
+            std::hint::black_box(build());
+        }
+        println!("db_extras stand-in (5 dbs): {:?}/call", start.elapsed() / 1000);
     }
 }
