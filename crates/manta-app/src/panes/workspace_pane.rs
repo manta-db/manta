@@ -1898,8 +1898,10 @@ fn pane_header(
                 .flex_none()
                 .flex()
                 .items_center()
-                .hidden()
-                .group_hover(PANE_HEADER_GROUP, |s| s.flex())
+                // Visibility, not display: a hover that flips display between
+                // prepaint and paint paints unprepainted buttons and panics.
+                .invisible()
+                .group_hover(PANE_HEADER_GROUP, |s| s.visible())
                 .child(hover_button(
                     "split-right",
                     IconName::PanelRight,
