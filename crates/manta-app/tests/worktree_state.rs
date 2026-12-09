@@ -1310,6 +1310,7 @@ fn right_dock_tab_keys_round_trip() {
         assert_eq!(RightDockTab::from_key(t.key()), Some(t));
     }
     assert_eq!(RightDockTab::from_key("x"), None);
+    assert_eq!(RightDockTab::from_key("database"), Some(RightDockTab::Inspector));
     assert_eq!(RightDockTab::default(), RightDockTab::Inspector);
 }
 

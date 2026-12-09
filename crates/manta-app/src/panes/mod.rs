@@ -5683,7 +5683,7 @@ impl Shell {
     }
 
     /// Shows `conn_id` in the sidebar tree: uncollapses the sidebar and the connection's first
-    /// section, opens its row (loading its databases) and scrolls the row into view.
+    /// section, opens its row (loading its databases if never loaded) and scrolls it into view.
     pub(super) fn reveal_connection_in_tree(&mut self, conn_id: &str, cx: &mut Context<Self>) {
         if self.ui_prefs.explorer_collapsed {
             self.toggle_explorer(cx);
@@ -5706,9 +5706,14 @@ impl Shell {
         if show_header && self.is_connection_group_collapsed(&section) {
             self.toggle_connection_group(section.clone(), cx);
         }
-        self.expand_connection(&section, conn_id.to_string(), cx);
-        self.sync_tree_rows(cx);
         let id = format!("{section}|{conn_id}");
+        self.set_tree_row_open(&id, true);
+        // A failed load stays as is: its prompt (Trust / Retry) is what the user came to see.
+        if self.databases.get(conn_id).is_none() {
+            self.load_databases(conn_id.to_string(), cx);
+        }
+        cx.notify();
+        self.sync_tree_rows(cx);
         if let Some(ix) = self.tree_rows.iter().position(|r| r.id == id) {
             self.tree_list.scroll_to_reveal_item(ix);
         }
