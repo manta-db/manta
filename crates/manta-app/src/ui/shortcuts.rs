@@ -58,6 +58,60 @@ gpui_kit::actions!(
         ZoomOut,
         /// Resets global UI scale to 100% (Ctrl+0, Cmd+0 on macOS).
         ZoomReset,
+        /// Switches to the next tab (Ctrl+Tab, Ctrl+PageDown, Alt+]).
+        NextTab,
+        /// Switches to the previous tab (Ctrl+Shift+Tab, Ctrl+PageUp, Alt+[).
+        PrevTab,
+        /// Opens a new tab (Ctrl+Shift+T, Cmd+T on macOS).
+        NewTab,
+        /// Splits the focused pane to the right (Ctrl+Shift+O, Cmd+D on macOS).
+        SplitRight,
+        /// Splits the focused pane downward (Ctrl+Shift+J, Cmd+Shift+J on macOS).
+        SplitDown,
+        /// Closes the active tab (Ctrl+Shift+W, Cmd+Shift+W on macOS).
+        CloseTab,
+        /// Zooms or unzooms the focused pane (Ctrl+Shift+M, Cmd+Shift+M on macOS).
+        ZoomPane,
+        /// Renames the active tab (F2).
+        RenameTab,
+        /// Focuses the pane to the left (Alt+H, Alt+Left).
+        FocusPaneLeft,
+        /// Focuses the pane to the right (Alt+L, Alt+Right).
+        FocusPaneRight,
+        /// Focuses the pane above (Alt+K).
+        FocusPaneUp,
+        /// Focuses the pane below (Alt+J).
+        FocusPaneDown,
+        /// Swaps the focused pane with its left neighbour (Alt+Shift+H).
+        SwapPaneLeft,
+        /// Swaps the focused pane with its right neighbour (Alt+Shift+L).
+        SwapPaneRight,
+        /// Swaps the focused pane with the one above (Alt+Shift+K).
+        SwapPaneUp,
+        /// Swaps the focused pane with the one below (Alt+Shift+J).
+        SwapPaneDown,
+        /// Focuses the next agent tab (Alt+Down).
+        NextAgent,
+        /// Focuses the previous agent tab (Alt+Up).
+        PrevAgent,
+        /// Switches to tab 1 (Ctrl+1, Cmd+1 on macOS).
+        SelectTab1,
+        /// Switches to tab 2 (Ctrl+2, Cmd+2 on macOS).
+        SelectTab2,
+        /// Switches to tab 3 (Ctrl+3, Cmd+3 on macOS).
+        SelectTab3,
+        /// Switches to tab 4 (Ctrl+4, Cmd+4 on macOS).
+        SelectTab4,
+        /// Switches to tab 5 (Ctrl+5, Cmd+5 on macOS).
+        SelectTab5,
+        /// Switches to tab 6 (Ctrl+6, Cmd+6 on macOS).
+        SelectTab6,
+        /// Switches to tab 7 (Ctrl+7, Cmd+7 on macOS).
+        SelectTab7,
+        /// Switches to tab 8 (Ctrl+8, Cmd+8 on macOS).
+        SelectTab8,
+        /// Switches to tab 9 (Ctrl+9, Cmd+9 on macOS).
+        SelectTab9,
         /// Closes the palette or the "+" menu (Esc).
         CloseOverlay,
         /// Moves a list highlight up (palette, "+" menu).
@@ -320,21 +374,48 @@ pub const ZOOM_RESET_SHORTCUT_LABEL: &str = os_chord("Cmd+0", "Ctrl+0");
 /// Whether an app chord stays active while a terminal has focus:
 /// - `Ctrl+Shift+A` (approvals), `Ctrl+Shift+B` (right dock), `Ctrl+Shift+P` (palette)
 /// - Zoom shortcuts: `Ctrl+=`/`Ctrl++`/`Ctrl+-`/`Ctrl+0` and macOS `Cmd+=`/`Cmd++`/`Cmd+-`/`Cmd+0`.
+/// - Tab and pane chords: tab select/step, new/split/close/zoom, `Alt+H/J/K/L`, `Alt+Shift+H/J/K/L`,
+///   `Alt+Left/Right/Up/Down`, `Alt+[`/`Alt+]`. `F2` is not one.
 pub fn allowed_in_terminal(ks: &Keystroke) -> bool {
     let m = &ks.modifiers;
-    if m.alt || m.function {
+    let key = ks.key.as_str();
+    if m.function {
         return false;
+    }
+    if m.alt {
+        // Pane focus, swap and agent chords, plus Alt+[ / Alt+] tab stepping.
+        if m.control || m.platform {
+            return false;
+        }
+        return if m.shift {
+            matches!(key, "h" | "j" | "k" | "l")
+        } else {
+            matches!(
+                key,
+                "h" | "j" | "k" | "l" | "left" | "right" | "up" | "down" | "[" | "]"
+            )
+        };
     }
     let is_terminal_ctrl_shift = m.control
         && m.shift
         && !m.platform
-        && ["a", "b", "p"]
+        && ["a", "b", "p", "t", "o", "j", "w", "m"]
             .iter()
             .any(|k| ks.key.eq_ignore_ascii_case(k));
-    let is_zoom_chord = !m.shift
+    let is_zoom_chord =
+        !m.shift && (m.control ^ m.platform) && matches!(key, "=" | "+" | "-" | "0");
+    let is_tab_select = !m.shift
         && (m.control ^ m.platform)
-        && matches!(ks.key.as_str(), "=" | "+" | "-" | "0");
-    is_terminal_ctrl_shift || is_zoom_chord
+        && matches!(key, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9");
+    let is_tab_step = m.control && !m.platform && matches!(key, "tab" | "pagedown" | "pageup");
+    let is_mac_tab_pane = m.platform
+        && !m.control
+        && if m.shift {
+            matches!(key, "j" | "w" | "m")
+        } else {
+            matches!(key, "t" | "d")
+        };
+    is_terminal_ctrl_shift || is_zoom_chord || is_tab_select || is_tab_step || is_mac_tab_pane
 }
 
 fn host_os() -> OperatingSystem {
@@ -393,6 +474,121 @@ fn zoom_bindings_for(macos: bool) -> Vec<KeyBinding> {
         app_binding(zoom_out, ZoomOut),
         app_binding(zoom_reset, ZoomReset),
     ]
+}
+
+/// Default tab and pane bindings, by customization id.
+fn tab_pane_defaults() -> Vec<(&'static str, KeyBinding)> {
+    vec![
+        (
+            "select_tab_1",
+            app_binding(os_chord("cmd-1", "ctrl-1"), SelectTab1),
+        ),
+        (
+            "select_tab_2",
+            app_binding(os_chord("cmd-2", "ctrl-2"), SelectTab2),
+        ),
+        (
+            "select_tab_3",
+            app_binding(os_chord("cmd-3", "ctrl-3"), SelectTab3),
+        ),
+        (
+            "select_tab_4",
+            app_binding(os_chord("cmd-4", "ctrl-4"), SelectTab4),
+        ),
+        (
+            "select_tab_5",
+            app_binding(os_chord("cmd-5", "ctrl-5"), SelectTab5),
+        ),
+        (
+            "select_tab_6",
+            app_binding(os_chord("cmd-6", "ctrl-6"), SelectTab6),
+        ),
+        (
+            "select_tab_7",
+            app_binding(os_chord("cmd-7", "ctrl-7"), SelectTab7),
+        ),
+        (
+            "select_tab_8",
+            app_binding(os_chord("cmd-8", "ctrl-8"), SelectTab8),
+        ),
+        (
+            "select_tab_9",
+            app_binding(os_chord("cmd-9", "ctrl-9"), SelectTab9),
+        ),
+        ("next_tab", app_binding("ctrl-tab", NextTab)),
+        ("next_tab", app_binding("ctrl-pagedown", NextTab)),
+        ("next_tab", app_binding("alt-]", NextTab)),
+        ("prev_tab", app_binding("ctrl-shift-tab", PrevTab)),
+        ("prev_tab", app_binding("ctrl-pageup", PrevTab)),
+        ("prev_tab", app_binding("alt-[", PrevTab)),
+        (
+            "new_tab",
+            app_binding(os_chord("cmd-t", "ctrl-shift-t"), NewTab),
+        ),
+        (
+            "split_right",
+            app_binding(os_chord("cmd-d", "ctrl-shift-o"), SplitRight),
+        ),
+        (
+            "split_down",
+            app_binding(os_chord("cmd-shift-j", "ctrl-shift-j"), SplitDown),
+        ),
+        (
+            "close_tab",
+            app_binding(os_chord("cmd-shift-w", "ctrl-shift-w"), CloseTab),
+        ),
+        (
+            "zoom_pane",
+            app_binding(os_chord("cmd-shift-m", "ctrl-shift-m"), ZoomPane),
+        ),
+        ("rename_tab", app_binding("f2", RenameTab)),
+        ("focus_pane_left", app_binding("alt-h", FocusPaneLeft)),
+        ("swap_pane_left", app_binding("alt-shift-h", SwapPaneLeft)),
+        ("focus_pane_down", app_binding("alt-j", FocusPaneDown)),
+        ("swap_pane_down", app_binding("alt-shift-j", SwapPaneDown)),
+        ("focus_pane_up", app_binding("alt-k", FocusPaneUp)),
+        ("swap_pane_up", app_binding("alt-shift-k", SwapPaneUp)),
+        ("focus_pane_right", app_binding("alt-l", FocusPaneRight)),
+        ("swap_pane_right", app_binding("alt-shift-l", SwapPaneRight)),
+        ("focus_pane_left", app_binding("alt-left", FocusPaneLeft)),
+        ("focus_pane_right", app_binding("alt-right", FocusPaneRight)),
+        ("next_agent", app_binding("alt-down", NextAgent)),
+        ("prev_agent", app_binding("alt-up", PrevAgent)),
+    ]
+}
+
+/// The action a tab or pane customization id fires, for overrides.
+fn tab_pane_action(id: &str) -> Option<Box<dyn Action>> {
+    Some(match id {
+        "select_tab_1" => Box::new(SelectTab1),
+        "select_tab_2" => Box::new(SelectTab2),
+        "select_tab_3" => Box::new(SelectTab3),
+        "select_tab_4" => Box::new(SelectTab4),
+        "select_tab_5" => Box::new(SelectTab5),
+        "select_tab_6" => Box::new(SelectTab6),
+        "select_tab_7" => Box::new(SelectTab7),
+        "select_tab_8" => Box::new(SelectTab8),
+        "select_tab_9" => Box::new(SelectTab9),
+        "next_tab" => Box::new(NextTab),
+        "prev_tab" => Box::new(PrevTab),
+        "new_tab" => Box::new(NewTab),
+        "split_right" => Box::new(SplitRight),
+        "split_down" => Box::new(SplitDown),
+        "close_tab" => Box::new(CloseTab),
+        "zoom_pane" => Box::new(ZoomPane),
+        "rename_tab" => Box::new(RenameTab),
+        "next_agent" => Box::new(NextAgent),
+        "prev_agent" => Box::new(PrevAgent),
+        "focus_pane_left" => Box::new(FocusPaneLeft),
+        "swap_pane_left" => Box::new(SwapPaneLeft),
+        "focus_pane_right" => Box::new(FocusPaneRight),
+        "swap_pane_right" => Box::new(SwapPaneRight),
+        "focus_pane_up" => Box::new(FocusPaneUp),
+        "swap_pane_up" => Box::new(SwapPaneUp),
+        "focus_pane_down" => Box::new(FocusPaneDown),
+        "swap_pane_down" => Box::new(SwapPaneDown),
+        _ => return None,
+    })
 }
 
 /// Every default app binding: the shortcuts, then list navigation inside the palette and "+" menu.
@@ -463,6 +659,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(REFRESH_ER_KEYS, RefreshErDiagram, Some(ER_DIAGRAM)),
     ];
     bindings.extend(zoom_bindings_for(cfg!(target_os = "macos")));
+    bindings.extend(tab_pane_defaults().into_iter().map(|(_, b)| b));
     bindings
 }
 
@@ -509,6 +706,33 @@ pub fn swallow_app_shortcuts<E: InteractiveElement>(el: E) -> E {
         .on_action(|_: &ZoomIn, _, _| {})
         .on_action(|_: &ZoomOut, _, _| {})
         .on_action(|_: &ZoomReset, _, _| {})
+        .on_action(|_: &NextTab, _, _| {})
+        .on_action(|_: &PrevTab, _, _| {})
+        .on_action(|_: &NewTab, _, _| {})
+        .on_action(|_: &SplitRight, _, _| {})
+        .on_action(|_: &SplitDown, _, _| {})
+        .on_action(|_: &CloseTab, _, _| {})
+        .on_action(|_: &ZoomPane, _, _| {})
+        .on_action(|_: &RenameTab, _, _| {})
+        .on_action(|_: &FocusPaneLeft, _, _| {})
+        .on_action(|_: &FocusPaneRight, _, _| {})
+        .on_action(|_: &FocusPaneUp, _, _| {})
+        .on_action(|_: &FocusPaneDown, _, _| {})
+        .on_action(|_: &SwapPaneLeft, _, _| {})
+        .on_action(|_: &SwapPaneRight, _, _| {})
+        .on_action(|_: &SwapPaneUp, _, _| {})
+        .on_action(|_: &SwapPaneDown, _, _| {})
+        .on_action(|_: &NextAgent, _, _| {})
+        .on_action(|_: &PrevAgent, _, _| {})
+        .on_action(|_: &SelectTab1, _, _| {})
+        .on_action(|_: &SelectTab2, _, _| {})
+        .on_action(|_: &SelectTab3, _, _| {})
+        .on_action(|_: &SelectTab4, _, _| {})
+        .on_action(|_: &SelectTab5, _, _| {})
+        .on_action(|_: &SelectTab6, _, _| {})
+        .on_action(|_: &SelectTab7, _, _| {})
+        .on_action(|_: &SelectTab8, _, _| {})
+        .on_action(|_: &SelectTab9, _, _| {})
 }
 
 /// One entry in the Keyboard Shortcuts reference & customization catalog.
@@ -700,6 +924,168 @@ pub fn shortcut_reference_entries() -> Vec<ShortcutEntry> {
             id: "zoom_reset",
             action: "Reset UI Scale (100%)",
             keys: ZOOM_RESET_SHORTCUT_LABEL,
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "select_tab_1",
+            action: "Select Tab 1",
+            keys: os_chord("Cmd+1", "Ctrl+1"),
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "select_tab_2",
+            action: "Select Tab 2",
+            keys: os_chord("Cmd+2", "Ctrl+2"),
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "select_tab_3",
+            action: "Select Tab 3",
+            keys: os_chord("Cmd+3", "Ctrl+3"),
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "select_tab_4",
+            action: "Select Tab 4",
+            keys: os_chord("Cmd+4", "Ctrl+4"),
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "select_tab_5",
+            action: "Select Tab 5",
+            keys: os_chord("Cmd+5", "Ctrl+5"),
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "select_tab_6",
+            action: "Select Tab 6",
+            keys: os_chord("Cmd+6", "Ctrl+6"),
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "select_tab_7",
+            action: "Select Tab 7",
+            keys: os_chord("Cmd+7", "Ctrl+7"),
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "select_tab_8",
+            action: "Select Tab 8",
+            keys: os_chord("Cmd+8", "Ctrl+8"),
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "select_tab_9",
+            action: "Select Tab 9",
+            keys: os_chord("Cmd+9", "Ctrl+9"),
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "next_tab",
+            action: "Next Tab",
+            keys: "Ctrl+Tab / Ctrl+PageDown / Alt+]",
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "prev_tab",
+            action: "Previous Tab",
+            keys: "Ctrl+Shift+Tab / Ctrl+PageUp / Alt+[",
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "new_tab",
+            action: "New Tab",
+            keys: os_chord("Cmd+T", "Ctrl+Shift+T"),
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "split_right",
+            action: "Split Right",
+            keys: os_chord("Cmd+D", "Ctrl+Shift+O"),
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "split_down",
+            action: "Split Down",
+            keys: os_chord("Cmd+Shift+J", "Ctrl+Shift+J"),
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "close_tab",
+            action: "Close Tab",
+            keys: os_chord("Cmd+Shift+W", "Ctrl+Shift+W"),
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "zoom_pane",
+            action: "Zoom Pane",
+            keys: os_chord("Cmd+Shift+M", "Ctrl+Shift+M"),
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "rename_tab",
+            action: "Rename Tab",
+            keys: "F2",
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "focus_pane_left",
+            action: "Focus Pane Left",
+            keys: "Alt+H / Alt+Left",
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "focus_pane_right",
+            action: "Focus Pane Right",
+            keys: "Alt+L / Alt+Right",
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "focus_pane_up",
+            action: "Focus Pane Up",
+            keys: "Alt+K",
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "focus_pane_down",
+            action: "Focus Pane Down",
+            keys: "Alt+J",
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "swap_pane_left",
+            action: "Swap Pane Left",
+            keys: "Alt+Shift+H",
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "swap_pane_right",
+            action: "Swap Pane Right",
+            keys: "Alt+Shift+L",
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "swap_pane_up",
+            action: "Swap Pane Up",
+            keys: "Alt+Shift+K",
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "swap_pane_down",
+            action: "Swap Pane Down",
+            keys: "Alt+Shift+J",
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "next_agent",
+            action: "Next Agent",
+            keys: "Alt+Down",
+            scope: "Global",
+        },
+        ShortcutEntry {
+            id: "prev_agent",
+            action: "Previous Agent",
+            keys: "Alt+Up",
             scope: "Global",
         },
         ShortcutEntry {
@@ -946,6 +1332,12 @@ fn default_bindings_filtered(overridden: &std::collections::HashSet<&str>) -> Ve
     if !has("zoom_reset") {
         out.push(app_binding(zoom_reset, ZoomReset));
     }
+    out.extend(
+        tab_pane_defaults()
+            .into_iter()
+            .filter(|(id, _)| !has(id))
+            .map(|(_, b)| b),
+    );
     out.extend([
         app_binding("escape", CloseOverlay),
         KeyBinding::new("up", SelectPrev, Some(COMMAND_PALETTE)),
@@ -962,19 +1354,35 @@ fn default_bindings_filtered(overridden: &std::collections::HashSet<&str>) -> Ve
         KeyBinding::new("enter", ConfirmSelection, Some(ENGINE_PICKER)),
     ]);
     if !has("save_query") {
-        out.push(KeyBinding::new(SAVE_QUERY_KEYS, SaveQuery, Some(QUERY_VIEW)));
+        out.push(KeyBinding::new(
+            SAVE_QUERY_KEYS,
+            SaveQuery,
+            Some(QUERY_VIEW),
+        ));
     }
     if !has("run_query") {
         out.push(KeyBinding::new(RUN_KEYS, RunQuery, Some(QUERY_VIEW)));
     }
     if !has("run_all_queries") {
-        out.push(KeyBinding::new(RUN_ALL_KEYS, RunAllQueries, Some(QUERY_VIEW)));
+        out.push(KeyBinding::new(
+            RUN_ALL_KEYS,
+            RunAllQueries,
+            Some(QUERY_VIEW),
+        ));
     }
     if !has("format_query") {
-        out.push(KeyBinding::new(FORMAT_QUERY_KEYS, FormatQuery, Some(QUERY_VIEW)));
+        out.push(KeyBinding::new(
+            FORMAT_QUERY_KEYS,
+            FormatQuery,
+            Some(QUERY_VIEW),
+        ));
     }
     if !has("explain_query") {
-        out.push(KeyBinding::new(EXPLAIN_KEYS, ExplainQuery, Some(QUERY_VIEW)));
+        out.push(KeyBinding::new(
+            EXPLAIN_KEYS,
+            ExplainQuery,
+            Some(QUERY_VIEW),
+        ));
     }
     if !has("explain_analyze") {
         out.push(KeyBinding::new(
@@ -984,7 +1392,11 @@ fn default_bindings_filtered(overridden: &std::collections::HashSet<&str>) -> Ve
         ));
     }
     if !has("toggle_history") {
-        out.push(KeyBinding::new(HISTORY_KEYS, ToggleHistory, Some(QUERY_VIEW)));
+        out.push(KeyBinding::new(
+            HISTORY_KEYS,
+            ToggleHistory,
+            Some(QUERY_VIEW),
+        ));
     }
     out.extend([
         KeyBinding::new("up", SelectPrev, Some(HISTORY_DRAWER)),
@@ -1068,6 +1480,9 @@ pub fn effective_key_bindings(overrides: &BTreeMap<String, String>, cx: &App) ->
             "zoom_in" => load_app_override(keys, Box::new(ZoomIn), cx),
             "zoom_out" => load_app_override(keys, Box::new(ZoomOut), cx),
             "zoom_reset" => load_app_override(keys, Box::new(ZoomReset), cx),
+            id if tab_pane_action(id).is_some() => {
+                load_app_override(keys, tab_pane_action(id).unwrap(), cx)
+            }
             "save_query" => load_dynamic_binding(keys, Box::new(SaveQuery), Some(QUERY_VIEW), cx),
             "run_query" => load_dynamic_binding(keys, Box::new(RunQuery), Some(QUERY_VIEW), cx),
             "run_all_queries" => {
@@ -1097,7 +1512,9 @@ pub fn effective_key_bindings(overrides: &BTreeMap<String, String>, cx: &App) ->
                 }
                 load_dynamic_binding(keys, Box::new(CommitStaged), Some(TABLE_GRID), cx)
             }
-            "find_in_grid" => load_dynamic_binding(keys, Box::new(FindInGrid), Some(TABLE_GRID), cx),
+            "find_in_grid" => {
+                load_dynamic_binding(keys, Box::new(FindInGrid), Some(TABLE_GRID), cx)
+            }
             "undo_staged" => load_dynamic_binding(keys, Box::new(UndoStaged), Some(TABLE_GRID), cx),
             "refresh_er" => {
                 load_dynamic_binding(keys, Box::new(RefreshErDiagram), Some(ER_DIAGRAM), cx)
@@ -1257,8 +1674,14 @@ mod tests {
         overrides.insert("open_table".into(), "ctrl-shift-t".into());
         overrides.insert("new_query".into(), "not-a-valid-chord---".into());
 
-        assert_eq!(effective_binding(&overrides, "open_table", "ctrl-o"), "ctrl-shift-t");
-        assert_eq!(effective_binding(&overrides, "new_query", "ctrl-n"), "ctrl-n");
+        assert_eq!(
+            effective_binding(&overrides, "open_table", "ctrl-o"),
+            "ctrl-shift-t"
+        );
+        assert_eq!(
+            effective_binding(&overrides, "new_query", "ctrl-n"),
+            "ctrl-n"
+        );
         assert_eq!(format_binding_label("ctrl-shift-t"), "Ctrl+Shift+T");
 
         let entry = shortcut_reference_entries()
@@ -1330,10 +1753,26 @@ mod tests {
             };
 
         let non_macos = zoom_bindings_for(false);
-        assert!(has_workspace_binding(&non_macos, "ctrl-=", ZoomIn.type_id()));
-        assert!(has_workspace_binding(&non_macos, "ctrl-+", ZoomIn.type_id()));
-        assert!(has_workspace_binding(&non_macos, "ctrl--", ZoomOut.type_id()));
-        assert!(has_workspace_binding(&non_macos, "ctrl-0", ZoomReset.type_id()));
+        assert!(has_workspace_binding(
+            &non_macos,
+            "ctrl-=",
+            ZoomIn.type_id()
+        ));
+        assert!(has_workspace_binding(
+            &non_macos,
+            "ctrl-+",
+            ZoomIn.type_id()
+        ));
+        assert!(has_workspace_binding(
+            &non_macos,
+            "ctrl--",
+            ZoomOut.type_id()
+        ));
+        assert!(has_workspace_binding(
+            &non_macos,
+            "ctrl-0",
+            ZoomReset.type_id()
+        ));
 
         let macos = zoom_bindings_for(true);
         assert!(has_workspace_binding(&macos, "cmd-=", ZoomIn.type_id()));
@@ -1372,8 +1811,20 @@ mod tests {
         let mut overridden = std::collections::HashSet::new();
         overridden.insert("zoom_in");
         let filtered = default_bindings_filtered(&overridden);
-        assert!(filtered.iter().all(|b| b.action().type_id() != ZoomIn.type_id()));
-        assert!(filtered.iter().any(|b| b.action().type_id() == ZoomOut.type_id()));
-        assert!(filtered.iter().any(|b| b.action().type_id() == ZoomReset.type_id()));
+        assert!(
+            filtered
+                .iter()
+                .all(|b| b.action().type_id() != ZoomIn.type_id())
+        );
+        assert!(
+            filtered
+                .iter()
+                .any(|b| b.action().type_id() == ZoomOut.type_id())
+        );
+        assert!(
+            filtered
+                .iter()
+                .any(|b| b.action().type_id() == ZoomReset.type_id())
+        );
     }
 }

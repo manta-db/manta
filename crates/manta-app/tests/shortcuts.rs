@@ -2,12 +2,16 @@ use std::any::Any as _;
 
 use gpui_kit::{KeyBinding, Keystroke};
 use manta_app::ui::shortcuts::{
-    COMPARE_SYNC, ClosePane, COMPARE_SYNC_SHORTCUT_LABEL, CopyGridCell, DeleteGridRows, ENGINE_PICKER,
-    ER_DIAGRAM, ER_DIAGRAM_SHORTCUT_LABEL, OpenCompareSync, OpenConnectionHub, OpenErDiagram,
-    OpenSettings, OpenShortcuts, PeekReference, QUERY_RESULT_GRID, QUERY_VIEW, RefreshErDiagram,
-    RunQuery, SelectCellDown, SelectCellLeft, SelectCellRight, SelectCellUp, TABLE_GRID, TERMINAL,
-    ToggleCompactDensity, ToggleExplorer, ToggleInspector, ToggleRightDock, WORKSPACE,
-    allowed_in_terminal, filter_shortcut_entries, key_bindings, shortcut_reference_entries,
+    COMPARE_SYNC, COMPARE_SYNC_SHORTCUT_LABEL, ClosePane, CloseTab, CopyGridCell, DeleteGridRows,
+    ENGINE_PICKER, ER_DIAGRAM, ER_DIAGRAM_SHORTCUT_LABEL, FocusPaneDown, FocusPaneLeft,
+    FocusPaneRight, FocusPaneUp, NewTab, NextAgent, NextTab, OpenCompareSync, OpenConnectionHub,
+    OpenErDiagram, OpenSettings, OpenShortcuts, PeekReference, PrevAgent, PrevTab,
+    QUERY_RESULT_GRID, QUERY_VIEW, RefreshErDiagram, RenameTab, RunQuery, SelectCellDown,
+    SelectCellLeft, SelectCellRight, SelectCellUp, SelectTab1, SelectTab9, SplitDown, SplitRight,
+    SwapPaneDown, SwapPaneLeft, SwapPaneRight, SwapPaneUp, TABLE_GRID, TERMINAL,
+    ToggleCompactDensity, ToggleExplorer, ToggleInspector, ToggleRightDock, WORKSPACE, ZoomPane,
+    allowed_in_terminal, filter_shortcut_entries, find_shortcut_conflict, key_bindings,
+    shortcut_reference_entries,
 };
 
 fn ks(source: &'static str) -> Keystroke {
@@ -428,14 +432,30 @@ fn filter_shortcut_entries_matches_action_keys_and_scope() {
     assert_eq!(filter_shortcut_entries("   ", &empty), all);
 
     let by_action = filter_shortcut_entries("settings", &empty);
-    assert!(by_action.iter().any(|e| e.action.to_lowercase().contains("settings")));
+    assert!(
+        by_action
+            .iter()
+            .any(|e| e.action.to_lowercase().contains("settings"))
+    );
 
-    let key_query = if cfg!(target_os = "macos") { "cmd+," } else { "ctrl+," };
+    let key_query = if cfg!(target_os = "macos") {
+        "cmd+,"
+    } else {
+        "ctrl+,"
+    };
     let by_keys = filter_shortcut_entries(key_query, &empty);
-    assert!(by_keys.iter().any(|e| e.keys.eq_ignore_ascii_case(key_query)));
+    assert!(
+        by_keys
+            .iter()
+            .any(|e| e.keys.eq_ignore_ascii_case(key_query))
+    );
 
     let by_scope = filter_shortcut_entries("query", &empty);
-    assert!(by_scope.iter().any(|e| e.scope.eq_ignore_ascii_case("query")));
+    assert!(
+        by_scope
+            .iter()
+            .any(|e| e.scope.eq_ignore_ascii_case("query"))
+    );
 
     assert!(filter_shortcut_entries("zzzz_no_such_shortcut", &empty).is_empty());
 }
@@ -453,4 +473,111 @@ fn close_pane_is_bound_and_terminal_gated() {
         close.predicate().unwrap().to_string(),
         format!("{WORKSPACE} && !{TERMINAL}")
     );
+}
+
+fn os(mac: &'static str, other: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        mac
+    } else {
+        other
+    }
+}
+
+/// Whether some binding for `chord` resolves to action type `ty`.
+fn bound(bindings: &[KeyBinding], chord: &'static str, ty: std::any::TypeId) -> bool {
+    bindings
+        .iter()
+        .any(|b| is_chord(b, chord) && b.action().type_id() == ty)
+}
+
+#[test]
+fn tab_and_pane_chords_are_bound() {
+    let b = key_bindings();
+    let rows: Vec<(&'static str, std::any::TypeId)> = vec![
+        (os("cmd-1", "ctrl-1"), SelectTab1.type_id()),
+        (os("cmd-9", "ctrl-9"), SelectTab9.type_id()),
+        ("ctrl-tab", NextTab.type_id()),
+        ("ctrl-pagedown", NextTab.type_id()),
+        ("alt-]", NextTab.type_id()),
+        ("ctrl-shift-tab", PrevTab.type_id()),
+        ("ctrl-pageup", PrevTab.type_id()),
+        ("alt-[", PrevTab.type_id()),
+        (os("cmd-t", "ctrl-shift-t"), NewTab.type_id()),
+        (os("cmd-d", "ctrl-shift-o"), SplitRight.type_id()),
+        (os("cmd-shift-j", "ctrl-shift-j"), SplitDown.type_id()),
+        (os("cmd-shift-w", "ctrl-shift-w"), CloseTab.type_id()),
+        (os("cmd-shift-m", "ctrl-shift-m"), ZoomPane.type_id()),
+        ("f2", RenameTab.type_id()),
+        ("alt-h", FocusPaneLeft.type_id()),
+        ("alt-left", FocusPaneLeft.type_id()),
+        ("alt-j", FocusPaneDown.type_id()),
+        ("alt-k", FocusPaneUp.type_id()),
+        ("alt-l", FocusPaneRight.type_id()),
+        ("alt-right", FocusPaneRight.type_id()),
+        ("alt-shift-h", SwapPaneLeft.type_id()),
+        ("alt-shift-j", SwapPaneDown.type_id()),
+        ("alt-shift-k", SwapPaneUp.type_id()),
+        ("alt-shift-l", SwapPaneRight.type_id()),
+        ("alt-down", NextAgent.type_id()),
+        ("alt-up", PrevAgent.type_id()),
+    ];
+    for (chord, ty) in rows {
+        assert!(bound(&b, chord, ty), "{chord} unbound");
+    }
+}
+
+#[test]
+fn pane_chords_pass_terminal_others_do_not() {
+    for chord in [
+        "alt-h",
+        "alt-shift-l",
+        "alt-left",
+        "alt-up",
+        "alt-]",
+        "ctrl-3",
+        "ctrl-shift-w",
+        "ctrl-tab",
+        "ctrl-pagedown",
+    ] {
+        assert!(allowed_in_terminal(&ks(chord)), "{chord}");
+    }
+    for chord in ["alt-b", "alt-f", "alt-shift-b", "ctrl-w", "f2"] {
+        assert!(!allowed_in_terminal(&ks(chord)), "{chord}");
+    }
+    let b = key_bindings();
+    let f2 = b.iter().find(|x| is_chord(x, "f2")).unwrap();
+    assert_eq!(
+        f2.predicate().unwrap().to_string(),
+        format!("{WORKSPACE} && !{TERMINAL}")
+    );
+}
+
+#[test]
+fn split_down_does_not_shadow_explain_analyze() {
+    let b = key_bindings();
+    let explain = b
+        .iter()
+        .filter(|x| is_chord(x, "ctrl-shift-e"))
+        .collect::<Vec<_>>();
+    assert!(
+        explain
+            .iter()
+            .all(|x| x.predicate().unwrap().to_string() == QUERY_VIEW)
+    );
+    assert!(b.iter().any(|x| is_chord(x, "ctrl-shift-j")
+        && x.predicate().unwrap().to_string().starts_with("Workspace")));
+}
+
+#[test]
+fn new_ids_are_rebindable_and_conflict_checked() {
+    let none = std::collections::BTreeMap::new();
+    let chord = os("cmd-shift-w", "ctrl-shift-w");
+    let hit = find_shortcut_conflict("zoom_pane", chord, &none).expect("conflict");
+    assert_eq!(hit.id, "close_tab");
+    for e in shortcut_reference_entries()
+        .iter()
+        .filter(|e| e.id == "select_tab_1" || e.id == "next_tab")
+    {
+        assert!(e.rebindable());
+    }
 }
