@@ -11,29 +11,49 @@ pub enum UserNotify {
     Unreadable,
 }
 
+/// Fail-safe: `Set` only when exactly one line in the whole file assigns `notify`, it is a plain
+/// top-level one-line array, and no multi-line string opens before it. `Unset` only when no line
+/// anywhere looks like a `notify` assignment. Everything else is `Unreadable` (Manta adds no hook).
 pub fn parse_codex_notify(config: &str) -> UserNotify {
-    for line in config.lines() {
+    let config = config.trim_start_matches('\u{feff}');
+    let mut found: Option<(usize, &str)> = None;
+    for (i, line) in config.lines().enumerate() {
         let line = line.trim();
-        if line.starts_with('[') {
-            break; // first table header: later keys are not top-level
-        }
-        let Some(rest) = line.strip_prefix("notify") else {
+        let key = line.strip_prefix(['"', '\'']).unwrap_or(line);
+        let Some(rest) = key.strip_prefix("notify") else {
             continue;
         };
-        let rest = rest.trim_start();
+        let rest = rest.strip_prefix(['"', '\'']).unwrap_or(rest).trim_start();
         if rest.starts_with('.') {
             return UserNotify::Unreadable; // dotted key assigns into notify
         }
         let Some(value) = rest.strip_prefix('=') else {
             continue; // a different key that merely starts with "notify"
         };
-        return match parse_string_array(value.trim()) {
-            Some(argv) if argv.is_empty() => UserNotify::Unset,
-            Some(argv) => UserNotify::Set(argv),
-            None => UserNotify::Unreadable,
-        };
+        if key.len() != line.len() {
+            return UserNotify::Unreadable; // quoted key: not parsed, but not unset either
+        }
+        if found.replace((i, value.trim())).is_some() {
+            return UserNotify::Unreadable; // two assignments: cannot tell which is live
+        }
     }
-    UserNotify::Unset
+    let Some((at, value)) = found else {
+        return UserNotify::Unset;
+    };
+    let before: Vec<&str> = config.lines().take(at).collect();
+    let in_table_or_string = before.iter().any(|l| {
+        let l = l.trim();
+        l.starts_with('[') || l.contains("\"\"\"") || l.contains("\'\'\'")
+    });
+    if in_table_or_string {
+        return UserNotify::Unreadable;
+    }
+    match parse_string_array(value) {
+        // `notify = []` means no notifier, so Unset is safe.
+        Some(argv) if argv.is_empty() => UserNotify::Unset,
+        Some(argv) => UserNotify::Set(argv),
+        None => UserNotify::Unreadable,
+    }
 }
 
 /// `["a", 'b']` on one line, optional trailing comma and trailing `# comment`.
@@ -122,8 +142,49 @@ mod tests {
 
     #[test]
     fn ignores_notify_inside_tables() {
+        // Coverage loss is the safe direction: a table-scoped notify is not trusted as unset.
         let cfg = "[tui]\nnotify = [\"x\"]\n";
-        assert_eq!(parse_codex_notify(cfg), UserNotify::Unset);
+        assert_eq!(parse_codex_notify(cfg), UserNotify::Unreadable);
+    }
+
+    #[test]
+    fn quoted_key_is_unreadable() {
+        assert_eq!(
+            parse_codex_notify("\"notify\" = [\"a\"]\n"),
+            UserNotify::Unreadable
+        );
+        assert_eq!(
+            parse_codex_notify("'notify' = [\"a\"]\n"),
+            UserNotify::Unreadable
+        );
+    }
+
+    #[test]
+    fn bom_first_line_is_not_unset() {
+        let got = parse_codex_notify("\u{feff}notify = [\"a\"]\n");
+        assert_eq!(got, UserNotify::Set(vec!["a".into()]));
+    }
+
+    #[test]
+    fn nested_array_before_notify_is_not_unset() {
+        let cfg = "foo = [\n  [1, 2],\n]\nnotify = [\"a\"]\n";
+        assert_ne!(parse_codex_notify(cfg), UserNotify::Unset);
+    }
+
+    #[test]
+    fn multiline_string_before_notify_is_unreadable() {
+        let cfg = "developer_instructions = \"\"\"\n[link](x)\n\"\"\"\nnotify = [\"a\"]\n";
+        assert_eq!(parse_codex_notify(cfg), UserNotify::Unreadable);
+    }
+
+    #[test]
+    fn notify_inside_multiline_string_is_not_set() {
+        let cfg = "x = \"\"\"\nnotify = [\"fake\"]\n\"\"\"\n";
+        assert_ne!(
+            parse_codex_notify(cfg),
+            UserNotify::Set(vec!["fake".into()])
+        );
+        assert_eq!(parse_codex_notify(cfg), UserNotify::Unreadable);
     }
 
     #[test]

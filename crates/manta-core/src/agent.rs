@@ -535,6 +535,8 @@ impl AgentRegistry {
         // public docs, not run locally. Gemini CLI, OpenCode and Pi were not installed here and
         // are not verified: none has a per-launch hook flag or env known to leave user config
         // alone (OpenCode's `OPENCODE_CONFIG_CONTENT` is plugin-based), so they get no hooks.
+        // Codex's other config layers (managed/system, project `.codex/config.toml`) are not
+        // read and could also set notify (unverified).
         match agent {
             BuiltInAgent::ClaudeCode => {
                 args.push("--append-system-prompt-file".into());
