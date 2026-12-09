@@ -982,7 +982,7 @@ mod tests {
         m.0.insert("c1".into(), Loadable::Ready(vec!["db".into()]));
         let conn_row = format!("{g}|c1");
         assert!(!default_open(&conn_row));
-        let rows = build_rows(&input(vec![s], &m), &set(&[conn_row.clone()]), "").rows;
+        let rows = build_rows(&input(vec![s], &m), &set(std::slice::from_ref(&conn_row)), "").rows;
         let row = |id: &str| rows.iter().find(|r| r.id == id).unwrap().open;
         assert_eq!(row(&conn_row), Some(true));
         assert_eq!(row(&format!("{conn_row}|db")), Some(false));
