@@ -54,6 +54,9 @@ pub struct AgentTab {
     pub exit: Option<Option<i32>>,
     /// Launch time (ms since epoch), for the sidebar agent list.
     pub started_at_ms: u64,
+    /// The terminal's last OSC title, copied on [`manta_terminal::view::TerminalTitleChanged`] so readers (the cached
+    /// sidebar) never read the per-frame-notifying terminal.
+    pub title: Option<String>,
     /// Watches the terminal for the agent's exit.
     pub _exit_watch: Subscription,
     /// Re-renders the shell when the terminal's OSC title changes.

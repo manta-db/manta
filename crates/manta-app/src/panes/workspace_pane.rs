@@ -483,10 +483,10 @@ fn render_pending_connection(
         .child(body)
 }
 
-fn tab_label(shell: &Shell, key: &WorktreeKey, tab: &TabState, cx: &App) -> String {
+fn tab_label(shell: &Shell, key: &WorktreeKey, tab: &TabState) -> String {
     match &tab.kind {
         TabKind::Agent { agent_session_id } => shell
-            .agent_label(agent_session_id, cx)
+            .agent_label(agent_session_id)
             .unwrap_or_else(|| tab.title.clone()),
         TabKind::Cli { .. } => shell
             .cli_tabs
@@ -726,7 +726,7 @@ fn layout_tab_item(
     let payload = DraggedLayout {
         key: key.clone(),
         layout: id,
-        title: lead.map_or_else(SharedString::default, |t| tab_label(shell, key, t, cx).into()),
+        title: lead.map_or_else(SharedString::default, |t| tab_label(shell, key, t).into()),
     };
     div()
         .id(name.clone())
@@ -781,7 +781,7 @@ fn layout_tab_item(
                         .min_w_0()
                         .max_w(ui_rem(260.))
                         .truncate()
-                        .child(tab_label(shell, key, tab, cx)),
+                        .child(tab_label(shell, key, tab)),
                 )
                 .when(
                     matches!(tab.kind, TabKind::Cli { .. }) && agent_running(shell, key, tab),
@@ -1288,7 +1288,7 @@ fn pane_header(
         key: key.clone(),
         tab: id,
         icon: tab_icon(shell, tab),
-        title: tab_label(shell, key, tab, cx).into(),
+        title: tab_label(shell, key, tab).into(),
     };
     let close_key = key.clone();
     let has_others = shell
@@ -1305,7 +1305,7 @@ fn pane_header(
                 .type_role(TypeRole::Body)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(p.text))
-                .child(tab_label(shell, key, tab, cx)),
+                .child(tab_label(shell, key, tab)),
         )
         .when(schema_dirty(shell, key, tab, cx), |d| {
             d.child(

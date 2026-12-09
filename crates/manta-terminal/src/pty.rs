@@ -427,13 +427,13 @@ impl PtySession {
         self.pid
     }
 
-    /// The event stream. It can be taken once; later calls return an already-closed receiver
-    /// (`recv()` yields `None` immediately).
     /// The program's OSC window title, if it set one.
     pub fn title(&self) -> Option<String> {
         lock(&self.title).clone()
     }
 
+    /// The event stream. It can be taken once; later calls return an already-closed receiver
+    /// (`recv()` yields `None` immediately).
     pub fn events(&self) -> UnboundedReceiver<PtyEvent> {
         lock(&self.events)
             .take()

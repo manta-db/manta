@@ -441,7 +441,7 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
 
 /// The Agents section: a count header, then agents grouped Needs approval / Running / Exited.
 fn agents(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
-    let rows = shell.agent_rows(cx);
+    let rows = shell.agent_rows();
     let total = rows.len();
     let active = shell
         .state

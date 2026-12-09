@@ -872,16 +872,16 @@ impl Shell {
     }
 
     /// The agent terminal's OSC title when non-blank, else the numbered agent name.
-    pub(crate) fn agent_title(&self, session_id: &str, cx: &App) -> Option<String> {
+    pub(crate) fn agent_title(&self, session_id: &str) -> Option<String> {
         let name = self.agent_name(session_id)?;
-        let osc = self.agents.get(session_id)?.terminal.read(cx).title();
-        Some(manta_app::agent::display_title(osc.as_deref(), &name))
+        let osc = self.agents.get(session_id)?.title.as_deref();
+        Some(manta_app::agent::display_title(osc, &name))
     }
 
     /// The agent's label, numbered among the same-kind agents of its worktree
     /// (`Claude Code 2`), with its exit status once it exited.
-    fn agent_label(&self, session_id: &str, cx: &App) -> Option<String> {
-        let name = self.agent_title(session_id, cx)?;
+    fn agent_label(&self, session_id: &str) -> Option<String> {
+        let name = self.agent_title(session_id)?;
         Some(self.agents.get(session_id)?.label(&name))
     }
 
@@ -931,7 +931,7 @@ impl Shell {
     }
 
     /// Every agent across connections, for the sidebar's Agents section.
-    pub(crate) fn agent_rows(&self, cx: &App) -> Vec<manta_app::sidebar::AgentRow> {
+    pub(crate) fn agent_rows(&self) -> Vec<manta_app::sidebar::AgentRow> {
         self.agents
             .iter()
             .filter_map(|(session_id, agent)| {
@@ -946,7 +946,7 @@ impl Shell {
                 Some(manta_app::sidebar::AgentRow {
                     session_id: session_id.clone(),
                     worktree: agent.worktree.clone(),
-                    title: self.agent_title(session_id, cx)?,
+                    title: self.agent_title(session_id)?,
                     connection_name: manta_app::sidebar::connection_label(
                         self.connection(&agent.worktree.connection_id)
                             .map(|c| c.name.as_str()),
@@ -1792,7 +1792,17 @@ impl Shell {
                 shell.agent_exited(&session_id, exit, cx);
             })
         };
-        let title_sub = cx.subscribe(&terminal, |_, _, _: &TerminalTitleChanged, cx| cx.notify());
+        // Copied here so the cached sidebar never reads the per-frame-notifying terminal.
+        let title_sub = {
+            let session_id = session_id.clone();
+            cx.subscribe(&terminal, move |shell, terminal, _: &TerminalTitleChanged, cx| {
+                let title = terminal.read(cx).title();
+                if let Some(agent) = shell.agents.get_mut(&session_id) {
+                    agent.title = title;
+                }
+                cx.notify();
+            })
+        };
         let kind = TabKind::Agent {
             agent_session_id: session_id.clone(),
         };
@@ -1830,6 +1840,7 @@ impl Shell {
                 status,
                 exit: None,
                 started_at_ms: now_ms(),
+                title: None,
                 _exit_watch: exit_watch,
                 _title_sub: title_sub,
             },
