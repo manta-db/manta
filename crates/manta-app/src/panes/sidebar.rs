@@ -29,7 +29,7 @@ use manta_app::ui::components::{
 };
 use manta_app::ui::shortcuts::SHORTCUTS_SHORTCUT_LABEL;
 use manta_app::ui::theme_runtime::{palette, ui_scale_factor};
-use manta_app::ui::tokens::{Palette, SIDEBAR_HEADER_HEIGHT, TypeRole, canvas_color, field_fill, field_hover_fill};
+use manta_app::ui::tokens::{Palette, CONTROL_HEIGHT, ROW_HEIGHT, SIDEBAR_FOOTER_HEIGHT, SIDEBAR_HEADER_HEIGHT, SUB_ROW_HEIGHT, TypeRole, canvas_color, field_fill, field_hover_fill};
 
 use super::Shell;
 use super::workspace_pane::agent_status_glyph;
@@ -103,38 +103,44 @@ fn header(
             if cfg!(target_os = "macos") {
                 d.pl(px(window_frame::TRAFFIC_LIGHTS_WIDTH))
             } else {
-                d.pl_3()
+                d.pl(px(10.))
             }
         })
-        .pr_2()
+        .pr(px(8.))
+        .pt(px(11.))
         .rounded_tl(top_left)
         .flex()
-        .items_center()
-        .gap_2()
+        .items_start()
+        .gap(px(3.))
         .child(
             div()
                 .id("sidebar-search")
                 .flex_1()
                 .min_w_0()
-                .h(ui_rem(28.))
-                .px_2()
+                .h(ui_rem(CONTROL_HEIGHT))
+                .px(px(9.))
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(px(8.))
                 .corner_md()
                 .bg(rgb(field_fill(p)))
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(field_hover_fill(p))))
-                .type_role(TypeRole::Secondary)
+                .type_role(TypeRole::Control)
                 .text_color(rgb(p.muted))
                 // A press here must not start a window move.
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.open_palette(None, window, cx)
                 }))
-                .child(img(APP_LOGO_ASSET).size(px(14.)).flex_none())
+                .child(img(APP_LOGO_ASSET).size(px(16.)).flex_none())
                 .child(div().flex_1().min_w_0().truncate().child("Search or run"))
-                .child(div().flex_none().child(SEARCH_HINT)),
+                .child(
+                    div()
+                        .flex_none()
+                        .type_role(TypeRole::Micro)
+                        .child(SEARCH_HINT),
+                ),
         )
         .child(
             icon_button(
@@ -142,7 +148,8 @@ fn header(
                 IconName::PanelLeftClose,
                 "Hide Sidebar (Ctrl+B)",
             )
-            .size(ButtonSize::IconSm)
+            .size(ButtonSize::Icon)
+            .mt(px(1.))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_explorer(cx))),
         )
 }
@@ -311,10 +318,8 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                 .flex()
                 .items_center()
                 .gap_0p5()
-                .pl(px(14.))
-                .pr_2()
-                .pt_1p5()
-                .pb_1()
+                .h(ui_rem(ROW_HEIGHT))
+                .px_2()
                 .child(
                     div()
                         .type_role(TypeRole::GroupLabel)
@@ -450,8 +455,10 @@ fn agents(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
         };
         list = list.child(
             div()
-                .pl(px(14.))
-                .pt_1()
+                .h(ui_rem(SUB_ROW_HEIGHT))
+                .px_2()
+                .flex()
+                .items_center()
                 .type_role(TypeRole::GroupLabel)
                 .text_color(rgb(colour))
                 .child(group.label()),
@@ -472,10 +479,10 @@ fn agents(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
         .child(
             div()
                 .flex_none()
-                .pl(px(14.))
-                .pr_2()
-                .pt_1p5()
-                .pb_1()
+                .h(ui_rem(ROW_HEIGHT))
+                .px_2()
+                .flex()
+                .items_center()
                 .type_role(TypeRole::GroupLabel)
                 .text_color(rgb(p.muted))
                 .child(format!("Agents {total}")),
@@ -514,14 +521,15 @@ fn agent_row(
     let session_id = row.session_id.clone();
     div()
         .id(format!("agent-{}", row.session_id))
-        .h(px(30.))
+        .h(ui_rem(ROW_HEIGHT))
         .mx_1()
         .px_2()
         .flex()
         .flex_none()
         .items_center()
-        .gap_1p5()
+        .gap(px(9.))
         .corner_md()
+        .type_role(TypeRole::Body)
         .cursor_pointer()
         .when(selected, |d| d.bg(rgb(p.selected)))
         .when(!selected, |d| d.hover(|s| s.bg(rgb(p.hover))))
@@ -530,13 +538,12 @@ fn agent_row(
         }))
         .children(agent.map(|a| {
             Icon::new(agent_icon(&a.id))
-                .size(px(14.))
+                .size(px(15.))
                 .text_color(rgb(p.muted))
         }))
         .child(
             div()
-                .type_role(TypeRole::Secondary)
-                .text_color(rgb(p.text))
+                .text_color(rgb(if selected { p.text } else { p.muted }))
                 .flex_none()
                 .max_w(px(110.))
                 .truncate()
@@ -547,7 +554,7 @@ fn agent_row(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .type_role(TypeRole::Micro)
+                .text_role(TypeRole::GroupLabel)
                 .text_color(rgb(p.muted))
                 .child(row.connection_name),
         )
@@ -556,11 +563,18 @@ fn agent_row(
         } else {
             div()
                 .flex_none()
-                .type_role(TypeRole::Micro)
+                .text_role(TypeRole::GroupLabel)
                 .text_color(rgb(p.muted))
                 .child(elapsed_label(now, row.started_at_ms))
         })
-        .children(glyph)
+                .children(glyph.map(|g| {
+            div()
+                .w(px(14.))
+                .flex_none()
+                .flex()
+                .justify_center()
+                .child(g)
+        }))
 }
 
 fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
@@ -579,7 +593,7 @@ fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                 IconName::CircleQuestionMark,
                 "Help & Shortcuts",
             )
-            .size(ButtonSize::IconSm)
+            .size(ButtonSize::Icon)
             .selected(shell.help_menu_open),
         )
         .map(|pop| popover_frame(pop, cx))
@@ -592,7 +606,7 @@ fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
             .flex_none()
             .child(
                 ghost_button("sidebar-mcp", "MCP", Some(IconName::Plug))
-                    .size(ButtonSize::Compact)
+                    .size(ButtonSize::Regular)
                     .tooltip(if mcp_active {
                         "MCP Server (Active)"
                     } else {
@@ -622,6 +636,7 @@ fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
         .flex_col()
         .child(
             pane_footer_frame(p)
+                .h(ui_rem(SIDEBAR_FOOTER_HEIGHT))
                 .px_2()
                 .gap_1()
                 .child(
@@ -635,7 +650,7 @@ fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                                 "Settings",
                                 Some(IconName::Settings),
                             )
-                            .size(ButtonSize::Compact)
+                            .size(ButtonSize::Regular)
                             .tooltip(SETTINGS_TOOLTIP)
                             .on_click(cx.listener(
                                 |this, _: &ClickEvent, window, cx| {

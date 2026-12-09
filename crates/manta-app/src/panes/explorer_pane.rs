@@ -21,12 +21,12 @@ use manta_app::connection_url::copy_text;
 use manta_app::state::RightDockTab;
 use manta_app::ui::prefs::ConnectionViewPrefs;
 use manta_app::explorer::{LoadError, Loadable};
-use manta_app::ui::chrome::TypeStyleExt;
+use manta_app::ui::chrome::{TypeStyleExt, ui_rem};
 use manta_app::ui::components::{
     engine_badge, env_dot, ghost_button, icon_button,
 };
 use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
-use manta_app::ui::tokens::{Palette, TypeRole};
+use manta_app::ui::tokens::{Palette, ROW_HEIGHT, SUB_ROW_HEIGHT, TypeRole};
 use manta_core::connection::{ConnectionConfig, EngineKind, WorktreeKey};
 
 use super::Shell;
@@ -403,12 +403,11 @@ pub(super) fn render_section(
         .items_center()
         .gap_1()
         .mx(px(6.))
-        .mt_1()
-        .px_1p5()
-        .py(px(3.))
+        .h(ui_rem(SUB_ROW_HEIGHT))
+        .px_2()
         .corner_sm()
         // The 1px dashed outline replaces 1px of padding so the header keeps its size.
-        .when(header_lit, |d| drop_highlight(d, p).px(px(5.)).py(px(2.)))
+        .when(header_lit, |d| drop_highlight(d, p).px(px(7.)))
         .cursor_pointer()
         .when(!header_lit, |d| d.hover(|s| s.bg(rgb(p.hover))))
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -466,7 +465,7 @@ pub(super) fn render_section(
         .child(
             div()
                 .flex_none()
-                .type_role(TypeRole::Micro)
+                .type_role(TypeRole::GroupLabel)
                 .text_color(rgb(p.muted))
                 .child(count.to_string()),
         );
@@ -651,12 +650,10 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
         .group(group.clone())
         .relative()
         .flex()
-        .flex_col()
-        .gap_0p5()
+        .items_center()
+        .h(ui_rem(ROW_HEIGHT))
         .mx(px(6.))
-        .my(px(1.))
         .px_2()
-        .py(px(4.))
         .corner_md()
         .type_role(TypeRole::Body)
         .cursor_pointer()
@@ -718,19 +715,17 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
         .context_menu(row_menu)
         .child(
             div()
+                .w_full()
                 .flex()
                 .items_center()
-                .gap_1p5()
-                .child(engine_badge(conn.engine, px(18.), cx))
+                .gap(px(9.))
+                .child(engine_badge(conn.engine, px(15.), cx))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .when(selected, |d| {
-                            d.font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(p.text))
-                        })
+                        .text_color(rgb(if selected { p.text } else { p.muted }))
                         .child(conn.name.clone()),
                 )
                 .child(env_dot(conn.env_tag, cx).flex_none())
