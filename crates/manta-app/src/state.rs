@@ -451,7 +451,10 @@ impl WorktreeState {
 
     /// How many agent opens overflowed into background tabs from `layout` (the "+N" hint).
     pub fn agent_overflow_count(&self, layout: LayoutId) -> usize {
-        self.overflow_from.values().filter(|l| **l == layout).count()
+        self.overflow_from
+            .iter()
+            .filter(|(from, to)| **to == layout && self.layouts.get(**from).is_some())
+            .count()
     }
 
     /// `manta open` of `object`: an open plain Table pane in the agent's own layout is returned
@@ -466,11 +469,12 @@ impl WorktreeState {
             })
             .and_then(|t| self.layouts.layout_of(t.id));
         let existing = match agent_layout {
-            Some(l) => self
-                .layouts
-                .panes(l)
-                .into_iter()
-                .find(|p| self.plain_table_tab(&object) == Some(*p)),
+            Some(l) => self.layouts.panes(l).into_iter().find(|p| {
+                self.tabs.iter().any(|t| {
+                    t.id == *p
+                        && matches!(&t.kind, TabKind::Table { object: o, jump: None } if *o == object)
+                })
+            }),
             None => self.plain_table_tab(&object),
         };
         match existing {

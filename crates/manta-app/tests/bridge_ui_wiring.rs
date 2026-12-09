@@ -753,3 +753,32 @@ fn closing_a_companion_frees_its_slot() {
     let l = ws.worktree(&a).unwrap().layouts().layout_of(agent).unwrap();
     assert_eq!(ws.worktree(&a).unwrap().agent_overflow_count(l), 0);
 }
+
+#[test]
+fn repeat_agent_open_returns_the_pane_beside_the_agent_not_the_outside_one() {
+    let a = db("a");
+    let (mut ws, agent, _) = agent_setup(&a);
+    ws.worktree_mut(&a).open_object("orders".into());
+    ws.worktree_mut(&a).activate_tab(agent);
+    ws.apply_ui_event(agent_open(&a, "orders", "s1"));
+    let before = ws.worktree(&a).unwrap().clone();
+    let panes = layout_panes(&ws, &a, agent);
+    ws.apply_ui_event(agent_open(&a, "orders", "s1"));
+    assert_eq!(ws.worktree(&a).unwrap(), &before);
+    assert_eq!(layout_panes(&ws, &a, agent), panes);
+}
+
+#[test]
+fn emptied_overflow_layout_leaves_no_stale_hint() {
+    let a = db("a");
+    let (mut ws, agent, other) = agent_setup(&a);
+    for o in ["t1", "t2", "t3", "t4"] {
+        ws.apply_ui_event(agent_open(&a, o, "s1"));
+    }
+    let t4 = tab_of(&ws, &a, "t4");
+    let wt = ws.worktree_mut(&a);
+    let l = wt.layouts().layout_of(agent).unwrap();
+    let other_l = wt.layouts().layout_of(other).unwrap();
+    assert!(wt.move_to_layout(t4, other_l));
+    assert_eq!(wt.agent_overflow_count(l), 0);
+}
