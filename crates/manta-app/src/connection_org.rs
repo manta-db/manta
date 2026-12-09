@@ -869,6 +869,18 @@ mod tests {
     }
 
     #[test]
+    fn tag_sections_without_query_keep_favorites_first() {
+        let list = vec![
+            pg("a", "h", None, &["x"], true),
+            pg("b", "h", None, &["x"], false),
+        ];
+        let (v, f) = tag_view("");
+        let s = build_sections(&list, &v, &f);
+        assert_eq!(s[0].kind, SectionKind::Favorites);
+        assert_eq!(s[1].kind, SectionKind::Tag("x".into()));
+    }
+
+    #[test]
     fn row_chips_hides_section_group() {
         let c = pg("a", "h", Some(" W "), &[], false);
         let r = row_chips(&c, &SectionKind::Group("W".into()), true, true);
