@@ -136,7 +136,11 @@ impl StatusTracker {
         }
         self.have_title = true;
         self.mark = mark;
-        self.word_working = title_says_working_word(title);
+        let word = title_says_working_word(title);
+        if word && !self.word_working {
+            self.title_muted = false;
+        }
+        self.word_working = word;
         self.update(now);
     }
 
@@ -158,9 +162,8 @@ impl StatusTracker {
         self.update(now);
     }
 
-    pub fn set_approval_pending(&mut self, pending: bool) {
+    pub fn set_approval_pending(&mut self, pending: bool, now: u64) {
         self.approval = pending;
-        let now = self.changed_at;
         self.update(now);
     }
 
@@ -217,11 +220,11 @@ impl StatusTracker {
         {
             self.done = false;
         }
-        let state = if self.exited {
+        let state = if self.approval {
+            AgentState::NeedsYou
+        } else if self.exited {
             AgentState::Exited
-        } else if self.approval
-            || (self.coverage.needs_you && self.hook == Some(Reported::NeedsYou))
-        {
+        } else if self.coverage.needs_you && self.hook == Some(Reported::NeedsYou) {
             AgentState::NeedsYou
         } else if working {
             AgentState::Working

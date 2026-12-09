@@ -88,10 +88,12 @@ fn done_turns_idle_after_looking_1500ms() {
 fn approval_pending_overrides_everything() {
     let mut t = claude();
     t.on_hook(Reported::Working, 0);
-    t.set_approval_pending(true);
+    t.set_approval_pending(true, 50);
     assert_eq!(t.state(), AgentState::NeedsYou);
-    t.set_approval_pending(false);
+    assert_eq!(t.changed_at(), 50);
+    t.set_approval_pending(false, 80);
     assert_eq!(t.state(), AgentState::Working);
+    assert_eq!(t.changed_at(), 80);
 }
 
 #[test]
@@ -137,4 +139,26 @@ fn ranks_and_labels() {
     assert_eq!(AgentState::NeedsYou.rank(), 5);
     assert_eq!(AgentState::Exited.rank(), 1);
     assert_eq!(AgentState::NeedsYou.label(), "Needs you");
+}
+
+#[test]
+fn approval_pending_beats_exited() {
+    let mut t = claude();
+    t.on_exit(0);
+    t.set_approval_pending(true, 5);
+    assert_eq!(t.state(), AgentState::NeedsYou);
+    t.set_approval_pending(false, 6);
+    assert_eq!(t.state(), AgentState::Exited);
+}
+
+#[test]
+fn codex_word_title_restarts_working_after_idle_hook() {
+    let mut t = StatusTracker::new(HookCoverage::CODEX, 0);
+    t.on_title("[ ! ] a", 0);
+    assert_eq!(t.state(), AgentState::Working);
+    t.on_hook(Reported::Idle, 10);
+    assert_eq!(t.state(), AgentState::Done);
+    t.on_title("b", 20);
+    t.on_title("[ ! ] c", 30);
+    assert_eq!(t.state(), AgentState::Working);
 }
