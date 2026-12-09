@@ -164,8 +164,8 @@ pub fn render_group_delete(
     .focus_trap("delete-group-dialog-trap", &state.focus)
 }
 
-/// Why closing a pane asks first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Why closing a pane asks first; declared most urgent first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CloseReason {
     Export,
     Agent,
@@ -203,6 +203,32 @@ impl CloseReason {
             ),
         }
     }
+
+    /// What closing loses, for the summary when several reasons apply.
+    fn lost(self) -> &'static str {
+        match self {
+            Self::Export => "a running export",
+            Self::Agent => "a running agent and its pending approvals",
+            Self::Terminal => "a running terminal session",
+            Self::Unsaved => "unsaved changes",
+        }
+    }
+}
+
+/// `(title, body, keep button, close button)` for one confirm covering `reasons` (sorted,
+/// deduplicated, not empty): one reason keeps its own copy, several are listed.
+fn close_copy(reasons: &[CloseReason]) -> (&'static str, String, &'static str, &'static str) {
+    if let [reason] = reasons {
+        let (title, body, keep, close) = reason.copy();
+        return (title, body.to_string(), keep, close);
+    }
+    let lost: Vec<&str> = reasons.iter().map(|r| r.lost()).collect();
+    (
+        "Close with live work?",
+        format!("Closing loses {}.", lost.join(", ")),
+        "Keep open",
+        "Close anyway",
+    )
 }
 
 /// Why a Ctrl+W close asks first, if it does: a running export wins, then a live agent or
@@ -228,8 +254,10 @@ pub fn close_reason(
 /// owned by the shell.
 pub struct CloseExportConfirm {
     pub key: WorktreeKey,
-    pub tab: TabId,
-    pub reason: CloseReason,
+    /// The panes closed on confirm: one pane, a whole tab, or every other tab.
+    pub tabs: Vec<TabId>,
+    /// Every reason among `tabs`, sorted and deduplicated.
+    pub reasons: Vec<CloseReason>,
     /// The dialog panel; it traps Tab.
     pub focus: FocusHandle,
     /// Focus of the Keep exporting button, focused when the dialog opens.
@@ -246,7 +274,7 @@ pub fn render_close_export(
 ) -> impl IntoElement {
     let (size, policy, allow_esc) = modal_spec(ModalKind::Confirm, false, false);
     let shell = cx.entity().downgrade();
-    let (title, message, keep, close) = state.reason.copy();
+    let (title, message, keep, close) = close_copy(&state.reasons);
     let body = div()
         .p(ui_rem(18.))
         .type_role(TypeRole::Body)
@@ -511,7 +539,7 @@ pub fn render_table_op(
 
 #[cfg(test)]
 mod close_reason_tests {
-    use super::{CloseReason, close_reason};
+    use super::{CloseReason, close_copy, close_reason};
 
     #[test]
     fn ctrl_w_asks_for_running_work_and_unsaved_changes_only() {
@@ -520,5 +548,17 @@ mod close_reason_tests {
         assert_eq!(close_reason(false, false, true, false), Some(CloseReason::Terminal));
         assert_eq!(close_reason(false, true, false, true), Some(CloseReason::Agent));
         assert_eq!(close_reason(true, true, true, true), Some(CloseReason::Export));
+    }
+
+    #[test]
+    fn one_reason_keeps_its_copy_several_are_listed() {
+        assert_eq!(close_copy(&[CloseReason::Agent]).0, "Stop running agent?");
+        let (title, body, _, close) = close_copy(&[CloseReason::Agent, CloseReason::Unsaved]);
+        assert_eq!(title, "Close with live work?");
+        assert_eq!(
+            body,
+            "Closing loses a running agent and its pending approvals, unsaved changes."
+        );
+        assert_eq!(close, "Close anyway");
     }
 }

@@ -103,7 +103,7 @@ use manta_core::driver::{
 };
 use manta_core::ipc::UiEvent;
 use manta_terminal::pty::PtySession;
-use manta_terminal::view::{TerminalTitleChanged, TerminalView};
+use manta_terminal::view::{TerminalInput, TerminalTitleChanged, TerminalView};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::{AbortHandle, JoinHandle};
@@ -301,8 +301,8 @@ pub struct Shell {
     pub(crate) approvals_scroll: ScrollHandle,
     /// The tab row's scrolling tab list, kept scrolled to the active tab.
     pub(crate) tab_scroll: ScrollHandle,
-    /// The active layout and shown count the tab list was last scrolled for.
-    pub(crate) tab_scrolled_for: Cell<Option<(LayoutId, usize)>>,
+    /// The worktree, active layout and shown count the tab list was last scrolled for.
+    pub(crate) tab_scrolled_for: Cell<Option<(WorktreeKey, LayoutId, usize)>>,
     /// The tab list's width at its last paint; a change scrolls the active tab into view.
     pub(crate) tab_list_width: Rc<Cell<Pixels>>,
     /// Accumulates wheel deltas over the tab row into tab steps.
@@ -2153,6 +2153,20 @@ impl Shell {
                 cx.notify();
             })
         };
+        // Typing into the agent ends a hook-reported Needs you (a denied prompt fires no hook).
+        let input_sub = {
+            let session_id = session_id.clone();
+            cx.subscribe(&terminal, move |shell, _, _: &TerminalInput, cx| {
+                let Some(before) = shell.agents.get(&session_id).map(|a| a.tracker.state()) else {
+                    return;
+                };
+                shell.track_status(&session_id, |tracker| tracker.on_user_input(now_ms()));
+                if shell.agents.get(&session_id).is_some_and(|a| a.tracker.state() != before) {
+                    shell.ensure_status_timer(cx);
+                    cx.notify();
+                }
+            })
+        };
         let kind = TabKind::Agent {
             agent_session_id: session_id.clone(),
         };
@@ -2198,6 +2212,7 @@ impl Shell {
                 approval_pending: false,
                 _exit_watch: exit_watch,
                 _title_sub: title_sub,
+                _input_sub: input_sub,
             },
         );
         self.sync_inspector_flags(cx);
@@ -3262,7 +3277,56 @@ impl Shell {
         if !self.exporting(&slot, cx) {
             self.close_tab(key, tab, cx);
         } else {
-            self.open_close_confirm(key, tab, CloseReason::Export, window, cx);
+            self.open_close_confirm(key, vec![tab], vec![CloseReason::Export], window, cx);
+        }
+    }
+
+    /// Why closing pane `tab` asks first, if it does: a running export, a live agent or
+    /// terminal, or unsaved work (staged rows, schema edits, query text).
+    fn pane_close_reason(&self, key: &WorktreeKey, tab: TabId, cx: &App) -> Option<CloseReason> {
+        let tab = self.state.worktree(key)?.tabs.iter().find(|t| t.id == tab)?;
+        let slot = (key.clone(), tab.id);
+        let running_agent = match &tab.kind {
+            TabKind::Agent { agent_session_id } => self
+                .agents
+                .get(agent_session_id)
+                .is_some_and(|a| a.exit.is_none()),
+            _ => false,
+        };
+        let running_terminal = self.cli_tabs.get(&slot).is_some_and(|c| c.exit.is_none());
+        let dirty = workspace_pane::schema_dirty(self, key, tab, cx)
+            || self
+                .tables
+                .get(&slot)
+                .is_some_and(|(v, _)| v.read(cx).has_staged_rows())
+            || self
+                .queries
+                .get(&slot)
+                .is_some_and(|(v, _)| v.read(cx).has_unsaved_text(cx));
+        close_reason(self.exporting(&slot, cx), running_agent, running_terminal, dirty)
+    }
+
+    /// Closes `panes`, or asks once first when any of them would lose live work (see
+    /// [`Self::pane_close_reason`]); confirming closes them all.
+    fn request_close_panes(
+        &mut self,
+        key: &WorktreeKey,
+        panes: Vec<TabId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut reasons: Vec<CloseReason> = panes
+            .iter()
+            .filter_map(|pane| self.pane_close_reason(key, *pane, cx))
+            .collect();
+        reasons.sort();
+        reasons.dedup();
+        if reasons.is_empty() {
+            for pane in panes {
+                self.close_tab(key, pane, cx);
+            }
+        } else {
+            self.open_close_confirm(key, panes, reasons, window, cx);
         }
     }
 
@@ -3276,44 +3340,18 @@ impl Shell {
         let Some(key) = self.state.active_worktree_key().cloned() else {
             return;
         };
-        let Some(tab) = self
-            .state
-            .worktree(&key)
-            .and_then(|wt| wt.tabs.iter().find(|t| Some(t.id) == wt.active_tab()))
-            .cloned()
-        else {
+        let Some(tab) = self.state.worktree(&key).and_then(|wt| wt.active_tab()) else {
             return;
         };
-        let slot = (key.clone(), tab.id);
-        let running_agent = match &tab.kind {
-            TabKind::Agent { agent_session_id } => self
-                .agents
-                .get(agent_session_id)
-                .is_some_and(|a| a.exit.is_none()),
-            _ => false,
-        };
-        let running_terminal = self.cli_tabs.get(&slot).is_some_and(|c| c.exit.is_none());
-        let dirty = workspace_pane::schema_dirty(self, &key, &tab, cx)
-            || self
-                .tables
-                .get(&slot)
-                .is_some_and(|(v, _)| v.read(cx).has_staged_rows())
-            || self
-                .queries
-                .get(&slot)
-                .is_some_and(|(v, _)| v.read(cx).has_unsaved_text(cx));
-        match close_reason(self.exporting(&slot, cx), running_agent, running_terminal, dirty) {
-            None => self.close_tab(&key, tab.id, cx),
-            Some(reason) => self.open_close_confirm(&key, tab.id, reason, window, cx),
-        }
+        self.request_close_panes(&key, vec![tab], window, cx);
     }
 
     /// Opens the "close this pane?" confirm, unless another confirm is up.
     fn open_close_confirm(
         &mut self,
         key: &WorktreeKey,
-        tab: TabId,
-        reason: CloseReason,
+        tabs: Vec<TabId>,
+        reasons: Vec<CloseReason>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3329,8 +3367,8 @@ impl Shell {
         keep_focus.focus(window, cx);
         self.close_export_confirm = Some(CloseExportConfirm {
             key: key.clone(),
-            tab,
-            reason,
+            tabs,
+            reasons,
             focus: cx.focus_handle(),
             keep_focus,
             restore_focus,
@@ -3383,8 +3421,8 @@ impl Shell {
         }
     }
 
-    /// A layout's `✕`: closes each of its panes in layout order, with the same guards as
-    /// closing one (a pane running an export asks first).
+    /// A layout's `✕` and Ctrl+Shift+W: closes all its panes, asking once first when any of
+    /// them would lose live work (as Ctrl+W asks for one pane).
     pub(crate) fn request_close_layout(
         &mut self,
         key: &WorktreeKey,
@@ -3397,12 +3435,11 @@ impl Shell {
             .worktree(key)
             .map(|wt| wt.layouts().panes(layout))
             .unwrap_or_default();
-        for pane in panes {
-            self.request_close_tab(key, pane, window, cx);
-        }
+        self.request_close_panes(key, panes, window, cx);
     }
 
-    /// "Close Other Tabs": closes every layout of `key` but `keep`.
+    /// "Close Other Tabs": closes every shown layout of `key` but `keep` (settled ones stay),
+    /// asking once for the whole batch when any pane would lose live work.
     pub(crate) fn close_other_layouts(
         &mut self,
         key: &WorktreeKey,
@@ -3410,19 +3447,17 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let others: Vec<LayoutId> = self
+        let panes: Vec<TabId> = self
             .state
             .worktree(key)
             .map(|wt| {
-                (wt.layouts().tabs().iter())
-                    .map(|l| l.id)
+                (wt.layouts().shown_tabs().into_iter())
                     .filter(|id| *id != keep)
+                    .flat_map(|id| wt.layouts().panes(id))
                     .collect()
             })
             .unwrap_or_default();
-        for id in others {
-            self.request_close_layout(key, id, window, cx);
-        }
+        self.request_close_panes(key, panes, window, cx);
     }
 
     /// "Settle": hides the tab from the row; the layout moves on if it was the active one.
@@ -3550,13 +3585,15 @@ impl Shell {
             return;
         };
         self.focus.focus(window, cx);
-        // The tab may be gone already; closing it would resurrect an empty worktree.
-        if self
-            .state
-            .worktree(&confirm.key)
-            .is_some_and(|wt| wt.tabs.iter().any(|t| t.id == confirm.tab))
-        {
-            self.close_tab(&confirm.key, confirm.tab, cx);
+        for tab in confirm.tabs {
+            // The tab may be gone already; closing it would resurrect an empty worktree.
+            if self
+                .state
+                .worktree(&confirm.key)
+                .is_some_and(|wt| wt.tabs.iter().any(|t| t.id == tab))
+            {
+                self.close_tab(&confirm.key, tab, cx);
+            }
         }
     }
 
@@ -4084,8 +4121,11 @@ impl Shell {
         self.set_plus_menu_open(true, window, cx);
     }
 
-    /// Ctrl+Shift+W: closes the active tab with the per-pane guards.
+    /// Ctrl+Shift+W: closes the active tab, asking first when it would lose live work.
     fn close_active_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_modal_open(cx) {
+            return;
+        }
         let Some(key) = self.state.active_worktree_key().cloned() else {
             return;
         };
@@ -4096,6 +4136,9 @@ impl Shell {
 
     /// F2: renames the active tab.
     fn rename_active_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_modal_open(cx) {
+            return;
+        }
         let Some(key) = self.state.active_worktree_key().cloned() else {
             return;
         };

@@ -172,3 +172,79 @@ fn turned_needs_you_only_on_the_transition() {
     assert!(!turned_needs_you(NeedsYou, Working));
     assert!(!turned_needs_you(Working, Done));
 }
+
+#[test]
+fn user_input_clears_hook_needs_you() {
+    let mut t = claude();
+    t.on_hook(Reported::Working, 0);
+    t.on_hook(Reported::NeedsYou, 10);
+    assert_eq!(t.state(), AgentState::NeedsYou);
+    t.on_user_input(30);
+    assert_eq!(t.state(), AgentState::Done);
+    t.on_hook(Reported::NeedsYou, 40);
+    t.set_looked(true, 50);
+    t.on_user_input(60);
+    t.tick(1550);
+    assert_eq!(t.state(), AgentState::Idle);
+}
+
+#[test]
+fn user_input_keeps_approval_needs_you() {
+    let mut t = claude();
+    t.set_approval_pending(true, 0);
+    t.on_user_input(10);
+    assert_eq!(t.state(), AgentState::NeedsYou);
+}
+
+#[test]
+fn spin_after_hook_needs_you_clears_it() {
+    let mut t = claude();
+    t.on_title("✳ x", 0);
+    t.on_hook(Reported::NeedsYou, 10);
+    assert_eq!(t.state(), AgentState::NeedsYou);
+    t.on_title("✢ x", 20);
+    assert_eq!(t.state(), AgentState::Working);
+    t.on_hook(Reported::NeedsYou, 30);
+    t.on_user_input(40);
+    assert_eq!(t.state(), AgentState::Done);
+    t.on_title("✳ x", 50);
+    assert_eq!(t.state(), AgentState::Working);
+}
+
+#[test]
+fn claude_uses_title_until_first_hook() {
+    let mut t = claude();
+    t.on_title("✢ x", 0);
+    t.on_title("✳ x", 100);
+    assert_eq!(t.state(), AgentState::Working);
+    t.on_hook(Reported::Idle, 200);
+    assert_eq!(t.state(), AgentState::Done);
+    t.on_title("✢ x", 300);
+    assert_eq!(t.state(), AgentState::Done);
+}
+
+#[test]
+fn fresh_working_hook_not_stale_immediately() {
+    let mut t = claude();
+    t.on_hook(Reported::Idle, 0);
+    t.on_title("✢ x", 0);
+    t.on_title("✳ x", 100);
+    t.on_hook(Reported::Working, 100);
+    t.tick(5100);
+    assert_eq!(t.state(), AgentState::Done);
+    t.on_hook(Reported::Working, 9000);
+    assert_eq!(t.state(), AgentState::Working);
+    t.tick(13_999);
+    assert_eq!(t.state(), AgentState::Working);
+    t.tick(14_000);
+    assert_eq!(t.state(), AgentState::Done);
+}
+
+#[test]
+fn strip_status_mark_drops_gemini_and_codex_marks() {
+    assert_eq!(strip_status_mark("✦ Working (repo)"), "Working (repo)");
+    assert_eq!(strip_status_mark("[ ! ] fix tests"), "fix tests");
+    assert_eq!(strip_status_mark("[ . ] fix tests"), "fix tests");
+    assert_eq!(strip_status_mark("[ ! ] "), "[ ! ] ");
+    assert_eq!(strip_status_mark("[web] login"), "[web] login");
+}

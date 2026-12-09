@@ -4,9 +4,9 @@ use gpui_kit::{KeyBinding, Keystroke};
 use manta_app::ui::shortcuts::{
     COMPARE_SYNC, COMPARE_SYNC_SHORTCUT_LABEL, ClosePane, CloseTab, CopyGridCell, DeleteGridRows,
     ENGINE_PICKER, ER_DIAGRAM, ER_DIAGRAM_SHORTCUT_LABEL, FocusPaneDown, FocusPaneLeft,
-    FocusPaneRight, FocusPaneUp, NewTab, NextAgent, NextTab, OpenCompareSync, OpenConnectionHub,
-    OpenErDiagram, OpenSettings, OpenShortcuts, PeekReference, PrevAgent, PrevTab,
-    QUERY_RESULT_GRID, QUERY_VIEW, RefreshErDiagram, RenameTab, RunQuery, SelectCellDown,
+    FocusPaneRight, FocusPaneUp, INPUT, NewTab, NextAgent, NextTab, OpenCompareSync,
+    OpenConnectionHub, OpenErDiagram, OpenSettings, OpenShortcuts, PeekReference, PrevAgent,
+    PrevTab, QUERY_RESULT_GRID, QUERY_VIEW, RefreshErDiagram, RenameTab, RunQuery, SelectCellDown,
     SelectCellLeft, SelectCellRight, SelectCellUp, SelectTab1, SelectTab9, SplitDown, SplitRight,
     SwapPaneDown, SwapPaneLeft, SwapPaneRight, SwapPaneUp, TABLE_GRID, TERMINAL,
     ToggleCompactDensity, ToggleExplorer, ToggleInspector, ToggleRightDock, WORKSPACE, ZoomPane,
@@ -548,7 +548,7 @@ fn pane_chords_pass_terminal_others_do_not() {
     let f2 = b.iter().find(|x| is_chord(x, "f2")).unwrap();
     assert_eq!(
         f2.predicate().unwrap().to_string(),
-        format!("{WORKSPACE} && !{TERMINAL}")
+        format!("{WORKSPACE} && !{TERMINAL} && !{INPUT}")
     );
 }
 

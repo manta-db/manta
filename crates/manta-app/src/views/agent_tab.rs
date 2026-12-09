@@ -67,6 +67,8 @@ pub struct AgentTab {
     pub _exit_watch: Subscription,
     /// Re-renders the shell when the terminal's OSC title changes.
     pub _title_sub: Subscription,
+    /// Clears a hook-reported Needs you when the user types into the terminal.
+    pub _input_sub: Subscription,
 }
 
 /// Gives `terminal` the palette, font family and font size of the active theme. Call when the

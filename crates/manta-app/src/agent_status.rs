@@ -97,8 +97,18 @@ fn split_mark(title: &str) -> Option<(char, &str)> {
     (spinner && trimmed.len() < rest.len() && !trimmed.is_empty()).then_some((c, trimmed))
 }
 
+/// The title for display: drops a spinner mark and the word marks of Gemini (`✦ `) and Codex
+/// (`[ ! ] `, `[ . ] `), so titles do not flicker as the mark comes and goes.
 pub fn strip_status_mark(title: &str) -> &str {
-    split_mark(title).map_or(title, |(_, rest)| rest)
+    if let Some((_, rest)) = split_mark(title) {
+        return rest;
+    }
+    ["✦ ", "[ ! ] ", "[ . ] "]
+        .iter()
+        .find_map(|mark| title.strip_prefix(mark))
+        .map(str::trim_start)
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(title)
 }
 
 pub fn title_says_working_word(title: &str) -> bool {
@@ -108,6 +118,9 @@ pub fn title_says_working_word(title: &str) -> bool {
 pub struct StatusTracker {
     coverage: HookCoverage,
     hook: Option<Reported>,
+    // Until the first report, hooks may be off (disableAllHooks, policy, old CLI): Working comes from the title.
+    hooks_seen: bool,
+    working_hook_at: Option<u64>,
     have_title: bool,
     mark: Option<char>,
     last_spin: Option<u64>,
@@ -129,6 +142,8 @@ impl StatusTracker {
         Self {
             coverage,
             hook: None,
+            hooks_seen: false,
+            working_hook_at: None,
             have_title: false,
             mark: None,
             last_spin: None,
@@ -150,6 +165,12 @@ impl StatusTracker {
         if self.have_title && mark.is_some() && mark != self.mark {
             self.last_spin = Some(now);
             self.title_muted = false;
+            // Spinning again after a hook NeedsYou (or the input that cleared it): the prompt
+            // was answered without a PostToolUse.
+            if self.hook == Some(Reported::NeedsYou) || (self.hooks_seen && self.hook.is_none()) {
+                self.hook = Some(Reported::Working);
+                self.working_hook_at = Some(now);
+            }
         }
         self.have_title = true;
         self.mark = mark;
@@ -168,8 +189,21 @@ impl StatusTracker {
             Reported::Idle => self.coverage.idle,
         };
         if covered && !self.exited {
+            self.hooks_seen = true;
             self.hook = Some(r);
             self.title_muted = r == Reported::Idle;
+            if r == Reported::Working {
+                self.working_hook_at = Some(now);
+            }
+            self.update(now);
+        }
+    }
+
+    /// The user typed into the agent's terminal: a hook NeedsYou is over (denying a permission
+    /// prompt or pressing Esc fires no hook). A pending Manta approval is untouched.
+    pub fn on_user_input(&mut self, now: u64) {
+        if self.hook == Some(Reported::NeedsYou) {
+            self.hook = None;
             self.update(now);
         }
     }
@@ -210,11 +244,11 @@ impl StatusTracker {
     }
 
     fn base_working(&self, now: u64) -> bool {
-        if self.coverage.working {
+        if self.coverage.working && self.hooks_seen {
             // Stale guard: Esc-interrupted Claude fires no Stop, so trust the hook only while the title is alive.
-            let stale = self
-                .last_spin
-                .is_some_and(|t| now.saturating_sub(t) >= STALE_MS);
+            let stale = self.last_spin.is_some_and(|t| {
+                now.saturating_sub(t.max(self.working_hook_at.unwrap_or(0))) >= STALE_MS
+            });
             self.hook == Some(Reported::Working) && !stale
         } else {
             !self.title_muted && (self.spinning(now) || self.word_working)

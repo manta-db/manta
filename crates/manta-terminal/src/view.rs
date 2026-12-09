@@ -119,6 +119,11 @@ pub struct TerminalTitleChanged;
 
 impl EventEmitter<TerminalTitleChanged> for TerminalView {}
 
+/// Emitted when the user sends keys or text to the program (not for mouse scrolling).
+pub struct TerminalInput;
+
+impl EventEmitter<TerminalInput> for TerminalView {}
+
 impl TerminalView {
     /// The program's OSC title as of the last `Dirty` event.
     pub fn title(&self) -> Option<String> {
@@ -452,6 +457,7 @@ impl EntityInputHandler for TerminalView {
     ) {
         self.marked = None;
         self.session.write_input(text.as_bytes());
+        cx.emit(TerminalInput);
         cx.notify();
     }
 
@@ -522,6 +528,7 @@ impl Render for TerminalView {
             .bg(color(self.palette.bg))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if this.key_down(event, cx) {
+                    cx.emit(TerminalInput);
                     cx.stop_propagation();
                 }
             }))

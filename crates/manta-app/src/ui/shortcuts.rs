@@ -175,6 +175,8 @@ gpui_kit::actions!(
 pub const WORKSPACE: &str = "Workspace";
 /// Key context of an agent terminal (set by `manta_terminal::view::TerminalView`).
 pub const TERMINAL: &str = manta_terminal::view::KEY_CONTEXT;
+/// Key context of gpui-kit text inputs, grid cell editors and the query editor (`Input mode=editor`).
+pub const INPUT: &str = "Input";
 /// Key context of the command palette.
 pub const COMMAND_PALETTE: &str = "CommandPalette";
 /// Key context of the "+" menu's content.
@@ -433,15 +435,34 @@ pub fn parse_dynamic_keystroke(keys: &str) -> Result<Keystroke, gpui_kit::Invali
     Keystroke::parse_with_os(keys, host_os())
 }
 
+/// The context of an app chord: outside a focused terminal unless [`allowed_in_terminal`], and
+/// outside text inputs when `outside_inputs` or when, on macOS, the chord is an Option+key
+/// that composes a character there (Opt+L is `@` on a German layout).
+pub fn app_context(ks: &Keystroke, outside_inputs: bool, macos: bool) -> String {
+    let mut context = WORKSPACE.to_string();
+    if !allowed_in_terminal(ks) {
+        context = format!("{context} && !{TERMINAL}");
+    }
+    let m = &ks.modifiers;
+    let composes = macos && m.alt && !m.control && !m.platform && ks.key.chars().count() == 1;
+    if outside_inputs || composes {
+        context = format!("{context} && !{INPUT}");
+    }
+    context
+}
+
 /// An app chord, in the context its terminal gating calls for.
 fn app_binding<A: gpui_kit::Action>(keys: &'static str, action: A) -> KeyBinding {
+    app_binding_in(keys, action, false)
+}
+
+fn app_binding_in<A: gpui_kit::Action>(
+    keys: &'static str,
+    action: A,
+    outside_inputs: bool,
+) -> KeyBinding {
     let keystroke = Keystroke::parse(keys).expect("valid shortcut");
-    // A chord the focused terminal keeps for itself is bound outside the terminal only.
-    let context = if allowed_in_terminal(&keystroke) {
-        WORKSPACE.to_string()
-    } else {
-        format!("{WORKSPACE} && !{TERMINAL}")
-    };
+    let context = app_context(&keystroke, outside_inputs, cfg!(target_os = "macos"));
     KeyBinding::new(keys, action, Some(&context))
 }
 
@@ -541,7 +562,8 @@ fn tab_pane_defaults() -> Vec<(&'static str, KeyBinding)> {
             "zoom_pane",
             app_binding(os_chord("cmd-shift-m", "ctrl-shift-m"), ZoomPane),
         ),
-        ("rename_tab", app_binding("f2", RenameTab)),
+        // F2 belongs to the text input or grid cell editor that has focus.
+        ("rename_tab", app_binding_in("f2", RenameTab, true)),
         ("focus_pane_left", app_binding("alt-h", FocusPaneLeft)),
         ("swap_pane_left", app_binding("alt-shift-h", SwapPaneLeft)),
         ("focus_pane_down", app_binding("alt-j", FocusPaneDown)),
@@ -676,12 +698,17 @@ fn load_dynamic_binding(
 }
 
 fn load_app_override(keys: &str, action: Box<dyn Action>, cx: &App) -> Option<KeyBinding> {
+    load_app_override_in(keys, action, false, cx)
+}
+
+fn load_app_override_in(
+    keys: &str,
+    action: Box<dyn Action>,
+    outside_inputs: bool,
+    cx: &App,
+) -> Option<KeyBinding> {
     let ks = parse_dynamic_keystroke(keys).ok()?;
-    let context = if allowed_in_terminal(&ks) {
-        WORKSPACE.to_string()
-    } else {
-        format!("{WORKSPACE} && !{TERMINAL}")
-    };
+    let context = app_context(&ks, outside_inputs, cfg!(target_os = "macos"));
     load_dynamic_binding(keys, action, Some(&context), cx)
 }
 
@@ -1480,6 +1507,7 @@ pub fn effective_key_bindings(overrides: &BTreeMap<String, String>, cx: &App) ->
             "zoom_in" => load_app_override(keys, Box::new(ZoomIn), cx),
             "zoom_out" => load_app_override(keys, Box::new(ZoomOut), cx),
             "zoom_reset" => load_app_override(keys, Box::new(ZoomReset), cx),
+            "rename_tab" => load_app_override_in(keys, Box::new(RenameTab), true, cx),
             id if tab_pane_action(id).is_some() => {
                 load_app_override(keys, tab_pane_action(id).unwrap(), cx)
             }
@@ -1826,5 +1854,41 @@ mod tests {
                 .iter()
                 .any(|b| b.action().type_id() == ZoomReset.type_id())
         );
+    }
+
+    #[test]
+    fn tab_pane_defaults_actions_and_reference_agree() {
+        let defaults = tab_pane_defaults();
+        let ids: std::collections::BTreeSet<&str> = defaults.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids.len(), 27);
+        for (id, binding) in &defaults {
+            let action = tab_pane_action(id).unwrap_or_else(|| panic!("{id} has no action"));
+            assert!(binding.action().partial_eq(&*action), "{id}");
+        }
+        let reference: std::collections::BTreeSet<&str> = shortcut_reference_entries()
+            .iter()
+            .map(|e| e.id)
+            .filter(|id| tab_pane_action(id).is_some())
+            .collect();
+        assert_eq!(reference, ids);
+    }
+
+    #[test]
+    fn f2_and_macos_option_letters_stay_out_of_text_inputs() {
+        let ks = |keys| Keystroke::parse(keys).unwrap();
+        assert_eq!(
+            app_context(&ks("f2"), true, false),
+            "Workspace && !Terminal && !Input"
+        );
+        assert_eq!(app_context(&ks("alt-l"), false, false), "Workspace");
+        assert_eq!(
+            app_context(&ks("alt-l"), false, true),
+            "Workspace && !Input"
+        );
+        assert_eq!(
+            app_context(&ks("alt-shift-]"), false, true),
+            "Workspace && !Terminal && !Input"
+        );
+        assert_eq!(app_context(&ks("alt-left"), false, true), "Workspace");
     }
 }

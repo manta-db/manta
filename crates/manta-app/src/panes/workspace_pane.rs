@@ -949,9 +949,10 @@ pub fn tab_row(
         let layouts = worktree.layouts();
         let shown_ids = layouts.shown_tabs();
         // Only on a change: a re-render must not undo the user's own scrolling.
-        let seen = layouts.active().map(|active| (active, shown_ids.len()));
+        // Keyed by worktree too: layout ids restart in each worktree.
+        let seen = layouts.active().map(|active| (key.clone(), active, shown_ids.len()));
         if let Some(ix) = shown_ids.iter().position(|id| Some(*id) == layouts.active())
-            && shell.tab_scrolled_for.replace(seen) != seen
+            && shell.tab_scrolled_for.replace(seen.clone()) != seen
         {
             shell.tab_scroll.scroll_to_item(ix);
         }
@@ -1111,7 +1112,7 @@ fn layout_tab_item(
     } else {
         label
     };
-    let has_others = worktree.layouts().tabs().len() > 1;
+    let has_others = worktree.layouts().shown_tabs().len() > 1;
     let menu = layout_tab_menu(cx.entity().downgrade(), key.clone(), id, has_others);
     let tab = div()
         .id(name.clone())
@@ -1179,6 +1180,8 @@ fn layout_tab_item(
                 .child(match &rename_input {
                     Some(input) => div()
                         .w(ui_rem(140.))
+                        // Clicks in the input must not reach the tab and restart the rename.
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(Input::new(input).manta_input(InputSize::Regular))
                         .into_any_element(),
                     None => div()

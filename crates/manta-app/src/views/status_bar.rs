@@ -45,6 +45,7 @@ pub fn render(shell: &Shell, corners: CornerRadii, cx: &mut Context<Shell>) -> D
         })
         .map(|r| r.request.agent_session_id.as_str())
         .collect();
+    let approvals = !outside.is_empty() || shell.agents.values().any(|a| a.approval_pending);
     let needs_you = outside.len()
         + shell
             .agents
@@ -84,11 +85,20 @@ pub fn render(shell: &Shell, corners: CornerRadii, cx: &mut Context<Shell>) -> D
                 div()
                     .id("status-approvals")
                     .flex_none()
-                    .text_color(rgb(p.danger))
+                    .text_color(rgb(p.warning))
                     .cursor_pointer()
                     .hover(|s| s.underline())
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.open_right_dock_tab(RightDockTab::Approvals, cx);
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        // Pending approvals open the dock; else the first Needs-you agent.
+                        let agent = this.agent_order().into_iter().find(|id| {
+                            this.agents
+                                .get(id)
+                                .is_some_and(|a| a.tracker.state() == AgentState::NeedsYou)
+                        });
+                        match agent {
+                            Some(id) if !approvals => this.focus_agent(&id, window, cx),
+                            _ => this.open_right_dock_tab(RightDockTab::Approvals, cx),
+                        }
                     }))
                     .child(format!("{needs_you} needs you")),
             )
