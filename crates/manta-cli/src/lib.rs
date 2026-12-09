@@ -137,6 +137,9 @@ mod imp {
         if cmd == "claude-statusline" {
             return run_claude_statusline(&args[2..], out);
         }
+        if cmd == "agent-status" {
+            return Ok(run_agent_status(&args[2..], env, err));
+        }
         let opts = parse_opts(&args[2..])?;
         let max_positional = match cmd.as_str() {
             "status" => 0,
@@ -287,6 +290,54 @@ mod imp {
             writeln!(err, "manta: {m}").map_err(|e| e.to_string())?;
         }
         Ok(code)
+    }
+
+    /// Hook entry point: reports status, optionally runs `--then <argv>...`, always exits 0.
+    fn run_agent_status(
+        rest: &[String],
+        env: &HashMap<String, String>,
+        err: &mut dyn Write,
+    ) -> i32 {
+        let (status_arg, then) = match rest.iter().position(|a| a == "--then") {
+            Some(i) => (&rest[..i], &rest[i + 1..]),
+            None => (rest, &rest[..0]),
+        };
+        let status = status_arg.first().and_then(|w| {
+            serde_json::from_value::<manta_core::ipc::ReportedStatus>(Value::String(w.clone())).ok()
+        });
+        match (status, env.get("MANTA_SOCKET"), env.get("MANTA_TOKEN")) {
+            (None, ..) => {
+                let _ = writeln!(
+                    err,
+                    "usage: manta agent-status <working|needs-you|idle> [--then <argv>...]"
+                );
+            }
+            (Some(status), Some(socket), Some(token)) => {
+                let r = client::call_with_timeout(
+                    socket,
+                    token,
+                    std::time::Duration::from_secs(1),
+                    BridgeMethod::AgentStatus { status },
+                );
+                let failure = match r {
+                    Ok(resp) if !resp.ok => resp.error.map(|e| e.message),
+                    Ok(_) => None,
+                    Err(e) => Some(e),
+                };
+                if let Some(e) = failure {
+                    let _ = writeln!(err, "manta agent-status: {e}");
+                }
+            }
+            _ => {
+                let _ = writeln!(err, "manta agent-status: MANTA_SOCKET/MANTA_TOKEN not set");
+            }
+        }
+        if let Some((prog, args)) = then.split_first()
+            && let Err(e) = std::process::Command::new(prog).args(args).status()
+        {
+            let _ = writeln!(err, "manta agent-status: cannot run {prog}: {e}");
+        }
+        0
     }
 
     fn run_claude_statusline(rest: &[String], out: &mut dyn Write) -> Result<i32, String> {

@@ -21,6 +21,27 @@ pub fn call_with_client(
     exchange(stream, token, client_name, method)
 }
 
+/// Like `call`, but bounds socket reads and writes to `timeout` (hooks must never hang an agent).
+/// shortcut: Windows named pipes get no timeout, add one if hooks run there.
+pub fn call_with_timeout(
+    socket: &str,
+    token: &str,
+    timeout: std::time::Duration,
+    method: BridgeMethod,
+) -> Result<BridgeResponse, String> {
+    let stream = connect_stream(socket)?;
+    #[cfg(unix)]
+    {
+        stream
+            .set_read_timeout(Some(timeout))
+            .and_then(|()| stream.set_write_timeout(Some(timeout)))
+            .map_err(|e| format!("cannot set timeout: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    let _ = timeout;
+    exchange(stream, token, None, method)
+}
+
 #[cfg(unix)]
 fn connect_stream(socket: &str) -> Result<std::os::unix::net::UnixStream, String> {
     std::os::unix::net::UnixStream::connect(socket)

@@ -347,3 +347,49 @@ async fn json_pending_keeps_stdout_pure_and_hints_on_stderr() {
     );
     h.handle.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_status_reports_and_exits_zero() {
+    let mut h = harness(Duration::from_secs(60)).await;
+    let o = cli(&h, &["agent-status", "needs-you"], None).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    match h.events.recv().await.unwrap() {
+        UiEvent::AgentStatus { status, .. } => {
+            assert_eq!(status, manta_core::ipc::ReportedStatus::NeedsYou)
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+    h.handle.shutdown().await;
+}
+
+#[test]
+fn agent_status_exits_zero_without_bridge() {
+    let start = std::time::Instant::now();
+    let o = Command::new(env!("CARGO_BIN_EXE_manta"))
+        .args(["agent-status", "working"])
+        .env_clear()
+        .env("MANTA_SOCKET", "/nonexistent/manta.sock")
+        .env("MANTA_TOKEN", "t")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    assert!(o.stdout.is_empty());
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_status_then_runs_user_command_with_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("out");
+    let payload = r#"{"type":"agent-turn-complete"}"#;
+    let o = Command::new(env!("CARGO_BIN_EXE_manta"))
+        .args(["agent-status", "idle", "--then", "sh", "-c"])
+        .arg(format!("printf %s \"$0\" > {}", file.display()))
+        .arg(payload)
+        .env_clear()
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), payload);
+}
