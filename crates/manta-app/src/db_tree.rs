@@ -807,6 +807,11 @@ pub fn changed_span(old: &[TreeRow], new: &[TreeRow]) -> Option<(Range<usize>, u
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::connection_org::{FAVORITES_SECTION_KEY, UNGROUPED_SECTION_KEY, group_section_key};
+    use crate::explorer::KindGroup;
+    use manta_core::connection::{EngineKind, EnvTag};
+
     #[test]
     fn non_tree_ids_default_open() {
         assert!(default_open("schema:c1~shop:public"));
@@ -814,11 +819,6 @@ mod tests {
         assert!(!default_open("__ungrouped__|c1"));
         assert!(!default_open("__ungrouped__|c1|shop"));
     }
-
-    use super::*;
-    use crate::connection_org::{FAVORITES_SECTION_KEY, UNGROUPED_SECTION_KEY, group_section_key};
-    use crate::explorer::KindGroup;
-    use manta_core::connection::{EngineKind, EnvTag};
 
     fn conn(id: &str, engine: EngineKind) -> ConnectionConfig {
         let mut c = ConnectionConfig::new(id, engine, EnvTag::Local);
