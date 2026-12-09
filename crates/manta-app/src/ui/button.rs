@@ -140,6 +140,8 @@ pub struct MantaButton {
     loading: bool,
     expanded: Option<bool>,
     dropdown_caret: bool,
+    icon_size: Option<f32>,
+    content_gap: Option<f32>,
     focus_handle: Option<FocusHandle>,
     split: Option<(Anchor, SplitMenu)>,
 }
@@ -162,6 +164,8 @@ impl MantaButton {
             loading: false,
             expanded: None,
             dropdown_caret: false,
+            icon_size: None,
+            content_gap: None,
             focus_handle: None,
             split: None,
         }
@@ -205,6 +209,18 @@ impl MantaButton {
 
     pub fn size(mut self, size: ButtonSize) -> Self {
         self.size = size;
+        self
+    }
+
+    /// Icon size in design px, replacing the size's metrics value.
+    pub fn icon_size(mut self, px: f32) -> Self {
+        self.icon_size = Some(px);
+        self
+    }
+
+    /// Icon-to-label gap in design px, replacing the size's metrics value.
+    pub fn content_gap(mut self, px: f32) -> Self {
+        self.content_gap = Some(px);
         self
     }
 
@@ -442,7 +458,7 @@ impl MantaButton {
             )
         } else {
             self.icon
-                .map(|icon| icon.size(ui_rem(m.icon_px)).into_any_element())
+                .map(|icon| icon.size(ui_rem(self.icon_size.unwrap_or(m.icon_px))).into_any_element())
         };
         let content = h_flex()
             .size_full()
@@ -450,7 +466,7 @@ impl MantaButton {
             .overflow_hidden()
             .whitespace_nowrap()
             .justify_center()
-            .gap(ui_rem(m.gap))
+            .gap(ui_rem(self.content_gap.unwrap_or(m.gap)))
             .text_role(self.size.text_role())
             .font_weight(if selected {
                 FontWeight::MEDIUM

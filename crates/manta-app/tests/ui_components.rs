@@ -151,3 +151,15 @@ fn input_and_switch_metrics_match_herdr() {
     assert_eq!(InputSize::Large.metrics(), (36.0, 10.0, 12.8, 9.0));
     assert_eq!(SWITCH_METRICS, (36.0, 20.0, 10.0, 16.0));
 }
+
+#[test]
+fn manta_button_accepts_icon_size_and_content_gap() {
+    use manta_app::ui::button::MantaButton;
+    let b = MantaButton::new("b-footer")
+        .label("Settings")
+        .icon(IconName::Settings)
+        .size(ButtonSize::Regular)
+        .icon_size(15.0)
+        .content_gap(9.0);
+    assert!(std::mem::size_of_val(&b) > 0);
+}

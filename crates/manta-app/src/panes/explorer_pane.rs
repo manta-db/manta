@@ -25,7 +25,7 @@ use manta_app::ui::chrome::{TypeStyleExt, ui_rem};
 use manta_app::ui::components::{
     engine_badge, env_dot, ghost_button, icon_button,
 };
-use manta_app::ui::theme_runtime::{mono_font, palette, with_alpha};
+use manta_app::ui::theme_runtime::{mono_font, palette, ui_scale_factor, with_alpha};
 use manta_app::ui::tokens::{Palette, ROW_HEIGHT, SUB_ROW_HEIGHT, TypeRole};
 use manta_core::connection::{ConnectionConfig, EngineKind, WorktreeKey};
 
@@ -465,7 +465,7 @@ pub(super) fn render_section(
         .child(
             div()
                 .flex_none()
-                .type_role(TypeRole::GroupLabel)
+                .type_role(TypeRole::Micro)
                 .text_color(rgb(p.muted))
                 .child(count.to_string()),
         );
@@ -718,8 +718,8 @@ pub(super) fn connection_row(p: &Palette, props: ConnRowProps<'_>, cx: &Context<
                 .w_full()
                 .flex()
                 .items_center()
-                .gap(px(9.))
-                .child(engine_badge(conn.engine, px(15.), cx))
+                .gap(ui_rem(9.))
+                .child(engine_badge(conn.engine, px(15. * ui_scale_factor(cx)), cx))
                 .child(
                     div()
                         .flex_1()

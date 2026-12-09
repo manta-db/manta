@@ -103,25 +103,25 @@ fn header(
             if cfg!(target_os = "macos") {
                 d.pl(px(window_frame::TRAFFIC_LIGHTS_WIDTH))
             } else {
-                d.pl(px(10.))
+                d.pl(ui_rem(10.))
             }
         })
-        .pr(px(8.))
-        .pt(px(11.))
+        .pr(ui_rem(8.))
+        .pt(ui_rem(11.))
         .rounded_tl(top_left)
         .flex()
         .items_start()
-        .gap(px(3.))
+        .gap(ui_rem(3.))
         .child(
             div()
                 .id("sidebar-search")
                 .flex_1()
                 .min_w_0()
                 .h(ui_rem(CONTROL_HEIGHT))
-                .px(px(9.))
+                .px(ui_rem(9.))
                 .flex()
                 .items_center()
-                .gap(px(8.))
+                .gap(ui_rem(8.))
                 .corner_md()
                 .bg(rgb(field_fill(p)))
                 .cursor_pointer()
@@ -133,7 +133,7 @@ fn header(
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.open_palette(None, window, cx)
                 }))
-                .child(img(APP_LOGO_ASSET).size(px(16.)).flex_none())
+                .child(img(APP_LOGO_ASSET).size(ui_rem(16.)).flex_none())
                 .child(div().flex_1().min_w_0().truncate().child("Search or run"))
                 .child(
                     div()
@@ -527,7 +527,7 @@ fn agent_row(
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(9.))
+        .gap(ui_rem(9.))
         .corner_md()
         .type_role(TypeRole::Body)
         .cursor_pointer()
@@ -538,7 +538,7 @@ fn agent_row(
         }))
         .children(agent.map(|a| {
             Icon::new(agent_icon(&a.id))
-                .size(px(15.))
+                .size(ui_rem(15.))
                 .text_color(rgb(p.muted))
         }))
         .child(
@@ -569,7 +569,7 @@ fn agent_row(
         })
                 .children(glyph.map(|g| {
             div()
-                .w(px(14.))
+                .w(ui_rem(14.))
                 .flex_none()
                 .flex()
                 .justify_center()
@@ -607,6 +607,10 @@ fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
             .child(
                 ghost_button("sidebar-mcp", "MCP", Some(IconName::Plug))
                     .size(ButtonSize::Regular)
+                    .px(ui_rem(8.))
+                    .icon_size(15.)
+                    .content_gap(9.)
+                    .text_color(rgb(p.muted))
                     .tooltip(if mcp_active {
                         "MCP Server (Active)"
                     } else {
@@ -651,6 +655,10 @@ fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                                 Some(IconName::Settings),
                             )
                             .size(ButtonSize::Regular)
+                            .px(ui_rem(8.))
+                            .icon_size(15.)
+                            .content_gap(9.)
+                            .text_color(rgb(p.muted))
                             .tooltip(SETTINGS_TOOLTIP)
                             .on_click(cx.listener(
                                 |this, _: &ClickEvent, window, cx| {
