@@ -374,8 +374,7 @@ fn no_xsmall_on_text_bearing_widgets() {
 }
 
 /// Every button is a `MantaButton`. The library's buttons stay inside
-/// `ui/button.rs` and `ui/menu/`; the two split buttons keep the library's
-/// `DropdownButton` until Manta has its own.
+/// `ui/button.rs` and `ui/menu/`.
 #[test]
 fn no_library_button_outside_ui() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

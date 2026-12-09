@@ -2301,8 +2301,8 @@ fn sd_header_partition(
 ) -> (Vec<SdControl>, Vec<SdControl>) {
     let width = |c: SdControl| match c {
         SdControl::Switch => 96.0 * tab_count as f32,
-        SdControl::ActiveOnly => 104.0,
-        SdControl::AutoRefresh => 88.0,
+        SdControl::ActiveOnly => 112.0,
+        SdControl::AutoRefresh => 96.0,
         SdControl::ReadOnly => 76.0,
         SdControl::Refresh | SdControl::Inspector | SdControl::More => 28.0,
     };
@@ -2368,10 +2368,10 @@ mod header_tests {
     #[test]
     fn header_folds_at_boundaries_and_keeps_more() {
         let sessions = [Switch, Refresh, Inspector, ActiveOnly, AutoRefresh];
-        // 288 + 28 + 28 + 104 + 88 + 28 = 564, 5 gaps of 8 = 40, plus 220 reserved.
-        let (_, overflow) = sd_header_partition(824.0, &sessions, 3);
+        // 288 + 28 + 28 + 112 + 96 + 28 = 580, 5 gaps of 8 = 40, plus 220 reserved.
+        let (_, overflow) = sd_header_partition(840.0, &sessions, 3);
         assert!(overflow.is_empty());
-        let (_, overflow) = sd_header_partition(823.0, &sessions, 3);
+        let (_, overflow) = sd_header_partition(839.0, &sessions, 3);
         assert_eq!(overflow, vec![AutoRefresh]);
         for w in [0.0, 140.0, 400.0] {
             let (inline, overflow) = sd_header_partition(w, &[Switch, Refresh, ReadOnly], 2);

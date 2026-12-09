@@ -149,7 +149,7 @@ fn header(
                 "Hide Sidebar (Ctrl+B)",
             )
             .size(ButtonSize::Icon)
-            .mt(px(1.))
+            .mt(ui_rem(1.))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_explorer(cx))),
         )
 }
@@ -426,7 +426,7 @@ fn connections(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
         .when_some(shell.delete_error.clone(), |d, err| {
             d.child(
                 div()
-                    .pl(px(14.))
+                    .pl(ui_rem(14.))
                     .pr_2()
                     .pb_1()
                     .type_role(TypeRole::Secondary)
@@ -545,7 +545,7 @@ fn agent_row(
             div()
                 .text_color(rgb(if selected { p.text } else { p.muted }))
                 .flex_none()
-                .max_w(px(110.))
+                .max_w(ui_rem(110.))
                 .truncate()
                 .child(row.title),
         )
@@ -626,7 +626,7 @@ fn footer(shell: &Shell, p: &Palette, cx: &mut Context<Shell>) -> Div {
                         .absolute()
                         .top(px(1.))
                         .right(px(1.))
-                        .size(px(7.))
+                        .size(ui_rem(7.))
                         .rounded_full()
                         .bg(rgb(p.success))
                         .border_1()

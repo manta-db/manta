@@ -1886,11 +1886,11 @@ impl QueryView {
         // everything else, Run/Cancel included, folds into `⋯`.
         let right_spec = [
             (110.0, false),  // 0: Run / Cancel
-            (100.0, false),  // 1: Explain
+            (118.0, false),  // 1: Explain
             (74.0, false),   // 2: AI
             (vim_px, false), // 3: vim badge
             (82.0, false),   // 4: Format
-            (92.0, false),   // 5: Save ▾
+            (98.0, false),   // 5: Save ▾
             (82.0, false),   // 6: Export
             (122.0, false),  // 7: access pill
             (28.0, false),   // 8: Inspector

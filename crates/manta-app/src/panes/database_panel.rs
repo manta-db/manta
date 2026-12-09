@@ -224,7 +224,7 @@ fn database_row(
                 .min_w_0()
                 .truncate()
                 .when(active, |d| {
-                    d.font_weight(FontWeight::SEMIBOLD).text_color(rgb(p.text))
+                    d.font_weight(FontWeight::MEDIUM).text_color(rgb(p.text))
                 })
                 .child(db.to_string()),
         )

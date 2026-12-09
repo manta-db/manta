@@ -30,6 +30,10 @@ gpui_kit::actions!(
         SelectUp,
         /// Highlights the next item (Down).
         SelectDown,
+        /// Highlights the first item (Home).
+        SelectFirst,
+        /// Highlights the last item (End).
+        SelectLast,
         /// Closes a submenu opened to the right, or opens one to the left (Left).
         SelectLeft,
         /// Opens the highlighted submenu (Right).
@@ -45,6 +49,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", Cancel, Some(CONTEXT)),
         KeyBinding::new("up", SelectUp, Some(CONTEXT)),
         KeyBinding::new("down", SelectDown, Some(CONTEXT)),
+        KeyBinding::new("home", SelectFirst, Some(CONTEXT)),
+        KeyBinding::new("end", SelectLast, Some(CONTEXT)),
         KeyBinding::new("left", SelectLeft, Some(CONTEXT)),
         KeyBinding::new("right", SelectRight, Some(CONTEXT)),
     ]);

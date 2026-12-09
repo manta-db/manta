@@ -11,7 +11,10 @@ use gpui_kit::*;
 
 use super::item::{MenuItem, MenuItemElement};
 use super::nav::{self, MENU_PADDING};
-use super::{CONTEXT, Cancel, Confirm, SelectDown, SelectLeft, SelectRight, SelectUp};
+use super::{
+    CONTEXT, Cancel, Confirm, SelectDown, SelectFirst, SelectLast, SelectLeft, SelectRight,
+    SelectUp,
+};
 use crate::ui::chrome::{CornerExt as _, TypeStyleExt as _, ui_rem};
 use crate::ui::theme_runtime::palette;
 use crate::ui::tokens::TypeRole;
@@ -410,6 +413,18 @@ impl Menu {
         self.set_selected_index(ix.or(self.selected_index), cx);
     }
 
+    fn select_first(&mut self, _: &SelectFirst, _: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        let ix = nav::edge(&self.nav_entries(), false);
+        self.set_selected_index(ix.or(self.selected_index), cx);
+    }
+
+    fn select_last(&mut self, _: &SelectLast, _: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        let ix = nav::edge(&self.nav_entries(), true);
+        self.set_selected_index(ix.or(self.selected_index), cx);
+    }
+
     fn select_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
         let handled = if self.submenu_opens_left {
             self.select_submenu(window, cx)
@@ -755,6 +770,8 @@ impl Render for Menu {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::select_up))
             .on_action(cx.listener(Self::select_down))
+            .on_action(cx.listener(Self::select_first))
+            .on_action(cx.listener(Self::select_last))
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
             .on_action(cx.listener(Self::confirm))
