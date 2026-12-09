@@ -338,6 +338,7 @@ async fn dispatch(
                     worktree: worktree(&live),
                     title: query.chars().take(60).collect(),
                     result: result.clone(),
+                    agent_session_id: (!is_workspace).then(|| live.agent_session_id.clone()),
                 });
             }
             json(&result)
@@ -347,10 +348,12 @@ async fn dispatch(
             connection,
             database,
         } => {
-            let (scope, _) = resolve_target_scope(shared, auth, token, connection, database)?;
+            let (scope, is_workspace) =
+                resolve_target_scope(shared, auth, token, connection, database)?;
             let _ = shared.events.send(UiEvent::OpenObjectTab {
                 worktree: worktree(&scope),
                 object: target,
+                agent_session_id: (!is_workspace).then(|| scope.agent_session_id.clone()),
             });
             Ok(Value::Null)
         }

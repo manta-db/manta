@@ -65,6 +65,7 @@ fn open_query_result_tab_targets_worktree() {
         worktree: b.clone(),
         title: "SELECT 1".into(),
         result: result.clone(),
+        agent_session_id: None,
     });
 
     assert!(
@@ -108,6 +109,7 @@ fn open_object_tab_reuses_existing() {
     ws.apply_ui_event(UiEvent::OpenObjectTab {
         worktree: a.clone(),
         object: "public.users".into(),
+        agent_session_id: None,
     });
     let wt = ws.worktree(&a).unwrap();
     assert_eq!(wt.tabs.len(), 2, "no duplicate Table tab");
@@ -117,6 +119,7 @@ fn open_object_tab_reuses_existing() {
     ws.apply_ui_event(UiEvent::OpenObjectTab {
         worktree: a.clone(),
         object: "public.orders".into(),
+        agent_session_id: None,
     });
     let wt = ws.worktree(&a).unwrap();
     assert_eq!(wt.tabs.len(), 3);
@@ -334,6 +337,7 @@ fn result_event(key: &WorktreeKey) -> UiEvent {
         worktree: key.clone(),
         title: "SELECT 1".into(),
         result: QueryResult::default(),
+        agent_session_id: None,
     }
 }
 
@@ -341,6 +345,7 @@ fn open_object_event(key: &WorktreeKey, object: &str) -> UiEvent {
     UiEvent::OpenObjectTab {
         worktree: key.clone(),
         object: object.into(),
+        agent_session_id: None,
     }
 }
 

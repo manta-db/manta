@@ -570,9 +570,71 @@ async fn query_read_returns_rows_and_emits_open_tab() {
     assert_eq!(res.execution_time_ms, 7);
     assert_eq!(h.mock.reads.load(Ordering::SeqCst), 1);
     match h.events.recv().await.unwrap() {
-        UiEvent::OpenQueryResultTab { worktree, .. } => {
-            assert_eq!(worktree, WorktreeKey::new("c1", "db"))
+        UiEvent::OpenQueryResultTab {
+            worktree,
+            agent_session_id,
+            ..
+        } => {
+            assert_eq!(worktree, WorktreeKey::new("c1", "db"));
+            assert_eq!(agent_session_id, Some("s1".into()));
         }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn open_emits_agent_session() {
+    let mut h = harness().await;
+    let t = h.handle.issue_token(scope("s1", AccessMode::ReadOnly));
+    let r = call(
+        &h,
+        &t,
+        BridgeMethod::Open {
+            target: "users".into(),
+            connection: None,
+            database: None,
+        },
+    )
+    .await;
+    assert!(r.ok, "{r:?}");
+    match h.events.recv().await.unwrap() {
+        UiEvent::OpenObjectTab {
+            agent_session_id, ..
+        } => assert_eq!(agent_session_id, Some("s1".into())),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn workspace_query_open_tab_carries_no_agent_session() {
+    let mut h = harness().await;
+    let ws_token = generate_token();
+    h.handle.set_workspace_connections(vec![ws_conn(
+        "c1",
+        "Main DB",
+        EngineKind::Postgres,
+        AccessMode::ApprovalRequired,
+        Some("app"),
+    )]);
+    h.handle
+        .set_mcp_config(true, Some(ws_token.clone()), Default::default());
+    let r = call(
+        &h,
+        &ws_token,
+        BridgeMethod::Query {
+            query: "SELECT 1".into(),
+            limit: Some(10),
+            open_tab: true,
+            connection: Some("Main DB".into()),
+            database: Some("app".into()),
+        },
+    )
+    .await;
+    assert!(r.ok, "{r:?}");
+    match h.events.recv().await.unwrap() {
+        UiEvent::OpenQueryResultTab {
+            agent_session_id, ..
+        } => assert_eq!(agent_session_id, None),
         other => panic!("unexpected {other:?}"),
     }
 }

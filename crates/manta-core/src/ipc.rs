@@ -198,11 +198,13 @@ pub enum UiEvent {
     OpenObjectTab {
         worktree: WorktreeKey,
         object: String,
+        agent_session_id: Option<String>,
     },
     OpenQueryResultTab {
         worktree: WorktreeKey,
         title: String,
         result: QueryResult,
+        agent_session_id: Option<String>,
     },
     AuditLogged {
         worktree: WorktreeKey,

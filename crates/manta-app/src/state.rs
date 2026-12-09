@@ -915,13 +915,18 @@ impl WorkspaceState {
     /// session history. The active worktree does not change.
     pub fn apply_ui_event(&mut self, event: UiEvent) {
         match event {
-            UiEvent::OpenObjectTab { worktree, object } => {
+            UiEvent::OpenObjectTab {
+                worktree,
+                object,
+                agent_session_id: _,
+            } => {
                 self.worktree_mut(&worktree).open_object_for_agent(object);
             }
             UiEvent::OpenQueryResultTab {
                 worktree,
                 title,
                 result,
+                agent_session_id: _,
             } => {
                 let wt = self.worktree_mut(&worktree);
                 let id = wt.open_tab_for_agent(TabKind::Result { title });
