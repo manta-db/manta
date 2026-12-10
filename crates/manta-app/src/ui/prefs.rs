@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use manta_core::agent::{AgentId, BuiltInAgent, BuiltInAgentOverride, CustomAgentProfile};
 use manta_core::agent_account::{
     ManagedAccount, SYSTEM_ACCOUNT_ID, SYSTEM_ACCOUNT_LABEL, numbered_account_label,
+    supports_multi_account,
 };
 use serde::{Deserialize, Serialize};
 
@@ -276,13 +277,15 @@ impl AiAgentPrefs {
         }
     }
 
-    /// True for `"system"` and for a managed account of `agent` that still exists.
+    /// True for `"system"` and for a managed account of `agent` that still exists, while `agent`
+    /// can have several (accounts left from before it could not are ignored).
     pub fn has_account(&self, agent: BuiltInAgent, id: &str) -> bool {
         id == SYSTEM_ACCOUNT_ID
-            || self
-                .managed_accounts
-                .iter()
-                .any(|a| a.provider == agent && a.id == id)
+            || supports_multi_account(agent)
+                && self
+                    .managed_accounts
+                    .iter()
+                    .any(|a| a.provider == agent && a.id == id)
     }
 
     /// Names each unnamed managed account after the email found for it (`(provider, id, email)`).
@@ -921,6 +924,22 @@ impl PrefsWriter {
 mod tests {
     use super::*;
     use crate::export::{Delimiter, ExportFormat, ExportSettings};
+
+    #[test]
+    fn stale_accounts_of_a_single_account_provider_fall_back_to_system() {
+        use manta_core::agent::BuiltInAgent;
+        use manta_core::agent_account::ManagedAccount;
+        let mut a = AiAgentPrefs::default();
+        a.add_managed_account(ManagedAccount {
+            id: "old".into(),
+            provider: BuiltInAgent::Antigravity,
+            label: String::new(),
+            created_at_ms: 0,
+        });
+        a.set_active_account(BuiltInAgent::Antigravity, "old".to_string());
+        assert_eq!(a.active_account_id(BuiltInAgent::Antigravity), "system");
+        assert_eq!(a.active_account_label(BuiltInAgent::Antigravity), "System default");
+    }
 
     #[test]
     fn account_labels_name_the_system_account_and_number_unnamed_ones() {
